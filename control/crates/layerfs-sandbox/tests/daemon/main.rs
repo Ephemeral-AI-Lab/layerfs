@@ -1,3 +1,4 @@
+mod attach_choice;
 mod capacity_read;
 mod exec_running;
 mod exec_start_race;
