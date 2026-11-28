@@ -1957,10 +1957,7 @@ esac
                     "probe" => SdkValue::map([
                         ("architecture", SdkValue::text(architecture())),
                         ("free", SdkValue::Int(512 * 1024)),
-                        (
-                            "root",
-                            SdkValue::text("/layerfs/data/machine/linux-guest/run/images"),
-                        ),
+                        ("root", SdkValue::text("/layerfs/data/run/images")),
                         ("present", SdkValue::Bool(false)),
                     ]),
                     _ => SdkValue::Null,

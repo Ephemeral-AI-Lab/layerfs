@@ -130,24 +130,20 @@ pub fn workspace_dir(home: &Path, sandbox: &str) -> PathBuf {
     sandbox_dir(home, sandbox).join("workspace")
 }
 
-/// The folder under `machine/` that names a worker root's run root: every
-/// worker root (docker, lima, apple-container) is a Linux guest.
-pub const GUEST_RUN: &str = "linux-guest";
-
 /// The local Sandbox backends' runtime root (0755) of side root `root`, a
 /// home or a worker's root: one directory per Sandbox beside the image
-/// cache the namespaces backend keeps there (`images/`). It is named for
-/// the side's kernel and role (#819 R): `machine/linux-guest/run/` in a
-/// worker's root ([`crate::disk::guest::is_root`], which the worker marks
-/// before it sweeps or serves anything), else the host machine's own
-/// folder, `machine/macos-host/run/` or `machine/linux-host/run/`. The
-/// earlier `machine/native/run/` is not read.
+/// cache the namespaces backend keeps there (`images/`). A worker serves
+/// one machine, so its run root is `run/` in its root
+/// ([`crate::disk::guest::is_root`], which the worker marks before it
+/// sweeps or serves anything); a home's is its host machine's folder,
+/// `machine/macos-host/run/` or `machine/linux-host/run/` (#819 R). The
+/// earlier `machine/native/run/` and a worker's `machine/linux-guest/run/`
+/// are not read.
 pub fn run_root(root: &Path) -> PathBuf {
-    let folder = match crate::disk::guest::is_root(root) {
-        true => GUEST_RUN,
-        false => crate::names::HOST_MACHINE,
-    };
-    machine_dir(root, folder).join("run")
+    match crate::disk::guest::is_root(root) {
+        true => root.join("run"),
+        false => machine_dir(root, crate::names::HOST_MACHINE).join("run"),
+    }
 }
 
 /// `log/`: `uncertain.jsonl` (never rotated) and the logs that rotate

@@ -1,8 +1,6 @@
-//! #819 R: a side's run root is named for its kernel and role. A home's
-//! is its host machine's folder (`machine/macos-host/run/` or
-//! `machine/linux-host/run/`), a worker's root's the guest's
-//! (`machine/linux-guest/run/`), whichever spelling of the root the worker
-//! was given. The sweep, the inspection reads and a forced close use that
+//! #819 R: a side's run root. A home's is its host machine's folder
+//! (`machine/macos-host/run/` or `machine/linux-host/run/`), a worker's
+//! root's is `run/`, whichever spelling of the root the worker was given. The sweep, the inspection reads and a forced close use that
 //! root; the earlier `machine/native/run/` is not read.
 //!
 //! Nothing runs: a Sandbox is its record and its run folder, and its
@@ -125,25 +123,22 @@ fn a_home_s_run_root_is_its_host_machine_s() {
 }
 
 #[test]
-fn a_worker_root_s_run_root_is_linux_guest_by_any_spelling() {
+fn a_worker_root_s_run_root_is_run_by_any_spelling() {
     let scratch = scratch("guest");
     let root = guest_root(&scratch);
-    assert_eq!(paths::run_root(&root), root.join("machine/linux-guest/run"));
-    assert!(!root.join("machine").join(HOST_MACHINE).exists());
+    assert_eq!(paths::run_root(&root), root.join("run"));
+    assert!(!root.join("machine").exists());
     // another spelling of the same folder is the same worker root
     let link = scratch.join("link");
     std::os::unix::fs::symlink(&root, &link).unwrap();
-    assert_eq!(paths::run_root(&link), link.join("machine/linux-guest/run"));
+    assert_eq!(paths::run_root(&link), link.join("run"));
     // and a root served by a link is known by its real path
     let other = scratch.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let other_link = scratch.join("other-link");
     std::os::unix::fs::symlink(&other, &other_link).unwrap();
     disk::guest::serve_root(&other_link);
-    assert_eq!(
-        paths::run_root(&other),
-        other.join("machine/linux-guest/run")
-    );
+    assert_eq!(paths::run_root(&other), other.join("run"));
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

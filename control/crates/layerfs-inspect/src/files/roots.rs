@@ -57,9 +57,10 @@ pub(super) enum Kept {
 ///
 /// - A Store's database and its companions, `store.sqlite*`, wherever
 ///   they are.
-/// - In a run folder (`machine/<folder>/run/<name>/`, whatever the
-///   machine folder is named: the side's own run root, or one another
-///   build left): `config/` (the daemon's private key) and `overlay/` (the
+/// - In a run folder (`run/<name>/` of a worker's root, or
+///   `machine/<folder>/run/<name>/` whatever the machine folder is named:
+///   the side's own run root, or one another build left): `config/` (the
+///   daemon's private key and Store) and `overlay/` (the
 ///   Workspaces' databases) are restricted, `daemon.log` is a log, and
 ///   what is under `workspaces/` is a Workspace mount. Its `tmp/` is the
 ///   commands' home: theirs, open.
@@ -94,15 +95,23 @@ pub(super) fn kept(root: &Path, path: &Path) -> Kept {
         };
     }
     let named = |at: usize, name: &str| names.get(at).is_some_and(|found| *found == name);
-    // a run folder under any machine folder: privacy does not depend on
-    // which run root this build reads
-    if named(0, "machine") && named(2, "run") && names.len() > 4 {
-        return match names[4].to_str() {
+    // where the run folder's name stands: in a worker's root's `run/`, or
+    // under any machine folder. Privacy does not depend on which run root
+    // this build reads
+    let folder = match () {
+        () if named(0, "run") => Some(1),
+        () if named(0, "machine") && named(2, "run") => Some(3),
+        () => None,
+    };
+    if let Some(at) = folder.filter(|at| names.len() > at + 1) {
+        return match names[at + 1].to_str() {
             Some("config" | "overlay") => Kept::Restricted,
-            Some(LOG) if names.len() == 5 => Kept::Log,
-            Some(WORKSPACES) if names.len() > 5 => Kept::Workspace,
+            Some(LOG) if names.len() == at + 2 => Kept::Log,
+            Some(WORKSPACES) if names.len() > at + 2 => Kept::Workspace,
             // the image cache's own locks, beside its unpacked images
-            Some(lock) if names.len() == 5 && named(3, "images") && lock.ends_with(".lock") => {
+            Some(lock)
+                if names.len() == at + 2 && named(at, "images") && lock.ends_with(".lock") =>
+            {
                 Kept::Restricted
             }
             _ => Kept::Open,
@@ -187,7 +196,7 @@ pub(super) fn recorded_under(root: &Path) -> SdkValue {
 /// The LayerFS folders of the machine `side` serves, in the order a
 /// client shows them, each with its role. On a worker's root
 /// (`/layerfs/data`): the root itself (`data`), in it `store` (`stores`),
-/// `sandbox` (`sandbox_records`), `machine/linux-guest/run` (`run_folders`)
+/// `sandbox` (`sandbox_records`), `run` (`run_folders`)
 /// with its `images` (`images`), `incoming` (`staging`) and `log`
 /// (`logs`), then beside it `state` (`state`), `bundle` (`bundle`) and
 /// `image` (`image`). In a home, which is its owner's own computer:

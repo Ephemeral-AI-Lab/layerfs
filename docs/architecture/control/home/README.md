@@ -55,7 +55,7 @@ home](#the-root-and-its-home) says where a call looks for its home.
    store/<s>/    record.json (name and kind)  store.sqlite
                  store.sqlite.incoming  store.sqlite.backup
    sandbox/<n>/  as in a home, for the Sandboxes its worker serves
-   machine/linux-guest/run/   as in a home
+   run/          a home's run root (machine/<host>/run/), at the top
    incoming/init-<16 hex>/    a project.init's folder copy, while it runs
    log/          worker.log  worker.1.log (0600)
                  exec.jsonl  exec.1.jsonl  rotate.lock
@@ -232,10 +232,10 @@ is the home or a worker's root.
 | `/layerfs/state/secret`, `worker.pid` | each worker launch | `/layerfs/state` is a tmpfs on `docker` and goes with each container; on a VM its files are replaced by the next launch | [`disk/guest.rs`](../../../../control/crates/layerfs-home/src/disk/guest.rs), [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`docker/lifecycle.rs`](../../../../control/crates/layerfs-machine/src/platform/docker/lifecycle.rs) |
 
 The run root's entries are in [Backends](../sandboxes/backends.md#the-run-folder).
-The run root is named for its side's kernel and role (#819 R,
-`paths::run_root`): `machine/macos-host/run/` in a home on a Mac,
-`machine/linux-host/run/` in a home on Linux and
-`machine/linux-guest/run/` in a worker's root. A root is a worker's when
+The run root is (`paths::run_root`) `machine/macos-host/run/` in a home on
+a Mac and `machine/linux-host/run/` in a home on Linux (named for the
+side's kernel and role, #819 R), and `run/` in a worker's root, which
+serves one machine. A root is a worker's when
 this process's worker marked it (`guest::serve_root`, by the path it was
 given and by its canonical path), which the worker does before its start's
 sweep and before it serves a request. The `machine/native/run/` of earlier
@@ -243,8 +243,10 @@ development builds is not read, swept or converted; the home doctor's
 records check warns about a leftover `machine/native/` with the fix
 `rm -rf <path>`, or `umount <mounts>` while something is still mounted
 under it ([`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs)).
-Inspection still keeps the private parts of any `machine/<folder>/run/<name>/`
-restricted, whichever run root this build reads.
+A worker's `machine/linux-guest/run/` of earlier builds is not read either.
+Inspection still keeps the private parts of any `run/<name>/` and
+`machine/<folder>/run/<name>/` restricted, whichever run root this build
+reads.
 What an interrupted operation leaves of these LayerFS removes itself, at
 fixed points in later calls and only where it can prove nothing owns it;
 each removal is a line of `log/sweep.jsonl`
@@ -456,7 +458,7 @@ independent of `LAYERFS_TRACE`.
 | Rule | Enforced by |
 | --- | --- |
 | A reader sees the old record or the new one, never a part: write to a private temp file, then rename | [`record/file.rs`](../../../../control/crates/layerfs-home/src/record/file.rs) `write_record` |
-| Records are private: files 0600, folders 0700. The run root `machine/<host>/run/` (`machine/linux-guest/run/` in a worker's root) is 0755, as the backends require. Under the namespaces backend (`linux-host`, and every worker's root) `traversable` adds only o+x to each folder from the run root up to the home or worker's root that lacks it, so a Linux home and its `machine/` and `machine/linux-host/` are 0701: commands run as another identity and must pass, never list. A worker's root and its `store/` and `sandbox/` are made 0755 by its launcher. `home.doctor`'s records check (`home.records`), which scans the home only, accepts both modes: a home folder is an error only with a group bit or with read or write for others (mask `076`); a Store's own folder must be 0700 and a record file 0600 (mask `077`) | [`record/file.rs`](../../../../control/crates/layerfs-home/src/record/file.rs) `private_dir`, `traversable`; [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `host_args`; [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs); [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `folder`, `store_folder`, `file_mode` |
+| Records are private: files 0600, folders 0700. The run root `machine/<host>/run/` (`run/` in a worker's root) is 0755, as the backends require. Under the namespaces backend (`linux-host`, and every worker's root) `traversable` adds only o+x to each folder from the run root up to the home or worker's root that lacks it, so a Linux home and its `machine/` and `machine/linux-host/` are 0701: commands run as another identity and must pass, never list. A worker's root and its `store/` and `sandbox/` are made 0755 by its launcher. `home.doctor`'s records check (`home.records`), which scans the home only, accepts both modes: a home folder is an error only with a group bit or with read or write for others (mask `076`); a Store's own folder must be 0700 and a record file 0600 (mask `077`) | [`record/file.rs`](../../../../control/crates/layerfs-home/src/record/file.rs) `private_dir`, `traversable`; [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `host_args`; [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs); [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `folder`, `store_folder`, `file_mode` |
 | A record holds facts and at most one `op`; states such as `running` are derived when read; reading never clears an intent | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
 | Liveness compares pid, kernel start time and boot id, so a reused pid is not the owner; a compaction's recorded owner also compares its PID namespace, so a probe in another namespace never reads it as live | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`process.rs`](../../../../control/crates/layerfs-home/src/record/process.rs) |
 | Lock order is home, start, Store, Sandbox; none is held across a worker call, a VM boot or a byte transfer, except `start.lock` across its start | [`lock/home.rs`](../../../../control/crates/layerfs-home/src/lock/home.rs), [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |

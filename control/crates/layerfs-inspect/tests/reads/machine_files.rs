@@ -249,8 +249,8 @@ fn the_roots_are_the_layerfs_folders_ranked_by_role_then_the_machine() {
             fx.data.display().to_string(),
             data("store"),
             data("sandbox"),
-            data("machine/linux-guest/run"),
-            data("machine/linux-guest/run/images"),
+            data("run"),
+            data("run/images"),
             data("incoming"),
             data("log"),
             beside("state"),
@@ -329,20 +329,15 @@ fn a_layerfs_folder_is_read_beneath_itself_and_keeps_what_layerfs_keeps() {
         [
             "incoming folder staging",
             "log folder logs",
-            "machine folder",
+            "run folder run_folders",
             "sandbox folder sandbox_records",
             "store folder stores"
         ]
     );
-    let deep = at(data, &data.join("machine"), &[("depth", SdkValue::Int(3))]).unwrap();
+    let deep = at(data, &data.join("run"), &[("depth", SdkValue::Int(1))]).unwrap();
     assert_eq!(
-        shown(&deep, &data.join("machine")),
-        [
-            "linux-guest folder",
-            "linux-guest/run folder run_folders",
-            "linux-guest/run/images folder images",
-            "linux-guest/run/layerfs-0a1b2c3d-s1 folder"
-        ]
+        shown(&deep, &data.join("run")),
+        ["images folder images", "layerfs-0a1b2c3d-s1 folder"]
     );
 
     // a Store: its database, its companions, its lock and its leases are
@@ -501,42 +496,45 @@ fn a_layerfs_folder_is_read_beneath_itself_and_keeps_what_layerfs_keeps() {
     );
 }
 
-/// A run folder outside the side's run root (the `machine/native/run/`
-/// an earlier build left on a data disk) keeps what a run folder keeps:
+/// A run folder outside the side's run root (the `machine/native/run/` or
+/// `machine/linux-guest/run/` an earlier build left on a data disk) keeps
+/// what a run folder keeps:
 /// its key and overlay databases restricted, its log a log, its
 /// Workspaces mounts. Privacy does not follow which run root is read.
 #[test]
 fn a_leftover_run_folder_under_another_machine_folder_keeps_its_secrets() {
     let fx = machine("leftover");
     let data = &fx.data;
-    let old = data.join("machine/native/run/layerfs-0a1b2c3d-old");
-    for folder in ["tmp", "workspaces/1", "config", "overlay"] {
-        std::fs::create_dir_all(old.join(folder)).unwrap();
+    for build in ["native", "linux-guest"] {
+        let old = data.join(format!("machine/{build}/run/layerfs-0a1b2c3d-old"));
+        for folder in ["tmp", "workspaces/1", "config", "overlay"] {
+            std::fs::create_dir_all(old.join(folder)).unwrap();
+        }
+        std::fs::write(old.join("daemon.log"), "listening\n").unwrap();
+        std::fs::write(old.join("config/daemon.setup"), "private key").unwrap();
+        std::fs::write(old.join("overlay/1.sqlite"), "overlay").unwrap();
+        std::fs::write(old.join("tmp/notes.txt"), "by a command\n").unwrap();
+        let listed = at(data, &old, &[]).unwrap();
+        assert_eq!(
+            shown(&listed, &old),
+            [
+                "config restricted",
+                "daemon.log file log",
+                "overlay restricted",
+                "tmp folder",
+                "workspaces folder"
+            ]
+        );
+        for secret in ["config/daemon.setup", "overlay/1.sqlite"] {
+            let (code, message) = refused(at(data, &old.join(secret), &[]));
+            assert_eq!(code, "InvalidInput", "{secret}: {message}");
+            assert!(!message.contains("private key") && !message.contains("overlay\n"));
+        }
+        invalid(at(data, &old.join("daemon.log"), &[]), "is a log");
+        invalid(at(data, &old.join("workspaces/1"), &[]), "is a mount point");
+        let notes = at(data, &old.join("tmp/notes.txt"), &[]).unwrap();
+        assert_eq!(notes.get_text("content"), Some("by a command\n"));
     }
-    std::fs::write(old.join("daemon.log"), "listening\n").unwrap();
-    std::fs::write(old.join("config/daemon.setup"), "private key").unwrap();
-    std::fs::write(old.join("overlay/1.sqlite"), "overlay").unwrap();
-    std::fs::write(old.join("tmp/notes.txt"), "by a command\n").unwrap();
-    let listed = at(data, &old, &[]).unwrap();
-    assert_eq!(
-        shown(&listed, &old),
-        [
-            "config restricted",
-            "daemon.log file log",
-            "overlay restricted",
-            "tmp folder",
-            "workspaces folder"
-        ]
-    );
-    for secret in ["config/daemon.setup", "overlay/1.sqlite"] {
-        let (code, message) = refused(at(data, &old.join(secret), &[]));
-        assert_eq!(code, "InvalidInput", "{secret}: {message}");
-        assert!(!message.contains("private key") && !message.contains("overlay\n"));
-    }
-    invalid(at(data, &old.join("daemon.log"), &[]), "is a log");
-    invalid(at(data, &old.join("workspaces/1"), &[]), "is a mount point");
-    let notes = at(data, &old.join("tmp/notes.txt"), &[]).unwrap();
-    assert_eq!(notes.get_text("content"), Some("by a command\n"));
 }
 
 #[test]

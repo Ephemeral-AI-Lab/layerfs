@@ -817,7 +817,7 @@ fn a_worker_s_rows_read_each_sandbox_s_record_on_its_side() {
     // a worker's root: its run root is the guest's (#819 R)
     disk::guest::serve_root(&root);
     let run = paths::run_root(&root);
-    assert_eq!(run, root.join("machine/linux-guest/run"));
+    assert_eq!(run, root.join("run"));
     sandbox(&root, "ns", "box", Some(&daemon(me(), "namespaces", &run)));
     sandbox(&root, "fresh", "box", None);
     let bad = paths::sandbox_record(&root, "bad");

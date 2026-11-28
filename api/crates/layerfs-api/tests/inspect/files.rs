@@ -528,7 +528,7 @@ fn a_worker_reads_its_machine_s_files_and_neither_side_changes() {
             "data dir data",
             "data/store dir stores",
             "data/sandbox dir sandbox_records",
-            "data/machine/linux-guest/run dir run_folders",
+            "data/run dir run_folders",
             "state dir state",
             "/ dir machine"
         ]

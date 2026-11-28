@@ -223,7 +223,7 @@ fn a_worker_sweeps_when_it_starts_and_before_a_sandbox_create() {
     // the guest's run root (#819 R). This test does not mark the root as
     // a worker's: the worker must do so before its start's sweep, or the
     // sweep looks under the host machine's folder and `before` stays
-    let run = root.join("machine/linux-guest/run");
+    let run = root.join("run");
     let outside = dir(&scratch.join("outside"));
     let before = run_folder_at(&root, &run, "layerfs-0123abcd-before", "before", &outside);
     let fresh = run_folder_at(&root, &run, "layerfs-0123abcd-fresh", "fresh", &outside);
