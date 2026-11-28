@@ -4,6 +4,7 @@
 
 mod apply;
 pub(crate) mod backing;
+mod cache;
 pub(crate) mod coalesce;
 mod finish;
 mod input;
@@ -22,6 +23,7 @@ pub use backing::{
     EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
     IndexedRecordPage,
 };
+pub use cache::{CachedEditBacking, EditCacheWork, EDIT_RECORD_CACHE_BYTES};
 pub use coalesce::coalesce_adjacent;
 pub use finish::{emit_empty_representation, EmittedRoot};
 pub use input::{Edit, EditSequence, EditSource, IndexedEditSource, ReplacementReader};

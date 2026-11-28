@@ -12,8 +12,9 @@ use crate::{
 use layerfs_content::{
     apply_indexed_edits_view_backed, construct_runs, construct_runs_with_predecessor,
     filesystem::{InodeIdentity, InodeScope},
-    ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
-    FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
+    CachedEditBacking, ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError,
+    ContentResult, FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
+    EDIT_RECORD_CACHE_BYTES,
 };
 use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope, InodeKind, OverlayError};
 use layerfs_telemetry::timer::TimingScope;
@@ -407,6 +408,9 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                 .as_ref()
                 .ok_or(ContentError::InvalidRecord("captured base binding"))?
                 .client();
+            // Records the edit works on stay in memory up to the budget; the
+            // operation's record scope holds only what does not fit.
+            let mut records = Backing(&self.shared);
             apply_indexed_edits_view_backed(
                 policy,
                 capacities,
@@ -417,7 +421,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                     source: &input,
                 },
                 consumer,
-                &mut Backing(&self.shared),
+                &mut CachedEditBacking::new(&mut records, EDIT_RECORD_CACHE_BYTES),
                 scope,
             )
         } else {

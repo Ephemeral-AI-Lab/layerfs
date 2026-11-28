@@ -109,6 +109,39 @@ Content defines no database type. Commit supplies the backing
 ([`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs)).
 A failure is returned once and the editor becomes terminal.
 
+### Record cache
+
+Each edit rewrites the path to the root, and every rebuilt branch checks the
+reference count, detached marker and presence of each draft child: thousands
+of record calls per edit on a large file. Commit therefore wraps its backing
+in `CachedEditBacking`, a write-back cache that keeps records in memory up to
+a byte budget and writes only what does not fit
+([`cache.rs`](../../../../core/crates/layerfs-content/src/file/edit/cache.rs)).
+
+```text
+ engine -> CachedEditBacking -> IndexedEditBacking (Workspace record scope)
+             |  records  counts, markers, witnesses, stubs  (<= 96 B values)
+             |  bodies   node and page draft values
+             `- over budget: sweep to 7/8, write dirty records as batches
+```
+
+| Rule | Detail |
+| --- | --- |
+| Same answers | Values, `NotApplied` deciding records and first-key windows are the provider's own, so the emitted objects and their order do not depend on the budget |
+| Budget | `EDIT_RECORD_CACHE_BYTES` = 8 MiB per file edit; the charge counts keys, slots, ordered-map slack and value capacities. A call may stand above it by its own records until it returns |
+| Two classes | Small records and bodies each keep up to half the budget, so a large body set does not push out the counts and markers |
+| Eviction | Second-chance sweep; a written body leaves a presence stub. Dirty records go out as sorted guarded batches of at most 64 changes and 64 KiB |
+| Provider calls | Only for records that left the cache. A key above the highest key ever written of its kind is known absent, so new draft numbers cost no call |
+| Scope | Must be empty at the start. The scope marker is written straight through, so a used scope is still refused |
+| First keys | Answered from the cache until the kind has been written; then the cache writes that kind's dirty records and asks the provider |
+| Failure | The first provider error or refused precondition ends the cache. Unwritten records are dropped with it; the scope keeps only what was written and is released as before |
+| Not offered | `keys_after` and `entries_after`: known-file editing calls neither |
+
+[`cached.rs`](../../../../core/crates/layerfs-content/tests/edit/cached.rs)
+compares objects and port answers at budgets from zero upwards;
+[`record_jobs.rs`](../../../../engine/crates/layerfs-vfs/tests/captured_file/record_jobs.rs)
+holds a Commit's record jobs to a few per edit.
+
 ### Cost
 
 | Work | Grows with | Source |
@@ -118,6 +151,7 @@ A failure is returned once and the editor becomes terminal.
 | Payloads written | replacement bytes | [`chunk_runs.rs`](../../../../core/crates/layerfs-content/src/file/construction/chunk_runs.rs) |
 | Pages emitted | changed pages on the join paths | [`finish.rs`](../../../../core/crates/layerfs-content/src/file/edit/finish.rs) |
 | A page two passes need | one read (shared `PageCache`) | [`apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
+| Backed record calls behind the cache | three scope-marker writes while the records fit the budget; beyond it, records that left the cache | [`cache.rs`](../../../../core/crates/layerfs-content/src/file/edit/cache.rs) |
 
 [`localized.rs`](../../../../core/crates/layerfs-content/tests/edit/localized.rs)
 records one overwrite of three extents: 3 pages read on an 8 MB file, 4 on a
