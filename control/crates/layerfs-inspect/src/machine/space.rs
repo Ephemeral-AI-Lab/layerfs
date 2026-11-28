@@ -303,8 +303,8 @@ impl Walk<'_> {
     /// Sandbox `name`'s row and the blocks its run folder takes: the run
     /// folder its daemon record names on this side ([`route::run_folder`]),
     /// whose name goes into `named`. Each top-level entry counts to one
-    /// part: `overlay/` to `overlays`, but its `upper/` and `work/` (the
-    /// Sandbox's own writable layer) to `writes`; `tmp/` to `home`;
+    /// part: `overlay/` to `overlays`; `rootfs/` (a namespaces Sandbox's
+    /// own writable layer) to `writes`; `tmp/` to `home`;
     /// `daemon.log*` to `log`; the rest (`bin/`, `runtime/`, `config/`,
     /// the folder itself) to `runtime`. `workspaces/` is not entered.
     fn sandbox(
@@ -340,11 +340,8 @@ impl Walk<'_> {
             };
             match file {
                 "workspaces" => {}
-                "overlay" => {
-                    parts[0] += self.measure(&entry.path(), &["upper", "work"]);
-                    parts[1] += self.measure(&entry.path().join("upper"), &[]);
-                    parts[1] += self.measure(&entry.path().join("work"), &[]);
-                }
+                "overlay" => parts[0] += self.measure(&entry.path(), &[]),
+                "rootfs" => parts[1] += self.measure(&entry.path(), &[]),
                 "tmp" => parts[2] += self.measure(&entry.path(), &[]),
                 log if log.starts_with("daemon.log") => {
                     parts[3] += self.measure(&entry.path(), &[]);

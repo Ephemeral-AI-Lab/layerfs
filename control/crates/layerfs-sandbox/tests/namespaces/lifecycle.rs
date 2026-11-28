@@ -17,14 +17,15 @@ use image::{archive, hex, unpacked_at, Tar, DIGEST};
 use layerfs_sandbox::{
     cancel::{cancel, Cancelled, ExecSlot, Stop},
     namespaces::{NamespaceProvider, Sandbox},
-    Bind, CommandIdentity, ExecRequest, Image, LaunchRequest, ProviderLaunchOptions, RuntimeError,
-    SandboxRecord,
+    Bind, CommandIdentity, ExecRequest, Image, LaunchRequest, ProviderCreate,
+    ProviderLaunchOptions, Runtime, RuntimeError, SandboxApi, SandboxPhase, SandboxRecord,
+    SANDBOX_DAEMON, SANDBOX_HOME, SANDBOX_MOUNTS, SANDBOX_STORE,
 };
 use nix::sys::signal::Signal;
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -228,7 +229,7 @@ fn libraries(program: &Path) -> Vec<PathBuf> {
 
 /// One command in `sandbox`, its streams captured.
 fn run(sandbox: &Sandbox, arguments: &[&str], environment: &[&str]) -> (i32, String, String) {
-    let directory = sandbox.tmp().display().to_string();
+    let directory = SANDBOX_HOME.to_owned();
     let request = ExecRequest {
         identity: CommandIdentity { uid: 501, gid: 20 },
         arguments: arguments.iter().map(|value| (*value).to_owned()).collect(),
@@ -244,6 +245,15 @@ fn run(sandbox: &Sandbox, arguments: &[&str], environment: &[&str]) -> (i32, Str
     let exit = sandbox.run(&request, &mut out, &mut err).unwrap();
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     (exit.code, text(out), text(err))
+}
+
+/// `path` as the daemon of `sandbox` has it: read through the root of the
+/// init's inner stage, which is in the daemon's mount namespace.
+fn daemon_side(sandbox: &Sandbox, path: &str) -> PathBuf {
+    let init = sandbox.process().unwrap().pid;
+    let children = fs::read_to_string(format!("/proc/{init}/task/{init}/children")).unwrap();
+    let inner = children.split_whitespace().next().unwrap();
+    PathBuf::from(format!("/proc/{inner}/root{path}"))
 }
 
 /// Why this host cannot run the lifecycle test, if it cannot.
@@ -284,7 +294,7 @@ fn a_sandbox_is_its_own_namespaces_and_nothing_of_it_is_left_behind() {
     let directory = fixture.directory("sandbox-1");
     assert!(directory.is_dir());
     // its root is the image, with this Sandbox's own empty writable layer
-    assert!(directory.join("overlay/upper").is_dir());
+    assert!(directory.join("rootfs/upper").is_dir());
     assert_eq!(
         fs::read_to_string(
             fixture
@@ -331,7 +341,7 @@ fn a_sandbox_is_its_own_namespaces_and_nothing_of_it_is_left_behind() {
     let (code, out, _) = run(&sandbox, &["/bin/sh", "-c", "pwd"], &[]);
     assert_eq!(
         (code, out.trim_end().to_owned()),
-        (0, sandbox.tmp().display().to_string())
+        (0, SANDBOX_HOME.to_owned())
     );
     let (code, out, _) = run(&sandbox, &["/bin/ls", "/dev"], &[]);
     assert_eq!(code, 0);
@@ -376,19 +386,58 @@ fn a_sandbox_is_its_own_namespaces_and_nothing_of_it_is_left_behind() {
     );
     assert_eq!((code, out.as_str(), err.as_str()), (7, "outvalue", "err"));
 
-    // the Store's directory is bound, the VM's own tree is not
-    let (code, _, _) = run(
-        &sandbox,
-        &["/bin/test", "-d", fixture.store.to_str().unwrap()],
-        &[],
-    );
+    // home is the Sandbox directory's `tmp`, which commands write
+    let (code, _, _) = run(&sandbox, &["/bin/sh", "-c", "echo kept > mine"], &[]);
     assert_eq!(code, 0);
+    assert_eq!(
+        fs::read_to_string(directory.join("tmp/mine")).unwrap(),
+        "kept\n"
+    );
+    // the Store's directory is bound for the daemon at `SANDBOX_STORE`, and
+    // the daemon has its directory; commands see neither, nor either path
+    // of this machine's
+    let store = format!("{SANDBOX_STORE}/sealed.sqlite");
+    assert_eq!(
+        fs::read(daemon_side(&sandbox, &store)).unwrap(),
+        b"stub",
+        "the daemon has no Store"
+    );
+    for held in ["bin/layerfs-daemon", "config/daemon.setup", "rootfs/upper"] {
+        let held = format!("{SANDBOX_DAEMON}/{held}");
+        assert!(daemon_side(&sandbox, &held).exists(), "{held}");
+        let (code, _, _) = run(&sandbox, &["/bin/test", "-e", &held], &[]);
+        assert_ne!(code, 0, "a command sees {held}");
+    }
+    let init = sandbox.process().unwrap().pid;
+    let commands = format!("/proc/{init}/root{SANDBOX_DAEMON}");
+    assert_eq!(
+        fs::read_dir(&commands).unwrap().count(),
+        0,
+        "the commands' view of the daemon's directory is not empty"
+    );
+    assert_eq!(
+        fs::metadata(&commands).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for hidden in [&store, fixture.store.to_str().unwrap()] {
+        let (code, _, _) = run(&sandbox, &["/bin/test", "-e", hidden], &[]);
+        assert_ne!(code, 0, "a command sees {hidden}");
+    }
     let (code, _, _) = run(&sandbox, &["/bin/sh", "-c", "test -e /var/lib"], &[]);
     assert_ne!(code, 0, "the VM's own tree is visible");
+
+    // the Store's bind is in the Sandbox's mount namespace alone: on this
+    // machine its mount point in the directory stays empty, so deleting the
+    // directory cannot reach the Store
+    assert_eq!(fs::read_dir(directory.join("store")).unwrap().count(), 0);
 
     // close: one write ends every process, and nothing is left behind
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
+    assert_eq!(
+        fs::read(fixture.store.join("sealed.sqlite")).unwrap(),
+        b"stub"
+    );
     assert!(!fixture.directory("sandbox-1").exists());
     assert!(!fixture.root.join("sandbox-1.root").exists());
     assert!(!Path::new("/sys/fs/cgroup/layerfs")
@@ -454,6 +503,15 @@ fn two_sandboxes_on_one_store_cannot_see_each_other() {
     assert_eq!(code, 0);
     assert!(out.contains(first.identity().as_str()), "{out}");
 
+    // two Sandboxes of one Store have the very same file, so SQLite's locks
+    // and WAL are shared
+    let store = format!("{SANDBOX_STORE}/sealed.sqlite");
+    let machine = fs::metadata(fixture.store.join("sealed.sqlite")).unwrap();
+    for sandbox in [&first, &second] {
+        let held = fs::metadata(daemon_side(sandbox, &store)).unwrap();
+        assert_eq!((held.dev(), held.ino()), (machine.dev(), machine.ino()));
+    }
+
     // one image, two writable layers: what one Sandbox writes the other never
     // sees, and each keeps its own
     let (code, _, _) = run(
@@ -488,7 +546,7 @@ fn two_sandboxes_on_one_store_cannot_see_each_other() {
         fs::read_to_string(
             fixture
                 .directory("sandbox-1")
-                .join("overlay/upper/var/tmp/mine")
+                .join("rootfs/upper/var/tmp/mine")
         )
         .unwrap(),
         "first\n"
@@ -497,7 +555,7 @@ fn two_sandboxes_on_one_store_cannot_see_each_other() {
         fs::read_to_string(
             fixture
                 .directory("sandbox-2")
-                .join("overlay/upper/var/tmp/mine")
+                .join("rootfs/upper/var/tmp/mine")
         )
         .unwrap(),
         "second\n"
@@ -710,6 +768,76 @@ fn a_request_is_refused_before_any_effect() {
 /// #535 §6.3: binds are all a namespaces root takes. A PostgreSQL Store's
 /// Sandbox binds nothing (its Store's directory is not there); another
 /// bind is seen at its guest path with its mode.
+/// A namespaces daemon's setup names its directory and its Store as its root
+/// shows them, and `store_file` is the Store file this machine binds: a
+/// machine path for the overlay, a missing or other Store file, or one inside
+/// the Sandbox directory is refused before any effect.
+#[test]
+fn a_setup_that_does_not_name_the_root_s_paths_is_refused_before_any_effect() {
+    use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
+    use layerfs_protocol::{duplex, DaemonStore, KernelRoute};
+    if let Some(reason) = unavailable() {
+        eprintln!("SKIPPED namespaces setup ownership: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("ownership");
+    let directory = fixture.directory("sandbox-1");
+    let api = SandboxApi::with_runtime(Arc::new(Runtime::Namespaces(fixture.provider().unwrap())));
+    let request = ProviderCreate {
+        launch: fixture.request("sandbox-1"),
+        setup: DaemonSetup {
+            listen: "127.0.0.1:0".into(),
+            private_key: [32; 32],
+            control_peer: duplex::public_key(&[31; 32]).unwrap(),
+            route: KernelRoute::Fuse,
+            overlay: format!("{SANDBOX_DAEMON}/overlay/template.sqlite"),
+            mounts: SANDBOX_MOUNTS.into(),
+            command_uid: 501,
+            command_gid: 20,
+            store: DaemonStore::Sqlite {
+                locator: format!("{SANDBOX_STORE}/sealed.sqlite"),
+                install: None,
+            },
+            limits: DaemonLimits {
+                connections: 2,
+                handshake_ms: 1000,
+                idle_ttl_ms: 60_000,
+                request_deadline_ms: 60_000,
+                cache_bytes: 65536,
+                namespaces: 2,
+                pager_kib: 1024,
+                serial_low_water: 0,
+            },
+        },
+        store_file: Some(fixture.store.join("sealed.sqlite")),
+        controller_private: [31; 32],
+        daemon_peer: duplex::public_key(&[32; 32]).unwrap(),
+    };
+    let mut machine = request.clone();
+    machine.setup.overlay = path_text(&directory.join("overlay/template.sqlite"));
+    let mut unnamed = request.clone();
+    unnamed.store_file = None;
+    let mut other = request.clone();
+    other.store_file = Some(fixture.store.join("other.sqlite"));
+    let mut inside = request.clone();
+    inside.store_file = Some(directory.join("sealed.sqlite"));
+    for invalid in [machine, unnamed, other, inside] {
+        let failure = api.start(invalid).err().unwrap();
+        assert_eq!(failure.phase, SandboxPhase::Validate);
+        assert!(
+            format!("{:?}", failure.cause).contains("provider local resource ownership"),
+            "{:?}",
+            failure.cause
+        );
+        assert!(failure.runtime.is_none() && !directory.exists());
+    }
+}
+
+/// A path these tests write into a daemon setup.
+fn path_text(path: &Path) -> String {
+    path.to_str().expect("a UTF-8 path").to_owned()
+}
+
 #[test]
 fn binds_replace_the_store_file() {
     if let Some(reason) = unavailable() {
@@ -779,10 +907,7 @@ fn a_running_command_ends_with_its_sandbox() {
     assert!(events.contains("populated 0"), "{events}");
     // closing it removes the writable layer and the directory, and the shared
     // image stays for the next Sandbox of it
-    assert!(fixture
-        .directory("sandbox-1")
-        .join("overlay/upper")
-        .is_dir());
+    assert!(fixture.directory("sandbox-1").join("rootfs/upper").is_dir());
     sandbox.delete().unwrap();
     assert!(!fixture.directory("sandbox-1").exists());
     assert!(fixture
@@ -807,7 +932,7 @@ fn started(
             identity: CommandIdentity { uid: 501, gid: 20 },
             arguments: vec!["/bin/sh".into(), "-c".into(), script.into()],
             environment: Vec::new(),
-            directory: sandbox.tmp().display().to_string(),
+            directory: SANDBOX_HOME.into(),
             stdin: None,
         };
         let mut spawned = |stop: &Stop| {
@@ -858,7 +983,7 @@ fn a_cancelled_command_and_what_it_started_leave_its_own_group_empty() {
         identity: CommandIdentity { uid: 501, gid: 20 },
         arguments: vec!["/bin/true".into()],
         environment: Vec::new(),
-        directory: sandbox.tmp().display().to_string(),
+        directory: SANDBOX_HOME.into(),
         stdin: None,
     };
     let slot = ExecSlot {
@@ -927,7 +1052,7 @@ fn a_cancelled_command_whose_child_ends_after_it_leaves_no_group() {
     // cancel comes (a bounded wait)
     let armed = fixture
         .directory("sandbox-1")
-        .join("overlay/upper/var/tmp/armed");
+        .join("rootfs/upper/var/tmp/armed");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !armed.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -967,7 +1092,7 @@ fn a_command_cancelled_before_its_handle_was_told_ends_as_it_starts() {
             "setsid /bin/sleep 600 >/dev/null 2>&1 & /bin/sleep 600".into(),
         ],
         environment: Vec::new(),
-        directory: sandbox.tmp().display().to_string(),
+        directory: SANDBOX_HOME.into(),
         stdin: None,
     };
     let (sent, ran) = std::sync::mpsc::channel();
@@ -1406,11 +1531,7 @@ fn a_sandbox_resolves_through_a_server_its_network_reaches() {
     );
     // a mount made on the daemon's side after the start reaches commands,
     // and so does its unmount
-    let point = fixture
-        .directory("sandbox-1")
-        .join("workspaces")
-        .join("probe");
-    fs::create_dir(&point).unwrap();
+    let point = Path::new(SANDBOX_MOUNTS).join("probe");
     let on_daemon_side = |script: &str| {
         std::process::Command::new("nsenter")
             .args(["--target", &inner, "--mount", "/bin/sh", "-c", script])
@@ -1419,7 +1540,7 @@ fn a_sandbox_resolves_through_a_server_its_network_reaches() {
     };
     let seen = point.join("seen");
     assert!(on_daemon_side(&format!(
-        "/bin/mount -t tmpfs -o mode=0755 probe {p} && /bin/echo seen > {s}",
+        "/bin/mkdir {p} && /bin/mount -t tmpfs -o mode=0755 probe {p} && /bin/echo seen > {s}",
         p = point.display(),
         s = seen.display()
     )));
@@ -1586,8 +1707,8 @@ fn an_init_stage_whose_pool_changed_says_unavailable() {
         config: directory.join("config/daemon.setup"),
         cgroup: group.clone(),
         lower: fixture.base.join("lower"),
-        upper: directory.join("overlay/upper"),
-        work: directory.join("overlay/work"),
+        upper: directory.join("rootfs/upper"),
+        work: directory.join("rootfs/work"),
         binds: Vec::new(),
         runtime: None,
         network: Some(SpecNetwork {
@@ -1722,12 +1843,14 @@ fn gated(
     let directory = fixture.directory(name);
     let root = fixture.root.join(format!("{name}-root"));
     for (path, mode) in [
-        (directory.clone(), 0o755),
+        (directory.clone(), 0o700),
         (directory.join("bin"), 0o755),
         (directory.join("config"), 0o700),
         (directory.join("overlay"), 0o700),
-        (directory.join("overlay/upper"), 0o700),
-        (directory.join("overlay/work"), 0o700),
+        (directory.join("rootfs"), 0o700),
+        (directory.join("rootfs/upper"), 0o700),
+        (directory.join("rootfs/work"), 0o700),
+        (directory.join("tmp"), 0o1777),
         (root.clone(), 0o755),
     ] {
         fs::create_dir(&path).unwrap();
@@ -1741,12 +1864,12 @@ fn gated(
     let spec = HelperSpec {
         root,
         sandbox: directory.clone(),
-        daemon: directory.join("bin/layerfs-daemon"),
-        config: directory.join("config/daemon.setup"),
+        daemon: Path::new(SANDBOX_DAEMON).join("bin/layerfs-daemon"),
+        config: Path::new(SANDBOX_DAEMON).join("config/daemon.setup"),
         cgroup: group.clone(),
         lower,
-        upper: directory.join("overlay/upper"),
-        work: directory.join("overlay/work"),
+        upper: directory.join("rootfs/upper"),
+        work: directory.join("rootfs/work"),
         binds: Vec::new(),
         runtime: None,
         network: Some(SpecNetwork {
@@ -1826,11 +1949,11 @@ fn a_spec_naming_a_written_resolver_gives_commands_their_own_view() {
     let fixture = Fixture::new("view");
     let text = "# written for this test\nnameserver 192.0.2.53\n";
     let link = "lfs0000view001";
-    let (spec, directory, group) = gated(&fixture, "sandbox-1", link, &|directory| {
+    let (spec, _, group) = gated(&fixture, "sandbox-1", link, &|directory| {
         let file = directory.join("resolv.conf");
         fs::write(&file, text).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        file
+        Path::new(SANDBOX_DAEMON).join("resolv.conf")
     });
     let (mut child, lines, said) = init_stage(&spec);
     let listening = lines
@@ -1846,9 +1969,15 @@ fn a_spec_naming_a_written_resolver_gives_commands_their_own_view() {
     let commands = read(&outer, "/etc/resolv.conf");
     let daemon = read(&inner, "/etc/resolv.conf");
     let launcher = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    // the daemon's directory is the daemon's alone: commands see an empty one
+    let own = |pid: &str| {
+        fs::read_dir(format!("/proc/{pid}/root{SANDBOX_DAEMON}"))
+            .map(|entries| entries.count())
+            .ok()
+    };
+    let (covered, held) = (own(&outer), own(&inner));
     // a mount on the daemon's side, then its unmount
-    let point = directory.join("probe");
-    fs::create_dir(&point).unwrap();
+    let point = Path::new(SANDBOX_MOUNTS).join("probe");
     let on_daemon_side = |script: &str| {
         std::process::Command::new("nsenter")
             .args(["--target", &inner, "--mount", "/bin/sh", "-c", script])
@@ -1857,7 +1986,7 @@ fn a_spec_naming_a_written_resolver_gives_commands_their_own_view() {
     };
     let seen = point.join("seen");
     let mounted = on_daemon_side(&format!(
-        "/bin/mount -t tmpfs -o mode=0755 probe {p} && /bin/echo seen > {s}",
+        "/bin/mkdir {p} && /bin/mount -t tmpfs -o mode=0755 probe {p} && /bin/echo seen > {s}",
         p = point.display(),
         s = seen.display()
     ));
@@ -1875,6 +2004,8 @@ fn a_spec_naming_a_written_resolver_gives_commands_their_own_view() {
     );
     assert!(!inner.is_empty(), "no inner stage: {said}");
     assert_eq!(commands, text, "the commands' view lacks the written file");
+    assert_eq!(covered, Some(0), "commands see the daemon's directory");
+    assert!(held.is_some_and(|entries| entries > 0), "{held:?}");
     assert_eq!(
         daemon, launcher,
         "the daemon does not resolve as this machine does"
@@ -1905,8 +2036,8 @@ fn a_commands_view_that_cannot_be_made_ends_the_sandbox_before_its_daemon() {
     }
     let fixture = Fixture::new("no-view");
     let link = "lfs0000noview1";
-    let (spec, _, group) = gated(&fixture, "sandbox-1", link, &|directory| {
-        directory.join("absent-resolv.conf")
+    let (spec, _, group) = gated(&fixture, "sandbox-1", link, &|_| {
+        Path::new(SANDBOX_DAEMON).join("absent-resolv.conf")
     });
     let (mut child, lines, said) = init_stage(&spec);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

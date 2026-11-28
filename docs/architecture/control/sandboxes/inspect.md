@@ -97,17 +97,22 @@ file window in any of them.
    ... then "/" (role root) when the record's backend is namespaces
 
  sandbox.files s1 <path>               files::sandbox_page
-   under <run folder>/tmp ? -- yes --> Scope::open: Base (the home's
-        | no                           descriptor), mount table, Rules::beneath
+   under the home ? -------- yes ----> Scope::open_as: Base (the run folder's
+     (<run folder>/tmp; namespaces:    tmp/), mount table, Rules::beneath
+      named /layerfs/home)
+        | no
         +-- host-process Sandbox ---------------------> InvalidInput
-        +-- namespaces Sandbox --> root::page
+        +-- namespaces, under <run folder>/exec/ -----> Scope::open of exec/:
+        |                                               output files, from disk
+        +-- namespaces Sandbox --> root_view::page
               the record's process runs ? ---- no ----> Unavailable
               confined::root_of(pid): /proc/<pid> opened once; through it
                 root, mountinfo, then stat (start time)
               not root, or may not read it -----------> Unsupported
               start time is not the record's ---------> Unavailable
               Scope::over: the root as "/", that namespace's mount table,
-                View::InRoot, system names, hard links owned in the run folder
+                View::InRoot, system names, hard links owned in
+                /layerfs/home (and a run folder there)
 
  machine.files m                       roots::machine
    the LayerFS folders that are there, by role (roots::folders), then "/"
@@ -136,15 +141,15 @@ file window in any of them.
 | | A Sandbox's home | A LayerFS folder of a machine | A machine's `/` | A Sandbox's root |
 | --- | --- | --- | --- | --- |
 | Call | `sandbox.files` | `machine.files` | `machine.files`, on a worker's side only | `sandbox.files`, a `namespaces` Sandbox, a path outside its home |
-| Base | `<run folder>/tmp` | the outermost of `roots::folders` that holds the path: `/layerfs/data`, `state`, `bundle`, `image`; in a home `store`, `sandbox`, the run root `machine/<host>/run`, `log` | `/` | the root of the Sandbox's init process (`/proc/<pid>/root`), shown as `/` |
+| Base | `<run folder>/tmp`, shown as `/layerfs/home` for a `namespaces` Sandbox | the outermost of `roots::folders` that holds the path: `/layerfs/data`, `state`, `bundle`, `image`; in a home `store`, `sandbox`, the run root `machine/<host>/run`, `log` | `/` | the root of the Sandbox's init process (`/proc/<pid>/root`), shown as `/` |
 | Mount table | this process's | this process's | this process's | the init's (`/proc/<pid>/mountinfo`) |
 | `View` | `Beneath` | `Beneath` | `InRoot` | `InRoot` |
 | Links | none followed | none followed | on the way: resolved inside the base; at the end: never | as a machine's `/` |
-| Mounts | none entered | none entered | entered when the type is one of `files::CROSSED` and the mount is not in a system folder, a LayerFS folder, a path LayerFS keeps, or a mount that is not entered itself | the same rule: the private `/tmp`, `/.layerfs/runtime`, the run folder and a bound Store's folder are entered, a Workspace's FUSE mount is not |
+| Mounts | none entered | none entered | entered when the type is one of `files::CROSSED` and the mount is not in a system folder, a LayerFS folder, a path LayerFS keeps, or a mount that is not entered itself | the same rule: the private `/tmp`, `/layerfs/home` and `/layerfs/tools` are entered; `/layerfs/daemon` (kept, and covered in this view) and a Workspace's FUSE mount are not |
 | `system` | — | — | `proc`, `sys`, `dev`, `run` of the base: never `stat`ed | `proc`, `sys`, `dev` |
 | World rule (`Rules::world`) | — | — | a file must be `o+r`, a folder `o+rx`, and so must every folder above it; else `unreadable` | — (the Sandbox's files are its own) |
-| LayerFS folders (`Rules::roles`) | — | listed with their `role` | listed with their `role`, never entered (`Rules::apart`) | — (the run folder and a Store's folder are at their own paths, judged by `roots::kept`) |
-| Hard links | a regular file with several names must be the command uid's | any | any | the command uid's in the run folder (`Scope::owning`); any elsewhere: an image's files keep their links |
+| LayerFS folders (`Rules::roles`) | — | listed with their `role` | listed with their `role`, never entered (`Rules::apart`) | — (`/layerfs/daemon`, the run folder and a bound Store in it, is kept by `roots::kept`) |
+| Hard links | a regular file with several names must be the command uid's | any | any | the command uid's in `/layerfs/home` and in a run folder in the root (`Scope::owning`); any elsewhere: an image's files keep their links |
 | Needs | the run folder | the folder | — | the Sandbox running, and a reader that is root |
 
 A machine's LayerFS folders are the ones `roots::folders` names from the
@@ -166,8 +171,8 @@ request carried (`workspaces: [{ id, path }]`, which the home sends for
 Sandboxes whose daemon it reaches directly, as it keeps their records).
 
 **Where an open ended.** A view that resolves links can end where the
-names of its path do not say: a command can make `/tmp/k` a link to its run
-folder's `config/`. So in an `InRoot` view every open (`Scope::opened`, of a
+names of its path do not say: a command can make `/tmp/k` a link to
+`/layerfs/daemon/config`. So in an `InRoot` view every open (`Scope::opened`, of a
 path and of each folder a walk enters) asks the kernel where the descriptor
 is (`Opened::path`: its `/proc/self/fd` link, which for a root of another
 mount namespace is the path inside that root), and when that is not the
@@ -202,6 +207,15 @@ the same binding. The reader must be root, as the start of a namespaces
 Sandbox is; on a `linux-host` home that is not, and where the kernel
 refuses the read of the init's root, the view is `Unsupported` with the
 reason. The roots answer offers `/` from the record alone.
+
+The root read is the commands' view
+([What its root shows](backends.md#what-its-root-shows)): `/layerfs/daemon`
+is covered there, and `roots::kept` keeps it all the same. A `namespaces`
+Sandbox's home is in that view as `/layerfs/home`, and is read from the run
+folder's `tmp/` instead, so it stays readable when the Sandbox stopped. Its
+commands' output files (`<run folder>/exec/`, which a result's
+`stdout_file` and `stderr_file` name) are not in its root and are read from
+the run folder too.
 
 ### A folder page
 
@@ -249,7 +263,7 @@ of the path and of each folder above it, a listing of each entry.
 
 | Kept | Paths | Shown as |
 | --- | --- | --- |
-| `Restricted` | `store.sqlite*` anywhere (a Store's database and its companions). In a run folder (`machine/<any folder>/run/<name>/`, not only the side's own run root): `config/` (the daemon's private key) and `overlay/` (the Workspaces' databases). Elsewhere under the side's root: `control.json`, `worker.json`, `lock`, `*.lock`, a Store's `open/` (leases). Beside a worker's root: `state/secret` | `restricted`: name, `size`, never entered or read |
+| `Restricted` | `store.sqlite*` anywhere (a Store's database and its companions). A `namespaces` Sandbox's `/layerfs/daemon` and everything in it. In a run folder (`machine/<any folder>/run/<name>/`, not only the side's own run root): `config/` (the daemon's private key), `overlay/` (the Workspaces' databases) and `rootfs/` (a `namespaces` root's writable layer). Elsewhere under the side's root: `control.json`, `worker.json`, `lock`, `*.lock`, a Store's `open/` (leases). Beside a worker's root: `state/secret` | `restricted`: name, `size`, never entered or read |
 | `Log` | a run folder's `daemon.log`; `log/worker.log` and `worker.1.log` | a `file` with `role: "log"`; read by `machine.log` and `sandbox.log` only |
 | `Workspace` | what is under a run folder's `workspaces/` | `mount`, never `stat`ed |
 | `Open` | everything else; a run folder's `tmp/` is its commands' own, so a `Cargo.lock` there is a file | by its `stat` |

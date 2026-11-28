@@ -287,8 +287,20 @@ impl Sandbox {
         }
     }
 
-    /// Where its commands keep scratch files: the Sandbox's own directory,
-    /// deleted with it.
+    /// Its commands' `HOME`, as a command names it: a process Sandbox's
+    /// [`Self::scratch_directory`], a namespaces one's
+    /// [`crate::SANDBOX_HOME`], which is that directory in its root.
+    pub fn home_directory(&self) -> String {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(_) => self.scratch_directory(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(_) => crate::SANDBOX_HOME.to_owned(),
+        }
+    }
+
+    /// Where its commands keep scratch files, as this host names it: the
+    /// Sandbox's own directory, deleted with it.
     pub fn scratch_directory(&self) -> String {
         match self {
             #[cfg(target_os = "macos")]

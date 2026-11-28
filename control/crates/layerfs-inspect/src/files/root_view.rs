@@ -14,15 +14,15 @@
 //! of a Sandbox: links resolve inside the root, the last name is never
 //! followed, `/proc`, `/sys` and `/dev` are `system`, a mount is entered
 //! only when its type is a local disk's or memory's (so the private `/tmp`
-//! and `/.layerfs/runtime` are ordinary folders, and no Workspace mount is
+//! and `/layerfs/tools` are ordinary folders, and no Workspace mount is
 //! entered), and what was opened must be in such a mount by its mount id.
-//! There is no world-readable rule: the Sandbox's files are its own. Its
-//! run folder and a bound Store's folder are in the root at their own
-//! paths, where `roots::kept` restricts what it does everywhere, and where
-//! the kernel says an open ended is judged too, so a link a command made
-//! does not rename them. A file with several names is read unless it is in
-//! the run folder and not the command user's: an image's own files keep
-//! their links.
+//! There is no world-readable rule: the Sandbox's files are its own. The
+//! root read is the commands' view, where `/layerfs/daemon` is covered;
+//! `roots::kept` restricts it and what it holds as well, and a bound Store's
+//! database wherever it is, and where the kernel says an open ended is
+//! judged too, so a link a command made does not rename them. A file with
+//! several names is read unless it is in the commands' home or the run
+//! folder and not the command user's: an image's own files keep their links.
 use super::roots;
 use super::walk::{answer, refusal, FilesRequest, Rules, Scope, CALL};
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -30,6 +30,7 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::backend::confined::{self, Refused, View};
 use layerfs_sandbox::record::DaemonRecord;
 use layerfs_sandbox::status::stats as process;
+use layerfs_sandbox::SANDBOX_HOME;
 use std::path::Path;
 
 /// The entries of a Sandbox's root that are the kernel's own.
@@ -38,7 +39,7 @@ const SYSTEM: [&str; 3] = ["proc", "sys", "dev"];
 /// A Sandbox with a root of its own, on the side that runs it.
 pub(super) struct Sandbox<'a> {
     pub(super) name: &'a str,
-    /// Its run folder, which is in its root at this same path.
+    /// Its run folder, on disk.
     pub(super) run: &'a Path,
     pub(super) daemon: &'a DaemonRecord,
 }
@@ -58,8 +59,8 @@ pub(super) fn page(
         refused(
             "Unavailable",
             format!(
-                "{CALL}: Sandbox {name}'s root is not there: {why}. Its home is still read: {}",
-                sandbox.run.join(roots::HOME).display()
+                "{CALL}: Sandbox {name}'s root is not there: {why}. Its home is still read: \
+                 {SANDBOX_HOME}"
             ),
         )
     };
@@ -98,7 +99,8 @@ pub(super) fn page(
         owner,
         rules,
     )
-    .owning(sandbox.run)
+    // the run folder is in the root of a Sandbox an older build started
+    .owning(&[sandbox.run, Path::new(SANDBOX_HOME)])
     .with_workspaces(sent);
     let relative = path.strip_prefix(slash).unwrap_or(Path::new(""));
     answer(&scope, relative, request, spent)

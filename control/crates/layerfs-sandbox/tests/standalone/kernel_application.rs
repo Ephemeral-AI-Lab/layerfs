@@ -48,7 +48,12 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         private_key: support::SERVER_PRIVATE,
         control_peer: duplex::public_key(&support::CLIENT_PRIVATE).unwrap(),
         route: KernelRoute::Fuse,
-        overlay: f.directory.join("overlay.sqlite").to_str().unwrap().into(),
+        overlay: f
+            .directory
+            .join("overlay/overlay.sqlite")
+            .to_str()
+            .unwrap()
+            .into(),
         mounts: f.directory.join("mounts").to_str().unwrap().into(),
         command_uid: 65534,
         command_gid: 65534,

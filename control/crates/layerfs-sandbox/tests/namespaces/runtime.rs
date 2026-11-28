@@ -18,7 +18,7 @@ fn the_command_runs_the_program_through_the_bundled_loader() {
         [
             OsStr::new("--inhibit-cache"),
             OsStr::new("--library-path"),
-            OsStr::new("/.layerfs/runtime/lib"),
+            OsStr::new("/layerfs/tools/lib"),
             OsStr::new("/bin/x"),
         ]
     );
@@ -41,14 +41,11 @@ fn the_runtime_bin_ends_the_search_path_once() {
     let runtime = Path::new(GUEST);
     assert_eq!(
         search_path(OsStr::new("/usr/bin:/bin"), runtime),
-        "/usr/bin:/bin:/.layerfs/runtime/bin"
+        "/usr/bin:/bin:/layerfs/tools/bin"
     );
     assert_eq!(
-        search_path(OsStr::new("/.layerfs/runtime/bin:/usr/bin"), runtime),
-        "/.layerfs/runtime/bin:/usr/bin"
+        search_path(OsStr::new("/layerfs/tools/bin:/usr/bin"), runtime),
+        "/layerfs/tools/bin:/usr/bin"
     );
-    assert_eq!(
-        search_path(OsStr::new(""), runtime),
-        "/.layerfs/runtime/bin"
-    );
+    assert_eq!(search_path(OsStr::new(""), runtime), "/layerfs/tools/bin");
 }

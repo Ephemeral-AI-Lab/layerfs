@@ -1,13 +1,18 @@
 //! Runtime startup: one launch, one authenticated connection and the Store's installation, the same for every backend.
 use super::{connection::Startup, SandboxApi, SandboxCause, SandboxPhase};
 use crate::internal::Control;
+use crate::spawn::TEMPLATE;
 use crate::{Bind, CommandIdentity, LaunchRequest, ProviderLaunchOptions, Runtime, Sandbox};
 use layerfs_protocol::daemon::DaemonStatus;
 use layerfs_protocol::{
     duplex::{public_key, ChannelWork},
     provision::{daemon_setup::DaemonSetup, install::ControlError, manifest::StoreManifest},
 };
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Runtime launch and private daemon authentication inputs.
 #[derive(Clone)]
@@ -16,6 +21,10 @@ pub struct ProviderCreate {
     pub launch: LaunchRequest,
     /// Explicit Normal daemon topology and Store selection.
     pub setup: DaemonSetup,
+    /// A namespaces launch's sqlite Store file on this host: its directory
+    /// is bound at [`crate::SANDBOX_STORE`], where the setup's locator names
+    /// the file. None for a process launch and for a PostgreSQL Store.
+    pub store_file: Option<PathBuf>,
     /// Controller secret; never printed or sent in argv/environment.
     pub controller_private: [u8; 32],
     /// Expected daemon public identity.
@@ -26,6 +35,7 @@ impl fmt::Debug for ProviderCreate {
         f.debug_struct("ProviderCreate")
             .field("launch", &self.launch)
             .field("setup", &self.setup)
+            .field("store_file", &self.store_file)
             .field("daemon_peer", &self.daemon_peer)
             .finish_non_exhaustive()
     }
@@ -119,16 +129,7 @@ impl SandboxApi {
                 .local_directory(&request.launch.name)
                 .map_err(|cause| SandboxCause::Runtime(crate::WireFailure::local(cause)))?
             {
-                if std::path::Path::new(&request.setup.overlay)
-                    != directory.join("overlay/overlay.sqlite")
-                    || !own_mounts(&request.setup.mounts, &directory, &request.launch.options)
-                    || matches!(
-                        &request.setup.store,
-                        layerfs_protocol::DaemonStore::Sqlite { locator, .. }
-                            if std::path::Path::new(locator).starts_with(&directory)
-                    )
-                    || request.setup.listen != "127.0.0.1:0"
-                {
+                if !owns(&request, &directory) {
                     return Err(SandboxCause::Setup(ControlError(
                         "provider local resource ownership",
                     )));
@@ -159,7 +160,7 @@ impl SandboxApi {
                     "provider topology/identity",
                 )));
             }
-            let binds = binds(&launch, &request.setup.store)?;
+            let binds = binds(&request)?;
             launched = Some(match self.runtime.launch_with_binds(launch, binds) {
                 Ok(owner) => Box::new(owner),
                 Err(mut failure) => {
@@ -228,16 +229,7 @@ impl SandboxApi {
                 .local_directory(&request.launch.name)
                 .map_err(|cause| SandboxCause::Runtime(crate::WireFailure::local(cause)))?
             {
-                if std::path::Path::new(&request.setup.overlay)
-                    != directory.join("overlay/overlay.sqlite")
-                    || !own_mounts(&request.setup.mounts, &directory, &request.launch.options)
-                    || matches!(
-                        &request.setup.store,
-                        layerfs_protocol::DaemonStore::Sqlite { locator, .. }
-                            if std::path::Path::new(locator).starts_with(&directory)
-                    )
-                    || request.setup.listen != "127.0.0.1:0"
-                {
+                if !owns(&request, &directory) {
                     return Err(SandboxCause::Setup(ControlError(
                         "provider local resource ownership",
                     )));
@@ -281,7 +273,7 @@ impl SandboxApi {
                     )));
                 }
             }
-            let binds = binds(&launch, &request.setup.store)?;
+            let binds = binds(&request)?;
             launched = Some(match self.runtime.launch_with_binds(launch, binds) {
                 Ok(owner) => Box::new(owner),
                 Err(mut failure) => {
@@ -352,40 +344,67 @@ impl SandboxApi {
 }
 
 /// The binds a namespaces daemon's private root takes (#535 §6.3): its
-/// sqlite Store file's directory, or none for a PostgreSQL Store, whose
-/// daemon dials the server. Other backends take none.
-fn binds(
-    launch: &LaunchRequest,
-    store: &layerfs_protocol::DaemonStore,
-) -> Result<Vec<Bind>, SandboxCause> {
-    match (&launch.options, store) {
+/// sqlite Store file's directory, where the setup's locator names the file,
+/// or none for a PostgreSQL Store, whose daemon dials the server. Other
+/// backends take none.
+fn binds(request: &ProviderCreate) -> Result<Vec<Bind>, SandboxCause> {
+    match (&request.launch.options, &request.setup.store) {
         (
             ProviderLaunchOptions::Namespaces { .. },
             layerfs_protocol::DaemonStore::Sqlite { locator, .. },
-        ) => Bind::store(std::path::Path::new(locator))
-            .map(|bind| vec![bind])
-            .map_err(|cause| SandboxCause::Runtime(crate::WireFailure::local(cause))),
+        ) => {
+            let file = request.store_file.as_deref();
+            let ownership = SandboxCause::Setup(ControlError("provider local resource ownership"));
+            let Some(file) = file else {
+                return Err(ownership);
+            };
+            let bind = Bind::store(file)
+                .map_err(|cause| SandboxCause::Runtime(crate::WireFailure::local(cause)))?;
+            let named = file.file_name().map(|name| bind.guest.join(name));
+            if named.as_deref() != Some(Path::new(locator)) {
+                return Err(ownership);
+            }
+            Ok(vec![bind])
+        }
         _ => Ok(Vec::new()),
     }
+}
+
+/// Whether a launch's overlay, mounts, Store and address are its own. A
+/// process launch names them in `directory`; a namespaces one names its
+/// overlay as its root shows `directory` ([`crate::SANDBOX_DAEMON`]). The
+/// Store file this host opens is never inside `directory`.
+fn owns(request: &ProviderCreate, directory: &Path) -> bool {
+    let options = &request.launch.options;
+    let (own, store) = match (options, &request.setup.store) {
+        (ProviderLaunchOptions::Namespaces { .. }, _) => (
+            Path::new(crate::SANDBOX_DAEMON),
+            request.store_file.as_deref(),
+        ),
+        (_, layerfs_protocol::DaemonStore::Sqlite { locator, .. }) => {
+            (directory, Some(Path::new(locator)))
+        }
+        _ => (directory, None),
+    };
+    Path::new(&request.setup.overlay) == own.join(TEMPLATE)
+        && own_mounts(&request.setup.mounts, directory, options)
+        && !store.is_some_and(|store| store.starts_with(directory))
+        && request.setup.listen == "127.0.0.1:0"
 }
 
 /// Whether a launch's mount home `mounts` is its own (#846): the
 /// `mount_home` its process launch names, else its directory's
 /// `workspaces`; a namespaces launch's is [`crate::SANDBOX_MOUNTS`] in the
 /// Sandbox's own root.
-fn own_mounts(
-    mounts: &str,
-    directory: &std::path::Path,
-    options: &crate::ProviderLaunchOptions,
-) -> bool {
-    let mounts = std::path::Path::new(mounts);
+fn own_mounts(mounts: &str, directory: &Path, options: &crate::ProviderLaunchOptions) -> bool {
+    let mounts = Path::new(mounts);
     match options {
         crate::ProviderLaunchOptions::Local { mount_home, .. } => match mount_home {
             Some(home) => mounts == home,
             None => mounts == directory.join("workspaces"),
         },
         crate::ProviderLaunchOptions::Namespaces { .. } => {
-            mounts == std::path::Path::new(crate::SANDBOX_MOUNTS)
+            mounts == Path::new(crate::SANDBOX_MOUNTS)
         }
     }
 }

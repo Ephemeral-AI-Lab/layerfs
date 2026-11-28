@@ -73,7 +73,7 @@ fn machine_in(parent: &Path, tag: &str) -> Machine {
     // a worker's root: its run root is the guest's (#819 R)
     disk::guest::serve_root(&data);
     let run = paths::run_root(&data).join("layerfs-0a1b2c3d-s1");
-    for folder in ["tmp", "workspaces", "config", "overlay"] {
+    for folder in ["tmp", "workspaces", "config", "overlay", "rootfs/upper"] {
         std::fs::create_dir_all(run.join(folder)).unwrap();
     }
     for folder in ["store/shop/open", "incoming", "log"] {
@@ -90,6 +90,7 @@ fn machine_in(parent: &Path, tag: &str) -> Machine {
     write(run.join("daemon.log"), "listening\n", 0o600);
     write(run.join("config/daemon.setup"), "private key", 0o600);
     write(run.join("overlay/1.sqlite"), "overlay", 0o644);
+    write(run.join("rootfs/upper/written"), "a layer", 0o644);
     write(run.join("tmp/notes.txt"), "by a command\n", 0o644);
     write(data.join("store/shop/store.sqlite"), "db", 0o644);
     write(data.join("store/shop/store.sqlite-wal"), "wal", 0o644);
@@ -396,6 +397,7 @@ fn a_layerfs_folder_is_read_beneath_itself_and_keeps_what_layerfs_keeps() {
             "config restricted",
             "daemon.log file log",
             "overlay restricted",
+            "rootfs restricted",
             "tmp folder",
             "tmp/notes.txt file",
             "workspaces folder",
@@ -444,6 +446,10 @@ fn a_layerfs_folder_is_read_beneath_itself_and_keeps_what_layerfs_keeps() {
     );
     invalid(
         at(data, &fx.run.join("overlay/1.sqlite"), &[]),
+        "is in a folder that is listed, not read",
+    );
+    invalid(
+        at(data, &fx.run.join("rootfs/upper/written"), &[]),
         "is in a folder that is listed, not read",
     );
     invalid(at(data, &fx.run.join("daemon.log"), &[]), "is a log");
@@ -507,12 +513,13 @@ fn a_leftover_run_folder_under_another_machine_folder_keeps_its_secrets() {
     let data = &fx.data;
     for build in ["native", "linux-guest"] {
         let old = data.join(format!("machine/{build}/run/layerfs-0a1b2c3d-old"));
-        for folder in ["tmp", "workspaces/1", "config", "overlay"] {
+        for folder in ["tmp", "workspaces/1", "config", "overlay", "rootfs/upper"] {
             std::fs::create_dir_all(old.join(folder)).unwrap();
         }
         std::fs::write(old.join("daemon.log"), "listening\n").unwrap();
         std::fs::write(old.join("config/daemon.setup"), "private key").unwrap();
         std::fs::write(old.join("overlay/1.sqlite"), "overlay").unwrap();
+        std::fs::write(old.join("rootfs/upper/written"), "a layer").unwrap();
         std::fs::write(old.join("tmp/notes.txt"), "by a command\n").unwrap();
         let listed = at(data, &old, &[]).unwrap();
         assert_eq!(
@@ -521,11 +528,16 @@ fn a_leftover_run_folder_under_another_machine_folder_keeps_its_secrets() {
                 "config restricted",
                 "daemon.log file log",
                 "overlay restricted",
+                "rootfs restricted",
                 "tmp folder",
                 "workspaces folder"
             ]
         );
-        for secret in ["config/daemon.setup", "overlay/1.sqlite"] {
+        for secret in [
+            "config/daemon.setup",
+            "overlay/1.sqlite",
+            "rootfs/upper/written",
+        ] {
             let (code, message) = refused(at(data, &old.join(secret), &[]));
             assert_eq!(code, "InvalidInput", "{secret}: {message}");
             assert!(!message.contains("private key") && !message.contains("overlay\n"));

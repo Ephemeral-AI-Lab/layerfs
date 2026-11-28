@@ -66,7 +66,7 @@ fn connect(address: SocketAddr) -> duplex::Connection {
 }
 fn start(f: &support::Fixture, stderr: File) -> (Process, SocketAddr, Control) {
     let deployment = Deployment {
-        overlay: f.directory.join("overlay.sqlite"),
+        overlay: f.directory.join("overlay/overlay.sqlite"),
         mounts: f.directory.join("mounts"),
         serial_low_water: 0,
         existing_store: None,
@@ -203,7 +203,7 @@ fn resource_and_output_failure_preserve_original_status_reply() {
             f.project.branch.branch.id,
         )
         .unwrap();
-    let backing = f.directory.join("overlay.sqlite");
+    let backing = f.directory.join("overlay/overlay.sqlite");
     fs::rename(&backing, f.directory.join("original-overlay.sqlite")).unwrap();
     fs::write(&backing, b"external physical identity change").unwrap();
     let original = observed_status(&mut control, [17; 32], bound.token);
@@ -405,7 +405,7 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
 fn startup_refuses_a_serial_low_water_at_or_above_the_refill_window() {
     support::shared_control();
     let f = support::Fixture::new("observed-low-water-refused", None);
-    let overlay = f.directory.join("overlay.sqlite");
+    let overlay = f.directory.join("overlay/overlay.sqlite");
     for refused in [
         layerfs_vfs::SERIAL_REFILL,
         layerfs_vfs::SERIAL_REFILL + 1,

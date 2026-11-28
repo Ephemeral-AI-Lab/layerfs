@@ -401,14 +401,19 @@ is checked for its range and not used. `depth` is 1 to 32; `byte_length` is
 | `role` | Entry | From |
 | --- | --- | --- |
 | `workspace` | one per mounted Workspace: `type: "dir"`, `not_read: "mount"`, `path` its mount (`/layerfs/workspaces/<name>` in a Sandbox with a root of its own; the home's `sandbox/<sandbox>/workspaces/<name>` on `macos-host`, #846), `workspace` its handle. Ordered by path, shorter first | the Workspace records on the side that keeps them. The mount is never `stat`ed or opened: a stopped daemon cannot hang the answer |
-| `home` | `type: "dir"`, `path` `<run folder>/tmp`: `HOME` for the Sandbox's commands | the run folder |
+| `home` | `type: "dir"`, `path` `HOME` for the Sandbox's commands: `/layerfs/home` in a Sandbox with a root of its own, else `<run folder>/tmp`. It is the run folder's `tmp/` either way | the run folder |
 | `log` | `type: "file"`, `path` `<run folder>/daemon.log`, with its `size`. It is read with [`sandbox log`](#sandboxlog), not with this call | the run folder |
 | `root` | `type: "dir"`, `path` `/`: what the Sandbox's commands see as `/`. Only for a Sandbox with a root of its own (the `namespaces` backend: `linux-host`, docker, Lima, Apple Container) | the Sandbox's record: nothing of the root is opened for this answer, so a stopped Sandbox lists it too |
 
 A host-process Sandbox (`macos-host`) has no `root` entry: its commands see
 the owner's computer, and a path outside its home is `InvalidInput`.
 
-**The root** (a path outside the home, when the roots offer `/`) is read
+**Output files.** A command's `stdout_file` or `stderr_file`
+(`<run folder>/exec/...`, a path of its machine, not of the Sandbox's root)
+is read from the run folder, as is its folder. The `log` root's path is
+refused as a log there too.
+
+**The root** (any other path outside the home, when the roots offer `/`) is read
 through the root of the Sandbox's init process, on the machine that runs it
 ([`files/root_view.rs`](../../../../control/crates/layerfs-inspect/src/files/root_view.rs)):
 
@@ -417,8 +422,8 @@ through the root of the Sandbox's init process, on the machine that runs it
 | Links | one on the way resolves inside the root (`/lib` of a merged-`/usr` image); the last name is never followed. Where the kernel's `fs.protected_symlinks` is on, a path right under a link a command made in a sticky shared folder (`/tmp`) is `InvalidInput` |
 | `system` | `/proc`, `/sys`, `/dev`: listed with `not_read: "system"`, never `stat`ed or entered |
 | Mounts | entered when the type is `ext4`, `xfs`, `btrfs`, `zfs`, `f2fs`, `overlay` or `tmpfs`; any other is `not_read: "mount"` with its `fs`. A Workspace mount is `not_read: "mount"` with `workspace`, and is never `stat`ed or entered |
-| `restricted` | the run folder's `config/` and `overlay/`, `store.sqlite*`, locks and leases are listed with `not_read: "restricted"` and never read; `daemon.log` is a `log`. A path that a link leads to one of them is refused too |
-| Hard links | read, but for a file in the run folder that the command user does not own |
+| `restricted` | `/layerfs/daemon` and all of it (the daemon's directory, which commands see empty), `store.sqlite*`, locks and leases are never read. A path that a link leads to one of them is refused too |
+| Hard links | read, but for a file in `/layerfs/home` that the command user does not own |
 
 **A folder** answers `items` in tree order: names in byte order, and a
 folder's own entries right after it, down `depth` levels; `next_cursor` is

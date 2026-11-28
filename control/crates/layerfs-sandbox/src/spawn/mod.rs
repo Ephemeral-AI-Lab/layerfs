@@ -20,6 +20,7 @@ pub use crate::backend::process::instance::create::LocalCreateFailure;
 pub(crate) use crate::backend::process::macos as os;
 #[cfg(target_os = "macos")]
 pub(crate) use daemon::LOG;
+pub(crate) use daemon::TEMPLATE;
 pub use daemon::{Local, LocalPaths, LocalPhase};
 
 /// The mount points at or under `directory` in this process's mount table,

@@ -138,14 +138,15 @@ mod linux {
         let mounts = Path::new(&setup.mounts);
         device()?;
         home(mounts)?;
-        // Beside the Overlay file, in the directory configuration checked
-        // private, so no command identity can reach another connection.
+        // In the daemon's own directory, which holds the Overlay's (in a
+        // Sandbox `/layerfs/daemon`, root's 0700), so no command identity
+        // can reach another connection.
         // Best effort: where the mount is refused (a user namespace refuses
         // it, though not FUSE mounts) the shared tree, unmounted there, binds
         // nothing and forced unmount is refused before any effect, as it was
         // before this mount existed. The refusal is written once to stderr.
-        let overlay = Path::new(&setup.overlay).parent();
-        let private = overlay.ok_or_else(|| invalid("Overlay parent"))?;
+        let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
+        let private = own.ok_or_else(|| invalid("Overlay parent"))?;
         let control = match layerfs_fuse::mount::control_root(&private.join("fusectl")) {
             Ok(control) => control,
             Err(cause) => {

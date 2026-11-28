@@ -45,7 +45,7 @@ pub struct Exec<'a> {
 /// One command to its end: exit code, stdout, stderr and its stop
 /// handle's form. A stream past the inline window spills to its file at
 /// `place`. Its home is the Sandbox's scratch directory, since the command
-/// identity has no account there; the caller's variables come after it,
+/// identity has no account there, named as the command sees it; the caller's variables come after it,
 /// so a `HOME` of theirs wins. While this thread's steps are timed, so are
 /// the runtime's (`layerfs_sandbox::trace`), and `command` is the
 /// whole run.
@@ -62,7 +62,7 @@ fn run(
     }
     let mut environment = vec![format!(
         "HOME={}",
-        layerfs_sandbox::backend::select::scratch(runtime)
+        layerfs_sandbox::backend::select::home(runtime)
     )];
     environment.extend(env.iter().cloned());
     let ran = layerfs_sandbox::backend::select::run(

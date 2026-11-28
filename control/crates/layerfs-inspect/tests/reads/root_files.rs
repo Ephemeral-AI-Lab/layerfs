@@ -81,7 +81,14 @@ fn fixture(tag: &str, runtime: &'static str, live: bool) -> Fixture {
     layerfs_home::disk::guest::serve_root(&data);
     let run = paths::run_root(&data).join("layerfs-0a1b2c3d-s1");
     assert!(run.starts_with(data.join("run")));
-    for folder in ["tmp", "workspaces/1", "config", "overlay"] {
+    for folder in [
+        "tmp",
+        "workspaces/1",
+        "config",
+        "overlay",
+        "rootfs/upper",
+        "exec/ws1",
+    ] {
         std::fs::create_dir_all(run.join(folder)).unwrap();
     }
     std::fs::create_dir_all(data.join("store/shop")).unwrap();
@@ -95,6 +102,8 @@ fn fixture(tag: &str, runtime: &'static str, live: bool) -> Fixture {
     std::fs::write(run.join("daemon.log"), "listening\n").unwrap();
     std::fs::write(run.join("config/daemon.setup"), "private key").unwrap();
     std::fs::write(run.join("overlay/1.sqlite"), "overlay").unwrap();
+    std::fs::write(run.join("rootfs/upper/written"), "a writable layer").unwrap();
+    std::fs::write(run.join("exec/ws1/x.stdout"), "all of it\n").unwrap();
     std::fs::write(run.join("tmp/notes.txt"), "by a command\n").unwrap();
     std::fs::write(data.join("store/shop/store.sqlite"), "db").unwrap();
     std::fs::write(data.join("store/shop/record.json"), "{}").unwrap();
@@ -218,11 +227,12 @@ fn the_roots_offer_the_root_of_a_namespaces_sandbox_only() {
     let fx = fixture("roots", "namespaces", false);
     let roots = read(&fx, &[]).unwrap();
     println!("sandbox.files roots: {}", json(&roots));
+    // its home is named as its root has it
     assert_eq!(
         shown(&roots, &fx.run),
         [
             "workspaces/1 mount workspace",
-            "tmp folder home",
+            "/layerfs/home folder home",
             "daemon.log file log",
             "/ folder root"
         ]
@@ -262,12 +272,29 @@ fn the_roots_offer_the_root_of_a_namespaces_sandbox_only() {
 #[test]
 fn a_stopped_sandbox_reads_its_home_and_answers_unavailable_for_its_root() {
     let fx = fixture("stopped", "namespaces", false);
-    let home = fx.run.join("tmp");
+    let home = PathBuf::from("/layerfs/home");
     let listed = at(&fx, &home, &[]).unwrap();
     assert_eq!(shown(&listed, &home), ["notes.txt file"]);
     let notes = at(&fx, &home.join("notes.txt"), &[]).unwrap();
     assert_eq!(notes.get_text("content"), Some("by a command\n"));
-    for path in [Path::new("/"), Path::new("/etc/passwd"), &fx.run] {
+    // its commands' output files are read from the run folder
+    let output = at(&fx, &fx.run.join("exec/ws1/x.stdout"), &[]).unwrap();
+    assert_eq!(output.get_text("content"), Some("all of it\n"));
+    // the log its roots list is refused as a log
+    refused(
+        at(&fx, &fx.run.join("daemon.log"), &[]),
+        "InvalidInput",
+        "is a log",
+    );
+    let held = [
+        Path::new("/"),
+        Path::new("/etc/passwd"),
+        &fx.run,
+        &fx.run.join("tmp/notes.txt"),
+        &fx.run.join("rootfs/upper/written"),
+        Path::new("/layerfs/daemon/config/daemon.setup"),
+    ];
+    for path in held {
         let refusal = at(&fx, path, &[]).unwrap_err();
         println!(
             "sandbox.files stopped: {}: {}",
@@ -275,7 +302,9 @@ fn a_stopped_sandbox_reads_its_home_and_answers_unavailable_for_its_root() {
         );
         assert_eq!(refusal.code, "Unavailable", "{}", refusal.message);
         assert!(refusal.message.contains("its daemon is not running"));
-        assert!(refusal.message.contains(home.to_str().unwrap()));
+        assert!(refusal
+            .message
+            .contains("Its home is still read: /layerfs/home"));
     }
     // options and the path's form are checked first, as in every view
     refused(
@@ -296,7 +325,7 @@ fn macos_has_no_root_view() {
         "Unsupported",
         "no Sandbox has a root of its own on macOS",
     );
-    let home = fx.run.join("tmp");
+    let home = PathBuf::from("/layerfs/home");
     assert_eq!(
         shown(&at(&fx, &home, &[]).unwrap(), &home),
         ["notes.txt file"]
@@ -373,7 +402,10 @@ fn a_sandbox_s_root_is_read_through_its_init_with_what_layerfs_keeps_restricted(
         [
             "config restricted",
             "daemon.log file log",
+            "exec folder",
+            "exec/ws1 folder",
             "overlay restricted",
+            "rootfs restricted",
             "tmp folder",
             "tmp/notes.txt file",
             "workspaces folder",
@@ -399,6 +431,16 @@ fn a_sandbox_s_root_is_read_through_its_init_with_what_layerfs_keeps_restricted(
         "InvalidInput",
         within,
     );
+    refused(
+        at(&fx, &fx.run.join("rootfs/upper/written"), &[]),
+        "InvalidInput",
+        within,
+    );
+    // the daemon's directory as the root names it, and all it holds
+    for path in ["config/daemon.setup", "rootfs/upper", "store/store.sqlite"] {
+        let path = Path::new("/layerfs/daemon").join(path);
+        refused(at(&fx, &path, &[]), "InvalidInput", within);
+    }
     refused(
         at(&fx, &fx.run.join("daemon.log"), &[]),
         "InvalidInput",
@@ -497,6 +539,11 @@ fn a_sandbox_s_root_is_read_through_its_init_with_what_layerfs_keeps_restricted(
         "InvalidInput",
         foreign,
     );
+    refused(
+        at(&fx, Path::new("/layerfs/home/again"), &[]),
+        "InvalidInput",
+        foreign,
+    );
 
     // a mount that is not entered, where this host has one at the top of `/`
     let crossed = ["ext4", "xfs", "btrfs", "zfs", "f2fs", "overlay", "tmpfs"];
@@ -558,7 +605,7 @@ fn a_sandbox_s_root_is_read_through_its_init_with_what_layerfs_keeps_restricted(
         "Unavailable",
         "its daemon is not running",
     );
-    let home = fx.run.join("tmp");
+    let home = PathBuf::from("/layerfs/home");
     let listed = at(&fx, &home, &[]).unwrap();
     assert_eq!(shown(&listed, &home), ["again file", "notes.txt file"]);
     let roots = read(&fx, &[]).unwrap();

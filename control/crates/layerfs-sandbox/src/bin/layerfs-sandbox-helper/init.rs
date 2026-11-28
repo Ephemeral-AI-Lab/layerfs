@@ -4,13 +4,14 @@
 //! namespace, so it builds the private root, starts the daemon and reaps.
 //! The inner stage and the daemon stay on the machine's network: the
 //! daemon's loopback listener, the worker's dial and its Store connection
-//! are unchanged. Only commands join the Sandbox's network (`exec`). Where
-//! the launcher wrote the Sandbox a resolver file (the spec's `resolver`),
-//! the daemon still resolves through the machine's own, and the outer stage
-//! also holds the commands' own mount view with the written one
-//! (`root::commands_view`): the inner stage, once its root is built and
-//! shared, says so on its standard input, a socket to the outer one, and
-//! starts the daemon only once the outer one answers that the view is made.
+//! are unchanged. Only commands join the Sandbox's network (`exec`). The
+//! outer stage also holds the commands' own mount view
+//! (`root::commands_view`): the daemon's directory covered, and, where the
+//! launcher wrote the Sandbox a resolver file (the spec's `resolver`), that
+//! file, while the daemon still resolves through the machine's own. The
+//! inner stage, once its root is built and shared, says so on its standard
+//! input, a socket to the outer one, and starts the daemon only once the
+//! outer one answers that the view is made.
 //! Neither stage retries anything: a failure ends the stage and is written
 //! to the Sandbox's daemon log, which the start's error keeps.
 use super::{netns, root};
@@ -62,17 +63,11 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
         .map_err(|error| format!("returning to the machine's network: {error}"))?;
     let mut command = Command::new(executable);
     command.arg("init-inner").arg("--spec").arg(spec_path);
-    // with a written resolver file, the two stages' gate: one socket pair,
-    // the inner stage's end as its standard input
-    let gate = match &spec.resolver {
-        Some(_) => {
-            let (ours, theirs) =
-                UnixStream::pair().map_err(|error| format!("the init stages' gate: {error}"))?;
-            command.stdin(Stdio::from(OwnedFd::from(theirs)));
-            Some(ours)
-        }
-        None => None,
-    };
+    // the two stages' gate: one socket pair, the inner stage's end as its
+    // standard input
+    let (gate, theirs) =
+        UnixStream::pair().map_err(|error| format!("the init stages' gate: {error}"))?;
+    command.stdin(Stdio::from(OwnedFd::from(theirs)));
     let spawned = command.spawn();
     // the command holds the inner stage's end of the gate: closed here, so
     // the inner stage's exit reads as an end
@@ -87,15 +82,13 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
         return Err(format!("holding the Sandbox's network: {error}"));
     }
     drop((machine, sandbox));
-    if let (Some(ours), Some(written)) = (gate, &spec.resolver) {
-        // and its commands' mount view: every command joins it through
-        // `/proc/<this pid>/ns/mnt`; a failure ends the Sandbox before its
-        // daemon starts, so no command ever runs without it
-        if let Err(error) = view(ours, written) {
-            let _ = inner.kill();
-            let _ = inner.wait();
-            return Err(error);
-        }
+    // and its commands' mount view: every command joins it through
+    // `/proc/<this pid>/ns/mnt`; a failure ends the Sandbox before its
+    // daemon starts, so no command ever runs without it
+    if let Err(error) = view(gate, spec.resolver.as_deref()) {
+        let _ = inner.kill();
+        let _ = inner.wait();
+        return Err(error);
     }
     let status = inner
         .wait()
@@ -110,10 +103,8 @@ pub(super) fn inner(spec_path: &Path) -> Result<i32, String> {
     let spec = read(spec_path)?;
     root::build(&spec)?;
     root::pivot(&spec.root)?;
-    if spec.resolver.is_some() {
-        root::share()?;
-        built()?;
-    }
+    root::share()?;
+    built()?;
     let daemon = daemon(&spec)?
         .current_dir("/")
         .stdin(Stdio::null())
@@ -140,10 +131,10 @@ pub(super) fn inner(spec_path: &Path) -> Result<i32, String> {
 
 /// The outer stage's half of the gate: once the inner stage says its root
 /// is built (end of file instead: it failed, and its own error is in the
-/// log), the commands' view with the `written` resolver file, then the
-/// answer that lets the inner stage start the daemon. Any other byte ends
+/// log), the commands' view with the `written` resolver file, if any, then
+/// the answer that lets the inner stage start the daemon. Any other byte ends
 /// the Sandbox, naming it in the log.
-fn view(mut gate: UnixStream, written: &Path) -> Result<(), String> {
+fn view(mut gate: UnixStream, written: Option<&Path>) -> Result<(), String> {
     let mut said = [0u8; 1];
     match gate.read(&mut said) {
         Ok(1) if said[0] == BUILT => {}

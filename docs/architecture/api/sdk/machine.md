@@ -467,7 +467,7 @@ and a path outside its LayerFS folders is `InvalidInput`.
 | Mounts | none is entered: `not_read: "mount"` | entered when its type is `ext4`, `xfs`, `btrfs`, `zfs`, `f2fs`, `overlay` or `tmpfs`; any other is `not_read: "mount"` with its `fs` |
 | What is opened | everything but what LayerFS keeps private | a file others may read (`o+r`) and a folder others may list and search (`o+rx`), under folders that are so too; the rest is `not_read: "unreadable"` |
 | `system` | — | `/proc`, `/sys`, `/dev`, `/run`: listed, never `stat`ed or entered |
-| `restricted` | `store.sqlite*`; a run folder's `config/` and `overlay/`; `control.json`, `worker.json`; `lock`, `*.lock`; a Store's `open/`; `/layerfs/state/secret` | `store.sqlite*` |
+| `restricted` | `store.sqlite*`; a run folder's `config/`, `overlay/` and `rootfs/`; `control.json`, `worker.json`; `lock`, `*.lock`; a Store's `open/`; `/layerfs/state/secret` | `store.sqlite*` |
 | Workspace mounts | an entry of a run folder's `workspaces/` is `not_read: "mount"` with `workspace` (its handle) | — |
 
 `worker.log`, `worker.1.log` and a run folder's `daemon.log` are listed as

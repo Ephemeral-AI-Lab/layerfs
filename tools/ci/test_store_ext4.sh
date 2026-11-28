@@ -112,8 +112,8 @@ if [ -z "$dir" ]; then
     "" \
     "  LAYERFS_TEST_TMPDIR=/mnt/ext4/layerfs-store-tests $0 --quick" \
     "" \
-    "Inside a Docker Sandbox the run directory is ext4 (\$HOME and" \
-    "/layerfs/data/run/<sandbox>); /tmp is tmpfs there."
+    "Inside a Docker Sandbox \$HOME (/layerfs/home) is ext4;" \
+    "/tmp is tmpfs there."
 fi
 
 case "$dir" in
@@ -177,8 +177,8 @@ refuse_filesystem() {
     "Point LAYERFS_TEST_TMPDIR at a supported directory, for example:" \
     "  LAYERFS_TEST_TMPDIR=/mnt/ext4/layerfs-store-tests $0 --quick" \
     "" \
-    "Inside a Docker Sandbox the run directory is ext4 (\$HOME and" \
-    "/layerfs/data/run/<sandbox>); /tmp is tmpfs there."
+    "Inside a Docker Sandbox \$HOME (/layerfs/home) is ext4;" \
+    "/tmp is tmpfs there."
 }
 
 check_supported() {

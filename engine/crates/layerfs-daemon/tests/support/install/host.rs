@@ -23,8 +23,8 @@ pub struct Fixture {
 }
 /// The kernel's shared FUSE control tree, mounted once in this namespace.
 /// An actual daemon binds abort controls from it; without it the daemon
-/// mounts its own beside its Overlay file, inside this fixture, where it
-/// outlives the daemon and blocks the fixture's removal. Needs root.
+/// mounts its own in the directory above its Overlay file's, here this
+/// fixture, where it outlives the daemon and blocks its removal. Needs root.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub fn shared_control() {

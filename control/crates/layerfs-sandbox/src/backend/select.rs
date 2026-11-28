@@ -228,9 +228,14 @@ pub fn namespaces_image(deploy: &Deploy) -> Result<(Image, PathBuf), SdkRefusal>
 
 /// Where its commands keep scratch files: the Sandbox's own `tmp`
 /// directory (deleted with it), so a Sandbox leaves nothing in this
-/// machine's `/tmp`.
+/// machine's `/tmp`. The path is this host's; [`home`] is the command's.
 pub fn scratch(runtime: &Sandbox) -> String {
     runtime.scratch_directory()
+}
+
+/// Its commands' `HOME`, as a command names it.
+pub fn home(runtime: &Sandbox) -> String {
+    runtime.home_directory()
 }
 
 /// One command to its end: exit code, stdout, stderr. A stream past the

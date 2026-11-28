@@ -301,10 +301,14 @@ fn a_backend_that_binds_carries_its_binds_through_the_helper_spec() {
             let encoded = spec.encode().unwrap();
             assert_eq!(HelperSpec::parse(&encoded).unwrap(), spec, "{backend:?}");
         }
-        // the store bind is the Store file's directory, read-write at its own path
+        // the store bind is the Store file's directory, read-write at the
+        // root's `/layerfs/daemon/store`
         let bind = store_bind();
         assert_eq!(bind.host, Path::new("/layerfs/data/stores/app"));
-        assert_eq!((bind.guest, bind.read_write), (bind.host, true));
+        assert_eq!(
+            (bind.guest, bind.read_write),
+            (PathBuf::from("/layerfs/daemon/store"), true)
+        );
     }
 }
 

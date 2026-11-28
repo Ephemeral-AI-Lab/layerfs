@@ -5,6 +5,11 @@
 //! directories it binds in (#535 §6.3: a sqlite Store's directory; none for
 //! a PostgreSQL Store).
 //!
+//! What the init stage mounts or opens before it pivots is a path of this
+//! host (`root`, `sandbox`, `cgroup`, the overlay's three, `runtime` and a
+//! bind's host side); what is used inside the root is a path there
+//! (`daemon`, `config`, `resolver` and a bind's guest side).
+//!
 //! A format, not a platform behaviour: it is compiled wherever the crate is and
 //! tested without root; only the helper that reads it is Linux only. It is
 //! not versioned: the launcher and the helper come from one bundle, and a
@@ -19,7 +24,7 @@
 //!
 //! An optional `runtime=` line names the Sandbox's copy of the bundle's
 //! runtime layer (R5, `layerfs_os::runtime`), which the init stage
-//! binds read-only at `/.layerfs/runtime` and starts the daemon through. A
+//! binds read-only at `/layerfs/tools` and starts the daemon through. A
 //! spec without it (one written before the runtime layer, or from a bundle
 //! that has none) still parses, and that Sandbox reopens unchanged.
 //!
@@ -81,6 +86,20 @@ impl SpecNetwork {
 /// and none is in the image or the Sandbox's writable layer.
 pub const SANDBOX_MOUNTS: &str = "/layerfs/workspaces";
 
+/// Where the init stage binds the Sandbox's directory in the Sandbox's own
+/// root: the daemon's program, setup, overlay databases, log and the root's
+/// writable layer, for root alone (the directory is 0700). Commands' view
+/// covers it with an empty folder.
+pub const SANDBOX_DAEMON: &str = "/layerfs/daemon";
+
+/// Commands' `HOME` in a namespaces Sandbox: its directory's `tmp`, one per
+/// Sandbox.
+pub const SANDBOX_HOME: &str = "/layerfs/home";
+
+/// Where a sqlite Store's directory is bound in a namespaces Sandbox's root,
+/// so its daemon names the Store file there.
+pub const SANDBOX_STORE: &str = "/layerfs/daemon/store";
+
 /// The launcher's name-resolution files, which the init stage binds
 /// read-only over the Sandbox root's own, so the Sandbox resolves names as
 /// the launcher does (Docker Desktop's `host.docker.internal`, a VM's hosts
@@ -98,8 +117,8 @@ pub struct HelperSpec {
     /// The private root the mount namespace pivots to; a tmpfs is mounted on
     /// it by the init stage. Sibling of `sandbox`, never inside it.
     pub root: PathBuf,
-    /// The Sandbox directory, bound at its own path inside the private root,
-    /// so the daemon's setup and overlay keep one naming.
+    /// The Sandbox directory, bound at [`SANDBOX_DAEMON`] inside the private
+    /// root; its `tmp` also at [`SANDBOX_HOME`].
     pub sandbox: PathBuf,
     /// The daemon executable inside the private root.
     pub daemon: PathBuf,
@@ -115,12 +134,12 @@ pub struct HelperSpec {
     pub upper: PathBuf,
     pub work: PathBuf,
     /// The host directories bound in, in order, after the Sandbox
-    /// directory: a sqlite Store's directory read-write at its own path
-    /// (SQLite's WAL and the writers' directory lock then see the same inode
-    /// as every other opener); none for a PostgreSQL Store.
+    /// directory: a sqlite Store's directory read-write at
+    /// [`SANDBOX_STORE`] (SQLite's WAL and the writers' directory lock still
+    /// see the same inode as every other opener); none for a PostgreSQL Store.
     pub binds: Vec<Bind>,
     /// The Sandbox's copy of the bundle's runtime layer, bound read-only,
-    /// nosuid and nodev at `/.layerfs/runtime`; the daemon then starts
+    /// nosuid and nodev at `/layerfs/tools`; the daemon then starts
     /// through its loader. `None` for a bundle without one, and for a spec
     /// written before it.
     pub runtime: Option<PathBuf>,

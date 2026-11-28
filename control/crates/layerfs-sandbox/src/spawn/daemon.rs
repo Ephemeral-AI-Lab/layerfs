@@ -12,6 +12,8 @@ use std::{
 /// A local Sandbox's daemon output file in its directory, stdout and
 /// stderr together.
 pub(crate) const LOG: &str = "daemon.log";
+/// A Sandbox daemon's overlay template in its directory.
+pub(crate) const TEMPLATE: &str = "overlay/template.sqlite";
 
 /// A local runtime root: one directory per Sandbox under it.
 #[derive(Clone, Debug)]
@@ -31,11 +33,13 @@ pub struct Local {
 /// Where one Sandbox keeps its parts, all under its directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalPaths {
-    /// The Sandbox directory, `<root>/<name>`, 0755.
+    /// The Sandbox directory, `<root>/<name>`: 0755, and 0700 for a
+    /// namespaces Sandbox, whose root shows it as `/layerfs/daemon`.
     pub directory: PathBuf,
     /// Its daemon setup, `config/daemon.setup`, 0600 in a 0700 directory.
     pub config: PathBuf,
-    /// Its daemon overlay template, `overlay/overlay.sqlite`, in a 0700 directory.
+    /// Its daemon overlay template, `overlay/template.sqlite`, in a 0700
+    /// directory.
     pub overlay: PathBuf,
     /// Its `workspaces`: a process daemon's link to its mount home (#846:
     /// the home's `sandbox/<name>/workspaces`, made by the daemon). A
@@ -160,7 +164,7 @@ impl Local {
         let directory = self.root.join(name);
         Ok(LocalPaths {
             config: directory.join("config").join("daemon.setup"),
-            overlay: directory.join("overlay").join("overlay.sqlite"),
+            overlay: directory.join(TEMPLATE),
             mounts: directory.join("workspaces"),
             log: directory.join(LOG),
             tmp: directory.join("tmp"),

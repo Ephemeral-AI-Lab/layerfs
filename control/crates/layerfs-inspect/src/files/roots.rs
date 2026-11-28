@@ -20,13 +20,17 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::backend::confined::{Base, Kind, View};
 use layerfs_sandbox::deploy::Side;
 use layerfs_sandbox::record::{DaemonRecord, SandboxRecord};
+use layerfs_sandbox::{SANDBOX_DAEMON, SANDBOX_HOME};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-/// The commands' `HOME` in a run folder (the backends' `tmp`).
+/// The commands' `HOME` in a run folder (the backends' `tmp`); a
+/// namespaces Sandbox's root has it at `SANDBOX_HOME`.
 pub(super) const HOME: &str = "tmp";
+/// The folder of a run folder that holds its commands' output files.
+pub(super) const OUTPUTS: &str = "exec";
 /// The daemon's log in a run folder.
-const LOG: &str = "daemon.log";
+pub(super) const LOG: &str = "daemon.log";
 /// The folder of a run folder that holds its Workspace mounts.
 const WORKSPACES: &str = "workspaces";
 /// The uid a Sandbox's commands run as when its record names none.
@@ -57,11 +61,14 @@ pub(super) enum Kept {
 ///
 /// - A Store's database and its companions, `store.sqlite*`, wherever
 ///   they are.
+/// - A namespaces Sandbox's `/layerfs/daemon` and everything in it: its
+///   run folder as its root names it.
 /// - In a run folder (`run/<name>/` of a worker's root, or
 ///   `machine/<folder>/run/<name>/` whatever the machine folder is named:
 ///   the side's own run root, or one another build left): `config/` (the
-///   daemon's private key and Store) and `overlay/` (the
-///   Workspaces' databases) are restricted, `daemon.log` is a log, and
+///   daemon's private key and Store), `overlay/` (the
+///   Workspaces' databases) and `rootfs/` (the writable layer of a
+///   namespaces root) are restricted, `daemon.log` is a log, and
 ///   what is under `workspaces/` is a Workspace mount. Its `tmp/` is the
 ///   commands' home: theirs, open.
 /// - What is under a Sandbox's `sandbox/<name>/workspaces/` is a Workspace
@@ -82,7 +89,7 @@ pub(super) fn kept(root: &Path, path: &Path) -> Kept {
         .collect();
     let starts =
         |name: &OsStr, prefix: &str| name.as_encoded_bytes().starts_with(prefix.as_bytes());
-    if names.iter().any(|name| starts(name, "store.sqlite")) {
+    if names.iter().any(|name| starts(name, "store.sqlite")) || path.starts_with(SANDBOX_DAEMON) {
         return Kept::Restricted;
     }
     if inside.is_none() {
@@ -105,7 +112,7 @@ pub(super) fn kept(root: &Path, path: &Path) -> Kept {
     };
     if let Some(at) = folder.filter(|at| names.len() > at + 1) {
         return match names[at + 1].to_str() {
-            Some("config" | "overlay") => Kept::Restricted,
+            Some("config" | "overlay" | "rootfs") => Kept::Restricted,
             Some(LOG) if names.len() == at + 2 => Kept::Log,
             Some(WORKSPACES) if names.len() > at + 2 => Kept::Workspace,
             // the image cache's own locks, beside its unpacked images
@@ -273,7 +280,8 @@ fn page_of(entries: Vec<SdkValue>) -> SdkValue {
 /// `workspace` per Workspace record (those `sent` with the request, else
 /// this side's own), then `home` and `log` when the run folder has them,
 /// then, for a Sandbox with a root of its own (`rooted`: a namespaces
-/// Sandbox), `/` with role `root`. That entry is from the record alone:
+/// Sandbox, whose `home` is named as that root has it), `/` with role
+/// `root`. That entry is from the record alone:
 /// nothing of the root is opened, so a stopped Sandbox lists it too, and a
 /// read of it then says why it cannot be read. The answer is a folder page
 /// that is never continued.
@@ -333,7 +341,10 @@ pub(super) fn sandbox(
             continue;
         };
         if stat.kind == kind {
-            let path = run.join(name);
+            let path = match name {
+                HOME if rooted => PathBuf::from(SANDBOX_HOME),
+                _ => run.join(name),
+            };
             let mut root = entry(&path.to_string_lossy(), 1, shown, Some(&stat));
             root.push(("role".to_owned(), SdkValue::text(role)));
             entries.push(SdkValue::Map(root));

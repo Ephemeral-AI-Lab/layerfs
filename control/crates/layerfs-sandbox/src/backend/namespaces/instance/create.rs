@@ -18,7 +18,7 @@ use crate::network::{self, pool::Ipv4Net, resolver::Resolver};
 use crate::spawn::listener;
 use crate::spawn::{search_path::search_path, Local, LocalPhase};
 use crate::{Bind, CommandIdentity, Image, RuntimeError};
-use crate::{HelperSpec, SpecNetwork};
+use crate::{HelperSpec, SpecNetwork, SANDBOX_DAEMON};
 use layerfs_os::process::LocalProcess;
 use nix::fcntl::OFlag;
 use std::{
@@ -97,7 +97,7 @@ pub(crate) fn create(
     let cgroup = cgroup::path(&id);
     // one create of the directory: a name another start holds fails here
     fs::DirBuilder::new()
-        .mode(0o755)
+        .mode(0o700)
         .create(&paths.local.directory)
         .map_err(|error| fail(LocalPhase::Create, None, error.into()))?;
     let mut sandbox = Sandbox::unstarted(
@@ -289,8 +289,9 @@ fn check_environment(environment: &[(String, String)]) -> Result<(), RuntimeErro
 /// A bind's host directory (a sqlite Store's, bound into every Sandbox of
 /// it) must not hold the runtime root, which would expose every Sandbox's
 /// directory to all of them, and must be a real directory that is not the
-/// filesystem root. Its guest path must not be `/` or hold the Sandbox's
-/// own directory, which the private root binds first.
+/// filesystem root. Its guest path must not be `/` or hold
+/// [`SANDBOX_DAEMON`], where the private root binds the Sandbox's own
+/// directory first.
 fn check_bind(paths: &Paths, bind: &Bind) -> Result<(), RuntimeError> {
     let plain = |path: &Path| {
         path.is_absolute()
@@ -309,7 +310,7 @@ fn check_bind(paths: &Paths, bind: &Bind) -> Result<(), RuntimeError> {
         || root.starts_with(&bind.host)
         || paths.local.directory.starts_with(&bind.host)
         || paths.root.starts_with(&bind.host)
-        || paths.local.directory.starts_with(&bind.guest)
+        || Path::new(SANDBOX_DAEMON).starts_with(&bind.guest)
     {
         return Err(RuntimeError::Protocol(
             "namespaces bind directory (must not hold the runtime root)",
@@ -329,7 +330,8 @@ fn prepare(
     (id, plan): (&crate::ContainerId, &NetworkPlan),
     image: &ImageRoot,
 ) -> Result<File, RuntimeError> {
-    fs::set_permissions(&paths.local.directory, Permissions::from_mode(0o755))?;
+    // root alone: this directory is what the root shows as `/layerfs/daemon`
+    fs::set_permissions(&paths.local.directory, Permissions::from_mode(0o700))?;
     let private = |path: &Path| {
         OpenOptions::new()
             .write(true)
@@ -352,7 +354,11 @@ fn prepare(
     fs::DirBuilder::new().mode(0o700).create(&paths.local.tmp)?;
     fs::set_permissions(&paths.local.tmp, Permissions::from_mode(0o1777))?;
     fs::DirBuilder::new().mode(0o755).create(&paths.root)?;
-    for directory in [&paths.upper, &paths.work] {
+    let layer = paths
+        .upper
+        .parent()
+        .ok_or(RuntimeError::Protocol("namespaces path"))?;
+    for directory in [layer, &paths.upper, &paths.work] {
         fs::DirBuilder::new().mode(0o700).create(directory)?;
     }
     private(&paths.local.config)?.write_all(&request.daemon_config)?;
@@ -363,6 +369,12 @@ fn prepare(
     if let Some(runtime) = &options.runtime {
         copy_runtime(runtime, &paths.runtime)?;
     }
+    // a file of the Sandbox directory, as the root names it
+    let inside = |path: &Path| {
+        path.strip_prefix(&paths.local.directory)
+            .map(|path| Path::new(SANDBOX_DAEMON).join(path))
+            .map_err(|_| RuntimeError::Protocol("namespaces path"))
+    };
     let resolver = match &plan.resolver {
         Resolver::Write(text) => {
             let file = paths.local.directory.join(RESOLVER_FILE);
@@ -373,15 +385,15 @@ fn prepare(
                 .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
                 .open(&file)?
                 .write_all(text.as_bytes())?;
-            Some(file)
+            Some(inside(&file)?)
         }
         Resolver::Bind | Resolver::Refuse(_) => None,
     };
     let spec = HelperSpec {
         root: paths.root.clone(),
         sandbox: paths.local.directory.clone(),
-        daemon: paths.bin.clone(),
-        config: paths.local.config.clone(),
+        daemon: inside(&paths.bin)?,
+        config: inside(&paths.local.config)?,
         // the leaf, so the Sandbox's own group never holds a process
         cgroup: cgroup::leaf(&cgroup::path(id)),
         lower: image.directory().to_owned(),

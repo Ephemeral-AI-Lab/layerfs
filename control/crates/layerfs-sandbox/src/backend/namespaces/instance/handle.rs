@@ -160,12 +160,14 @@ impl Sandbox {
         self.id
     }
 
-    /// Its private directory (setup, executable, overlay, mounts, log).
+    /// Its private directory (setup, executable, overlay, writable layer,
+    /// log), which its root shows at [`crate::SANDBOX_DAEMON`].
     pub fn directory(&self) -> &Path {
         &self.paths.local.directory
     }
 
-    /// Its commands' scratch directory (1777), deleted with it.
+    /// Its commands' scratch directory (1777), deleted with it, as this host
+    /// names it; its commands name it [`crate::SANDBOX_HOME`].
     pub fn tmp(&self) -> std::path::PathBuf {
         self.paths.local.tmp.clone()
     }

@@ -62,7 +62,7 @@ pub fn setup(
         private_key: private,
         control_peer: peer,
         route,
-        overlay: "/layerfs-local/overlay/overlay.sqlite".into(),
+        overlay: "/layerfs-local/overlay/template.sqlite".into(),
         mounts: "/workspaces".into(),
         command_uid: 501,
         command_gid: 20,

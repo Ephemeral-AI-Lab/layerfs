@@ -1,25 +1,24 @@
 //! The Sandbox's root: the unpacked image (a read-only lower layer) with the
 //! Sandbox's own empty writable layer on top, so every command sees the image
-//! as `/` and everything it writes belongs to that Sandbox alone. The
-//! Sandbox's own directory is bound at its own path, and each of the spec's
-//! binds at its guest path (a sqlite Store's directory at its own), so every
-//! path keeps one meaning on both sides of the pivot, and a
-//! private `/proc`, `/dev` and `/tmp` are mounted over the image's own, and
-//! a tmpfs at `/layerfs/workspaces`, where the daemon mounts its Workspaces
-//! by name (#846).
-//! The Sandbox's copy of the bundle's runtime layer, when its spec names one,
-//! is bound read-only, nosuid and nodev at `/.layerfs/runtime` (R5). This
+//! as `/` and everything it writes belongs to that Sandbox alone. Over it,
+//! under `/layerfs`: `daemon`, the Sandbox's own directory, for root alone;
+//! each of the spec's binds at its guest path (a sqlite Store's directory at
+//! `/layerfs/daemon/store`); `home`, the Sandbox directory's `tmp`, its
+//! commands' `HOME`; `tools`, its copy of the bundle's runtime layer, when
+//! the spec names one, read-only, nosuid and nodev (R5); and a tmpfs at
+//! `workspaces`, where the daemon mounts its Workspaces by name (#846). A
+//! private `/proc`, `/dev` and `/tmp` are mounted over the image's own. This
 //! host's `/etc/resolv.conf` and `/etc/hosts` are bound read-only over the
 //! image's, so the daemon, on this host's network, resolves names exactly as
-//! this host does. Where this host's resolver is one the Sandbox's own
-//! network cannot reach (a loopback or IPv6 one), its commands get a mount
-//! view of their own (`commands_view`): a slave copy of the daemon's, so
-//! every mount the daemon makes or removes later (a Workspace) reaches them,
-//! with the file the launcher wrote (the spec's `resolver`) bound at
-//! `/etc/resolv.conf` in it alone.
+//! this host does. Commands get a mount view of their own (`commands_view`):
+//! a slave copy of the daemon's, so every mount the daemon makes or removes
+//! later (a Workspace) reaches them, with an empty folder over
+//! `/layerfs/daemon` and, where this host's resolver is one the Sandbox's
+//! own network cannot reach (a loopback or IPv6 one), the file the launcher
+//! wrote (the spec's `resolver`) bound at `/etc/resolv.conf` in it alone.
 //! Nothing the Sandbox mounts reaches the VM's mount tree: the init stage made
 //! this mount namespace private first.
-use layerfs_sandbox::HelperSpec;
+use layerfs_sandbox::{HelperSpec, SANDBOX_DAEMON, SANDBOX_HOME, SANDBOX_MOUNTS};
 use nix::{
     mount::{mount, umount2, MntFlags, MsFlags},
     unistd::chdir,
@@ -62,8 +61,8 @@ pub(super) fn build(spec: &HelperSpec) -> Result<(), String> {
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
         "mode=1777",
     )?;
-    // the daemon's setup, overlay and `tmp`
-    bind(&spec.sandbox, &inside(&spec.root, &spec.sandbox)?, false)?;
+    // the daemon's program, setup, overlay databases and log
+    bind(&spec.sandbox, &place(&spec.root, SANDBOX_DAEMON)?, false)?;
     // the spec's binds: a sqlite Store's directory, where SQLite's WAL and
     // the writers' directory lock see the same inode as every other opener
     // on this kernel; none for a PostgreSQL Store
@@ -74,11 +73,17 @@ pub(super) fn build(spec: &HelperSpec) -> Result<(), String> {
             !entry.read_write,
         )?;
     }
+    // commands' home
+    bind(
+        &spec.sandbox.join("tmp"),
+        &place(&spec.root, SANDBOX_HOME)?,
+        false,
+    )?;
     if let Some(runtime) = &spec.runtime {
         bind_runtime(runtime, &spec.root)?;
     }
     // the daemon's Workspace mount home (#846), its own tmpfs
-    let workspaces = inside(&spec.root, Path::new(layerfs_sandbox::SANDBOX_MOUNTS))?;
+    let workspaces = place(&spec.root, SANDBOX_MOUNTS)?;
     tmpfs(&workspaces, MsFlags::MS_NODEV, "mode=0755")?;
     resolver(spec)
 }
@@ -144,12 +149,14 @@ pub(super) fn share() -> Result<(), String> {
 }
 
 /// In a new mount namespace made from the daemon's pivoted one (shared by
-/// `share`): every mount made a slave of the daemon's, then `written`, the
-/// resolver file the launcher wrote for the Sandbox's own network, bound
-/// read-only at `/etc/resolv.conf` where the daemon's view has a file there
-/// (an image whose `/etc` or `/etc/resolv.conf` is not one keeps its own,
-/// as `resolver` left it). The caller is the process commands join.
-pub(super) fn commands_view(written: &Path) -> Result<(), String> {
+/// `share`): every mount made a slave of the daemon's; then `written`, the
+/// resolver file the launcher wrote for the Sandbox's own network, if any,
+/// bound read-only at `/etc/resolv.conf` where the daemon's view has a file
+/// there (an image whose `/etc` or `/etc/resolv.conf` is not one keeps its
+/// own, as `resolver` left it); then an empty read-only folder, root's 0700,
+/// over [`SANDBOX_DAEMON`], so commands see nothing of the daemon's. The
+/// caller is the process commands join.
+pub(super) fn commands_view(written: Option<&Path>) -> Result<(), String> {
     nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS)
         .map_err(|error| format!("creating the commands' mount view: {error}"))?;
     mount(
@@ -162,10 +169,15 @@ pub(super) fn commands_view(written: &Path) -> Result<(), String> {
     .map_err(|error| format!("making the commands' mount view a slave: {error}"))?;
     let etc = fs::symlink_metadata("/etc").is_ok_and(|metadata| metadata.is_dir());
     let file = fs::symlink_metadata(RESOLV_CONF).is_ok_and(|metadata| metadata.is_file());
-    if etc && file {
+    if let Some(written) = written.filter(|_| etc && file) {
         bind(written, Path::new(RESOLV_CONF), true)?;
     }
-    Ok(())
+    // last: the written file is one of the covered directory's
+    tmpfs(
+        Path::new(SANDBOX_DAEMON),
+        MsFlags::MS_NODEV | MsFlags::MS_NOEXEC | MsFlags::MS_RDONLY,
+        "mode=0700",
+    )
 }
 
 /// `path`'s place inside `root`, not made: `/a/b` becomes `<root>/a/b`.
@@ -185,20 +197,18 @@ fn empty_file(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The runtime layer at `source`, bound read-only, nosuid and nodev at
-/// [`RUNTIME`] inside `root`. Its mount point is made in the Sandbox's own
-/// writable layer; an image whose `/.layerfs` or `/.layerfs/runtime` is not
-/// a plain directory (a link would lead the bind out of the root before the
-/// pivot) is refused.
-fn bind_runtime(source: &Path, root: &Path) -> Result<(), String> {
+/// `guest`'s place inside `root`, made in the Sandbox's own writable layer;
+/// an image where a part of it is not a plain directory (a link would lead
+/// a mount out of the root before the pivot) is refused.
+fn place(root: &Path, guest: &str) -> Result<PathBuf, String> {
     let mut at = root.to_owned();
-    for part in RUNTIME.split('/').filter(|part| !part.is_empty()) {
+    for part in guest.split('/').filter(|part| !part.is_empty()) {
         at.push(part);
         match fs::symlink_metadata(&at) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
                 return Err(format!(
-                    "the image's {} is not a directory, so the runtime layer cannot be bound",
+                    "the image's {} is not a directory, so the Sandbox's {guest} cannot be mounted",
                     at.display()
                 ))
             }
@@ -206,6 +216,13 @@ fn bind_runtime(source: &Path, root: &Path) -> Result<(), String> {
             Err(error) => return Err(format!("{}: {error}", at.display())),
         }
     }
+    Ok(at)
+}
+
+/// The runtime layer at `source`, bound read-only, nosuid and nodev at
+/// [`RUNTIME`] inside `root`.
+fn bind_runtime(source: &Path, root: &Path) -> Result<(), String> {
+    let at = place(root, RUNTIME)?;
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
     mount(
         Some(source),

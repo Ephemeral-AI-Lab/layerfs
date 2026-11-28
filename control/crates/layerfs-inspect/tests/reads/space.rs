@@ -198,10 +198,10 @@ fn machine_space_counts_each_part_once_and_skips_mounts_and_private_roots() {
     let up = run.join("layerfs-0a1b2c3d-up");
     write(&up.join("overlay").join("1.sqlite"), 65_536);
     write(
-        &up.join("overlay").join("upper").join("usr").join("big"),
+        &up.join("rootfs").join("upper").join("usr").join("big"),
         131_072,
     );
-    std::fs::create_dir_all(up.join("overlay").join("work")).unwrap();
+    std::fs::create_dir_all(up.join("rootfs").join("work")).unwrap();
     write(&up.join("tmp").join(".cache").join("pip"), 16_384);
     write(&up.join("daemon.log"), 4_096);
     write(&up.join("daemon.log.1"), 4_096);
@@ -236,9 +236,8 @@ fn machine_space_counts_each_part_once_and_skips_mounts_and_private_roots() {
     let mut sum = |path: &Path, skip: &[&str]| blocks(path, skip, &mut seen);
     let want_shop = sum(&paths::store_dir(&home, "shop"), &[]);
     let want_empty = sum(&paths::store_dir(&home, "empty"), &[]);
-    let overlays = sum(&up.join("overlay"), &["upper", "work"]);
-    let writes =
-        sum(&up.join("overlay").join("upper"), &[]) + sum(&up.join("overlay").join("work"), &[]);
+    let overlays = sum(&up.join("overlay"), &[]);
+    let writes = sum(&up.join("rootfs"), &[]);
     let home_part = sum(&up.join("tmp"), &[]);
     let log = sum(&up.join("daemon.log"), &[]) + sum(&up.join("daemon.log.1"), &[]);
     let runtime = std::fs::symlink_metadata(&up).unwrap().blocks() * 512

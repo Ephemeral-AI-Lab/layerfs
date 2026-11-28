@@ -118,6 +118,7 @@ fn native_create(
     };
     let request = ProviderCreate {
         setup,
+        store_file: None,
         controller_private: [31; 32],
         daemon_peer: duplex::public_key(&[32; 32]).unwrap(),
         launch: LaunchRequest {
@@ -146,7 +147,7 @@ fn native_resource_paths_are_validated_before_launch() {
         let mut invalid = request.clone();
         match field {
             "overlay" => {
-                invalid.setup.overlay = root.join("other/overlay.sqlite").display().to_string()
+                invalid.setup.overlay = root.join("other/template.sqlite").display().to_string()
             }
             "mounts" => invalid.setup.mounts = root.join("other/workspaces").display().to_string(),
             "store" => {

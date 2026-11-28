@@ -30,7 +30,7 @@ pub(crate) struct Paths {
     /// namespaces end.
     pub(crate) root: PathBuf,
     /// The Sandbox's own writable layer of that overlay,
-    /// `<directory>/overlay/upper`, and the overlay's work directory beside
+    /// `<directory>/rootfs/upper`, and the overlay's work directory beside
     /// it: root-owned 0700, and deleted with the directory.
     pub(crate) upper: PathBuf,
     pub(crate) work: PathBuf,
@@ -59,8 +59,8 @@ impl Paths {
             helper: local.directory.join("bin").join(HELPER),
             spec: local.directory.join("config").join("helper.spec"),
             root: PathBuf::from(root),
-            upper: local.directory.join("overlay").join("upper"),
-            work: local.directory.join("overlay").join("work"),
+            upper: local.directory.join("rootfs").join("upper"),
+            work: local.directory.join("rootfs").join("work"),
             runtime: local.directory.join("runtime"),
             local,
         })

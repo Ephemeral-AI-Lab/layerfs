@@ -188,14 +188,17 @@ Python  layerfs.workspace.exec(workspace, command, *, cwd=None, env=None, stdin=
 | call | sends progress; writes one call-log line; MCP `work` |
 
 Runs one `bash -c` command in the Workspace's directory, as the Sandbox's
-command identity with `HOME` its scratch folder, and waits for it; it does
+command identity with `HOME` the Sandbox's one scratch folder
+(`/layerfs/home` in a `namespaces` Sandbox, the run folder's `tmp/` on
+`macos-host`), and waits for it; it does
 not commit ([`exec/run.rs`](../../../../control/crates/layerfs-workspace/src/exec/run.rs)).
 A non-zero exit is not an error. The long form adds `stdout_file`,
 `stderr_file`, `cancelled`, `exec`, `stop` (`cgroup` on Linux kernels,
 `group` on `macos-host`), `stdout_bytes`, `stderr_bytes` and
 `duration_ms`. A stream of at most 1 MiB is answered whole; a longer one
 answers its last 1 MiB and names the file that holds all of it,
-`<run folder>/exec/<workspace id>/<exec id>.stdout`, which `sandbox files`
+`<run folder>/exec/<workspace id>/<exec id>.stdout` (a path of the Sandbox's
+machine, not of a `namespaces` Sandbox's root), which `sandbox files`
 reads and `unmount` deletes. No total is capped.
 
 LayerFS makes every exec id (`exec-` and 16 hex digits); `--progress` sends

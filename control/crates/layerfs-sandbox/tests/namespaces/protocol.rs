@@ -62,7 +62,11 @@ fn resolver_files_land_on_the_root_s_etc_never_in_a_workspace() {
         assert!(refusal.contains("which the Sandbox mounts"), "{refusal}");
     }
     let mut clash = spec.clone();
-    clash.binds = vec![Bind::store(Path::new("/etc/store.sqlite")).unwrap()];
+    clash.binds = vec![Bind {
+        host: PathBuf::from("/srv/etc"),
+        guest: PathBuf::from("/etc"),
+        read_write: true,
+    }];
     assert!(clash.resolver_targets().is_err());
 }
 
@@ -75,7 +79,7 @@ fn the_init_spec_roundtrips() {
     let text = String::from_utf8(encoded).unwrap();
     assert_eq!(text.lines().count(), 9);
     assert!(text.starts_with("root=/var/lib/layerfs/local/sandbox-1.root\n"));
-    assert!(text.ends_with("\nbind=rw\t/layerfs-store/project\t/layerfs-store/project\n"));
+    assert!(text.ends_with("\nbind=rw\t/layerfs-store/project\t/layerfs/daemon/store\n"));
 }
 
 /// R5: a spec may name the Sandbox's runtime layer once; it roundtrips, and
@@ -105,7 +109,10 @@ fn the_runtime_is_optional_and_roundtrips() {
         "bind=rw\t/layerfs-store/project\t/layerfs-store/project",
     ]
     .join("\n");
-    assert_eq!(HelperSpec::parse(old.as_bytes()).unwrap(), spec());
+    // its Store bind is at its own path, as that build wrote it
+    let mut was = spec();
+    was.binds[0].guest = was.binds[0].host.clone();
+    assert_eq!(HelperSpec::parse(old.as_bytes()).unwrap(), was);
     // twice, or not absolute, is refused
     let twice = format!(
         "{}runtime=/a\nruntime=/b\n",
@@ -144,10 +151,10 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
     assert_eq!(
         line(&command),
         [
-            format!("/.layerfs/runtime/lib/{loader}").as_str(),
+            format!("/layerfs/tools/lib/{loader}").as_str(),
             "--inhibit-cache",
             "--library-path",
-            "/.layerfs/runtime/lib",
+            "/layerfs/tools/lib",
             "/var/lib/layerfs/local/sandbox-1/bin/layerfs-daemon",
             "--config",
             "/var/lib/layerfs/local/sandbox-1/config/daemon.setup",
@@ -157,7 +164,7 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
         .get_envs()
         .find(|(name, _)| *name == "LAYERFS_SANDBOX_RUNTIME")
         .and_then(|(_, value)| value);
-    assert_eq!(told, Some(std::ffi::OsStr::new("/.layerfs/runtime")));
+    assert_eq!(told, Some(std::ffi::OsStr::new("/layerfs/tools")));
     let without = spec().daemon_command().unwrap();
     assert_eq!(
         line(&without),
@@ -171,8 +178,8 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
 }
 
 /// #535 §6.3: a sqlite Store's Sandbox binds its Store's directory
-/// read-write at its own path; a PostgreSQL Store's binds nothing; other
-/// binds keep their mode, guest path and order.
+/// read-write at `/layerfs/daemon/store`; a PostgreSQL Store's binds
+/// nothing; other binds keep their mode, guest path and order.
 #[test]
 fn binds_roundtrip_in_order_and_may_be_none() {
     let store = Bind::store(Path::new("/layerfs/data/stores/shop/store.sqlite")).unwrap();
@@ -180,7 +187,7 @@ fn binds_roundtrip_in_order_and_may_be_none() {
         store,
         Bind {
             host: PathBuf::from("/layerfs/data/stores/shop"),
-            guest: PathBuf::from("/layerfs/data/stores/shop"),
+            guest: PathBuf::from("/layerfs/daemon/store"),
             read_write: true,
         }
     );

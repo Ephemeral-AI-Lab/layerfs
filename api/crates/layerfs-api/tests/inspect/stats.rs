@@ -666,10 +666,11 @@ fn a_worker_answers_its_machine_s_space_and_writes_nothing() {
     worker_sandbox(&home, "s2", "box", false);
     local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
     let run = paths::run_root(&root).join("layerfs-0a1b2c3d-s1");
-    std::fs::create_dir_all(run.join("overlay").join("upper")).unwrap();
+    std::fs::create_dir_all(run.join("overlay")).unwrap();
+    std::fs::create_dir_all(run.join("rootfs").join("upper")).unwrap();
     std::fs::write(run.join("overlay").join("1.sqlite"), vec![3u8; 65_536]).unwrap();
     std::fs::write(
-        run.join("overlay").join("upper").join("f"),
+        run.join("rootfs").join("upper").join("f"),
         vec![4u8; 32_768],
     )
     .unwrap();

@@ -64,7 +64,7 @@ fn a_root_must_be_absolute_owned_private_to_write_and_traversable() {
     assert_eq!(paths.config, paths.directory.join("config/daemon.setup"));
     assert_eq!(
         paths.overlay,
-        paths.directory.join("overlay/overlay.sqlite")
+        paths.directory.join("overlay/template.sqlite")
     );
     assert_eq!(paths.mounts, paths.directory.join("workspaces"));
     assert_eq!(paths.log, paths.directory.join("daemon.log"));

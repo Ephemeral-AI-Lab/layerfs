@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Where the init stage binds a Sandbox's runtime, inside its root.
-pub const GUEST: &str = "/.layerfs/runtime";
+pub const GUEST: &str = "/layerfs/tools";
 
 /// `path`, a command's search path, with the runtime's `bin` at its end,
 /// once: the image's own programs come first, and a bare `bash` that the

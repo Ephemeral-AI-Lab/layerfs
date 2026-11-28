@@ -8,9 +8,10 @@
 //! Each Sandbox gets a directory `<deploy.localDir>/<prefix><name>` (the
 //! side's run root, `paths::run_root`, beside the image cache the
 //! namespaces backend keeps there) holding its setup, overlay template and Workspace
-//! mounts. The daemon opens the installed Store where this process opens it
-//! (`storePath`), so the daemon setup and the Store's locator name that
-//! path. The daemon
+//! mounts. A process daemon opens the installed Store where this process
+//! opens it (`storePath`), so the daemon setup and the Store's locator name
+//! that path; a namespaces daemon names its directory and the Store as its
+//! own root shows them (`SANDBOX_DAEMON`, `SANDBOX_STORE`). The daemon
 //! listens on 127.0.0.1 only. macOS serves loopback NFS as this user; Linux
 //! namespaces keep the root FUSE daemon and nonroot commands (501:20) from
 //! #402. Start, failure and reclaim: one attempt,
@@ -117,13 +118,21 @@ fn start_named(
         crate::backend::select::Backend::HostProcess => KernelRoute::Nfs,
         _ => KernelRoute::Fuse,
     };
-    // the Store's path in the daemon's filesystem, which is this one
+    // the Store's path in the daemon's filesystem: this one for a process; a
+    // namespaces root binds the Store's directory at `SANDBOX_STORE`
+    let namespaces = backend == crate::backend::select::Backend::Namespaces;
+    let (machine_store, mut store_file) = (PathBuf::from(&store), None);
+    let store = match machine_store.file_name() {
+        Some(name) if namespaces => path_text(&Path::new(crate::SANDBOX_STORE).join(name))?,
+        _ => store,
+    };
     let (file, daemon_store) = match project {
         OpenedStore::File(file) => {
             let (project, installed) = *file;
             let mut existing = project.manifest.clone();
             existing.daemon_sqlite = installed.daemon_sqlite.clone();
             existing.locator = store.clone();
+            store_file = namespaces.then(|| machine_store.clone());
             (
                 Some((project, installed)),
                 DaemonStore::Sqlite {
@@ -141,7 +150,11 @@ fn start_named(
     {
         (setup.command_uid, setup.command_gid) = crate::record::discovery::user();
     }
-    setup.overlay = path_text(&paths.overlay)?;
+    // a namespaces daemon names its directory as its own root shows it
+    setup.overlay = match paths.overlay.strip_prefix(&paths.directory) {
+        Ok(overlay) if namespaces => path_text(&Path::new(crate::SANDBOX_DAEMON).join(overlay))?,
+        _ => path_text(&paths.overlay)?,
+    };
     // #846: a process daemon mounts in the home's `sandbox/<name>/workspaces`,
     // beside the Sandbox's records; a namespaces one at `/layerfs/workspaces`
     // in the Sandbox's own root
@@ -185,6 +198,7 @@ fn start_named(
             options,
         },
         setup,
+        store_file,
         controller_private: controller.private,
         daemon_peer: daemon.public,
     };

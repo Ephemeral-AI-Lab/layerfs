@@ -348,7 +348,7 @@ fn row(path: &str, kind: &str, role: &str, workspace: &str) -> (String, String, 
 /// The reads of Sandbox `s1` whose run folder is `folder`, common to every
 /// route: its home's listing, a file window, and its refusals.
 fn reads_its_home(home: &Path, folder: &Path) {
-    reads_its_home_only(home, folder);
+    reads_its_home_only(home, &folder.join("tmp"));
     // a host-process Sandbox has no other view: what is not its home
     for path in [
         folder.join("config/daemon.setup"),
@@ -361,21 +361,21 @@ fn reads_its_home(home: &Path, folder: &Path) {
     }
 }
 
-/// The reads of a Sandbox's home that every Sandbox answers alike.
-fn reads_its_home_only(home: &Path, folder: &Path) {
-    let tmp = folder.join("tmp");
+/// The reads of a Sandbox's home, named `tmp`, that every Sandbox answers
+/// alike.
+fn reads_its_home_only(home: &Path, tmp: &Path) {
     let listed = call(
         home,
         "sandbox.files",
         &[
             ("sandbox", t("s1")),
-            ("path", p(&tmp)),
+            ("path", p(tmp)),
             ("depth", SdkValue::Int(2)),
         ],
     )
     .unwrap();
     assert_eq!(
-        shown(&listed, &tmp),
+        shown(&listed, tmp),
         [
             row("notes.txt", "file", "-", "-"),
             row("project", "dir", "-", "-"),
@@ -385,7 +385,7 @@ fn reads_its_home_only(home: &Path, folder: &Path) {
     assert_eq!(listed.get("next_cursor"), Some(&SdkValue::Null));
     let paged = [
         ("sandbox", t("s1")),
-        ("path", p(&tmp)),
+        ("path", p(tmp)),
         ("limit", SdkValue::Int(1)),
     ];
     let first = call(home, "sandbox.files", &paged).unwrap();
@@ -394,7 +394,7 @@ fn reads_its_home_only(home: &Path, folder: &Path) {
     let mut next = paged.to_vec();
     next.push(("cursor", cursor));
     let second = call(home, "sandbox.files", &next).unwrap();
-    assert_eq!(shown(&second, &tmp), [row("project", "dir", "-", "-")]);
+    assert_eq!(shown(&second, tmp), [row("project", "dir", "-", "-")]);
     assert_eq!(second.get("next_cursor"), Some(&SdkValue::Null));
     let file = [
         ("sandbox", t("s1")),
@@ -663,7 +663,7 @@ fn a_namespaces_sandbox_s_roots_offer_its_root_which_its_machine_reads() {
     assert_eq!(
         shown(&roots, &folder),
         [
-            row("tmp", "dir", "home", "-"),
+            row("/layerfs/home", "dir", "home", "-"),
             row("daemon.log", "file", "log", "-"),
             row("/", "dir", "root", "-"),
         ]
@@ -695,8 +695,8 @@ fn a_namespaces_sandbox_s_roots_offer_its_root_which_its_machine_reads() {
         assert_eq!(code, "Unsupported", "{message}");
         println!("NOT_RUN the root's listing: {message}");
     }
-    // its home is read as any Sandbox's
-    reads_its_home_only(&home, &folder);
+    // its home is read as any Sandbox's, named as its root has it
+    reads_its_home_only(&home, Path::new("/layerfs/home"));
     assert_eq!(
         files(&home),
         before,

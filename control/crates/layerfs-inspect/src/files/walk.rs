@@ -1,6 +1,7 @@
 //! The Files walker (layerfs-project#178): one page of a folder or one
 //! window of a file, read beneath a base folder and nowhere else. The
-//! inspect kind `sandbox_files` is its first view, a Sandbox's home, and
+//! inspect kind `sandbox_files` is its first view, a Sandbox's home (a
+//! namespaces Sandbox's `/layerfs/home`, read from its run folder), and
 //! `machine_files` (`machine.rs`) the views of a machine; a view is a
 //! [`Scope`] with its [`Rules`], and [`answer`] serves any of them. A
 //! namespaces Sandbox's whole root (`root.rs`) is the third.
@@ -26,6 +27,7 @@ use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::backend::confined::{self, Base, Kind, Mount, Opened, Refused, Stat, View};
 use layerfs_sandbox::deploy::Side;
+use layerfs_sandbox::SANDBOX_HOME;
 use std::cell::OnceCell;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
@@ -142,10 +144,11 @@ impl FilesRequest {
 /// `sandbox.files(sandbox, path?, { depth, cursor, limit, offset, length
 /// })`: with no path, the roots of Sandbox `name` (its Workspaces, `home`
 /// and `log`, each with a `role`); with a path under its home, one page of
-/// that folder or one window of that file. It is read where the Sandbox's
-/// run folder is, with no lock, lease, daemon or write. A Sandbox whose
-/// daemon ended keeps its home readable while its run folder is there; a
-/// machine whose worker does not answer is `Unavailable`.
+/// that folder or one window of that file (a namespaces Sandbox also reads
+/// its commands' output files, and the rest of its root). It is read where
+/// the Sandbox's run folder is, with no lock, lease, daemon or write. A
+/// Sandbox whose daemon ended keeps its home readable while its run folder
+/// is there; a machine whose worker does not answer is `Unavailable`.
 pub fn sandbox_files(home: &Path, name: &str, request: &FilesRequest) -> Outcome {
     request.check(CALL)?;
     let record = layerfs_sandbox::family::sandbox_of(home, name)?;
@@ -176,9 +179,28 @@ pub fn sandbox_page(side: &Side<'_>, args: &SdkValue, spent: &dyn Fn() -> bool) 
         return roots::sandbox(side, name, &run, sent, rooted.is_some());
     };
     let (Side::Home(root) | Side::Worker(root)) = side;
-    let home = run.join(roots::HOME);
+    // the home on disk, and as the Sandbox's commands name it
+    let folder = run.join(roots::HOME);
+    let home = match rooted {
+        Some(_) => PathBuf::from(SANDBOX_HOME),
+        None => folder.clone(),
+    };
     let Ok(relative) = path.strip_prefix(&home) else {
         if let Some(daemon) = rooted {
+            // its roots list its log at this host's path, which its root
+            // has no file at
+            if path == run.join(roots::LOG) {
+                return Err(refused(
+                    "InvalidInput",
+                    format!("{CALL}: {} {IS_A_LOG}", path.display()),
+                ));
+            }
+            // its commands' output files are beside its log, not in its root
+            let outputs = run.join(roots::OUTPUTS);
+            if let Ok(relative) = path.strip_prefix(&outputs) {
+                let scope = Scope::open(CALL, root, &outputs, None, Rules::beneath())?;
+                return answer(&scope, relative, &request, spent);
+            }
             let sandbox = super::root_view::Sandbox {
                 name,
                 run: &run,
@@ -202,7 +224,7 @@ pub fn sandbox_page(side: &Side<'_>, args: &SdkValue, spent: &dyn Fn() -> bool) 
         ));
     };
     let owner = Some(roots::command_uid(side, name));
-    let scope = Scope::open(CALL, root, &home, owner, Rules::beneath())?;
+    let scope = Scope::open_as(CALL, root, &folder, &home, owner, Rules::beneath())?;
     answer(&scope, relative, &request, spent)
 }
 
@@ -304,9 +326,9 @@ pub(crate) struct Scope<'a> {
     /// several names owned by anyone else is not read. `None` where the
     /// rule does not apply.
     owner: Option<u32>,
-    /// Where that rule applies: under this folder only. `None`: in the
+    /// Where that rule applies: under these folders only. Empty: in the
     /// whole view.
-    owned: Option<PathBuf>,
+    owned: Vec<PathBuf>,
     rules: Rules,
     /// The Workspace records a request carried, `[{ id, path }]`.
     sent: Option<&'a SdkValue>,
@@ -325,7 +347,19 @@ impl<'a> Scope<'a> {
         owner: Option<u32>,
         rules: Rules,
     ) -> Result<Self, SdkRefusal> {
-        let base = Base::open(shown, rules.view).map_err(|why| refusal(call, shown, why))?;
+        Self::open_as(call, root, shown, shown, owner, rules)
+    }
+
+    /// [`Self::open`] of folder `folder`, its paths shown under `shown`.
+    pub(crate) fn open_as(
+        call: &'static str,
+        root: &'a Path,
+        folder: &Path,
+        shown: &Path,
+        owner: Option<u32>,
+        rules: Rules,
+    ) -> Result<Self, SdkRefusal> {
+        let base = Base::open(folder, rules.view).map_err(|why| refusal(call, shown, why))?;
         // the table names real paths, as the base's own descriptor does
         let real = base.path().map_err(failed)?;
         let table = confined::mounts().map_err(failed)?;
@@ -387,7 +421,7 @@ impl<'a> Scope<'a> {
             base,
             mounts,
             owner,
-            owned: None,
+            owned: Vec::new(),
             rules,
             sent: None,
             workspaces: OnceCell::new(),
@@ -401,10 +435,10 @@ impl<'a> Scope<'a> {
         self
     }
 
-    /// Keeps the hard-link rule to what is under `folder` (a Sandbox's
-    /// run folder in its root, where an image's files keep their links).
-    pub(super) fn owning(mut self, folder: &Path) -> Self {
-        self.owned = Some(folder.to_owned());
+    /// Keeps the hard-link rule to what is under `folders` (a Sandbox's
+    /// own in its root, where an image's files keep their links).
+    pub(super) fn owning(mut self, folders: &[&Path]) -> Self {
+        self.owned = folders.iter().map(|folder| folder.to_path_buf()).collect();
         self
     }
 
@@ -507,7 +541,7 @@ impl<'a> Scope<'a> {
     /// Refuses a regular file with several names that its view's owner
     /// does not own: a link a command made to a file that is not its own.
     fn own_link(&self, path: &Path, stat: &Stat) -> Result<(), SdkRefusal> {
-        if (self.owned.as_ref()).is_some_and(|folder| !path.starts_with(folder)) {
+        if !self.owned.is_empty() && !self.owned.iter().any(|folder| path.starts_with(folder)) {
             return Ok(());
         }
         match self.owner {
@@ -646,9 +680,7 @@ pub(crate) fn answer(
             Class::Restricted(_) => {
                 return Err(scope.invalid(&path, "is kept private by LayerFS; it is not read"))
             }
-            Class::Log(_) => {
-                return Err(scope.invalid(&path, "is a log; read it with the `logs` calls"))
-            }
+            Class::Log(_) => return Err(scope.invalid(&path, IS_A_LOG)),
             Class::Gone => return Err(refusal(scope.call, &path, Refused::Missing)),
             Class::Entry(stat) => match stat.kind {
                 Kind::Folder => {}
@@ -673,6 +705,7 @@ pub(crate) fn answer(
     }
 }
 
+const IS_A_LOG: &str = "is a log; read it with the `logs` calls";
 const NOT_FOR_ALL: &str = "is not world-readable; it is listed, not read";
 const NOT_FOR_ALL_ABOVE: &str = "is in a folder that is not world-readable; it is not read";
 

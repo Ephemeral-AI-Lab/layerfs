@@ -82,7 +82,8 @@ pub use backend::dispatch::{LaunchFailure, Runtime, Sandbox};
 pub use backend::namespaces::{self, NamespaceProvider};
 #[cfg(unix)]
 pub use backend::namespaces::{
-    network, rootfs, HelperSpec, SpecNetwork, RESOLVER_FILES, SANDBOX_MOUNTS,
+    network, rootfs, HelperSpec, SpecNetwork, RESOLVER_FILES, SANDBOX_DAEMON, SANDBOX_HOME,
+    SANDBOX_MOUNTS, SANDBOX_STORE,
 };
 #[cfg(target_os = "macos")]
 pub use backend::process::{self, ProcessProvider};

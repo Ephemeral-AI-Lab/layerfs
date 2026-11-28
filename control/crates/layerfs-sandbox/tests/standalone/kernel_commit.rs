@@ -112,7 +112,12 @@ fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
         private_key: support::SERVER_PRIVATE,
         control_peer: duplex::public_key(&support::CLIENT_PRIVATE).unwrap(),
         route: KernelRoute::Fuse,
-        overlay: f.directory.join("overlay.sqlite").to_str().unwrap().into(),
+        overlay: f
+            .directory
+            .join("overlay/overlay.sqlite")
+            .to_str()
+            .unwrap()
+            .into(),
         mounts: mounts.to_str().unwrap().into(),
         command_uid: COMMAND,
         command_gid: COMMAND,
@@ -481,6 +486,11 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         assert!(status.success(), "umount {}: {status:?}", private.display());
         "private"
     } else {
+        assert!(
+            mounted_at(layerfs_fuse::mount::CONTROL),
+            "no control tree at {}",
+            private.display()
+        );
         "shared"
     };
     println!("{name} control_tree={tree} abort_bound=true");
