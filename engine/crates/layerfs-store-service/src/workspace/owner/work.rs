@@ -24,6 +24,9 @@ pub struct OwnerWork {
     pub closed_namespaces: u64,
     pub maintenance_data_bytes: u64,
     pub maintenance_ns: u64,
+    /// The `maintenance_jobs` a mutation ran on its own thread because the
+    /// reclaim thread had fallen behind; that thread ran the others.
+    pub maintenance_caller_jobs: u64,
 }
 impl OwnerWork {
     pub fn accumulate(&mut self, next: &Self) {
@@ -54,6 +57,9 @@ impl OwnerWork {
             .maintenance_data_bytes
             .saturating_add(next.maintenance_data_bytes);
         self.maintenance_ns = self.maintenance_ns.saturating_add(next.maintenance_ns);
+        self.maintenance_caller_jobs = self
+            .maintenance_caller_jobs
+            .saturating_add(next.maintenance_caller_jobs);
     }
 }
 

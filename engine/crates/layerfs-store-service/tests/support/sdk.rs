@@ -63,8 +63,22 @@ impl Fixture {
         Self::open(installed::Fixture::built(label, build))
     }
 
+    /// As `new`, with each overlay file limited to `pages` pages.
+    #[allow(dead_code)] // one test crate limits them
+    pub fn with_quota(label: &str, pages: u32, build: impl FnOnce(&Path) -> usize) -> Self {
+        let profile = layerfs_overlay::ProfileConfig {
+            max_pages: Some(pages),
+            ..Default::default()
+        };
+        Self::open_profile(installed::Fixture::built(label, build), profile)
+    }
+
     /// Opens an installed Store that no other owner holds.
     pub fn open(host: installed::Fixture) -> Self {
+        Self::open_profile(host, layerfs_overlay::ProfileConfig::default())
+    }
+
+    fn open_profile(host: installed::Fixture, profile: layerfs_overlay::ProfileConfig) -> Self {
         let config = OwnerConfig::default();
         let opened = open_store_observed(
             host.config.clone(),
@@ -75,12 +89,7 @@ impl Fixture {
             layerfs_storage::ReservationBlocks::default(),
         )
         .unwrap();
-        let owner = Owner::start(
-            &host.directory.join("overlay.sqlite"),
-            layerfs_overlay::ProfileConfig::default(),
-            config,
-        )
-        .unwrap();
+        let owner = Owner::start(&host.directory.join("overlay.sqlite"), profile, config).unwrap();
         let service = StoreService::new(opened, &owner);
         Self {
             host,

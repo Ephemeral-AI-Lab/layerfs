@@ -30,7 +30,7 @@ impl OwnerClient {
     }
     /// Releases a Commit's captured reader. The reclamation it readies (the
     /// captured generation's retired rows) stays queued for `reclaim` or the
-    /// next job, so it is not paid before the Commit's answer.
+    /// next job to hand over, so it does not start before the Commit's answer.
     pub fn release_captured_reader(
         &self,
         route: Route,
@@ -53,8 +53,7 @@ impl OwnerClient {
     /// `state` for an observation (the daemon's control Status): it leaves
     /// queued maintenance to `reclaim` or a later job. A Sandbox probes the
     /// Status of every Workspace before most calls, an unmount's included, so
-    /// a draining probe right after a Commit ran that Commit's whole
-    /// reclamation in the caller's call (#679).
+    /// an observation starts no reclamation (#679).
     pub fn observe_state(
         &self,
         route: Route,
@@ -98,7 +97,7 @@ impl OwnerClient {
             db.cleanup_state()
         })
     }
-    /// Terminal close drains no queued maintenance: the rows go with the
+    /// Terminal close hands over no queued maintenance: the rows go with the
     /// file, which terminal cleanup deletes as a whole.
     pub fn close(&self, route: Route) -> Result<(), OwnerError> {
         self.call_deferred(route, move |db| db.close())
