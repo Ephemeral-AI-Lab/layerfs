@@ -19,7 +19,7 @@ once on its connection's worker thread; a refusal is
 | --- | --- | --- |
 | `Mount`, `MountNamed` | Bind: overlay file, Store reader, registry entry. `MountNamed` finds the Branch by project and Branch name on the new Workspace's own reader; a miss withdraws the admission | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
 | `Attach` | Kernel mount over FUSE or NFS | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| `Commit` | Capture, construct, merge or publish, install ([Commit](../commit/README.md)); after the answer, the released reader is reclaimed on the same thread | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| `Commit` | Capture, construct, merge or publish, install ([Commit](../commit/README.md)); after the answer, what the released reader left is handed to the [reclaim thread](../overlay/lifetimes.md#maintenance) | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | `Status`, `Locate`, `Cleanup` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs), [`cleanup.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/cleanup.rs) |
 | `Unmount` | Dirty check, then terminal teardown | [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
 | `ForceUnmount` | One abort, then the same teardown | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
@@ -153,7 +153,8 @@ with the Workspace. No-op rows (an unbound local inode, a base directory
 with an unchanged mode) neither refuse nor truncate. A failed Commit's
 capture still folding back (`consolidating`) is a change: it refuses and sets
 `truncated`, since its paths are not in the active windows. The whole Unmount
-runs under a maintenance hold, and a refused one drains the queue after it
+runs under a maintenance hold, and a refused one hands the queue back to the
+reclaim thread as the hold ends
 (#679, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs)).
 Force skips it. Source:
 [`dirty.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs).

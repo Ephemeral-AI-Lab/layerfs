@@ -1,8 +1,8 @@
 //! One Workspace lock: connection, open state, lifecycle and counted work.
-use super::{jobs::OwnerError, roster::backing::Backing};
+use super::{jobs::OwnerError, reclaim::drainer::Reclaimer, roster::backing::Backing};
 use crate::{JobWork, OwnerWork, ServiceClass};
 use layerfs_overlay::{Overlay, OverlayError};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -13,6 +13,9 @@ pub struct State {
     pub failure: Option<Arc<OwnerError>>,
     pub maintenance_error: Option<Arc<OverlayError>>,
     pub cursor: layerfs_overlay::MaintenanceCursor,
+    /// Bytes of mutation made while maintenance was due that no step has
+    /// matched since (`reclaim::step::charge`).
+    pub owed: u64,
     pub initial: Option<Arc<layerfs_overlay::CreationWork>>,
     pub backing: Option<Arc<Backing>>,
     /// Captures waiting for earlier reply attempts, and known installs
@@ -29,17 +32,34 @@ pub struct Shared {
     pub state: Mutex<State>,
     pub changed: Condvar,
     /// Live maintenance holds (`hold.rs`): while any is taken, no step of
-    /// queued maintenance runs. Outside the lock, so a hold lands while a
-    /// drain loop keeps retaking it and stops that loop at its next step.
+    /// queued maintenance runs. Outside the lock, so a hold lands while the
+    /// reclaim thread keeps retaking it and stops it at its next step.
     pub held: AtomicU32,
-    /// Foreground jobs and reply attempts waiting for the lock: a drain loop
-    /// lets them in before its next step (`OwnerClient::maintain`).
+    /// Foreground jobs and reply attempts waiting for the lock: the reclaim
+    /// thread takes no step while any waits (`reclaim::step::turn`).
     pub waiting: AtomicU32,
+    /// The reclaim thread stood aside for a waiting caller: the next caller
+    /// to give the lock up hands the Workspace back (`hand_back`).
+    pub parked: AtomicBool,
+    /// The Workspace is in the reclaim thread's queue.
+    pub queued: AtomicBool,
+    /// The connection is closing: never queued again.
+    pub retired: AtomicBool,
+    /// A deferred job readied maintenance (a Commit's release, a terminal
+    /// close): no step runs until a later job, reply attempt, `reclaim` or
+    /// an ending hold hands the queue over.
+    pub deferred: AtomicBool,
+    pub reclaimer: Arc<Reclaimer>,
 }
 impl Shared {
-    pub fn new(namespace: i64) -> Self {
+    pub fn new(namespace: i64, reclaimer: Arc<Reclaimer>) -> Self {
         Self {
             namespace,
+            parked: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            deferred: AtomicBool::new(false),
+            reclaimer,
             route: OnceLock::new(),
             state: Mutex::new(State {
                 db: None,
@@ -48,6 +68,7 @@ impl Shared {
                 failure: None,
                 maintenance_error: None,
                 cursor: layerfs_overlay::MaintenanceCursor::default(),
+                owed: 0,
                 initial: None,
                 backing: None,
                 captures_waiting: 0,
@@ -114,16 +135,25 @@ impl State {
 }
 impl Shared {
     /// Takes the lock as a foreground caller, counted in `waiting` while it
-    /// waits, so a running drain loop yields to it at its next step. The last
-    /// waiter in wakes the drain: it may go on to wait on `changed` itself (a
-    /// frontier or readiness wait) without the notification a job's end gives.
+    /// waits, so the reclaim thread takes no step ahead of it.
     pub fn foreground<T>(&self, lock: impl FnOnce() -> T) -> T {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let locked = lock();
-        if self.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.changed.notify_all();
-        }
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
         locked
+    }
+    /// Queues this Workspace for the reclaim thread when the caller saw work
+    /// (`wanted`) or the thread had stood aside. A foreground caller calls it
+    /// as it gives the lock up, or before it waits for one of the others.
+    pub fn hand_back(self: &Arc<Self>, wanted: bool) {
+        if self.parked.swap(false, Ordering::AcqRel) | wanted {
+            self.reclaimer.signal(self);
+        }
+    }
+    /// Gives the reclaim thread the queue, what a deferred job left included.
+    pub fn hand_over(self: &Arc<Self>) {
+        self.deferred.store(false, Ordering::Release);
+        self.hand_back(true);
     }
 }
 pub fn elapsed(start: Instant) -> u64 {

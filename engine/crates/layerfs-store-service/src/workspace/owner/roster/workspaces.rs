@@ -2,6 +2,7 @@
 use super::{
     super::{
         jobs::{Owner, OwnerClient, OwnerConfig, OwnerError},
+        reclaim::drainer::Reclaimer,
         state::Shared,
     },
     backing::Backing,
@@ -48,6 +49,8 @@ pub struct Workspaces {
     template_bytes: u64,
     template_file: Mutex<layerfs_overlay::ClosedFile>,
     template_origin: layerfs_overlay::AllocationWork,
+    /// The one thread that drains every Workspace's queued maintenance.
+    reclaimer: Arc<Reclaimer>,
     state: Mutex<State>,
 }
 
@@ -71,7 +74,9 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
         receipt.allocation_state = Some(Ok(allocation));
         let template_file = db.close_database_file().map_err(OwnerError::Overlay)?;
         let template_origin = template_file.allocation_work();
+        let reclaimer = Reclaimer::start().map_err(OwnerError::Io)?;
         let pool = Arc::new(Workspaces {
+            reclaimer,
             template: path.to_owned(),
             profile,
             config,
@@ -196,7 +201,7 @@ impl Workspaces {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(format!("{namespace}.sqlite"));
-        let shared = Arc::new(Shared::new(namespace));
+        let shared = Arc::new(Shared::new(namespace, self.reclaimer.clone()));
         let owner =
             match Owner::start_copy(&path, &self.template, self.profile, shared.clone()).result {
                 Ok(owner) => owner,
@@ -396,6 +401,7 @@ impl Workspaces {
                 first.get_or_insert(cause);
             }
         }
+        self.reclaimer.stop();
         match first {
             Some(cause) => Err(cause),
             None => Ok(()),

@@ -415,12 +415,12 @@ impl Service {
             binding.epoch = binding.epoch.saturating_add(1);
         }
     }
-    /// After a Commit's answer, drains on the calling thread (the daemon
-    /// application's `layerfs-reclaim` thread) the overlay reclamation its
-    /// releases left queued: one bounded step per hold of the Workspace lock, yielding to
-    /// waiting jobs, so requests interleave with it and unmount stops it. A Workspace no longer bound has nothing to drain here. A failed
-    /// step is retained as the maintenance failure that refuses new mounts.
-    /// An unmount that leaves its Workspace bound calls it too (#679).
+    /// After a Commit's answer, hands the overlay reclamation its releases
+    /// left queued to the overlay's `layerfs-reclaim` thread and returns: one
+    /// bounded step per hold of the Workspace lock, yielding to waiting jobs,
+    /// so requests interleave with it and unmount stops it. A Workspace no
+    /// longer bound has nothing to hand over. A failed step is retained as
+    /// the maintenance failure that refuses new mounts.
     pub fn reclaim_after_commit(&self, token: WorkspaceToken) {
         let workspace = match self.entries.lock() {
             Ok(entries) => match super::super::registry::bound(&entries, token) {
@@ -429,7 +429,7 @@ impl Service {
             },
             Err(_) => return,
         };
-        // Only a route that no longer resolves fails here: nothing to drain.
+        // Only a route that no longer resolves fails here: nothing to hand over.
         let _ = workspace.reclaim();
     }
     /// Returns an admitted entry to `activity` when its operation stopped

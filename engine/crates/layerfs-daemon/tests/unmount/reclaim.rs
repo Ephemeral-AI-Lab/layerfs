@@ -1,9 +1,10 @@
 //! A terminal unmount does not run the reclamation a Commit left queued
 //! (#679): those rows live in the Workspace's own overlay file, which close
-//! deletes as a whole. Before the fix the Sandbox's Status probe, or else the
+//! deletes as a whole. Before that fix the Sandbox's Status probe, or else the
 //! unmount's dirty check, was the first job after the Commit and drained the
 //! whole queue before answering. A maintenance hold that ends gives the queue
-//! back to the next job.
+//! back to the overlay's reclaim thread, which an unmount also stops while it
+//! is at work.
 //! Counted from the owner's maintenance totals; nothing is timed.
 #[path = "../../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
@@ -17,11 +18,21 @@ use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
+use std::time::{Duration, Instant};
 
 const LANE: &str = "lane";
 const WRITE: usize = 128 * 1024;
 /// Eight writes: 32 dense rows of 32 KiB that the Commit retires.
 const SIZE: usize = 8 * WRITE;
+
+/// Bounded wait for something the reclaim thread does.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 
 struct Fixture {
     sdk: support::Fixture,
@@ -53,6 +64,11 @@ fn fixture(label: &str) -> Fixture {
 /// Mounts Workspace `id` on the lane and writes a new `SIZE`-byte file
 /// `/new<id>.bin` through the daemon's operation, without committing.
 fn written(fixture: &Fixture, id: u8) -> WorkspaceToken {
+    written_of(fixture, id, SIZE / WRITE)
+}
+
+/// `written` with a file of `writes` windows.
+fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let bound = fixture
         .service
         .execute_control(&Request::Mount {
@@ -96,7 +112,7 @@ fn written(fixture: &Fixture, id: u8) -> WorkspaceToken {
         })
         .expect("created inode")
         .serial;
-        for index in 0..SIZE / WRITE {
+        for index in 0..writes {
             apply(Operation::Write {
                 serial,
                 position: Position::At((index * WRITE) as u64),
@@ -114,7 +130,11 @@ fn written(fixture: &Fixture, id: u8) -> WorkspaceToken {
 
 /// `written`, then committed through control.
 fn committed(fixture: &Fixture, id: u8) -> WorkspaceToken {
-    let token = written(fixture, id);
+    committed_of(fixture, id, SIZE / WRITE)
+}
+
+fn committed_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
+    let token = written_of(fixture, id, writes);
     let done = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
@@ -181,7 +201,7 @@ fn an_unmount_after_a_commit_runs_none_of_its_reclamation() {
 }
 
 #[test]
-fn a_released_hold_leaves_the_queue_to_the_next_job() {
+fn a_released_hold_hands_the_queue_to_the_reclaim_thread() {
     let fixture = fixture("unmount-hold");
     let token = committed(&fixture, 82);
     let answered = fixture.maintenance();
@@ -194,16 +214,13 @@ fn a_released_hold_leaves_the_queue_to_the_next_job() {
     operation.overlay().state(route).unwrap();
     drop(first);
     operation.overlay().reclaim(route).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
     assert_eq!(fixture.maintenance(), answered, "held (jobs, rows)");
     drop(second);
-    // Released: the next job drains the queue at its end, as before.
-    operation.overlay().state(route).unwrap();
-    let drained = fixture.maintenance();
-    assert!(
-        drained.1 - answered.1 >= 32,
-        "the next job dropped {} rows",
-        drained.1 - answered.1
-    );
+    // Released: the reclaim thread drains the queue, with no further job.
+    until("the released queue drains", || {
+        fixture.maintenance().1 - answered.1 >= 32
+    });
     drop(operation);
     let closed = fixture
         .service
@@ -228,7 +245,8 @@ fn unmount(fixture: &Fixture, token: WorkspaceToken, discard: bool) -> Reply {
 /// A Commit that failed while an unmount held the Workspace leaves its capture
 /// folding back (`consolidating`) with the fold queued: the active counts are
 /// 0, yet the changes are there. The checked unmount refuses it, and the
-/// refusal drains the queue, so the fold does not wait for a later job.
+/// refusal hands the queue to the reclaim thread, so the fold does not wait
+/// for a later job.
 #[test]
 fn a_failed_commits_folding_capture_refuses_and_the_refusal_folds_it() {
     let fixture = fixture("unmount-folding");
@@ -244,21 +262,40 @@ fn a_failed_commits_folding_capture_refuses_and_the_refusal_folds_it() {
     let state = operation.overlay().state(route).unwrap();
     assert!(state.consolidating.is_some(), "{state:?}");
     assert_eq!((state.dirty_inodes, state.dirty_directory_entries), (0, 0));
+    let held = fixture.maintenance();
     let Reply::Dirty(report) = unmount(&fixture, token, false) else {
         panic!("a folding capture was closed as clean");
     };
     assert!(report.truncated, "{report:?}");
+    assert_eq!(fixture.maintenance(), held, "held (jobs, rows)");
+    // Observations hand nothing over, so only the ending hold folds it.
+    let folded = || {
+        operation
+            .overlay()
+            .observe_state(route)
+            .unwrap()
+            .consolidating
+            .is_none()
+    };
     drop(other);
-    // Still folding: the refused unmount held it. Its refusal drains the
-    // queue once its own hold is gone.
+    until("the released hold's fold", folded);
+    // The refusal alone: a fold queued and not handed over is refused, and
+    // the refusal's own hold, ending, hands it over.
+    let capture = operation.overlay().capture(route).unwrap();
+    operation
+        .overlay()
+        .call_deferred(route, move |db| db.resolve_failed_capture(capture))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!folded(), "a deferred job's fold ran");
     let before = fixture.maintenance();
     assert!(matches!(unmount(&fixture, token, false), Reply::Dirty(_)));
+    until("the refusal's fold", folded);
     assert!(
         fixture.maintenance().0 > before.0,
         "the refusal ran no step"
     );
     let state = operation.overlay().state(route).unwrap();
-    assert!(state.consolidating.is_none(), "{state:?}");
     assert!(state.dirty_inodes > 0, "{state:?}");
     // Folded: the report names the path again.
     let Reply::Dirty(report) = unmount(&fixture, token, false) else {
@@ -268,5 +305,44 @@ fn a_failed_commits_folding_capture_refuses_and_the_refusal_folds_it() {
     assert!(!report.truncated, "{report:?}");
     drop(operation);
     assert_eq!(unmount(&fixture, token, true), Reply::Unmounted(token));
+    fixture.cleanup();
+}
+
+/// An unmount that arrives while the reclaim thread works through a Commit's
+/// queue stops it, deletes the file and leaves the owner without a failure.
+#[test]
+fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
+    let fixture = fixture("unmount-draining");
+    // 1,024 rows of 32 KiB, and one step drops one of them.
+    let token = committed_of(&fixture, 84, 256);
+    let answered = fixture.maintenance();
+    let route = fixture
+        .service
+        .operation(token)
+        .unwrap()
+        .workspace()
+        .route();
+    // As the daemon does after the answer.
+    fixture.service.reclaim_after_commit(token);
+    until("the thread is at work", || {
+        fixture.maintenance().0 > answered.0
+    });
+    assert_eq!(unmount(&fixture, token, false), Reply::Unmounted(token));
+    assert!(
+        fixture.maintenance().1 - answered.1 < 1024,
+        "the unmount waited for the whole queue"
+    );
+    let roster = fixture.sdk.owner.client();
+    let gone = || {
+        roster
+            .observe_cleanup(None, route.namespace(), token.workspace.to_bytes())
+            .unwrap()
+            == layerfs_overlay::CleanupState::Gone
+    };
+    assert!(gone(), "the file outlived the unmount");
+    let stopped = fixture.maintenance();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(fixture.maintenance(), stopped, "a step ran after unmount");
+    assert!(roster.maintenance_failure().unwrap().is_none());
     fixture.cleanup();
 }

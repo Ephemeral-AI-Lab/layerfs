@@ -138,7 +138,7 @@ is a different install, placing a sealed Store file into a project volume; see
 | Admission flag | Success, or a `locally_settled` failure with no retained owner | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | `CapturedReader`, then `OperationOwner` | After the outcome is known, in that order; nothing is released on `Drop` | [`reader.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/reader.rs), [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | Captured generation | Install, or `resolve_failed` after a definite nonpublication: it becomes the consolidating generation and maintenance folds its rows back under the active one; an active row for the same name or inode wins | [`failed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/failed.rs) |
-| Readied maintenance | Not drained by the releases; the daemon calls `BoundWorkspace::reclaim` after it sent the answer, else the Workspace's next job drains it | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| Readied maintenance | Not run by the releases; the daemon calls `BoundWorkspace::reclaim` after it sent the answer, else the Workspace's next job hands it over. Either way the [reclaim thread](../overlay/lifetimes.md#maintenance) runs it and no call waits for it | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 
 `CapturedConstruction` is the receipt: the reader or owner not known released,
 the work counted and the release error that stopped the sequence
