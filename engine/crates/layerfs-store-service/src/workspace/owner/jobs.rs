@@ -1,7 +1,7 @@
 //! Calling-thread jobs under one Workspace connection lock.
 use super::{
     reclaim::step,
-    state::{elapsed, Shared},
+    state::{elapsed, HandBack, Shared},
 };
 use crate::{JobWork, OwnerWork, ServiceClass};
 use layerfs_overlay::{DatabaseProfile, Overlay, OverlayError, ProfileConfig, StatementKind};
@@ -313,12 +313,20 @@ impl OwnerClient {
             return Err(refuse(OwnerError::Overlay(OverlayError::Stale), action));
         }
         let requested = Instant::now();
+        let _back = HandBack(shared);
         let locked = shared.foreground(|| shared.state.lock());
         let mut state = match locked {
             Ok(state) => state,
             Err(_) => return Err(refuse(OwnerError::Stopped, action)),
         };
         let mut wait = elapsed(requested);
+        // Before readiness: it gives the lock up between steps.
+        if drain && class == ServiceClass::Mutation {
+            state = match step::make_room(shared, state) {
+                Ok(state) => state,
+                Err(_) => return Err(refuse(OwnerError::Stopped, action)),
+            };
+        }
         // A waiting Capture or known install owns a finite frontier: mutations
         // and source acquisitions that arrive later wait behind it here, before
         // any effect, so sustained traffic cannot keep extending what it awaits.
@@ -559,6 +567,7 @@ impl OwnerClient {
         publication: layerfs_overlay::Publication,
     ) -> Result<(), OwnerError> {
         let shared = self.connection()?;
+        let _back = HandBack(shared);
         let mut state = shared
             .foreground(|| shared.state.lock())
             .map_err(|_| OwnerError::Stopped)?;

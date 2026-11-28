@@ -181,6 +181,75 @@ fn drained(workspace: &BoundWorkspace) {
     });
 }
 
+/// The reclaim thread held on another Workspace: a job of `other` keeps that
+/// lock, and `other` is handed to the thread first, so it waits there and
+/// serves no one else. Released, or dropped by a failing test.
+struct Pin {
+    release: mpsc::Sender<()>,
+    job: std::thread::JoinHandle<()>,
+}
+
+impl Pin {
+    fn hold(fixture: &support::Fixture, other: &BoundWorkspace) -> Self {
+        let (entered, inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let client = fixture.owner.client();
+        let route = other.route();
+        let job = std::thread::spawn(move || {
+            client
+                .call(route, ServiceClass::General, None, move |_| {
+                    entered.send(()).ok();
+                    released.recv_timeout(Duration::from_secs(90)).ok();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        inside
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the other Workspace's lock is held");
+        other.reclaim().unwrap();
+        Self { release, job }
+    }
+
+    fn release(self) {
+        self.release.send(()).unwrap();
+        self.job.join().unwrap();
+    }
+}
+
+/// One Workspace's own totals: an observation, which waits on no other lock
+/// and hands nothing over.
+fn own(fixture: &support::Fixture, workspace: &BoundWorkspace) -> OwnerWork {
+    fixture
+        .owner
+        .client()
+        .workspace_client(workspace.route())
+        .unwrap()
+        .diagnostics()
+        .unwrap()
+}
+
+/// Writes new file `name` of eight 128 KiB windows and truncates it: 32 rows
+/// left for maintenance.
+fn churn(workspace: &BoundWorkspace, request: u64, name: &str) {
+    mutate(workspace, request, |root, apply| {
+        let serial = create(apply, root, name);
+        for index in 0..SMALL {
+            apply(Operation::Write {
+                serial,
+                position: Position::At((index * WRITE) as u64),
+                data: vec![3; WRITE].into(),
+            });
+        }
+        apply(Operation::SetAttributes {
+            serial,
+            mode: None,
+            mtime: None,
+            size: Some(0),
+        });
+    });
+}
+
 #[test]
 fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() {
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
@@ -264,40 +333,36 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
 }
 
 /// The first create after a Commit pays for none of the queue that Commit
-/// left, whatever its size. Before the fix the first job ran all of it, one
-/// step per row, before it returned.
+/// left, whatever its size. With the reclaim thread held elsewhere, nothing
+/// at all is reclaimed by the time the create returns. Before the fix the
+/// first job ran the whole queue, one step per row.
 #[test]
 fn the_first_create_after_a_large_commit_runs_none_of_its_backlog() {
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
     let fixture = fixture("commit-first-create");
+    let other = bound(&fixture, 73);
     for (id, writes) in [(74, SMALL), (75, LARGE)] {
         let (workspace, _) = committed_of(&fixture, id, writes);
         let backlog = writes as u64 * ROWS;
-        let before = work(&fixture);
+        let pin = Pin::hold(&fixture, &other);
+        let before = own(&fixture, &workspace);
         mutate(&workspace, 9002, |root, apply| {
             create(apply, root, "first.txt");
         });
-        let created = work(&fixture);
+        let created = own(&fixture, &workspace);
         assert_eq!(
-            created.maintenance_caller_jobs - before.maintenance_caller_jobs,
-            0,
-            "steps the create ran itself, backlog of {backlog} rows"
+            (created.maintenance_jobs, created.maintenance_rows),
+            (before.maintenance_jobs, before.maintenance_rows),
+            "(steps, rows) by the create's return, backlog of {backlog} rows"
         );
-        // The large queue is still mostly there when the create returns: the
-        // reclaim thread had only the time between the create's few jobs.
-        if writes == LARGE {
-            let dropped = created.maintenance_rows - before.maintenance_rows;
-            assert!(
-                dropped < backlog / 2,
-                "{dropped} of {backlog} rows dropped before the create returned"
-            );
-        }
+        pin.release();
         until("the backlog was that large", || {
-            maintenance(&fixture).1 - before.maintenance_rows >= backlog
+            own(&fixture, &workspace).maintenance_rows - before.maintenance_rows >= backlog
         });
         drained(&workspace);
         workspace.close().unwrap();
     }
+    other.close().unwrap();
     fixture.cleanup();
 }
 
@@ -310,50 +375,14 @@ fn rewriting_while_the_reclaim_thread_is_held_elsewhere_keeps_the_queue_bounded(
     let fixture = fixture("commit-bounded");
     let (other, _) = committed(&fixture, 76);
     let writer = bound(&fixture, 77);
-    // A job of `other` keeps its lock until told to end; the thread, handed
-    // that Workspace first, waits for the lock and serves no one else.
-    let (entered, inside) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let client = fixture.owner.client();
-    let route = other.route();
-    let pin = std::thread::spawn(move || {
-        client.call(route, ServiceClass::General, None, move |_| {
-            entered.send(()).ok();
-            released.recv_timeout(Duration::from_secs(90)).ok();
-            Ok(())
-        })
-    });
-    inside
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the other Workspace's lock is held");
-    other.reclaim().unwrap();
+    let pin = Pin::hold(&fixture, &other);
     // The writer's own counters: the owner's totals would wait on `other`.
-    let own = fixture
-        .owner
-        .client()
-        .workspace_client(writer.route())
-        .unwrap();
     // Each cycle writes a new 1 MiB file and truncates it: 32 rows left for
     // maintenance. 32 cycles are four times what may stay unmatched (8 MiB,
     // 256 rows).
     let mut most = 0;
     for cycle in 0..32 {
-        mutate(&writer, 9100 + cycle, |root, apply| {
-            let serial = create(apply, root, &format!("cycle{cycle}.bin"));
-            for index in 0..SMALL {
-                apply(Operation::Write {
-                    serial,
-                    position: Position::At((index * WRITE) as u64),
-                    data: vec![cycle as u8; WRITE].into(),
-                });
-            }
-            apply(Operation::SetAttributes {
-                serial,
-                mode: None,
-                mtime: None,
-                size: Some(0),
-            });
-        });
+        churn(&writer, 9100 + cycle, &format!("cycle{cycle}.bin"));
         let operation = writer.operation().unwrap();
         let rows = operation
             .overlay()
@@ -363,7 +392,7 @@ fn rewriting_while_the_reclaim_thread_is_held_elsewhere_keeps_the_queue_bounded(
             .payload_cells;
         most = most.max(rows);
     }
-    let helped = own.diagnostics().unwrap();
+    let helped = own(&fixture, &writer);
     assert!(helped.maintenance_caller_jobs > 0, "no write helped");
     assert_eq!(
         helped.maintenance_caller_jobs, helped.maintenance_jobs,
@@ -372,13 +401,11 @@ fn rewriting_while_the_reclaim_thread_is_held_elsewhere_keeps_the_queue_bounded(
     // The limit and a cycle beyond it, not the 1,024 rows written. The
     // committed rows of no other Workspace count here.
     assert!(most <= 256 + 2 * 32, "{most} rows queued at once");
-    release.send(()).unwrap();
-    pin.join().unwrap().unwrap();
+    pin.release();
     // Handed back by nothing but the writer's earlier jobs: the freed thread
     // drains both Workspaces while they are idle.
     until("the drain after the load", || {
-        let now = own.diagnostics().unwrap();
-        now.maintenance_rows >= 32 * 32
+        own(&fixture, &writer).maintenance_rows >= 32 * 32
     });
     drained(&writer);
     drained(&other);
@@ -405,12 +432,14 @@ fn rewriting_while_the_reclaim_thread_is_held_elsewhere_keeps_the_queue_bounded(
 }
 
 /// Truncating or unlinking a large uncommitted file returns without its
-/// rows, and so does the create after it. Before the fix the truncate or
-/// unlink job itself ran one step per row before it returned.
+/// rows, and so does the create after it. With the reclaim thread held
+/// elsewhere nothing is reclaimed by then. Before the fix the truncate or
+/// unlink job itself ran one step per row.
 #[test]
 fn truncating_or_unlinking_a_large_file_runs_none_of_its_reclamation() {
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
     let fixture = fixture("commit-large-truncate");
+    let other = bound(&fixture, 81);
     for (id, unlink) in [(82, false), (83, true)] {
         let workspace = bound(&fixture, id);
         let (mut parent, mut serial) = (0, 0);
@@ -426,7 +455,8 @@ fn truncating_or_unlinking_a_large_file_runs_none_of_its_reclamation() {
             }
         });
         let backlog = LARGE as u64 * ROWS;
-        let before = work(&fixture);
+        let pin = Pin::hold(&fixture, &other);
+        let before = own(&fixture, &workspace);
         mutate(&workspace, 9005, |root, apply| {
             if unlink {
                 apply(Operation::Unlink {
@@ -443,23 +473,156 @@ fn truncating_or_unlinking_a_large_file_runs_none_of_its_reclamation() {
             }
             create(apply, root, "after.txt");
         });
-        let after = work(&fixture);
+        let after = own(&fixture, &workspace);
         assert_eq!(
-            after.maintenance_caller_jobs - before.maintenance_caller_jobs,
-            0,
-            "steps the calls ran themselves, unlink={unlink}"
+            (after.maintenance_jobs, after.maintenance_rows),
+            (before.maintenance_jobs, before.maintenance_rows),
+            "(steps, rows) by the calls' return, unlink={unlink}"
         );
-        let dropped = after.maintenance_rows - before.maintenance_rows;
-        assert!(
-            dropped < backlog / 2,
-            "{dropped} of {backlog} rows dropped before the calls returned, unlink={unlink}"
-        );
+        pin.release();
         until("the rows go", || {
-            maintenance(&fixture).1 - before.maintenance_rows >= backlog
+            own(&fixture, &workspace).maintenance_rows - before.maintenance_rows >= backlog
         });
         drained(&workspace);
         workspace.close().unwrap();
     }
+    other.close().unwrap();
+    fixture.cleanup();
+}
+
+/// The reclaim thread and a write's own help meet on one Workspace. The
+/// thread stands aside for the write, so the write must hand the Workspace
+/// back: with no further job and no reply attempt, the queue still drains.
+/// Whether the two collide in a round is up to the scheduler.
+#[test]
+fn the_thread_and_a_helping_write_on_one_workspace_leave_nothing_parked() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("commit-meet");
+    let other = bound(&fixture, 85);
+    let writer = bound(&fixture, 86);
+    let mut serial = 0;
+    mutate(&writer, 9200, |root, apply| {
+        serial = create(apply, root, "met.bin");
+    });
+    for round in 0..8 {
+        let pin = Pin::hold(&fixture, &other);
+        // Past the unmatched limit, with the queue left to the writes.
+        for cycle in 0..12 {
+            let request = 9300 + round * 16 + cycle;
+            churn(&writer, request, &format!("r{round}c{cycle}.bin"));
+        }
+        let operation = writer.operation().unwrap();
+        let route = operation.workspace().route();
+        let source = operation
+            .overlay()
+            .acquire_base_source(route, 9900 + round)
+            .unwrap();
+        let view = operation.workspace().view_for_source(source).unwrap();
+        let queued = own(&fixture, &writer);
+        pin.release();
+        // The thread turns to the writer as this one write runs.
+        let applied = operation
+            .workspace()
+            .mutate(
+                operation.overlay(),
+                operation.ports(),
+                &view,
+                Operation::Write {
+                    serial,
+                    position: Position::At(0),
+                    data: vec![round as u8; 2 * WRITE].into(),
+                },
+                Time {
+                    seconds: 123,
+                    nanoseconds: 0,
+                },
+            )
+            .unwrap();
+        let Outcome::Applied { publication, .. } = applied else {
+            panic!("Workspace mutation: {applied:?}");
+        };
+        // Only observations from here: nothing hands the Workspace back.
+        let mut last = queued.maintenance_rows;
+        let mut since = Instant::now();
+        until("the thread stops", || {
+            let now = own(&fixture, &writer).maintenance_rows;
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+            since.elapsed() >= Duration::from_millis(500)
+        });
+        let left = operation
+            .overlay()
+            .resources()
+            .unwrap()
+            .counts
+            .maintenance_targets;
+        assert_eq!(left, 0, "round {round}: the queue was left parked");
+        operation.overlay().reply_attempted(publication).unwrap();
+        drop(view);
+        operation
+            .overlay()
+            .release_base_source(route, source)
+            .unwrap();
+    }
+    writer.close().unwrap();
+    other.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A truncate leaves its pages queued. On a file with no room to grow, the
+/// next write runs the queue first and reuses them: before the queue moved
+/// off the caller's path the truncate had already freed them.
+#[test]
+fn a_write_on_a_full_file_reuses_what_a_truncate_left_queued() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    // 10 MiB of pages: one 6 MiB file fits, two do not.
+    let fixture = support::Fixture::with_quota("commit-quota", 2_600, |source| {
+        std::fs::write(source.join("keep.txt"), b"kept").unwrap();
+        1
+    });
+    fixture.fork("lane");
+    let other = bound(&fixture, 87);
+    let writer = bound(&fixture, 88);
+    let mut serial = 0;
+    mutate(&writer, 9400, |root, apply| {
+        serial = create(apply, root, "big.bin");
+        for index in 0..48 {
+            apply(Operation::Write {
+                serial,
+                position: Position::At((index * WRITE) as u64),
+                data: vec![1; WRITE].into(),
+            });
+        }
+    });
+    let pin = Pin::hold(&fixture, &other);
+    mutate(&writer, 9401, |root, apply| {
+        apply(Operation::SetAttributes {
+            serial,
+            mode: None,
+            mtime: None,
+            size: Some(0),
+        });
+        let copy = create(apply, root, "copy.bin");
+        for index in 0..48 {
+            apply(Operation::Write {
+                serial: copy,
+                position: Position::At((index * WRITE) as u64),
+                data: vec![2; WRITE].into(),
+            });
+        }
+    });
+    assert!(own(&fixture, &writer).maintenance_caller_jobs > 0);
+    pin.release();
+    drained(&writer);
+    writer.close().unwrap();
+    other.close().unwrap();
+    assert!(fixture
+        .owner
+        .client()
+        .maintenance_failure()
+        .unwrap()
+        .is_none());
     fixture.cleanup();
 }
 

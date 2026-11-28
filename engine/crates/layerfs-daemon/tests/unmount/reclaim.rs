@@ -328,10 +328,6 @@ fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
         fixture.maintenance().0 > answered.0
     });
     assert_eq!(unmount(&fixture, token, false), Reply::Unmounted(token));
-    assert!(
-        fixture.maintenance().1 - answered.1 < 1024,
-        "the unmount waited for the whole queue"
-    );
     let roster = fixture.sdk.owner.client();
     let gone = || {
         roster

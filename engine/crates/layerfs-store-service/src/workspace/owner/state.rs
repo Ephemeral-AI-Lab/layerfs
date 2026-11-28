@@ -133,9 +133,19 @@ impl State {
         }
     }
 }
+/// Hands the Workspace back when a foreground caller leaves, by any path: the
+/// reclaim thread may have stood aside for it. Declare it before the lock
+/// guard, so it drops after the lock is released.
+pub struct HandBack<'a>(pub &'a Arc<Shared>);
+impl Drop for HandBack<'_> {
+    fn drop(&mut self) {
+        self.0.hand_back(false);
+    }
+}
 impl Shared {
     /// Takes the lock as a foreground caller, counted in `waiting` while it
-    /// waits, so the reclaim thread takes no step ahead of it.
+    /// waits, so the reclaim thread takes no step ahead of it. The caller
+    /// holds a `HandBack`.
     pub fn foreground<T>(&self, lock: impl FnOnce() -> T) -> T {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let locked = lock();
