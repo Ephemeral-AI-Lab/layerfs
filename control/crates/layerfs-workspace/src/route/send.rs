@@ -46,6 +46,11 @@ pub struct Mounted {
 /// `.` and `-` trimmed from its ends. A Branch whose default is then empty
 /// or reserved is refused `InvalidInput` with a `fix` naming `--name`.
 pub fn default_name(sandbox: &str, branch: &str) -> Result<WorkspaceName> {
+    default_name_of(sandbox, branch, "")
+}
+
+/// [`default_name`] of a mount whose `fix` keeps the options `flag`.
+fn default_name_of(sandbox: &str, branch: &str, flag: &str) -> Result<WorkspaceName> {
     let mapped: String = (branch.chars())
         .map(|c| c.to_ascii_lowercase())
         .map(|c| match c {
@@ -66,7 +71,7 @@ pub fn default_name(sandbox: &str, branch: &str) -> Result<WorkspaceName> {
         with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {sandbox} {branch} --name <name>",
+                "layerfs workspace mount {sandbox} {branch} --name <name>{flag}",
                 sandbox = shell_word(sandbox),
                 branch = shell_word(branch)
             ),
@@ -148,6 +153,12 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // unresolved (#536 §7.1)
     record.free()?;
     let branch = request.branch.as_deref().unwrap_or("");
+    // every suggested mount keeps the caller's writeback choice
+    let flag = if request.writeback {
+        " --writeback"
+    } else {
+        ""
+    };
     if branch == "main" {
         // main is the project's line of Layers, not a Branch (#535 terminal pass)
         let project = record.project().unwrap_or("<project>").to_owned();
@@ -161,7 +172,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         return Err(with_fix(
             refusal,
             format!(
-                "layerfs branch fork {project} {work} && layerfs workspace mount {sandbox} {work}",
+                "layerfs branch fork {project} {work} && layerfs workspace mount {sandbox} {work}{flag}",
                 project = shell_word(&project),
                 sandbox = shell_word(name),
             ),
@@ -171,17 +182,12 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // default the Branch's own, made valid
     let named = match &request.name {
         Some(text) => WorkspaceName::parse(text)?,
-        None => default_name(name, branch)?,
+        None => default_name_of(name, branch, flag)?,
     };
     let call = Call::Mount {
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
         writeback: request.writeback,
-    };
-    let flag = if request.writeback {
-        " --writeback"
-    } else {
-        ""
     };
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
         "Exists" => with_fix(

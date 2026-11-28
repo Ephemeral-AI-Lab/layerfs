@@ -281,3 +281,39 @@ fn a_mount_of_main_forks_an_unused_branch_name() {
     std::fs::remove_dir_all(&home).unwrap();
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// A `--writeback` mount's suggested commands keep the flag.
+#[test]
+fn a_writeback_mount_s_fix_keeps_the_flag() {
+    let home = home_with_a_named_workspace("writeback-fix");
+    let mount = |branch: &str| {
+        fix_of(
+            &home,
+            "workspace.mount",
+            &[
+                ("sandbox", t("one")),
+                ("branch", t(branch)),
+                ("writeback", SdkValue::Bool(true)),
+            ],
+        )
+    };
+    let (code, fix) = mount("Dev");
+    assert_eq!(code, "Exists");
+    assert_eq!(
+        fix,
+        "layerfs workspace mount one Dev --name dev-2 --writeback"
+    );
+    let (code, fix) = mount("__");
+    assert_eq!(code, "InvalidInput");
+    assert_eq!(
+        fix,
+        "layerfs workspace mount one __ --name <name> --writeback"
+    );
+    let (code, fix) = mount("main");
+    assert_eq!(code, "InvalidInput");
+    assert_eq!(
+        fix,
+        "layerfs branch fork shop/app work && layerfs workspace mount one work --writeback"
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}
