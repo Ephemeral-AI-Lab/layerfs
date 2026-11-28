@@ -174,7 +174,8 @@ fn built() -> Result<(), String> {
 /// The daemon's command line (`HelperSpec::daemon_command`: through the
 /// runtime layer's loader when the spec names one). Its environment is this
 /// stage's, which the launcher cleared (only `PATH` and LayerFS's own
-/// settings), with no loader variable, so nothing reaches the loader but the
+/// settings), plus what `daemon_command` sets (the runtime and the allocator
+/// limits), with no `LD_` variable, so nothing reaches the loader but the
 /// bundle's libraries.
 fn daemon(spec: &HelperSpec) -> Result<Command, String> {
     let mut daemon = spec
