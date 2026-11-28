@@ -8,7 +8,7 @@ program pages and the pack cache, within [Physical storage](README.md).
 
 | | |
 | --- | --- |
-| Source | [`encoding/`](../../../../core/crates/layerfs-storage/src/encoding): [`codec.rs`](../../../../core/crates/layerfs-storage/src/encoding/codec.rs), [`full.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/full.rs), [`decode.rs`](../../../../core/crates/layerfs-storage/src/encoding/decode.rs), [`delta/`](../../../../core/crates/layerfs-storage/src/encoding/delta), [`pool/`](../../../../core/crates/layerfs-storage/src/encoding/pool), [`cache.rs`](../../../../core/crates/layerfs-storage/src/pack/cache.rs), [`units.rs`](../../../../core/crates/layerfs-storage/src/pack/units.rs) |
+| Source | [`encoding/`](../../../../core/crates/layerfs-storage/src/encoding): [`codec.rs`](../../../../core/crates/layerfs-storage/src/encoding/codec.rs), [`full.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/full.rs), [`regions.rs`](../../../../core/crates/layerfs-storage/src/encoding/regions.rs), [`decode.rs`](../../../../core/crates/layerfs-storage/src/encoding/decode.rs), [`delta/`](../../../../core/crates/layerfs-storage/src/encoding/delta), [`pool/`](../../../../core/crates/layerfs-storage/src/encoding/pool), [`cache.rs`](../../../../core/crates/layerfs-storage/src/pack/cache.rs), [`units.rs`](../../../../core/crates/layerfs-storage/src/pack/units.rs) |
 
 ## codec.rs and full.rs
 
@@ -39,7 +39,12 @@ program pages and the pack cache, within [Physical storage](README.md).
 `codec.rs` is the only module allowed `unsafe`; its header lists the whole
 zstd FFI inventory and each block has a SAFETY note. A failed codec call is
 returned; no other codec is tried. Finished workspace regions go to a
-process-wide idle list, at most one per available CPU per kind.
+process-wide idle list per kind
+([`regions.rs`](../../../../core/crates/layerfs-storage/src/encoding/regions.rs),
+F-043), bounded by what is in use: a returned region is kept only while no more
+are idle than are still lent out, one is always kept, and there is never more
+than one idle region per available CPU. A Save or read that runs alone reuses
+the one kept region; after a burst of concurrent Saves a single region stays.
 
 | Record per lane (LE `u32` lengths) | Layout |
 | --- | --- |

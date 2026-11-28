@@ -8,6 +8,7 @@ use crate::{
             select::{DeltaCounters, DepthCache, LosingBases},
         },
         pool::PoolReader,
+        regions::RegionPool,
         CompressionWorkspace, DecompressionWorkspace, GroupCache,
     },
     error::StorageResult,
@@ -21,22 +22,12 @@ use std::{
     cell::{RefCell, RefMut},
     collections::BTreeMap,
     ops::{Deref, DerefMut},
-    sync::{Mutex, PoisonError},
 };
 
 /// Encode and decode regions of finished Saves, kept for the next Save
-/// (F-043).
-///
-/// Each Save used to allocate and zero its own 16 MiB encode region (and its
-/// 1 MiB decode region) and free them at the end. glibc then kept a freed
-/// region in the allocator arena of the thread that ran it, so a process
-/// making Commits on a thread pool held about one region per thread arena:
-/// 1.2 GB measured in the SDK runner. Only plain regions are kept, never a
-/// zstd context, and at most one per available CPU per kind; a region past
-/// that is freed. Releasing them when the Store closes is a follow-up once
-/// `store/handle.rs` is free.
-static IDLE_ENCODE: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-static IDLE_DECODE: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+/// (F-043), as many as concurrent Saves need ([`RegionPool`]).
+static IDLE_ENCODE: RegionPool = RegionPool::new();
+static IDLE_DECODE: RegionPool = RegionPool::new();
 
 /// A codec workspace built in a plain region.
 pub(super) trait Region: Sized {
@@ -70,16 +61,21 @@ impl Region for DecompressionWorkspace {
 /// A Save's workspace; its region returns to `idle` when dropped.
 pub(super) struct Kept<W: Region> {
     workspace: Option<W>,
-    idle: &'static Mutex<Vec<Vec<u64>>>,
+    idle: &'static RegionPool,
 }
 impl<W: Region> Kept<W> {
-    fn new(idle: &'static Mutex<Vec<Vec<u64>>>) -> StorageResult<Self> {
-        let region = idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
-        let workspace = Some(match region {
+    fn new(idle: &'static RegionPool) -> StorageResult<Self> {
+        let region = idle.borrow();
+        // Made before the workspace, so a failed build still ends the borrow.
+        let mut kept = Self {
+            workspace: None,
+            idle,
+        };
+        kept.workspace = Some(match region {
             Some(region) => W::in_region(region)?,
             None => W::fresh()?,
         });
-        Ok(Self { workspace, idle })
+        Ok(kept)
     }
 }
 impl<W: Region> Deref for Kept<W> {
@@ -95,14 +91,8 @@ impl<W: Region> DerefMut for Kept<W> {
 }
 impl<W: Region> Drop for Kept<W> {
     fn drop(&mut self) {
-        let Some(region) = self.workspace.take().and_then(W::into_region) else {
-            return;
-        };
-        let bound = std::thread::available_parallelism().map_or(1, usize::from);
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < bound {
-            idle.push(region);
-        }
+        self.idle
+            .give_back(self.workspace.take().and_then(W::into_region));
     }
 }
 

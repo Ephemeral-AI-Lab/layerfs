@@ -13,6 +13,7 @@
 pub mod codec;
 pub mod delta;
 pub mod pool;
+pub mod regions;
 
 mod decode;
 
