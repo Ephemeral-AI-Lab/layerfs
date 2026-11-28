@@ -190,6 +190,7 @@ fn relink(
                 force: false,
                 message: Some("relink".to_owned()),
                 expected: None,
+                writeback: false,
             },
             CommitVia::Files,
         )

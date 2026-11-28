@@ -89,6 +89,22 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             token,
             name: "feature-login".into(),
         },
+        Request::AttachWith {
+            token,
+            writeback: true,
+            name: None,
+        },
+        Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+        },
+        Request::AttachWith {
+            token,
+            writeback: true,
+            name: Some("feature-login".into()),
+        },
+        Request::Drain(token),
         Request::Locate(token.workspace),
         Request::Fork(ForkRequest {
             stack: binding.branch.stack,
@@ -160,14 +176,20 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         "a-",
         &"a".repeat(64),
     ] {
-        let call = Call {
-            id: 1,
-            request: Request::AttachNamed {
+        for request in [
+            Request::AttachNamed {
                 token,
                 name: name.into(),
             },
-        };
-        assert!(call.encode().is_err(), "{name:?}");
+            Request::AttachWith {
+                token,
+                writeback: true,
+                name: Some(name.into()),
+            },
+        ] {
+            let call = Call { id: 1, request };
+            assert!(call.encode().is_err(), "{name:?}");
+        }
     }
     assert_eq!(checked_mount_name("a.b_c-1"), Ok("a.b_c-1"));
 }
@@ -211,6 +233,7 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             kernel: None,
         })),
         Reply::Unmounted(token),
+        Reply::Drained(token),
         Reply::Forked(binding.clone()),
         Reply::History(PageResult {
             records: vec![record(); HISTORY_WINDOW as usize],

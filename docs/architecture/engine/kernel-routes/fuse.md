@@ -39,9 +39,9 @@ fuse -> workspace, never back.
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
-| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, writeback caching included | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
-| `max_background`, `congestion_threshold` | 1, 1 | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Receive loops | `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2 | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
 
@@ -124,7 +124,7 @@ reader holds its loop; two loops let one request proceed while another waits.
 | `Declined::NoSpace`, `Contended`, `TargetTooLong` | `ENOSPC`, `EAGAIN`, `ENAMETOOLONG` | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Missing LOOKUP name | Negative entry (node 0), 60 s entry TTL; every create, link, mkdir, symlink or rename through the mount replaces it | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
 | FLUSH, FSYNC, FSYNCDIR and the unsupported set | `ENOSYS` | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
-| Shared-mapping store | WRITE with `FUSE_WRITE_CACHE`, counted in `store_units`, at its own offset | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
+| Shared-mapping store | WRITE with `FUSE_WRITE_CACHE`, counted in `store_units`, at its own offset (a writeback mount: an ordinary WRITE, below) | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
 | WRITE through an `O_APPEND` descriptor (the file flags of every WRITE, ABI 7.9) | Written at the file's end as the engine job finds it (`Position::End`), not at the kernel's offset; the full count is replied, then the inode's pages are invalidated if the two ends differ | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs), [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
 | Reply not composable from the published result | `EIO`, request retained | [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
 
@@ -137,7 +137,8 @@ reader holds its loop; two loops let one request proceed while another waits.
 
 ### Writes and `O_APPEND`
 
-With writeback caching off the kernel asks for no attributes before a WRITE:
+This section is the default profile; a [writeback mount](#writeback-mounts)
+sends every WRITE at the kernel's offset. With writeback caching off the kernel asks for no attributes before a WRITE:
 it resolves `O_APPEND` in `generic_write_checks` against the size it caches.
 A merged install expires the attributes of a changed file (`inval_inode`)
 but leaves that size, so until the next attribute read the kernel's end of a
@@ -230,3 +231,106 @@ re-run or broaden those proofs.
 - [Kernel routes](README.md): ports, operations and coherence rules.
 - [Daemon](../daemon/README.md), [Daemon: Control calls](../daemon/control-calls.md): who attaches, detaches, drains and forces.
 - [Overlay](../overlay/README.md): open state and lookup references.
+
+## Writeback mounts
+
+A Workspace attached with `AttachWith { writeback: true }` (`--writeback`)
+negotiates `FUSE_WRITEBACK_CACHE`. The kernel then owns the file size and
+`O_APPEND`, keeps written pages dirty and writes them out later as WRITEs
+carrying `FUSE_WRITE_CACHE`. The adapter sends every WRITE of such a mount
+as `Position::At(offset)` with `cached` false: no mapped-store clip, no
+`Position::End` and no deferred page invalidation. FLUSH, FSYNC and
+FSYNCDIR still answer `ENOSYS`: the kernel writes its dirty pages out, waits
+for the replies and reports a refused one before it consults
+`no_flush`/`no_fsync`, so `close`, `fsync` and `msync` return after the
+write-out. `syncfs` does not wait for FUSE write-out and is not used.
+
+A refused write-out WRITE (one carrying `FUSE_WRITE_CACHE`; a direct
+WRITE's error is its writer's answer) records its serial on the session
+(`KernelSession::take_writeout_failures`); the next Commit refuses `Failed`
+at `commit:writeback` naming up to 16 paths and the count (`N file(s) with
+no name left` for unlinked ones), and clears the record. The writer's own
+`fsync` or `msync` still reports the error (`errseq`), but the drain's
+`fsync` and close consume the error the kernel keeps on the file
+(`AS_EIO`), so a writer's later `close` may return 0: the Commit's refusal
+is the report that cannot be missed.
+
+The daemon drains before a Commit, for `Request::Drain` (sent by the control
+route before a status) and before a normal unmount's dirty check; a
+discarding or forced unmount does not. The drain opens every linked file the
+mount holds open through a writable handle by a name the kernel itself gave
+it, checks it, `fsync`s and closes it. A writeback mount records, for each
+regular file the kernel references, every `(parent, name)` it received the
+file under (LOOKUP, a READDIRPLUS entry's own name, CREATE, MKNOD, LINK),
+moves the name on a rename, removes it on an unlink or a rename over it
+(only that name of a hard-linked file) and drops them all on FORGET (overlay
+`kernel/names.rs`); directories keep their retained parents. `ls -l` and
+`find` list through READDIRPLUS, so the kernel references the listed files
+without a LOOKUP, and their names are recorded there. The record is one map
+entry per file with its names packed in one allocation, changed in place
+under its own undo log, with no index by name: a binding change finds the
+files that held the name among the serials its own job changed or bound,
+and a name left stale another way (a merge rebinding it) only fails its
+walk's identity check. Measured at 20,000 files looked up through
+READDIRPLUS (`tests/writeback_faults2/memory.rs`), the mount's resident
+memory exceeds a default mount's by about 1.6 MiB, about 85 bytes per file
+with its 14-byte name. The drain walks a name's chain from the mount
+directory with `openat`: each directory `O_PATH | O_DIRECTORY |
+O_NOFOLLOW`, the file `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, and `fstat` must
+show a regular file with the serial's inode on the mount directory's own
+device (`st_dev`). So a renamed directory is walked at its current name,
+depth is no path length limit, no symlink is followed, no FIFO opened and
+nothing mounted below the Workspace reached. A file none of its kernel
+names reaches (none recorded: opened by a name since unlinked, its other
+names never looked up; or each gone under it, a directory above it renamed
+by an installed merge) is named from the live view instead, as the dirty
+check names it, its components kept as raw bytes, and walked the same way
+(a limit of this fallback: a file with no binding of its own under a
+directory the Workspace renamed takes its base path, the directory's old
+name, so its walk fails and the drain refuses).
+An unlinked file is skipped: it is not committed. A file that no name
+reaches refuses `Busy` (`commit:drain`, `drain`, `unmount:drain`) naming
+what is known. Dirty pages exist only while a file is open, since its
+release writes them out; RELEASE follows `close` asynchronously, so a drain
+right after a close can still open that file once, which is harmless. A
+drain lasts as long as the kernel takes to write the dirty bytes out: each
+`fsync` waits for that file's write-out, so a large unwritten file makes the
+Commit, status (`Drain`) or unmount that drains wait for it; the reserved
+recovery slot serves `Drain` for status all the same.
+
+A merged Commit of a writeback Workspace refuses `LiveConflict` (`Busy`)
+when a regular file the merge changes is referenced by the kernel (a lookup
+with a count, or an open file of the mount): its cached pages and size could
+not be corrected by an install. A file the kernel does not reference has
+neither, so the merge installs as on a default mount. Before the unheld
+check refuses for files the kernel references only through cached names
+(no descriptor or mapping), the Commit sends `inval_entry` for every
+recorded name of every such file, however many (only the refusal is limited
+to 16 paths), outside every owner job and lock, and waits at most 100 ms for
+the references to go (FORGET); gone, the held check decides. The mutation
+hold does not stop a first LOOKUP, so the install's own owner job, which
+swaps the root kernel lookups see, checks the references again: one found
+there to a regular file (a symlink, directory or special file is never
+refused; a writeback mount records a name for exactly the regular files the
+kernel references, so the job knows the kind without a read) refuses the
+install. After the publication that is `LiveConflict` with the Commit
+published and the Workspace not advanced (`LocalFailure`); its next Commit,
+or a normal unmount of the writeback mount, resolves it once, after a drain
+(so a still-open late descriptor's dirty pages are rows it sees) and with the
+same release first. If only kernel references still block it, the install waits:
+the request is refused with that `LiveConflict` again (`Busy`, publication
+known), and rows written meanwhile over files the merge did not change stay
+valid on the merged root. If rows written since the capture overlap what the
+merge changed (a late writer's bytes), the custody is settled instead: the
+capture folds back onto the old base and the Commit continues as an
+ordinary merged Commit with the Branch head that holds the publication. Its
+merge base is the capture's own candidate root, not the old base: the
+publication already holds the capture's changes, so only the rows written
+since and what the head gained since are merged, and another Workspace's
+later delete or revert of the capture's change is kept. An overlap becomes
+the usual content `Conflict` (both sides kept) or a `LiveConflict` while
+referenced, and no byte is dropped. A discarding unmount of a writeback
+mount needs no resolution: it ends the Workspace and the publication stays
+in the Branch.
+Proofs:
+[`tests/writeback`](../../../../engine/crates/layerfs-daemon/tests/writeback/main.rs).

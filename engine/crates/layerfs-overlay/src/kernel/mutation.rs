@@ -75,18 +75,23 @@ impl Overlay {
                     .transpose()?
             }
         };
+        // The one binding this job published for the entry.
+        let name = changes.directory_entries.iter().find(|entry| {
+            entry.parent == parent
+                && matches!(entry.binding, crate::Binding::Bound { serial: bound, .. } if bound == serial)
+        });
         if directory {
-            // The one binding this job published for the directory.
-            let name = changes
-                .directory_entries
-                .iter()
-                .find(|entry| {
-                    entry.parent == parent
-                        && matches!(entry.binding, crate::Binding::Bound { serial: bound, .. } if bound == serial)
-                })
+            let name = name
                 .map(|entry| entry.name.as_slice())
                 .ok_or(OverlayError::Invalid("kernel entry binding"))?;
             self.set_kernel_parent(mount, serial, parent, name)?;
+        } else if let Some(entry) = name.filter(|_| {
+            changes
+                .inodes
+                .iter()
+                .any(|inode| inode.serial == serial && inode.kind == crate::InodeKind::File)
+        }) {
+            self.note_kernel_name(mount, serial, parent, &entry.name)?;
         }
         Ok(KernelApplied { publication, file })
     }

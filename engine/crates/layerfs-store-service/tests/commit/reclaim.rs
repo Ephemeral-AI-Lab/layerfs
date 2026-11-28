@@ -130,6 +130,7 @@ fn committed_of(fixture: &support::Fixture, id: u8, writes: usize) -> (BoundWork
             force: false,
             message: Some("new file".into()),
             expected: None,
+            writeback: false,
         })
         .unwrap_or_else(|failure| panic!("Workspace Commit: {failure:?}"));
     assert!(matches!(

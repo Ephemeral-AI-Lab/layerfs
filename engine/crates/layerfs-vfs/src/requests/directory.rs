@@ -291,22 +291,28 @@ impl DirectoryBatch {
     /// `accepted` is the prefix the reply buffer took; only published offsets
     /// can make a handle's fence answer, so a reused reply adopts nothing.
     pub fn adopt(&mut self, accepted: usize) {
-        let entries: Vec<(u64, bool, Vec<u8>)> = self.batch.entries[..accepted]
+        let Some(offer) = self.batch.publish.as_mut() else {
+            return;
+        };
+        // Each handle's kind and name go with it: a directory's name is its
+        // retained parent name, a regular file's the one a writeback mount
+        // records (none is copied for a mount that records none).
+        let naming = offer.records_names();
+        let entries: Vec<(u64, bool, bool, Vec<u8>)> = self.batch.entries[..accepted]
             .iter()
             .filter(|entry| entry.stat.is_some())
             .map(|entry| {
                 let directory = entry.kind == InodeKind::Directory;
-                let name = if directory {
+                let regular = entry.kind == InodeKind::RegularFile;
+                let name = if directory || (regular && naming) {
                     entry.name.clone()
                 } else {
                     Vec::new()
                 };
-                (entry.serial, directory, name)
+                (entry.serial, directory, regular, name)
             })
             .collect();
-        if let Some(offer) = self.batch.publish.as_mut() {
-            offer.adopt(entries);
-        }
+        offer.adopt(entries);
     }
     /// The facts of the directory this reply lists, for its `dir_attributes`.
     pub fn directory(&self) -> Option<&ViewStat> {

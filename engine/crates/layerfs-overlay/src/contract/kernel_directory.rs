@@ -92,6 +92,8 @@ pub struct KernelCookieOffer {
     pub(crate) published: Published,
     /// The entries this reply hands handles out for; empty for a READDIR.
     pub(crate) handled: Vec<KernelCookieEntry>,
+    /// The mount records regular files' names (a writeback mount).
+    pub(crate) naming: bool,
 }
 /// What an offer found among the handle's published replies.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,6 +114,12 @@ impl KernelCookieOffer {
     pub const fn first(&self) -> u64 {
         self.first
     }
+    /// Whether the mount records regular files' names, so
+    /// [`Self::adopt`] needs theirs; a default mount needs directories'
+    /// names alone.
+    pub const fn records_names(&self) -> bool {
+        self.naming
+    }
     /// Whether publishing this offer retires the handle's earlier replies.
     /// Such an offer is published even when its reply accepted no name.
     pub const fn rewinds(&self) -> bool {
@@ -128,13 +136,15 @@ impl KernelCookieOffer {
     /// the publishing visit takes one kernel lookup reference for each of
     /// them and records a directory's parent, so a handle the client later
     /// presents resolves without a LOOKUP of its own. Each entry is its
-    /// serial, whether it is a directory and its name in the listing.
-    pub fn adopt(&mut self, entries: impl IntoIterator<Item = (u64, bool, Vec<u8>)>) {
+    /// serial, whether it is a directory or a regular file, and its name in
+    /// the listing.
+    pub fn adopt(&mut self, entries: impl IntoIterator<Item = (u64, bool, bool, Vec<u8>)>) {
         self.handled = entries
             .into_iter()
-            .map(|(serial, directory, name)| KernelCookieEntry {
+            .map(|(serial, directory, regular, name)| KernelCookieEntry {
                 serial,
                 directory,
+                regular,
                 name,
             })
             .collect();
@@ -146,5 +156,7 @@ pub struct KernelCookieEntry {
     pub serial: u64,
     /// A directory's parent and name are recorded with its reference.
     pub directory: bool,
+    /// A writeback mount records a regular file's name.
+    pub regular: bool,
     pub name: Vec<u8>,
 }

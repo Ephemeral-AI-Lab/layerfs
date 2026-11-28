@@ -121,6 +121,11 @@ pub struct CommitOptions {
     /// own transaction; another head is refused `HeadMoved` and nothing is
     /// published. A forced Commit then displaces only this head.
     pub expected: Option<layerfs_history::NodeId>,
+    /// The Workspace is mounted with the kernel writeback cache. A merge
+    /// that changes a regular file the kernel references is then refused
+    /// `LiveConflict`: the kernel may cache that file's pages and size
+    /// (`live.rs`).
+    pub writeback: bool,
 }
 /// A Commit merged with a Branch head that moved since the Workspace bound.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,6 +191,9 @@ pub struct CommitFailure {
     /// the merge changed against it (`live.rs`), which an install of the
     /// merged root checks again.
     pub merged_over: Option<(FilesystemRootId, Arc<[u64]>)>,
+    /// The Commit ran for a writeback Workspace: that install checks the
+    /// kernel's references too (`live.rs`).
+    pub writeback: bool,
 }
 impl CommitFailure {
     pub(super) fn new(error: CommitError, workspace: WorkspaceId, route: Route) -> Self {
@@ -205,6 +213,7 @@ impl CommitFailure {
             locally_settled: false,
             namespace: None,
             merged_over: None,
+            writeback: false,
         }
     }
 }

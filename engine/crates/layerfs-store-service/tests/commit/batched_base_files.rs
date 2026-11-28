@@ -396,6 +396,7 @@ fn measure(
             force: false,
             message: Some(scenario.to_owned()),
             expected: None,
+            writeback: false,
         })
         .unwrap_or_else(|failure| panic!("{scenario}: {failure}"));
     let ms = started.elapsed().as_secs_f64() * 1e3;

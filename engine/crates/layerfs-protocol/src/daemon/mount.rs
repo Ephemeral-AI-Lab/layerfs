@@ -62,6 +62,16 @@ pub struct MountReceipt {
     /// A connection-specific abort control was bound for later forced teardown.
     pub abort_bound: bool,
 }
+/// The `FUSE_WRITEBACK_CACHE` capability bit (`1 << 16`) of
+/// [`MountReceipt::selected`]: set exactly on a mount attached with
+/// `writeback: true`.
+pub const WRITEBACK_CACHE: u64 = 1 << 16;
+impl MountReceipt {
+    /// The mount negotiated the kernel writeback cache.
+    pub const fn writeback(&self) -> bool {
+        self.selected & WRITEBACK_CACHE != 0
+    }
+}
 /// Original Ready acknowledgement: where the Workspace is mounted and how.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadyMount {

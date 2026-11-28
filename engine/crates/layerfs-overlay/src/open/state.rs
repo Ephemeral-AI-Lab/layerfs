@@ -26,6 +26,11 @@ pub(crate) struct KernelParent {
 pub(crate) struct OpenState {
     pub kernel: JournalMap<(u64, u64), KernelReference>,
     pub parents: JournalMap<u64, KernelParent>,
+    /// A writeback mount's names of the regular files it references, by
+    /// serial (`kernel/names.rs`); `naming` holds the owner of the mount
+    /// that records them.
+    pub names: crate::kernel::names::NameTable,
+    pub naming: JournalMap<(), u64>,
     /// Descriptors by owner; requests are (kernel mount owner or 0, request).
     pub files: OwnerTable<(u64, i64), OpenFile>,
     pub reads: OwnerTable<i64, FileRead>,
@@ -57,6 +62,8 @@ impl OpenState {
     pub fn commit(&mut self) {
         self.kernel.commit();
         self.parents.commit();
+        self.names.commit();
+        self.naming.commit();
         self.files.commit();
         self.reads.commit();
         self.lookups.commit();
@@ -76,6 +83,8 @@ impl OpenState {
     pub fn rollback(&mut self) {
         self.kernel.rollback();
         self.parents.rollback();
+        self.names.rollback();
+        self.naming.rollback();
         self.files.rollback();
         self.reads.rollback();
         self.lookups.rollback();

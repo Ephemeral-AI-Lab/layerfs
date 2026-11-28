@@ -171,6 +171,7 @@ fn refused_commit(workspace: &BoundWorkspace) -> Verdict {
         force: false,
         message: Some(REFUSE.into()),
         expected: None,
+        writeback: false,
     }))
 }
 

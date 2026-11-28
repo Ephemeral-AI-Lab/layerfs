@@ -122,6 +122,7 @@ fn cycle(store: &TestStore, n: usize, shape: Shape) {
                 force: false,
                 message: Some("only over the bound head".into()),
                 expected: Some(bound),
+                writeback: false,
             }));
             assert!(
                 matches!(&answer, Verdict::Refused(why) if why.contains("HeadMoved")),

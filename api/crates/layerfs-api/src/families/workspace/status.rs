@@ -41,6 +41,8 @@ const FORM: Form = Form::of(
         "activity",
         "overlay",
         "pending_merge",
+        "writeback",
+        "drain",
     ],
 )
 .parts(&[

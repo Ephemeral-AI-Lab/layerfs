@@ -60,7 +60,8 @@ situations.
 - **Keep a change only if** the counts drop, every affected proof still passes,
   and speed and storage are reported together.
 - **Do not trade correctness.** Permissions, stable identity, cache coherence,
-  kernel writeback off, one attempted operation and original failures stay.
+  kernel writeback off by default (a Workspace may opt in per mount), one
+  attempted operation and original failures stay.
 - **No test hooks in product source.** Use the existing counters. An
   observation that is unavailable is reported unavailable, not zero.
 - **One change per commit**, each with its counts and its production LOC line.
@@ -185,10 +186,11 @@ The cheapest request is one the kernel never sends.
   inode number, change time and modification time are identical across mounts:
   in the experiment a second-mount `git status` took 0.58 s when identity
   survived and 4.4 s when it did not.
-- **Do not.** Lengthen a lifetime, drop permissions, or enable kernel
-  writeback to cut requests. Do not treat lifetime expiry as correctness.
+- **Do not.** Lengthen a lifetime, drop permissions, or turn on kernel
+  writeback for default mounts to cut requests (it is a per-mount opt-in). Do not treat lifetime expiry as correctness.
 - **Current profile.** 60 s entry and attribute lifetime, cached reads,
-  writeback off, `default_permissions`, background depth 1
+  writeback off unless the mount opted in, `default_permissions`, background
+  depth 1
   ([`reply.rs`](../../engine/crates/layerfs-fuse/src/request/reply.rs),
   [`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)).
   Changing it is an owner decision.
@@ -289,15 +291,16 @@ Slow on first touch, fast afterwards.
 
 - **Count.** WRITE requests against bytes written; Mutation jobs; payload
   statements and `PayloadWork`; `AllocationWork`.
-- **Tell apart.** Writeback is off by contract, so every `write(2)` is one
-  publishing job and one transaction. Ten thousand 100-byte appends are ten
+- **Tell apart.** Writeback is off by default, so every `write(2)` on a
+  default mount is one publishing job and one transaction (a writeback mount
+  sends the kernel's write-out instead). Ten thousand 100-byte appends are ten
   thousand jobs. Bytes copied above bytes written point to partial-cell
   rewrite. Statement work that grows with file length for a fixed append is a
   scaling defect (section 6).
 - **Direction.** Cheaper single mutation: fewer statements per write, no
   rewrite of unchanged cell bytes, fixed append tails.
-- **Do not.** Enable kernel writeback or acknowledge a write before it is
-  published.
+- **Do not.** Enable kernel writeback on default mounts or acknowledge a
+  write before it is published.
 - **Proofs.** `native_mutation`, `native_coherence`, `edit_backing`, the
   `layerfs-vfs` write and truncate tests.
 

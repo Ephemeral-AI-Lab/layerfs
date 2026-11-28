@@ -36,6 +36,7 @@ fn options() -> CommitOptions {
         force: false,
         message: Some("live merge".into()),
         expected: None,
+        writeback: false,
     }
 }
 

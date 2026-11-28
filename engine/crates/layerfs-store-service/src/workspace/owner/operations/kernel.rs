@@ -10,8 +10,19 @@ impl OwnerClient {
         route: Route,
         root: u64,
     ) -> Result<layerfs_overlay::KernelMount, OwnerError> {
+        self.kernel_mount_named(route, root, false)
+    }
+    /// A kernel mount that, with `names` (a writeback mount), records the
+    /// kernel's names of the regular files it references
+    /// (`Overlay::create_kernel_mount_named`).
+    pub fn kernel_mount_named(
+        &self,
+        route: Route,
+        root: u64,
+        names: bool,
+    ) -> Result<layerfs_overlay::KernelMount, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.create_kernel_mount(root)
+            db.create_kernel_mount_named(root, names)
         })
     }
     pub fn kernel_close_file(
@@ -113,6 +124,65 @@ impl OwnerClient {
     ) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
             db.close_kernel_directory(mount, serial, handle)
+        })
+    }
+    /// The files the attached mount holds open for writing
+    /// (`Overlay::writable_kernel_files`), each with the names the kernel
+    /// gave it (`Overlay::kernel_names`), in one job: a writeback mount's
+    /// dirty pages belong to these files only. A file with no name has an
+    /// empty list.
+    pub fn writable_kernel_names(
+        &self,
+        route: Route,
+    ) -> Result<Vec<layerfs_overlay::KernelNames>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            let open = db.writable_kernel_files()?;
+            let mut named = db.kernel_names(&open)?.into_iter().peekable();
+            Ok(open
+                .into_iter()
+                .map(
+                    |serial| match named.next_if(|names| names.serial == serial) {
+                        Some(names) => names,
+                        None => layerfs_overlay::KernelNames {
+                            serial,
+                            paths: Vec::new(),
+                        },
+                    },
+                )
+                .collect())
+        })
+    }
+    /// The entries to invalidate so the kernel can release `serials`
+    /// (`Overlay::kernel_release_entries`).
+    pub fn kernel_release_entries(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<Option<layerfs_overlay::KernelEntries>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.kernel_release_entries(&serials)
+        })
+    }
+    /// The names the kernel gave each of `serials` that has one
+    /// (`Overlay::kernel_names`).
+    pub fn kernel_names(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<Vec<layerfs_overlay::KernelNames>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.kernel_names(&serials)
+        })
+    }
+    /// The serials of one window of `serials` the attached mount references
+    /// (`Overlay::kernel_referenced`).
+    pub fn kernel_referenced(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<Vec<u64>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.kernel_referenced(&serials)
         })
     }
 }

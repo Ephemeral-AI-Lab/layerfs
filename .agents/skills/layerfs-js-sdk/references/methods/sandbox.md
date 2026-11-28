@@ -8,7 +8,7 @@
 > `logs.sandbox` (now `sandbox.log`) are gone, with no alias.
 
 ```js
-sandbox.create(project, name, { machine, image, mount, on_progress })
+sandbox.create(project, name, { machine, image, mount, writeback, on_progress })
 sandbox.list({ project, machine, limit, cursor })
 sandbox.get(sandbox, { with: ["stats"] })
 sandbox.remove(sandbox, { force, on_progress })
@@ -62,7 +62,9 @@ reference) picks its root on every machine but macOS `native`, which refuses
 it `Unsupported`; an image the machine does not hold is copied from the
 host's Docker first, as [`machine.load_image`](machine.md) does, with its
 refusals. With `mount: "B"` it also mounts Branch `B` and answers that
-Workspace's `{ workspace, path }`; otherwise `{"ok":true}`.
+Workspace's `{ workspace, path }`; otherwise `{"ok":true}`. `writeback: true`
+mounts that Workspace as [`workspace.mount`](workspace.md) with `writeback`
+does; without `mount` it is refused `InvalidInput`.
 
 ```bash
 $ layerfs sandbox create shop/api tests --progress                             # seen

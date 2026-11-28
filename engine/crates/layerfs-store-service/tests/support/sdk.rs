@@ -319,6 +319,7 @@ impl Fixture {
                 force: false,
                 message: Some("Workspace changes".into()),
                 expected: None,
+                writeback: false,
             })
             .unwrap_or_else(|failure| panic!("Workspace Commit: {failure:?}"));
         workspace.close().unwrap();

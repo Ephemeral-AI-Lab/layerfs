@@ -304,6 +304,11 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     ("sandbox.create", "mount", "also mount this Branch in it"),
     (
+        "sandbox.create",
+        "writeback",
+        "mount it with the kernel's writeback cache (needs --mount)",
+    ),
+    (
         "sandbox.list",
         "project",
         "list only this project's Sandboxes",
@@ -334,6 +339,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "workspace.mount",
         "name",
         "the Workspace's name in its Sandbox; the Branch's name when left out",
+    ),
+    (
+        "workspace.mount",
+        "writeback",
+        "cache writes in the kernel: a write returns before it reaches the Workspace; close, fsync, Commit, status and a normal unmount write it out first",
     ),
     (
         "workspace.exec",

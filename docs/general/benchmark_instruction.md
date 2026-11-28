@@ -75,7 +75,8 @@ Gates on every kept change:
   mutations; state lives in indexed rows or in fixed-capacity caches.
 - No limit, queue, buffer, cache lifetime, thread count or timeout raised as
   the fix.
-- Permission checks, kernel writeback (off), persistence profile and public
+- Permission checks, kernel writeback (off by default; state the arm when a
+  mount opts in), persistence profile and public
   contracts unchanged.
 - No retry or replay; one attempted operation.
 - No path that recognises a benchmark command or its data.

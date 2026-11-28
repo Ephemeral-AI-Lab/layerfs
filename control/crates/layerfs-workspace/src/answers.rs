@@ -164,7 +164,9 @@ pub fn state(activity: &str, phase: Option<&str>, since_ms: Option<i64>, ws: &st
 
 /// `workspace.status` of handle `ws`: `{ changes, changes_count, partial,
 /// branch_moved, state, op, reason, fix, branch, commit, base_layer,
-/// branch_head, activity, overlay, pending_merge }`. `changes` is the
+/// branch_head, activity, overlay, pending_merge, writeback, drain }`;
+/// `drain` is the message of a writeback Workspace's refused drain, else
+/// null. `changes` is the
 /// first [`layerfs_home::reply::values::SHOWN`] entries of the daemon's one bounded read, each `{ path,
 /// change, type }`; `changes_count` is the number read, given only past
 /// those shown; `partial` says the read hit its bound.
@@ -221,6 +223,11 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
             },
         ),
         ("pending_merge".to_owned(), SdkValue::Bool(pending)),
+        (
+            "writeback".to_owned(),
+            SdkValue::Bool(answer.get_bool("writeback")),
+        ),
+        ("drain".to_owned(), take(answer, "drain")),
     ]);
     SdkValue::Map(fields)
 }

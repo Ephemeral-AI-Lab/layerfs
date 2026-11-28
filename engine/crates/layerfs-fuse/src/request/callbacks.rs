@@ -2,7 +2,7 @@
 use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
-    mutation::{Appended, MutationReply},
+    mutation::{Appended, MutationReply, Writeout},
     reply::ReadReply,
     state::KernelFilesystem,
 };
@@ -38,7 +38,7 @@ fn absent() -> Errno {
 
 impl Filesystem for KernelFilesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let negotiated = crate::mount::negotiate(config)?;
+        let negotiated = crate::mount::negotiate(config, self.writeback)?;
         self.negotiation
             .set(negotiated)
             .map_err(|_| io::Error::other("duplicate kernel initialization"))
@@ -271,9 +271,11 @@ impl Filesystem for KernelFilesystem {
         self.release_directory(req, inode, handle, reply);
     }
 
-    // Declared in operations/flush.rs: nothing is buffered here to flush and
+    // Declared in requests/flush.rs: nothing is buffered here to flush and
     // no durability is claimed. `ENOSYS` is sticky per connection: the kernel
-    // answers every later one itself, with success.
+    // answers every later one itself, with success. On a writeback mount the
+    // kernel writes its dirty pages out (and reports a refused write-out to
+    // the caller) before it would send FLUSH or FSYNC, so the answer stays.
     fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         let _timed = self.accounting.timed(Opcode::Flush);
         self.refuse(Opcode::Flush, reply, ReplyEmpty::error, unsynchronized());
@@ -557,22 +559,37 @@ impl Filesystem for KernelFilesystem {
         if data.len() > layerfs_overlay::WRITE_WINDOW {
             return self.refuse(Opcode::Write, reply, ReplyWrite::error, Errno::EINVAL);
         }
-        // A store from a shared mapping carries the per-request page-cache
-        // flag and is accepted as such, at its own offset.
-        let cached = flags.contains(WriteFlags::FUSE_WRITE_CACHE);
-        // The kernel resolved O_APPEND against the size it caches, which a
-        // merged install can leave behind the Workspace's: it refreshes no
-        // attributes before a write while writeback is off. The engine
-        // resolves it at the file's end inside the job. The file's flags
-        // arrive with every WRITE (ABI 7.9). A large write reaches here as
-        // sequential windows under the kernel's inode lock (no async direct
-        // I/O is negotiated), so each lands after the one before.
-        let append = !cached && file.0 & libc::O_APPEND != 0;
+        // On a writeback mount every WRITE writes cached pages out: the
+        // kernel owns the size and resolved O_APPEND itself, so the bytes go
+        // where it says, with no mapped-store clip and no append handling.
+        // A merge never changes a file it references (store-service
+        // `live.rs`), so its cached size is never behind the Workspace's.
+        // Without writeback, a store from a shared mapping carries the
+        // per-request page-cache flag and is accepted as such, at its own
+        // offset.
+        let cached = !self.writeback && flags.contains(WriteFlags::FUSE_WRITE_CACHE);
+        // Without writeback the kernel resolved O_APPEND against the size it
+        // caches, which a merged install can leave behind the Workspace's:
+        // it refreshes no attributes before a write. The engine resolves it
+        // at the file's end inside the job. The file's flags arrive with
+        // every WRITE (ABI 7.9). A large write reaches here as sequential
+        // windows under the kernel's inode lock (no async direct I/O is
+        // negotiated), so each lands after the one before.
+        let append = !self.writeback && !cached && file.0 & libc::O_APPEND != 0;
         let appended = append.then(|| Appended {
             offset,
             pages: self.deferred.clone(),
         });
-        let reply = MutationReply::Written(reply, data.len(), appended);
+        // Only a write-out (a WRITE from cached pages) has no caller: a
+        // direct WRITE's error is its writer's answer.
+        let writeout = (self.writeback && flags.contains(WriteFlags::FUSE_WRITE_CACHE))
+            .then(|| self.identity.serial(inode).ok())
+            .flatten()
+            .map(|serial| Writeout {
+                serial,
+                failures: self.writeouts.clone(),
+            });
+        let reply = MutationReply::Written(reply, data.len(), appended, writeout);
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Write, data.len(), reply, MutationReply::error)
         else {

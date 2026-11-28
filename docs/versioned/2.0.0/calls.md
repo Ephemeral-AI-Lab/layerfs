@@ -863,7 +863,7 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
-| `create` | `project`, `name` | `machine`, `image`, `mount`, `on_progress` | starts a named Sandbox of a project on a machine; with `--mount B`, also mounts Branch `B` in it |
+| `create` | `project`, `name` | `machine`, `image`, `mount`, `writeback`, `on_progress` | starts a named Sandbox of a project on a machine; with `--mount B`, also mounts Branch `B` in it |
 | `list` | — | `project`, `machine`, `limit` (100), `cursor` | every Sandbox in the home, or one project's or one machine's, from records |
 | `get` | `sandbox` | `--with stats` | one Sandbox: its state and its Workspaces, a live read of its daemon |
 | `remove` | `sandbox` | `force`, `on_progress` | stops a Sandbox and removes it |
@@ -938,7 +938,9 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   Store (none or several attached: refused, [below](#store-11)); another
   machine than a sqlite Store's is `Unsupported`. Its short answer is `{"ok":true}`, or with
   `--mount B` the Workspace's `workspace` (its name is the Branch's,
-  lowercased, each other character `-`) and `path`. A refused mount keeps
+  lowercased, each other character `-`) and `path`; `--writeback` mounts
+  it as `workspace mount --writeback` does and without `--mount` is
+  `InvalidInput`. A refused mount keeps
   the Sandbox and answers the mount's refusal with `next.sandbox` and
   `fix: layerfs workspace mount <sandbox> <B>`. Progress: with `--image`, the
   copy's `inspect, lock, export, send, unpack`; then `start` and, with
@@ -1093,7 +1095,7 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
 | `list` | — | `sandbox`, `limit` (100), `cursor` | every mounted Workspace, or one Sandbox's (agent profile) |
-| `mount` | `sandbox`, `branch` | `name` | mounts a Branch in a Sandbox |
+| `mount` | `sandbox`, `branch` | `name`, `writeback` | mounts a Branch in a Sandbox |
 | `exec` | `workspace`, `command` | `cwd`, `env` (repeat), `stdin`, `stream`, `stdout`, `stderr`, `on_progress` | runs one bash command in a Workspace |
 | `cancel` | `workspace` | `exec` | ends the commands running in a Workspace, or one of them |
 | `commit` | `workspace` | `message` (`-m`), `expected`, `force` | commits a Workspace's changes to its Branch |
@@ -1117,7 +1119,15 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   `-`, cut to 63 and `_ . -` trimmed from the ends (`Feature/Login` mounts
   as `feature-login`). A name in use is `Exists`; a Branch whose default is
   empty or reserved, and `main`, are `InvalidInput`; each with a `fix`. A
-  seventeenth Workspace is `Capacity`.
+  seventeenth Workspace is `Capacity`. `--writeback` (default off) mounts
+  it with the kernel's writeback cache: a `write()` returns once the
+  kernel holds it; `close`, `fsync`, a Commit, `status` and a normal
+  unmount write it out first, a discard unmount drops what is not written
+  out, a write refused at write-out is reported at the writer's `close` or
+  `fsync` and refuses the next Commit `Failed`, and a merged Commit that
+  changes a file the kernel still references is `Busy`. It is
+  `Unsupported` where the daemon serves Workspaces over NFS (macOS
+  `macos-host`) or the kernel does not offer it.
 - `exec` answers `{exit_code}` and `stdout`, `stderr` when not empty; long:
   `stdout_file`, `stderr_file`, `cancelled`, `exec`, `stop` (`cgroup` on
   Linux kernels, `group` on macOS `macos-host`), `stdout_bytes`,
@@ -1170,7 +1180,11 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   is `{name, phase, started_at}`: `mount` in `attach`, `commit` in `flush`,
   `publish` (capture, construction, Save, publication and install) or
   `invalidate`, `unmount` in `close`, and when the daemon admitted it. `--path` filters within
-  the same read. A machine that is not ready refuses it `Unavailable` with
+  the same read. The long form's `writeback` says whether the Workspace was
+  mounted with `--writeback`; such a Workspace's status writes out the
+  kernel's cached writes first, so `changes` is what a Commit would take.
+  A refused write-out (`Busy`, an open file renamed or removed) does not
+  fail the status: its message is the long form's `drain`. A machine that is not ready refuses it `Unavailable` with
   `fix: layerfs machine start <machine>` (any call routed to a machine whose
   worker is not running carries that fix; a worker of another build carries
   `layerfs machine stop <m> && layerfs machine start <m>`); it starts no

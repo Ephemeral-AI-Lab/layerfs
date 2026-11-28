@@ -9,7 +9,7 @@
 
 ```js
 workspace.list({ sandbox, limit, cursor })
-workspace.mount(sandbox, branch, { name })
+workspace.mount(sandbox, branch, { name, writeback })
 workspace.exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })
 workspace.cancel(workspace, { exec })
 workspace.commit(workspace, { message, expected, force })
@@ -84,6 +84,18 @@ Without `name` the name is the Branch's made valid: lowercased, each
 character outside `a-z 0-9 _ . -` replaced by `-`, cut to 63, and `_ . -`
 trimmed from the ends (`Feature/Login` mounts as `feature-login`).
 
+`writeback: true` (default off; not run for this guide) mounts it with the
+kernel's writeback cache, for write-heavy commands such as databases and
+builds: a `write()` returns once the kernel holds it, and `close`, `fsync`,
+`commit`, `status` and a normal `unmount` write it out first, so a Commit
+still captures every write that returned before it. A write the Workspace
+refused at write-out (such as a full overlay) is reported at the writer's
+`close` or `fsync` and refuses the next `commit` `Failed` naming the paths;
+commit again after fixing it. A merge into a moved Branch that changes a
+file the Workspace's processes still have open or recently used is refused
+`Busy`: commit once they are done, or unmount and mount again. `status`'s
+long form says `writeback`.
+
 ```bash
 $ layerfs workspace mount tests agent                                          # seen
 {"workspace":"tests:agent","path":"/tmp/demo/home/sandbox/tests/workspaces/agent"}
@@ -97,6 +109,7 @@ $ layerfs workspace mount tests main                                           #
 | `Exists` | A Workspace of that name is mounted in the Sandbox (`fix` names `--name`) | Use that one, or pick another `name` |
 | `Capacity` | The Sandbox already holds 16 Workspaces | Unmount Workspaces you're done with, or use another Sandbox |
 | `NotFound` | No such Sandbox or Branch | `sandbox.list`, `branch.list` |
+| `Unsupported` | `writeback` where the Sandbox cannot serve it (macOS `macos-host`, which serves Workspaces over NFS, or a kernel without the writeback cache) | Mount without `writeback` |
 
 ## `workspace.exec`
 
@@ -234,7 +247,12 @@ hit its bound), `branch_moved: true` (the Branch gained Commits since the
 mount) and `state` with its companion when not `ready`. `path` filters within
 the same read. Long adds `type` per change, `branch`, `commit`, `base_layer`,
 `branch_head`, `activity` (the daemon's own word), `overlay`
-(`{ inode_count, entry_count }`) and `pending_merge`.
+(`{ inode_count, entry_count }`), `pending_merge`, `writeback` (mounted
+with `writeback: true`; such a Workspace's status first writes out the
+kernel's cached writes, so `changes` is what a Commit would take) and
+`drain` (null, or why that write-out was refused, such as a file renamed
+while open; the status is still answered, and a `commit` would refuse the
+same way until the file is closed).
 
 ```bash
 $ layerfs workspace status tests:agent                                         # seen

@@ -33,7 +33,13 @@ pub struct BoundWorkspace {
     /// The whiteout facts of one node this Workspace knows without a read
     /// while its mount admission excludes marker changes (`removal.rs`).
     pub(crate) removals: Mutex<Option<crate::history::whiteout::KnownRemovals>>,
+    /// While a writeback mount's Commit or resolution runs: drops the
+    /// kernel's cached entry `(parent, name)` (`commit/live.rs`).
+    pub(crate) release: Mutex<Option<EntryNotifier>>,
 }
+/// Sends a kernel entry invalidation for `(parent serial, name)`; its
+/// outcome is not an answer (the references it may release are checked).
+pub type EntryNotifier = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
 pub struct StoreOperation {
     workspace: Workspace,
     ports: Arc<StorePorts>,
@@ -41,6 +47,22 @@ pub struct StoreOperation {
     owner: OwnerClient,
 }
 impl BoundWorkspace {
+    /// Runs `run` with `notifier` available to its merged-install checks,
+    /// then removes it: it is held for this call only.
+    pub fn with_entry_notifier<T>(
+        &self,
+        notifier: Option<EntryNotifier>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        if let Ok(mut slot) = self.release.lock() {
+            *slot = notifier;
+        }
+        let result = run();
+        if let Ok(mut slot) = self.release.lock() {
+            *slot = None;
+        }
+        result
+    }
     /// Terminal local close, then the Workspace's opened Store reader, then
     /// the mount admission intent on the writer. A failed boundary retains
     /// its original cause and permits no replay.

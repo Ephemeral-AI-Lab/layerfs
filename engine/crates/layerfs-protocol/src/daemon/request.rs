@@ -138,6 +138,23 @@ impl Call {
                 put_token(&mut out, *token)?;
                 out.blob(checked_mount_name(name)?.as_bytes())?;
             }
+            Request::AttachWith {
+                token,
+                writeback,
+                name,
+            } => {
+                out.byte(22)?;
+                put_token(&mut out, *token)?;
+                out.byte(u8::from(*writeback))?;
+                out.byte(u8::from(name.is_some()))?;
+                if let Some(name) = name {
+                    out.blob(checked_mount_name(name)?.as_bytes())?;
+                }
+            }
+            Request::Drain(token) => {
+                out.byte(19)?;
+                put_token(&mut out, *token)?;
+            }
             Request::Locate(workspace) => {
                 out.byte(10)?;
                 out.put(&workspace.to_bytes())?;
@@ -239,6 +256,15 @@ impl Call {
                 token: token(&mut input)?,
                 name: checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned(),
             },
+            22 => Request::AttachWith {
+                token: token(&mut input)?,
+                writeback: boolean(&mut input)?,
+                name: match boolean(&mut input)? {
+                    true => Some(checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned()),
+                    false => None,
+                },
+            },
+            19 => Request::Drain(token(&mut input)?),
             10 => Request::Locate(history(WorkspaceId::from_authority(input.array()?))?),
             11 => Request::ForceUnmount {
                 token: token(&mut input)?,
@@ -523,6 +549,8 @@ pub enum Request {
         page: Page,
     },
     /// Mount the bound Workspace mountly; acknowledged only when it is Ready.
+    /// The kernel writeback cache stays off, as for [`Request::AttachWith`]
+    /// with `writeback: false`.
     Attach(WorkspaceToken),
     /// [`Request::Attach`] at the mount home's folder `name`, the
     /// Workspace's own name (#846), instead of its namespace number: a
@@ -535,6 +563,23 @@ pub enum Request {
         /// Its mount home folder: the Workspace's own name.
         name: String,
     },
+    /// [`Request::Attach`] that selects the mount's kernel cache profile.
+    /// `writeback: true` asks the kernel for `FUSE_WRITEBACK_CACHE`; the
+    /// daemon refuses it `Unsupported` on the NFS route or when the kernel
+    /// does not offer it, with no fallback.
+    AttachWith {
+        /// The bound Workspace to mount.
+        token: WorkspaceToken,
+        /// Negotiate the kernel writeback cache for this mount.
+        writeback: bool,
+        /// Its mount home folder, as for [`Request::AttachNamed`]; `None`
+        /// keeps the namespace number, as for [`Request::Attach`].
+        name: Option<String>,
+    },
+    /// Write out every page a writeback Workspace's kernel holds dirty for a
+    /// file open for writing, answered when they reached the overlay. A
+    /// no-op for a Workspace mounted without writeback.
+    Drain(WorkspaceToken),
     /// Observe one incarnation by identity alone; settles no original unknown.
     Locate(WorkspaceId),
     /// Abort the owned connection and close terminally; no caller process is signalled.
@@ -702,6 +747,9 @@ pub enum Reply {
     Status(Box<WorkspaceStatus>),
     /// Logical terminal close acknowledged; physical cleanup remains owner-driven.
     Unmounted(WorkspaceToken),
+    /// [`Request::Drain`] finished: every page the kernel held dirty for a
+    /// file open for writing reached the Workspace's overlay.
+    Drained(WorkspaceToken),
     /// Unmount refused for uncommitted changes: nothing was closed.
     Dirty(Box<crate::daemon::unmount::DirtyReport>),
     /// Original acknowledged new Branch.

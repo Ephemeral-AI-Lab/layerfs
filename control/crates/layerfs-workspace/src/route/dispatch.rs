@@ -31,7 +31,11 @@ pub fn call(host: Host, call: Call) -> Outcome {
     };
     layerfs_home::log::trace::step("by_name");
     match call {
-        Call::Mount { branch, name } => workspace::mount(&host, branch.as_deref(), name.as_deref()),
+        Call::Mount {
+            branch,
+            name,
+            writeback,
+        } => workspace::mount(&host, branch.as_deref(), name.as_deref(), writeback),
         Call::Commit {
             force,
             ref expected,

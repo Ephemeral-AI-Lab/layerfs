@@ -81,6 +81,10 @@ impl Answer {
                     put_mount(&mut out, mount)?;
                 }
             }
+            Reply::Drained(token) => {
+                out.byte(24)?;
+                put_token(&mut out, *token)?;
+            }
             Reply::Unmounted(token) => {
                 out.byte(4)?;
                 put_token(&mut out, *token)?;
@@ -206,6 +210,7 @@ impl Answer {
                 Reply::Status(Box::new(value))
             }
             4 => Reply::Unmounted(token(&mut input)?),
+            24 => Reply::Drained(token(&mut input)?),
             22 => Reply::Dirty(Box::new(crate::daemon::unmount::dirty(&mut input)?)),
             5 => Reply::Forked(binding(&mut input)?),
             6 => {

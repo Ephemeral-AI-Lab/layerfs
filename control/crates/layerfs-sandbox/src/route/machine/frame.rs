@@ -89,9 +89,17 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
         }
         // a bounded operator read: it sends no field of its own
         Call::Capacity => {}
-        Call::Mount { branch, name } => {
+        Call::Mount {
+            branch,
+            name,
+            writeback,
+        } => {
             fields.push(("branch", opt(branch)));
             fields.extend(name.as_deref().map(|n| ("name", text(n))));
+            // only when asked: a default mount's frame is as before
+            if *writeback {
+                fields.push(("writeback", SdkValue::Bool(true)));
+            }
         }
         Call::Exec {
             path,
@@ -270,6 +278,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
         Op::Mount => Call::Mount {
             branch: text("branch"),
             name: text("name"),
+            writeback: more.get_bool("writeback"),
         },
         Op::Exec => Call::Exec {
             path: text("path"),

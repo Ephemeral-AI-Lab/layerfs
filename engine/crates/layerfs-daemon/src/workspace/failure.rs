@@ -125,6 +125,15 @@ impl Failure {
                     code = ControlCode::Unknown;
                     detail = format!("Commit custody retained after: {detail}");
                 }
+                // A writeback mount's kernel referenced a file the merge
+                // changed only after the publication: the install waits.
+                if failed.published.is_some()
+                    && matches!(failed.error, CommitError::LiveConflict { .. })
+                {
+                    detail = format!(
+                        "published, not installed: the kernel references a file the merge changed; the Workspace installs it at a later Commit once released ({detail})"
+                    );
+                }
                 // Only a moved-head answer carries the moved state; the
                 // rewritten reply keeps it in its detail text alone.
                 let moved = moved.filter(|_| code == ControlCode::HeadMoved);

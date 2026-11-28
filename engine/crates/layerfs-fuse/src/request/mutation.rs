@@ -9,7 +9,7 @@ use super::{
 use crate::{
     attributes::{declined, Identity},
     request::coherence::{self, published},
-    session::Deferred,
+    session::{Deferred, Writeouts},
     RequestDisposition, RequestOwner,
 };
 use fuser::{
@@ -32,8 +32,9 @@ pub(super) enum MutationReply {
     /// SETATTR of this serial.
     Attr(ReplyAttr, u64),
     /// WRITE of this many request bytes; an `O_APPEND` write also carries
-    /// the offset the kernel copied its bytes to.
-    Written(ReplyWrite, usize, Option<Appended>),
+    /// the offset the kernel copied its bytes to, and a writeback mount's
+    /// write-out the record an error answer enters.
+    Written(ReplyWrite, usize, Option<Appended>, Option<Writeout>),
     Done(ReplyEmpty),
 }
 /// An `O_APPEND` WRITE: the kernel's offset (its cached size) and the page
@@ -41,6 +42,15 @@ pub(super) enum MutationReply {
 pub(super) struct Appended {
     pub offset: u64,
     pub pages: Deferred,
+}
+/// A writeback mount's write-out (a WRITE carrying `FUSE_WRITE_CACHE`): the
+/// kernel writes cached pages out and has no caller to return an error to
+/// but the next `fsync` or `msync` (`errseq`), or a `close` no drain's own
+/// `fsync` came before, so an error answer also records the serial for the
+/// next Commit, whose refusal is the report that cannot be missed.
+pub(super) struct Writeout {
+    pub serial: u64,
+    pub failures: Writeouts,
 }
 /// The values one successful reply carries, composed before it is consumed.
 enum Composed {
@@ -58,7 +68,12 @@ impl MutationReply {
             Self::Entry(reply, _) => reply.error(error),
             Self::Created(reply) => reply.error(error),
             Self::Attr(reply, _) => reply.error(error),
-            Self::Written(reply, ..) => reply.error(error),
+            Self::Written(reply, _, _, writeout) => {
+                if let Some(writeout) = writeout {
+                    writeout.failures.refused(writeout.serial);
+                }
+                reply.error(error)
+            }
             Self::Done(reply) => reply.error(error),
         }
     }
@@ -74,7 +89,7 @@ impl MutationReply {
         };
         Ok(match self {
             Self::Done(_) => Composed::Nothing,
-            Self::Written(_, requested, _) => Composed::Count(
+            Self::Written(_, requested, ..) => Composed::Count(
                 coherence::written(*requested)
                     .map_err(|_| io::Error::other("kernel write count"))?,
             ),
@@ -118,7 +133,7 @@ impl MutationReply {
                 return coherence::retained(mutation.retain(reason));
             }
             (Self::Done(reply), Ok(_)) => reply.ok(),
-            (Self::Written(reply, requested, appended), Ok(Composed::Count(count))) => {
+            (Self::Written(reply, requested, appended, _), Ok(Composed::Count(count))) => {
                 reply.written(count);
                 // The daemon placed an appending write at the Workspace's end.
                 // The kernel copied it into its cached pages at the end it

@@ -31,6 +31,7 @@ fn options() -> CommitOptions {
         force: false,
         message: Some("settle".into()),
         expected: None,
+        writeback: false,
     }
 }
 

@@ -52,12 +52,14 @@ impl Overlay {
         if first < 3 {
             return Err(OverlayError::Invalid("directory cookie range"));
         }
+        let naming = self.open.borrow().naming.rows.get(&()) == Some(&directory.mount.owner);
         Ok(KernelCookieOffer {
             directory,
             after,
             first,
             published,
             handled: Vec::new(),
+            naming,
         })
     }
     /// READDIR's publishing visit, before the reply is sent: the names the
@@ -142,6 +144,13 @@ impl Overlay {
                 self.add_kernel_lookup(directory.mount, entry.serial)?;
                 if entry.directory {
                     self.set_kernel_parent(
+                        directory.mount,
+                        entry.serial,
+                        directory.serial,
+                        &entry.name,
+                    )?;
+                } else if entry.regular {
+                    self.note_kernel_name(
                         directory.mount,
                         entry.serial,
                         directory.serial,

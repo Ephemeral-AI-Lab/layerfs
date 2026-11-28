@@ -70,6 +70,30 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
 }
 
 #[test]
+fn a_mount_frame_names_writeback_only_when_asked() {
+    let mount = |writeback| Call::Mount {
+        branch: Some("dev".to_owned()),
+        name: Some("w2".to_owned()),
+        writeback,
+    };
+    let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
+    assert!(
+        frame.ends_with(r#""more":{"branch":"dev","name":"w2","sandbox":"t1"}}"#),
+        "{frame}"
+    );
+    let frame = print(&encode(&sent(mount(true), Message::Absent)).unwrap());
+    assert!(
+        frame.ends_with(r#""more":{"branch":"dev","name":"w2","writeback":true,"sandbox":"t1"}}"#),
+        "{frame}"
+    );
+    let read = decode(&parse(&frame).unwrap()).unwrap();
+    assert_eq!(read.call, mount(true));
+    // a frame from a caller that does not know the field mounts without it
+    let plain = frame.replace(r#""writeback":true,"#, "");
+    assert_eq!(decode(&parse(&plain).unwrap()).unwrap().call, mount(false));
+}
+
+#[test]
 fn a_frame_reads_back_to_its_request() {
     let calls = [
         // a worker's create carries the caller's machine and generation
@@ -86,6 +110,7 @@ fn a_frame_reads_back_to_its_request() {
         Call::Mount {
             branch: Some("dev".to_owned()),
             name: Some("w2".to_owned()),
+            writeback: true,
         },
         Call::Exec {
             path: Some("/w".to_owned()),

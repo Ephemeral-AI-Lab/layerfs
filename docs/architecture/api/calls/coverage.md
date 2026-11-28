@@ -87,7 +87,7 @@ Front-end problems: none.
 | `file.mv` | project, branch, from, to | expected, message | yes | yes | yes | yes | yes |
 | `file.cp` | project, branch, from, to | expected, message | yes | yes | yes | yes | admin |
 | `file.apply` | project, branch, changes | expected, message | yes | yes | yes | yes (stdin/--from) | admin |
-| `sandbox.create` | project, name | machine, image, mount, on_progress() | yes | yes | yes | yes (--progress) | yes |
+| `sandbox.create` | project, name | machine, image, mount, writeback, on_progress() | yes | yes | yes | yes (--progress) | yes |
 | `sandbox.list` | - | project, machine, limit, cursor | yes | yes | yes | yes | admin |
 | `sandbox.get` | sandbox | - | yes | yes | yes | yes | admin |
 | `sandbox.remove` | sandbox | force, on_progress() | yes | yes | yes | yes (--progress) | admin |
@@ -95,7 +95,7 @@ Front-end problems: none.
 | `sandbox.log` | sandbox | limit, cursor | yes | yes | yes | yes | admin |
 | `sandbox.doctor` | sandbox | on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `workspace.list` | - | sandbox, limit, cursor | yes | yes | yes | yes | yes |
-| `workspace.mount` | sandbox, branch | name | yes | yes | yes | yes | admin |
+| `workspace.mount` | sandbox, branch | name, writeback | yes | yes | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes | yes | yes |
 | `workspace.commit` | workspace | message, expected, force | yes | yes | yes | yes | yes |

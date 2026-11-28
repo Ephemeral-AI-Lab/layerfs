@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `workspace.mount(sandbox, branch, { name })`.
+/// `workspace.mount(sandbox, branch, { name, writeback })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
     /// The Sandbox's name.
@@ -26,6 +26,9 @@ pub struct MountRequest {
     /// A name, unique in the Sandbox, which `ws` then uses (#536 C3);
     /// with none, the Branch's name made valid ([`default_name`]).
     pub name: Option<String>,
+    /// Mount it with the kernel's writeback cache; the daemon refuses it
+    /// `Unsupported` where it cannot serve it.
+    pub writeback: bool,
 }
 
 /// A Workspace just mounted.
@@ -173,12 +176,18 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     let call = Call::Mount {
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
+        writeback: request.writeback,
+    };
+    let flag = if request.writeback {
+        " --writeback"
+    } else {
+        ""
     };
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
         "Exists" => with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {name} {branch} --name {named}-2",
+                "layerfs workspace mount {name} {branch} --name {named}-2{flag}",
                 name = shell_word(name),
                 branch = shell_word(branch),
                 named = shell_word(&named)

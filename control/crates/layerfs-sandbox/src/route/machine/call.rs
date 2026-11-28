@@ -157,10 +157,13 @@ pub enum Call {
     /// `backend.daemon.connection_failures`: its daemon's control-capacity
     /// read model (#540).
     Capacity,
-    /// `workspace.mount(branch, { name })`.
+    /// `workspace.mount(branch, { name, writeback })`; `writeback` asks
+    /// the daemon for the kernel's writeback cache (a frame carries it only
+    /// when true).
     Mount {
         branch: Option<String>,
         name: Option<String>,
+        writeback: bool,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
     /// id; `directory` and the Workspace's id (`workspace`) from a caller

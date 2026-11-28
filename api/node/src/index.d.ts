@@ -310,6 +310,7 @@ export interface SandboxCreateOptions extends CallOptions {
   machine?: string;
   image?: string;
   mount?: string;
+  writeback?: boolean;
   on_progress?: ProgressHandler;
 }
 
@@ -362,6 +363,7 @@ export interface WorkspaceListOptions extends CallOptions {
 /** Options of `workspace.mount`; an unknown option is refused. */
 export interface WorkspaceMountOptions extends CallOptions {
   name?: string;
+  writeback?: boolean;
 }
 
 /** Options of `workspace.exec`; an unknown option is refused. */

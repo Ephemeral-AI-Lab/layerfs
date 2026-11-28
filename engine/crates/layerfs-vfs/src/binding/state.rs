@@ -30,6 +30,10 @@ pub enum WorkspaceError {
         expected: [u8; 32],
         actual: [u8; 32],
     },
+    /// A writeback mount's kernel references these serials, which a merged
+    /// install would change under its cached size and pages: nothing was
+    /// installed (`install.rs`).
+    KernelReferenced(Vec<u64>),
 }
 pub type WorkspaceResult<T> = Result<T, WorkspaceError>;
 impl fmt::Display for WorkspaceError {

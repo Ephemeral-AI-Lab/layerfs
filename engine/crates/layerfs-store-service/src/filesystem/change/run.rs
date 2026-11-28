@@ -149,6 +149,7 @@ pub fn commit(
             force: false,
             message: Some(message.unwrap_or("Apply filesystem changes").to_owned()),
             expected: None,
+            writeback: false,
         },
         CommitVia::Files,
     );

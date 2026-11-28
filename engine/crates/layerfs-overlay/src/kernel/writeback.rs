@@ -1,0 +1,91 @@
+//! What a writeback mount's kernel may hold: cached pages and a cached size
+//! exist only for a file the kernel references, and dirty pages only for a
+//! file it holds open for writing.
+use crate::{db::integer, KernelMount, Overlay, OverlayResult};
+use std::collections::BTreeSet;
+
+impl Overlay {
+    /// The attached mount, unless it is revoked or there is none.
+    fn live_kernel_mount(&self) -> Option<KernelMount> {
+        match self.open.borrow().mount {
+            Some((mount, false)) => Some(mount),
+            _ => None,
+        }
+    }
+    /// The serials the attached mount holds open through a writable kernel
+    /// handle that still have a name, in serial order, each once: an
+    /// unlinked (orphaned) file is never committed, so it needs no drain.
+    /// Empty without a live mount. The work follows the Workspace's open
+    /// descriptors, never its rows.
+    pub fn writable_kernel_files(&self) -> OverlayResult<Vec<u64>> {
+        self.available()?;
+        let Some(mount) = self.live_kernel_mount() else {
+            return Ok(Vec::new());
+        };
+        let open = self.open.borrow();
+        let serials: BTreeSet<u64> = open
+            .files
+            .values()
+            .filter(|(file, (owner, _))| *owner == mount.owner && file.writable)
+            .map(|(file, _)| file.serial)
+            .filter(|serial| {
+                i64::try_from(*serial).is_ok_and(|key| !open.orphans.rows.contains_key(&key))
+            })
+            .collect();
+        Ok(serials.into_iter().collect())
+    }
+    /// The serials of `serials` the attached mount references, in the order
+    /// given: a kernel lookup row with a count or its implicit reference, or
+    /// a file the mount holds open. Empty without a live mount.
+    pub fn kernel_referenced(&self, serials: &[u64]) -> OverlayResult<Vec<u64>> {
+        self.available()?;
+        let Some(mount) = self.live_kernel_mount() else {
+            return Ok(Vec::new());
+        };
+        let open = self.open.borrow();
+        let opened: BTreeSet<u64> = open
+            .files
+            .values()
+            .filter(|(_, (owner, _))| *owner == mount.owner)
+            .map(|(file, _)| file.serial)
+            .collect();
+        let mut referenced = Vec::new();
+        for &serial in serials {
+            integer(serial)?;
+            let looked_up = open
+                .kernel
+                .rows
+                .get(&(mount.owner, serial))
+                .is_some_and(|row| row.count > 0 || row.implicit);
+            if looked_up || opened.contains(&serial) {
+                referenced.push(serial);
+            }
+        }
+        Ok(referenced)
+    }
+    /// The serials of `changed` the attached mount references now that are
+    /// regular files, not in `allowed`: what a merged install must not
+    /// change under a writeback mount. A writeback mount records a name for
+    /// every regular file the kernel references, and for nothing else
+    /// (`names.rs`), so that record is the kind this job knows without a
+    /// read; a directory, symlink or special file is never refused here.
+    /// Both lists are sorted. The install's own owner job calls this right
+    /// before the root it shows changes, so no LOOKUP lands between the
+    /// check and the install. The work follows `changed`.
+    pub fn kernel_referenced_since(
+        &self,
+        changed: &[u64],
+        allowed: &[u64],
+    ) -> OverlayResult<Vec<u64>> {
+        if self.live_kernel_mount().is_none() {
+            return Ok(Vec::new());
+        }
+        let referenced = self.kernel_referenced(changed)?;
+        let open = self.open.borrow();
+        Ok(referenced
+            .into_iter()
+            .filter(|serial| allowed.binary_search(serial).is_err())
+            .filter(|serial| open.names.rows.contains_key(serial))
+            .collect())
+    }
+}

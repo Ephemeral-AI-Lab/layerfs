@@ -3,7 +3,7 @@ use super::{
     super::{
         kernel::Kernel,
         receipts::KernelFailure,
-        registry::{bound_mut, idle},
+        registry::{attachable, bound_mut},
         Failure, Service, Success,
     },
     dispatcher::{ready, stage, Attached, Evidence, Kept, KernelServing},
@@ -38,22 +38,35 @@ impl Service {
         &self,
         token: WorkspaceToken,
         name: Option<&str>,
+        writeback: bool,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
         if let Some(export) = self.export.clone() {
+            if writeback {
+                return self.refuse_writeback(
+                    token,
+                    "the kernel writeback cache is a FUSE mount profile; the NFS route has none",
+                );
+            }
             return crate::telemetry::phase(timing, "kernel.attach", || {
                 self.attach_export(&export, token, name)
             });
         }
         let Some(serving) = self.kernel.clone() else {
+            if writeback {
+                return self.refuse_writeback(
+                    token,
+                    "the kernel writeback cache requires FUSE kernel serving, which this daemon has not assembled",
+                );
+            }
             return Err(Failure::Rejected(
                 ControlCode::Invalid,
                 "kernel serving not assembled",
             ));
         };
-        let workspace = self.admit_attach(token)?;
+        let workspace = self.admit_attach(token, writeback)?;
         match crate::telemetry::phase(timing, "kernel.attach", || {
-            self.attach_admitted(&serving, (token, name), &workspace)
+            self.attach_admitted(&serving, (token, name), &workspace, writeback)
         }) {
             Ok(attached) => {
                 let reply = Reply::Ready(Box::new(attached.ready.clone()));
@@ -62,6 +75,15 @@ impl Service {
             }
             Err(Stop::Unattached(failure)) => {
                 self.settle(token, Kernel::Unattached, Activity::Idle);
+                // A kernel that does not offer the writeback cache: nothing
+                // of this attempt remains, and there is no fallback.
+                if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:writeback")
+                {
+                    return self.refuse_writeback(
+                        token,
+                        "the kernel does not offer the FUSE writeback cache",
+                    );
+                }
                 Err(failure)
             }
             Err(Stop::Unknown(failure)) => {
@@ -75,21 +97,16 @@ impl Service {
             }
         }
     }
-    fn admit_attach(&self, token: WorkspaceToken) -> Result<Arc<BoundWorkspace>, Failure> {
+    fn admit_attach(
+        &self,
+        token: WorkspaceToken,
+        writeback: bool,
+    ) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
-        if let Kernel::Retained(kept) = &value.kernel {
-            return Err(Failure::Retained(Box::new(kept.custody(token))));
-        }
-        idle(value)?;
-        if !matches!(value.kernel, Kernel::Unattached) {
-            return Err(Failure::kernel(
-                ControlCode::Invalid,
-                "attach:admission",
-                "Workspace already owns a kernel connection",
-            ));
-        }
+        attachable(token, value)?;
         value.kernel = Kernel::Attaching;
+        value.writeback = writeback;
         value.enter(Activity::Attaching);
         value.epoch = value.epoch.saturating_add(1);
         Ok(value.workspace.clone())
@@ -99,6 +116,7 @@ impl Service {
         serving: &KernelServing,
         (token, name): (WorkspaceToken, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
+        writeback: bool,
     ) -> Result<Attached, Stop> {
         let directory = serving.directory(token, name);
         super::super::kernel::named_point_free(&directory, name).map_err(Stop::Unattached)?;
@@ -145,7 +163,7 @@ impl Service {
             .job(
                 workspace.route(),
                 |job_client: &crate::OwnerClient, job_route| {
-                    job_client.kernel_mount(job_route, root)
+                    job_client.kernel_mount_named(job_route, root, writeback)
                 },
             )
             .map_err(unknown)?;
@@ -176,6 +194,7 @@ impl Service {
                 ready_wait: config.ready_wait,
                 drain_wait: config.drain_wait,
                 control: config.control.clone(),
+                writeback,
             },
             queue,
             Arc::new(crate::Mounted(workspace.clone())),
@@ -221,7 +240,9 @@ impl Service {
                 forced: None,
             })));
         }
-        let phase = if failure.mounted {
+        let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
+            "attach:writeback"
+        } else if failure.mounted {
             "attach:session"
         } else {
             "attach:mount"

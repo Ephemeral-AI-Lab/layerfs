@@ -70,10 +70,24 @@ pub struct Harness {
 }
 impl Harness {
     pub fn new(store: Arc<Store>, directory: &Path, branch: BranchId) -> Self {
+        Self::with_profile(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+        )
+    }
+    /// [`Self::new`] whose overlay files use `profile` (a page quota, say).
+    pub fn with_profile(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
+    ) -> Self {
         let serial = Serial::take();
         let owner = Owner::start(
             &directory.join("overlay.sqlite"),
-            layerfs_overlay::ProfileConfig::default(),
+            profile,
             OwnerConfig::default(),
         )
         .unwrap();
@@ -129,6 +143,38 @@ impl Harness {
     }
     pub fn mount(&self, tag: u8) -> ReadyMount {
         self.attach(self.bind(tag))
+    }
+    /// One Attach with an explicit kernel cache profile, attempted once.
+    pub fn try_attach_with(
+        &self,
+        token: WorkspaceToken,
+        writeback: bool,
+    ) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::AttachWith {
+            token,
+            writeback,
+            name: None,
+        })
+    }
+    /// A new Workspace mounted with the kernel writeback cache; Ready on return.
+    pub fn mount_writeback(&self, tag: u8) -> ReadyMount {
+        match self.try_attach_with(self.bind(tag), true).unwrap().reply {
+            Reply::Ready(ready) => *ready,
+            other => panic!("{other:?}"),
+        }
+    }
+    /// One Drain, attempted once.
+    pub fn try_drain(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::Drain(token))
+    }
+    /// One normal unmount that keeps uncommitted changes (refuses them).
+    pub fn try_unmount_kept(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::Unmount(
+            layerfs_protocol::daemon::UnmountControl {
+                token,
+                discard: false,
+            },
+        ))
     }
     pub fn status(&self, token: WorkspaceToken) -> WorkspaceStatus {
         match self

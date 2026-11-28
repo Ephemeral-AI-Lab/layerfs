@@ -52,3 +52,33 @@ fn an_unreadable_commit_answer_leaves_its_outcome_unknown() {
     assert_eq!(refused.detail.get_text("outcome"), Some("unknown"));
     assert_eq!(refused.detail.get_text("fix"), Some("layerfs home doctor"));
 }
+
+/// The daemon's SDK refusal passes through as it came only for the two
+/// requests it may refuse so (a writeback attach, a drain); for any other
+/// request it is not a refusal this mapping names.
+#[test]
+fn an_sdk_refusal_passes_through_only_for_attach_with_and_drain() {
+    use layerfs_protocol::daemon::Reply;
+    use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+    let unsupported = SdkRefusal {
+        code: "Unsupported".to_owned(),
+        message: "not served".to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text("attach:writeback"))]),
+    };
+    let answered = |request: Request| OperationFailure {
+        request,
+        cause: OperationCause::Unexpected(Reply::SdkRefused(unsupported.clone())),
+    };
+    let attach = Request::AttachWith {
+        token: token(),
+        writeback: true,
+        name: None,
+    };
+    assert_eq!(refusal(&answered(attach)), Some(unsupported.clone()));
+    assert_eq!(
+        refusal(&answered(Request::Drain(token()))),
+        Some(unsupported.clone())
+    );
+    assert_eq!(refusal(&answered(Request::Status(token()))), None);
+    assert_eq!(refusal(&answered(Request::Attach(token()))), None);
+}

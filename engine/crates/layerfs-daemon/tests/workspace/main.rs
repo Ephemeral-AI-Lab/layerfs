@@ -10,3 +10,4 @@ mod operator_workspace_changes;
 #[allow(dead_code)]
 #[path = "../support/install/host.rs"]
 mod support;
+mod writeback_refusal;

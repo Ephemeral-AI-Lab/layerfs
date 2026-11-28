@@ -12,8 +12,51 @@ impl Service {
     /// `Committing`, phase `resolve`), runs it once and settles the entry:
     /// resolved, it is `Idle` and the Commit's own admission follows;
     /// unresolved, it keeps custody (`LocalFailure` once a publication is
-    /// known) and the Commit is refused `Unknown` with the reason. Any other
-    /// entry is left to that admission.
+    /// known) and the Commit is refused `Unknown` with the reason, or, for a
+    /// writeback install that waits only for kernel references, with the
+    /// Commit's `LiveConflict`. Any other entry is left to that admission.
+    /// Before a normal unmount of a writeback mount: a Commit published and
+    /// not installed (its kernel referenced a merged file after the held
+    /// check) gets its one resolution too, so the unmount is not refused
+    /// for a publication that only waits for its install. Installed, or
+    /// folded back for a merge, the unmount's drain and dirty check follow.
+    /// Any other custody is left to the unmount's own admission.
+    pub(crate) fn resolve_published(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        {
+            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            let value = super::super::registry::bound(&entries, token)?;
+            if !value.writeback
+                || value.activity != Activity::LocalFailure
+                || value.published.is_none()
+            {
+                return Ok(());
+            }
+        }
+        self.resolve_custody(token)
+    }
+    /// Before a resolution on a writeback mount: the kernel's dirty pages
+    /// are written out first (the drain's own rules: no lock, no owner job
+    /// held, the control thread), so bytes a late descriptor wrote are rows
+    /// the resolution sees, and its answer does not depend on whether a
+    /// status drained before. Nothing without retained custody to resolve;
+    /// a refusal is the drain's, at `phase`.
+    pub(crate) fn drain_for_resolution(
+        &self,
+        token: WorkspaceToken,
+        phase: &'static str,
+    ) -> Result<(), Failure> {
+        {
+            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            let value = super::super::registry::bound(&entries, token)?;
+            if !value.writeback
+                || !matches!(value.activity, Activity::Uncertain | Activity::LocalFailure)
+                || !value.workspace.has_retained()
+            {
+                return Ok(());
+            }
+        }
+        self.drain(token, phase).map(drop)
+    }
     pub(super) fn resolve_custody(&self, token: WorkspaceToken) -> Result<(), Failure> {
         let (workspace, before) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
@@ -29,7 +72,8 @@ impl Service {
             value.epoch = value.epoch.saturating_add(1);
             (value.workspace.clone(), before)
         };
-        let result = workspace.resolve_retained();
+        let notifier = self.entry_notifier(token, true);
+        let result = workspace.with_entry_notifier(notifier, || workspace.resolve_retained());
         // An install of a merged root replaced what the Workspace showed.
         let invalidated = match &result {
             Ok(Some(Resolution {
@@ -53,6 +97,7 @@ impl Service {
                 Ok(())
             }
             Err(unresolved) => {
+                let unresolved = *unresolved;
                 if unresolved.published.is_some() {
                     value.published = unresolved.published;
                 }
@@ -61,6 +106,12 @@ impl Service {
                 } else {
                     before
                 });
+                // A writeback install that only waits for the kernel to
+                // release a merged file answers as that Commit's own
+                // `LiveConflict` (`Busy`), its publication known.
+                if let Some(waiting) = unresolved.waiting {
+                    return Err(Failure::Commit(waiting));
+                }
                 Err(Failure::Custody(Box::new(ControlRefusal {
                     code: ControlCode::Unknown,
                     phase: "admission".into(),

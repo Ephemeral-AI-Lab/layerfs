@@ -720,6 +720,7 @@ impl Opened {
                 force: false,
                 message: Some("round trips".to_owned()),
                 expected: None,
+                writeback: false,
             })
             .unwrap_or_else(|failure| panic!("commit: {failure}"));
         success.history.expect("a published Commit")
@@ -910,6 +911,7 @@ fn merge_scenarios(
                 force: false,
                 message: Some("merge validation".to_owned()),
                 expected: None,
+                writeback: false,
             })
             .unwrap_or_else(|failure| panic!("commit: {failure}"))
     };

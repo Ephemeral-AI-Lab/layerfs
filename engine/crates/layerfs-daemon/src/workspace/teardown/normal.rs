@@ -24,6 +24,24 @@ impl Service {
     /// Refuses uncommitted changes with their paths unless `discard`.
     pub(crate) fn unmount(&self, control: UnmountControl) -> Result<Success, Failure> {
         let token = control.token;
+        // A forced detach the kernel refused `EBUSY` is asked again before
+        // the retained custody would answer: its holder may be gone (#538).
+        #[cfg(target_os = "linux")]
+        if let Some(retry) = self.take_retryable(token)? {
+            let _hold = self.hold_maintenance(token);
+            let retried = self.retry_detach(token, retry)?;
+            return self.unmount_retried(token, retried);
+        }
+        if !control.discard {
+            // A writeback Commit published and not installed gets its one
+            // resolution first, after the drain; a discard drops it with the
+            // rest.
+            self.drain_for_resolution(token, "unmount:drain")?;
+            self.resolve_published(token)?;
+            // A writeback mount's dirty pages are changes too; discard and
+            // forced teardown drop them instead.
+            self.drain(token, "unmount:drain")?;
+        }
         // The reclamation a Commit left queued goes with the Workspace's file:
         // neither the reclaim thread nor this unmount's jobs, nor the kernel's
         // FORGETs and reply attempts meanwhile, run it (#679). Without a hold
@@ -31,25 +49,17 @@ impl Service {
         // Dropping the hold hands a Workspace that stays (a refusal or a
         // failure before Close) back to the reclaim thread, so a failed
         // Commit's fold and parked captures do not wait for some later job.
-        // A closed Workspace is already retired; nothing runs.
+        // A closed Workspace is already retired; nothing runs. The hold starts
+        // after a writeback mount's drain: the kernel's write-out is ordinary
+        // mutation of a live Workspace, which may need that queue's pages on a
+        // full device.
         let _hold = self.hold_maintenance(token);
-        self.unmount_held(control)
-    }
-    fn unmount_held(&self, control: UnmountControl) -> Result<Success, Failure> {
-        let token = control.token;
-        // A forced detach the kernel refused `EBUSY` is asked again before
-        // the retained custody would answer: its holder may be gone (#538).
-        #[cfg(target_os = "linux")]
-        if let Some(retry) = self.take_retryable(token)? {
-            let retried = self.retry_detach(token, retry)?;
-            return self.unmount_retried(token, retried);
-        }
         if !control.discard {
             if let Some(report) = self.dirty(token)? {
                 return Ok(Success::reply(Reply::Dirty(Box::new(report))));
             }
         }
-        let (workspace, departure) = self.admit_unmount(token)?;
+        let (workspace, departure) = self.admit_unmount(token, control.discard)?;
         match departure {
             Departure::Unattached => {}
             Departure::Export(exported) => return self.unmount_export(token, workspace, *exported),
@@ -75,9 +85,13 @@ impl Service {
     }
     /// One short registry step: no effect unless the entry is idle and its
     /// kernel half is either absent or a serving connection with no request.
+    /// On a writeback mount a discard also admits a Commit published and
+    /// not installed: the publication stays in the Branch, and only the
+    /// local changes go. A default mount keeps refusing it.
     fn admit_unmount(
         &self,
         token: WorkspaceToken,
+        discard: bool,
     ) -> Result<(Arc<BoundWorkspace>, Departure), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
@@ -89,7 +103,10 @@ impl Service {
         if let Kernel::Retained(kept) = &value.kernel {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
-        idle(value)?;
+        let published = value.activity == Activity::LocalFailure && value.published.is_some();
+        if !(discard && value.writeback && published) {
+            idle(value)?;
+        }
         let departure = match value.kernel {
             Kernel::Unattached => Departure::Unattached,
             Kernel::Exported(_) | Kernel::ExportLeaving(_) | Kernel::ExportKept(_) => {
@@ -227,8 +244,15 @@ impl Service {
         &self,
         token: WorkspaceToken,
         name: Option<&str>,
+        writeback: bool,
         _timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
+        if writeback {
+            return self.refuse_writeback(
+                token,
+                "the kernel writeback cache requires a FUSE mount, which requires Linux",
+            );
+        }
         if let Some(export) = self.export.clone() {
             return self.attach_export(&export, token, name);
         }

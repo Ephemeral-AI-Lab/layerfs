@@ -403,5 +403,7 @@ fn operation_code(operation: &Request) -> u64 {
         Request::MountNamed { .. } => 16,
         Request::MountPlaced { .. } => 17,
         Request::MountNamedPlaced { .. } => 18,
+        Request::AttachWith { .. } => 19,
+        Request::Drain(_) => 20,
     }
 }

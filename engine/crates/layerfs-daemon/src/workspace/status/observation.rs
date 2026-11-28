@@ -98,6 +98,8 @@ pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
         Request::Status(token)
         | Request::Attach(token)
         | Request::AttachNamed { token, .. }
+        | Request::AttachWith { token, .. }
+        | Request::Drain(token)
         | Request::Cleanup(token)
         | Request::ForceUnmount { token, .. } => Some(*token),
         _ => None,
@@ -105,9 +107,10 @@ pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
 }
 pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
     match reply {
-        Reply::Bound { token, .. } | Reply::Unmounted(token) | Reply::Cleanup { token, .. } => {
-            Some(*token)
-        }
+        Reply::Bound { token, .. }
+        | Reply::Unmounted(token)
+        | Reply::Drained(token)
+        | Reply::Cleanup { token, .. } => Some(*token),
         Reply::Status(value) | Reply::Located(value) => Some(value.token),
         Reply::Ready(value) => Some(value.token),
         Reply::Retained(value) => Some(value.token),

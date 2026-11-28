@@ -12,11 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MODE_BITS: u32 = 0o7777;
 
 /// One WRITE window, copied once. `Position::End` is a write through an
-/// `O_APPEND` descriptor: the kernel computed its offset from the size it
-/// caches, which a merged install can leave behind the Workspace's, so the
-/// engine places the bytes at the file's end inside the job instead. Every
-/// other write keeps the kernel's offset. `cached` marks a shared-mapping
-/// store, which always names its offset.
+/// `O_APPEND` descriptor without the kernel writeback cache: the kernel
+/// computed its offset from the size it caches, which a merged install can
+/// leave behind the Workspace's, so the engine places the bytes at the
+/// file's end inside the job instead. Every other write keeps the kernel's
+/// offset. `cached` marks a shared-mapping store, which always names its
+/// offset. A writeback mount sends every write as `Position::At` with
+/// `cached` false: the kernel owns the size there.
 pub fn write(position: Position, data: &[u8], cached: bool) -> Result<MutationInput, Declined> {
     if data.len() > WRITE_WINDOW || (cached && position == Position::End) {
         return Err(Declined::Refused(Refusal::Invalid));

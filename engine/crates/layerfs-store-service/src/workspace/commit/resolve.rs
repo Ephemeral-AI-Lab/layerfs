@@ -41,6 +41,35 @@
 //! history again; taken, the Workspace would refuse every later Commit
 //! (`InFlight`). An install whose local effect is uncertain, one that
 //! installed, and a fold-back are taken by the attempt whatever follows.
+//!
+//! A writeback Workspace's known publication meets the live view in two
+//! ways, told apart because only one is a local change:
+//!
+//! - rows written since the capture over what the merge changed (a late
+//!   writer's bytes): no later install could take them, so the record is
+//!   settled instead of put back. The capture folds back onto the old base
+//!   and the Commit that asked continues as an ordinary merged Commit,
+//!   capturing the whole frontier on that base and merging it with the
+//!   Branch head, which holds the publication. Its merge base is the
+//!   capture's own candidate root (the tree whose changes the publication
+//!   already holds), kept as the pending merge base, not the history
+//!   binding's root: only what the Workspace wrote since the capture and
+//!   what the head gained since are merged, so the publication is never
+//!   counted twice and a later change of another Workspace (a delete or a
+//!   revert of the capture's change) is kept. An overlap is the usual
+//!   content `Conflict` (both sides kept) or a `LiveConflict` while the
+//!   kernel still references the file. No byte is dropped;
+//! - only a changed regular file the kernel references (an open descriptor
+//!   or a cached name the release could not drop, found by the live check
+//!   or by the install's own recheck): no row is involved, and the install
+//!   only waits for the reference to go. The record is put back, and the
+//!   request is refused with that Commit's `LiveConflict` naming the files
+//!   (code `Busy`, the publication known), not as unresolved custody. Rows
+//!   written meanwhile over files the merge did not change stay valid on
+//!   the merged root and are committed by the next Commit after it.
+//!
+//! A default Workspace's custody keeps the behaviour above: its live check
+//! sees rows alone, and an overlap is put back as unresolved.
 use crate::store::{BoundWorkspace, CapturedConstruction, CommitFailure, CommitPhase};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
 use layerfs_history::{
@@ -54,6 +83,15 @@ use std::sync::{atomic::Ordering, Arc};
 /// (nothing installed locally).
 type Failed = (Box<Unresolved>, bool);
 
+/// What one install attempt of a known publication settled.
+enum Installed {
+    /// Installed; what the Workspace showed and the merged root under it.
+    Root(Option<(ObjectId, ObjectId)>),
+    /// A writeback Workspace's live view overlaps the merge: nothing was
+    /// installed, and the capture folds back for an ordinary merged Commit.
+    Merge,
+}
+
 /// What a retained Commit needs for its one resolution.
 #[derive(Debug)]
 pub(crate) struct RetainedCommit {
@@ -63,12 +101,15 @@ pub(crate) struct RetainedCommit {
     binding: BranchSnapshot,
     published: Option<CommitOutcome>,
     merged_over: Option<(FilesystemRootId, Arc<[u64]>)>,
+    writeback: bool,
     reader: Option<CapturedReader>,
     operation: Option<OperationOwner>,
 }
 
 /// A resolved custody. `outcome` is the publication installed, `None` when
-/// nothing was published and the capture folded back. `replaced` is what the
+/// the capture folded back: nothing was published, or a writeback
+/// Workspace's live view overlapped a known publication's merge, which the
+/// next Commit merges as any other head. `replaced` is what the
 /// Workspace showed and the merged root installed under it, for the kernel's
 /// invalidation, as a Commit's own `replaced`.
 #[derive(Debug)]
@@ -82,6 +123,9 @@ pub struct Resolution {
 pub struct Unresolved {
     pub published: Option<CommitOutcome>,
     pub reason: String,
+    /// A writeback install that waits only for kernel references to go:
+    /// the Commit's own `LiveConflict` refusal, to answer the request with.
+    pub waiting: Option<Box<CommitFailure>>,
 }
 
 impl CommitFailure {
@@ -125,6 +169,7 @@ impl BoundWorkspace {
                 binding,
                 published: failure.published.clone(),
                 merged_over: failure.merged_over.clone(),
+                writeback: failure.writeback,
                 reader: held.and_then(|held| held.reader),
                 operation: held.and_then(|held| held.operation),
             });
@@ -161,32 +206,45 @@ impl BoundWorkspace {
                 }
             },
         };
-        let replaced = match outcome {
-            Some(ref published) => match self.install_retained(&kept, published) {
-                Ok(replaced) => replaced,
+        let installed = match &outcome {
+            Some(published) => match self.install_retained(&kept, published) {
+                Ok(installed) => Some(installed),
                 Err((unresolved, definite)) => {
                     if definite {
-                        if let Ok(mut slot) = self.retained.lock() {
-                            *slot = Some(RetainedCommit {
-                                published: Some(published.clone()),
-                                ..kept
-                            });
-                        }
+                        self.put_back(&kept, outcome.clone());
                     }
                     return Err(unresolved);
                 }
             },
-            None => {
-                self.job(|client: &crate::OwnerClient, route| {
+            None => None,
+        };
+        // Nothing published, or a writeback merge the live view overlaps:
+        // the capture folds back onto the old base.
+        let (outcome, replaced) = match installed {
+            Some(Installed::Root(replaced)) => (outcome, replaced),
+            Some(Installed::Merge) | None => {
+                if installed.is_some() {
+                    // The next merge is made against the capture's own
+                    // candidate, whose changes the publication holds.
+                    if let Err(reason) = self.merge_from_capture(&kept) {
+                        self.put_back(&kept, outcome.clone());
+                        return Err(unresolved(outcome, reason));
+                    }
+                }
+                let folded = self.job(|client: &crate::OwnerClient, route| {
                     client.resolve_failed(route, kept.capture)
-                })
-                .map_err(|error| {
-                    unresolved(
-                        None,
-                        format!("nothing was published; fold back failed: {error:?}"),
-                    )
-                })?;
-                None
+                });
+                if let Err(error) = folded {
+                    let known = installed.is_some().then(|| outcome.clone()).flatten();
+                    if known.is_some() && !crate::store::owner_uncertain(&error) {
+                        self.put_back(&kept, known.clone());
+                    }
+                    return Err(unresolved(
+                        known,
+                        format!("capture fold back failed: {error:?}"),
+                    ));
+                }
+                (None, None)
             }
         };
         let mut held = CapturedConstruction {
@@ -206,6 +264,71 @@ impl BoundWorkspace {
         }
         self.committing.store(false, Ordering::Release);
         Ok(Some(Resolution { outcome, replaced }))
+    }
+    /// Before a fold-back of a known publication: the local base stays and
+    /// the next merge's base becomes the capture's candidate root (module
+    /// docs, [`super::merge::PendingMerge::merge_base`]).
+    fn merge_from_capture(&self, kept: &RetainedCommit) -> Result<(), String> {
+        let (ours, _) = kept
+            .merged_over
+            .as_ref()
+            .ok_or_else(|| "a fold-back without a merge".to_owned())?;
+        let snapshot = self
+            .snapshot()
+            .map_err(|error| format!("binding: {error}"))?;
+        let local = self
+            .local_root(&snapshot)
+            .map_err(|error| format!("local base: {error:?}"))?;
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| format!("{:?}", WorkspaceError::BindingPoisoned))?;
+        // Paths an earlier conflicted merge left stay checked for markers.
+        let conflicted = pending
+            .as_ref()
+            .map(|pending| pending.conflicted.clone())
+            .unwrap_or_default();
+        *pending = Some(super::merge::PendingMerge {
+            local_root: local,
+            conflicted,
+            merge_base: Some(ours.0),
+        });
+        Ok(())
+    }
+    /// A writeback install that waits for the kernel to release `serials`
+    /// of the merge (module docs): definite, nothing installed, and refused
+    /// as the Commit's own `LiveConflict` with the publication known.
+    fn waiting(
+        &self,
+        kept: &RetainedCommit,
+        published: Option<CommitOutcome>,
+        ours: FilesystemRootId,
+        merged: FilesystemRootId,
+        serials: &[u64],
+    ) -> Failed {
+        let error = self.live_conflict(kept.binding.scope, ours, merged, serials);
+        let reason = format!("published, not installed: {error:?}");
+        let mut failure = CommitFailure::new(error, self.identity, self.route());
+        failure.phase = CommitPhase::Install;
+        failure.binding = Some(kept.binding.clone());
+        failure.published = published.clone();
+        failure.writeback = kept.writeback;
+        let mut waiting = unresolved(published, reason);
+        waiting.waiting = Some(Box::new(failure));
+        (waiting, true)
+    }
+    /// Puts the record back, with what is now known of its publication,
+    /// for the next request.
+    fn put_back(&self, kept: &RetainedCommit, published: Option<CommitOutcome>) {
+        if let Ok(mut slot) = self.retained.lock() {
+            *slot = Some(RetainedCommit {
+                published,
+                intent: kept.intent.clone(),
+                binding: kept.binding.clone(),
+                merged_over: kept.merged_over.clone(),
+                ..*kept
+            });
+        }
     }
     /// The outcome of the retained publication, read through the control
     /// reader once the publication lane has passed. `Some`: our Commit,
@@ -230,12 +353,14 @@ impl BoundWorkspace {
     }
     /// Installs a known publication's root, under the same live check and
     /// mutation hold as a Commit's own merged install. A failure says whether
-    /// it was definite: nothing was installed locally.
+    /// it was definite: nothing was installed locally. A writeback
+    /// Workspace's live view that overlaps the merge answers
+    /// [`Installed::Merge`] instead (module docs).
     fn install_retained(
         &self,
         kept: &RetainedCommit,
         outcome: &CommitOutcome,
-    ) -> Result<Option<(ObjectId, ObjectId)>, Failed> {
+    ) -> Result<Installed, Failed> {
         let known = || Some(outcome.clone());
         let failed = |reason: String| (unresolved(known(), reason), true);
         let candidate = FilesystemRootId(kept.intent.candidate_root);
@@ -252,27 +377,51 @@ impl BoundWorkspace {
             .map_err(|error| failed(format!("validate: {error:?}")))?;
         let held = match &kept.merged_over {
             Some((ours, changed)) => {
-                let (hold, overlap) = self
-                    .hold_live(changed)
-                    .map_err(|error| failed(format!("live check: {error:?}")))?;
+                let kernel = kept.writeback.then_some((target.scope, *ours, candidate));
+                let check = |error| failed(format!("live check: {error:?}"));
+                // Unheld first: the kernel may release what blocked it.
+                let early = self.early_overlap(changed, kernel).map_err(check)?;
+                if kept.writeback && !early.is_empty() {
+                    if !self.row_overlap(changed).map_err(check)?.is_empty() {
+                        return Ok(Installed::Merge);
+                    }
+                    return Err(self.waiting(kept, known(), *ours, candidate, &early));
+                }
+                let (hold, overlap, allowed) = self.hold_live(changed, kernel).map_err(check)?;
+                if kept.writeback && !overlap.is_empty() {
+                    if !self.row_overlap(changed).map_err(check)?.is_empty() {
+                        return Ok(Installed::Merge);
+                    }
+                    drop(hold);
+                    return Err(self.waiting(kept, known(), *ours, candidate, &overlap));
+                }
                 if !overlap.is_empty() {
                     let conflict = self.live_conflict(target.scope, *ours, candidate, &overlap);
                     return Err(failed(format!(
                         "published; rows written since overlap the merge: {conflict:?}"
                     )));
                 }
-                prepared = prepared.merged(changed.clone());
+                prepared = prepared.merged(changed.clone()).kernel_checked(allowed);
                 Some(hold)
             }
             None => None,
         };
-        self.job(|client: &crate::OwnerClient, route| {
+        let installed = self.job(|client: &crate::OwnerClient, route| {
             client.install_prepared(route, self.workspace.clone(), prepared)
-        })
-        .map_err(|error| {
+        });
+        if let Err(error) = installed {
+            // The install's own recheck met a kernel reference: nothing
+            // was installed, and it waits for the reference to go.
+            if let (Some(serials), Some((ours, _))) =
+                (super::live::kernel_referenced(&error), &kept.merged_over)
+            {
+                let serials = serials.to_vec();
+                drop(held);
+                return Err(self.waiting(kept, known(), *ours, candidate, &serials));
+            }
             let definite = !crate::store::owner_uncertain(&error);
-            (unresolved(known(), format!("install: {error:?}")), definite)
-        })?;
+            return Err((unresolved(known(), format!("install: {error:?}")), definite));
+        }
         drop(held);
         let (head, root) = match outcome {
             CommitOutcome::Committed { record, .. } => (Some(record.id), record.root),
@@ -289,10 +438,11 @@ impl BoundWorkspace {
         };
         *self.snapshot.lock().map_err(|_| poisoned())? = next;
         *self.pending.lock().map_err(|_| poisoned())? = None;
-        Ok(kept
-            .merged_over
-            .as_ref()
-            .map(|(ours, _)| (ours.0, candidate.0)))
+        Ok(Installed::Root(
+            kept.merged_over
+                .as_ref()
+                .map(|(ours, _)| (ours.0, candidate.0)),
+        ))
     }
 }
 
@@ -364,5 +514,9 @@ fn ours(record: &CommitRecord, intent: &CommitRequest) -> bool {
 }
 
 fn unresolved(published: Option<CommitOutcome>, reason: String) -> Box<Unresolved> {
-    Box::new(Unresolved { published, reason })
+    Box::new(Unresolved {
+        published,
+        reason,
+        waiting: None,
+    })
 }

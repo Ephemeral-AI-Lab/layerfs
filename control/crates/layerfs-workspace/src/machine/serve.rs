@@ -37,7 +37,7 @@ fn no_sandbox(mut refusal: SdkRefusal) -> SdkRefusal {
     refusal
 }
 
-/// `workspace.mount(sandbox, branch, { name })`: a new Workspace of
+/// `workspace.mount(sandbox, branch, { name, writeback })`: a new Workspace of
 /// `branch` in Sandbox `sandbox`, which must be running and hold fewer than
 /// [`WORKSPACES`]; its `sandbox`, `path`, `name`, `image`, `platform` and
 /// `runtime`. Refused `NoSuchSandbox` (no such Sandbox, or it closed
@@ -47,8 +47,12 @@ fn no_sandbox(mut refusal: SdkRefusal) -> SdkRefusal {
 /// finds the Branch by its project's name and its own on the Workspace's
 /// Store reader (#64): this process reads no Store, on every route, and a
 /// missing project or Branch is the daemon's `NoSuchProject` or
-/// `NoSuchBranch`, as the Store service's lookup refuses it.
-pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>) -> Outcome {
+/// `NoSuchBranch`, as the Store service's lookup refuses it. `writeback`
+/// asks the daemon for the kernel's writeback cache; its `Unsupported`
+/// refusal (the NFS route, or a kernel that does not offer it) is the
+/// call's answer. Later calls read `writeback` from the daemon's Ready
+/// receipt; the record does not store it.
+pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>, writeback: bool) -> Outcome {
     let branch = required(branch, "branch")?;
     let sandbox = match host.sandbox.as_deref() {
         Some(id) if !id.is_empty() => id,
@@ -119,15 +123,23 @@ pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>) -> Outcome {
         // incarnation or the Sandbox tombstone can prove the mount dead.
         let home = layerfs_store::data::project::record::discovery::home_of(Some(&host.home))?;
         let place = layerfs_sandbox::record::mount_place(&home, &directory, sandbox)?;
-        workspace(&mut control).placed(place).mount_named(
-            id,
-            (project, branch),
-            name.as_ref().map(WorkspaceName::as_str),
-        )
+        workspace(&mut control)
+            .placed(place)
+            .with_writeback(writeback)
+            .mount_named(
+                id,
+                (project, branch),
+                name.as_ref().map(WorkspaceName::as_str),
+            )
     };
     let mounted = mounted.map_err(|failure| match (&failure.bound, &failure.failure.cause) {
         // the daemon's lookup refusal, nothing bound: the call's answer
         (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => refusal.clone(),
+        // its refusal of a writeback attach (`Unsupported`), after which it
+        // released the bind unless that Workspace has changes
+        (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {
+            still_bound(refusal.clone(), sandbox, bound)
+        }
         _ => refusal::mount_failure(failure),
     })?;
     let mut value = values::mounted(&mounted, branch);
@@ -161,6 +173,31 @@ pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>) -> Outcome {
         },
     );
     Ok(value)
+}
+
+/// A refused writeback attach whose bind the daemon kept (`released:
+/// false`: the Workspace has changes): the refusal says so, names the
+/// Workspace (`next.workspace`, its id) and how to end it. It is bound but
+/// not mounted and not recorded, so no Workspace handle names it; only a
+/// forced `sandbox remove` ends it, discarding its changes with the rest
+/// of the Sandbox.
+pub fn still_bound(
+    refusal: SdkRefusal,
+    sandbox: &str,
+    bound: &layerfs_sandbox::BoundWorkspace,
+) -> SdkRefusal {
+    if refusal.detail.get("released") != Some(&SdkValue::Bool(false)) {
+        return refusal;
+    }
+    let id = layerfs_protocol::sdk::hex(&bound.token.workspace.to_bytes());
+    let mut refusal = with_next(refusal, "workspace", SdkValue::text(&id));
+    refusal.message.push_str(&format!(
+        "; Workspace {id} stays bound in Sandbox {sandbox} with changes, not mounted: no Workspace handle names it, and `layerfs sandbox remove {sandbox} --force` ends it, discarding its changes and every other Workspace of that Sandbox"
+    ));
+    layerfs_home::reply::outcome::with_fix(
+        refusal,
+        format!("layerfs sandbox remove {} --force", shell_word(sandbox)),
+    )
 }
 
 /// Refused `Exists` when one of Sandbox `sandbox`'s Workspace records
@@ -211,7 +248,9 @@ fn platform_of(record: &DaemonRecord) -> SdkValue {
     SdkValue::opt_text(record.platform().map(str::to_owned))
 }
 
-/// `backend.daemon.workspace.status(ws)` of the Workspace at `path`: the
+/// `backend.daemon.workspace.status(ws)` of the Workspace at `path`: for a
+/// writeback Workspace a daemon Drain first (a refused one is `drain`, its
+/// message), then the
 /// daemon's Status, which reads no Store, its changes at or below `under`
 /// from one bounded overlay read ([`changed`]), and the Branch head from
 /// one newest-first History read in this process.
@@ -248,11 +287,15 @@ pub fn status_with(
     head_of: &mut HeadOf<'_>,
 ) -> Outcome {
     let state = sandbox(host)?;
-    let token = state.token(required(path, "path")?)?;
+    let mounted = state.workspace(required(path, "path")?)?;
     let mut control = state.controls.lend()?;
-    let status = workspace(&mut control)
-        .status(token)
+    // a writeback Workspace (its Ready receipt's bit 16) is drained first,
+    // so its changes are what a Commit would take; a refused drain is shown
+    // as `drain`, not the call's refusal
+    let observed = workspace(&mut control)
+        .observe(&mounted)
         .map_err(refusal::failure)?;
+    let status = observed.status;
     let changes = changed(&mut control, required(path, "path")?, under)?;
     drop(control);
     let branch = lock(&state.mounts)?
@@ -262,6 +305,8 @@ pub fn status_with(
     let mut value = values::status(&status, head);
     if let SdkValue::Map(fields) = &mut value {
         fields.push(("branch".to_owned(), SdkValue::opt_text(branch)));
+        let drain = observed.drain.map(|refusal| refusal.message);
+        fields.push(("drain".to_owned(), SdkValue::opt_text(drain)));
         fields.extend(changes_of(&status, &changes));
     }
     Ok(value)

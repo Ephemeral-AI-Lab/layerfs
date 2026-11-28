@@ -47,6 +47,7 @@ fn options(force: bool, expected: Option<CommitId>) -> CommitOptions {
         force,
         message: Some("expected".into()),
         expected: expected.map(NodeId::Commit),
+        writeback: false,
     }
 }
 
