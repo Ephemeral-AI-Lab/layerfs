@@ -427,6 +427,22 @@ fn a_lookup_racing_create_unlink_and_rename_never_binds_a_stale_inode() {
     f.cleanup();
 }
 
+/// The size the kernel holds for the inode, asking the daemon nothing.
+fn kernel_size(file: &File) -> u64 {
+    let mut raw = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    Errno::result(unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_SIZE,
+            raw.as_mut_ptr(),
+        )
+    })
+    .unwrap();
+    unsafe { raw.assume_init() }.stx_size
+}
+
 #[test]
 fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     const RECORDS: usize = 200;
@@ -439,30 +455,57 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     fs::write(&path, b"").unwrap();
     let done = AtomicBool::new(false);
     let samples = AtomicU64::new(0);
+    // Bytes the appender has started to write, and bytes whose write returned.
+    let (issued, returned) = (AtomicU64::new(0), AtomicU64::new(0));
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            // FP-16, the executable half. Cached size, a size the kernel
-            // fetched for this call and the length actually read form one
-            // sequence that never decreases, and every byte read is exact.
+            // FP-16, the executable half. While an appending write is in
+            // flight Linux shows two sizes: a `stat` can carry the daemon's
+            // published size, and a `read` stops at the kernel's own size,
+            // which moves only once the kernel has processed the WRITE reply.
+            // So a `stat` may be ahead of the next read until that write
+            // returns. What holds: no observation is behind a returned write
+            // or ahead of an issued one, reads never shrink, a fetched size
+            // is behind no earlier observation, and every byte read is exact.
             let reader = File::open(&path).unwrap();
-            let mut least = 0;
-            let mut step = |size: u64, what: &str| {
-                assert!(size >= least, "{what}: {size} after {least}");
-                least = size;
+            // The longest length any observation saw, and any read returned.
+            let (mut seen, mut read) = (0, 0);
+            let within = |what: &str, floor: u64, observe: &dyn Fn() -> u64| {
+                let floor = floor.max(returned.load(Ordering::SeqCst));
+                let size = observe();
+                let ceiling = issued.load(Ordering::SeqCst);
+                assert!(
+                    (floor..=ceiling).contains(&size),
+                    "{what}: {size} outside {floor}..={ceiling}"
+                );
+                size
             };
             while !done.load(Ordering::SeqCst) {
-                step(fs::metadata(&path).unwrap().len(), "cached attributes");
-                step(forced(&reader).unwrap().size, "fetched attributes");
-                let bytes = fs::read(&path).unwrap();
-                assert_eq!(bytes, all[..bytes.len()], "concurrent read");
-                step(bytes.len() as u64, "read length");
+                // Cached attributes are the kernel's size or a daemon reply.
+                let cached = within("cached attributes", read, &|| {
+                    fs::metadata(&path).unwrap().len()
+                });
+                // Fetched attributes are always the daemon's reply.
+                seen = within("fetched attributes", seen.max(cached), &|| {
+                    forced(&reader).unwrap().size
+                });
+                read = within("read length", read, &|| {
+                    let bytes = fs::read(&path).unwrap();
+                    assert_eq!(bytes, all[..bytes.len()], "concurrent read");
+                    bytes.len() as u64
+                });
+                seen = seen.max(read);
                 samples.fetch_add(1, Ordering::Relaxed);
             }
         });
         let _stop = Stop(&done);
         let mut append = OpenOptions::new().append(true).open(&path).unwrap();
+        let mut end = 0;
         for record in all.chunks(RECORD) {
+            end += record.len() as u64;
+            issued.store(end, Ordering::SeqCst);
             append.write_all(record).unwrap();
+            returned.store(end, Ordering::SeqCst);
         }
     });
     assert_eq!(fs::read(&path).unwrap(), all);
@@ -489,8 +532,12 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     mutating::refusals(root);
     // Many small writes, by root and by an unregistered nonroot process.
     let mut small = OpenOptions::new().append(true).open(&path).unwrap();
-    for _ in 0..200 {
+    // Once a write has returned, the kernel's size, which bounds reads, and
+    // the daemon's both include it.
+    for size in (all.len() as u64 + 1..).take(200) {
         small.write_all(b"x").unwrap();
+        assert_eq!(kernel_size(&small), size, "kernel size");
+        assert_eq!(forced(&small).unwrap().size, size, "fetched size");
     }
     drop(small);
     let script = format!(

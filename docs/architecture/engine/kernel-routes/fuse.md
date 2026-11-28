@@ -164,6 +164,18 @@ same file flags and is also placed at the end. A read-modify-write whose read
 preceded the install can still write pre-merge content back: that writer is
 concurrent with the merge, and no adapter rule can see it.
 
+### Sizes while a write is in flight
+
+The daemon publishes a WRITE before it replies, so a GETATTR served in between
+answers with the new size, and the `stat` that sent it can return that size.
+The kernel's own size, which bounds every `read`, moves only once it has
+processed the WRITE reply. Until the `write` returns, another process can
+therefore see the new size in `stat` and still read the old length (observed on
+Linux 6.12 under this mount profile; writeback caching is off). The daemon
+cannot see when the kernel has processed a reply, so no reply order closes
+this. Once a `write` has returned, the kernel's size and the daemon's both
+include it.
+
 A batched FORGET reaches the adapter as single callbacks, each admitted and
 served alone ([`inline.rs`](../../../../engine/crates/layerfs-fuse/src/request/inline.rs)).
 `Accounting` keeps per-opcode counts and times, dispositions and the largest
