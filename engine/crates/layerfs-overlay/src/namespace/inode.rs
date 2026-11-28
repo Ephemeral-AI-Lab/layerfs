@@ -163,6 +163,19 @@ impl Overlay {
             )?
             .pop())
     }
+    /// Deletes one inode row inside the caller's transaction, with the
+    /// digest and the predecessor that nothing can read once it is gone.
+    pub(crate) fn drop_inode(
+        &self,
+        kind: StatementKind,
+        serial: i64,
+        gen: i64,
+    ) -> OverlayResult<()> {
+        self.execute(kind, sql::INODE_DROP, &[&serial, &gen], 24)?;
+        self.execute(kind, sql::DIGEST_DROP_UNPINNED, &[&serial], 16)?;
+        self.execute(kind, sql::PREDECESSOR_DROP_ROWLESS, &[&serial], 16)?;
+        Ok(())
+    }
     /// Writes one checked inode at the active generation inside the caller's
     /// transaction and returns its payload layer. The first row of a serial in
     /// a generation starts a fresh layer whose cutoff is the lower view's
