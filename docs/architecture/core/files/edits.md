@@ -132,13 +132,15 @@ a byte budget and writes only what does not fit
 | Two classes | Small records and bodies each keep up to half the budget, so a large body set does not push out the counts and markers |
 | Eviction | Second-chance sweep; a written body leaves a presence stub. Dirty records go out as sorted guarded batches of at most 64 changes and 64 KiB |
 | Provider calls | Only for records that left the cache. A key above the highest key ever written of its kind is known absent, so new draft numbers cost no call |
-| Scope | Must be empty at the start. The scope marker is written straight through, so a used scope is still refused |
+| Scope | Must hold nothing in the editor's kinds at the start, and only the cache writes those kinds. Other kinds may share the scope, as Commit's edit plan does. The scope marker is written straight through, so a used scope is still refused |
 | First keys | Answered from the cache until the kind has been written; then the cache writes that kind's dirty records and asks the provider |
 | Failure | The first provider error or refused precondition ends the cache. Unwritten records are dropped with it; the scope keeps only what was written and is released as before |
 | Not offered | `keys_after` and `entries_after`: known-file editing calls neither |
 
 [`cached.rs`](../../../../core/crates/layerfs-content/tests/edit/cached.rs)
 compares objects and port answers at budgets from zero upwards;
+[`record_spill.rs`](../../../../engine/crates/layerfs-vfs/tests/captured_file/record_spill.rs)
+spills over a Workspace's operation records, including a refused spill;
 [`record_jobs.rs`](../../../../engine/crates/layerfs-vfs/tests/captured_file/record_jobs.rs)
 holds a Commit's record jobs to a few per edit.
 

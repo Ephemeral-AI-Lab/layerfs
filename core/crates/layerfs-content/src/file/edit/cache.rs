@@ -8,10 +8,14 @@
 //! do not fit instead of the work done on them.
 //!
 //! It answers as the provider would: the same values, guarded-batch outcomes
-//! and key windows. The record scope must be empty when the cache is made; the
-//! scope marker is written straight through, so a scope another edit used is
-//! still refused. Records not yet written are dropped with the cache: they are
-//! private construction state, and the caller releases the scope either way.
+//! and key windows. The record scope must hold nothing in the editor's kinds
+//! when the cache is made, and only this cache writes them while it lives: it
+//! takes a key above the highest it has written of its kind for absent without
+//! asking. Records of other kinds, such as a caller's edit plan, may share the
+//! scope; the cache never asks for or writes them. The scope marker is written
+//! straight through, so a scope another edit used is still refused. Records not
+//! yet written are dropped with the cache: they are private construction state,
+//! and the caller releases the scope either way.
 
 use super::backing::{
     EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
@@ -131,7 +135,7 @@ pub struct CachedEditBacking<'a> {
     failed: bool,
 }
 impl<'a> CachedEditBacking<'a> {
-    /// A cache over one empty record scope.
+    /// A cache over one record scope whose editor kinds are empty.
     pub fn new(inner: &'a mut dyn IndexedEditBacking, budget: usize) -> Self {
         Self {
             inner,

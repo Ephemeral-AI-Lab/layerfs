@@ -408,8 +408,10 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                 .as_ref()
                 .ok_or(ContentError::InvalidRecord("captured base binding"))?
                 .client();
-            // Records the edit works on stay in memory up to the budget; the
-            // operation's record scope holds only what does not fit.
+            // The scope already holds the captured context and edit plan, in
+            // kinds the editor never uses; its own kinds are empty, as the
+            // cache needs. Records the edit works on stay in memory up to the
+            // budget, and only what does not fit joins them in the scope.
             let mut records = Backing(&self.shared);
             apply_indexed_edits_view_backed(
                 policy,
