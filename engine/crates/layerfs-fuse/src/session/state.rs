@@ -137,10 +137,23 @@ impl KernelSession {
     pub fn invalidator(&self) -> Option<super::Invalidator> {
         self.invalidator.clone()
     }
-    /// The serials whose write-out a refused WRITE lost since the last
-    /// call, in order. Always empty for a mount without writeback.
+    /// The serials whose write-out failed since the last call, in order.
+    /// Always empty for a mount without writeback.
     pub fn take_writeout_failures(&self) -> Vec<u64> {
         self.writeouts.take()
+    }
+    /// Records a write-out failure the drain saw at its `fsync`.
+    pub fn record_writeout_failure(&self, serial: u64) {
+        self.writeouts.refused(serial);
+    }
+    /// A Commit refusal named `serials` while their write-outs could still
+    /// be running.
+    pub fn writeouts_named_early(&self, serials: &[u64]) {
+        self.writeouts.named_early(serials);
+    }
+    /// Those of `serials` such a refusal named.
+    pub fn early_named_writeouts(&self, serials: &[u64]) -> Vec<u64> {
+        self.writeouts.early(serials)
     }
     pub fn facts(&self) -> SessionFacts {
         self.observer().facts()

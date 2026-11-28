@@ -267,6 +267,33 @@ no name left` for unlinked ones), and clears the record. The writer's own
 (`AS_EIO`), so a writer's later `close` may return 0: the Commit's refusal
 is the report that cannot be missed.
 
+A drain's own failed `fsync` fails closed. Linux 6.12 `fuse_fsync` waits for
+the running write-outs only after `file_write_and_wait_range` succeeded, and
+that call fails when the file holds a write-out error this descriptor has not
+seen, also one left over from an earlier write-out. So a successful `fsync`
+means every write-out of the file has been answered, and a failed one does
+not. The drain records the serial as a write-out failure, does not try that
+file again by any name, drains the other files and then fails: a status or
+unmount drain refuses `Failed` (at `drain` or `unmount:drain`), and a Commit
+refuses `Failed` at `commit:writeback` and publishes nothing. The drain a
+Commit makes before resolving retained custody does not refuse for it: the
+resolution publishes nothing, and the Commit's own drain then refuses.
+Because the record holds the serial, the error a status or unmount drain consumed still
+refuses the next Commit. The next Commit's `fsync` waits for the write-outs
+unless a newer one has failed, so once the failing write-outs are over a
+Commit proceeds.
+
+A write-out that was still running when a Commit refused after a failed
+`fsync` records its failure afterwards and refuses a later Commit. The one
+exception: a serial such a refusal named and that has no name left (link
+count zero, or neither a local row nor a base inode) is dropped from the
+record, since no Commit can publish it. A file that still has a name is
+always reported again.
+
+Not covered: an error the kernel raised by itself, with no refused WRITE in
+the record, that a writer's own `fsync`, `msync` or `close` consumed before
+any drain saw it.
+
 The daemon drains before a Commit, for `Request::Drain` (sent by the control
 route before a status) and before a normal unmount's dirty check; a
 discarding or forced unmount does not. The drain opens every linked file the
@@ -302,7 +329,8 @@ directory the Workspace renamed takes its base path, the directory's old
 name, so its walk fails and the drain refuses).
 An unlinked file is skipped: it is not committed. A file that no name
 reaches refuses `Busy` (`commit:drain`, `drain`, `unmount:drain`) naming
-what is known. Dirty pages exist only while a file is open, since its
+what is known (a failed `fsync` is not that case: it refuses `Failed`, as
+above, and no other name is tried). Dirty pages exist only while a file is open, since its
 release writes them out; RELEASE follows `close` asynchronously, so a drain
 right after a close can still open that file once, which is harmless. A
 drain lasts as long as the kernel takes to write the dirty bytes out: each

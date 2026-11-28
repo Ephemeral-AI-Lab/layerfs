@@ -8,8 +8,21 @@
 //! handle is opened through the mount by a name the kernel itself gave it
 //! (overlay `kernel/names.rs`: recorded at LOOKUP, READDIRPLUS, CREATE,
 //! MKNOD and LINK, moved by a rename, removed by an unlink or FORGET), its
-//! inode checked and `fsync`ed. The kernel answers that `fsync` only after
-//! its write-out WRITEs were answered, though FSYNC itself is `ENOSYS`.
+//! inode checked and `fsync`ed once. A successful `fsync` means every
+//! write-out WRITE of that file was answered and the kernel held no write-out
+//! error it had not reported (FSYNC itself is `ENOSYS`). A failed one says
+//! neither: Linux answers an unreported write-out error without waiting for
+//! the WRITEs still running.
+//!
+//! So a failed `fsync` fails the drain closed. It is not tried again, by
+//! that name or another: the serial is recorded as a write-out failure, the
+//! other files are still drained, a status or unmount drain refuses `Failed`
+//! and a Commit refuses `Failed` (phase `commit:writeback`) and publishes
+//! nothing. A failure recorded after that refusal, by a write-out that was
+//! still running, refuses a later Commit, except for a file with no name left
+//! that a refusal already named: no Commit can publish it. One case is not
+//! seen: an error the kernel raised itself, with no refused WRITE, that the
+//! writer's own `fsync`, `msync` or `close` consumed before any drain.
 //!
 //! The walk follows the name's chain from the mount directory one
 //! component at a time with `openat`: each directory `O_PATH |
@@ -37,7 +50,8 @@
 //! left on the file (`AS_EIO`): the writer's `close` may then return 0. Its
 //! own `fsync` or `msync` still reports it (`errseq`), and the Commit
 //! refuses `Failed` (phase `commit:writeback`) naming the file: that refusal
-//! is the report that cannot be missed.
+//! is the report that cannot be missed. It comes once for a write-out that
+//! had ended by then.
 use super::{
     registry::{attachable, bound, bound_mut},
     status::dirty::{DEPTH, WALK},
@@ -114,26 +128,53 @@ impl Service {
         Ok(Success::reply(Reply::Drained(token)))
     }
     /// The drain before a Commit, then the write-out failures recorded
-    /// since the last one: those refuse it `Failed` (phase
-    /// `commit:writeback`) naming their paths, and the record is cleared.
-    /// Returns whether the Workspace is mounted with writeback.
+    /// since the last one, this drain's failed `fsync`s among them: those
+    /// refuse it `Failed` (phase `commit:writeback`) naming their paths,
+    /// and the record is cleared. Returns whether the Workspace is mounted
+    /// with writeback.
     pub(crate) fn drain_for_commit(&self, token: WorkspaceToken) -> Result<bool, Failure> {
-        if !crate::telemetry::timed("drain", |_| self.drain(token, "commit:drain"))? {
+        let (writeback, unflushed) =
+            crate::telemetry::timed("drain", |_| self.drain_files(token, "commit:drain"))?;
+        if !writeback {
             return Ok(false);
         }
-        let (workspace, failed) = self.take_writeout_failures(token)?;
+        let (workspace, mut failed) = self.take_writeout_failures(token)?;
+        if unflushed.is_empty() {
+            // A late failure of a file a refusal already named and that no
+            // name reaches any more. A view that cannot answer keeps it.
+            let early = self.early_named(token, &failed)?;
+            if !early.is_empty() {
+                if let Ok(removed) = self.removed(&workspace, early) {
+                    failed.retain(|serial| !removed.contains(serial));
+                }
+            }
+        } else {
+            self.name_early(token, &failed)?;
+        }
         if failed.is_empty() {
             return Ok(true);
         }
+        let listed = self.listed(&workspace, &failed);
+        Err(Failure::kernel(
+            ControlCode::Failed,
+            "commit:writeback",
+            format!(
+                "the kernel's write-out of {} file(s) was refused since the last Commit: {listed}",
+                failed.len(),
+            ),
+        ))
+    }
+    /// The paths of `serials` as a refusal names them.
+    fn listed(&self, workspace: &BoundWorkspace, serials: &[u64]) -> String {
         // Best effort: the names are for the reader, the count is the fact.
         let mut known = self
             .job(workspace.route(), |client, route| {
-                client.kernel_names(route, failed.clone())
+                client.kernel_names(route, serials.to_vec())
             })
             .unwrap_or_default()
             .into_iter()
             .peekable();
-        let mut files: Vec<KernelNames> = failed
+        let mut files: Vec<KernelNames> = serials
             .iter()
             .map(|&serial| {
                 known
@@ -144,7 +185,7 @@ impl Service {
                     })
             })
             .collect();
-        let _ = self.name_unrecorded(&workspace, &mut files);
+        let _ = self.name_unrecorded(workspace, &mut files);
         let named = files
             .iter()
             .filter_map(|file| file.paths.first())
@@ -159,37 +200,75 @@ impl Service {
             }
             listed.push_str(&format!("{nameless} file(s) with no name left"));
         }
-        Err(Failure::kernel(
-            ControlCode::Failed,
-            "commit:writeback",
-            format!(
-                "the kernel's write-out of {} file(s) was refused since the last Commit: {listed}",
-                failed.len(),
-            ),
-        ))
+        listed
     }
     /// Drains a writeback Workspace whose kernel connection is serving;
-    /// returns whether it is mounted with writeback. Refusals carry `phase`.
+    /// returns whether it is mounted with writeback. Refusals carry `phase`:
+    /// a file the drain could not reach is `Busy`, one whose `fsync` failed
+    /// is `Failed`.
     pub(crate) fn drain(
         &self,
         token: WorkspaceToken,
         phase: &'static str,
     ) -> Result<bool, Failure> {
+        let (writeback, unflushed) = self.drain_files(token, phase)?;
+        self.refuse_unflushed(token, unflushed, phase)?;
+        Ok(writeback)
+    }
+    /// `Failed` at `phase` for the serials a drain could not `fsync`.
+    pub(crate) fn refuse_unflushed(
+        &self,
+        token: WorkspaceToken,
+        unflushed: Vec<u64>,
+        phase: &'static str,
+    ) -> Result<(), Failure> {
+        if unflushed.is_empty() {
+            return Ok(());
+        }
+        let workspace = {
+            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            bound(&entries, token)?.workspace.clone()
+        };
+        let listed = self.listed(&workspace, &unflushed);
+        Err(Failure::kernel(
+            ControlCode::Failed,
+            phase,
+            format!(
+                "the kernel reported a failed write-out of {} file(s): {listed}",
+                unflushed.len(),
+            ),
+        ))
+    }
+    /// One `fsync` of each file open for writing. Returns whether the
+    /// Workspace is mounted with writeback and the serials whose `fsync`
+    /// failed, each already in the write-out record.
+    pub(crate) fn drain_files(
+        &self,
+        token: WorkspaceToken,
+        phase: &'static str,
+    ) -> Result<(bool, Vec<u64>), Failure> {
         let (writeback, serving) = self.serving_writeback(token)?;
         let Some((workspace, directory)) = serving else {
-            return Ok(writeback);
+            return Ok((writeback, Vec::new()));
         };
         let open = self.job(workspace.route(), |client, route| {
             client.writable_kernel_names(route)
         })?;
+        let mut unflushed = Vec::new();
         let mut unreached = Vec::new();
         for file in open {
-            if let Err(reason) = write_out(&directory, &file.paths, file.serial) {
-                unreached.push((file.serial, reason));
+            match write_out(&directory, &file.paths, file.serial) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // recorded at once: a later refusal of this drain keeps it
+                    self.record_unflushed(token, file.serial)?;
+                    unflushed.push(file.serial);
+                }
+                Err(reason) => unreached.push((file.serial, reason)),
             }
         }
         if unreached.is_empty() {
-            return Ok(true);
+            return Ok((true, unflushed));
         }
         // No kernel name reached these: their live-view names, walked the
         // same way.
@@ -200,15 +279,22 @@ impl Service {
             if paths.is_empty() {
                 return Err(Failure::kernel(ControlCode::Busy, phase, reason));
             }
-            if let Err(again) = write_out(&directory, paths, serial) {
-                return Err(Failure::kernel(
-                    ControlCode::Busy,
-                    phase,
-                    format!("{reason}; by its live name {again}"),
-                ));
+            match write_out(&directory, paths, serial) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.record_unflushed(token, serial)?;
+                    unflushed.push(serial);
+                }
+                Err(again) => {
+                    return Err(Failure::kernel(
+                        ControlCode::Busy,
+                        phase,
+                        format!("{reason}; by its live name {again}"),
+                    ));
+                }
             }
         }
-        Ok(true)
+        Ok((true, unflushed))
     }
     /// A file open for writing with no kernel name left that still has
     /// one (opened by a name since unlinked, its other names never looked
@@ -282,7 +368,7 @@ impl Service {
         };
         Ok((true, serving))
     }
-    /// Takes the serials a refused write-out WRITE recorded.
+    /// Takes the serials the write-out record holds.
     fn take_writeout_failures(
         &self,
         token: WorkspaceToken,
@@ -295,6 +381,90 @@ impl Service {
             _ => Vec::new(),
         };
         Ok((binding.workspace.clone(), failed))
+    }
+    /// Puts a serial whose drain `fsync` failed in the write-out record.
+    fn record_unflushed(&self, token: WorkspaceToken, serial: u64) -> Result<(), Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        match &bound(&entries, token)?.kernel {
+            #[cfg(target_os = "linux")]
+            super::kernel::Kernel::Ready(attached) => {
+                attached.session.record_writeout_failure(serial);
+            }
+            _ => {
+                let _ = serial;
+            }
+        }
+        Ok(())
+    }
+    /// A Commit refusal names `serials` after a failed `fsync`.
+    fn name_early(&self, token: WorkspaceToken, serials: &[u64]) -> Result<(), Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        match &bound(&entries, token)?.kernel {
+            #[cfg(target_os = "linux")]
+            super::kernel::Kernel::Ready(attached) => {
+                attached.session.writeouts_named_early(serials);
+            }
+            _ => {
+                let _ = serials;
+            }
+        }
+        Ok(())
+    }
+    /// Those of `serials` such a refusal named.
+    fn early_named(&self, token: WorkspaceToken, serials: &[u64]) -> Result<Vec<u64>, Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        Ok(match &bound(&entries, token)?.kernel {
+            #[cfg(target_os = "linux")]
+            super::kernel::Kernel::Ready(attached) => {
+                attached.session.early_named_writeouts(serials)
+            }
+            _ => {
+                let _ = serials;
+                Vec::new()
+            }
+        })
+    }
+    /// Those of `serials` with no name left: a link count of zero, or no
+    /// local row and no inode in the base.
+    fn removed(
+        &self,
+        workspace: &BoundWorkspace,
+        serials: Vec<u64>,
+    ) -> Result<BTreeSet<u64>, Failure> {
+        let route = workspace.route();
+        let links = self.job(route, |client, route| {
+            client.link_counts(route, serials.clone())
+        })?;
+        let mut removed = BTreeSet::new();
+        let mut unknown = Vec::new();
+        for (&serial, links) in serials.iter().zip(links) {
+            match links {
+                Some(0) => {
+                    removed.insert(serial);
+                }
+                Some(_) => {}
+                None => unknown.push(serial),
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(removed);
+        }
+        let binding = workspace.snapshot().map_err(Failure::Workspace)?;
+        let state = self.job(route, |client, route| client.state(route))?;
+        let reader = self.store.ports(binding.scope);
+        let failed = |error: layerfs_content::ContentError| {
+            Failure::Workspace(layerfs_vfs::WorkspaceError::Service(Box::new(error)))
+        };
+        let base = ObjectId::from_bytes(&state.base_root).map_err(failed)?;
+        let tree = TreeTable::open(reader.as_ref(), FilesystemRootId(base)).map_err(failed)?;
+        let values = tree.values(reader.as_ref(), &unknown).map_err(failed)?;
+        removed.extend(
+            unknown
+                .into_iter()
+                .zip(values)
+                .filter_map(|(serial, value)| value.is_none().then_some(serial)),
+        );
+        Ok(removed)
     }
     /// The live paths of `serials` that have one, as raw components from
     /// the mount root: a changed binding of the active generation first (all
@@ -401,22 +571,19 @@ fn rendered(components: &[Vec<u8>]) -> String {
 }
 
 /// One file's write-out: walked to through the mount by one of `paths`
-/// (module docs), `fsync`ed and closed. The `fsync` result is not the
-/// answer: a refused write-out is recorded per serial for the Commit. The
-/// reason names the file.
+/// (module docs), `fsync`ed once and closed. `Ok(false)` is a failed
+/// `fsync`, which no other name tries again; `Err` is a file no name
+/// reached, its reason naming the file.
 #[cfg(target_os = "linux")]
 fn write_out(
     directory: &std::path::Path,
     paths: &[Vec<Vec<u8>>],
     serial: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut reasons = Vec::new();
     for path in paths {
         match open_named(directory, path, serial) {
-            Ok(opened) => {
-                let _ = nix::unistd::fsync(&opened);
-                return Ok(());
-            }
+            Ok(opened) => return Ok(nix::unistd::fsync(&opened).is_ok()),
             Err(reason) => reasons.push(format!("{}: {reason}", rendered(path))),
         }
     }
@@ -477,6 +644,6 @@ fn open_named(
     Ok(file)
 }
 #[cfg(not(target_os = "linux"))]
-fn write_out(_: &std::path::Path, _: &[Vec<Vec<u8>>], _: u64) -> Result<(), String> {
+fn write_out(_: &std::path::Path, _: &[Vec<Vec<u8>>], _: u64) -> Result<bool, String> {
     Err("writeback mounts require Linux".into())
 }

@@ -36,7 +36,8 @@ impl Service {
             // A writeback Commit published and not installed gets its one
             // resolution first, after the drain; a discard drops it with the
             // rest.
-            self.drain_for_resolution(token, "unmount:drain")?;
+            let unflushed = self.drain_for_resolution(token, "unmount:drain")?;
+            self.refuse_unflushed(token, unflushed, "unmount:drain")?;
             self.resolve_published(token)?;
             // A writeback mount's dirty pages are changes too; discard and
             // forced teardown drop them instead.

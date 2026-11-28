@@ -302,7 +302,8 @@ impl Service {
     ) -> Result<Success, Failure> {
         // Retained custody of an earlier Commit gets its one resolution
         // first, after a writeback mount's drain; unresolved, it refuses this
-        // Commit as admission would.
+        // Commit as admission would. A failed `fsync` of that drain is in the
+        // write-out record, which refuses this Commit below.
         self.drain_for_resolution(token, "commit:drain")?;
         self.resolve_custody(token)?;
         let workspace = self.admit(token, Activity::Committing)?;

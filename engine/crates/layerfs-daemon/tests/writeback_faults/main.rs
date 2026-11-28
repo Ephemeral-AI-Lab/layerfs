@@ -10,6 +10,9 @@ mod bytes;
 #[path = "../support/complete/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "../support/kernel/fusectl.rs"]
+mod fusectl;
+#[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
 #[allow(dead_code)]
@@ -35,6 +38,7 @@ mod lifecycle;
 mod merge;
 mod nospace;
 mod sizes;
+mod stale;
 
 use layerfs_daemon::workspace::{Failure, Success};
 use layerfs_history::CommitOutcome;

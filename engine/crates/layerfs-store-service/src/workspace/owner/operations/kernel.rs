@@ -152,6 +152,20 @@ impl OwnerClient {
                 .collect())
         })
     }
+    /// Each serial's link count as the live view's local rows hold it, in
+    /// order; `None` for one with no local row.
+    pub fn link_counts(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<Vec<Option<u64>>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            serials
+                .iter()
+                .map(|&serial| Ok(db.inode(serial)?.map(|inode| inode.nlink)))
+                .collect()
+        })
+    }
     /// The entries to invalidate so the kernel can release `serials`
     /// (`Overlay::kernel_release_entries`).
     pub fn kernel_release_entries(

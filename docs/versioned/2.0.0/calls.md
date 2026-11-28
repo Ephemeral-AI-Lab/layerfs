@@ -1183,8 +1183,9 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   the same read. The long form's `writeback` says whether the Workspace was
   mounted with `--writeback`; such a Workspace's status writes out the
   kernel's cached writes first, so `changes` is what a Commit would take.
-  A refused write-out (`Busy`, an open file renamed or removed) does not
-  fail the status: its message is the long form's `drain`. A machine that is not ready refuses it `Unavailable` with
+  A refused write-out (`Busy`, an open file renamed or removed; `Failed`, a
+  write the Workspace refused) does not fail the status: its message is the
+  long form's `drain`. A machine that is not ready refuses it `Unavailable` with
   `fix: layerfs machine start <machine>` (any call routed to a machine whose
   worker is not running carries that fix; a worker of another build carries
   `layerfs machine stop <m> && layerfs machine start <m>`); it starts no

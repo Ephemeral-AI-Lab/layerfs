@@ -38,13 +38,16 @@ impl Service {
     /// are written out first (the drain's own rules: no lock, no owner job
     /// held, the control thread), so bytes a late descriptor wrote are rows
     /// the resolution sees, and its answer does not depend on whether a
-    /// status drained before. Nothing without retained custody to resolve;
-    /// a refusal is the drain's, at `phase`.
+    /// status drained before. Nothing without retained custody to resolve.
+    /// A file the drain cannot reach is refused here, at `phase`; the
+    /// serials whose `fsync` failed are returned, already in the write-out
+    /// record: a Commit goes on (the resolution publishes nothing, and the
+    /// Commit's own drain refuses for them), an unmount refuses.
     pub(crate) fn drain_for_resolution(
         &self,
         token: WorkspaceToken,
         phase: &'static str,
-    ) -> Result<(), Failure> {
+    ) -> Result<Vec<u64>, Failure> {
         {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = super::super::registry::bound(&entries, token)?;
@@ -52,10 +55,11 @@ impl Service {
                 || !matches!(value.activity, Activity::Uncertain | Activity::LocalFailure)
                 || !value.workspace.has_retained()
             {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
-        self.drain(token, phase).map(drop)
+        self.drain_files(token, phase)
+            .map(|(_, unflushed)| unflushed)
     }
     pub(super) fn resolve_custody(&self, token: WorkspaceToken) -> Result<(), Failure> {
         let (workspace, before) = {

@@ -149,7 +149,13 @@ it, and the kernel writes it out to the Workspace later. `close`, `fsync`,
 a Commit, `workspace status` and a normal unmount write it out first; a
 discard unmount drops what is not yet written out. A write the Workspace
 refused at write-out is reported at the writer's `close` or `fsync` and
-refuses the next Commit `Failed`; a merged Commit that changes a file the
+refuses the next Commit `Failed`. When a Commit, status or normal unmount
+meets a failed write-out while writing out, it fails closed: nothing is
+published or unmounted, and once the failing write-outs are over the next
+Commit proceeds (a file still being written out when one Commit refused can
+refuse one more; [FUSE](../../engine/kernel-routes/fuse.md#writeback-mounts)).
+`unmount --discard` and `--force` do not write out and still end the
+Workspace. A merged Commit that changes a file the
 kernel still references is refused `Busy`. The worker frame carries
 `writeback` only when true; the daemon client then sends
 `Request::AttachWith { token, writeback: true }` instead of
@@ -465,8 +471,9 @@ profile has the writeback cache). For a writeback Workspace the call first
 sends the daemon `Request::Drain`, which writes out the kernel's cached
 writes, so `changes` is what a Commit would take; whether the Workspace is
 one is read from the Ready receipt (`selected` bit `1 << 16`) the Sandbox
-state holds. A Drain the daemon refuses (`Busy`, phase `drain`: an open
-file renamed or removed) does not fail the status: the Status is still read,
+state holds. A Drain the daemon refuses (phase `drain`: `Busy` for an open
+file renamed or removed, `Failed` for a failed write-out) does not fail the
+status: the Status is still read,
 and the long form's `drain` carries the refusal's message (null otherwise)
 ([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer to one folder within the same
 read. It changes nothing, is answered while a `sandbox create` or `remove`
