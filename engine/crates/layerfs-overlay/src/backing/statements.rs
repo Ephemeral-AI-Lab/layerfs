@@ -179,6 +179,17 @@ pub(crate) const INODE_UPDATE: &str = "UPDATE fs_inode SET kind=?3,mode=?4,
     mtime_seconds=?5,mtime_nanoseconds=?6,nlink=?7,size=?8,inherited_cutoff=?9,
     born=?10,entries=?11,subdirs=?12,epoch=?13,height=?14,sequence=?15
     WHERE inode=?1 AND generation=?2";
+/// One inode row. [`crate::Overlay::drop_inode`] runs it with the two below:
+/// nothing else deletes an inode row.
+pub(crate) const INODE_DROP: &str = "DELETE FROM fs_inode WHERE inode=?1 AND generation=?2";
+/// The digest of a serial once no row of it has the content sequence the
+/// digest is pinned to: no later row can take that sequence.
+pub(crate) const DIGEST_DROP_UNPINNED: &str = "DELETE FROM fs_digest WHERE inode=?1
+    AND NOT EXISTS(SELECT 1 FROM fs_inode i WHERE i.inode=?1 AND i.sequence=fs_digest.sequence)";
+/// The predecessor of a serial once no row of it is left: it is no file
+/// created since the installed base, so no Commit asks for it again.
+pub(crate) const PREDECESSOR_DROP_ROWLESS: &str = "DELETE FROM fs_predecessor WHERE inode=?1
+    AND NOT EXISTS(SELECT 1 FROM fs_inode WHERE inode=?1)";
 pub(crate) const DIRECTORY_ENTRY_ACTIVE: &str =
     "SELECT inode,inherited FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
 pub(crate) const DIRECTORY_ENTRY_PUT: &str = "INSERT INTO fs_entry VALUES(?1,?2,?3,?4,?5)

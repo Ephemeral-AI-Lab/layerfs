@@ -205,12 +205,7 @@ impl Overlay {
             &[&serial, &top.gen, &integer(bottom.cutoff)?],
             32,
         )?;
-        self.execute(
-            StatementKind::Reclaim,
-            "DELETE FROM fs_inode WHERE inode=?1 AND generation=?2",
-            &[&serial, &item.target],
-            24,
-        )?;
+        self.drop_inode(StatementKind::Reclaim, serial, item.target)?;
         self.advance_item(item, 1, serial, -1, &[])?;
         Ok((1, 0, false))
     }

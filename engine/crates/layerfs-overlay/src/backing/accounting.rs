@@ -10,6 +10,10 @@ pub struct StoredCounts {
     pub shrink_rows: u64,
     /// Reference pieces: rows that name committed content and hold no bytes.
     pub reference_rows: u64,
+    /// Whole-content digests kept for inode rows.
+    pub digest_rows: u64,
+    /// Files recorded as put in place of another by a rename.
+    pub predecessor_rows: u64,
     pub operation_record_rows: u64,
     pub operation_record_bytes: u64,
     pub owner_rows: u64,
@@ -44,7 +48,9 @@ const COUNTS: &str = "SELECT
     ?4,
     (SELECT count(*) FROM cleanup_task),
     (SELECT coalesce(sum(ready),0) FROM cleanup_task),
-    (SELECT count(*) FROM fs_data_ref)";
+    (SELECT count(*) FROM fs_data_ref),
+    (SELECT count(*) FROM fs_digest),
+    (SELECT count(*) FROM fs_predecessor)";
 impl Overlay {
     /// The exact counts and backing allocation of this database's Workspace.
     /// Allocated pages do not establish exclusive physical cleanup debt.
@@ -77,6 +83,8 @@ impl Overlay {
                         payload_bytes: unsigned(r, 4)?,
                         shrink_rows: unsigned(r, 5)?,
                         reference_rows: unsigned(r, 13)?,
+                        digest_rows: unsigned(r, 14)?,
+                        predecessor_rows: unsigned(r, 15)?,
                         operation_record_rows: unsigned(r, 6)?,
                         operation_record_bytes: unsigned(r, 7)?,
                         owner_rows: unsigned(r, 8)?,

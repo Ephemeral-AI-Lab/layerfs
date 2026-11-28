@@ -339,12 +339,7 @@ impl Overlay {
             }
             return Ok(step(steps.len() as u64, 0, Next::Ready));
         }
-        self.execute(
-            StatementKind::Reclaim,
-            "DELETE FROM fs_inode WHERE inode=?1 AND generation=-1",
-            &[&serial],
-            16,
-        )?;
+        self.drop_inode(StatementKind::Reclaim, serial, DOMAIN)?;
         {
             let mut state = self.open.borrow_mut();
             state.orphans.remove(serial);
@@ -448,12 +443,7 @@ impl Overlay {
             .pop()
             .ok_or(crate::OverlayError::Stale)?;
         if removable {
-            self.execute(
-                StatementKind::Reclaim,
-                "DELETE FROM fs_inode WHERE inode=?1 AND generation=?2",
-                &[&serial, &gen],
-                24,
-            )?;
+            self.drop_inode(StatementKind::Reclaim, serial, gen)?;
         }
         Ok(step(1, 0, Next::Done))
     }
