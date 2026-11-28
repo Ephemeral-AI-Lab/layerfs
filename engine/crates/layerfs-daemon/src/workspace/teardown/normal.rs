@@ -60,13 +60,16 @@ impl Service {
                 return Ok(Success::reply(Reply::Dirty(Box::new(report))));
             }
         }
-        let (workspace, departure) = self.admit_unmount(token, control.discard)?;
+        let (workspace, departure, prior) = self.admit_unmount(token, control.discard)?;
+        // only the Linux kernel probe can hand the entry back
+        #[cfg(not(target_os = "linux"))]
+        let _ = prior;
         match departure {
             Departure::Unattached => {}
             Departure::Export(exported) => return self.unmount_export(token, workspace, *exported),
             #[cfg(target_os = "linux")]
             Departure::Session(attached) => {
-                return self.unmount_kernel(token, workspace, *attached)
+                return self.unmount_kernel(token, workspace, *attached, prior)
             }
         };
         self.close(token, &workspace, None)
@@ -88,12 +91,13 @@ impl Service {
     /// kernel half is either absent or a serving connection with no request.
     /// On a writeback mount a discard also admits a Commit published and
     /// not installed: the publication stays in the Branch, and only the
-    /// local changes go. A default mount keeps refusing it.
+    /// local changes go. A default mount keeps refusing it. The activity the
+    /// entry had is returned: an unmount the kernel refuses restores it.
     fn admit_unmount(
         &self,
         token: WorkspaceToken,
         discard: bool,
-    ) -> Result<(Arc<BoundWorkspace>, Departure), Failure> {
+    ) -> Result<(Arc<BoundWorkspace>, Departure, Activity), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         // Retained custody answers before ordinary activity admission.
@@ -129,9 +133,10 @@ impl Service {
                 layerfs_protocol::daemon::MountPhase::Probing,
             )?),
         };
+        let prior = value.activity;
         value.enter(Activity::Closing);
         value.epoch = value.epoch.saturating_add(1);
-        Ok((value.workspace.clone(), departure))
+        Ok((value.workspace.clone(), departure, prior))
     }
     /// Logical Close and routing removal, after every kernel owner is revoked.
     pub(crate) fn close(
@@ -229,8 +234,12 @@ impl Service {
         let _ = (kernel, forced);
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
+                // a publication still to install keeps its custody's state
+                let published = binding.published.is_some() && binding.workspace.has_retained();
                 binding.enter(if failure.uncertain() {
                     Activity::Uncertain
+                } else if published {
+                    Activity::LocalFailure
                 } else {
                     Activity::Idle
                 });

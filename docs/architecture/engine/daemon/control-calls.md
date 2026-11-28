@@ -110,9 +110,10 @@ differs. `Exported`, `ExportLeaving` and `ExportKept` mirror `Ready`,
 Unmount { token, discard }
   Retained(Detach) of a force refused EBUSY ------> detach retry (below)
   discard false and dirty? -----------------------> reply Dirty (no effect)
-  admit: Idle; Ready -> Leaving(Probing)          activity Closing
+  admit: Idle (writeback discard: or a published,
+     not installed Commit); Ready -> Leaving(Probing)  activity Closing
   session.detach()
-     Busy ------> Ready again, Idle --------------> refused Busy (reversible)
+     Busy ------> Ready again, prior activity ----> refused Busy (reversible)
      error -----> Retained(Detach)
      Detached
   Draining; session.drain()
@@ -127,7 +128,7 @@ Unmount { token, discard }
 
 | Rule | Source |
 | --- | --- |
-| No daemon-side request count refuses admission: the kernel's reversible `Busy` is the fence, because every caller, descriptor, working directory and mapping holds a mount reference | [`kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs) |
+| No daemon-side request count refuses admission: the kernel's reversible `Busy` is the fence, because every caller, descriptor, working directory and mapping holds a mount reference. The entry returns with the activity it had, so a discard refused while a descriptor is held keeps a published Commit's custody (`LocalFailure`) | [`kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs) |
 | Only a known detach is terminal; after it every stop keeps the exact owner | same |
 | A connection that outlived its mount (another mount namespace holds a copy) is ended by the same one abort write a forced unmount makes | same |
 | A forced teardown kept at `Detach` with `abort: Written` and `detach: Busy` (`Kept::retryable`) is asked for its detach again, before the dirty check (that force already dropped the changes): a fresh local drain and one plain detach, never a second abort. Refused again, the same custody stays with this attempt's facts; detached, it goes through Revoke and Close and replies `Unmounted` (#538) | [`detach_retry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/detach_retry.rs), [`dispatcher.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/dispatcher.rs) |

@@ -8,7 +8,7 @@ use crate::{
     force_commit, head_tree, late_append, line1, live_conflict, ordinary_changes, outcome,
     refusal_text, ren, rig::root, scratch, set, setup, view_tree, B_APPEND, MERGED_LATE,
 };
-use layerfs_protocol::daemon::Reply;
+use layerfs_protocol::daemon::{Activity, Reply};
 use std::{fs, io::Write};
 
 const RESOLVED: &[u8] = b"l1\nl2\nl3\nB-append\nA-late\n";
@@ -280,4 +280,39 @@ fn pending_merge_base_discard_remount() {
     rig.harness.unmount(&b);
     rig.finish();
     assert!(problems.is_empty(), "s4: {problems:#?}");
+}
+
+/// Published, not installed; a discarding unmount while the late descriptor
+/// is still held is refused by the kernel as busy. The Workspace keeps its
+/// publication's custody (`LocalFailure`, not ready), so the next Commit
+/// resolves it instead of failing over it, and the unmount succeeds once
+/// the descriptor is closed.
+#[test]
+fn busy_discard_keeps_the_published_custody() {
+    let (rig, b, d) = setup("wb4-busy-discard", &scratch, &line1);
+    let state = || rig.harness.status(d.a.token).activity;
+    assert_eq!(state(), Activity::LocalFailure, "published, not installed");
+    let busy = bounded_unmount(&rig, d.a.token, true, "s5 discard, descriptor held");
+    let text = refusal_text(&busy);
+    assert!(
+        text.contains("Busy") && text.contains("unmount:kernel"),
+        "the kernel holds the mount: {text}"
+    );
+    assert_eq!(state(), Activity::LocalFailure, "custody kept: {text}");
+    // The next Commit resolves the custody; it is not refused over it.
+    let next = bounded_commit(&rig, d.a.token, "s5 Commit, descriptor held");
+    println!("WB4 s5: {} activity {:?}", refusal_text(&next), state());
+    assert_ne!(state(), Activity::Uncertain, "{}", refusal_text(&next));
+    drop(d.fd);
+    let (done, answers) = commit_through(&rig, d.a.token, 3, "s5 closed");
+    assert!(done.is_ok(), "{answers:?}");
+    assert_eq!(state(), Activity::Idle);
+    let gone = bounded_unmount(&rig, d.a.token, true, "s5 discard, closed");
+    assert!(
+        matches!(&gone, Ok(done) if matches!(done.reply, Reply::Unmounted(_))),
+        "{}",
+        refusal_text(&gone)
+    );
+    rig.harness.unmount(&b);
+    rig.finish();
 }

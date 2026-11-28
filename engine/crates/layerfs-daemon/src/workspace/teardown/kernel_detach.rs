@@ -78,6 +78,7 @@ impl Service {
         token: WorkspaceToken,
         workspace: Arc<BoundWorkspace>,
         attached: Attached,
+        prior: Activity,
     ) -> Result<Success, Failure> {
         let Attached { mut session, ready } = attached;
         let mount = session.mount();
@@ -85,11 +86,13 @@ impl Service {
         match session.detach() {
             Ok(Detach::Detached) => {}
             Ok(Detach::Busy) => {
-                // Reversible: the same connection returns to the registry.
+                // Reversible: the same connection returns to the registry with
+                // the activity it had, so a discard the kernel refuses keeps
+                // a published Commit's custody.
                 self.settle(
                     token,
                     Kernel::Ready(Box::new(Attached { session, ready })),
-                    Activity::Idle,
+                    prior,
                 );
                 return Err(Failure::kernel(
                     ControlCode::Busy,
