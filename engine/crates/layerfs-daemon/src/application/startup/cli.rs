@@ -60,11 +60,15 @@ fn run() -> Result<(), ApplicationError> {
     }
     let setup = config::read(Path::new(&path)).map_err(ApplicationError::Io)?;
     let listener = TcpListener::bind(&setup.listen).map_err(ApplicationError::Io)?;
+    let idle = setup.idle_exit.clone();
     let application = Application::start(setup)?;
     println!(
         "LAYERFS_DAEMON_LISTEN {}",
         listener.local_addr().map_err(ApplicationError::Io)?
     );
     io::stdout().flush().map_err(ApplicationError::Io)?;
+    if let Some(idle) = idle {
+        super::idle::watch(&application, idle).map_err(ApplicationError::Io)?;
+    }
     application.serve(listener)
 }

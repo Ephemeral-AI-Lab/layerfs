@@ -70,6 +70,10 @@ impl<'a> Reader<'a> {
             .map(str::to_owned)
             .map_err(|_| ControlError("control UTF-8"))
     }
+    /// Whether every byte was read: an optional trailing section is absent.
+    pub fn at_end(&self) -> bool {
+        self.position == self.bytes.len()
+    }
     pub fn finish(self) -> Result<(), ControlError> {
         if self.position != self.bytes.len() {
             return Err(ControlError("trailing control bytes"));

@@ -1,25 +1,32 @@
 //! How a real daemon process lives and ends: `--new-session` puts it in a
-//! session of its own (host mode outlives its terminal).
+//! session of its own (host mode outlives its terminal), and the opt-in
+//! idle ending (`DaemonSetup::idle_exit`) ends it once it held no Workspace
+//! for the quiet period and took its launcher's guard.
 //!
 //! Each test starts the package's own `layerfs-daemon` executable on the NFS
 //! route, which needs no FUSE device, and reads its listener line.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use crate::host;
+
+use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
-    duplex,
-    provision::daemon_setup::{DaemonLimits, DaemonSetup},
+    daemon::{Answer, Call, DaemonPhase, HelloRequest, Reply, Request, UnmountControl},
+    duplex::{self, Connection},
+    provision::daemon_setup::{DaemonLimits, DaemonSetup, IdleExit},
     DaemonStore, KernelRoute,
 };
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader},
+    net::{SocketAddr, TcpStream},
     os::unix::{fs::MetadataExt, fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CLIENT_PRIVATE: [u8; 32] = [81; 32];
@@ -28,6 +35,7 @@ const SERVER_PRIVATE: [u8; 32] = [82; 32];
 /// One real daemon executable and the directory holding its files.
 pub(crate) struct Launched {
     pub child: Child,
+    pub address: Option<SocketAddr>,
     pub stderr: PathBuf,
     pub directory: PathBuf,
 }
@@ -85,7 +93,67 @@ pub(crate) fn setup(directory: &Path) -> DaemonSetup {
             locator: directory.join("store/store.sqlite").display().to_string(),
             install: None,
         },
+        idle_exit: None,
     }
+}
+/// [`setup`] with an installed Store, so the daemon reaches ControlReady,
+/// and the idle ending after `after_ms` with the guard file it returns.
+fn idle_setup(directory: &Path, label: &str, after_ms: u32) -> (DaemonSetup, PathBuf) {
+    let mut setup = setup(directory);
+    let store = directory.join("store");
+    private_directory(&store);
+    let store = store.join("store.sqlite");
+    let fixture = host::Fixture::new(&format!("lifetime-{label}"), store.to_str());
+    fs::copy(&fixture.project.store.path, &store).unwrap();
+    let mut manifest = fixture.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    fixture.cleanup();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
+    setup.store = DaemonStore::Sqlite {
+        locator: manifest.locator.clone(),
+        install: Some(manifest),
+    };
+    let guard = directory.join("lock");
+    File::create(&guard).unwrap();
+    setup.idle_exit = Some(IdleExit {
+        after_ms,
+        guard: guard.display().to_string(),
+    });
+    (setup, guard)
+}
+/// One authenticated control connection that saw ControlReady.
+fn control(address: SocketAddr) -> Connection {
+    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let server = duplex::public_key(&SERVER_PRIVATE).unwrap();
+    let mut connection = duplex::initiate(stream, &CLIENT_PRIVATE, server).unwrap();
+    let hello = Request::Hello(HelloRequest {
+        expected_instance: None,
+        wait_for_store: false,
+    });
+    match exchange(&mut connection, 1, hello) {
+        Reply::Hello(status) => assert_eq!(status.phase, DaemonPhase::ControlReady),
+        other => panic!("unexpected Hello reply: {other:?}"),
+    }
+    connection
+}
+fn exchange(connection: &mut Connection, id: u64, request: Request) -> Reply {
+    let call = Call { id, request };
+    connection.send.send(&call.encode().unwrap()).unwrap();
+    Answer::decode(connection.receive.receive().unwrap())
+        .unwrap()
+        .reply
+}
+fn marked(launched: &Launched) -> bool {
+    fs::read_to_string(&launched.stderr)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line == layerfs_daemon::application::IDLE_EXIT)
 }
 /// Writes `setup`, starts the executable with `extra` arguments and, when
 /// `listening`, returns once it reported its listener.
@@ -116,6 +184,7 @@ pub(crate) fn launch(
     let child = command.spawn().expect("spawn layerfs-daemon");
     let mut launched = Launched {
         child,
+        address: None,
         stderr,
         directory,
     };
@@ -128,7 +197,9 @@ pub(crate) fn launch(
             let _ = send.send(result);
         });
         match receive.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(line)) if line.starts_with("LAYERFS_DAEMON_LISTEN ") => {}
+            Ok(Ok(line)) if line.starts_with("LAYERFS_DAEMON_LISTEN ") => {
+                launched.address = line["LAYERFS_DAEMON_LISTEN ".len()..].trim().parse().ok();
+            }
             other => panic!(
                 "daemon never reported a listener ({other:?}); log:\n{}",
                 fs::read_to_string(&launched.stderr).unwrap_or_default()
@@ -195,4 +266,68 @@ fn an_unknown_trailing_argument_is_refused() {
     let mut launched = launch(directory, &setup, &["--other"], false, false);
     let status = ended(&mut launched, Duration::from_secs(10)).expect("daemon ended");
     assert!(!status.success());
+}
+
+/// Idle from the start: the daemon ends after its quiet period, exits 0 and
+/// writes the marker; never before the period passed.
+#[test]
+fn an_idle_daemon_ends_after_its_quiet_period_with_the_marker() {
+    let directory = directory("idle");
+    let (setup, _guard) = idle_setup(&directory, "idle", 400);
+    let started = Instant::now();
+    let mut launched = launch(directory, &setup, &[], false, true);
+    let status = ended(&mut launched, Duration::from_secs(20)).expect("idle daemon ended");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(marked(&launched));
+}
+
+/// The launcher holds the guard (a placement or mount runs): the daemon
+/// does not end; once the guard is free it ends at a later period.
+#[test]
+fn a_held_guard_keeps_the_daemon_alive() {
+    use nix::fcntl::{Flock, FlockArg};
+    let directory = directory("guarded");
+    let (setup, guard) = idle_setup(&directory, "guarded", 200);
+    let held = Flock::lock(File::open(&guard).unwrap(), FlockArg::LockExclusive).unwrap();
+    let mut launched = launch(directory, &setup, &[], false, true);
+    assert!(ended(&mut launched, Duration::from_millis(1500)).is_none());
+    assert!(!marked(&launched));
+    drop(held);
+    let status = ended(&mut launched, Duration::from_secs(20)).expect("ended once free");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(marked(&launched));
+}
+
+/// A bind during the quiet period cancels it; the daemon lives while the
+/// Workspace is bound and ends a full period after its unmount.
+#[test]
+fn a_bind_cancels_the_quiet_period() {
+    let directory = directory("bound");
+    let (setup, _guard) = idle_setup(&directory, "bound", 1000);
+    let mut launched = launch(directory, &setup, &[], false, true);
+    let mut connection = control(launched.address.unwrap());
+    let mount = Request::Mount {
+        workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
+        branch: BranchId::from_authority([55; 16]),
+    };
+    let token = match exchange(&mut connection, 2, mount) {
+        Reply::Bound { token, .. } => token,
+        other => panic!("unexpected Mount reply: {other:?}"),
+    };
+    assert!(ended(&mut launched, Duration::from_millis(2500)).is_none());
+    let unmount = Request::Unmount(UnmountControl {
+        token,
+        discard: true,
+    });
+    match exchange(&mut connection, 3, unmount) {
+        Reply::Unmounted(_) => {}
+        other => panic!("unexpected Unmount reply: {other:?}"),
+    }
+    let released = Instant::now();
+    drop(connection);
+    let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
+    assert!(released.elapsed() >= Duration::from_millis(900));
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(marked(&launched));
 }

@@ -11,7 +11,8 @@ use layerfs_store_service::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 pub(crate) struct Binding {
     pub kernel: Kernel,
@@ -73,6 +74,42 @@ pub struct Service {
     pub(super) export: Option<Arc<super::nfs::export::ExportServing>>,
     /// What the last stopped export gave back, for diagnostics.
     pub(super) released: Mutex<Option<(WorkspaceToken, layerfs_nfs::Released)>>,
+    /// Each registry admission and departure, for the opt-in idle ending.
+    pub(super) changes: Changes,
+}
+/// A count of registry admissions and departures that a waiter can sleep on.
+/// It is moved after the registry changed, so a waiter that read the count
+/// before reading the registry sees every later change.
+#[derive(Debug, Default)]
+pub struct Changes {
+    count: Mutex<u64>,
+    moved: Condvar,
+}
+impl Changes {
+    pub(super) fn bump(&self) {
+        if let Ok(mut count) = self.count.lock() {
+            *count = count.wrapping_add(1);
+            self.moved.notify_all();
+        }
+    }
+    /// The current count; `None` when poisoned.
+    pub fn count(&self) -> Option<u64> {
+        self.count.lock().ok().map(|count| *count)
+    }
+    /// Sleeps until the count is no longer `seen` or `wait` passed: true
+    /// when it moved (or the lock is poisoned).
+    pub fn moved(&self, seen: u64, wait: Duration) -> bool {
+        let Ok(count) = self.count.lock() else {
+            return true;
+        };
+        match self
+            .moved
+            .wait_timeout_while(count, wait, |count| *count == seen)
+        {
+            Ok((count, _)) => *count != seen,
+            Err(_) => true,
+        }
+    }
 }
 impl Service {
     /// Binds control to the already initialized owner and its configured capacity.
@@ -85,6 +122,7 @@ impl Service {
             kernel: None,
             export: None,
             released: Mutex::new(None),
+            changes: Changes::default(),
         }
     }
     /// Binds control and NFS serving (the native route's mount entry) to the
@@ -129,6 +167,10 @@ impl Service {
     /// Workspaces bound or binding; None when the registry is poisoned.
     pub fn workspaces(&self) -> Option<usize> {
         self.entries.lock().ok().map(|entries| entries.len())
+    }
+    /// The registry's admissions and departures.
+    pub fn changes(&self) -> &Changes {
+        &self.changes
     }
     pub(super) fn admit(
         &self,
@@ -203,6 +245,7 @@ impl Service {
                 .collect(),
             Err(_) => Vec::new(),
         };
+        self.changes.bump();
         for workspace in workspaces {
             let _ = workspace.close();
         }

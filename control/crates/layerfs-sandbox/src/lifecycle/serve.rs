@@ -86,6 +86,7 @@ pub fn setup(
             serial_low_water: 256,
         },
         store,
+        idle_exit: None,
     }
 }
 

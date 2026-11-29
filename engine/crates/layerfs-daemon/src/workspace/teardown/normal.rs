@@ -205,6 +205,7 @@ impl Service {
                 original: Box::new(success),
             });
         }
+        self.changes.bump();
         if let Err(cause) = self.owner.retire_namespace(token.namespace) {
             return Err(Failure::After {
                 cause: Box::new(Failure::Owner(cause)),

@@ -108,6 +108,7 @@ fn configure(f: &support::Fixture, deployment: &Deployment) -> PathBuf {
             locator: f.project.manifest.locator.clone(),
             install: deployment.existing_store.clone(),
         },
+        idle_exit: None,
     };
     let config = f.directory.join("daemon.config");
     fs::write(&config, setup.encode().unwrap()).unwrap();

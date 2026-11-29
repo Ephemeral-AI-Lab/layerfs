@@ -127,11 +127,12 @@ channel and never in env or argv.
 | `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; overlay pager suggestion |
 | `limits.serial_low_water` | Unconsumed inode serials below which a create reserves early |
 | `store` | `Sqlite { locator, install }` or `Postgres { url, schema, synchronous_commit, authority }` |
+| `idle_exit` | `None` (the daemon never ends by itself), or `Some(IdleExit { after_ms, guard })` for host mode: end after `after_ms` with no bound Workspace once the non-blocking `flock` of the launcher's guard file `guard` succeeds ([Daemon](../daemon/README.md#idle-ending)). An optional trailing section: absent, the record has the bytes it had before the field |
 
 `listen` must parse as a socket address; keys, `command_uid` and
-`command_gid` must be nonzero (never root); `overlay` and `mounts` must be
-absolute with no `.` or `..`, at most 4 096 bytes; every limit except
-`cache_bytes` and `serial_low_water` must be nonzero.
+`command_gid` must be nonzero (never root); `overlay`, `mounts` and an idle
+exit's `guard` must be absolute with no `.` or `..`, at most 4 096 bytes; every limit except
+`cache_bytes` and `serial_low_water` must be nonzero, and so must `after_ms`.
 `Sqlite { install: None }` waits for the one-time install; `Some(manifest)`
 opens the installed Store at startup. A PostgreSQL URL and the cursor key
 are redacted from `Debug`. Source:

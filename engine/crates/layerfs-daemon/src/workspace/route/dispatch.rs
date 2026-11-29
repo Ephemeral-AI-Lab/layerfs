@@ -219,6 +219,7 @@ impl Service {
                 })));
             }
             entries.insert(workspace, Entry::Binding);
+            self.changes.bump();
         }
         let bound = match crate::telemetry::phase(timing, "store.bind", || match intent {
             BindIntent::Id(request) => self.store.bind_placed(self.owner.clone(), request, place),
@@ -244,6 +245,7 @@ impl Service {
                         entries.remove(&workspace);
                         withdrawn = true;
                     }
+                    self.changes.bump();
                 }
                 // a lookup refusal is the answer only once nothing stays admitted
                 if let (Some(refusal), true) = (missing, withdrawn && !failure.uncertain()) {

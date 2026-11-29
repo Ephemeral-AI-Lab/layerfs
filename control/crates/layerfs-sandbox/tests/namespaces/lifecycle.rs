@@ -808,6 +808,7 @@ fn a_setup_that_does_not_name_the_root_s_paths_is_refused_before_any_effect() {
                 pager_kib: 1024,
                 serial_low_water: 0,
             },
+            idle_exit: None,
         },
         store_file: Some(fixture.store.join("sealed.sqlite")),
         controller_private: [31; 32],
