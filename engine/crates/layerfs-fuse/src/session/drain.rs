@@ -28,7 +28,7 @@ impl KernelSession {
         if self.is_detached() || self.aborted.get().is_some() {
             return Err(Errno::EINVAL);
         }
-        match mount::detach(&self.directory) {
+        match mount::detach(self.mounting, &self.directory) {
             Ok(()) => {
                 self.detached.store(true, Ordering::Release);
                 // Known detach is the fence: later receives are refused and

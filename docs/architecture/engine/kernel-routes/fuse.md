@@ -20,10 +20,14 @@ fuse -> workspace, never back.
  KernelSession::attach(config, queue, services, identity)
    Filesystem  KernelFilesystem::new (root serial must match the mount)
    Directory   mkdir <mounts>/<new>, 0755; an existing path fails
-   Device      open /dev/fuse read-write
+               (skipped for an adopted explicit target)
+   Device      open /dev/fuse read-write                  (Direct)
    Mount       mount("layerfs", dir, "fuse", NOSUID|NODEV|NOATIME,
                  "fd=..,rootmode=40000,user_id=..,group_id=..,
                   allow_other,default_permissions,max_read=..")
+               or, Mounting::User: fusermount3 -o "nosuid,nodev,
+                 noatime,default_permissions,fsname=layerfs,max_read=.."
+                 -- dir; the device comes back over _FUSE_COMMFD
    Handshake   Session::from_fd -> INIT -> negotiate()
    Spawn       "layerfs-mount-<id>" runs SessionRunner::run
                "layerfs-fence-<id>" waits for the first loop exit
@@ -188,12 +192,39 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | `create_directory` | `mkdir` 0755 | An existing directory is never adopted by it. An explicit target (`SessionConfig::adopted`) skips it: the daemon checked that directory is empty, and the session never removes it |
 | `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
-| `detach` | `umount2(dir, 0)` | Exactly one plain attempt; no helper binary, no lazy unmount |
+| `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other`, so only the owner's identity, which the commands share, enters; type `fuse`, source `layerfs` as for `attach` |
+| `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Exactly one plain attempt; never `-z` or another lazy unmount. The helper's words are mapped back to the errno they describe (`EBUSY` stays the reversible answer), else `EIO` with a `LAYERFS_FUSERMOUNT_UNMOUNT` stderr line |
 | `mount_entry` | read `/proc/self/mountinfo` | Topmost row at exactly this path; sends nothing to the mount |
-| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`) |
+| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). An ordinary user cannot mount the copy: forced unmount is then unavailable (`abort_bound: false`), as is a refused open of the control on the user route; the kernel gives a connection's control files to its mount owner |
 | `abort` | `write(control, "1")` | One write: `Written`, `Short(n)` or `Failed(errno)` |
 
 All in [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs).
+
+
+### The `fuse-user` route (`fusermount.rs`)
+
+Host mode on Linux runs the daemon as the user who owns the Store, with no
+privilege (`KernelRoute::FuseUser`, `Mounting::User`). The setuid
+`fusermount3` from libfuse 3 makes and removes each mount
+([`fusermount.rs`](../../../../engine/crates/layerfs-fuse/src/fusermount.rs)):
+
+```text
+ socketpair; child stdin = one end; _FUSE_COMMFD=0
+ fusermount3 -o <options> -- <dir>    opens /dev/fuse, mounts, sends the
+                                       device as one SCM_RIGHTS message
+ recvmsg (rustix, MSG_CMSG_CLOEXEC) -> OwnedFd   no unsafe code
+ end of stream                       -> the helper's stderr as the error
+ Session::from_fd(device) ...        the rest of attach is unchanged
+```
+
+fuser 0.18's own `Session::new` can mount through the helper, but it first
+tries mount(2) and falls back on `EPERM`, and it unmounts when the session
+drops; the session here keeps one attempt and an explicit detach, so the
+helper is driven directly. The daemon on this route never opens or narrows
+`/dev/fuse`, its mount home need not be traversable by others, and its
+commands must share its identity (startup refuses another). Writeback stays
+opt-in and is refused where the kernel does not offer it, as on the direct
+route.
 
 ## Fuser Git dependency
 

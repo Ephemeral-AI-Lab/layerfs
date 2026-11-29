@@ -23,17 +23,25 @@ pub(super) fn nfs_route(setup: &DaemonSetup) -> bool {
     cfg!(target_os = "macos") || setup.route == KernelRoute::Nfs
 }
 
-/// The provider's route choice, asserted before anything is served: `fuse`
-/// or `nfs`, and only `nfs` on macOS.
+/// The provider's route choice, asserted before anything is served: `fuse`,
+/// `fuse-user` or `nfs`, and only `nfs` on macOS.
 pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
     match route {
         KernelRoute::Nfs => Ok(()),
-        KernelRoute::Fuse if !cfg!(target_os = "macos") => Ok(()),
-        KernelRoute::Fuse => Err(std::io::Error::new(
+        KernelRoute::Fuse | KernelRoute::FuseUser if !cfg!(target_os = "macos") => Ok(()),
+        KernelRoute::Fuse | KernelRoute::FuseUser => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "kernel route fuse is not served on macOS; only nfs",
+            format!(
+                "kernel route {} is not served on macOS; only nfs",
+                route.as_str()
+            ),
         )),
     }
+}
+/// Whether this daemon mounts for an ordinary user through `fusermount3`
+/// and its commands share its identity (host mode on Linux).
+pub(super) fn user_route(setup: &DaemonSetup) -> bool {
+    setup.route == KernelRoute::FuseUser
 }
 /// NFS serving for the native route, from the protected setup and the
 /// declared helper overrides. Nothing is mounted until an explicit Attach.
@@ -146,8 +154,13 @@ mod linux {
             return Ok(None);
         }
         let mounts = Path::new(&setup.mounts);
-        device()?;
-        home(mounts)?;
+        // The helper opens the device for an ordinary user; the daemon never
+        // does, and its commands share its identity.
+        let user = super::user_route(setup);
+        if !user {
+            device()?;
+        }
+        home(mounts, !user)?;
         // In the daemon's own directory, which holds the Overlay's (in a
         // Sandbox `/layerfs/daemon`, root's 0700), so no command identity
         // can reach another connection.
@@ -173,6 +186,11 @@ mod linux {
             ready_wait: READY_WAIT,
             drain_wait: DRAIN_WAIT,
             control,
+            mounting: if user {
+                layerfs_fuse::mount::Mounting::User
+            } else {
+                layerfs_fuse::mount::Mounting::Direct
+            },
         })
         .map(|serving| Some(Arc::new(serving)))
         .map_err(|failure| io::Error::other(failure.to_string()))
@@ -199,10 +217,10 @@ mod linux {
         }
         Ok(())
     }
-    /// The mount home is daemon-owned, writable by the daemon alone and
-    /// traversable by the command identity. One create attempt; an existing
-    /// path is checked, never repaired.
-    fn home(path: &Path) -> io::Result<()> {
+    /// The mount home is daemon-owned, writable by the daemon alone and,
+    /// when commands run as another identity (`shared`), traversable by it.
+    /// One create attempt; an existing path is checked, never repaired.
+    fn home(path: &Path, shared: bool) -> io::Result<()> {
         if !path.is_absolute() {
             return Err(invalid("mount home must be absolute"));
         }
@@ -223,7 +241,7 @@ mod linux {
         if !metadata.is_dir()
             || metadata.uid() != Uid::effective().as_raw()
             || metadata.mode() & 0o022 != 0
-            || metadata.mode() & 0o005 != 0o005
+            || (shared && metadata.mode() & 0o005 != 0o005)
         {
             return Err(invalid("mount home ownership/mode/type"));
         }

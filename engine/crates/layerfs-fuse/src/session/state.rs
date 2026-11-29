@@ -37,6 +37,8 @@ pub struct SessionConfig {
     /// `directory` is an explicit mount point (host mode `--path`): it is
     /// mounted on as it is and kept at every detach and failure.
     pub adopted: bool,
+    /// Who makes and removes the kernel mount.
+    pub mounting: crate::mount::Mounting,
     /// Daemon identity recorded as the mount owner, never the command identity.
     pub owner_uid: u32,
     pub owner_gid: u32,
@@ -61,6 +63,8 @@ pub struct KernelSession {
     pub(super) directory: PathBuf,
     /// An adopted directory, which no path of this session removes.
     pub(super) adopted: bool,
+    /// Who removes the kernel mount: every detach of this session uses it.
+    pub(super) mounting: crate::mount::Mounting,
     /// The one removal attempt after a known detach, including its original error.
     pub(super) removed: Option<io::Result<()>>,
     pub(super) queue: MountRequests,

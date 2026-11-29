@@ -116,7 +116,7 @@ channel and never in env or argv.
 | --- | --- |
 | `listen` | TCP listen address |
 | `private_key`, `control_peer` | Daemon Noise secret; the one authorized controller's public key |
-| `route` | `KernelRoute::Fuse` or `Nfs` |
+| `route` | `KernelRoute::Fuse`, `Nfs` or `FuseUser` (`fuse-user`, wire byte 2: host mode on Linux, an ordinary user's mounts through `fusermount3`; `command_uid`/`command_gid` must be the daemon's own) |
 | `overlay` | Overlay template path; Workspace files go beside it |
 | `mounts` | Mount home; each Workspace mount is a new child |
 | `command_uid`, `command_gid` | Identity presented as every inode's owner |

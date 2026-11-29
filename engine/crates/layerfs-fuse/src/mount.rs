@@ -1,8 +1,9 @@
 //! Linux mount profile, first-party mount controls and negotiation facts.
 //!
-//! First-party device, direct mount, one plain detach and one abort write; no
-//! helper or lazy path. Also the one control-filesystem mount a daemon makes
-//! when its container has none.
+//! First-party device, direct mount, one plain detach and one abort write;
+//! or, for an ordinary user (host mode), one `fusermount3` mount and one
+//! plain `fusermount3 -u` ([`Mounting::User`]). Never a lazy path. Also the
+//! one control-filesystem mount a daemon makes when its container has none.
 use fuser::{InitFlags, KernelConfig, Version};
 use nix::{
     errno::Errno,
@@ -54,6 +55,20 @@ pub struct MountEntry {
     pub super_options: String,
 }
 
+/// Who makes and removes a connection's kernel mount.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Mounting {
+    /// The daemon (root in a Sandbox) opens `/dev/fuse` and calls mount(2)
+    /// with `allow_other`; commands run as another identity. Detach is
+    /// `umount2`.
+    #[default]
+    Direct,
+    /// The daemon is an ordinary user and its commands share its identity:
+    /// setuid `fusermount3` mounts without `allow_other` and hands the
+    /// device back; detach is `fusermount3 -u`.
+    User,
+}
+
 /// One create attempt; an existing directory is never adopted as a mount home.
 pub(crate) fn create_directory(target: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o755).create(target)
@@ -81,10 +96,25 @@ pub(crate) fn attach(device: &OwnedFd, target: &Path, uid: u32, gid: u32) -> Res
         Some(data.as_str()),
     )
 }
+/// The helper's mount for [`Mounting::User`]: the same profile as
+/// [`attach`] without `allow_other`, so only the daemon's own identity (the
+/// commands') reaches it; the helper adds `nosuid`, `nodev`, `user_id` and
+/// `group_id`. The source stays `layerfs` and the type `fuse`, so the abort
+/// control binds as for a direct mount.
+pub(crate) fn attach_user(target: &Path) -> std::io::Result<OwnedFd> {
+    let options = format!(
+        "nosuid,nodev,noatime,default_permissions,fsname={SOURCE},max_read={}",
+        layerfs_overlay::READ_WINDOW
+    );
+    crate::fusermount::mount(target, &options)
+}
 /// Exactly one plain attempt. EBUSY is the kernel's reversible answer; no
 /// MNT_DETACH, MNT_FORCE or second call follows any outcome.
-pub(crate) fn detach(target: &Path) -> Result<(), Errno> {
-    umount2(target, MntFlags::empty())
+pub(crate) fn detach(mounting: Mounting, target: &Path) -> Result<(), Errno> {
+    match mounting {
+        Mounting::Direct => umount2(target, MntFlags::empty()),
+        Mounting::User => crate::fusermount::unmount(target),
+    }
 }
 /// Reads the topmost entry mounted at exactly this path. It issues no request
 /// to the filesystem being described.

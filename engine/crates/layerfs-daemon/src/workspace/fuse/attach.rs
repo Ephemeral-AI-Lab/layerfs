@@ -193,6 +193,7 @@ impl Service {
             SessionConfig {
                 directory: point.path,
                 adopted: point.adopted,
+                mounting: config.mounting,
                 owner_uid: config.owner_uid,
                 owner_gid: config.owner_gid,
                 ready_wait: config.ready_wait,

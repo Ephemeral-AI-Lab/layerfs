@@ -22,6 +22,10 @@ pub struct KernelConfig {
     pub drain_wait: Duration,
     /// Control tree each connection's abort control is bound from.
     pub control: PathBuf,
+    /// Who makes each mount: the daemon itself, or `fusermount3` for an
+    /// ordinary user (the `fuse-user` route).
+    #[cfg(target_os = "linux")]
+    pub mounting: layerfs_fuse::mount::Mounting,
 }
 /// Kernel serving is a Linux capability; elsewhere it cannot be constructed.
 #[cfg(not(target_os = "linux"))]

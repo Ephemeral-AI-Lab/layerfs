@@ -95,6 +95,7 @@ impl DaemonSetup {
         out.byte(match self.route {
             KernelRoute::Fuse => 0,
             KernelRoute::Nfs => 1,
+            KernelRoute::FuseUser => 2,
         })?;
         self.store.encode(&mut out)?;
         if let Some(idle) = &self.idle_exit {
@@ -127,6 +128,7 @@ impl DaemonSetup {
         let route = match input.byte()? {
             0 => KernelRoute::Fuse,
             1 => KernelRoute::Nfs,
+            2 => KernelRoute::FuseUser,
             _ => return Err(ControlError("daemon route")),
         };
         let store = DaemonStore::decode(&mut input)?;
@@ -234,6 +236,12 @@ pub enum KernelRoute {
     Fuse,
     /// A loopback NFS export.
     Nfs,
+    /// A kernel FUSE mount made for an ordinary user (host mode on Linux):
+    /// the setuid `fusermount3` helper mounts without `allow_other` and
+    /// unmounts with `fusermount3 -u`; the daemon is not root and its
+    /// commands run as its own identity (`command_uid`/`command_gid` equal
+    /// the daemon's).
+    FuseUser,
 }
 impl KernelRoute {
     /// Its stable lowercase name.
@@ -241,6 +249,7 @@ impl KernelRoute {
         match self {
             Self::Fuse => "fuse",
             Self::Nfs => "nfs",
+            Self::FuseUser => "fuse-user",
         }
     }
     /// The route named `text`, or `None`.
@@ -248,6 +257,7 @@ impl KernelRoute {
         match text {
             "fuse" => Some(Self::Fuse),
             "nfs" => Some(Self::Nfs),
+            "fuse-user" => Some(Self::FuseUser),
             _ => None,
         }
     }

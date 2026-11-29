@@ -232,6 +232,7 @@ fn run(forced: bool, device: bool) {
         SessionConfig {
             directory: fixture.directory.join("mounted"),
             adopted: false,
+            mounting: layerfs_fuse::mount::Mounting::Direct,
             owner_uid: 0,
             owner_gid: 0,
             ready_wait: Duration::from_secs(3),
