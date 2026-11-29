@@ -150,6 +150,15 @@ fn prepared(label: &str, command: (u32, u32)) -> (PathBuf, DaemonSetup) {
 /// Starts the binary as the user; with `listening`, returns once it reported
 /// its listener.
 fn start(directory: PathBuf, setup: &DaemonSetup, listening: bool) -> Daemon {
+    start_with(directory, setup, listening, None)
+}
+/// [`start`] with `helpers` first on the daemon's `PATH`.
+fn start_with(
+    directory: PathBuf,
+    setup: &DaemonSetup,
+    listening: bool,
+    helpers: Option<&Path>,
+) -> Daemon {
     owned(&directory.join("config"), 0o700);
     let config = directory.join("config/daemon.setup");
     fs::write(&config, setup.encode().unwrap()).unwrap();
@@ -157,7 +166,12 @@ fn start(directory: PathBuf, setup: &DaemonSetup, listening: bool) -> Daemon {
     let (uid, gid) = user();
     chown(&config, Some(uid.into()), Some(gid.into())).unwrap();
     let log = directory.join("daemon.log");
-    let child = as_user(&mut Command::new(env!("CARGO_BIN_EXE_layerfs-daemon")))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_layerfs-daemon"));
+    if let Some(helpers) = helpers {
+        let path = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{path}", helpers.display()));
+    }
+    let child = as_user(&mut command)
         .arg("--config")
         .arg(&config)
         .stdin(Stdio::null())
@@ -439,4 +453,89 @@ fn a_user_daemon_refuses_another_command_identity() {
     assert!(!status.success());
     let log = fs::read_to_string(&daemon.log).unwrap();
     assert!(log.contains("fuse-user route"), "{log}");
+}
+
+/// A `fusermount3` first on the daemon's `PATH`: `script` serves a mount,
+/// while `-u` goes to the real helper.
+fn fake_helper(directory: &Path, script: &str) -> PathBuf {
+    let helpers = directory.join("helpers");
+    owned(&helpers, 0o755);
+    let fake = helpers.join(layerfs_fuse::fusermount::HELPER);
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    helpers
+}
+/// One attach through a fake helper: refused `Failed` at `attach:mount`,
+/// in about the helper deadline, with the words of `expected`; the entry
+/// returns to Unattached, nothing is mounted at the target and the
+/// binding unmounts.
+fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
+    let started = Instant::now();
+    let (directory, setup) = prepared(label, user());
+    let target = directory.join("places/work");
+    owned(&target, 0o755);
+    let helpers = fake_helper(&directory, script);
+    let daemon = start_with(directory, &setup, true, Some(&helpers));
+    let mut control = Control::new(&daemon);
+    let token = control.bind(4);
+    let asked = Instant::now();
+    match control.attach(token, false, None, Some(&target)) {
+        Reply::Refused(refusal) => {
+            assert_eq!(
+                (refusal.code, refusal.phase.as_str()),
+                (ControlCode::Failed, "attach:mount"),
+                "{refusal:?}"
+            );
+            for words in expected {
+                assert!(refusal.detail.contains(words), "{words}: {refusal:?}");
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    let took = asked.elapsed();
+    let wait = layerfs_fuse::fusermount::HELPER_WAIT;
+    assert!(took >= wait && took < wait * 2, "{took:?}");
+    let target = fs::canonicalize(&target).unwrap();
+    assert!(row(&target).is_none(), "{:?}", row(&target));
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    control.unmount(token);
+    deadline_ok(started);
+}
+
+/// A helper that never answers is killed at its deadline and reaped; the
+/// mount table shows nothing at the target, so the attach is refused as
+/// one that mounted nothing.
+#[test]
+fn a_stalled_helper_is_killed_at_its_deadline() {
+    helper_refusal(
+        "stalled",
+        "#!/bin/sh\nif [ \"$1\" = -u ]; then exec /usr/bin/fusermount3 \"$@\"; fi\nexec sleep 600\n",
+        &["no answer in", "killed", "reaped", "nothing mounted at the target"],
+    );
+}
+
+/// A helper that mounts but whose device never reaches the daemon (this
+/// one keeps it and stalls): past the deadline it is killed and reaped,
+/// the mount it left is found in the mount table and detached once, and
+/// the refusal says so.
+#[test]
+fn a_mount_left_by_a_failed_helper_is_detached_once() {
+    helper_refusal(
+        "left",
+        "#!/usr/bin/python3\n\
+         import os, socket, subprocess, sys, time\n\
+         if sys.argv[1] == '-u':\n    \
+             os.execv('/usr/bin/fusermount3', ['fusermount3'] + sys.argv[1:])\n\
+         mine, theirs = socket.socketpair()\n\
+         subprocess.run(['/usr/bin/fusermount3'] + sys.argv[1:], stdin=theirs,\n    \
+             env=dict(os.environ, _FUSE_COMMFD='0'), check=True)\n\
+         held = socket.recv_fds(mine, 1, 1)\n\
+         time.sleep(600)\n",
+        &[
+            "no answer in",
+            "killed",
+            "reaped",
+            "the mount it left was detached",
+        ],
+    );
 }

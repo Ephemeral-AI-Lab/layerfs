@@ -277,6 +277,10 @@ pub enum AttachRemainder {
     },
     /// Detach, join or request drain is not established; all handles are kept.
     Retained(Box<Undrained>),
+    /// The `fusermount3` helper answered no device and a mount it may have
+    /// made is not known gone (see the cause); no connection of this
+    /// attempt exists to detach, and its directory is kept.
+    Helper { lane: Option<DispatchError> },
 }
 /// Original failing boundary; a later attach is a new operation, never a replay.
 #[derive(Debug)]

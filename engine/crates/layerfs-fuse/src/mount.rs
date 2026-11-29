@@ -101,7 +101,7 @@ pub(crate) fn attach(device: &OwnedFd, target: &Path, uid: u32, gid: u32) -> Res
 /// commands') reaches it; the helper adds `nosuid`, `nodev`, `user_id` and
 /// `group_id`. The source stays `layerfs` and the type `fuse`, so the abort
 /// control binds as for a direct mount.
-pub(crate) fn attach_user(target: &Path) -> std::io::Result<OwnedFd> {
+pub(crate) fn attach_user(target: &Path) -> Result<OwnedFd, crate::fusermount::Refused> {
     let options = format!(
         "nosuid,nodev,noatime,default_permissions,fsname={SOURCE},max_read={}",
         layerfs_overlay::READ_WINDOW
@@ -135,7 +135,7 @@ pub(crate) fn mount_entry(target: &Path) -> io::Result<MountEntry> {
 /// the connection number) of type `fuse` with this product's source. Any
 /// other row binds nothing and opens nothing.
 pub(crate) fn abort_control(entry: &MountEntry, control: &Path) -> io::Result<Option<File>> {
-    if entry.device.0 != 0 || entry.filesystem != FILESYSTEM || entry.source != SOURCE {
+    if !ours(entry) {
         return Ok(None);
     }
     let path = control.join(entry.device.1.to_string()).join("abort");
@@ -144,6 +144,11 @@ pub(crate) fn abort_control(entry: &MountEntry, control: &Path) -> io::Result<Op
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+/// A row of this product's own mount: an anonymous device of type `fuse`
+/// with this product's source.
+pub(crate) fn ours(entry: &MountEntry) -> bool {
+    entry.device.0 == 0 && entry.filesystem == FILESYSTEM && entry.source == SOURCE
 }
 /// The control tree this process binds its own abort controls from. The
 /// shared tree is used when the control filesystem is mounted there.

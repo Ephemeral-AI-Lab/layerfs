@@ -75,11 +75,22 @@ impl KernelSession {
                 }
                 device
             }
-            // The helper opens the device, mounts and hands it back; a
-            // refusal mounted nothing.
+            // The helper opens the device, mounts and hands it back. A
+            // refusal says whether anything of it may remain.
             Mounting::User => match mount::attach_user(&config.directory) {
                 Ok(device) => device,
-                Err(cause) => return Err(unmounted(AttachPhase::Mount, cause, true, &queue)),
+                Err(refused) if refused.settled => {
+                    return Err(unmounted(AttachPhase::Mount, refused.cause, true, &queue))
+                }
+                Err(refused) => {
+                    let lane = queue.stop_receive().and_then(|()| queue.finish()).err();
+                    return Err(Box::new(AttachFailure {
+                        phase: AttachPhase::Mount,
+                        cause: refused.cause,
+                        mounted: false,
+                        remainder: AttachRemainder::Helper { lane },
+                    }));
+                }
             },
         };
         let negotiated = filesystem.negotiation();

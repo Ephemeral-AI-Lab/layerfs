@@ -193,7 +193,7 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
 | `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other`, so only the owner's identity, which the commands share, enters; type `fuse`, source `layerfs` as for `attach` |
-| `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Exactly one plain attempt; never `-z` or another lazy unmount. The helper's words are mapped back to the errno they describe (`EBUSY` stays the reversible answer), else `EIO` with a `LAYERFS_FUSERMOUNT_UNMOUNT` stderr line |
+| `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Exactly one plain attempt; never `-z` or another lazy unmount. The helper's words are mapped back to the errno they describe (`EBUSY` stays the reversible answer), else `EIO` with a `LAYERFS_FUSERMOUNT_UNMOUNT` stderr line; a helper past `HELPER_WAIT` is killed and answers `ETIMEDOUT` |
 | `mount_entry` | read `/proc/self/mountinfo` | Topmost row at exactly this path; sends nothing to the mount |
 | `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). An ordinary user cannot mount the copy: forced unmount is then unavailable (`abort_bound: false`), as is a refused open of the control on the user route; the kernel gives a connection's control files to its mount owner |
 | `abort` | `write(control, "1")` | One write: `Written`, `Short(n)` or `Failed(errno)` |
@@ -213,9 +213,24 @@ privilege (`KernelRoute::FuseUser`, `Mounting::User`). The setuid
  fusermount3 -o <options> -- <dir>    opens /dev/fuse, mounts, sends the
                                        device as one SCM_RIGHTS message
  recvmsg (rustix, MSG_CMSG_CLOEXEC) -> OwnedFd   no unsafe code
- end of stream                       -> the helper's stderr as the error
+   within HELPER_WAIT (10 s, SO_RCVTIMEO); the helper's exit by the same
+   deadline, else one kill and REAP_WAIT (5 s) for its exit
+ no device (end of stream, unread answer, deadline)
+   -> mount_entry(dir): nothing there      -> refused attach:mount
+      this product's row (fuse/layerfs)    -> one bounded fusermount3 -u:
+                                              detached -> refused attach:mount
+                                              refused  -> custody kept
+      helper exit not seen, table unreadable -> custody kept
+   the refusal's detail names the helper's end and what was found and done
  Session::from_fd(device) ...        the rest of attach is unchanged
 ```
+
+A refusal whose run left nothing (`Refused::settled`) is an ordinary failed
+attach: the entry returns to Unattached. Otherwise a mount may remain at the
+directory: the attach fails with `AttachRemainder::Helper`, the daemon keeps
+the custody (`Retained`, stage `Detach`), the directory and its target hold,
+and nothing is retried. `fusermount3 -u` is bounded the same way; a helper
+past its deadline answers `ETIMEDOUT`.
 
 fuser 0.18's own `Session::new` can mount through the helper, but it first
 tries mount(2) and falls back on `EPERM`, and it unmounts when the session

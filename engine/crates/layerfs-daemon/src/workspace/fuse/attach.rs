@@ -235,6 +235,8 @@ impl Service {
                 Some((stage(undrained.stage), Some(undrained.session.observer())))
             }
             AttachRemainder::Unmounted { lane: Some(_), .. } => Some((TeardownStage::Lane, None)),
+            // A mount the helper may have left: kept, never guessed gone.
+            AttachRemainder::Helper { .. } => Some((TeardownStage::Detach, None)),
             AttachRemainder::Unmounted { lane: None, .. } | AttachRemainder::Disposed(_) => None,
         };
         if let Some((stage, observer)) = kept {
