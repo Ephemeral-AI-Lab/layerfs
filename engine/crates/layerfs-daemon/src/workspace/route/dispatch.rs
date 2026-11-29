@@ -467,16 +467,17 @@ impl Service {
         }
     }
     /// Hands an attach's hold on its explicit mount point to its binding,
-    /// before any kernel effect, so the hold lasts until it is detached.
+    /// before any kernel effect, so the hold lasts until it is detached. A
+    /// binding that cannot take it refuses the attach (the hold is
+    /// released); a poisoned registry answers `Poisoned` as elsewhere.
     pub(crate) fn hold_target(
         &self,
         token: WorkspaceToken,
         reserved: Option<super::super::kernel::Reserved>,
-    ) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(binding) = bound_mut(&mut entries, token) {
-            binding.target = reserved;
-        }
+    ) -> Result<(), Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        bound_mut(&mut entries, token)?.target = reserved;
+        Ok(())
     }
     /// After a Commit's answer, hands the overlay reclamation its releases
     /// left queued to the overlay's `layerfs-reclaim` thread and returns: one

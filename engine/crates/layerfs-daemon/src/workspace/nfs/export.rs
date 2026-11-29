@@ -392,7 +392,8 @@ impl Service {
         let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
             .map_err(Stop::Unattached)?;
         let (directory, adopted) = (point.path, point.adopted);
-        self.hold_target(token, point.reserved);
+        self.hold_target(token, point.reserved)
+            .map_err(Stop::Unattached)?;
         // An adopted point is neither created nor removed here.
         let remove = |directory: &std::path::Path| {
             if !adopted {

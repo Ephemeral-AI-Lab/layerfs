@@ -230,7 +230,9 @@ attach: the entry returns to Unattached. Otherwise a mount may remain at the
 directory: the attach fails with `AttachRemainder::Helper`, the daemon keeps
 the custody (`Retained`, stage `Detach`), the directory and its target hold,
 and nothing is retried. `fusermount3 -u` is bounded the same way; a helper
-past its deadline answers `ETIMEDOUT`.
+past its deadline answers `ETIMEDOUT`. Known gap, a documented follow-up: no
+test reaches the kept-custody branch (`AttachRemainder::Helper`, reported
+with `mounted: false`); the two fake-helper tests cover the settled ones.
 
 fuser 0.18's own `Session::new` can mount through the helper, but it first
 tries mount(2) and falls back on `EPERM`, and it unmounts when the session

@@ -123,7 +123,8 @@ impl Service {
         let point =
             MountPoint::select(&serving.config.mounts, &self.targets, (token, name, target))
                 .map_err(Stop::Unattached)?;
-        self.hold_target(token, point.reserved);
+        self.hold_target(token, point.reserved)
+            .map_err(Stop::Unattached)?;
         let Some(text) = point
             .path
             .to_str()

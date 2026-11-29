@@ -181,3 +181,76 @@ fn a_mount_point_or_a_symbolic_link_target_is_refused() {
     drop(h);
     f.cleanup();
 }
+
+/// A target under a hung mount (a FUSE connection nobody serves) stalls
+/// only its own attach: the target checks run outside the daemon's target
+/// lock, so meanwhile another Workspace attaches at a target of its own and
+/// one unmounts, which releases its hold under the registry lock. Closing
+/// the device aborts the connection and the stalled attach is refused.
+#[test]
+fn a_target_under_a_hung_mount_stalls_only_its_own_attach() {
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    use std::{os::fd::AsRawFd, process::Command, sync::mpsc, time::Duration};
+    let (f, h) = harness("explicit-hung");
+    let places = f.directory.join("places");
+    for name in ["hung", "one", "two"] {
+        fs::create_dir_all(places.join(name)).unwrap();
+    }
+    let hung = places.join("hung");
+    let device = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .unwrap();
+    fcntl(&device, FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+    let options = format!(
+        "fd={},rootmode=40000,user_id=0,group_id=0",
+        device.as_raw_fd()
+    );
+    let mounted = Command::new("mount")
+        .args(["-i", "-t", "fuse", "-o", &options, "layerfs-hung"])
+        .arg(&hung)
+        .status()
+        .unwrap();
+    assert!(mounted.success(), "{mounted:?}");
+    let (first, stalled, other) = (h.bind(77), h.bind(78), h.bind(79));
+    assert!(matches!(
+        h.try_attach_at(first, &places.join("one")).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    let mut device = Some(device);
+    let (waited, outcome) = std::thread::scope(|scope| {
+        let blocked = scope.spawn(|| h.try_attach_at(stalled, &hung.join("inner")));
+        std::thread::sleep(Duration::from_millis(500));
+        let stuck = !blocked.is_finished();
+        let (send, receive) = mpsc::channel();
+        let (h, places) = (&h, &places);
+        scope.spawn(move || {
+            let attached = h.try_attach_at(other, &places.join("two"));
+            let unmounted = h.try_unmount(first);
+            let _ = send.send((attached.is_ok(), unmounted.is_ok()));
+        });
+        let waited = receive.recv_timeout(Duration::from_secs(20));
+        // Abort the unserved connection either way, so nothing stays stuck.
+        drop(device.take());
+        ((stuck, waited), blocked.join().unwrap())
+    });
+    let lazy = Command::new("umount")
+        .arg("-l")
+        .arg(&hung)
+        .status()
+        .unwrap();
+    assert!(lazy.success(), "{lazy:?}");
+    let (stuck, waited) = waited;
+    assert!(stuck, "the attach under the hung mount did not stall");
+    assert_eq!(
+        waited,
+        Ok((true, true)),
+        "another attach and an unmount waited on the stalled one"
+    );
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(h.phase(stalled), MountPhase::Unattached);
+    h.try_unmount(other).unwrap();
+    drop(h);
+    f.cleanup();
+}

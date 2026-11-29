@@ -111,7 +111,8 @@ impl MountPoint {
 /// that admitted each to its detach: two attaches never share one.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Targets(Arc<Mutex<BTreeSet<PathBuf>>>);
-/// One held explicit mount point; dropping it releases it.
+/// One held explicit mount point; dropping it releases it with no I/O,
+/// under the set's lock alone, which no filesystem call ever holds.
 #[derive(Debug)]
 pub(crate) struct Reserved {
     targets: Targets,
@@ -128,9 +129,13 @@ impl Targets {
     /// An explicit mount point is refused `Invalid` at `attach:target`
     /// before any kernel effect unless it is an existing directory (not a
     /// symbolic link) with no entry, on its parent's filesystem (not already
-    /// a mount point), and no Workspace of this daemon holds it. The checks
-    /// and the hold are one step under this set's lock. The hold names the
-    /// canonical path, the one the kernel's mount table names.
+    /// a mount point), and no Workspace of this daemon holds it. The hold
+    /// names the canonical path, the one the kernel's mount table names.
+    /// Every filesystem check runs outside this set's lock, which is held
+    /// only to read or change the set: a target under a hung mount stalls
+    /// this attach alone, and a release ([`Reserved`]'s drop, which may run
+    /// under the registry lock) never waits on I/O. Two attaches that both
+    /// pass the checks meet at the insert, where the second is refused.
     pub(crate) fn reserve(&self, target: &Path) -> Result<Reserved, super::Failure> {
         let refused = |detail: String| {
             super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
@@ -141,7 +146,15 @@ impl Targets {
             }))
         };
         let shown = target.display();
-        let mut held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
+        let taken = |path: &PathBuf| -> Result<(), super::Failure> {
+            let held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
+            if held.contains(path) {
+                return Err(refused(format!(
+                    "mount target {shown} is held by another Workspace of this daemon"
+                )));
+            }
+            Ok(())
+        };
         let metadata = match std::fs::symlink_metadata(target) {
             Ok(metadata) if metadata.is_dir() => metadata,
             Ok(_) => return Err(refused(format!("mount target {shown} is not a directory"))),
@@ -149,11 +162,8 @@ impl Targets {
         };
         let path = std::fs::canonicalize(target)
             .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
-        if held.contains(&path) {
-            return Err(refused(format!(
-                "mount target {shown} is held by another Workspace of this daemon"
-            )));
-        }
+        // Held already: refused before the target's contents are read.
+        taken(&path)?;
         let parent = path.parent().map(std::fs::metadata);
         if !matches!(parent, Some(Ok(parent)) if parent.dev() == metadata.dev()) {
             return Err(refused(format!(
@@ -166,7 +176,13 @@ impl Targets {
         if !empty {
             return Err(refused(format!("mount target {shown} is not empty")));
         }
-        held.insert(path.clone());
+        let mut held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
+        if !held.insert(path.clone()) {
+            return Err(refused(format!(
+                "mount target {shown} is held by another Workspace of this daemon"
+            )));
+        }
+        drop(held);
         Ok(Reserved {
             targets: self.clone(),
             path,
