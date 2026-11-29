@@ -34,6 +34,7 @@ mod failures;
 mod lifecycle;
 mod merge;
 mod negotiation;
+mod replaced;
 mod semantics;
 
 use layerfs_daemon::workspace::Success;

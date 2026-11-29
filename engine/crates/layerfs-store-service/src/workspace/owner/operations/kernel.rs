@@ -130,12 +130,17 @@ impl OwnerClient {
     /// (`Overlay::writable_kernel_files`), each with the names the kernel
     /// gave it (`Overlay::kernel_names`), in one job: a writeback mount's
     /// dirty pages belong to these files only. A file with no name has an
-    /// empty list.
+    /// empty list. A Commit's listing (`commit`) first starts the watch its
+    /// capture checks (`Overlay::watch_renames`).
     pub fn writable_kernel_names(
         &self,
         route: Route,
+        commit: bool,
     ) -> Result<Vec<layerfs_overlay::KernelNames>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
+            if commit {
+                db.watch_renames()?;
+            }
             let open = db.writable_kernel_files()?;
             let mut named = db.kernel_names(&open)?.into_iter().peekable();
             Ok(open

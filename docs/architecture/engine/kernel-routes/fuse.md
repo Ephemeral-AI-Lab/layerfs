@@ -303,8 +303,10 @@ Commit would report refuses it `Failed` at `unmount:writeback`, naming the
 files; nothing is unmounted and the record stays, so asking again refuses
 again. A Commit reports it once (`commit:writeback`, publishing nothing) and
 clears it, and the unmount can then follow; a discarding or forced unmount
-drops it. The machine's unmount record keeps neither this refusal nor the
-`unmount:drain` one
+drops it. The machine's unmount record does not keep these refusals, made
+before any teardown effect: this one, the `unmount:drain` one, and a refusal
+for retained Commit custody (`admission`, or `force:custody` for a forced
+unmount)
 ([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)),
 so the next call reaches the daemon. The check is an observation before
 terminal admission, like the dirty check: a write-out refused between it and
@@ -315,6 +317,19 @@ new times as well.
 Not covered: an error the kernel raised by itself, with no refused WRITE in
 the record, that a writer's own `fsync`, `msync` or `close` consumed before
 any drain saw it.
+
+A rename or a link writes nothing out, and the drain lists the files once.
+So a Commit's listing starts a watch in the same owner job, and if a file the
+mount holds open for writing gains a name after it (renamed, exchanged or
+linked), the capture refuses `Busy`: nothing is captured or published, and
+the next Commit drains the file under its new name. A file closed before the
+rename is written out by its close; its handle can still count as open until
+the daemon has handled the kernel's RELEASE, which then refuses too. A
+program that keeps renaming files it holds open for writing can make every
+Commit refuse while it runs. Not covered, and still captured empty or partial:
+a file under a renamed directory, and data not yet written out in a file that
+is not renamed or linked, whether written after the drain's `fsync` or in a
+file created or truncated after the listing and kept open.
 
 The daemon drains before a Commit, for `Request::Drain` (sent by the control
 route before a status) and before a normal unmount's dirty check; a
