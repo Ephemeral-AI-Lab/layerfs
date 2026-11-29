@@ -71,15 +71,20 @@ Opt-in, for host mode only: `DaemonSetup::idle_exit = Some(IdleExit {
 after_ms, guard })`. Without it the daemon never ends by itself.
 
 ```text
+ControlReady, a Workspace held
+  -> the watcher sleeps on the registry's change counter, no timer
 ControlReady, registry empty (no bound Workspace, no bind in flight)
   -> quiet period after_ms; any admission or departure restarts it
   -> flock(guard, LOCK_EX | LOCK_NB), guard opened read-only, never created
        not taken   -> the period starts again (first refusal logged once:
                       LAYERFS_DAEMON_IDLE_GUARD <cause>)
        taken       -> under the startup state's lock: still ControlReady,
-                      registry empty and unchanged since the period began?
+                      and Service::close_if_idle(seen): under the registry's
+                      lock, empty and unchanged since the period began?
                         no  -> unlock, the period starts again
-                        yes -> the Service leaves the state, close_bound()
+                        yes -> the Service is marked ending (every later
+                               bind refused Busy mount:ending before any
+                               Store effect), leaves the state, close_bound()
                                (as a normal stop), stderr
                                LAYERFS_DAEMON_IDLE_EXIT, exit 0 holding the
                                guard (released with the process)
@@ -89,8 +94,9 @@ ControlReady, registry empty (no bound Workspace, no bind in flight)
 | --- | --- | --- |
 | What counts as idle | `Service::workspaces() == 0`: the registry holds no `Binding` or `Bound` entry; a daemon that is not ControlReady never ends by itself | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
 | What restarts the period | `Changes`, a counter moved after each registry admission (`Mount`, `MountNamed`, placed forms), withdrawn bind and departure (Close, `close_bound`) | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`teardown/normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
+| A bind racing the ending | The decision and every bind admission take the registry's entries lock: a bind admitted first keeps the Service open; a bind after the decision, even through a `Service` a connection cloned earlier, is refused `Busy` at `mount:ending` ("start another") before any overlay file or Store effect | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | The guard | The launcher's environment guard, which it holds exclusively across placement and mount; the daemon reads and writes no launcher record | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
-| The marker | `LAYERFS_DAEMON_IDLE_EXIT` (`layerfs_daemon::application::IDLE_EXIT`), one stderr line, then exit status 0; a crash writes neither | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
+| The marker | `LAYERFS_DAEMON_IDLE_EXIT` (`layerfs_protocol::provision::daemon_setup::IDLE_EXIT_MARKER`, re-exported as `layerfs_daemon::application::IDLE_EXIT`, so a launcher reads it without depending on the daemon), one stderr line, then exit status 0; a crash writes neither | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
 
 ### Phases and Hello
 
@@ -232,7 +238,8 @@ Per-call failures (refusal codes, `TeardownStage`, forced facts) are in
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`daemon_slots.rs`](../../../../engine/crates/layerfs-daemon/tests/application/daemon_slots.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application daemon_slots` | macOS, Linux | The real daemon binary: undecodable records keep capacity, a full pool answers the capacity notice, a failure storm leaks no slot |
-| [`lifetime.rs`](../../../../engine/crates/layerfs-daemon/tests/application/lifetime.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application lifetime` | macOS, Linux | The real daemon binary: `--new-session` leads its own session (a group leader does not start); an idle daemon ends after its quiet period with the marker and status 0, a held guard keeps it alive, a bind restarts the period |
+| [`lifetime.rs`](../../../../engine/crates/layerfs-daemon/tests/application/lifetime.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application lifetime` | macOS, Linux | The real daemon binary: `--new-session` leads its own session (a group leader does not start); an idle daemon ends after its quiet period with the marker and status 0, a held guard keeps it alive, a bind restarts the period, a bound Workspace leaves the watcher asleep (under half a CPU second in two) |
+| [`idle_ending.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/idle_ending.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace idle_ending` | macOS, Linux | Both orders of a bind racing the idle decision: bind first keeps the Service open; decision first refuses later binds `Busy` `mount:ending` with no file made |
 | [`slot_state.rs`](../../../../engine/crates/layerfs-daemon/tests/application/slot_state.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application slot_state` | macOS, Linux | A retained failure owns no slot, stale finishes change nothing, the ring is bounded and timed |
 | [`host_install.rs`](../../../../engine/crates/layerfs-daemon/tests/install/host_install.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test install host_install` | macOS, Linux (loopback TCP) | One-time install of a sealed Init Store, then a full-root read; an existing Store is refused before upload; a partial transfer blocks another installer |
 | [`doctor_registry.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace doctor_registry` | macOS, Linux | The registry page reads no Store SQL or overlay job |

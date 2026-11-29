@@ -331,3 +331,74 @@ fn a_bind_cancels_the_quiet_period() {
     assert_eq!(status.code(), Some(0), "{status:?}");
     assert!(marked(&launched));
 }
+
+/// CPU seconds (user + system) the process `pid` has used so far.
+fn cpu_seconds(pid: u32) -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+        // utime and stime are the 14th and 15th fields; 12th and 13th after `)`
+        let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+        let hertz = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
+            .unwrap()
+            .unwrap();
+        ticks as f64 / hertz as f64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // `ps` prints [[dd-]hh:]mm:ss.cc
+        let out = Command::new("ps")
+            .args(["-o", "time=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let text = text.trim();
+        let (days, rest) = text.split_once('-').unwrap_or(("0", text));
+        let mut seconds = days.parse::<f64>().unwrap() * 86_400.0;
+        for part in rest.split(':') {
+            seconds = seconds * 60.0 + part.parse::<f64>().unwrap();
+        }
+        seconds
+    }
+}
+
+/// While a Workspace is bound the watcher sleeps until the registry
+/// changes: across two seconds bound the daemon uses a small fraction of a
+/// CPU second (a spinning watcher used about one per second).
+#[test]
+fn a_bound_workspace_leaves_the_watcher_asleep() {
+    let directory = directory("asleep");
+    let (setup, _guard) = idle_setup(&directory, "asleep", 200);
+    let mut launched = launch(directory, &setup, &[], false, true);
+    let mut connection = control(launched.address.unwrap());
+    let mount = Request::Mount {
+        workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
+        branch: BranchId::from_authority([55; 16]),
+    };
+    let token = match exchange(&mut connection, 2, mount) {
+        Reply::Bound { token, .. } => token,
+        other => panic!("unexpected Mount reply: {other:?}"),
+    };
+    let pid = launched.child.id();
+    let before = cpu_seconds(pid);
+    thread::sleep(Duration::from_secs(2));
+    let used = cpu_seconds(pid) - before;
+    assert!(
+        used < 0.5,
+        "the daemon used {used:.2} CPU s in 2 s while bound"
+    );
+    assert!(ended(&mut launched, Duration::from_millis(10)).is_none());
+    let unmount = Request::Unmount(UnmountControl {
+        token,
+        discard: true,
+    });
+    assert!(matches!(
+        exchange(&mut connection, 3, unmount),
+        Reply::Unmounted(_)
+    ));
+    drop(connection);
+    let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(marked(&launched));
+}

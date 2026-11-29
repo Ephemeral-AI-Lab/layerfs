@@ -58,6 +58,10 @@ pub struct DaemonSetup {
     /// it has exactly the bytes it had before the field existed.
     pub idle_exit: Option<IdleExit>,
 }
+/// The one line a daemon that ended by its [`IdleExit`] writes to its log
+/// (stderr) before it exits 0, so its launcher can tell an idle exit from a
+/// crash, which writes neither.
+pub const IDLE_EXIT_MARKER: &str = "LAYERFS_DAEMON_IDLE_EXIT";
 /// The daemon ends by itself once it has held no Workspace for `after_ms`
 /// and it took its launcher's environment guard without waiting.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -11,7 +11,10 @@ use layerfs_store_service::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::Duration,
 };
 pub(crate) struct Binding {
@@ -76,6 +79,9 @@ pub struct Service {
     pub(super) released: Mutex<Option<(WorkspaceToken, layerfs_nfs::Released)>>,
     /// Each registry admission and departure, for the opt-in idle ending.
     pub(super) changes: Changes,
+    /// Set once, under the registry lock, by [`Service::close_if_idle`]:
+    /// every later bind is refused before any Store effect.
+    pub(super) ending: AtomicBool,
 }
 /// A count of registry admissions and departures that a waiter can sleep on.
 /// It is moved after the registry changed, so a waiter that read the count
@@ -95,6 +101,12 @@ impl Changes {
     /// The current count; `None` when poisoned.
     pub fn count(&self) -> Option<u64> {
         self.count.lock().ok().map(|count| *count)
+    }
+    /// Sleeps until the count is no longer `seen`, however long that takes.
+    pub fn wait_moved(&self, seen: u64) {
+        if let Ok(count) = self.count.lock() {
+            drop(self.moved.wait_while(count, |count| *count == seen));
+        }
     }
     /// Sleeps until the count is no longer `seen` or `wait` passed: true
     /// when it moved (or the lock is poisoned).
@@ -123,6 +135,7 @@ impl Service {
             export: None,
             released: Mutex::new(None),
             changes: Changes::default(),
+            ending: AtomicBool::new(false),
         }
     }
     /// Binds control and NFS serving (the native route's mount entry) to the
@@ -171,6 +184,26 @@ impl Service {
     /// The registry's admissions and departures.
     pub fn changes(&self) -> &Changes {
         &self.changes
+    }
+    /// The idle ending's decision, atomic with every bind: under the
+    /// registry lock, when the registry is empty and [`Changes`] still
+    /// counts `seen`, the Service is marked ending and true is returned.
+    /// From then on every bind is refused `Busy` at `mount:ending` before
+    /// any Store effect. Otherwise nothing changes. Never undone.
+    pub fn close_if_idle(&self, seen: u64) -> bool {
+        let Ok(entries) = self.entries.lock() else {
+            return false;
+        };
+        if !entries.is_empty() || self.changes.count() != Some(seen) {
+            return false;
+        }
+        self.ending.store(true, Ordering::Release);
+        true
+    }
+    /// Whether [`Self::close_if_idle`] ended this Service. Read under the
+    /// registry lock by a bind's admission.
+    pub(super) fn is_ending(&self) -> bool {
+        self.ending.load(Ordering::Acquire)
     }
     pub(super) fn admit(
         &self,

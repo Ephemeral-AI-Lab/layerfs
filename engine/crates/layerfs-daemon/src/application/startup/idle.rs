@@ -21,8 +21,8 @@ use std::{
 };
 
 /// The line an idle ending writes to the daemon's log, so its launcher can
-/// tell it from a crash.
-pub const IDLE_EXIT: &str = "LAYERFS_DAEMON_IDLE_EXIT";
+/// tell it from a crash; defined beside [`IdleExit`].
+pub use layerfs_protocol::provision::daemon_setup::IDLE_EXIT_MARKER as IDLE_EXIT;
 
 /// Starts the one watcher thread; it ends only with the process.
 pub(super) fn watch(application: &Arc<Application>, idle: IdleExit) -> io::Result<()> {
@@ -47,7 +47,13 @@ fn run(application: &Application, idle: &IdleExit) {
             thread::sleep(quiet);
             continue;
         };
-        if held != 0 || changes.moved(seen, quiet) {
+        // While a Workspace is held only a registry change can end that:
+        // sleep until one comes, without a timer.
+        if held != 0 {
+            changes.wait_moved(seen);
+            continue;
+        }
+        if changes.moved(seen, quiet) {
             continue;
         }
         let guard = match File::open(&idle.guard)
@@ -82,17 +88,23 @@ fn ready(application: &Application) -> Option<Arc<crate::workspace::Service>> {
     state.startup.service.clone()
 }
 
-/// Under the startup state's lock: still ready, still empty and unchanged
-/// since the quiet period began. Then the Service leaves the state, so no
-/// later connection reaches it, and gives back what a normal stop does.
+/// Under the startup state's lock: still ready, and the Service decides
+/// atomically with every bind that it is empty and unchanged since the
+/// quiet period began ([`Service::close_if_idle`]); a bind that comes later,
+/// even through a Service a connection already holds, is refused. Then the
+/// Service leaves the state and gives back what a normal stop does.
+///
+/// [`Service::close_if_idle`]: crate::workspace::Service::close_if_idle
 fn end(application: &Application, seen: u64) -> bool {
     let Ok(mut state) = application.state.lock() else {
         return false;
     };
     let quiet = state.startup.phase == DaemonPhase::ControlReady
-        && state.startup.service.as_ref().is_some_and(|service| {
-            service.changes().count() == Some(seen) && service.workspaces() == Some(0)
-        });
+        && state
+            .startup
+            .service
+            .as_ref()
+            .is_some_and(|service| service.close_if_idle(seen));
     if !quiet {
         return false;
     }

@@ -202,6 +202,15 @@ impl Service {
         let workspace = intent.workspace();
         {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            // An idle ending decided under this lock: refused before any effect.
+            if self.is_ending() {
+                return Err(Failure::Kernel(Box::new(KernelFailure {
+                    code: ControlCode::Busy,
+                    phase: "mount:ending",
+                    detail: "the daemon is ending after its idle period; start another".into(),
+                    evidence: None,
+                })));
+            }
             if entries.contains_key(&workspace) {
                 return Err(Failure::Rejected(
                     ControlCode::Busy,
