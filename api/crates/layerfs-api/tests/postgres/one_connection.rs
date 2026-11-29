@@ -99,6 +99,8 @@ fn one_login_per_postgresql_read_and_a_fresh_full_check() {
     let home = fixture.home.join("home");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("a.txt"), "hello\n").unwrap();
+    // The home itself, not a root above it: the record is read from it below.
+    crate::root::made(&home);
     cli(
         &home,
         "store.connect",
