@@ -77,6 +77,7 @@ fn a_mount_frame_names_writeback_only_when_asked() {
         name: Some("w2".to_owned()),
         writeback,
         workspaces: None,
+        target: None,
     };
     let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
     assert!(
@@ -114,6 +115,15 @@ fn a_frame_reads_back_to_its_request() {
             name: Some("w2".to_owned()),
             writeback: true,
             workspaces: Some(4),
+            target: None,
+        },
+        // a host mount at its `--path`
+        Call::Mount {
+            branch: Some("dev".to_owned()),
+            name: Some("w3".to_owned()),
+            writeback: false,
+            workspaces: Some(4),
+            target: Some("/home/me/checkout".to_owned()),
         },
         Call::Exec {
             path: Some("/w".to_owned()),
@@ -147,7 +157,8 @@ fn a_frame_reads_back_to_its_request() {
             under: Some("src".to_owned()),
         },
     ];
-    assert_eq!(calls.len(), OPS.len());
+    // one of each operation, and a host mount at its `--path`
+    assert_eq!(calls.len(), OPS.len() + 1);
     for call in calls {
         let read = decode(&encode(&sent(call.clone(), Message::Absent)).unwrap()).unwrap();
         assert_eq!(read.call, call);

@@ -79,12 +79,15 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// Branch is the daemon's `NoSuchProject` or `NoSuchBranch`. `writeback`
 /// asks the daemon for the kernel's writeback cache; its `Unsupported`
 /// refusal is the call's answer. A refusal after the placement says a
-/// daemon runs (`daemon: true`).
+/// daemon runs (`daemon: true`). A host mount's `target` (`--path`) is the
+/// existing empty folder its caller checked: the daemon mounts there
+/// instead of in the environment's mount home, and the Workspace's record
+/// keeps that path.
 pub fn mount(
     host: &Host,
     branch: Option<&str>,
     name: Option<&str>,
-    (writeback, workspaces): (bool, Option<u32>),
+    (writeback, workspaces, target): (bool, Option<u32>, Option<&str>),
 ) -> Outcome {
     let branch = required(branch, "branch")?;
     let sandbox = match host.sandbox.as_deref() {
@@ -139,6 +142,22 @@ pub fn mount(
     let held = (workspaces_now.iter())
         .filter(|(_, record)| record.store() == Some(state.store.as_str()))
         .count();
+    if held >= state.workspaces as usize && layerfs_sandbox::record::built_ins::is_host(sandbox) {
+        let (k, machine) = (state.workspaces, layerfs_home::names::HOST_MACHINE);
+        let refusal = layerfs_home::reply::outcome::refused(
+            "Capacity",
+            format!(
+                "this host's daemon of Store {store} already holds {k} Workspaces: unmount the ones you are done with (`layerfs workspace list --sandbox host`), or raise the host's limit with `layerfs machine update {machine} --workspaces <k>`, which the next daemon started reads",
+                store = state.store
+            ),
+        );
+        let fix = format!(
+            "layerfs machine update {machine} --workspaces {}",
+            k.saturating_mul(2)
+                .min(layerfs_sandbox::lifecycle::serve::MAX_WORKSPACES)
+        );
+        return Err(placed(layerfs_home::reply::outcome::with_fix(refusal, fix)));
+    }
     if held >= state.workspaces as usize {
         let k = state.workspaces;
         let refusal = layerfs_home::reply::outcome::refused(
@@ -168,6 +187,7 @@ pub fn mount(
         workspace(&mut control)
             .placed(place)
             .with_writeback(writeback)
+            .at_target(target.map(str::to_owned))
             .mount_named(
                 id,
                 (project, branch),

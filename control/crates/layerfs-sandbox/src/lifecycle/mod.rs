@@ -6,7 +6,7 @@ pub mod boot;
 #[cfg(unix)]
 mod connection;
 pub(crate) mod create;
-pub use create::{store_allowed, workspaces_bound};
+pub use create::{ensure_host, store_allowed, workspaces_bound};
 /// The forced close of a `native` Sandbox, from its own records alone.
 pub mod force_remove;
 #[cfg(unix)]

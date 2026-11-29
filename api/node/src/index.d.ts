@@ -361,7 +361,9 @@ export interface WorkspaceListOptions extends CallOptions {
 
 /** Options of `workspace.mount`; an unknown option is refused. */
 export interface WorkspaceMountOptions extends CallOptions {
-  sandbox: string;
+  sandbox?: string;
+  host?: boolean;
+  path?: string;
   name?: string;
   writeback?: boolean;
 }
@@ -694,7 +696,7 @@ export interface WorkspaceFamily {
   /** every mounted Workspace, or one Sandbox's */
   list(options?: WorkspaceListOptions): Promise<Result>;
   /** mount a project's Branch in a Sandbox */
-  mount(project: string, branch: string, options: WorkspaceMountOptions): Promise<Result>;
+  mount(project: string, branch: string, options?: WorkspaceMountOptions): Promise<Result>;
   /** run one bash command in a Workspace */
   exec(workspace: string, command: string, options?: WorkspaceExecOptions): Promise<Result>;
   /** end the commands running in a Workspace, or one of them */

@@ -17,6 +17,8 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
             \                              /
    mount <project> <branch> --sandbox S --> workspace = <S>:<name>
                 (starts the project's Store daemon in S when none runs)
+   mount <project> <branch> --host [--path P] --> workspace = host:<name>
+                (host mode: no sandbox create; the daemon ends once idle)
                 |
    +---> exec <workspace> <command>   (bash -c in the Sandbox runtime)
    |        |   cancel <workspace> [--exec E]  (from any process)
@@ -101,19 +103,21 @@ $ layerfs workspace list
 
 ### workspace.mount
 
-Mount a project's Branch in a Sandbox.
+Mount a project's Branch in a Sandbox, or on this host.
 
 ```text
-CLI     layerfs workspace mount <project> <branch> --sandbox S [--name N] [--writeback]
-Node    await layerfs.workspace.mount(project, branch, { sandbox, name, writeback })
-Python  layerfs.workspace.mount(project, branch, *, sandbox, name=None, writeback=None)
+CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P]) [--name N] [--writeback]
+Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback })
+Python  layerfs.workspace.mount(project, branch, *, sandbox=None, host=None, path=None, name=None, writeback=None)
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `project` | project | `<store>/<project>` |
 | `branch` | name | a Branch other than `main` |
-| `sandbox` option | name | the Sandbox it mounts in (required) |
+| `sandbox` option | name | the Sandbox it mounts in; exactly one of `sandbox` and `host` |
+| `host` option | bool | mount on this host, in the built-in host environment (host mode, below) |
+| `path` option | text | with `host` only: an existing empty directory the caller owns, where it mounts; the call log keeps only its length |
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
 
@@ -148,6 +152,33 @@ Workspace records name are forced off and removed before the replacement
 starts (they share one mount home there). One daemon serves every project
 of its Store mounted in the Sandbox; Workspaces of another Store start
 another daemon. The Workspace's record keeps its project and Store.
+
+**Host mode** (`--host`, H-2). The Workspace mounts straight on this host,
+with no `sandbox create`, in the built-in environment `host`: handles
+`host:<name>`, its record `sandbox/host/` made by the first host mount
+([`lifecycle::ensure_host`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs))
+and never removed (`sandbox remove host` is refused `InvalidInput`;
+`sandbox create host` too). Its daemons are this user's processes (the
+`process` backend, loopback NFS on macOS), commands running as the caller;
+this build starts no host daemon on Linux yet. A host mount always runs in the caller's process
+(`Executor::Local`) on this host's machine, whose `--workspaces` (`machine
+update <host machine> --workspaces K`) sets the daemons' K. It mounts at
+`<home>/sandbox/host/workspaces/<name>`, or at `--path P`, which must be an
+existing empty directory the caller owns: checked (and resolved to its real
+path) before any effect and sent as `Request::AttachWith`'s `target`; the
+daemon neither makes nor removes it, and the Workspace's record keeps the
+path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
+guard `sandbox/host/serve.lock`, which placement and the mount hold): with
+no bound Workspace for that long it ends itself, writing
+`LAYERFS_DAEMON_IDLE_EXIT` to its log. Control reads such a daemon (process
+gone, marker in its log) as ended, not lost: it holds its Store no longer
+(`store remove`, `move` and `disconnect` see it free,
+[`record/built_ins.rs`](../../../../control/crates/layerfs-sandbox/src/record/built_ins.rs)),
+and the next host mount from its Store drops its records and starts
+another. A host daemon that died without the marker is lost as in a
+Sandbox: the next start of its Store first clears the mount points its
+Workspace records name (macOS `umount -f`), then
+removes the folders of those in its mount home; a `--path` folder stays.
 
 The caller reads no Store: it sends the project and Branch names and the
 daemon finds the Branch as it binds. The mount binds the whole root without
@@ -190,10 +221,10 @@ Workspace.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
-| `InvalidInput` | the Branch is `main`, or its default name is empty or reserved | `fix`: `layerfs branch fork <project> <name> main` for `main` |
-| `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | |
+| `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` without `--host`, or not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
+| `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | a host mount's `fix` raises the host machine's `--workspaces` |
 | `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
-| `Unsupported` | `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
+| `Unsupported` | `--host` on Windows or as root, and `--host --writeback` on macOS (NFS), each before any effect; `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 
 Run on macOS (`macos-host`) with a debug build (before records layout 4,

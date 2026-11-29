@@ -160,6 +160,19 @@ pub fn start(
     Ok(started)
 }
 
+/// How long a host daemon stays with no bound Workspace before it ends
+/// itself (H-5): 60 s. `LAYERFS_TEST_HOST_IDLE_MS` (hidden, for tests
+/// only) shortens it; a value that is not a nonzero number is ignored.
+pub const HOST_IDLE_MS: u32 = 60_000;
+
+fn host_idle_ms() -> u32 {
+    std::env::var("LAYERFS_TEST_HOST_IDLE_MS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(HOST_IDLE_MS)
+}
+
 /// Starts the daemon of the call's Store (`host.store`, opened as `store`)
 /// in running environment `env` of the Sandbox the call names, holding at
 /// most `workspaces` Workspaces (K): its folder `daemon/<store>` and
@@ -253,6 +266,15 @@ pub fn start_daemon(
         Some(home) => path_text(home)?,
         None => crate::SANDBOX_MOUNTS.to_owned(),
     };
+    // a host daemon ends itself once idle (H-5), under the guard placement
+    // and mount hold
+    if id == layerfs_home::names::HOST_ENVIRONMENT {
+        let guard = directory.join(layerfs_store::data::project::record::discovery::TURN);
+        setup.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
+            after_ms: host_idle_ms(),
+            guard: path_text(&guard)?,
+        });
+    }
     setup.encode().map_err(failed)?;
     let api = SandboxApi::with_runtime(Arc::new(runtime));
     let options = launch_options(backend, identity, host, mount_home)?;

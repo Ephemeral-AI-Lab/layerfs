@@ -81,12 +81,12 @@ impl WorkspaceApi<'_> {
         token: WorkspaceToken,
         name: Option<String>,
     ) -> Result<ReadyMount, Box<OperationFailure>> {
-        let request = match (self.writeback, name) {
+        let request = match (self.writeback || self.target.is_some(), name) {
             (true, name) => Request::AttachWith {
                 token,
-                writeback: true,
+                writeback: self.writeback,
                 name,
-                target: None,
+                target: self.target.clone(),
             },
             (false, Some(name)) => Request::AttachNamed { token, name },
             (false, None) => Request::Attach(token),

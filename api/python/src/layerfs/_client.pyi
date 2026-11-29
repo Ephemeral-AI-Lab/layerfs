@@ -577,14 +577,16 @@ class WorkspaceFamily:
         project: str,
         branch: str,
         *,
-        sandbox: str,
+        sandbox: str | None = None,
+        host: bool | None = None,
+        path: str | None = None,
         name: str | None = None,
         writeback: bool | None = None,
         detail: bool | None = None,
         with_: Sequence[str] | None = None,
         log_tag: str | None = None,
     ) -> Result:
-        """mount a project's Branch in a Sandbox"""
+        """mount a project's Branch in a Sandbox, or on this host"""
     def exec(
         self,
         workspace: str,

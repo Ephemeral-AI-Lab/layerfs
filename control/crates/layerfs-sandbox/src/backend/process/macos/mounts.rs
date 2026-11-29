@@ -57,11 +57,13 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
 /// Clears the mount points `points` a daemon found dead left (records
 /// layout 4: a Sandbox's other daemons keep serving theirs, so its folder
 /// is not detached as a whole): each one still in the mount table is
-/// forced off once with `umount -f`, none may remain, then each folder is
-/// removed once (`rmdir`, which never enters a mount; one already gone or
-/// not empty is left), so the next daemon of that Store finds the name
-/// free. A point is matched by its path or its real path.
-pub(crate) fn clear(points: &[PathBuf]) -> io::Result<()> {
+/// forced off once with `umount -f`, none may remain, then each folder in
+/// the environment's mount home `home` is removed once (`rmdir`, which
+/// never enters a mount; one already gone or not empty is left), so the
+/// next daemon of that Store finds the name free. A host `--path` folder
+/// is the caller's and stays. A point is matched by its path or its real
+/// path.
+pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     let wanted = |table: &[PathBuf]| -> Vec<PathBuf> {
         (points.iter())
             .flat_map(|point| [Some(point.clone()), point.canonicalize().ok()])
@@ -75,7 +77,11 @@ pub(crate) fn clear(points: &[PathBuf]) -> io::Result<()> {
     if !wanted(&super::mount_points()?).is_empty() {
         return Err(io::Error::other("a mount of the dead daemon remains"));
     }
-    for point in points {
+    let real = home.canonicalize().ok();
+    let in_home = |point: &&PathBuf| {
+        point.starts_with(home) || real.as_deref().is_some_and(|r| point.starts_with(r))
+    };
+    for point in points.iter().filter(in_home) {
         drop(std::fs::remove_dir(point));
     }
     Ok(())

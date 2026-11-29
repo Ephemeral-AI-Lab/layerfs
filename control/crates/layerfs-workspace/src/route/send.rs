@@ -18,13 +18,19 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `workspace.mount(project, branch, { sandbox, name, writeback })`.
+/// `workspace.mount(project, branch, { sandbox, host, path, name,
+/// writeback })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
     /// The project, `<store>/<project>`.
     pub project: String,
-    /// The Sandbox's name.
+    /// The Sandbox's name; empty for a host mount.
     pub sandbox: String,
+    /// Mount on this host, in the built-in host environment (host mode).
+    pub host: bool,
+    /// A host mount's folder: an existing empty directory the caller
+    /// owns; with none, `<home>/sandbox/host/workspaces/<name>`.
+    pub path: Option<String>,
     /// The Branch it mounts.
     pub branch: Option<String>,
     /// A name, unique in the Sandbox, which `ws` then uses (#536 C3);
@@ -51,12 +57,14 @@ pub struct Mounted {
 /// or reserved is refused `InvalidInput` with a `fix` naming `--name`; the
 /// mount it repeats is of `project` into Sandbox `sandbox`.
 pub fn default_name(project: &str, sandbox: &str, branch: &str) -> Result<WorkspaceName> {
-    default_name_of((project, sandbox), branch, "")
+    let place = format!("--sandbox {}", shell_word(sandbox));
+    default_name_of((project, &place), branch, "")
 }
 
-/// [`default_name`] of a mount whose `fix` keeps the options `flag`.
+/// [`default_name`] of a mount at `place` (`--sandbox S` or `--host`)
+/// whose `fix` keeps the options `flag`.
 fn default_name_of(
-    (project, sandbox): (&str, &str),
+    (project, place): (&str, &str),
     branch: &str,
     flag: &str,
 ) -> Result<WorkspaceName> {
@@ -80,9 +88,8 @@ fn default_name_of(
         with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {project} {branch} --sandbox {sandbox} --name <name>{flag}",
+                "layerfs workspace mount {project} {branch} {place} --name <name>{flag}",
                 project = shell_word(project),
-                sandbox = shell_word(sandbox),
                 branch = shell_word(branch)
             ),
         )
@@ -178,18 +185,27 @@ pub fn workspaces_k(home: &Path, record: &SandboxRecord) -> Result<u32> {
 /// refusal drops the entry this mount added.
 pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Result<Mounted> {
     let home = home.to_path_buf();
-    let name = request.sandbox.as_str();
     let project = request.project.as_str();
-    let record = sandbox_of(&home, name)?;
-    // refused while a create or close holds the Sandbox, or left it
-    // unresolved (#536 §7.1)
-    record.free()?;
     let branch = request.branch.as_deref().unwrap_or("");
     // every suggested mount keeps the caller's writeback choice
     let flag = if request.writeback {
         " --writeback"
     } else {
         ""
+    };
+    // a host mount (H-2): its refusals before any effect, then the
+    // built-in environment, made on first use
+    let target = match request.host {
+        true => host_target(request)?,
+        false => None,
+    };
+    let name = match request.host {
+        true => layerfs_home::names::HOST_ENVIRONMENT,
+        false => request.sandbox.as_str(),
+    };
+    let place = match request.host {
+        true => "--host".to_owned(),
+        false => format!("--sandbox {}", shell_word(name)),
     };
     if branch == "main" {
         // main is the project's line of Layers, not a Branch (#535 terminal pass)
@@ -203,9 +219,8 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         return Err(with_fix(
             refusal,
             format!(
-                "layerfs branch fork {project} {work} && layerfs workspace mount {project} {work} --sandbox {sandbox}{flag}",
+                "layerfs branch fork {project} {work} && layerfs workspace mount {project} {work} {place}{flag}",
                 project = shell_word(project),
-                sandbox = shell_word(name),
             ),
         ));
     }
@@ -213,8 +228,24 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // default the Branch's own, made valid
     let named = match &request.name {
         Some(text) => WorkspaceName::parse(text)?,
-        None => default_name_of((project, name), branch, flag)?,
+        None => default_name_of((project, &place), branch, flag)?,
     };
+    if request.host {
+        // the project and where its Store's daemon may run, read before
+        // the host environment is made
+        let target = layerfs_store::admin::route::resolve::target(&home, project)?;
+        let machine = layerfs_home::names::HOST_MACHINE;
+        layerfs_sandbox::lifecycle::store_allowed(&home, machine, &target)?;
+        layerfs_sandbox::lifecycle::ensure_host(
+            &home,
+            events,
+            layerfs_sandbox::route::machine::dispatch::unclosing,
+        )?;
+    }
+    let record = sandbox_of(&home, name)?;
+    // refused while a create or close holds the Sandbox, or left it
+    // unresolved (#536 §7.1)
+    record.free()?;
     let (store, k, added) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         let target = layerfs_store::admin::route::resolve::target(&home, project)?;
@@ -244,21 +275,19 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         name: Some(named.as_str().to_owned()),
         writeback: request.writeback,
         workspaces: Some(k),
+        target,
     };
-    let taken = |refusal: SdkRefusal| {
-        match refusal.code.as_str() {
+    let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
         "Exists" => with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {project} {branch} --sandbox {name} --name {named}-2{flag}",
+                "layerfs workspace mount {project} {branch} {place} --name {named}-2{flag}",
                 project = shell_word(project),
-                name = shell_word(name),
                 branch = shell_word(branch),
                 named = shell_word(&named)
             ),
         ),
         _ => refusal,
-    }
     };
     let asked = Asked {
         call,
@@ -299,6 +328,53 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         ws: ws.to_string(),
         answer: mounted,
     })
+}
+
+/// A host mount's refusals, each before any effect (H-2, §7), and its
+/// `--path` as the absolute folder the daemon mounts at: host mode runs on
+/// macOS and Linux only, as an ordinary user; a writeback mount is refused
+/// where the host serves NFS (macOS); `--path` must be an existing empty
+/// directory this user owns.
+fn host_target(request: &MountRequest) -> Result<Option<String>> {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err(refused(
+            "Unsupported",
+            "--host mounts on this host's own OS, which this build runs on macOS and Linux only: mount in a Sandbox with --sandbox",
+        ));
+    }
+    if layerfs_home::lock::flock::euid() == 0 {
+        return Err(refused(
+            "Unsupported",
+            "--host runs a Workspace's daemon and commands as the calling user, never as root: mount as an ordinary user, or in a Sandbox with --sandbox",
+        ));
+    }
+    if request.writeback && cfg!(target_os = "macos") {
+        return Err(refused(
+            "Unsupported",
+            "this host serves its Workspaces over NFS, which has no kernel writeback cache: mount without --writeback",
+        ));
+    }
+    let Some(path) = request.path.as_deref() else {
+        return Ok(None);
+    };
+    let wrong = |why: &str| refused("InvalidInput", format!("--path {path} {why}"));
+    let real = std::fs::canonicalize(path)
+        .map_err(|error| wrong(&format!("cannot be resolved: {error}")))?;
+    let metadata = std::fs::metadata(&real).map_err(|error| wrong(&error.to_string()))?;
+    if !metadata.is_dir() {
+        return Err(wrong("is not a directory"));
+    }
+    if std::os::unix::fs::MetadataExt::uid(&metadata) != layerfs_home::lock::flock::euid() {
+        return Err(wrong("is not a directory you own"));
+    }
+    let mut entries = std::fs::read_dir(&real).map_err(|error| wrong(&error.to_string()))?;
+    if entries.next().is_some() {
+        return Err(wrong(
+            "is not empty: a Workspace mounts at an empty directory",
+        ));
+    }
+    let text = real.to_str().ok_or_else(|| wrong("is not UTF-8"))?;
+    Ok(Some(text.to_owned()))
 }
 
 /// The Workspace `ws` names, as every call but mount starts: the home, the

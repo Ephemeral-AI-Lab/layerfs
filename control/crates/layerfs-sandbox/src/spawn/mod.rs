@@ -18,7 +18,6 @@ pub(crate) use crate::backend::namespaces::linux as os;
 pub use crate::backend::process::instance::create::LocalCreateFailure;
 #[cfg(target_os = "macos")]
 pub(crate) use crate::backend::process::macos as os;
-#[cfg(target_os = "macos")]
 pub(crate) use daemon::LOG;
 pub(crate) use daemon::TEMPLATE;
 pub use daemon::{Local, LocalPaths, LocalPhase};

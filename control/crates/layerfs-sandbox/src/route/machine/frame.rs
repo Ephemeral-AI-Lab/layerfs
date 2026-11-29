@@ -98,8 +98,10 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             name,
             writeback,
             workspaces,
+            target,
         } => {
             fields.push(("branch", opt(branch)));
+            fields.extend(target.as_deref().map(|t| ("target", text(t))));
             fields.extend(name.as_deref().map(|n| ("name", text(n))));
             // only when asked: a default mount's frame is as before
             if *writeback {
@@ -315,6 +317,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
             workspaces: more
                 .get_int("workspaces")
                 .and_then(|k| u32::try_from(k).ok()),
+            target: text("target"),
         },
         Op::Exec => Call::Exec {
             path: text("path"),

@@ -138,6 +138,15 @@ fn removed(
     let home = home.to_path_buf();
     let name = request.name.as_str();
     let found = named(&home, name)?;
+    // the built-in host environment is never removed; a first use that
+    // never recorded its environment leaves a record `remove` may forget
+    if crate::record::built_ins::is_host(name) && found.environment().is_some() {
+        return Err(refused(
+            "InvalidInput",
+            "host is the built-in host environment and is never removed: unmount its Workspaces \
+             (`layerfs workspace list --sandbox host`), and its daemons end by themselves once idle",
+        ));
+    }
     if let Some(container) = found.retired_container() {
         let container = format!(
             "its container of the retired docker backend was not touched: {}",

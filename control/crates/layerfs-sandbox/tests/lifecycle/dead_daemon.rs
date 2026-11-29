@@ -111,8 +111,8 @@ fn a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon() {
         )
         .unwrap();
     }
-    // their Workspaces' mount points in the shared mount home
-    let mounts = home.join("mounts");
+    // their Workspaces' mount points in the Sandbox's one mount home
+    let mounts = folder.join("workspaces");
     let records = folder.join("workspace");
     std::fs::create_dir_all(&records).unwrap();
     let points = [mounts.join("a"), mounts.join("b"), mounts.join("c")];

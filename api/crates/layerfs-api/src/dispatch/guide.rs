@@ -342,6 +342,16 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "workspace.mount",
+        "host",
+        "mount on this host instead, with no Sandbox: handles host:<name>",
+    ),
+    (
+        "workspace.mount",
+        "path",
+        "with --host: an empty folder of yours to mount at; <home>/sandbox/host/workspaces/<name> when left out",
+    ),
+    (
+        "workspace.mount",
         "name",
         "the Workspace's name in its Sandbox; the Branch's name when left out",
     ),

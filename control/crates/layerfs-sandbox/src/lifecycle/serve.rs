@@ -748,7 +748,10 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     // its mounts first (the engine no longer clears the shared mount home
     // when a daemon starts): a failure keeps every record that names them
     let points: Vec<_> = points.into_iter().flatten().collect();
-    crate::Daemon::clear_mounts(&points).map_err(|error| {
+    // a process environment's mount home is in this kernel's mount table
+    let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
+    let home = process.then(|| directory.join("workspaces"));
+    crate::Daemon::clear_mounts(&points, home.as_deref()).map_err(|error| {
         refused(
             "Failed",
             format!("clearing the mounts of Sandbox {id}'s daemon of Store {store}: {error}"),

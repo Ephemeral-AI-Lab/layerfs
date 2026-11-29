@@ -41,11 +41,12 @@ pub fn call(host: Host, call: Call) -> Outcome {
             name,
             writeback,
             workspaces,
+            target,
         } => workspace::mount(
             &host,
             branch.as_deref(),
             name.as_deref(),
-            (writeback, workspaces),
+            (writeback, workspaces, target.as_deref()),
         ),
         Call::Commit {
             force,

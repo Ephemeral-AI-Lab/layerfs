@@ -161,12 +161,15 @@ pub enum Call {
     /// on the project the request names (records layout 4); `writeback`
     /// asks the daemon for the kernel's writeback cache (a frame carries it
     /// only when true); `workspaces` is the K a daemon this mount starts
-    /// holds at most (its Sandbox's or its machine's, D9).
+    /// holds at most (its Sandbox's or its machine's, D9); `target` is a
+    /// host mount's `--path`, an existing empty folder the daemon mounts
+    /// at (host mode).
     Mount {
         branch: Option<String>,
         name: Option<String>,
         writeback: bool,
         workspaces: Option<u32>,
+        target: Option<String>,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
     /// id; `directory` and the Workspace's id (`workspace`) from a caller

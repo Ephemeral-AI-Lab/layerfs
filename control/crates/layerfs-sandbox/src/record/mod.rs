@@ -9,6 +9,8 @@
 //! before a close or remove deletes the Sandbox record. Each is typed field
 //! by field; its codec, on `layerfs_home::record::fields`, is the only place it
 //! meets a value, and keeps the JSON as read.
+/// The built-in host environment (host mode).
+pub mod built_ins;
 mod daemon;
 #[doc(hidden)]
 pub mod discovery;

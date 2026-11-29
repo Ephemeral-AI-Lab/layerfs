@@ -112,7 +112,11 @@ pub(crate) fn check(home: &Path, policy: Policy, args: &SdkValue) -> Result {
         Policy::Project(field) => project(home, text(field)),
         Policy::Sandbox(field) => sandbox(home, text(field)),
         Policy::Mount(sandbox_field, project_field) => {
-            sandbox(home, text(sandbox_field))?;
+            // a host mount (`--host`) names no Sandbox: it runs on this
+            // host's built-in machine
+            if let Some(name) = args.get_text(sandbox_field) {
+                sandbox(home, name)?;
+            }
             project(home, text(project_field))
         }
         Policy::Workspace(field) => match text(field).split_once(':') {

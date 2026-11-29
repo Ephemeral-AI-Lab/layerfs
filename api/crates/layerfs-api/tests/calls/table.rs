@@ -404,13 +404,15 @@ fn workspace_family() {
     let mount = layerfs_api::find("workspace.mount").unwrap();
     let options: Vec<_> = mount.options.iter().map(|o| (o.name, o.kind)).collect();
     // records layout 4: a mount names its project and Branch, and the
-    // Sandbox it runs in
+    // Sandbox it runs in or the host (host mode, H-2)
     let args: Vec<_> = mount.args.iter().map(|a| a.name).collect();
     assert_eq!(args, ["project", "branch"]);
     assert_eq!(
         options,
         [
             ("sandbox", Kind::Name),
+            ("host", Kind::Bool),
+            ("path", Kind::Text),
             ("name", Kind::Name),
             ("writeback", Kind::Bool)
         ]
@@ -420,7 +422,8 @@ fn workspace_family() {
         map(&[("project", t("shop/api")), ("branch", t("main"))]),
     );
     assert!(refused.starts_with("InvalidInput"), "{refused}");
-    assert!(refused.contains("`sandbox` is required"), "{refused}");
+    assert!(refused.contains("--sandbox <sandbox>"), "{refused}");
+    assert!(refused.contains("--host"), "{refused}");
     // cancel (was exec_cancel): the Workspace, and an exec id to end one
     let cancel = layerfs_api::find("workspace.cancel").unwrap();
     let args: Vec<_> = cancel.args.iter().map(|a| (a.name, a.kind)).collect();

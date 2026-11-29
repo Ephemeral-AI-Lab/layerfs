@@ -144,7 +144,9 @@ pub fn hosted_on(home: &Path, machine: &str) -> Result<Vec<String>> {
 /// The Sandboxes, of any machine, in which a daemon of Store `store` runs
 /// or is starting (records layout 4: their home records' `daemons`, D6).
 pub fn sandboxes_of_store(home: &Path, store: &str) -> Result<Vec<String>> {
-    let of = (sandboxes(home)?.into_iter()).filter(|sandbox| sandbox.daemon_of(store).is_some());
+    // a host daemon that ended itself idle holds its Store no longer (H-5)
+    let of = (sandboxes(home)?.into_iter())
+        .filter(|sandbox| crate::record::built_ins::holds(home, sandbox, store));
     Ok(of.map(|sandbox| sandbox.name().to_owned()).collect())
 }
 
@@ -155,7 +157,7 @@ pub fn store_idle_on(home: &Path, store: &str, machine: &str) -> Result<()> {
     let on: Vec<String> = sandboxes(home)?
         .into_iter()
         .filter(|sandbox| sandbox.machine() == machine)
-        .filter(|sandbox| sandbox.daemon_of(store).is_some())
+        .filter(|sandbox| crate::record::built_ins::holds(home, sandbox, store))
         .map(|sandbox| sandbox.name().to_owned())
         .collect();
     if on.is_empty() {
@@ -184,7 +186,7 @@ pub fn sandboxes_of_project(home: &Path, project: &str) -> Result<Vec<String>> {
     let store = project.split_once('/').map_or("", |(store, _)| store);
     let mut of = Vec::new();
     for sandbox in sandboxes(home)? {
-        if sandbox.daemon_of(store).is_none() {
+        if !crate::record::built_ins::holds(home, &sandbox, store) {
             continue;
         }
         let here = layerfs_machine::runs_here(home, sandbox.machine()).unwrap_or(false);

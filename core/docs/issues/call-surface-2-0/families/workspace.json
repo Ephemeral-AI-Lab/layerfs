@@ -110,12 +110,12 @@
   {
    "call": "workspace.mount",
    "badge": "reshaped",
-   "note": "mounts a Branch of the project in Sandbox <code>--sandbox S</code> (records layout 4): the project's Store daemon starts there when none runs, under the Sandbox's guard in the same call, and serves every project of its Store; <code>Capacity</code> when that daemon holds K Workspaces (<code>sandbox create --workspaces</code>, <code>machine update --workspaces</code>, else 16). Workspace names are unique in the Sandbox across its daemons. <code>--writeback</code> is refused <code>Unsupported</code> before any effect where the Sandbox serves Workspaces over NFS. It answers the handle every Workspace call takes, <code>sandbox:name</code>, and the directory the daemon mounted it at. The default name is the Branch's name made valid: lowercased, with each character outside the Workspace name alphabet replaced by <code>-</code> (<code>Feature/Login</code> mounts as <code>feature-login</code>). A name in use is refused <code>Exists</code> with a <code>fix</code> naming <code>--name</code>, so a second mount of the same Branch needs <code>--name</code>. There is no <code>--path</code>: the daemon assigns the directory (<code>/workspaces/&lt;n&gt;</code> in the Sandbox; a folder under its run folder on macOS <code>native</code>). <code>main</code> is refused <code>InvalidInput</code> with a <code>fix</code> naming <code>branch fork</code>. <code>commit</code> is the Commit the Workspace stands on. <code>--writeback</code> mounts it with the kernel's writeback cache (opt-in; <code>workspace status --detail</code> shows <code>writeback</code>)",
+   "note": "mounts a Branch of the project in Sandbox <code>--sandbox S</code> (records layout 4): the project's Store daemon starts there when none runs, under the Sandbox's guard in the same call, and serves every project of its Store; <code>Capacity</code> when that daemon holds K Workspaces (<code>sandbox create --workspaces</code>, <code>machine update --workspaces</code>, else 16). Workspace names are unique in the Sandbox across its daemons. <code>--writeback</code> is refused <code>Unsupported</code> before any effect where the Sandbox serves Workspaces over NFS. It answers the handle every Workspace call takes, <code>sandbox:name</code>, and the directory the daemon mounted it at. The default name is the Branch's name made valid: lowercased, with each character outside the Workspace name alphabet replaced by <code>-</code> (<code>Feature/Login</code> mounts as <code>feature-login</code>). A name in use is refused <code>Exists</code> with a <code>fix</code> naming <code>--name</code>, so a second mount of the same Branch needs <code>--name</code>. In a Sandbox the daemon assigns the directory (<code>/layerfs/workspaces/&lt;name&gt;</code> in a namespaces Sandbox; <code>&lt;home&gt;/sandbox/&lt;name&gt;/workspaces/&lt;name&gt;</code> on macOS). <code>--host</code> (host mode) mounts in the built-in host environment instead, made on first use and never removed: handles <code>host:&lt;name&gt;</code>, default directory <code>&lt;home&gt;/sandbox/host/workspaces/&lt;name&gt;</code>, or <code>--path P</code>, an existing empty directory the caller owns. Exactly one of <code>--sandbox</code> and <code>--host</code> is named and <code>--path</code> goes only with <code>--host</code>, each refused <code>InvalidInput</code> before any effect, as is a <code>--path</code> that is not an empty directory of the caller's; <code>--host</code> is refused <code>Unsupported</code> on Windows and as root, and with <code>--writeback</code> on macOS (NFS). A host daemon runs as the caller and ends itself after 60 s with no bound Workspace. <code>main</code> is refused <code>InvalidInput</code> with a <code>fix</code> naming <code>branch fork</code>. <code>commit</code> is the Commit the Workspace stands on. <code>--writeback</code> mounts it with the kernel's writeback cache (opt-in; <code>workspace status --detail</code> shows <code>writeback</code>)",
    "today": [
     "workspace.mount"
    ],
-   "help": "mount a project's Branch in a Sandbox",
-   "cli": "layerfs workspace mount <project> <branch> --sandbox S [--name N] [--writeback]",
+   "help": "mount a project's Branch in a Sandbox, or on this host",
+   "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]",
    "positionals": [
     {
      "name": "project",
@@ -130,8 +130,17 @@
     {
      "name": "sandbox",
      "kind": "Name",
-     "help": "the Sandbox it mounts in; the project's Store daemon starts there when none runs",
-     "required": true
+     "help": "the Sandbox it mounts in; the project's Store daemon starts there when none runs. Exactly one of --sandbox and --host"
+    },
+    {
+     "name": "host",
+     "kind": "Bool",
+     "help": "mount on this host, in the built-in host environment (handles host:<name>), with no sandbox create; its Store daemon runs as you and ends itself after 60 s with no Workspace. Refused Unsupported on Windows and as root"
+    },
+    {
+     "name": "path",
+     "kind": "Text",
+     "help": "with --host only: an existing empty directory you own, where the Workspace mounts; default <home>/sandbox/host/workspaces/<name>. The call log keeps only its length"
     },
     {
      "name": "name",
@@ -141,7 +150,7 @@
     {
      "name": "writeback",
      "kind": "Bool",
-     "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox serves Workspaces over NFS or the kernel does not offer it"
+     "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
     }
    ],
    "stdin": null,

@@ -77,9 +77,7 @@ pub fn create_on(
     request: &CreateRequest,
     local: crate::route::machine::send::Local,
 ) -> Result<Created, SdkRefusal> {
-    let home = home.to_path_buf();
     let name = request.name.as_str();
-    let named = request.machine.as_deref().filter(|m| !m.is_empty());
     layerfs_home::names::SandboxName::parse(name)?;
     if layerfs_home::names::BUILT_IN.contains(&name) {
         return Err(refused(
@@ -87,6 +85,49 @@ pub fn create_on(
             format!("a Sandbox is not named {name}: that names a built-in machine"),
         ));
     }
+    if name == layerfs_home::names::HOST_ENVIRONMENT {
+        return Err(refused(
+            "InvalidInput",
+            "a Sandbox is not named host: that names the built-in host environment, which \
+             `layerfs workspace mount <project> <branch> --host` mounts in with no create",
+        ));
+    }
+    started_on(home, events, request, local)
+}
+
+/// The built-in host environment's record and environment, made once on
+/// first use (host mode) on this host's machine: the same start as a
+/// Sandbox's, under its reserved name. One another call made first is
+/// found and kept (`Exists`).
+pub fn ensure_host(
+    home: &Path,
+    events: &mut Events<'_>,
+    local: crate::route::machine::send::Local,
+) -> Result<(), SdkRefusal> {
+    let name = layerfs_home::names::HOST_ENVIRONMENT;
+    if record::SandboxRecord::read(home, name)?.is_some() {
+        return Ok(());
+    }
+    let request = CreateRequest {
+        name: name.to_owned(),
+        ..CreateRequest::default()
+    };
+    match started_on(home, events, &request, local) {
+        Err(refusal) if refusal.code == "Exists" => Ok(()),
+        started => started.map(drop),
+    }
+}
+
+/// [`create_on`] past its name checks.
+fn started_on(
+    home: &Path,
+    events: &mut Events<'_>,
+    request: &CreateRequest,
+    local: crate::route::machine::send::Local,
+) -> Result<Created, SdkRefusal> {
+    let home = home.to_path_buf();
+    let name = request.name.as_str();
+    let named = request.machine.as_deref().filter(|m| !m.is_empty());
     // `<name>.root` in the run folder is Sandbox `<name>`'s private root
     if name.ends_with(".root") {
         return Err(refused(

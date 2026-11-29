@@ -391,19 +391,25 @@ pub enum Daemon {
 impl Daemon {
     /// Clears the mount points `points` that the Workspace records of a
     /// daemon found dead name, before the next daemon of its Store starts.
-    /// On macOS its NFS mounts stay in the one kernel until forced off
-    /// (`umount -f`), and its folder is not the environment's, so nothing
-    /// else detaches them; their folders are then removed. On Linux they
-    /// are in the environment's own mount namespace, which this process
-    /// does not enter: nothing is done there.
-    pub fn clear_mounts(points: &[PathBuf]) -> std::io::Result<()> {
+    /// A process environment's mounts (`home`, its mount home: every macOS
+    /// one, and the host environment on Linux) stay in this kernel's mount
+    /// table until taken off, and the daemon's folder is not the
+    /// environment's, so nothing else detaches them: on macOS each is
+    /// forced off (`umount -f`), on Linux detached lazily (`fusermount3
+    /// -uz`), and their folders in `home` are then removed. A namespaces
+    /// Sandbox's (`None`) are in its own mount namespace, which this
+    /// process does not enter: nothing is done there.
+    pub fn clear_mounts(points: &[PathBuf], home: Option<&std::path::Path>) -> std::io::Result<()> {
+        let Some(home) = home else {
+            return Ok(());
+        };
         #[cfg(target_os = "macos")]
         {
-            process::macos::mounts::clear(points)
+            process::macos::mounts::clear(points, home)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = points;
+            let _ = (points, home);
             Ok(())
         }
     }

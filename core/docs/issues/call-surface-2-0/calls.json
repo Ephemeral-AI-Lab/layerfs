@@ -3779,8 +3779,8 @@
      "today": [
       "workspace.mount"
      ],
-     "help": "mount a project's Branch in a Sandbox",
-     "cli": "layerfs workspace mount <project> <branch> --sandbox S [--name N] [--writeback]",
+     "help": "mount a project's Branch in a Sandbox, or on this host",
+     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]",
      "positionals": [
       {
        "name": "project",
@@ -3795,8 +3795,17 @@
       {
        "name": "sandbox",
        "kind": "Name",
-       "help": "the Sandbox it mounts in; the project's Store daemon starts there when none runs",
-       "required": true
+       "help": "the Sandbox it mounts in; the project's Store daemon starts there when none runs. Exactly one of --sandbox and --host"
+      },
+      {
+       "name": "host",
+       "kind": "Bool",
+       "help": "mount on this host, in the built-in host environment (handles host:<name>), with no sandbox create; its Store daemon runs as you and ends itself after 60 s with no Workspace. Refused Unsupported on Windows and as root"
+      },
+      {
+       "name": "path",
+       "kind": "Text",
+       "help": "with --host only: an existing empty directory you own, where the Workspace mounts; default <home>/sandbox/host/workspaces/<name>. The call log keeps only its length"
       },
       {
        "name": "name",
@@ -3806,7 +3815,7 @@
       {
        "name": "writeback",
        "kind": "Bool",
-       "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox serves Workspaces over NFS or the kernel does not offer it"
+       "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
       }
      ],
      "stdin": null,
@@ -3866,7 +3875,7 @@
       },
       {
        "error": "InvalidInput",
-       "when": "the Branch is main, or the default name is empty or reserved",
+       "when": "the Branch is main, or the default name is empty or reserved; both or neither of --sandbox and --host; --path without --host, or not an empty directory the caller owns",
        "adds": [
         "fix"
        ]

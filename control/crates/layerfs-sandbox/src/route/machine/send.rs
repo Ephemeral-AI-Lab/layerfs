@@ -38,7 +38,10 @@ fn host_args(
     root: RunRoot,
 ) -> Result<Host> {
     let id = layerfs_home::disk::opened(home)?.id;
-    let backend = if cfg!(target_os = "macos") {
+    // the host environment (host mode) runs this user's processes on
+    // every OS; a Sandbox on Linux runs in namespaces
+    let host_mode = sandbox.as_deref() == Some(layerfs_home::names::HOST_ENVIRONMENT);
+    let backend = if cfg!(target_os = "macos") || host_mode {
         "process"
     } else {
         "namespaces"

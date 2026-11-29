@@ -291,6 +291,10 @@ impl Scope {
     /// in `home` before dispatch; other calls pass.
     pub fn owns(&self, home: &Path, call: &Call, args: &SdkValue) -> Result<(), SdkRefusal> {
         let (sandbox, workspace) = match call.scope {
+            // a host mount (`--host`) is in the built-in host environment
+            Rule::WorkspaceMount if args.get_bool("host") => {
+                (layerfs_home::names::HOST_ENVIRONMENT, None)
+            }
             Rule::WorkspaceMount => (args.get_text("sandbox").unwrap_or(""), None),
             Rule::WorkspaceExec | Rule::Workspace => args
                 .get_text("workspace")
