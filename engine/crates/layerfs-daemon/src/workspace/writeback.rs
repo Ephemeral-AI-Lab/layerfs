@@ -315,8 +315,12 @@ impl Service {
         let Some((workspace, directory)) = serving else {
             return Ok(drained);
         };
+        // A Commit's listing also starts the watch its capture checks: a
+        // file open for writing renamed from here on may be published
+        // without bytes the kernel still holds.
+        let commit = phase == "commit:drain";
         let open = self.job(workspace.route(), |client, route| {
-            client.writable_kernel_names(route)
+            client.writable_kernel_names(route, commit)
         })?;
         let mut unreached = Vec::new();
         for file in open {

@@ -254,6 +254,12 @@ impl Overlay {
                     ))
                     .collect()
             };
+        self.note_renamed_writable(changes.directory_entries.iter().filter_map(|change| {
+            match change.binding {
+                Binding::Bound { serial, .. } if changes.created != Some(serial) => Some(serial),
+                _ => None,
+            }
+        }));
         let mut directory_entries = 0_i64;
         for (change, (parent, target)) in changes.directory_entries.iter().zip(keys) {
             let inherited = match change.binding {

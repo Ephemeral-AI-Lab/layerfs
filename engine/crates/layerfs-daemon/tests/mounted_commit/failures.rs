@@ -68,7 +68,7 @@ use layerfs_history::{
 use layerfs_overlay::{Capture, CapturedReader, OperationOwner};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{
-    Activity, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    Activity, ControlCode, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage, StorageError};
 use model::{assert_same, Flat, Model, FILE};
@@ -945,6 +945,18 @@ impl Case {
         println!(
             "{name} MOUNT same_view_after_failure=true new_write_served=true paths={}",
             after.len()
+        );
+
+        // A discarding unmount of this default mount is refused for the
+        // custody before any effect; the machine's unmount record relies on
+        // this code and phase to send the next call.
+        let refused = self.fx.harness.try_unmount(self.token());
+        expect!(
+            self.checks,
+            matches!(&refused, Err(Failure::Custody(refusal))
+                if refusal.code == ControlCode::Unknown && refusal.phase == "admission"),
+            "{name}: discard over retained custody: {}",
+            brief(&refused)
         );
 
         // An independent session: the Branch head is one Commit of the
