@@ -1,7 +1,10 @@
 //! Kernel half of one registry entry and its bounded status block.
 use layerfs_protocol::daemon::{MountPhase, MountStatus, WorkspaceToken};
 use std::{
+    collections::BTreeSet,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -70,25 +73,29 @@ fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::F
 
 /// Where one Attach mounts. A point under the mount home is created by the
 /// attach and removed at its unmount; an adopted one (host mode `--path`)
-/// is an existing empty directory, mounted on as it is and always kept.
-#[derive(Clone, Debug)]
+/// is an existing empty directory, mounted on as it is and always kept,
+/// and held in this daemon's [`Targets`] until its Workspace detaches.
+#[derive(Debug)]
 pub(crate) struct MountPoint {
     pub path: PathBuf,
     pub adopted: bool,
+    /// The hold on an adopted point; the attach hands it to its binding.
+    pub reserved: Option<Reserved>,
 }
 impl MountPoint {
     /// The mount home's folder of `name` (#846) or of the namespace, after
-    /// [`named_point_free`]; or the explicit `target`, after [`adopt`].
+    /// [`named_point_free`]; or the explicit `target`, after [`Targets::reserve`].
     pub(crate) fn select(
         mounts: &Path,
-        token: WorkspaceToken,
-        name: Option<&str>,
-        target: Option<&str>,
+        targets: &Targets,
+        (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
     ) -> Result<Self, super::Failure> {
         if let Some(target) = target {
-            return adopt(Path::new(target)).map(|path| Self {
-                path,
+            let reserved = targets.reserve(Path::new(target))?;
+            return Ok(Self {
+                path: reserved.path.clone(),
                 adopted: true,
+                reserved: Some(reserved),
             });
         }
         let path = mount_directory(mounts, token, name);
@@ -96,34 +103,75 @@ impl MountPoint {
         Ok(Self {
             path,
             adopted: false,
+            reserved: None,
         })
     }
 }
-/// An explicit mount point is refused `Invalid` before any kernel effect
-/// unless it is an existing directory (not a symbolic link) with no entry.
-/// The answer is its canonical path, the one the kernel's mount table names.
-pub(crate) fn adopt(target: &Path) -> Result<PathBuf, super::Failure> {
-    let refused = |detail: String| {
-        super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
-            code: layerfs_protocol::daemon::ControlCode::Invalid,
-            phase: "attach:target",
-            detail,
-            evidence: None,
-        }))
-    };
-    let shown = target.display();
-    match std::fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(refused(format!("mount target {shown} is not a directory"))),
-        Err(error) => return Err(refused(format!("mount target {shown}: {error}"))),
+/// The explicit mount points this daemon's Workspaces hold, from the check
+/// that admitted each to its detach: two attaches never share one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Targets(Arc<Mutex<BTreeSet<PathBuf>>>);
+/// One held explicit mount point; dropping it releases it.
+#[derive(Debug)]
+pub(crate) struct Reserved {
+    targets: Targets,
+    path: PathBuf,
+}
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.targets.0.lock() {
+            held.remove(&self.path);
+        }
     }
-    let empty = std::fs::read_dir(target)
-        .map(|mut entries| entries.next().is_none())
-        .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
-    if !empty {
-        return Err(refused(format!("mount target {shown} is not empty")));
+}
+impl Targets {
+    /// An explicit mount point is refused `Invalid` at `attach:target`
+    /// before any kernel effect unless it is an existing directory (not a
+    /// symbolic link) with no entry, on its parent's filesystem (not already
+    /// a mount point), and no Workspace of this daemon holds it. The checks
+    /// and the hold are one step under this set's lock. The hold names the
+    /// canonical path, the one the kernel's mount table names.
+    pub(crate) fn reserve(&self, target: &Path) -> Result<Reserved, super::Failure> {
+        let refused = |detail: String| {
+            super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
+                code: layerfs_protocol::daemon::ControlCode::Invalid,
+                phase: "attach:target",
+                detail,
+                evidence: None,
+            }))
+        };
+        let shown = target.display();
+        let mut held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
+        let metadata = match std::fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => return Err(refused(format!("mount target {shown} is not a directory"))),
+            Err(error) => return Err(refused(format!("mount target {shown}: {error}"))),
+        };
+        let path = std::fs::canonicalize(target)
+            .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
+        if held.contains(&path) {
+            return Err(refused(format!(
+                "mount target {shown} is held by another Workspace of this daemon"
+            )));
+        }
+        let parent = path.parent().map(std::fs::metadata);
+        if !matches!(parent, Some(Ok(parent)) if parent.dev() == metadata.dev()) {
+            return Err(refused(format!(
+                "mount target {shown} is already a mount point"
+            )));
+        }
+        let empty = std::fs::read_dir(target)
+            .map(|mut entries| entries.next().is_none())
+            .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
+        if !empty {
+            return Err(refused(format!("mount target {shown} is not empty")));
+        }
+        held.insert(path.clone());
+        Ok(Reserved {
+            targets: self.clone(),
+            path,
+        })
     }
-    std::fs::canonicalize(target).map_err(|error| refused(format!("mount target {shown}: {error}")))
 }
 
 /// The registry is the sole authority for which connection an entry owns.

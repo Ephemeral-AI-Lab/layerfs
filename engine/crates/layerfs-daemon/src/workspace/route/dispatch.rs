@@ -302,6 +302,7 @@ impl Service {
                     published: None,
                     writeback: false,
                     attached: false,
+                    target: None,
                 })),
             )
         });
@@ -457,9 +458,24 @@ impl Service {
                 kernel,
                 super::super::kernel::Kernel::Unattached | super::super::kernel::Kernel::Attaching
             );
+            if matches!(kernel, super::super::kernel::Kernel::Unattached) {
+                binding.target = None;
+            }
             binding.kernel = kernel;
             binding.enter(activity);
             binding.epoch = binding.epoch.saturating_add(1);
+        }
+    }
+    /// Hands an attach's hold on its explicit mount point to its binding,
+    /// before any kernel effect, so the hold lasts until it is detached.
+    pub(crate) fn hold_target(
+        &self,
+        token: WorkspaceToken,
+        reserved: Option<super::super::kernel::Reserved>,
+    ) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(binding) = bound_mut(&mut entries, token) {
+            binding.target = reserved;
         }
     }
     /// After a Commit's answer, hands the overlay reclamation its releases

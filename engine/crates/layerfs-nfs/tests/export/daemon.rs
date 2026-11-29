@@ -442,3 +442,132 @@ fn an_explicit_target_is_adopted_and_kept() {
     }
     drop(fs::remove_file(&log));
 }
+
+/// One explicit mount target is held by one Workspace at a time, from its
+/// check to its detach: a second attach to it (by any spelling) is refused
+/// `Invalid` at `attach:target` before any helper runs, whether it comes
+/// after the first or races it; once the first is unmounted it is free.
+/// (The recording helper mounts nothing, so only the hold can refuse.)
+#[test]
+fn an_explicit_target_is_held_by_one_workspace() {
+    let source = temp("held-src");
+    let work = temp("held-work");
+    let mounts = temp("held-mounts");
+    let places = temp("held-places");
+    let log = temp("held-helpers.log");
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("README.md"), b"base readme\n").unwrap();
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir_all(places.join("one")).unwrap();
+    fs::create_dir_all(places.join("race")).unwrap();
+    let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    let mounter = Mounter {
+        mount: recording("mount", &log, None),
+        unmount: recording("unmount", &log, None),
+        force: recording("force", &log, None),
+        flush: Some(recording("flush", &log, None)),
+    };
+    let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
+    config.spill_root = work.join("appledouble");
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let attach_at = |token: WorkspaceToken, target: &Path| {
+        service.execute_control(&Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+            target: Some(target.display().to_string()),
+        })
+    };
+    let held = |outcome: Result<_, Failure>, what: &str| match outcome {
+        Err(Failure::Kernel(kernel)) => {
+            assert_eq!(
+                (kernel.code, kernel.phase),
+                (ControlCode::Invalid, "attach:target"),
+                "{what}"
+            );
+            assert!(
+                kernel.detail.contains("held by another"),
+                "{what}: {kernel:?}"
+            );
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    // Sequential: the second attach, by the same and by another spelling.
+    let (first, second) = (
+        bind(&service, 81, rig.branch),
+        bind(&service, 82, rig.branch),
+    );
+    assert!(matches!(
+        attach_at(first, &places.join("one")).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    let mounted = fs::read_to_string(&log).unwrap().lines().count();
+    held(attach_at(second, &places.join("one")), "same spelling");
+    held(
+        attach_at(second, &places.join("race/../one")),
+        "another spelling",
+    );
+    assert_eq!(phase(&service, second), MountPhase::Unattached);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), mounted);
+    assert!(matches!(
+        unmount(&service, first, true).unwrap(),
+        Reply::Unmounted(_)
+    ));
+    // Released at the detach: the other Workspace takes it now.
+    assert!(matches!(
+        attach_at(second, &places.join("one")).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    assert!(matches!(
+        unmount(&service, second, true).unwrap(),
+        Reply::Unmounted(_)
+    ));
+    // Concurrent: two attaches race for one target; exactly one holds it.
+    let tokens = [
+        bind(&service, 83, rig.branch),
+        bind(&service, 84, rig.branch),
+    ];
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let racers: Vec<_> = (tokens.iter())
+            .map(|&token| {
+                let (barrier, attach_at, places) = (&barrier, &attach_at, &places);
+                scope.spawn(move || {
+                    barrier.wait();
+                    attach_at(token, &places.join("race"))
+                })
+            })
+            .collect();
+        racers
+            .into_iter()
+            .map(|racer| racer.join().unwrap())
+            .collect()
+    });
+    let won: Vec<_> = (tokens.iter().zip(outcomes))
+        .filter_map(|(&token, outcome)| match outcome {
+            Ok(success) => {
+                assert!(matches!(success.reply, Reply::Ready(_)));
+                Some(token)
+            }
+            refused => {
+                held(refused, "race");
+                None
+            }
+        })
+        .collect();
+    assert_eq!(won.len(), 1, "exactly one attach holds the target");
+    assert!(matches!(
+        unmount(&service, won[0], true).unwrap(),
+        Reply::Unmounted(_)
+    ));
+    drop(service);
+    drop(rig);
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+}

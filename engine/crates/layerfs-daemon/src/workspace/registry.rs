@@ -36,6 +36,9 @@ pub(crate) struct Binding {
     /// A kernel connection or export ever served this binding: until then
     /// its overlay holds only what its bind wrote.
     pub attached: bool,
+    /// The explicit mount point its attach holds, released when its kernel
+    /// is known detached (Unattached) or the binding goes.
+    pub target: Option<super::kernel::Reserved>,
 }
 impl Binding {
     /// Enters `activity` at its first phase; its start time moves only when
@@ -82,6 +85,8 @@ pub struct Service {
     /// Set once, under the registry lock, by [`Service::close_if_idle`]:
     /// every later bind is refused before any Store effect.
     pub(super) ending: AtomicBool,
+    /// Explicit mount points held by this daemon's Workspaces.
+    pub(super) targets: super::kernel::Targets,
 }
 /// A count of registry admissions and departures that a waiter can sleep on.
 /// It is moved after the registry changed, so a waiter that read the count
@@ -136,6 +141,7 @@ impl Service {
             released: Mutex::new(None),
             changes: Changes::default(),
             ending: AtomicBool::new(false),
+            targets: super::kernel::Targets::default(),
         }
     }
     /// Binds control and NFS serving (the native route's mount entry) to the

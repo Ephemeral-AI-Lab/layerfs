@@ -57,3 +57,127 @@ fn an_explicit_target_is_adopted_served_and_kept() {
     drop(h);
     f.cleanup();
 }
+
+/// Kernel mounts at `point` in this process's mount table.
+fn stacked(point: &std::path::Path) -> usize {
+    let point = point.to_str().unwrap();
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter(|line| line.split(' ').nth(4) == Some(point))
+        .count()
+}
+fn refused(outcome: Result<layerfs_daemon::workspace::Success, Failure>, why: &str) {
+    match outcome {
+        Err(Failure::Kernel(kernel)) => {
+            assert_eq!(
+                (kernel.code, kernel.phase),
+                (ControlCode::Invalid, "attach:target"),
+                "{why}"
+            );
+            assert!(kernel.detail.contains(why), "{kernel:?}");
+        }
+        other => panic!("{why}: {other:?}"),
+    }
+}
+
+/// One explicit target is held by one Workspace from its check to its
+/// detach: a second attach, after the first or racing it, is refused
+/// `Invalid` at `attach:target` with nothing stacked; the unmount frees it.
+#[test]
+fn an_explicit_target_is_held_by_one_workspace() {
+    let (f, h) = harness("explicit-held");
+    let places = f.directory.join("places");
+    for name in ["one", "race"] {
+        fs::create_dir_all(places.join(name)).unwrap();
+    }
+    let point = fs::canonicalize(places.join("one")).unwrap();
+    let (first, second) = (h.bind(72), h.bind(73));
+    assert!(matches!(
+        h.try_attach_at(first, &point).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    refused(h.try_attach_at(second, &point), "held by another");
+    refused(
+        h.try_attach_at(second, &places.join("race/../one")),
+        "held by another",
+    );
+    assert_eq!(h.phase(second), MountPhase::Unattached);
+    assert_eq!(stacked(&point), 1);
+    h.try_unmount(first).unwrap();
+    assert_eq!(stacked(&point), 0);
+    assert!(matches!(
+        h.try_attach_at(second, &point).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    h.try_unmount(second).unwrap();
+    // Two attaches race for one target: exactly one mounts it.
+    let race = fs::canonicalize(places.join("race")).unwrap();
+    let tokens = [h.bind(74), h.bind(75)];
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let racers: Vec<_> = (tokens.iter())
+            .map(|&token| {
+                let (barrier, h, race) = (&barrier, &h, &race);
+                scope.spawn(move || {
+                    barrier.wait();
+                    h.try_attach_at(token, race)
+                })
+            })
+            .collect();
+        racers
+            .into_iter()
+            .map(|racer| racer.join().unwrap())
+            .collect()
+    });
+    let mut won = Vec::new();
+    for (token, outcome) in tokens.into_iter().zip(outcomes) {
+        match outcome {
+            Ok(success) => {
+                assert!(matches!(success.reply, Reply::Ready(_)));
+                won.push(token);
+            }
+            other => refused(other, "held by another"),
+        }
+    }
+    assert_eq!(won.len(), 1, "exactly one attach holds the target");
+    assert_eq!(stacked(&race), 1);
+    h.try_unmount(won[0]).unwrap();
+    assert_eq!(stacked(&race), 0);
+    drop(h);
+    f.cleanup();
+}
+
+/// A target that is already a mount point (a tmpfs here) and a symbolic
+/// link to an empty directory are refused `Invalid` at `attach:target`
+/// before any mount.
+#[test]
+fn a_mount_point_or_a_symbolic_link_target_is_refused() {
+    let (f, h) = harness("explicit-refused");
+    let places = f.directory.join("places");
+    let (busy, empty) = (places.join("busy"), places.join("empty"));
+    fs::create_dir_all(&busy).unwrap();
+    fs::create_dir_all(&empty).unwrap();
+    std::os::unix::fs::symlink(&empty, places.join("link")).unwrap();
+    let tmpfs = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "layerfs-test", busy.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(tmpfs.success(), "{tmpfs:?}");
+    let busy = fs::canonicalize(&busy).unwrap();
+    let token = h.bind(76);
+    refused(h.try_attach_at(token, &busy), "already a mount point");
+    assert_eq!(stacked(&busy), 1);
+    refused(
+        h.try_attach_at(token, &places.join("link")),
+        "not a directory",
+    );
+    assert_eq!(h.phase(token), MountPhase::Unattached);
+    let umount = std::process::Command::new("umount")
+        .arg(&busy)
+        .status()
+        .unwrap();
+    assert!(umount.success(), "{umount:?}");
+    drop(h);
+    f.cleanup();
+}

@@ -120,8 +120,10 @@ impl Service {
         workspace: &Arc<BoundWorkspace>,
         writeback: bool,
     ) -> Result<Attached, Stop> {
-        let point = MountPoint::select(&serving.config.mounts, token, name, target)
-            .map_err(Stop::Unattached)?;
+        let point =
+            MountPoint::select(&serving.config.mounts, &self.targets, (token, name, target))
+                .map_err(Stop::Unattached)?;
+        self.hold_target(token, point.reserved);
         let Some(text) = point
             .path
             .to_str()

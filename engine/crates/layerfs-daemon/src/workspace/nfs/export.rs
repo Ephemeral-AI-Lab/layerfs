@@ -389,9 +389,10 @@ impl Service {
         workspace: &Arc<BoundWorkspace>,
     ) -> Result<Exported, Stop> {
         let config = &serving.config;
-        let point =
-            MountPoint::select(&config.mounts, token, name, target).map_err(Stop::Unattached)?;
+        let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
+            .map_err(Stop::Unattached)?;
         let (directory, adopted) = (point.path, point.adopted);
+        self.hold_target(token, point.reserved);
         // An adopted point is neither created nor removed here.
         let remove = |directory: &std::path::Path| {
             if !adopted {
@@ -765,6 +766,7 @@ impl Service {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
                 binding.kernel = Kernel::Unattached;
+                binding.target = None;
             }
         }
         self.released
