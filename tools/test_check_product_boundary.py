@@ -186,6 +186,24 @@ class ProductBoundaryTests(unittest.TestCase):
         clean = violations(Path("control/crates/layerfs-inspect/src/store/open.rs"), reaper)
         self.assertFalse(any("#535 D11" in message for _, message in clean))
 
+    def test_d11_amendment_admits_only_the_host_daemon_idle_exit(self):
+        marker = 'pub const IDLE_EXIT: &str = "LAYERFS_DAEMON_IDLE_EXIT";'
+        for relative in (
+            "engine/crates/layerfs-daemon/src/application/startup/idle.rs",
+            "engine/crates/layerfs-protocol/src/provision/daemon_setup.rs",
+        ):
+            clean = violations(Path(relative), marker)
+            self.assertFalse(any("#535 D11" in message for _, message in clean), relative)
+        # anywhere else the marker and an idle.rs are still refused
+        for relative in (
+            "engine/crates/layerfs-daemon/src/application/connection/slots.rs",
+            "control/crates/layerfs-sandbox/src/lifecycle/serve.rs",
+        ):
+            findings = violations(Path(relative), marker)
+            self.assertTrue(any("#535 D11" in message for _, message in findings), relative)
+        findings = violations(Path("engine/crates/layerfs-daemon/src/application/idle.rs"), "pub use std::io::Read;")
+        self.assertTrue(any("#535 D11" in message for _, message in findings))
+
     def test_retired_packages_cannot_return(self):
         self.assertEqual(
             RETIRED_PACKAGES,

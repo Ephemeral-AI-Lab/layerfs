@@ -443,7 +443,15 @@ def fuser_source_violations(manifests, lock, config):
 # idle stop, Sandbox daemon idle close or on-demand machine start returns;
 # `machine.start` and `machine.stop` are the only lifecycle entry points.
 # The Store connection reaper (store/open.rs) is not lifecycle and stays.
+# Amended by the owner on 2026-11-30 (host mode, proposal H-5): a host-mode
+# daemon may end itself after an idle grace period. Only its own idle exit
+# (the daemon's idle.rs) and the setup file that carries the marker are
+# exempt; machines, workers and Sandbox daemons stay manual.
 LIFECYCLE = "retired by #535 D11: machine lifecycle is manual (no idle stop, idle close or on-demand start)"
+HOST_IDLE_EXIT = (
+    "engine/crates/layerfs-daemon/src/application/startup/idle.rs",
+    "engine/crates/layerfs-protocol/src/provision/daemon_setup.rs",
+)
 LIFECYCLE_NAMES = re.compile(
     r"\b(?:serve_until_idle|stop_if_idle|watch_idle|idle_exit_s|IDLE_EXIT_S|guest_stop|"
     r"power_off|start_after|OnDemand)\b|LAYERFS_WORKER_POWEROFF|LAYERFS_DAEMON_IDLE_EXIT"
@@ -451,7 +459,10 @@ LIFECYCLE_NAMES = re.compile(
 
 
 def lifecycle_violations(path, source):
-    """Refuse an idle.rs or an idle-stop/on-demand-start name in product source."""
+    """Refuse an idle.rs or an idle-stop/on-demand-start name in product source,
+    except the host-mode daemon's own idle exit (D11 amendment, H-5)."""
+    if any(path.as_posix().endswith(allowed) for allowed in HOST_IDLE_EXIT):
+        return []
     if path.name == "idle.rs":
         return [(1, LIFECYCLE)]
     return [(source.count("\n", 0, match.start()) + 1, LIFECYCLE) for match in LIFECYCLE_NAMES.finditer(source)]

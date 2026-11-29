@@ -198,6 +198,14 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   sqlite Store returns or a Sandbox on it closes, its write-ahead log is
   checkpointed into the file and truncated (#86), unless another process
   was still writing or reading it then.
+- One exception (owner, 2026-11-30, amending D11 for host mode): a
+  host-mode daemon may end itself after an idle grace period. Its setup's
+  `idle_exit { after_ms, guard }` makes it wait that long with no bound
+  Workspace, take the environment's guard lock without waiting, close its
+  Store, log `LAYERFS_DAEMON_IDLE_EXIT` and exit 0. Without `idle_exit` a
+  daemon never ends by itself. Machines, workers and Sandbox daemons stay
+  manual; `tools/check_product_boundary.py` admits only the daemon's own
+  idle exit.
 - A call that needs the worker of a machine whose record has no `vm_name`
   is refused before anything is dialled, with the chain of removes of what
   is on it (the machine's own last) as its fix: a machine call `Failed`, a
