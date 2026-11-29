@@ -621,6 +621,13 @@ fn dry_runs_record_nothing_and_an_address_change_checks_attached_machines() {
     assert_eq!(record(), record_before, "a dry run attached");
     assert_eq!(seen(), seen_before, "a dry run recorded a reach");
     ok(&home, "store.attach", &on_native[..2]);
+    // Everything below needs a second machine that cannot be reached. Only a
+    // macOS host can describe one: elsewhere lima is refused before any check.
+    if !cfg!(target_os = "macos") {
+        eprintln!("NOT_RUN: a stopped lima machine needs a macOS host");
+        std::fs::remove_dir_all(&home).unwrap();
+        return;
+    }
     // a stopped lima machine, attached as `store.attach` records it
     home::write_record(
         &paths::machine_record(&home, "dev"),
