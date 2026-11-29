@@ -63,8 +63,37 @@ fn threads() -> Option<usize> {
     Some(std::fs::read_dir("/proc/self/task").ok()?.count())
 }
 
+/// Set in the child process that counts.
+const ALONE: &str = "LFS_STUCK_READS_ALONE";
+
+/// The descriptors and threads it counts are the whole process's, and this
+/// binary's other tests open and close their own beside it, so the count runs
+/// in a process of its own: this binary running this one test.
 #[test]
 fn two_stuck_reads_hold_two_helpers_and_nothing_else() {
+    if std::env::var_os(ALONE).is_some() {
+        return two_stuck_reads();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "inspect::two_stuck_reads_hold_two_helpers_and_nothing_else",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    print!("{said}");
+    eprint!("{errors}");
+    assert!(
+        child.status.success() && said.contains("1 passed"),
+        "{said}{errors}"
+    );
+}
+
+fn two_stuck_reads() {
     let _turn = serial();
     let (placed, faults) = with("inspect-stuck");
     let home = placed.home.clone();
