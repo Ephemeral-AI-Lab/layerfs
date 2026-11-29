@@ -33,6 +33,9 @@ pub enum OwnerError {
     Overlay(OverlayError),
     Stopped,
     Retained(Arc<OwnerError>),
+    /// The retained maintenance failure, refusing a capture whose fold-back
+    /// can no longer run.
+    MaintenanceStopped(Arc<OverlayError>),
     Attempted(Box<WorkspaceCallFailure>),
     AdmissionFull,
     InvalidAdmission,
@@ -102,6 +105,7 @@ impl std::error::Error for OwnerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Retained(error) => Some(error.as_ref()),
+            Self::MaintenanceStopped(cause) => Some(cause.as_ref()),
             Self::Attempted(error) => Some(error.cause.as_ref()),
             Self::Io(error) => Some(error),
             Self::Deletion { cause, .. } => Some(cause),
@@ -399,15 +403,23 @@ impl OwnerClient {
             checks.payload.accumulate(work.payload);
             checks.lock_wait_ns = checks.lock_wait_ns.saturating_add(work.lock_wait_ns);
             checks.hold_ns = checks.hold_ns.saturating_add(work.hold_ns);
-            let frontier = match observed_ready {
-                Ok(frontier) => frontier.is_err_and(|frontier| frontier),
-                Err(cause) => {
-                    state.front(ready, &mut fronted, false);
-                    drop(state);
-                    shared.changed.notify_all();
-                    return Err(refuse(OwnerError::Overlay(cause), action));
-                }
+            let frontier = matches!(observed_ready, Ok(Err(true)));
+            let refused = match observed_ready {
+                // A capture behind a fold-back: only a step ends that wait,
+                // and no step runs after a failed one.
+                Ok(Err(false)) => state
+                    .maintenance_error
+                    .clone()
+                    .map(OwnerError::MaintenanceStopped),
+                Ok(_) => None,
+                Err(cause) => Some(OwnerError::Overlay(cause)),
             };
+            if let Some(cause) = refused {
+                state.front(ready, &mut fronted, false);
+                drop(state);
+                shared.changed.notify_all();
+                return Err(refuse(cause, action));
+            }
             if state.front(ready, &mut fronted, frontier) {
                 shared.changed.notify_all();
             }

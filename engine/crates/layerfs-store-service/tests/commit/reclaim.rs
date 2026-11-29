@@ -6,15 +6,18 @@
 //! queued with the file. No call pays for that queue: the thread drains it,
 //! and a mutation helps only once the thread has fallen far behind.
 //! Counted from the owner's maintenance totals; nothing is timed.
+use crate::live;
 use crate::support;
 
 use layerfs_content::filesystem::PathName;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store_service::store::{BindRequest, BoundWorkspace, CommitOptions};
-use layerfs_store_service::{OwnerWork, ServiceClass};
+use layerfs_store_service::store::{
+    BindRequest, BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitPhase,
+};
+use layerfs_store_service::{OwnerError, OwnerWork, ServiceClass};
 use layerfs_vfs::{Operation, Outcome, Position, Time, ViewStat};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const WRITE: usize = 128 * 1024;
@@ -659,5 +662,148 @@ fn closing_and_stopping_while_the_reclaim_thread_drains_is_clean() {
         .is_none());
     // The rest are retired by the owner's stop, which joins the thread.
     drop(held);
+    fixture.cleanup();
+}
+
+/// Starts a Commit whose capture is the thing under test; its constructor is
+/// never reached.
+fn commit_elsewhere(
+    workspace: &Arc<BoundWorkspace>,
+) -> mpsc::Receiver<Result<(), Box<CommitFailure>>> {
+    let (done, answered) = mpsc::channel();
+    let workspace = workspace.clone();
+    std::thread::spawn(move || {
+        let committed = workspace.commit(|_, _, _| Err(CommitError::Context("constructed")));
+        let _ = done.send(committed.map(drop));
+    });
+    answered
+}
+
+/// The answer of [`commit_elsewhere`], within a bound. A Commit still waiting
+/// is released by closing the Workspace, so its thread ends either way.
+fn answer(
+    workspace: &BoundWorkspace,
+    answered: &mpsc::Receiver<Result<(), Box<CommitFailure>>>,
+) -> Box<CommitFailure> {
+    match answered.recv_timeout(Duration::from_secs(20)) {
+        Ok(committed) => committed.expect_err("the Commit cannot capture"),
+        Err(_) => {
+            workspace.close().unwrap();
+            let released = answered.recv_timeout(Duration::from_secs(20));
+            panic!("the Commit waits for a fold no step will run; after close: {released:?}");
+        }
+    }
+}
+
+/// A full overlay stops the fold-back of a failed Commit, and no maintenance
+/// step runs after that. A capture waiting for the fold, and every later one,
+/// ends with the retained cause; the fold stays unfinished, the view stays,
+/// and close still ends the Workspace.
+#[test]
+fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = support::Fixture::with_quota("commit-fold-full", 600, |source| {
+        std::fs::write(source.join("keep.txt"), b"kept").unwrap();
+        1
+    });
+    fixture.fork("lane");
+    let workspace = Arc::new(bound(&fixture, 89));
+    let route = workspace.route();
+    mutate(&workspace, 9500, |root, apply| {
+        for index in 0..200 {
+            create(apply, root, &format!("captured-{index:03}"));
+        }
+    });
+    let hold = fixture.owner.client().hold_maintenance(route).unwrap();
+    // A definite failure: the overlay fills while the capture is built, and
+    // the capture is left to fold back.
+    let failure = workspace
+        .commit(|_, _, _| {
+            // Content until a write is refused, then names until one is.
+            let mut made = 0;
+            for size in [64 << 10, 4 << 10] {
+                let bytes = vec![1u8; size];
+                let mut refused = Ok(());
+                while refused.is_ok() {
+                    refused = live::try_change(
+                        &workspace,
+                        support::Change::Create(&format!("/filler-{made}"), &bytes),
+                    );
+                    made += 1;
+                    assert!(made < 4_000, "the quota fills the overlay");
+                }
+            }
+            let mut refused = Ok(());
+            while refused.is_ok() {
+                refused = live::try_change(
+                    &workspace,
+                    support::Change::Mkdir(&format!("/filled-{made}")),
+                );
+                made += 1;
+                assert!(made < 8_000, "the quota fills the overlay");
+            }
+            Err(CommitError::Context("injected construction failure"))
+        })
+        .expect_err("the constructor failed");
+    assert!(failure.locally_settled, "{failure:?}");
+    // A capture waits while the fold can still run.
+    let waiting = commit_elsewhere(&workspace);
+    assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(fixture
+        .owner
+        .client()
+        .maintenance_failure()
+        .unwrap()
+        .is_none());
+    drop(hold);
+    until("the fold step fails", || {
+        fixture
+            .owner
+            .client()
+            .maintenance_failure()
+            .unwrap()
+            .is_some()
+    });
+    let stopped = fixture
+        .owner
+        .client()
+        .maintenance_failure()
+        .unwrap()
+        .unwrap();
+    assert!(stopped.is_no_space(), "{stopped:?}");
+    // The capture that was waiting, then one that arrives afterwards.
+    for answered in [waiting, commit_elsewhere(&workspace)] {
+        let refused = answer(&workspace, &answered);
+        assert_eq!(refused.phase, CommitPhase::Capture);
+        assert!(refused.capture.is_none(), "{refused:?}");
+        assert!(refused.locally_settled, "{refused:?}");
+        let CommitError::Owner(OwnerError::Unattempted { cause, .. }) = &refused.error else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            matches!(cause.as_ref(), OwnerError::MaintenanceStopped(kept) if kept.is_no_space()),
+            "{cause:?}"
+        );
+    }
+    // The fold is still unfinished and the view still holds its changes.
+    let operation = workspace.operation().unwrap();
+    assert!(operation
+        .overlay()
+        .state(route)
+        .unwrap()
+        .consolidating
+        .is_some());
+    drop(operation);
+    assert!(live::live(&workspace, "/captured-000").is_ok());
+    // What an unmount that discards does: one close, then the retirement.
+    workspace.close().unwrap();
+    drop(workspace);
+    let namespace = route.namespace();
+    fixture.owner.client().retire_namespace(namespace).unwrap();
+    assert!(!fixture
+        .host
+        .directory
+        .join(format!("{namespace}.sqlite"))
+        .exists());
     fixture.cleanup();
 }
