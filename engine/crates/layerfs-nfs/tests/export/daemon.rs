@@ -300,19 +300,30 @@ fn workspace_control_over_the_nfs_route() {
 }
 
 /// A daemon that ended without unmounting leaves the companions' scratch
-/// directories behind. Its successor clears them before serving anything, and
-/// touches nothing else under the mount home.
+/// directories in its own directory. Its successor clears them before
+/// serving anything. The mount home may be shared with other daemons (D5):
+/// their mounts and folders there are never forced off or removed.
 #[test]
-fn startup_reclaim_clears_leftover_companion_spill_directories() {
+fn startup_reclaim_clears_only_its_own_spill_and_leaves_the_shared_home() {
     let mounts = temp("reclaim-mounts");
+    let own = temp("reclaim-own");
     let log = temp("reclaim-helpers.log");
-    drop(fs::remove_dir_all(&mounts));
+    let table = temp("reclaim-table");
+    for path in [&mounts, &own] {
+        drop(fs::remove_dir_all(path));
+    }
     drop(fs::remove_file(&log));
-    fs::create_dir_all(mounts.join(".appledouble/7")).unwrap();
-    fs::write(mounts.join(".appledouble/7/stale"), b"stale").unwrap();
+    fs::create_dir_all(own.join("appledouble/7")).unwrap();
+    fs::write(own.join("appledouble/7/stale"), b"stale").unwrap();
+    // Another daemon's live mount point and an empty folder of a mount it
+    // is attaching right now; the old sweep forced the first off and
+    // removed the second.
+    fs::create_dir_all(mounts.join("other")).unwrap();
+    fs::create_dir_all(mounts.join("attaching")).unwrap();
     fs::create_dir_all(mounts.join("kept")).unwrap();
     fs::write(mounts.join("kept/note"), b"keep").unwrap();
-    let export = ExportServing::start(ExportServingConfig::new(
+    fs::write(&table, format!("{}\n", mounts.join("other").display())).unwrap();
+    let mut config = ExportServingConfig::new(
         mounts.clone(),
         UID,
         GID,
@@ -322,15 +333,27 @@ fn startup_reclaim_clears_leftover_companion_spill_directories() {
             force: recording("force", &log, None),
             flush: None,
         },
-    ));
+    );
+    config.mount_table = Some(table.clone());
+    config.spill_root = own.join("appledouble");
+    let export = ExportServing::start(config);
     let lines = export.reclaim();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].starts_with("removed leftovers under "),
         "{lines:?}"
     );
-    assert!(!mounts.join(".appledouble").exists());
+    assert!(!own.join("appledouble").exists());
+    assert!(
+        !log.exists(),
+        "no helper ran: {:?}",
+        fs::read_to_string(&log)
+    );
+    assert!(mounts.join("other").is_dir());
+    assert!(mounts.join("attaching").is_dir());
     assert_eq!(fs::read(mounts.join("kept/note")).unwrap(), b"keep");
-    drop(fs::remove_dir_all(&mounts));
-    drop(fs::remove_file(&log));
+    for path in [&mounts, &own] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&table));
 }

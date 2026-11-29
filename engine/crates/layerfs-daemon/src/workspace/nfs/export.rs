@@ -172,11 +172,16 @@ pub struct ExportServingConfig {
     /// the host's mount table, so a test states which mounts exist without
     /// mounting anything.
     pub mount_table: Option<PathBuf>,
+    /// The AppleDouble companions' scratch root: one directory per mounted
+    /// namespace below it. The daemon sets its own directory's
+    /// `appledouble` (D5): several daemons may share one mount home, and
+    /// nothing of one daemon lives in it. [`Self::new`] keeps
+    /// `<mounts>/.appledouble` for tests and examples that own their home.
+    pub spill_root: PathBuf,
 }
 impl ExportServingConfig {
     pub fn new(mounts: PathBuf, command_uid: u32, command_gid: u32, mounter: Mounter) -> Self {
         Self {
-            mounts,
             command_uid,
             command_gid,
             listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -186,6 +191,8 @@ impl ExportServingConfig {
             helper_wait: HELPER_WAIT,
             reap_wait: REAP_WAIT,
             mount_table: None,
+            spill_root: mounts.join(".appledouble"),
+            mounts,
         }
     }
 }
@@ -228,52 +235,23 @@ impl ExportServing {
     fn companion_spill_dir(&self, token: WorkspaceToken) -> PathBuf {
         self.spill_root().join(token.namespace.to_string())
     }
-    /// Every companion's scratch directory lives below this one, outside the
-    /// mount home's mounts.
-    fn spill_root(&self) -> PathBuf {
-        self.config.mounts.join(".appledouble")
+    /// Every companion's scratch directory lives below this one, in the
+    /// daemon's own directory, outside every mount home.
+    fn spill_root(&self) -> &std::path::Path {
+        &self.config.spill_root
     }
-    /// At startup, before any Attach: every mount the host still has at or
-    /// under the mount home is one a daemon that ended without unmounting
-    /// left (its export is gone, so the client would hang on it). Each is
-    /// forced off once with the force helper; one line per mount says what
-    /// happened. Nothing is retried. The companions' scratch directories of
-    /// that daemon belong to exports that are gone too, so they go as well;
-    /// nothing else under the mount home is touched.
+    /// At startup, before any Attach: the companions' scratch directories an
+    /// earlier daemon of this directory left belong to exports that are gone,
+    /// so they go; one line says so. Nothing under the mount home is touched
+    /// (D5): another daemon may share it and serve mounts there. The client
+    /// mounts and folders a daemon that ended left are cleared by its
+    /// launcher, which recorded them.
     pub fn reclaim(&self) -> Vec<String> {
-        let mut lines = Vec::new();
         let spill = self.spill_root();
-        if std::fs::remove_dir_all(&spill).is_ok() {
-            lines.push(format!("removed leftovers under {}", spill.display()));
+        match std::fs::remove_dir_all(spill) {
+            Ok(()) => vec![format!("removed leftovers under {}", spill.display())],
+            Err(_) => Vec::new(),
         }
-        let points = match mounted_under(&self.config.mounts, self.config.mount_table.as_deref()) {
-            Ok(points) => points,
-            Err(error) => {
-                lines.push(format!("mount table unreadable: {error}"));
-                return lines;
-            }
-        };
-        lines.extend((points.into_iter()).map(|point| {
-            let text = point.display().to_string();
-            match self.helpers.run(&self.config.mounter.force, 0, &text) {
-                Ran::Done => format!("forced off {text}"),
-                Ran::Busy(detail) | Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
-                    format!("left {text}: {detail}")
-                }
-            }
-        }));
-        // a mount home that outlives its daemon (#846: the home's
-        // `sandbox/<name>/workspaces`) keeps the empty folders a forced
-        // unmount leaves; each goes once (`rmdir` never enters a mount), so
-        // a named mount finds its point free
-        if let Ok(entries) = std::fs::read_dir(&self.config.mounts) {
-            for path in entries.flatten().map(|entry| entry.path()) {
-                if std::fs::remove_dir(&path).is_ok() {
-                    lines.push(format!("removed empty {}", path.display()));
-                }
-            }
-        }
-        lines
     }
 }
 /// The maintained counters of a serving export.

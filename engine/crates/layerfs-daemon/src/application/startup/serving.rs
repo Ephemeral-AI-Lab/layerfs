@@ -14,6 +14,8 @@ pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
 pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
 pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";
 pub const NFS_FLUSH: &str = "LAYERFS_NFS_FLUSH";
+/// The NFS companions' scratch folder in the daemon's own directory.
+pub const SPILL: &str = "appledouble";
 
 /// Whether this daemon serves its mounts over NFS. The setup chooses the
 /// route; macOS has no other route: there `check_route` accepts only NFS.
@@ -65,14 +67,22 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
         mounter.force = force;
     }
     mounter.flush = helper(NFS_FLUSH);
-    let serving = ExportServing::start(ExportServingConfig::new(
+    let mut config = ExportServingConfig::new(
         mounts.to_owned(),
         setup.command_uid,
         setup.command_gid,
         mounter,
-    ));
-    // A daemon of this mount home that ended without unmounting left its
-    // client mounts; they are forced off before this one serves.
+    );
+    // The companions' scratch lives in the daemon's own directory, which
+    // holds the Overlay's, beside `fusectl` on the FUSE route (D5): the
+    // mount home may be shared with other daemons.
+    let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
+    config.spill_root = own
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Overlay parent"))?
+        .join(SPILL);
+    let serving = ExportServing::start(config);
+    // Only this daemon's own leftovers go; another daemon's mounts under a
+    // shared mount home are never touched.
     for line in serving.reclaim() {
         eprintln!("LAYERFS_NFS_RECLAIM {line}");
     }
