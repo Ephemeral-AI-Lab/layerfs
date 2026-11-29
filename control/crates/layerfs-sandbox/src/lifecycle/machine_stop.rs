@@ -90,7 +90,7 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
                     // Nothing ever ran: nothing is stopped or recorded.
                     Native::NeverStarted => continue,
                     Native::Stopped => {}
-                    Native::Stop(mut runtime) => {
+                    Native::Stop(environment, daemons) => {
                         // its running commands are each marked and cancelled
                         // first (D-10), as a forced close does, so they answer
                         // `cancelled`, not the exit of the runtime's kill
@@ -100,9 +100,18 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
                             continue;
                         }
                         native_attempt = Some(sandbox);
-                        runtime
-                            .stop(0)
-                            .map_err(crate::route::daemon::refusal::wire)?;
+                        // records layout 4: each Store's daemon, then the
+                        // environment
+                        for mut daemon in daemons {
+                            daemon
+                                .stop(0)
+                                .map_err(crate::route::daemon::refusal::wire)?;
+                        }
+                        if let Some(mut environment) = environment {
+                            environment
+                                .stop(0)
+                                .map_err(crate::route::daemon::refusal::wire)?;
+                        }
                     }
                 }
                 mark(home, sandbox, true)?;
@@ -240,8 +249,10 @@ fn mark(home: &Path, sandbox: &SandboxRecord, stopped: bool) -> Result<()> {
 /// (`native`), whose Sandboxes run on the host's own OS: only this home's
 /// recorded runtime processes stop.
 enum Native {
-    /// Its recorded runtime, reopened for the stop; nothing sent yet.
-    Stop(Box<crate::Sandbox>),
+    /// Its recorded environment (when still running) and Store daemons
+    /// (records layout 4: those still running), each reopened by its exact
+    /// recorded identity for the stop; nothing sent yet.
+    Stop(Option<Box<crate::Sandbox>>, Vec<crate::Daemon>),
     /// Its runtime is already stopped.
     Stopped,
     /// It never started (no id and no runtime record).
@@ -268,12 +279,23 @@ fn native_runtime(home: &Path, sandbox: &SandboxRecord) -> Result<Native> {
         sandbox.free()?;
         return Ok(Native::NeverStarted);
     };
-    Ok(
-        match reopen::recorded(&host, sandbox.name(), &daemon)?.for_stop()? {
-            Some(runtime) => Native::Stop(runtime),
-            None => Native::Stopped,
-        },
-    )
+    let environment = reopen::recorded(&host, sandbox.name(), &daemon)?.for_stop()?;
+    // each daemon's identity is checked before anything is signalled: one
+    // whose recorded process is another refuses this Sandbox's stop
+    let directory = sandbox.dir(home);
+    let mut daemons = Vec::new();
+    for store in discovery::daemon_stores(&directory)? {
+        let Some(recorded) = discovery::daemon_record(&directory, &store)? else {
+            continue;
+        };
+        if let Some(live) = reopen::recorded_daemon(&host, sandbox.name(), &recorded)?.for_stop()? {
+            daemons.push(live);
+        }
+    }
+    Ok(match (environment, daemons.is_empty()) {
+        (None, true) => Native::Stopped,
+        (environment, _) => Native::Stop(environment, daemons),
+    })
 }
 
 /// Cancels each running command of native Sandbox `sandbox` before its

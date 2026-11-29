@@ -432,6 +432,33 @@ impl Daemon {
         }
     }
 
+    /// Reopens recorded daemon `record` for an explicit crash stop only (no
+    /// endpoint): on macOS a daemon already gone is admitted (its stop is
+    /// then the stopped state), and a pid that now names another process is
+    /// refused before anything is signalled; on Linux it is
+    /// [`Self::reopen`].
+    pub fn reopen_for_stop(
+        directory: PathBuf,
+        id: ContainerId,
+        record: &LocalRecord,
+    ) -> Result<Self, Box<WireFailure>> {
+        #[cfg(target_os = "macos")]
+        {
+            let process = layerfs_os::process::LocalProcess {
+                pid: record.pid,
+                start: record.start_time,
+                boot: record.boot,
+            };
+            let labels = record.labels.clone();
+            process::Sandbox::reopen_for_stop(directory, id, process, record.port, labels)
+                .map(Self::Process)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::reopen(directory, id, record)
+        }
+    }
+
     /// Recorded daemon `record` found gone: only its one Delete is admitted.
     pub fn stopped(directory: PathBuf, id: ContainerId, record: &LocalRecord) -> Self {
         #[cfg(target_os = "macos")]

@@ -490,10 +490,12 @@ impl RecordedDaemon {
     pub fn stopped(self) -> crate::Daemon {
         crate::Daemon::stopped(self.directory, self.id, &self.record)
     }
-    /// The daemon reopened for a stop: `None` when it is already gone.
+    /// The daemon reopened for a stop that has not started: nothing is
+    /// signalled here, and a recorded pid that now names another process
+    /// is refused. `None` when it is already gone.
     pub fn for_stop(self) -> Result<Option<crate::Daemon>> {
         let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
-        match crate::Daemon::reopen(directory, id, &record) {
+        match crate::Daemon::reopen_for_stop(directory, id, &record) {
             Ok(daemon) => Ok(Some(daemon)),
             Err(error) if error.container_stopped() => Ok(None),
             Err(error) => Err(crate::route::daemon::refusal::wire(error)),
