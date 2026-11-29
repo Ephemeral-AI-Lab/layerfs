@@ -116,6 +116,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
             token: token(),
             writeback: true,
             name: None,
+            target: None,
         }
     );
     assert_eq!(
@@ -124,6 +125,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
             token: token(),
             writeback: true,
             name: Some("feature-login".into()),
+            target: None,
         }
     );
 }

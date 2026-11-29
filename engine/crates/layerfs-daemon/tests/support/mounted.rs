@@ -154,6 +154,7 @@ impl Harness {
             token,
             writeback,
             name: None,
+            target: None,
         })
     }
     /// A new Workspace mounted with the kernel writeback cache; Ready on return.

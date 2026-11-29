@@ -1,7 +1,7 @@
 //! One kernel Attach: engine mount owner, the mount's request owner, then a serving session.
 use super::{
     super::{
-        kernel::Kernel,
+        kernel::{Kernel, MountPoint},
         receipts::KernelFailure,
         registry::{attachable, bound_mut},
         Failure, Service, Success,
@@ -33,12 +33,14 @@ impl Service {
     /// Ready is acknowledged only after the kernel mount exists, the handshake
     /// completed, every receive loop entered and the registry records it.
     /// `name` names its mount home folder (#846); `None` keeps the
-    /// namespace number.
+    /// namespace number. `target` replaces the mount home's folder with an
+    /// adopted empty directory ([`MountPoint`]).
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
         name: Option<&str>,
         writeback: bool,
+        target: Option<&str>,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
         if let Some(export) = self.export.clone() {
@@ -49,7 +51,7 @@ impl Service {
                 );
             }
             return crate::telemetry::phase(timing, "kernel.attach", || {
-                self.attach_export(&export, token, name)
+                self.attach_export(&export, token, (name, target))
             });
         }
         let Some(serving) = self.kernel.clone() else {
@@ -66,7 +68,7 @@ impl Service {
         };
         let workspace = self.admit_attach(token, writeback)?;
         match crate::telemetry::phase(timing, "kernel.attach", || {
-            self.attach_admitted(&serving, (token, name), &workspace, writeback)
+            self.attach_admitted(&serving, (token, name, target), &workspace, writeback)
         }) {
             Ok(attached) => {
                 let reply = Reply::Ready(Box::new(attached.ready.clone()));
@@ -114,13 +116,14 @@ impl Service {
     fn attach_admitted(
         &self,
         serving: &KernelServing,
-        (token, name): (WorkspaceToken, Option<&str>),
+        (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
         writeback: bool,
     ) -> Result<Attached, Stop> {
-        let directory = serving.directory(token, name);
-        super::super::kernel::named_point_free(&directory, name).map_err(Stop::Unattached)?;
-        let Some(text) = directory
+        let point = MountPoint::select(&serving.config.mounts, token, name, target)
+            .map_err(Stop::Unattached)?;
+        let Some(text) = point
+            .path
             .to_str()
             .filter(|text| text.len() <= MOUNT_DIRECTORY_LIMIT)
             .map(str::to_owned)
@@ -188,7 +191,8 @@ impl Service {
         let config = &serving.config;
         let attached = KernelSession::attach(
             SessionConfig {
-                directory,
+                directory: point.path,
+                adopted: point.adopted,
                 owner_uid: config.owner_uid,
                 owner_gid: config.owner_gid,
                 ready_wait: config.ready_wait,

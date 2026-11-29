@@ -19,6 +19,8 @@ pub(crate) struct Exported {
     pub mount: KernelMount,
     pub ready: ReadyMount,
     pub tracked: bool,
+    /// The mount point was adopted (an explicit target): never removed.
+    pub adopted: bool,
 }
 /// A terminal operation owns the export; status still observes it.
 pub(crate) struct ExportLeaving {

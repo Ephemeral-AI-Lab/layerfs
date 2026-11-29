@@ -34,6 +34,7 @@ fn a_refused_writeback_attach_releases_its_binding_and_overlay_file() {
             token,
             writeback: true,
             name: None,
+            target: None,
         })
         .unwrap();
     match &refused.reply {

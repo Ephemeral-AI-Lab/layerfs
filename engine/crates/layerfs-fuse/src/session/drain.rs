@@ -78,7 +78,7 @@ impl KernelSession {
             }
         }
         if self.is_detached() && self.removed.is_none() {
-            self.removed = Some(fs::remove_dir(&self.directory));
+            self.removed = Some(self.remove_directory());
         }
         if let (Some(monitor), true) = (&self.monitor, self.owner.is_some()) {
             let mut loops = monitor.snapshot();
@@ -127,12 +127,20 @@ impl KernelSession {
             removed: self
                 .removed
                 .take()
-                .unwrap_or_else(|| fs::remove_dir(&self.directory)),
+                .unwrap_or_else(|| self.remove_directory()),
             directory: self.directory,
             outcome: self.outcome,
             work,
             failed_demands: self.fence.failed_demands(),
         }))
+    }
+    /// The one removal of a directory this session created; an adopted one
+    /// is kept.
+    fn remove_directory(&self) -> std::io::Result<()> {
+        if self.adopted {
+            return Ok(());
+        }
+        fs::remove_dir(&self.directory)
     }
     pub(super) fn stopped(self, stop: Stop) -> Box<Undrained> {
         let mut undrained = self.undrained(stop.stage, stop.panic);

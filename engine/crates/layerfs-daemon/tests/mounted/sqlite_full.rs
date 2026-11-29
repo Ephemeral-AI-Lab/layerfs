@@ -231,6 +231,7 @@ fn run(forced: bool, device: bool) {
     let mut session = KernelSession::attach(
         SessionConfig {
             directory: fixture.directory.join("mounted"),
+            adopted: false,
             owner_uid: 0,
             owner_gid: 0,
             ready_wait: Duration::from_secs(3),

@@ -14,7 +14,8 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    CommitControl, MountPhase, ReadyMount, Reply, Request, UnmountControl, WorkspaceToken,
+    CommitControl, ControlCode, MountPhase, ReadyMount, Reply, Request, UnmountControl,
+    WorkspaceToken,
 };
 use std::{
     fs,
@@ -356,4 +357,88 @@ fn startup_reclaim_clears_only_its_own_spill_and_leaves_the_shared_home() {
         drop(fs::remove_dir_all(path));
     }
     drop(fs::remove_file(&table));
+}
+
+/// An explicit mount target (host mode `--path`): a non-empty directory, a
+/// file and a symbolic link are refused `Invalid` at `attach:target` before
+/// any effect (no helper runs, the entry stays attachable); an empty
+/// directory is adopted under its canonical path, mounted on and kept at
+/// unmount, and the mount home gains no folder.
+#[test]
+fn an_explicit_target_is_adopted_and_kept() {
+    let source = temp("target-src");
+    let work = temp("target-work");
+    let mounts = temp("target-mounts");
+    let places = temp("target-places");
+    let log = temp("target-helpers.log");
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("README.md"), b"base readme\n").unwrap();
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir_all(places.join("full")).unwrap();
+    fs::write(places.join("full/note"), b"x").unwrap();
+    fs::write(places.join("file"), b"x").unwrap();
+    fs::create_dir_all(places.join("empty")).unwrap();
+    std::os::unix::fs::symlink(places.join("empty"), places.join("link")).unwrap();
+    let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    let mounter = Mounter {
+        mount: recording("mount", &log, None),
+        unmount: recording("unmount", &log, None),
+        force: recording("force", &log, None),
+        flush: Some(recording("flush", &log, None)),
+    };
+    let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
+    config.spill_root = work.join("appledouble");
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let token = bind(&service, 61, rig.branch);
+    let attach_at = |target: &Path| {
+        service.execute_control(&Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+            target: Some(target.display().to_string()),
+        })
+    };
+    for refused in ["full", "file", "link", "missing"] {
+        match attach_at(&places.join(refused)) {
+            Err(Failure::Kernel(kernel)) => {
+                assert_eq!(kernel.code, ControlCode::Invalid, "{refused}");
+                assert_eq!(kernel.phase, "attach:target", "{refused}");
+            }
+            other => panic!("{refused}: {other:?}"),
+        }
+        assert_eq!(phase(&service, token), MountPhase::Unattached, "{refused}");
+    }
+    assert!(!log.exists(), "no helper ran before the refusals");
+    let ready = match attach_at(&places.join("empty")).unwrap().reply {
+        Reply::Ready(ready) => *ready,
+        other => panic!("{other:?}"),
+    };
+    let canonical = fs::canonicalize(places.join("empty")).unwrap();
+    assert_eq!(Path::new(&ready.directory), canonical);
+    assert_eq!(fs::read_dir(&mounts).unwrap().count(), 0);
+    match unmount(&service, token, true).unwrap() {
+        Reply::Unmounted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(canonical.is_dir(), "an adopted target is kept");
+    let helpers = fs::read_to_string(&log).unwrap();
+    assert!(
+        helpers.contains(&format!(
+            "mount {} {}",
+            ready.receipt.mount_id,
+            canonical.display()
+        )),
+        "{helpers}"
+    );
+    assert!(helpers.contains("unmount "), "{helpers}");
+    drop(service);
+    drop(rig);
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
 }

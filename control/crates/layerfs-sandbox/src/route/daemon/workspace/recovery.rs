@@ -86,6 +86,7 @@ impl WorkspaceApi<'_> {
                 token,
                 writeback: true,
                 name,
+                target: None,
             },
             (false, Some(name)) => Request::AttachNamed { token, name },
             (false, None) => Request::Attach(token),

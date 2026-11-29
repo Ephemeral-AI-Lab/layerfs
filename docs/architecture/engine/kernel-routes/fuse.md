@@ -185,7 +185,7 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 
 | Function | Syscall | Rule |
 | --- | --- | --- |
-| `create_directory` | `mkdir` 0755 | An existing directory is never adopted |
+| `create_directory` | `mkdir` 0755 | An existing directory is never adopted by it. An explicit target (`SessionConfig::adopted`) skips it: the daemon checked that directory is empty, and the session never removes it |
 | `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
 | `detach` | `umount2(dir, 0)` | Exactly one plain attempt; no helper binary, no lazy unmount |

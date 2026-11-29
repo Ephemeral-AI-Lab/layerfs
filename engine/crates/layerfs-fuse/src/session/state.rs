@@ -31,7 +31,12 @@ pub const RECEIVE_LOOPS: usize = crate::RECEIVE_SLOTS;
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     /// A new directory created by this attach; an existing path is refused.
+    /// With `adopted`, an existing empty directory the caller checked, which
+    /// this attach neither creates nor removes.
     pub directory: PathBuf,
+    /// `directory` is an explicit mount point (host mode `--path`): it is
+    /// mounted on as it is and kept at every detach and failure.
+    pub adopted: bool,
     /// Daemon identity recorded as the mount owner, never the command identity.
     pub owner_uid: u32,
     pub owner_gid: u32,
@@ -54,6 +59,8 @@ pub struct SessionConfig {
 pub struct KernelSession {
     pub(super) mount: KernelMount,
     pub(super) directory: PathBuf,
+    /// An adopted directory, which no path of this session removes.
+    pub(super) adopted: bool,
     /// The one removal attempt after a known detach, including its original error.
     pub(super) removed: Option<io::Result<()>>,
     pub(super) queue: MountRequests,
@@ -340,7 +347,8 @@ pub struct Drained {
     pub outcome: Option<SessionOutcome>,
     pub work: MountWork,
     pub opcodes: OpcodeWork,
-    /// The one removal attempt of the now unmounted directory.
+    /// The one removal attempt of the now unmounted directory; `Ok` with
+    /// no attempt for an adopted directory, which is kept.
     pub removed: io::Result<()>,
     /// Present when forced teardown drained this connection.
     pub forced: Option<Forced>,

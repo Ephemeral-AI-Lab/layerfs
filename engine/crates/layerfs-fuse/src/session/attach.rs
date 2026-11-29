@@ -19,8 +19,10 @@ impl KernelSession {
         services: Arc<dyn MountServices>,
         identity: Identity,
     ) -> Result<Self, Box<AttachFailure>> {
+        // An adopted directory is neither created nor removed here.
+        let owned = !config.adopted;
         let unmounted = |phase, cause, directory: bool, queue: &MountRequests| {
-            let directory = directory
+            let directory = (directory && owned)
                 .then(|| fs::remove_dir(&config.directory).err())
                 .flatten();
             let lane = queue.stop_receive().and_then(|()| queue.finish()).err();
@@ -47,8 +49,10 @@ impl KernelSession {
                     ))
                 }
             };
-        if let Err(cause) = mount::create_directory(&config.directory) {
-            return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
+        if owned {
+            if let Err(cause) = mount::create_directory(&config.directory) {
+                return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
+            }
         }
         let device = match mount::open_device() {
             Ok(device) => device,
@@ -68,6 +72,7 @@ impl KernelSession {
         let mut session = Self {
             mount: queue.identity(),
             directory: config.directory.clone(),
+            adopted: config.adopted,
             removed: None,
             accounting: filesystem.accounting(),
             fence: queue.fence(),

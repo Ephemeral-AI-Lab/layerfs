@@ -35,7 +35,7 @@ pub use super::fuse::dispatcher::KernelServing;
 /// lands on one path; else its namespace's, which this daemon never
 /// reuses. Each is created exclusively by its attach: a folder an earlier
 /// mount of that name has not released yet refuses it.
-pub(crate) fn mount_directory(mounts: &Path, token: WorkspaceToken, name: Option<&str>) -> PathBuf {
+fn mount_directory(mounts: &Path, token: WorkspaceToken, name: Option<&str>) -> PathBuf {
     match name {
         Some(name) => mounts.join(name),
         None => mounts.join(token.namespace.to_string()),
@@ -46,7 +46,7 @@ pub(crate) fn mount_directory(mounts: &Path, token: WorkspaceToken, name: Option
 /// before any effect (#846): an earlier mount of that name has not been
 /// unmounted, or its folder not removed. Its exclusive create would refuse
 /// it too; this says why. A numbered point is new by construction.
-pub(crate) fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::Failure> {
+fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::Failure> {
     if name.is_none() || std::fs::symlink_metadata(directory).is_err() {
         return Ok(());
     }
@@ -62,6 +62,64 @@ pub(crate) fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(
             evidence: None,
         },
     )))
+}
+
+/// Where one Attach mounts. A point under the mount home is created by the
+/// attach and removed at its unmount; an adopted one (host mode `--path`)
+/// is an existing empty directory, mounted on as it is and always kept.
+#[derive(Clone, Debug)]
+pub(crate) struct MountPoint {
+    pub path: PathBuf,
+    pub adopted: bool,
+}
+impl MountPoint {
+    /// The mount home's folder of `name` (#846) or of the namespace, after
+    /// [`named_point_free`]; or the explicit `target`, after [`adopt`].
+    pub(crate) fn select(
+        mounts: &Path,
+        token: WorkspaceToken,
+        name: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Self, super::Failure> {
+        if let Some(target) = target {
+            return adopt(Path::new(target)).map(|path| Self {
+                path,
+                adopted: true,
+            });
+        }
+        let path = mount_directory(mounts, token, name);
+        named_point_free(&path, name)?;
+        Ok(Self {
+            path,
+            adopted: false,
+        })
+    }
+}
+/// An explicit mount point is refused `Invalid` before any kernel effect
+/// unless it is an existing directory (not a symbolic link) with no entry.
+/// The answer is its canonical path, the one the kernel's mount table names.
+pub(crate) fn adopt(target: &Path) -> Result<PathBuf, super::Failure> {
+    let refused = |detail: String| {
+        super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
+            code: layerfs_protocol::daemon::ControlCode::Invalid,
+            phase: "attach:target",
+            detail,
+            evidence: None,
+        }))
+    };
+    let shown = target.display();
+    match std::fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(refused(format!("mount target {shown} is not a directory"))),
+        Err(error) => return Err(refused(format!("mount target {shown}: {error}"))),
+    }
+    let empty = std::fs::read_dir(target)
+        .map(|mut entries| entries.next().is_none())
+        .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
+    if !empty {
+        return Err(refused(format!("mount target {shown} is not empty")));
+    }
+    std::fs::canonicalize(target).map_err(|error| refused(format!("mount target {shown}: {error}")))
 }
 
 /// The registry is the sole authority for which connection an entry owns.
