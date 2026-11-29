@@ -18,6 +18,17 @@ impl Overlay {
     /// Empty without a live mount. The work follows the Workspace's open
     /// descriptors, never its rows.
     pub fn writable_kernel_files(&self) -> OverlayResult<Vec<u64>> {
+        let mut serials = self.kernel_write_handles()?;
+        let open = self.open.borrow();
+        serials.retain(|serial| {
+            i64::try_from(*serial).is_ok_and(|key| !open.orphans.rows.contains_key(&key))
+        });
+        Ok(serials)
+    }
+    /// Every serial the attached mount holds a writable kernel handle of, an
+    /// orphaned file's too, in serial order, each once: only such a file can
+    /// have a write-out still running. Empty without a live mount.
+    pub fn kernel_write_handles(&self) -> OverlayResult<Vec<u64>> {
         self.available()?;
         let Some(mount) = self.live_kernel_mount() else {
             return Ok(Vec::new());
@@ -28,9 +39,6 @@ impl Overlay {
             .values()
             .filter(|(file, (owner, _))| *owner == mount.owner && file.writable)
             .map(|(file, _)| file.serial)
-            .filter(|serial| {
-                i64::try_from(*serial).is_ok_and(|key| !open.orphans.rows.contains_key(&key))
-            })
             .collect();
         Ok(serials.into_iter().collect())
     }

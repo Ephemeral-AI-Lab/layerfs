@@ -146,12 +146,23 @@ impl KernelSession {
     pub fn record_writeout_failure(&self, serial: u64) {
         self.writeouts.refused(serial);
     }
-    /// A Commit refusal named `serials` while their write-outs could still
-    /// be running.
-    pub fn writeouts_named_early(&self, serials: &[u64]) {
-        self.writeouts.named_early(serials);
+    /// The serials whose write-out failed since the last take, in order,
+    /// left in the record.
+    pub fn writeout_failures(&self) -> Vec<u64> {
+        self.writeouts.pending()
     }
-    /// Those of `serials` such a refusal named.
+    /// A drain's `fsync` of `serial` succeeded: no refusal's mark on it
+    /// stands any longer.
+    pub fn writeout_flushed(&self, serial: u64) {
+        self.writeouts.flushed(serial);
+    }
+    /// After a Commit read the record: marks `named`, the serials it refused
+    /// over a failed `fsync`, and keeps only the marks of `running`, those
+    /// whose write-outs can still be running.
+    pub fn settle_writeouts(&self, running: &std::collections::BTreeSet<u64>, named: &[u64]) {
+        self.writeouts.settle(running, named);
+    }
+    /// Those of `serials` that are marked.
     pub fn early_named_writeouts(&self, serials: &[u64]) -> Vec<u64> {
         self.writeouts.early(serials)
     }

@@ -59,6 +59,9 @@ impl Service {
             if let Some(report) = self.dirty(token)? {
                 return Ok(Success::reply(Reply::Dirty(Box::new(report))));
             }
+            // A writeback mount's refused write-out that no Commit reported:
+            // the mount holds its only record.
+            self.refuse_unreported(token)?;
         }
         let (workspace, departure, prior) = self.admit_unmount(token, control.discard)?;
         // only the Linux kernel probe can hand the entry back

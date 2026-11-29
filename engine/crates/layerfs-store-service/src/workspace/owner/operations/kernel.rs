@@ -152,6 +152,13 @@ impl OwnerClient {
                 .collect())
         })
     }
+    /// Every serial the attached mount holds a writable kernel handle of
+    /// (`Overlay::kernel_write_handles`).
+    pub fn kernel_write_handles(&self, route: Route) -> Result<Vec<u64>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.kernel_write_handles()
+        })
+    }
     /// Each serial's link count as the live view's local rows hold it, in
     /// order; `None` for one with no local row.
     pub fn link_counts(

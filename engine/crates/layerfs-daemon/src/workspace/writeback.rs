@@ -20,9 +20,20 @@
 //! and a Commit refuses `Failed` (phase `commit:writeback`) and publishes
 //! nothing. A failure recorded after that refusal, by a write-out that was
 //! still running, refuses a later Commit, except for a file with no name left
-//! that a refusal already named: no Commit can publish it. One case is not
-//! seen: an error the kernel raised itself, with no refused WRITE, that the
-//! writer's own `fsync`, `msync` or `close` consumed before any drain.
+//! that the refusal marked: no Commit can publish it. The mark ends once a
+//! drain's `fsync` of the file succeeds, or once a Commit reads the record
+//! with no writable handle of the file left, so a later write's failure is
+//! reported. One case is not seen: an error the kernel raised itself, with no
+//! refused WRITE, that the writer's own `fsync`, `msync` or `close` consumed
+//! before any drain.
+//!
+//! A normal unmount, after its drain and dirty check, refuses `Failed` (phase
+//! `unmount:writeback`) while the record holds a failure the next Commit
+//! would report: a view with no change left would otherwise end the record
+//! unseen. The record stays. A Commit reports it, clears it and publishes
+//! nothing, and the unmount can follow; a discard or forced unmount drops it.
+//! A failure recorded between that check and the detach ends with the mount,
+//! as a change written there does.
 //!
 //! The walk follows the name's chain from the mount directory one
 //! component at a time with `openat`: each directory `O_PATH |
@@ -80,6 +91,16 @@ const WRITEOUT_PATHS: usize = 16;
 /// A serving writeback mount: its Workspace and mount directory.
 type Serving = (Arc<BoundWorkspace>, PathBuf);
 
+/// What one drain's `fsync`s answered.
+pub(crate) struct Fsyncs {
+    /// The Workspace is mounted with writeback.
+    pub writeback: bool,
+    /// The serials whose `fsync` failed, each already in the write-out record.
+    pub unflushed: Vec<u64>,
+    /// The serials whose `fsync` succeeded.
+    flushed: Vec<u64>,
+}
+
 impl Service {
     /// A writeback Attach the route or kernel cannot serve: `Unsupported`
     /// (phase `attach:writeback`), with no fallback to the default profile.
@@ -133,23 +154,23 @@ impl Service {
     /// and the record is cleared. Returns whether the Workspace is mounted
     /// with writeback.
     pub(crate) fn drain_for_commit(&self, token: WorkspaceToken) -> Result<bool, Failure> {
-        let (writeback, unflushed) =
+        let drained =
             crate::telemetry::timed("drain", |_| self.drain_files(token, "commit:drain"))?;
-        if !writeback {
+        if !drained.writeback {
             return Ok(false);
         }
+        // Read before the record: a file with no writable handle here had
+        // every write-out answered, so whatever failed is in the record now.
+        let mut running = self.write_handles(token)?;
+        for serial in &drained.flushed {
+            running.remove(serial);
+        }
         let (workspace, mut failed) = self.take_writeout_failures(token)?;
-        if unflushed.is_empty() {
-            // A late failure of a file a refusal already named and that no
-            // name reaches any more. A view that cannot answer keeps it.
-            let early = self.early_named(token, &failed)?;
-            if !early.is_empty() {
-                if let Ok(removed) = self.removed(&workspace, early) {
-                    failed.retain(|serial| !removed.contains(serial));
-                }
-            }
+        if drained.unflushed.is_empty() {
+            failed = self.reportable(token, &workspace, failed)?;
+            self.settle_marks(token, &running, &[])?;
         } else {
-            self.name_early(token, &failed)?;
+            self.settle_marks(token, &running, &failed)?;
         }
         if failed.is_empty() {
             return Ok(true);
@@ -163,6 +184,45 @@ impl Service {
                 failed.len(),
             ),
         ))
+    }
+    /// A normal unmount's check, after its drain and dirty check: a recorded
+    /// write-out failure the next Commit would report refuses it `Failed`
+    /// (phase `unmount:writeback`). The record is left for that Commit.
+    pub(crate) fn refuse_unreported(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        let (workspace, failed) = self.recorded_writeout_failures(token)?;
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let failed = self.reportable(token, &workspace, failed)?;
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let listed = self.listed(&workspace, &failed);
+        Err(Failure::kernel(
+            ControlCode::Failed,
+            "unmount:writeback",
+            format!(
+                "the kernel's write-out of {} file(s) was refused and no Commit has reported it; \
+                 a Commit reports it and clears it, an unmount with discard drops it: {listed}",
+                failed.len(),
+            ),
+        ))
+    }
+    /// Those of the recorded `failed` a Commit reports: all but a marked file
+    /// that no name reaches any more. A view that cannot answer keeps it.
+    fn reportable(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        mut failed: Vec<u64>,
+    ) -> Result<Vec<u64>, Failure> {
+        let early = self.early_named(token, &failed)?;
+        if !early.is_empty() {
+            if let Ok(removed) = self.removed(workspace, early) {
+                failed.retain(|serial| !removed.contains(serial));
+            }
+        }
+        Ok(failed)
     }
     /// The paths of `serials` as a refusal names them.
     fn listed(&self, workspace: &BoundWorkspace, serials: &[u64]) -> String {
@@ -211,9 +271,9 @@ impl Service {
         token: WorkspaceToken,
         phase: &'static str,
     ) -> Result<bool, Failure> {
-        let (writeback, unflushed) = self.drain_files(token, phase)?;
-        self.refuse_unflushed(token, unflushed, phase)?;
-        Ok(writeback)
+        let drained = self.drain_files(token, phase)?;
+        self.refuse_unflushed(token, drained.unflushed, phase)?;
+        Ok(drained.writeback)
     }
     /// `Failed` at `phase` for the serials a drain could not `fsync`.
     pub(crate) fn refuse_unflushed(
@@ -239,36 +299,34 @@ impl Service {
             ),
         ))
     }
-    /// One `fsync` of each file open for writing. Returns whether the
-    /// Workspace is mounted with writeback and the serials whose `fsync`
-    /// failed, each already in the write-out record.
+    /// One `fsync` of each file open for writing, its answer noted in the
+    /// write-out record at once.
     pub(crate) fn drain_files(
         &self,
         token: WorkspaceToken,
         phase: &'static str,
-    ) -> Result<(bool, Vec<u64>), Failure> {
+    ) -> Result<Fsyncs, Failure> {
         let (writeback, serving) = self.serving_writeback(token)?;
+        let mut drained = Fsyncs {
+            writeback,
+            unflushed: Vec::new(),
+            flushed: Vec::new(),
+        };
         let Some((workspace, directory)) = serving else {
-            return Ok((writeback, Vec::new()));
+            return Ok(drained);
         };
         let open = self.job(workspace.route(), |client, route| {
             client.writable_kernel_names(route)
         })?;
-        let mut unflushed = Vec::new();
         let mut unreached = Vec::new();
         for file in open {
             match write_out(&directory, &file.paths, file.serial) {
-                Ok(true) => {}
-                Ok(false) => {
-                    // recorded at once: a later refusal of this drain keeps it
-                    self.record_unflushed(token, file.serial)?;
-                    unflushed.push(file.serial);
-                }
+                Ok(answered) => self.note_fsync(token, file.serial, answered, &mut drained)?,
                 Err(reason) => unreached.push((file.serial, reason)),
             }
         }
         if unreached.is_empty() {
-            return Ok((true, unflushed));
+            return Ok(drained);
         }
         // No kernel name reached these: their live-view names, walked the
         // same way.
@@ -280,11 +338,7 @@ impl Service {
                 return Err(Failure::kernel(ControlCode::Busy, phase, reason));
             }
             match write_out(&directory, paths, serial) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.record_unflushed(token, serial)?;
-                    unflushed.push(serial);
-                }
+                Ok(answered) => self.note_fsync(token, serial, answered, &mut drained)?,
                 Err(again) => {
                     return Err(Failure::kernel(
                         ControlCode::Busy,
@@ -294,7 +348,7 @@ impl Service {
                 }
             }
         }
-        Ok((true, unflushed))
+        Ok(drained)
     }
     /// A file open for writing with no kernel name left that still has
     /// one (opened by a name since unlinked, its other names never looked
@@ -382,35 +436,81 @@ impl Service {
         };
         Ok((binding.workspace.clone(), failed))
     }
-    /// Puts a serial whose drain `fsync` failed in the write-out record.
-    fn record_unflushed(&self, token: WorkspaceToken, serial: u64) -> Result<(), Failure> {
+    /// One drain `fsync`'s answer. A failed one is recorded at once, so a
+    /// later refusal of the same drain keeps it; a successful one ends the
+    /// file's mark.
+    fn note_fsync(
+        &self,
+        token: WorkspaceToken,
+        serial: u64,
+        answered: bool,
+        drained: &mut Fsyncs,
+    ) -> Result<(), Failure> {
+        if answered {
+            drained.flushed.push(serial);
+        } else {
+            drained.unflushed.push(serial);
+        }
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         match &bound(&entries, token)?.kernel {
             #[cfg(target_os = "linux")]
             super::kernel::Kernel::Ready(attached) => {
-                attached.session.record_writeout_failure(serial);
+                if answered {
+                    attached.session.writeout_flushed(serial);
+                } else {
+                    attached.session.record_writeout_failure(serial);
+                }
             }
-            _ => {
-                let _ = serial;
-            }
+            _ => {}
         }
         Ok(())
     }
-    /// A Commit refusal names `serials` after a failed `fsync`.
-    fn name_early(&self, token: WorkspaceToken, serials: &[u64]) -> Result<(), Failure> {
+    /// The serials the serving writeback mount holds a writable handle of.
+    fn write_handles(&self, token: WorkspaceToken) -> Result<BTreeSet<u64>, Failure> {
+        let (_, serving) = self.serving_writeback(token)?;
+        let Some((workspace, _)) = serving else {
+            return Ok(BTreeSet::new());
+        };
+        let serials = self.job(workspace.route(), |client, route| {
+            client.kernel_write_handles(route)
+        })?;
+        Ok(serials.into_iter().collect())
+    }
+    /// The serials the write-out record holds, left there.
+    fn recorded_writeout_failures(
+        &self,
+        token: WorkspaceToken,
+    ) -> Result<(Arc<BoundWorkspace>, Vec<u64>), Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let binding = bound(&entries, token)?;
+        let failed = match &binding.kernel {
+            #[cfg(target_os = "linux")]
+            super::kernel::Kernel::Ready(attached) => attached.session.writeout_failures(),
+            _ => Vec::new(),
+        };
+        Ok((binding.workspace.clone(), failed))
+    }
+    /// After a Commit read the record: marks `named` and keeps only the marks
+    /// of `running` (`KernelSession::settle_writeouts`).
+    fn settle_marks(
+        &self,
+        token: WorkspaceToken,
+        running: &BTreeSet<u64>,
+        named: &[u64],
+    ) -> Result<(), Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         match &bound(&entries, token)?.kernel {
             #[cfg(target_os = "linux")]
             super::kernel::Kernel::Ready(attached) => {
-                attached.session.writeouts_named_early(serials);
+                attached.session.settle_writeouts(running, named);
             }
             _ => {
-                let _ = serials;
+                let _ = (running, named);
             }
         }
         Ok(())
     }
-    /// Those of `serials` such a refusal named.
+    /// Those of `serials` that are marked.
     fn early_named(&self, token: WorkspaceToken, serials: &[u64]) -> Result<Vec<u64>, Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         Ok(match &bound(&entries, token)?.kernel {

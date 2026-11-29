@@ -1124,7 +1124,9 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   kernel holds it; `close`, `fsync`, a Commit, `status` and a normal
   unmount write it out first, a discard unmount drops what is not written
   out, a write refused at write-out is reported at the writer's `close` or
-  `fsync` and refuses the next Commit `Failed`, and a merged Commit that
+  `fsync` and refuses the next Commit `Failed` (until it has, a normal
+  unmount refuses `Failed` too, its `fix` naming `workspace commit` and
+  `unmount --discard`), and a merged Commit that
   changes a file the kernel still references is `Busy`. It is
   `Unsupported` where the daemon serves Workspaces over NFS (macOS
   `macos-host`) or the kernel does not offer it.

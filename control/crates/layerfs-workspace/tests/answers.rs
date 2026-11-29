@@ -5,7 +5,7 @@
 //! null (RF re-check N-B for status).
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_workspace::answers;
-use layerfs_workspace::route::send::Mounted;
+use layerfs_workspace::route::send::{unmount_fix, Mounted};
 
 const LAYER: &str = "02aa";
 const COMMIT: &str = "01bb";
@@ -276,4 +276,37 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
         kept.detail.get_text("fix"),
         Some("layerfs sandbox remove box --force")
     );
+}
+
+/// A refused unmount's `fix`: an unreported write-out failure names the
+/// Commit that reports it and the discard that drops it; uncommitted changes
+/// name the Commit; another refusal has none.
+#[test]
+fn an_unreported_write_out_refusal_names_commit_and_discard() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    let refused = |code: &str, phase: &str| SdkRefusal {
+        code: code.to_owned(),
+        message: "refused".to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text(phase))]),
+    };
+    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w");
+    assert_eq!(
+        unreported.detail.get_text("fix"),
+        Some(
+            "layerfs workspace commit sb:w # reports it once; then unmount. \
+             To drop it instead: layerfs workspace unmount sb:w --discard"
+        )
+    );
+    assert_eq!(unreported.code, "Failed");
+    assert_eq!(
+        unreported.detail.get_text("phase"),
+        Some("unmount:writeback")
+    );
+    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w");
+    assert_eq!(
+        dirty.detail.get_text("fix"),
+        Some("layerfs workspace commit sb:w")
+    );
+    let drain = refused("Failed", "unmount:drain");
+    assert_eq!(unmount_fix(drain.clone(), "sb:w"), drain);
 }

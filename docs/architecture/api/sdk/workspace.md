@@ -154,6 +154,9 @@ meets a failed write-out while writing out, it fails closed: nothing is
 published or unmounted, and once the failing write-outs are over the next
 Commit proceeds (a file still being written out when one Commit refused can
 refuse one more; [FUSE](../../engine/kernel-routes/fuse.md#writeback-mounts)).
+While such a failure has not refused a Commit, a normal unmount refuses
+`Failed` and leaves the Workspace mounted: `workspace commit` reports it
+once and publishes nothing, after which the unmount can follow.
 `unmount --discard` and `--force` do not write out and still end the
 Workspace. A merged Commit that changes a file the
 kernel still references is refused `Busy`. The worker frame carries
@@ -422,6 +425,7 @@ a forced attempt. A Workspace the daemon no longer knows answers `ok`
 | --- | --- |
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit` |
 | `Busy` | without `--force`, commands run (`running`, the exec ids); another unmount is in progress; a process holds the mount |
+| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost; or with `--force` a command's cancel was not confirmed (`running`). Call `unmount` again: a recorded outcome is answered as it was |
 
 ```console

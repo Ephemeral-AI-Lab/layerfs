@@ -35,6 +35,7 @@ mod rig;
 #[path = "../support/install/host.rs"]
 mod support;
 
+mod custody;
 mod default_mount;
 mod deferrals;
 mod lifecycle;
@@ -649,7 +650,21 @@ pub fn setup(
     prepare: &dyn Fn(&Path, usize),
     change: &dyn Fn(&Path),
 ) -> (rig::Rig, layerfs_protocol::daemon::ReadyMount, Deferred) {
-    let rig = rig::Rig::built(label, base);
+    setup_profiled(
+        label,
+        layerfs_overlay::ProfileConfig::default(),
+        prepare,
+        change,
+    )
+}
+/// [`setup`] whose overlay files use `profile`.
+pub fn setup_profiled(
+    label: &str,
+    profile: layerfs_overlay::ProfileConfig,
+    prepare: &dyn Fn(&Path, usize),
+    change: &dyn Fn(&Path),
+) -> (rig::Rig, layerfs_protocol::daemon::ReadyMount, Deferred) {
+    let rig = rig::Rig::profiled(label, profile, base);
     let b = rig.mount(2);
     let deferred = defer(&rig, &b, BUDGET, prepare, change)
         .unwrap_or_else(|| panic!("NOT_REACHED: no published-not-installed round"));

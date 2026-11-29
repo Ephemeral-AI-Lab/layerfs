@@ -59,7 +59,7 @@ impl Service {
             }
         }
         self.drain_files(token, phase)
-            .map(|(_, unflushed)| unflushed)
+            .map(|drained| drained.unflushed)
     }
     pub(super) fn resolve_custody(&self, token: WorkspaceToken) -> Result<(), Failure> {
         let (workspace, before) = {

@@ -260,12 +260,13 @@ write-out. `syncfs` does not wait for FUSE write-out and is not used.
 A refused write-out WRITE (one carrying `FUSE_WRITE_CACHE`; a direct
 WRITE's error is its writer's answer) records its serial on the session
 (`KernelSession::take_writeout_failures`); the next Commit refuses `Failed`
-at `commit:writeback` naming up to 16 paths and the count (`N file(s) with
-no name left` for unlinked ones), and clears the record. The writer's own
-`fsync` or `msync` still reports the error (`errseq`), but the drain's
-`fsync` and close consume the error the kernel keeps on the file
-(`AS_EIO`), so a writer's later `close` may return 0: the Commit's refusal
-is the report that cannot be missed.
+at `commit:writeback` naming up to 16 paths and the count, and clears the
+record. An unlinked file the base never held is counted as `N file(s) with no
+name left`; an unlinked one the base holds is still named by its path there.
+The writer's own `fsync` or `msync` still reports the error (`errseq`), but
+the drain's `fsync` and close consume the error the kernel keeps on the file
+(`AS_EIO`), so a writer's later `close` may return 0: the Commit's refusal is
+the report that cannot be missed.
 
 A drain's own failed `fsync` fails closed. Linux 6.12 `fuse_fsync` waits for
 the running write-outs only after `file_write_and_wait_range` succeeded, and
@@ -285,10 +286,31 @@ Commit proceeds.
 
 A write-out that was still running when a Commit refused after a failed
 `fsync` records its failure afterwards and refuses a later Commit. The one
-exception: a serial such a refusal named and that has no name left (link
+exception: a serial such a refusal marked and that has no name left (link
 count zero, or neither a local row nor a base inode) is dropped from the
 record, since no Commit can publish it. A file that still has a name is
-always reported again.
+always reported again. A refusal marks the files it names that are still
+open for writing and whose `fsync` did not succeed in that drain, since only
+their write-outs can be running. A mark ends once a drain's `fsync` of the
+file succeeds (a status's or an unmount's too), or once a later Commit has
+read the record and the file has no writable handle left (an unlinked file
+still held open keeps it). A write refused after that is reported like any
+other, also for a file removed since.
+
+A normal unmount does not end the record unseen. After its drain and dirty
+check (a dirty view answers `Dirty` first), a recorded failure the next
+Commit would report refuses it `Failed` at `unmount:writeback`, naming the
+files; nothing is unmounted and the record stays, so asking again refuses
+again. A Commit reports it once (`commit:writeback`, publishing nothing) and
+clears it, and the unmount can then follow; a discarding or forced unmount
+drops it. The machine's unmount record keeps neither this refusal nor the
+`unmount:drain` one
+([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)),
+so the next call reaches the daemon. The check is an observation before
+terminal admission, like the dirty check: a write-out refused between it and
+the detach ends with the mount. A view can be clean although a write-out
+was refused: the file was removed, or the overlay was too full to store its
+new times as well.
 
 Not covered: an error the kernel raised by itself, with no refused WRITE in
 the record, that a writer's own `fsync`, `msync` or `close` consumed before

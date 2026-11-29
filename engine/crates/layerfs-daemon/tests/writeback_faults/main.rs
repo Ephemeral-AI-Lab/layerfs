@@ -39,6 +39,7 @@ mod merge;
 mod nospace;
 mod sizes;
 mod stale;
+mod unreported;
 
 use layerfs_daemon::workspace::{Failure, Success};
 use layerfs_history::CommitOutcome;

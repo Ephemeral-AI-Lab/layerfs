@@ -2,8 +2,8 @@
 //! an attempt that changed nothing must leave the earlier record as it was.
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    AbortDisposition, CommitKnowledge, DetachDisposition, ForcedFacts, Request, TeardownCustody,
-    TeardownStage, UnmountControl, WorkspaceToken,
+    AbortDisposition, CommitKnowledge, ControlCode, ControlRefusal, DetachDisposition, ForcedFacts,
+    Request, TeardownCustody, TeardownStage, UnmountControl, WorkspaceToken,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::unmount_guard::{
@@ -376,4 +376,45 @@ fn a_newer_record_is_answered_and_not_forced() {
     let error = repeat(&value).expect_err("retained");
     assert_eq!(error.code, "Failed");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A normal unmount the daemon refused `Failed` before any effect (its
+/// writeback drain, or an unreported write-out failure) leaves no record: the
+/// next unmount or Commit reaches the daemon. An earlier record comes back.
+#[test]
+fn a_refusal_before_any_effect_keeps_no_record() {
+    let token = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
+        namespace: 3,
+    };
+    for phase in ["unmount:drain", "unmount:writeback"] {
+        let refusal =
+            layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
+                request: Request::Unmount(UnmountControl {
+                    token,
+                    discard: false,
+                }),
+                cause: OperationCause::Remote(ControlRefusal {
+                    code: ControlCode::Failed,
+                    phase: phase.into(),
+                    moved: None,
+                    published: None,
+                    detail: "write-out refused".into(),
+                }),
+            }));
+        assert_eq!(refusal.code, "Failed");
+        let dir = fixture(&format!("before-{}", phase.replace(':', "-")));
+        let file = record_file(&dir);
+        let attempt = begin_at(file.clone(), "/w", false).unwrap();
+        finish(&attempt, "/w", &Err(refusal.clone())).unwrap();
+        assert!(!file.exists(), "{phase}");
+        drop(attempt);
+        let prior = completed();
+        discovery::save(&file, prior.clone()).unwrap();
+        let attempt = begin_at(file.clone(), "/w", true).unwrap();
+        finish(&attempt, "/w", &Err(refusal)).unwrap();
+        assert_restored(&file, &prior);
+        drop(attempt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
