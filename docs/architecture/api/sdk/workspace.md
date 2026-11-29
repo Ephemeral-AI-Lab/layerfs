@@ -371,7 +371,7 @@ committed, and is never merged with. `--force --expected C` replaces only
 | --- | --- |
 | `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count` |
 | `InvalidInput` | an `--expected` prefix several Commits start with (`matches`) |
-| `Busy` | another control operation runs on the Workspace ([`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs)) |
+| `Busy` | another control operation runs on the Workspace ([`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs)); or, `--writeback`, a file open for writing was renamed or linked while the Commit wrote out cached data: nothing was published, commit again |
 | `Unknown` | an earlier Commit's outcome was unknown or its install failed, and the one resolution this Commit ran first did not settle it (`detail.phase: "admission"`, the reason in `detail`): the daemon keeps that custody and refuses new Commits; or the reply was lost |
 
 After an uncertain Commit read `commit list` (a new head?) and
@@ -418,7 +418,13 @@ records the outcome after, so a repeated unmount answers what the first one
 established without dialling again. The one exception is a record the daemon
 answered `Retained` at stage `Detach`: its export is still held and one
 forced client unmount finishes it, so `--force` may replace that record with
-a forced attempt. A Workspace the daemon no longer knows answers `ok`
+a forced attempt. These refusals, made before anything was torn down, are
+not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
+`unmount:drain`, `unmount:writeback`, and a refusal for retained Commit
+custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
+`--force`), which `workspace commit` can resolve. Other refusals are still
+recorded and answered again, some made before any teardown among them. A
+Workspace the daemon no longer knows answers `ok`
 ([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)).
 
 | Refusal | When |
@@ -426,7 +432,7 @@ a forced attempt. A Workspace the daemon no longer knows answers `ok`
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit` |
 | `Busy` | without `--force`, commands run (`running`, the exec ids); another unmount is in progress; a process holds the mount |
 | `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
-| `Unknown` | the worker's answer was lost; or with `--force` a command's cancel was not confirmed (`running`). Call `unmount` again: a recorded outcome is answered as it was |
+| `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
 
 ```console
 $ layerfs workspace unmount tests:agent

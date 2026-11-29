@@ -104,8 +104,12 @@ fn status() -> WorkspaceStatus {
 }
 
 fn refusal(phase: &str) -> ControlRefusal {
+    refused_with(ControlCode::Failed, phase)
+}
+
+fn refused_with(code: ControlCode, phase: &str) -> ControlRefusal {
     ControlRefusal {
-        code: ControlCode::Failed,
+        code,
         phase: phase.to_owned(),
         moved: None,
         published: None,
@@ -114,7 +118,7 @@ fn refusal(phase: &str) -> ControlRefusal {
 }
 
 /// One connection, until the far side closes it (bounded by its read wait).
-fn serve(stream: TcpStream, phase: &'static str, seen: &Sent) {
+fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(mut channel) = duplex::accept(
@@ -143,7 +147,11 @@ fn serve(stream: TcpStream, phase: &'static str, seen: &Sent) {
             }
             Request::Unmount(_) => {
                 note("unmount");
-                Reply::Refused(refusal(phase))
+                Reply::Refused(refused_with(code, phase))
+            }
+            Request::ForceUnmount { .. } => {
+                note("force");
+                Reply::Refused(refused_with(code, phase))
             }
             Request::Commit(_) => {
                 note("commit");
@@ -181,9 +189,9 @@ fn host(home: &Path) -> Host {
 }
 
 /// A home whose Sandbox `s1` has one recorded Workspace, live in this
-/// process against a stand-in daemon that refuses a normal unmount at
-/// `phase`.
-fn mounted(phase: &'static str) -> (PathBuf, Sent) {
+/// process against a stand-in daemon that refuses a normal or forced unmount
+/// with `code` at `phase`.
+fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let sent: Sent = Arc::default();
@@ -192,7 +200,7 @@ fn mounted(phase: &'static str) -> (PathBuf, Sent) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let seen = seen.clone();
-            std::thread::spawn(move || serve(stream, phase, &seen));
+            std::thread::spawn(move || serve(stream, code, phase, &seen));
         }
     });
     let home = std::env::temp_dir().join(format!(
@@ -290,7 +298,7 @@ fn phase_of(answer: &Result<SdkValue, SdkRefusal>) -> (String, Option<String>) {
 #[test]
 fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
     for phase in ["unmount:drain", "unmount:writeback"] {
-        let (home, sent) = mounted(phase);
+        let (home, sent) = mounted(ControlCode::Failed, phase);
         let refused = unmount(&home, false);
         assert_eq!(
             phase_of(&refused),
@@ -316,7 +324,57 @@ fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
         SANDBOXES
             .lock()
             .unwrap()
-            .retain(|directory, _| !directory.ends_with("s1"));
+            .retain(|directory, _| !directory.starts_with(&home));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// A refusal for retained Commit custody comes before any effect too: a
+/// normal unmount whose one resolution did not settle it (`Unknown` at
+/// `admission`, both mount kinds) and a forced one without the relinquishment
+/// (`force:custody`). The daemon still serves the Workspace, so the Commit that
+/// resolves the custody and a later discarding unmount must reach it.
+#[test]
+fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
+    for (phase, force, first) in [
+        ("admission", false, "unmount"),
+        ("force:custody", true, "force"),
+    ] {
+        let (home, sent) = mounted(ControlCode::Unknown, phase);
+        let refused = dispatch::call(
+            host(&home),
+            Call::Unmount {
+                path: Some(MOUNT.to_owned()),
+                discard: Some(false),
+                force: Some(force),
+            },
+        );
+        // the daemon's own answer, as it came
+        assert_eq!(
+            phase_of(&refused),
+            ("Unknown".to_owned(), Some(phase.to_owned())),
+            "{refused:?}"
+        );
+        let committed = commit(&home);
+        assert_eq!(
+            phase_of(&committed),
+            ("Failed".to_owned(), Some("commit:writeback".to_owned())),
+            "{phase}: the Commit reaches the daemon: {committed:?}"
+        );
+        let discarded = unmount(&home, true);
+        assert!(
+            discarded.is_ok(),
+            "{phase}: the discarding unmount reaches the daemon: {discarded:?}"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [first, "commit", "discard"],
+            "{phase}"
+        );
+        SANDBOXES
+            .lock()
+            .unwrap()
+            .retain(|directory, _| !directory.starts_with(&home));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

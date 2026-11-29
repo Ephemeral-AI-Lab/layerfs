@@ -12,6 +12,38 @@ impl Overlay {
             _ => None,
         }
     }
+    /// Starts a Commit's watch, before its drain lists the writable files:
+    /// from here a file open for writing that gains a name refuses capture.
+    /// The kernel may still hold its bytes (a rename writes nothing out), so
+    /// the capture would show that name over data the file does not have yet.
+    /// A name gained before this is drained under it like any other.
+    pub fn watch_renames(&self) -> OverlayResult<()> {
+        self.atomic(|| {
+            self.state()?;
+            self.open.borrow_mut().replaced.remove(());
+            Ok(())
+        })
+    }
+    /// In the job that binds names: notes for the watch a binding of a file
+    /// this writeback mount holds open for writing, other than the one the
+    /// job creates.
+    pub(crate) fn note_renamed_writable(&self, bound: impl Iterator<Item = u64>) {
+        let renamed = {
+            let open = self.open.borrow();
+            let Some(&owner) = open.naming.rows.get(&()) else {
+                return;
+            };
+            let mut bound = bound;
+            bound.any(|serial| {
+                open.files.values().any(|(file, (held, _))| {
+                    *held == owner && file.writable && file.serial == serial
+                })
+            })
+        };
+        if renamed {
+            self.open.borrow_mut().replaced.put((), ());
+        }
+    }
     /// The serials the attached mount holds open through a writable kernel
     /// handle that still have a name, in serial order, each once: an
     /// unlinked (orphaned) file is never committed, so it needs no drain.

@@ -31,6 +31,9 @@ pub(crate) struct OpenState {
     /// that records them.
     pub names: crate::kernel::names::NameTable,
     pub naming: JournalMap<(), u64>,
+    /// Set when such a mount's file open for writing gains a name (a rename
+    /// or a link): capture refuses until the next watch (`kernel/writeback.rs`).
+    pub replaced: JournalMap<(), ()>,
     /// Descriptors by owner; requests are (kernel mount owner or 0, request).
     pub files: OwnerTable<(u64, i64), OpenFile>,
     pub reads: OwnerTable<i64, FileRead>,
@@ -64,6 +67,7 @@ impl OpenState {
         self.parents.commit();
         self.names.commit();
         self.naming.commit();
+        self.replaced.commit();
         self.files.commit();
         self.reads.commit();
         self.lookups.commit();
@@ -85,6 +89,7 @@ impl OpenState {
         self.parents.rollback();
         self.names.rollback();
         self.naming.rollback();
+        self.replaced.rollback();
         self.files.rollback();
         self.reads.rollback();
         self.lookups.rollback();

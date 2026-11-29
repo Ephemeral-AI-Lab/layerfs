@@ -268,7 +268,8 @@ fn owner(error: &OwnerError) -> ControlCode {
             OverlayError::CaptureInFlight
             | OverlayError::Consolidating
             | OverlayError::ReplyAttemptsPending
-            | OverlayError::BaseSourcesPending,
+            | OverlayError::BaseSourcesPending
+            | OverlayError::RenamedWhileOpen,
         ) => ControlCode::Busy,
         OwnerError::Overlay(OverlayError::Missing | OverlayError::Closed) => ControlCode::Missing,
         OwnerError::Overlay(OverlayError::Stale | OverlayError::Invalid(_)) => ControlCode::Invalid,
@@ -280,6 +281,7 @@ fn owner_detail(error: &OwnerError) -> String {
         OwnerError::Unattempted { cause, .. } => owner_detail(cause),
         OwnerError::Attempted(failure) => owner_detail(&failure.cause),
         OwnerError::Install { cause, .. } => cause.to_string(),
+        OwnerError::Overlay(OverlayError::RenamedWhileOpen) => "a file open for writing was renamed or linked while the Commit wrote out cached data; nothing was published, commit again".into(),
         other => other.to_string(),
     }
 }

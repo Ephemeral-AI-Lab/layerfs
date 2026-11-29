@@ -61,6 +61,9 @@ impl Overlay {
             if self.tickets.pending() {
                 return Err(OverlayError::ReplyAttemptsPending);
             }
+            if !self.open.borrow().replaced.rows.is_empty() {
+                return Err(OverlayError::RenamedWhileOpen);
+            }
             let next = state
                 .active
                 .0

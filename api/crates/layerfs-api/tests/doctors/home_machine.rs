@@ -1,6 +1,7 @@
 //! `home doctor` and `machine doctor` (call surface 2.0) on temporary homes,
 //! with a stand-in `docker` whose state a file sets and a stand-in worker,
-//! so this host's own Docker is never asked: a clean home is `{"ok":true}`
+//! so this host's own Docker is never asked, and with a stand-in Linux
+//! bundle, so none has to be installed: a clean home is `{"ok":true}`
 //! alone; a stopped docker machine is checked by its record, operation,
 //! configuration, provider and state, and blocks what is on it; a Docker
 //! Engine that does not answer is `engine_down` with the fix that starts
@@ -73,6 +74,27 @@ fn checks(node: &SdkValue) -> Vec<&str> {
     (list(node, "checks").iter())
         .filter_map(|row| row.get_text("check"))
         .collect()
+}
+
+/// A complete Linux bundle of this build in `dir`, all stand-ins: what
+/// `home.bundle` reads, so the doctor needs none installed.
+fn bundle_in(dir: &Path) -> PathBuf {
+    let bundle = dir.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
+        let program = bundle.join(name);
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(bundle.join(layerfs_machine::IMAGE_ARCHIVE), b"").unwrap();
+    let manifest = format!(
+        r#"{{"version":"{}","platform":"linux-{}","hash":"{}"}}"#,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        "0".repeat(64)
+    );
+    std::fs::write(bundle.join("bundle.json"), manifest).unwrap();
+    bundle
 }
 
 /// A home with its native daemon recorded as an executable file.
@@ -173,25 +195,31 @@ fn home_and_machine_doctors_answer_from_their_frozen_checks() {
     dirs.extend(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
+    std::env::set_var("LAYERFS_BUNDLE", bundle_in(&tools));
 
     // a clean home: docker never started (no container) is stopped
     state("missing");
     let home = initialized("clean");
     let (answer, events) = call(&home, "home.doctor", &[], false);
     let (long, _) = call(&home, "home.doctor", &[], true);
-    // this build's own environment decides two of the home's checks
+    // as root on Linux the host machine's doctor also reads this computer's
+    // Sandbox network (`machine.network`): what it finds, and whether it can
+    // be read at all, are the computer's and its rights', not the home's
+    let root = cfg!(target_os = "linux") && nix::unistd::Uid::effective().is_root();
+    let network = |entry: &SdkValue| {
+        root && entry.get_text("machine") == Some(layerfs_home::names::HOST_MACHINE)
+            && entry.get_text("check") == Some("machine.network")
+    };
+    // and this computer decides what a Sandbox on it needs
     let environment = |finding: &SdkValue| {
-        matches!(
-            finding.get_text("check"),
-            Some("home.prerequisites" | "home.bundle")
-        )
+        finding.get_text("check") == Some("home.prerequisites") || network(finding)
     };
     if cfg!(target_os = "macos") {
         assert_eq!(json::print(&answer), r#"{"ok":true}"#, "{long:?}");
     } else {
         assert!(list(&long, "findings").iter().all(environment), "{long:?}");
     }
-    assert!(list(&long, "not_checked").is_empty(), "{long:?}");
+    assert!(list(&long, "not_checked").iter().all(network), "{long:?}");
     let tree = long.get("tree").unwrap();
     let order = [
         "home.build",
@@ -225,17 +253,17 @@ fn home_and_machine_doctors_answer_from_their_frozen_checks() {
         ]
     );
     // the host machine adds its worker's endpoint (none is published here)
-    // and the write outcomes its worker retained
-    assert_eq!(
-        checks(&machines[1]),
-        [
-            "machine.record",
-            "machine.operation",
-            "machine.state",
-            "machine.worker.endpoint",
-            "machine.worker.retained"
-        ]
-    );
+    // and the write outcomes its worker retained, and as root on Linux its
+    // Sandbox network
+    let mut host = vec![
+        "machine.record",
+        "machine.operation",
+        "machine.state",
+        "machine.worker.endpoint",
+        "machine.worker.retained",
+    ];
+    host.extend(root.then_some("machine.network"));
+    assert_eq!(checks(&machines[1]), host);
     assert_eq!(events, 3, "the home, then each machine");
 
     // a stopped docker machine blocks what is on it without trying it

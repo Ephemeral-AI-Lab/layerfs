@@ -345,10 +345,18 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
         None => std::fs::remove_file(&attempt.path).map_err(failed),
     }
 }
-/// The daemon's phases of a normal unmount that refused `Failed` before any
-/// effect (a writeback mount's drain, or its unreported write-out failure):
-/// the Workspace still serves, and the next call must reach the daemon.
-const BEFORE_EFFECT: [&str; 2] = ["unmount:drain", "unmount:writeback"];
+/// The daemon's phases of a refusal before any teardown effect: a writeback
+/// mount's drain or its unreported write-out failure, an operation not
+/// admitted (`admission`, which includes retained Commit custody its one
+/// resolution did not settle), and a forced unmount refused for that custody.
+/// The Workspace still serves, and the next call must reach the daemon, whose
+/// own guards decide it.
+const BEFORE_EFFECT: [&str; 4] = [
+    "unmount:drain",
+    "unmount:writeback",
+    "admission",
+    "force:custody",
+];
 /// An answer that left the Workspace as it was.
 fn unchanged(error: &SdkRefusal) -> bool {
     matches!(error.code.as_str(), "Busy" | "Dirty")
