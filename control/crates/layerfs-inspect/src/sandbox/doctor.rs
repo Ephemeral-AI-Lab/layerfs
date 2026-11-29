@@ -14,7 +14,7 @@ use super::super::doctor::report::{NoVerdict, Node, NotChecked};
 use super::super::doctor::runner::Probe;
 use super::workspace::{self, Listing, Seen};
 use layerfs_home::disk::{paths, read_record, RECORD_VERSION};
-use layerfs_home::names::{self, MachineName, SandboxName};
+use layerfs_home::names::{MachineName, SandboxName};
 use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::state::{BlockedBy, Reason, State};
@@ -315,8 +315,9 @@ fn readable(file: &Path) -> Option<SdkValue> {
     }
 }
 
-/// `sandbox.machine_reference`, `.store_reference`, `.project_reference`
-/// and `.store_placement`: the records it names. Each failure is fixed by
+/// `sandbox.machine_reference`, and `.store_reference` and
+/// `.store_placement` of each Store a daemon of it serves: the records it
+/// names. Each failure is fixed by
 /// removing the Sandbox.
 fn references(home: &Path, record: &SandboxRecord, checks: &mut Checks) {
     let sandbox = record.name();
@@ -352,11 +353,37 @@ fn references(home: &Path, record: &SandboxRecord, checks: &mut Checks) {
             named("no_readable_record", "machine", machine),
         );
     }
-    let Some((store, project)) = record.project().and_then(|p| names::project(p).ok()) else {
-        let message = "its record names no project, or a malformed one".to_owned();
-        let evidence = cause("malformed_or_absent");
-        fail(checks, "sandbox.project_reference", message, evidence);
-        return;
+    // records layout 4: a Sandbox is bound to no project; each daemon's
+    // Store is checked
+    let stores = record.stores();
+    if stores.is_empty() {
+        checks.pass(
+            "sandbox.store_reference",
+            "it runs no daemon yet: its first mount from a Store starts one",
+        );
+    }
+    for store in &stores {
+        store_references(home, (sandbox, store, machine), checks);
+    }
+}
+
+/// `sandbox.store_reference` and `sandbox.store_placement` of the daemon of
+/// Store `store` in Sandbox `sandbox` on `machine`.
+fn store_references(
+    home: &Path,
+    (sandbox, store, machine): (&str, &str, &str),
+    checks: &mut Checks,
+) {
+    let fail = |checks: &mut Checks, id: &str, message: String, evidence: SdkValue| {
+        checks.fail(id, message);
+        checks.fix(id, remove_fix(sandbox));
+        checks.evidence(id, evidence);
+    };
+    let named = |cause: &str, key: &str, value: &str| {
+        SdkValue::map([
+            ("cause", SdkValue::text(cause)),
+            (key, SdkValue::text(value)),
+        ])
     };
     const STORE: &str = "sandbox.store_reference";
     let Some(value) = readable(&paths::store_record(home, store)) else {
@@ -376,19 +403,6 @@ fn references(home: &Path, record: &SandboxRecord, checks: &mut Checks) {
             STORE,
             format!("its Store {store}'s record names no kind this build reads"),
             named("unknown_kind", "store", store),
-        ),
-    }
-    const PROJECT: &str = "sandbox.project_reference";
-    match readable(&paths::project_record(home, store, project)) {
-        Some(_) => checks.pass(
-            PROJECT,
-            format!("its project {store}/{project} has a record"),
-        ),
-        None => fail(
-            checks,
-            PROJECT,
-            format!("its project {store}/{project} has no record"),
-            named("no_record", "project", &format!("{store}/{project}")),
         ),
     }
     const PLACEMENT: &str = "sandbox.store_placement";
@@ -467,7 +481,10 @@ fn operation(record: &SandboxRecord, checks: &mut Checks) {
 /// The live checks of a daemon on this kernel, or behind a forward: its
 /// runtime (not behind a forward), its saved keys, its daemon and its
 /// Workspace list, and whether its saved keys changed meanwhile. A
-/// worker's report is this too, from the worker's own root.
+/// worker's report is this too, from the worker's own root. Records layout
+/// 4: the daemon checked is the Sandbox's first (its Stores in order),
+/// whose keys are in its folder `daemon/<store>/`; a Sandbox that runs no
+/// daemon yet has none to check.
 fn local(
     home: &Path,
     record: &SandboxRecord,
@@ -484,14 +501,22 @@ fn local(
         super::super::machine::network::sandbox(record, checks);
     }
     let directory = record.dir(home);
+    const KEYS: &str = "sandbox.daemon_keys";
+    let Some(store) = record.stores().into_iter().next() else {
+        checks.pass(
+            KEYS,
+            "it runs no daemon yet: its first mount from a Store starts one",
+        );
+        return;
+    };
+    let folder = layerfs_sandbox::record::discovery::daemon_dir(&directory, &store);
     let modified = || {
-        std::fs::metadata(directory.join("control.json"))
+        std::fs::metadata(folder.join("control.json"))
             .and_then(|m| m.modified())
             .ok()
     };
     let before = modified();
-    const KEYS: &str = "sandbox.daemon_keys";
-    let keys = match layerfs_home::secret::keys::daemon_keys(&directory) {
+    let keys = match layerfs_home::secret::keys::daemon_keys(&folder) {
         Ok(Some(keys)) => keys,
         _ => {
             checks.fail(

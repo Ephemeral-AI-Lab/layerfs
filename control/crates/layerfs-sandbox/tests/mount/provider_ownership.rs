@@ -1,4 +1,5 @@
-//! Invalid native topology must refuse before spawning or touching another instance.
+//! Invalid native topology must refuse before spawning or touching another
+//! instance (records layout 4: a daemon start in a running environment).
 #![cfg(target_os = "macos")]
 use std::{
     fs,
@@ -71,30 +72,55 @@ use std::{
     sync::Arc,
 };
 
-/// A host-process runtime over `<fixture>/runtime`, the paths of its
-/// Sandbox `one` and a well-formed create of it on the fixture's Store,
-/// installing `install` (none: the Store is opened as it is).
+/// A host-process runtime over `<fixture>/runtime`, its environment `one`
+/// (folders only, mounting in `<fixture>/home`), the paths of its daemon of
+/// Store `s` and a well-formed start of that daemon on the fixture's
+/// Store, installing `install` (none: the Store is opened as it is).
 fn native_create(
     fixture: &ProjectFixture,
     install: Option<layerfs_protocol::provision::manifest::StoreManifest>,
-) -> (SandboxApi, LocalPaths, ProviderCreate) {
+) -> (
+    SandboxApi,
+    layerfs_sandbox::Sandbox,
+    LocalPaths,
+    ProviderCreate,
+) {
     let root = fixture.directory.join("runtime");
     fs::create_dir_all(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     let provider = ProcessProvider::new(&root).unwrap();
-    let paths = provider.paths("one").unwrap();
+    let env_dir = provider.paths("one").unwrap().directory;
+    let paths = LocalPaths::daemon(&env_dir, "s").unwrap();
+    let mount_home = fixture.directory.join("home");
     let metadata = fs::metadata(&root).unwrap();
     let identity = CommandIdentity {
         uid: metadata.uid(),
         gid: metadata.gid(),
     };
+    let options = ProviderLaunchOptions::Local {
+        command_identity: identity,
+        environment: vec![],
+        mount_home: Some(mount_home.clone()),
+    };
+    let runtime = Runtime::Process(provider);
+    let env = runtime
+        .launch(LaunchRequest {
+            name: "one".into(),
+            daemon_executable: "/bin/false".into(),
+            daemon_config: vec![],
+            labels: vec![],
+            startup_timeout: Duration::from_secs(1),
+            options: options.clone(),
+        })
+        .ok()
+        .unwrap();
     let setup = DaemonSetup {
         listen: "127.0.0.1:0".into(),
         private_key: [32; 32],
         control_peer: duplex::public_key(&[31; 32]).unwrap(),
         route: KernelRoute::Nfs,
         overlay: paths.overlay.display().to_string(),
-        mounts: paths.mounts.display().to_string(),
+        mounts: mount_home.display().to_string(),
         command_uid: identity.uid,
         command_gid: identity.gid,
         // an install names the Store where its manifest locates it
@@ -118,30 +144,27 @@ fn native_create(
     };
     let request = ProviderCreate {
         setup,
+        directory: paths.directory.clone(),
         store_file: None,
         controller_private: [31; 32],
         daemon_peer: duplex::public_key(&[32; 32]).unwrap(),
         launch: LaunchRequest {
-            name: "one".into(),
+            name: "s".into(),
             daemon_executable: "/bin/false".into(),
             daemon_config: vec![],
             labels: vec![],
             startup_timeout: Duration::from_secs(1),
-            options: ProviderLaunchOptions::Local {
-                command_identity: identity,
-                environment: vec![],
-                mount_home: None,
-            },
+            options,
         },
     };
-    let api = SandboxApi::with_runtime(Arc::new(Runtime::Process(provider)));
-    (api, paths, request)
+    let api = SandboxApi::with_runtime(Arc::new(runtime));
+    (api, env, paths, request)
 }
 
 #[test]
 fn native_resource_paths_are_validated_before_launch() {
     let fixture = ProjectFixture::new();
-    let (api, paths, request) = native_create(&fixture, None);
+    let (api, env, paths, request) = native_create(&fixture, None);
     let root = fixture.directory.join("runtime");
     for field in ["overlay", "mounts", "store", "listen"] {
         let mut invalid = request.clone();
@@ -158,8 +181,9 @@ fn native_resource_paths_are_validated_before_launch() {
             }
             _ => invalid.setup.listen = "0.0.0.0:30421".into(),
         }
+        let selected = (&fixture.project.store, &fixture.project.manifest);
         let failure = api
-            .create_provider_file(invalid, &fixture.project.store, &fixture.project.manifest)
+            .start_daemon(&env, invalid, Some(selected))
             .err()
             .unwrap();
         assert_eq!(failure.phase, SandboxPhase::Validate);
@@ -177,9 +201,10 @@ fn a_mismatched_existing_project_refuses_before_any_launch() {
     let fixture = ProjectFixture::new();
     let mut manifest = fixture.project.manifest.clone();
     manifest.root[0] ^= 1;
-    let (api, paths, request) = native_create(&fixture, Some(manifest));
+    let (api, env, paths, request) = native_create(&fixture, Some(manifest));
+    let selected = (&fixture.project.store, &fixture.project.manifest);
     let failure = api
-        .create_provider_file(request, &fixture.project.store, &fixture.project.manifest)
+        .start_daemon(&env, request, Some(selected))
         .err()
         .unwrap();
     assert_eq!(failure.phase, SandboxPhase::Validate);
@@ -200,9 +225,10 @@ fn the_matching_existing_project_passes_to_the_launch() {
     let fixture = ProjectFixture::new();
     let mut manifest = fixture.project.manifest.clone();
     manifest.daemon_sqlite = Some("3.51.0".into());
-    let (api, _paths, request) = native_create(&fixture, Some(manifest));
+    let (api, env, _paths, request) = native_create(&fixture, Some(manifest));
+    let selected = (&fixture.project.store, &fixture.project.manifest);
     let mut failure = api
-        .create_provider_file(request, &fixture.project.store, &fixture.project.manifest)
+        .start_daemon(&env, request, Some(selected))
         .err()
         .unwrap();
     let cause = format!("{:?}", failure.cause);

@@ -120,11 +120,6 @@ pub fn sandbox_record(home: &Path, sandbox: &str) -> PathBuf {
     sandbox_dir(home, sandbox).join("record.json")
 }
 
-/// `sandbox/<name>/control.json`: its daemon's keys (0600, #535 G4).
-pub fn sandbox_control(home: &Path, sandbox: &str) -> PathBuf {
-    sandbox_dir(home, sandbox).join("control.json")
-}
-
 /// `sandbox/<name>/workspace/`: one `<id>.json` per Workspace.
 pub fn workspace_dir(home: &Path, sandbox: &str) -> PathBuf {
     sandbox_dir(home, sandbox).join("workspace")

@@ -85,8 +85,8 @@ fn sandbox(root: &Path, name: &str, directory: &Path, uid: u32) {
         uid,
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (4_000_000, 1, format!("{:032x}", 7)),
-        port: 1,
+        process: Some((4_000_000, 1, format!("{:032x}", 7))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -95,11 +95,11 @@ fn sandbox(root: &Path, name: &str, directory: &Path, uid: u32) {
         &paths::sandbox_record(root, name),
         &SdkValue::map([
             ("name", t(name)),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -835,7 +835,13 @@ fn the_roots_are_the_workspaces_from_their_records_then_home_and_log() {
     for n in [2u8, 10, 1] {
         let id = format!("{n:064x}");
         let path = fx.run.join(format!("workspaces/{n}"));
-        let record = WorkspaceRecord::mounted(id.clone(), None, "main", path.to_str().unwrap(), 0);
+        let record = WorkspaceRecord::mounted(
+            id.clone(),
+            None,
+            ("api", "shop"),
+            ("main", path.to_str().unwrap()),
+            0,
+        );
         record.write(&folder.join(format!("{id}.json"))).unwrap();
     }
     let made = std::process::Command::new("mkfifo")

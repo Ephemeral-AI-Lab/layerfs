@@ -1,6 +1,7 @@
-//! A host directory a Sandbox's private root binds (#535 §6.3): a sqlite
-//! Store's directory is one, read-write at [`crate::SANDBOX_STORE`]; a
-//! PostgreSQL Store's Sandbox has none.
+//! A host directory a Sandbox's private root binds (#535 §6.3): the side
+//! root's whole `store/` folder (records layout 4), read-write at
+//! [`crate::SANDBOX_STORE`], so the daemon of every sqlite Store on this
+//! side finds its file there; a PostgreSQL Store's daemon uses none of it.
 use crate::RuntimeError;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,18 +17,21 @@ pub struct Bind {
 }
 
 impl Bind {
-    /// A sqlite Store's bind: the directory of the exact Store file `store`,
-    /// read-write at [`crate::SANDBOX_STORE`]. It is the same directory, so
-    /// SQLite's WAL and the writers' directory lock see the same inode as
-    /// every other opener on this kernel. Refuses a relative path, `.` or `..`, or a file at `/`.
-    pub fn store(store: &Path) -> Result<Self, RuntimeError> {
-        let plain = store.is_absolute()
-            && !(store.components()).any(|c| matches!(c, Component::ParentDir | Component::CurDir));
-        let directory = (store.parent())
-            .filter(|parent| plain && !parent.as_os_str().is_empty())
-            .ok_or(RuntimeError::Protocol("namespaces Store file"))?;
+    /// The Stores' bind: the side root's `store/` folder `stores`, whose
+    /// `<name>/store.sqlite` is sqlite Store `<name>`'s file, read-write at
+    /// [`crate::SANDBOX_STORE`]. It is the same directory, so SQLite's WAL
+    /// and the writers' directory lock see the same inode as every other
+    /// opener on this kernel. Refuses a relative path, `.` or `..`, or `/`.
+    pub fn stores(stores: &Path) -> Result<Self, RuntimeError> {
+        let plain = stores.is_absolute()
+            && stores != Path::new("/")
+            && !(stores.components())
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+        if !plain {
+            return Err(RuntimeError::Protocol("namespaces Stores folder"));
+        }
         Ok(Self {
-            host: directory.to_owned(),
+            host: stores.to_owned(),
             guest: PathBuf::from(crate::SANDBOX_STORE),
             read_write: true,
         })

@@ -2,7 +2,7 @@
 //! not running (conformance R3 F5): refused `Unavailable` with the command
 //! that starts the machine as its `fix`.
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_sandbox::record::SandboxRecord;
+use layerfs_sandbox::record::DaemonRecord;
 
 #[test]
 fn a_forward_on_a_stopped_machine_says_how_to_start_it() {
@@ -13,16 +13,9 @@ fn a_forward_on_a_stopped_machine_says_how_to_start_it() {
         ("address", SdkValue::text("127.0.0.1:1")),
         ("machine", SdkValue::text("dev")),
     ]);
-    let record = SandboxRecord::from_record(
-        "s1",
-        SdkValue::map([
-            ("name", SdkValue::text("s1")),
-            ("machine", SdkValue::text("dev")),
-            ("daemon", SdkValue::map([("forward", forward)])),
-        ]),
-    );
-    let daemon = record.daemon().expect("a daemon record");
-    let refusal = layerfs_sandbox::route::direct::check(&home, "s-1", daemon).unwrap_err();
+    // a daemon record that names the forward of its port
+    let daemon = DaemonRecord::from_record(&SdkValue::map([("forward", forward)]));
+    let refusal = layerfs_sandbox::route::direct::check(&home, "s-1", &daemon).unwrap_err();
     assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
     assert_eq!(
         refusal.message,

@@ -91,12 +91,12 @@ fn daemon(process: LocalProcess, runtime: &'static str, directory: &Path) -> Dae
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (
+        process: Some((
             process.pid,
             process.start,
             format!("{:032x}", process.boot.unwrap()),
-        ),
-        port: 1,
+        )),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -107,13 +107,13 @@ fn daemon(process: LocalProcess, runtime: &'static str, directory: &Path) -> Dae
 /// it started.
 fn sandbox(root: &Path, name: &str, machine: &str, daemon: Option<&DaemonRecord>) {
     let mut fields = vec![
+        ("layout", SdkValue::Int(4)),
         ("name", t(name)),
-        ("project", t("shop/api")),
         ("machine", t(machine)),
         ("id", t(name)),
         ("runtime", t("process")),
     ];
-    fields.extend(daemon.map(|daemon| ("daemon", daemon.to_record())));
+    fields.extend(daemon.map(|daemon| ("environment", daemon.to_record())));
     let record = SdkValue::Map(
         (fields.into_iter())
             .map(|(field, value)| (field.to_owned(), value))

@@ -63,7 +63,7 @@ const FORM: Form = Form::of(
         "observed_at",
         "message",
         "sandbox",
-        "project",
+        "stores",
         "machine",
         "platform",
         "image",
@@ -146,7 +146,11 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
 pub(super) fn facts(record: &SandboxRecord) -> Vec<(&'static str, SdkValue)> {
     vec![
         ("sandbox", SdkValue::text(record.name())),
-        ("project", SdkValue::opt_text(record.project())),
+        // records layout 4: bound to no project; the Stores its daemons serve
+        (
+            "stores",
+            SdkValue::List(record.stores().into_iter().map(SdkValue::Text).collect()),
+        ),
         ("machine", SdkValue::text(record.machine())),
         ("platform", SdkValue::opt_text(record.platform())),
         ("image", SdkValue::opt_text(record.image())),

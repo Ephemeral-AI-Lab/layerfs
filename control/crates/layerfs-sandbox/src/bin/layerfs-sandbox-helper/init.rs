@@ -1,8 +1,12 @@
 //! The two init stages. The outer one creates the namespaces, joins the
 //! cgroup and wires the Sandbox's own network, whose namespace it then
 //! holds; its first child, the inner one, is PID 1 of the new PID
-//! namespace, so it builds the private root, starts the daemon and reaps.
-//! The inner stage and the daemon stay on the machine's network: the
+//! namespace, so it builds the private root and reaps, forever (records
+//! layout 4): it starts no daemon. Each Store's daemon is started later by
+//! the `daemon` stage, which enters the inner stage's namespaces, and is
+//! reparented to the inner stage, which reaps it; a daemon's end ends only
+//! that daemon, and the Sandbox ends only with its cgroup's `cgroup.kill`.
+//! The inner stage and its daemons stay on the machine's network: a
 //! daemon's loopback listener, the worker's dial and its Store connection
 //! are unchanged. Only commands join the Sandbox's network (`exec`). The
 //! outer stage also holds the commands' own mount view
@@ -10,15 +14,16 @@
 //! launcher wrote the Sandbox a resolver file (the spec's `resolver`), that
 //! file, while the daemon still resolves through the machine's own. The
 //! inner stage, once its root is built and shared, says so on its standard
-//! input, a socket to the outer one, and starts the daemon only once the
-//! outer one answers that the view is made.
+//! input, a socket to the outer one; once the outer one made the view, it
+//! answers the inner one and writes `ready` in the Sandbox's directory: the
+//! inner stage's host process id, which the launcher waits for.
 //! Neither stage retries anything: a failure ends the stage and is written
 //! to the Sandbox's daemon log, which the start's error keeps.
 use super::{netns, root};
 use layerfs_sandbox::HelperSpec;
 use nix::{
     sched::{setns, unshare, CloneFlags},
-    sys::wait::{waitpid, WaitStatus},
+    sys::wait::waitpid,
     unistd::Pid,
 };
 use std::{
@@ -34,12 +39,18 @@ use std::{
 const BUILT: u8 = b'b';
 /// What the outer stage answers once the commands' view is made.
 const VIEW: u8 = b'v';
+/// The file in the Sandbox's directory the outer stage writes once the
+/// Sandbox is ready: the inner stage's host process id and a newline.
+const READY: &str = "ready";
+/// Pause of an inner stage with no child left to reap.
+const IDLE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The outer init stage: joins the Sandbox's cgroup, becomes the first
 /// process of its mount, PID and IPC namespaces, wires the Sandbox's network
 /// (`netns::wire`), starts the inner stage on the machine's network and
-/// then holds the Sandbox's. Its exit code is the daemon's, so the Sandbox
-/// ends when the daemon does, and its network with it.
+/// then holds the Sandbox's. Once the commands' view is made it writes
+/// [`READY`]. It ends only when the inner stage does, whose exit code it
+/// answers, and the Sandbox's network with it.
 pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
     let spec = read(spec_path)?;
     join(&spec.cgroup)?;
@@ -85,7 +96,11 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
     // and its commands' mount view: every command joins it through
     // `/proc/<this pid>/ns/mnt`; a failure ends the Sandbox before its
     // daemon starts, so no command ever runs without it
-    if let Err(error) = view(gate, spec.resolver.as_deref()) {
+    let viewed = view(gate, spec.resolver.as_deref()).and_then(|made| match made {
+        true => ready(&spec.sandbox, inner.id()),
+        false => Ok(()),
+    });
+    if let Err(error) = viewed {
         let _ = inner.kill();
         let _ = inner.wait();
         return Err(error);
@@ -97,48 +112,46 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
 }
 
 /// The inner init stage, PID 1 of the Sandbox's PID namespace: builds and
-/// pivots to the private root, starts the daemon as root and reaps, so no
-/// process of the Sandbox is left a zombie.
+/// pivots to the private root, then reaps every process reparented to it
+/// (each Store's daemon, a command's orphan), forever, so none is left a
+/// zombie. It starts no daemon, and a daemon's end ends nothing else.
 pub(super) fn inner(spec_path: &Path) -> Result<i32, String> {
     let spec = read(spec_path)?;
     root::build(&spec)?;
     root::pivot(&spec.root)?;
     root::share()?;
     built()?;
-    let daemon = daemon(&spec)?
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("starting the daemon: {error}"))?;
-    let daemon_pid = Pid::from_raw(
-        i32::try_from(daemon.id()).map_err(|_| "daemon process id width".to_owned())?,
-    );
     loop {
-        match waitpid(None, None) {
-            Ok(WaitStatus::Exited(pid, code)) if pid == daemon_pid => return Ok(code),
-            Ok(WaitStatus::Signaled(pid, signal, _)) if pid == daemon_pid => {
-                return Ok(128 + signal as i32)
-            }
-            // an orphan of a command: reaped here, as PID 1 does
-            Ok(_) => continue,
-            Err(nix::errno::Errno::ECHILD) => {
-                return Err("the daemon ended without a waitable status".to_owned())
-            }
+        match waitpid(None::<Pid>, None) {
+            Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+            // nothing to reap yet: the next daemon or command comes later
+            Err(nix::errno::Errno::ECHILD) => std::thread::sleep(IDLE),
             Err(error) => return Err(format!("reaping the Sandbox's processes: {error}")),
         }
     }
 }
 
+/// Writes [`READY`] in Sandbox directory `sandbox`: the inner stage's host
+/// process id `inner`, written whole to a temporary name and renamed, so the
+/// launcher never reads half of it.
+fn ready(sandbox: &Path, inner: u32) -> Result<(), String> {
+    let file = sandbox.join(READY);
+    let written = sandbox.join(".ready");
+    fs::write(&written, format!("{inner}\n"))
+        .and_then(|()| fs::rename(&written, &file))
+        .map_err(|error| format!("writing {}: {error}", file.display()))
+}
+
 /// The outer stage's half of the gate: once the inner stage says its root
 /// is built (end of file instead: it failed, and its own error is in the
-/// log), the commands' view with the `written` resolver file, if any, then
-/// the answer that lets the inner stage start the daemon. Any other byte ends
-/// the Sandbox, naming it in the log.
-fn view(mut gate: UnixStream, written: Option<&Path>) -> Result<(), String> {
+/// log; `false`), the commands' view with the `written` resolver file, if
+/// any, then the answer that lets the inner stage go on (`true`). Any other
+/// byte ends the Sandbox, naming it in the log.
+fn view(mut gate: UnixStream, written: Option<&Path>) -> Result<bool, String> {
     let mut said = [0u8; 1];
     match gate.read(&mut said) {
         Ok(1) if said[0] == BUILT => {}
-        Ok(0) => return Ok(()),
+        Ok(0) => return Ok(false),
         Ok(_) => {
             return Err(format!(
                 "the init stages' gate: the inner stage said {:?}, not that its root is built",
@@ -149,12 +162,13 @@ fn view(mut gate: UnixStream, written: Option<&Path>) -> Result<(), String> {
     }
     root::commands_view(written)?;
     gate.write_all(&[VIEW])
-        .map_err(|error| format!("answering the init stages' gate: {error}"))
+        .map_err(|error| format!("answering the init stages' gate: {error}"))?;
+    Ok(true)
 }
 
 /// The inner stage's half of the gate, on its standard input: says the root
 /// is built and waits for the commands' view; anything else ends the stage
-/// before the daemon starts.
+/// before the Sandbox is ready.
 fn built() -> Result<(), String> {
     let fd: OwnedFd = std::io::stdin()
         .as_fd()
@@ -171,27 +185,10 @@ fn built() -> Result<(), String> {
     }
 }
 
-/// The daemon's command line (`HelperSpec::daemon_command`: through the
-/// runtime layer's loader when the spec names one). Its environment is this
-/// stage's, which the launcher cleared (only `PATH` and LayerFS's own
-/// settings), plus what `daemon_command` sets (the runtime and the allocator
-/// limits), with no `LD_` variable, so nothing reaches the loader but the
-/// bundle's libraries.
-fn daemon(spec: &HelperSpec) -> Result<Command, String> {
-    let mut daemon = spec
-        .daemon_command()
-        .map_err(|error| format!("starting the daemon: {error}"))?;
-    for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(|name| name.starts_with("LD_")) {
-            daemon.env_remove(name);
-        }
-    }
-    Ok(daemon)
-}
-
 /// The leaf of the Sandbox's cgroup (the spec's `cgroup`), written by the
 /// Sandbox's own init stage: every process it creates afterwards inherits
-/// it, so one write to the Sandbox group's `cgroup.kill` ends them all.
+/// it, and each daemon is started inside it, so one write to the Sandbox
+/// group's `cgroup.kill` ends them all.
 fn join(cgroup: &Path) -> Result<(), String> {
     let pid = nix::unistd::getpid().as_raw();
     let mut file = fs::OpenOptions::new()
@@ -202,7 +199,7 @@ fn join(cgroup: &Path) -> Result<(), String> {
         .map_err(|error| format!("joining the Sandbox's cgroup: {error}"))
 }
 
-fn read(spec_path: &Path) -> Result<HelperSpec, String> {
+pub(super) fn read(spec_path: &Path) -> Result<HelperSpec, String> {
     let bytes =
         fs::read(spec_path).map_err(|error| format!("reading {}: {error}", spec_path.display()))?;
     HelperSpec::parse(&bytes).map_err(|error| format!("reading {}: {error}", spec_path.display()))

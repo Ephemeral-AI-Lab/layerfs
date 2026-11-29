@@ -29,7 +29,6 @@ fn t(s: &str) -> SdkValue {
 
 fn create(home: &Path, name: &str, image: Option<&str>) -> SdkRefusal {
     let mut fields = vec![
-        ("project".to_owned(), t("shop/api")),
         ("name".to_owned(), t(name)),
         ("machine".to_owned(), t("docker")),
     ];

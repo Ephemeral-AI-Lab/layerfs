@@ -21,7 +21,7 @@ pub fn call(
     match call {
         Call::ListWorkspaces { .. } => {
             let directory = crate::record::discovery::sandbox_dir(&host)?;
-            listed(daemon_backend(&host, &call)?, &directory)
+            listed(every_daemon(&host, &call, &directory)?, &directory)
         }
         // the operator view of control admission and retained failures
         // (#540): a bounded read model, never a product operation
@@ -123,11 +123,60 @@ fn listed(answer: SdkValue, directory: &std::path::Path) -> Outcome {
     Ok(crate::status::run_folder::merged(listed, read.as_ref()))
 }
 
-/// A daemon backend call through the named Sandbox of the project: its
-/// Workspaces and the read model that lists them. `deploy` only selects how this process dials
-/// the daemon, so it is not sent on.
-fn daemon_backend(host: &Host, call: &Call) -> Outcome {
-    let state = registry::sandbox_live(host)?;
+/// The Workspace list of every daemon the Sandbox runs (records layout 4),
+/// one answer: `kind` `ok`, each daemon's Workspaces in Store order, and
+/// the lists' versions joined (`<store>/<project>=<version>,...`). A
+/// daemon lists the Workspaces of one project per request (the request
+/// names it), so each daemon is asked once for each project its Workspace
+/// records here name; one with none is not asked. A call naming a
+/// Workspace asks only its daemon, for its project. A Sandbox with no
+/// daemon yet lists none.
+fn every_daemon(host: &Host, call: &Call, directory: &std::path::Path) -> Outcome {
+    let recorded = crate::record::discovery::workspaces(directory)?;
+    let named = |record: &crate::record::WorkspaceRecord| {
+        Some((record.store()?.to_owned(), record.project()?.to_owned()))
+    };
+    let lists: std::collections::BTreeSet<(String, String)> = match call.path() {
+        Some(path) => (crate::record::discovery::workspace_at(directory, path)?)
+            .as_ref()
+            .and_then(named)
+            .into_iter()
+            .collect(),
+        None => {
+            let stores = crate::record::discovery::daemon_stores(directory)?;
+            (recorded.iter().filter_map(|(_, record)| named(record)))
+                .filter(|(store, _)| stores.contains(store))
+                .collect()
+        }
+    };
+    let mut workspaces = Vec::new();
+    let mut versions = Vec::new();
+    for (store, project) in lists {
+        let host = Host {
+            project: project.clone(),
+            ..host.clone()
+        };
+        let answer = daemon_backend(&host, &store, call)?;
+        if let Some(SdkValue::List(items)) = answer.get("workspaces") {
+            workspaces.extend(items.iter().cloned());
+        }
+        versions.push(format!(
+            "{store}/{project}={}",
+            answer.get_text("version").unwrap_or("")
+        ));
+    }
+    Ok(SdkValue::map([
+        ("kind", SdkValue::text("ok")),
+        ("version", SdkValue::text(versions.join(","))),
+        ("workspaces", SdkValue::List(workspaces)),
+    ]))
+}
+
+/// A daemon backend call through the daemon of Store `store` in the named
+/// Sandbox: its Workspaces and the read model that lists them. `deploy`
+/// only selects how this process dials the daemon, so it is not sent on.
+fn daemon_backend(host: &Host, store: &str, call: &Call) -> Outcome {
+    let state = registry::daemon_live(host, store)?;
     if let Some(path) = call.path() {
         crate::record::unmount_guard::check(&state, path)?;
     }
@@ -152,12 +201,27 @@ fn daemon_backend(host: &Host, call: &Call) -> Outcome {
     answer.map_err(crate::route::daemon::refusal::sdk_error)
 }
 
-/// The daemon's `backend.daemon.connection_failures` read model (#540): the
-/// connection the Workspace list lent from the Sandbox's pool, under one
+/// The `backend.daemon.connection_failures` read model (#540) of the
+/// Sandbox's first daemon (records layout 4: by Store name): the
+/// connection the Workspace list lent from that daemon's pool, under one
 /// bound for admission and the exchange (#543). Nothing starts: the caller
-/// asks only a Sandbox this process still reaches.
+/// asks only a daemon this process still reaches; a Sandbox with none is
+/// `NotMounted`.
 fn capacity(host: &Host) -> Outcome {
-    let state = registry::sandbox_live(host)?;
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    let store = (crate::record::discovery::daemon_stores(&directory)?
+        .into_iter()
+        .next())
+    .ok_or_else(|| {
+        refused(
+            "NotMounted",
+            format!(
+                "Sandbox {} runs no daemon yet",
+                host.sandbox().unwrap_or("")
+            ),
+        )
+    })?;
+    let state = registry::daemon_live(host, &store)?;
     crate::status::capacity::lent(&state.controls)
 }
 

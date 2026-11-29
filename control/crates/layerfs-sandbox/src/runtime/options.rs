@@ -69,12 +69,15 @@ pub struct LocalRecord {
 /// init process identity and listener port), the image digest its root is
 /// an overlay of, so a reopen finds the same unpacked image, and its network
 /// (`<host end> <guest address>/31`), a copy of what the kernel holds while
-/// its init stage lives.
+/// its init stage lives; and its inner init stage (`inner`: process id and
+/// start time), PID 1 of its namespaces, which each daemon start enters
+/// (records layout 4).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NamespaceRecord {
     pub local: LocalRecord,
     pub image: crate::Image,
     pub network: Option<String>,
+    pub inner: Option<(u32, u64)>,
 }
 impl NamespaceRecord {
     /// The physical local facts every record of this backend keeps.

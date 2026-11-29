@@ -178,7 +178,11 @@ fn a_retired_docker_sandbox_is_refused_and_remove_forgets_it() {
         for (name, args) in [
             (
                 "workspace.mount",
-                vec![("sandbox", t("d1")), ("branch", t("dev"))],
+                vec![
+                    ("project", t("shop/api")),
+                    ("branch", t("dev")),
+                    ("sandbox", t("d1")),
+                ],
             ),
             ("workspace.status", vec![("workspace", t("d1:x"))]),
             (

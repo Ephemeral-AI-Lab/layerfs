@@ -192,11 +192,7 @@ fn sandbox(home: &Path, project: &str, name: &str, machine: &str) -> Box {
     ok(
         home,
         "sandbox.create",
-        &[
-            ("project", t(project)),
-            ("name", t(name)),
-            ("machine", t(machine)),
-        ],
+        &[("name", t(name)), ("machine", t(machine))],
     );
     // `sandbox get`'s long form answers the Sandbox's own network: its
     // host end, named for its runtime id, and its commands' address
@@ -228,7 +224,11 @@ fn sandbox(home: &Path, project: &str, name: &str, machine: &str) -> Box {
     let mounted = ok(
         home,
         "workspace.mount",
-        &[("sandbox", t(name)), ("branch", t(name))],
+        &[
+            ("project", t(project)),
+            ("branch", t(name)),
+            ("sandbox", t(name)),
+        ],
     );
     Box {
         name: name.to_owned(),

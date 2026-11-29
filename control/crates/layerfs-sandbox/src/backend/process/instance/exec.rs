@@ -52,7 +52,7 @@ impl Sandbox {
         stderr: &mut (dyn Write + Send),
     ) -> Result<ExecExit, Box<WireFailure>> {
         check(request).map_err(|cause| self.failure(cause))?;
-        self.endpoint()?;
+        self.live()?;
         let mut command = Command::new(&request.arguments[0]);
         command
             .args(&request.arguments[1..])

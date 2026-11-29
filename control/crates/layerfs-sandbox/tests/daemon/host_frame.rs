@@ -28,6 +28,7 @@ fn sent(call: Call, message: Message) -> Sent {
         postgresql: None,
         machine: None,
         reach_hint: None,
+        others: Vec::new(),
     }
 }
 
@@ -75,6 +76,7 @@ fn a_mount_frame_names_writeback_only_when_asked() {
         branch: Some("dev".to_owned()),
         name: Some("w2".to_owned()),
         writeback,
+        workspaces: None,
     };
     let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
     assert!(
@@ -111,6 +113,7 @@ fn a_frame_reads_back_to_its_request() {
             branch: Some("dev".to_owned()),
             name: Some("w2".to_owned()),
             writeback: true,
+            workspaces: Some(4),
         },
         Call::Exec {
             path: Some("/w".to_owned()),

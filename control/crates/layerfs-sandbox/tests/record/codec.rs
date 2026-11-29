@@ -43,7 +43,8 @@ fn typed_fields_read_as_the_untyped_record_read_them() {
     assert_eq!(record.id(), None);
     assert_eq!(record.image(), None);
     assert_eq!(record.machine(), "docker");
-    let daemon = record.daemon().unwrap();
+    // a record of layout 3 keeps its one daemon as `daemon`
+    let daemon = record.layout_3_daemon().unwrap();
     assert_eq!(daemon.name(), Some("lfs-x-b"));
     assert!(daemon.retired());
     // a Sandbox of the retired docker backend names the container its
@@ -90,7 +91,13 @@ fn a_started_record_keeps_its_fields_in_place_and_adds_the_rest_last() {
 
 #[test]
 fn a_workspace_record_is_written_in_its_order() {
-    let named = WorkspaceRecord::mounted("ab".to_owned(), Some("w2"), "dev", "/w/2", 2);
+    let named = WorkspaceRecord::mounted(
+        "ab".to_owned(),
+        Some("w2"),
+        ("api", "shop"),
+        ("dev", "/w/2"),
+        2,
+    );
     let dir = std::env::temp_dir().join(format!("lfs-record-codec-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -101,7 +108,7 @@ fn a_workspace_record_is_written_in_its_order() {
     assert_eq!(
         text.trim_end(),
         format!(
-            r#"{{"v":1,"id":"ab","name":"w2","branch":"dev","path":"/w/2","namespace":2,"created":{created}"#
+            r#"{{"v":1,"id":"ab","name":"w2","project":"api","store":"shop","branch":"dev","path":"/w/2","namespace":2,"created":{created}"#
         )
     );
     let read = WorkspaceRecord::read(&file).unwrap().unwrap();
@@ -109,7 +116,8 @@ fn a_workspace_record_is_written_in_its_order() {
         (read.name(), read.path(), read.namespace()),
         (Some("w2"), Some("/w/2"), Some(2))
     );
-    let plain = WorkspaceRecord::mounted("cd".to_owned(), None, "dev", "/w/1", 1);
+    let plain =
+        WorkspaceRecord::mounted("cd".to_owned(), None, ("api", "shop"), ("dev", "/w/1"), 1);
     plain.write(&file).unwrap();
     assert!(!std::fs::read_to_string(&file).unwrap().contains("\"name\""));
     std::fs::remove_dir_all(dir).unwrap();
@@ -233,14 +241,8 @@ fn unmount_guard_forceable_rejects_crashed_and_already_forced_records() {
 fn a_created_sandbox_records_one_generation_that_round_trips() {
     let home = scratch_home("codec");
     let op = Op::begin("sandbox.create", "create", SdkValue::Null).expect("intent");
-    let record = SandboxRecord::creating(
-        &home,
-        "t1",
-        "shop/api",
-        layerfs_home::names::HOST_MACHINE,
-        &op,
-    )
-    .expect("record");
+    let record = SandboxRecord::creating(&home, "t1", layerfs_home::names::HOST_MACHINE, None, &op)
+        .expect("record");
     let generation = record.generation().expect("a generation").to_owned();
     assert!(!generation.is_empty());
     let id = layerfs_home::disk::opened(&home).expect("home").id;
@@ -280,14 +282,8 @@ fn a_generation_is_minted_past_the_retired_one_after_a_backwards_clock() {
     .write(&home)
     .expect("tombstone");
     let op = Op::begin("sandbox.create", "create", SdkValue::Null).expect("intent");
-    let record = SandboxRecord::creating(
-        &home,
-        "t1",
-        "shop/api",
-        layerfs_home::names::HOST_MACHINE,
-        &op,
-    )
-    .expect("record");
+    let record = SandboxRecord::creating(&home, "t1", layerfs_home::names::HOST_MACHINE, None, &op)
+        .expect("record");
     let generation = record.generation().expect("a generation");
     assert_eq!(
         layerfs_history::compare_place(&future, generation),

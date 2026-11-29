@@ -58,7 +58,7 @@ fn a_bind_is_refused_where_the_backend_does_not_bind() {
         RuntimeError,
     };
     use std::time::Duration;
-    let bind = Bind::store(std::path::Path::new("/srv/store/store.sqlite")).unwrap();
+    let bind = Bind::stores(std::path::Path::new("/srv/store")).unwrap();
     let request = LaunchRequest {
         name: "binds-1".into(),
         daemon_executable: "/does-not-exist/layerfs-daemon".into(),

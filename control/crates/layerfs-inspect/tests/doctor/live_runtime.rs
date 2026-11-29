@@ -78,7 +78,11 @@ fn field(value: &mut SdkValue, key: &str, new: SdkValue) {
     map.push((key.into(), new));
 }
 fn keys(home: &Path, mutate: impl FnOnce(&mut SdkValue)) {
-    let path = paths::sandbox_control(home, "b6-native");
+    // records layout 4: the keys of the Sandbox's first daemon
+    let sandbox = paths::sandbox_dir(home, "b6-native");
+    let record = read_record(&sandbox.join("record.json")).unwrap().unwrap();
+    let store = layerfs_sandbox::record::SandboxRecord::from_record("b6-native", record).stores();
+    let path = sandbox.join("daemon").join(&store[0]).join("control.json");
     let mut value = read_record(&path).unwrap().unwrap();
     mutate(&mut value);
     write_record(&path, &value).unwrap();

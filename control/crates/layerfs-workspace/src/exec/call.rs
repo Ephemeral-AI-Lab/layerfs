@@ -107,6 +107,7 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         message: Message::Absent,
         image: None,
         start: None,
+        project: None,
     };
     let out = match &running {
         // the worker tells when the command started: its stop handle is

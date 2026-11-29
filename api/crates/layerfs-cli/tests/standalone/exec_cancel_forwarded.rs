@@ -243,27 +243,39 @@ fn home_with(tag: &str, worker: SocketAddr) -> PathBuf {
     );
     record(
         paths::sandbox_record(&home, "b1"),
+        // records layout 4: an environment whose daemon of Store `dock`
+        // this host reaches through a forward
         SdkValue::map([
             ("name", t("b1")),
             ("id", t("b1")),
-            ("project", t("dock/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("box")),
             (
-                "daemon",
-                SdkValue::map([
+                "environment",
+                SdkValue::map([("runtime", t("namespaces")), ("platform", t("lima"))]),
+            ),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("dock")),
+                    ("state", t("started")),
                     (
                         "forward",
                         SdkValue::map([("address", t(&gone().to_string())), ("machine", t("box"))]),
                     ),
-                    ("runtime", t("namespaces")),
-                    ("platform", t("lima")),
-                ]),
+                ])]),
             ),
         ]),
     );
     record(
         paths::sandbox_dir(&home, "b1").join(format!("workspace/{WS}.json")),
-        SdkValue::map([("id", t(WS)), ("path", t("/w/1")), ("name", t("one"))]),
+        SdkValue::map([
+            ("id", t(WS)),
+            ("path", t("/w/1")),
+            ("name", t("one")),
+            ("project", t("api")),
+            ("store", t("dock")),
+        ]),
     );
     home
 }

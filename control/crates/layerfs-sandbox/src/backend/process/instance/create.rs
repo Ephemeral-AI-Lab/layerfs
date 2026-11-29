@@ -33,6 +33,57 @@ pub struct LocalCreateFailure {
 }
 
 impl Local {
+    /// Makes the named environment's directory (0755) once: its commands'
+    /// scratch folder `tmp` (1777), `daemon` (0755), where each of its
+    /// daemons gets a folder of its own, and `workspaces`, a link to
+    /// `mount_home` (#846), where every daemon of it mounts. No process is
+    /// started. A failure after the directory was made returns it.
+    pub fn create_environment(
+        &self,
+        labels: Vec<(String, String)>,
+        mount_home: &Path,
+    ) -> Result<Sandbox, Box<LocalCreateFailure>> {
+        let fail = |phase, sandbox, cause| {
+            Box::new(LocalCreateFailure {
+                phase,
+                sandbox,
+                cause,
+            })
+        };
+        let paths = self
+            .paths()
+            .map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
+        match fs::symlink_metadata(&paths.directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(fail(LocalPhase::Validate, None, error.into())),
+            Ok(_) => {
+                let cause = RuntimeError::Protocol("local Sandbox directory exists");
+                return Err(fail(LocalPhase::Validate, None, cause));
+            }
+        }
+        let id = crate::ContainerId::random()
+            .map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&paths.directory)
+            .map_err(|error| fail(LocalPhase::Create, None, error.into()))?;
+        let mut sandbox = Sandbox::unstarted(id, paths.directory.clone(), labels);
+        sandbox.environment = true;
+        let made = (|| {
+            fs::set_permissions(&paths.directory, Permissions::from_mode(0o755))?;
+            fs::DirBuilder::new().mode(0o700).create(&paths.tmp)?;
+            fs::set_permissions(&paths.tmp, Permissions::from_mode(0o1777))?;
+            let daemons = paths.directory.join("daemon");
+            fs::DirBuilder::new().mode(0o755).create(&daemons)?;
+            fs::set_permissions(&daemons, Permissions::from_mode(0o755))?;
+            std::os::unix::fs::symlink(mount_home, &paths.mounts)
+        })();
+        match made {
+            Ok(()) => Ok(sandbox),
+            Err(error) => Err(fail(LocalPhase::Create, Some(sandbox), error.into())),
+        }
+    }
+
     /// Makes the named Sandbox's directory, writes `config` (the encoded
     /// daemon setup naming [`Self::paths`]) 0600, spawns `executable
     /// --config <setup>` in its own process group with no inherited

@@ -37,6 +37,10 @@ pub struct Sent {
     pub machine: Option<String>,
     /// What a failed reach check suggests.
     pub reach_hint: Option<String>,
+    /// The Sandbox's other daemons' Stores (records layout 4, D3): each
+    /// one's record and, for a PostgreSQL Store an operation dials, its
+    /// resolved server.
+    pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
 }
 
 fn text(value: &str) -> SdkValue {
@@ -93,6 +97,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             branch,
             name,
             writeback,
+            workspaces,
         } => {
             fields.push(("branch", opt(branch)));
             fields.extend(name.as_deref().map(|n| ("name", text(n))));
@@ -100,6 +105,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             if *writeback {
                 fields.push(("writeback", SdkValue::Bool(true)));
             }
+            fields.extend(workspaces.map(|k| ("workspaces", SdkValue::Int(i64::from(k)))));
         }
         Call::Exec {
             path,
@@ -188,6 +194,19 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
         frame.extend(sent.machine.as_deref().map(|m| ("machine", text(m))));
         frame.extend(sent.reach_hint.as_deref().map(|h| ("reach_hint", text(h))));
     }
+    if !sent.others.is_empty() {
+        let others = (sent.others.iter())
+            .map(|(store, record, postgresql)| {
+                let mut fields = vec![
+                    ("store", text(store)),
+                    ("store_record", record.to_record().clone()),
+                ];
+                fields.extend(postgresql.as_ref().map(|pg| ("postgresql", pg.encode())));
+                map(fields)
+            })
+            .collect();
+        frame.push(("others", SdkValue::List(others)));
+    }
     let more = fields(&sent.call, &sent.message, sent.sandbox.as_deref());
     frame.push(("more", map(more)));
     Ok(map(frame))
@@ -221,11 +240,24 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
     let project = frame.get_text("project").unwrap_or("").to_owned();
     // a PostgreSQL Store's URL and saved login stay with the caller: the
     // request's `postgresql` carries what this side dials (#535 §7.4)
-    let record = match frame.get("store_record").cloned().unwrap_or_default() {
+    let without_url = |value: Option<&SdkValue>| match value.cloned().unwrap_or_default() {
         SdkValue::Map(fields) => {
             SdkValue::Map(fields.into_iter().filter(|(n, _)| n != "url").collect())
         }
         other => other,
+    };
+    let record = without_url(frame.get("store_record"));
+    let others = match frame.get("others") {
+        Some(SdkValue::List(items)) => (items.iter())
+            .filter_map(|item| {
+                let store = item.get_text("store")?.to_owned();
+                let record =
+                    StoreRecord::from_record(&store, without_url(item.get("store_record")));
+                let postgresql = item.get("postgresql").map(PgSelection::read);
+                Some((store, record, postgresql))
+            })
+            .collect(),
+        _ => Vec::new(),
     };
     let sent_project = frame.get("project_record").cloned().unwrap_or_default();
     let more = frame.get("more").cloned().unwrap_or_default();
@@ -246,6 +278,7 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
         postgresql: frame.get("postgresql").map(PgSelection::read),
         machine: frame.get_text("machine").map(str::to_owned),
         reach_hint: frame.get_text("reach_hint").map(str::to_owned),
+        others,
     })
 }
 
@@ -279,6 +312,9 @@ fn call(op: Op, more: &SdkValue) -> Call {
             branch: text("branch"),
             name: text("name"),
             writeback: more.get_bool("writeback"),
+            workspaces: more
+                .get_int("workspaces")
+                .and_then(|k| u32::try_from(k).ok()),
         },
         Op::Exec => Call::Exec {
             path: text("path"),

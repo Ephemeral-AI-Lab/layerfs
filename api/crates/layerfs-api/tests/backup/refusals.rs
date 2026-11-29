@@ -87,9 +87,16 @@ fn restore_over_a_store_with_a_running_sandbox_is_in_use() {
     write_record(
         &paths::sandbox_record(&home, "tests"),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t("tests")),
-            ("project", t("shop/api")),
             ("machine", t("docker")),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("shop")),
+                    ("state", t("started")),
+                ])]),
+            ),
         ]),
     )
     .unwrap();

@@ -470,12 +470,14 @@ fn each_problem_gives_one_finding_naming_its_fix() {
     let bucket = paths::bucket_record(&home, "b1");
     write_entity(&bucket, &SdkValue::map([("name", t("b1"))])).unwrap();
     std::fs::set_permissions(&bucket, std::fs::Permissions::from_mode(0o644)).unwrap();
-    // a Sandbox whose Store is gone
+    // a Sandbox with a daemon of a Store that is gone (records layout 4)
+    let daemon = SdkValue::map([("store", t("gone")), ("state", t("started"))]);
     let sandbox = SdkValue::map([
+        ("layout", SdkValue::Int(4)),
         ("name", t("sx")),
-        ("project", t("gone/p")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ("id", t("sx")),
+        ("daemons", SdkValue::List(vec![daemon])),
     ]);
     write_entity(&paths::sandbox_record(&home, "sx"), &sandbox).unwrap();
     // a Store on a machine with no record

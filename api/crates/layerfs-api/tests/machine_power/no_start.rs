@@ -81,7 +81,14 @@ fn home_with_stopped_vm(tag: &str) -> PathBuf {
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("shop")),
+                    ("state", t("started")),
+                ])]),
+            ),
             ("machine", t("dev")),
             ("id", t("s-1")),
             ("state", t("running")),

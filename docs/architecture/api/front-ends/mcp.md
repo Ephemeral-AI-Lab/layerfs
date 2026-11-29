@@ -157,7 +157,7 @@ built addon).
 | `file.mv` | work | work, admin | read and change files in a Branch; each write is one explicit Commit; the `agent` profile |
 | `file.cp` | admin | admin | read and change files in a Branch; each write is one explicit Commit; the `full` profile (administration) |
 | `file.apply` | admin | admin | read and change files in a Branch; each write is one explicit Commit; the `full` profile (administration) |
-| `sandbox.create` | work | work, admin | start a Sandbox, and with --mount mount a Branch in it; the `agent` profile |
+| `sandbox.create` | work | work, admin | start a Sandbox; each mount starts its Store's daemon in it; the `agent` profile |
 | `sandbox.list` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
 | `sandbox.get` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
 | `sandbox.remove` | admin | admin | stop a Sandbox and remove it; the `full` profile (administration) |

@@ -100,7 +100,13 @@ fn machine_in(parent: &Path, tag: &str) -> Machine {
     write(data.join("log/worker.log"), "launched\n", 0o600);
     write(data.join("incoming/private"), "staged\n", 0o600);
     sandbox(&data, "s1", &run);
-    write(paths::sandbox_control(&data, "s1"), "keys", 0o600);
+    // records layout 4: the keys of the Sandbox's daemon of Store shop
+    std::fs::create_dir_all(paths::sandbox_dir(&data, "s1").join("daemon/shop")).unwrap();
+    write(
+        paths::sandbox_dir(&data, "s1").join("daemon/shop/control.json"),
+        "keys",
+        0o600,
+    );
     std::fs::create_dir_all(layerfs.join("state")).unwrap();
     write(layerfs.join("state/secret"), "s3cret", 0o600);
     write(layerfs.join("state/worker.pid"), "77\n", 0o644);
@@ -130,8 +136,8 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (4_000_000, 1, format!("{:032x}", 7)),
-        port: 1,
+        process: Some((4_000_000, 1, format!("{:032x}", 7))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -140,11 +146,11 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
         &paths::sandbox_record(root, name),
         &SdkValue::map([
             ("name", t(name)),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -369,7 +375,11 @@ fn a_layerfs_folder_is_read_beneath_itself_and_keeps_what_layerfs_keeps() {
     let record = at(data, &store.join("record.json"), &[]).unwrap();
     assert_eq!(record.get_text("content"), Some("{}"));
     invalid(
-        at(data, &paths::sandbox_control(data, "s1"), &[]),
+        at(
+            data,
+            &paths::sandbox_dir(data, "s1").join("daemon/shop/control.json"),
+            &[],
+        ),
         "kept private by LayerFS",
     );
 
@@ -385,7 +395,13 @@ fn a_layerfs_folder_is_read_beneath_itself_and_keeps_what_layerfs_keeps() {
     mode(&fx.run.join("workspaces/2"), 0o000);
     let id = format!("{:064x}", 1);
     let mounted = fx.run.join("workspaces/1");
-    let record = WorkspaceRecord::mounted(id.clone(), None, "main", mounted.to_str().unwrap(), 0);
+    let record = WorkspaceRecord::mounted(
+        id.clone(),
+        None,
+        ("api", "shop"),
+        ("main", mounted.to_str().unwrap()),
+        0,
+    );
     let folder = paths::workspace_dir(data, "s1");
     record.write(&folder.join(format!("{id}.json"))).unwrap();
     let started = Instant::now();
@@ -947,7 +963,11 @@ fn from_the_root_only_what_every_user_may_read_is_opened() {
         "kept private by LayerFS",
     );
     invalid(
-        at(data, &open.join("data/sandbox/s1/control.json"), &[]),
+        at(
+            data,
+            &open.join("data/sandbox/s1/daemon/shop/control.json"),
+            &[],
+        ),
         "is not world-readable",
     );
 

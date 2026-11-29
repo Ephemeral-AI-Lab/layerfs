@@ -82,8 +82,8 @@ fn recorded(root: &Path, name: &str, directory: &Path) {
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (4_000_000, 1, format!("{:032x}", 7)),
-        port: 1,
+        process: Some((4_000_000, 1, format!("{:032x}", 7))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -93,11 +93,11 @@ fn recorded(root: &Path, name: &str, directory: &Path) {
         &SdkValue::map([
             ("v", SdkValue::Int(disk::RECORD_VERSION)),
             ("name", t(name)),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();

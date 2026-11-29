@@ -54,6 +54,33 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Clears the mount points `points` a daemon found dead left (records
+/// layout 4: a Sandbox's other daemons keep serving theirs, so its folder
+/// is not detached as a whole): each one still in the mount table is
+/// forced off once with `umount -f`, none may remain, then each folder is
+/// removed once (`rmdir`, which never enters a mount; one already gone or
+/// not empty is left), so the next daemon of that Store finds the name
+/// free. A point is matched by its path or its real path.
+pub(crate) fn clear(points: &[PathBuf]) -> io::Result<()> {
+    let wanted = |table: &[PathBuf]| -> Vec<PathBuf> {
+        (points.iter())
+            .flat_map(|point| [Some(point.clone()), point.canonicalize().ok()])
+            .flatten()
+            .filter(|point| table.contains(point))
+            .collect()
+    };
+    for point in wanted(&super::mount_points()?) {
+        super::force_unmount(&point)?;
+    }
+    if !wanted(&super::mount_points()?).is_empty() {
+        return Err(io::Error::other("a mount of the dead daemon remains"));
+    }
+    for point in points {
+        drop(std::fs::remove_dir(point));
+    }
+    Ok(())
+}
+
 /// The target of `directory`'s `workspaces` when it is a link: the mount
 /// home its daemon was given (#846). Read, never followed further.
 fn linked_home(directory: &Path) -> Option<PathBuf> {

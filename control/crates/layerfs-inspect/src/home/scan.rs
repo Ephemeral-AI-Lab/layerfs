@@ -167,16 +167,22 @@ fn store(home: &Path, name: &str, scanned: &mut Scanned, findings: &mut Findings
     Ok(())
 }
 
-/// One Sandbox's folder: its record, daemon keys and Workspace records.
+/// One Sandbox's folder: its record, its daemons' records and keys (records
+/// layout 4: `daemon/<store>/`, one per Store its record names) and its
+/// Workspace records.
 fn sandbox(home: &Path, name: &str, scanned: &mut Scanned, findings: &mut Findings) -> Result<()> {
     let entity = ("sandbox", name);
-    folder(&paths::sandbox_dir(home, name), entity, findings);
+    let directory = paths::sandbox_dir(home, name);
+    folder(&directory, entity, findings);
     if let Some(value) = record(&paths::sandbox_record(home, name), entity, true, findings) {
-        scanned
-            .sandboxes
-            .push(SandboxRecord::from_record(name, value));
+        let sandbox = SandboxRecord::from_record(name, value);
+        for store in sandbox.stores() {
+            let daemon = layerfs_sandbox::record::discovery::daemon_dir(&directory, &store);
+            record(&daemon.join("record.json"), entity, false, findings);
+            record(&daemon.join("control.json"), entity, false, findings);
+        }
+        scanned.sandboxes.push(sandbox);
     }
-    record(&paths::sandbox_control(home, name), entity, false, findings);
     let workspaces = paths::workspace_dir(home, name);
     folder(&workspaces, entity, findings);
     let entries = match std::fs::read_dir(&workspaces) {

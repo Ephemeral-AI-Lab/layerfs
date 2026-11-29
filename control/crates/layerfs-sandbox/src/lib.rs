@@ -77,7 +77,7 @@ pub use lifecycle::{SandboxCause, SandboxPhase};
 #[cfg(unix)]
 pub use backend::capabilities as backend_capabilities;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use backend::dispatch::{LaunchFailure, Runtime, Sandbox};
+pub use backend::dispatch::{Daemon, DaemonFailure, LaunchFailure, Runtime, Sandbox};
 #[cfg(target_os = "linux")]
 pub use backend::namespaces::{self, NamespaceProvider};
 #[cfg(unix)]

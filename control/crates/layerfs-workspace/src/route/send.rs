@@ -1,6 +1,8 @@
 //! The `workspace` family: each call goes to its Sandbox's machine, or,
 //! for a Sandbox whose daemon this host reaches (#535 G4), straight to its
-//! daemon; an exec always runs through the Sandbox's runtime, in its machine.
+//! daemon; an exec always runs through the Sandbox's runtime, in its
+//! machine. A mount names its project and starts that Store's daemon in
+//! the Sandbox when none runs there (records layout 4).
 use layerfs_home::names::{WorkspaceAt, WorkspaceName, WorkspaceRef};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
@@ -16,9 +18,11 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `workspace.mount(sandbox, branch, { name, writeback })`.
+/// `workspace.mount(project, branch, { sandbox, name, writeback })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
+    /// The project, `<store>/<project>`.
+    pub project: String,
     /// The Sandbox's name.
     pub sandbox: String,
     /// The Branch it mounts.
@@ -44,13 +48,18 @@ pub struct Mounted {
 /// character outside the Workspace name alphabet (lowercase letters,
 /// digits, `_`, `.`, `-`) replaced by `-`, cut to 63 characters and `_`,
 /// `.` and `-` trimmed from its ends. A Branch whose default is then empty
-/// or reserved is refused `InvalidInput` with a `fix` naming `--name`.
-pub fn default_name(sandbox: &str, branch: &str) -> Result<WorkspaceName> {
-    default_name_of(sandbox, branch, "")
+/// or reserved is refused `InvalidInput` with a `fix` naming `--name`; the
+/// mount it repeats is of `project` into Sandbox `sandbox`.
+pub fn default_name(project: &str, sandbox: &str, branch: &str) -> Result<WorkspaceName> {
+    default_name_of((project, sandbox), branch, "")
 }
 
 /// [`default_name`] of a mount whose `fix` keeps the options `flag`.
-fn default_name_of(sandbox: &str, branch: &str, flag: &str) -> Result<WorkspaceName> {
+fn default_name_of(
+    (project, sandbox): (&str, &str),
+    branch: &str,
+    flag: &str,
+) -> Result<WorkspaceName> {
     let mapped: String = (branch.chars())
         .map(|c| c.to_ascii_lowercase())
         .map(|c| match c {
@@ -71,7 +80,8 @@ fn default_name_of(sandbox: &str, branch: &str, flag: &str) -> Result<WorkspaceN
         with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {sandbox} {branch} --name <name>{flag}",
+                "layerfs workspace mount {project} {branch} --sandbox {sandbox} --name <name>{flag}",
+                project = shell_word(project),
                 sandbox = shell_word(sandbox),
                 branch = shell_word(branch)
             ),
@@ -144,10 +154,32 @@ fn unused_work(home: &Path, events: &mut Events<'_>, project: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A Workspace of the Sandbox, named `ws` from then on.
+/// The Workspaces a daemon of Sandbox `record` holds at most (K, D9): its
+/// create's `--workspaces`, else its machine's, else
+/// [`layerfs_sandbox::lifecycle::serve::WORKSPACES`].
+pub fn workspaces_k(home: &Path, record: &SandboxRecord) -> Result<u32> {
+    if let Some(k) = record.workspaces() {
+        return Ok(k);
+    }
+    let machine = layerfs_machine::record::machine::MachineRecord::read(home, record.machine())?;
+    Ok((machine.and_then(|machine| machine.int("workspaces")))
+        .and_then(|k| u32::try_from(k).ok())
+        .unwrap_or(layerfs_sandbox::lifecycle::serve::WORKSPACES))
+}
+
+/// A Workspace of the project in the Sandbox, named `ws` from then on.
+/// Under the home and Sandbox locks, before any effect: the Store may be
+/// used (`unblocked`), a daemon of it may run on the Sandbox's machine
+/// (`store_allowed`), a writeback mount is refused `Unsupported` where the
+/// Sandbox's route serves NFS (Phase B), and the Store's daemon entry is
+/// written `starting` when the Sandbox has none (D6), so a Store in-use
+/// check sees it from then on. The answer marks it started; a refusal after
+/// placement (`daemon: true`) too; `Unknown` leaves it starting; any other
+/// refusal drops the entry this mount added.
 pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Result<Mounted> {
     let home = home.to_path_buf();
     let name = request.sandbox.as_str();
+    let project = request.project.as_str();
     let record = sandbox_of(&home, name)?;
     // refused while a create or close holds the Sandbox, or left it
     // unresolved (#536 §7.1)
@@ -161,19 +193,18 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     };
     if branch == "main" {
         // main is the project's line of Layers, not a Branch (#535 terminal pass)
-        let project = record.project().unwrap_or("<project>").to_owned();
         let refusal = refused(
             "InvalidInput",
             "main is the project's published line, not a Branch, and is not mounted: fork a Branch from it and mount that",
         );
         // a runnable line (RC-4): fork a Branch no other has the name of
         // from main, then mount it
-        let work = unused_work(&home, events, &project);
+        let work = unused_work(&home, events, project);
         return Err(with_fix(
             refusal,
             format!(
-                "layerfs branch fork {project} {work} && layerfs workspace mount {sandbox} {work}{flag}",
-                project = shell_word(&project),
+                "layerfs branch fork {project} {work} && layerfs workspace mount {project} {work} --sandbox {sandbox}{flag}",
+                project = shell_word(project),
                 sandbox = shell_word(name),
             ),
         ));
@@ -182,31 +213,83 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // default the Branch's own, made valid
     let named = match &request.name {
         Some(text) => WorkspaceName::parse(text)?,
-        None => default_name_of(name, branch, flag)?,
+        None => default_name_of((project, name), branch, flag)?,
+    };
+    let (store, k, added) = {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        let target = layerfs_store::admin::route::resolve::target(&home, project)?;
+        target.record.unblocked()?;
+        let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
+        let record = sandbox_of(&home, name)?;
+        record.free()?;
+        layerfs_sandbox::lifecycle::store_allowed(&home, record.machine(), &target)?;
+        if request.writeback && record.route() == Some("nfs") {
+            return Err(refused(
+                "Unsupported",
+                format!(
+                    "Sandbox {name} serves its Workspaces over NFS, which has no kernel writeback cache: mount without --writeback"
+                ),
+            ));
+        }
+        let k = workspaces_k(&home, &record)?;
+        let added = record.daemon_of(&target.store).is_none();
+        if added {
+            let entry = layerfs_sandbox::record::DaemonEntry::starting(&target.store, k);
+            record.with_daemon_entry(entry).write(&home)?;
+        }
+        (target.store, k, added)
     };
     let call = Call::Mount {
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
         writeback: request.writeback,
+        workspaces: Some(k),
     };
-    let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
+    let taken = |refusal: SdkRefusal| {
+        match refusal.code.as_str() {
         "Exists" => with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {name} {branch} --name {named}-2{flag}",
+                "layerfs workspace mount {project} {branch} --sandbox {name} --name {named}-2{flag}",
+                project = shell_word(project),
                 name = shell_word(name),
                 branch = shell_word(branch),
                 named = shell_word(&named)
             ),
         ),
         _ => refusal,
+    }
     };
-    // a Sandbox whose daemon this host reaches is mounted from here
-    // (#535 G4); every other through its machine
-    let mounted = match direct::forwarded(&record) {
-        true => crate::route::direct::call(&home, events, &record, call, Message::Absent),
-        false => on_machine(&home, events, &record, call, crate::route::dispatch::call),
+    let asked = Asked {
+        call,
+        message: Message::Absent,
+        image: None,
+        start: None,
+        project: Some(project.to_owned()),
     };
+    let mounted = on_machine(&home, events, &record, asked, crate::route::dispatch::call);
+    // the Store's daemon entry, as the answer says (D6)
+    {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
+        if let Some(now) = layerfs_sandbox::record::SandboxRecord::read(&home, name)? {
+            let runs = match &mounted {
+                Ok(_) => Some(true),
+                Err(refusal) if refusal.detail.get_bool("daemon") => Some(true),
+                Err(refusal) if refusal.code == "Unknown" => None,
+                Err(_) => Some(false),
+            };
+            match (runs, now.daemon_of(&store)) {
+                (Some(true), Some(entry)) if entry.is_starting() => {
+                    now.with_daemon_entry(entry.started()).write(&home)?
+                }
+                (Some(false), Some(entry)) if added && entry.is_starting() => {
+                    now.without_daemon(&store).write(&home)?
+                }
+                _ => {}
+            }
+        }
+    }
     let mounted = mounted.map_err(taken)?;
     let ws = WorkspaceRef {
         sandbox: name.to_owned(),
@@ -294,6 +377,7 @@ fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Ou
                 message,
                 image: None,
                 start: None,
+                project: None,
             },
             crate::route::dispatch::call,
         ),

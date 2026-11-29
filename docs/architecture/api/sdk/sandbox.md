@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The `sandbox` calls: start, list, read, remove and check a named Sandbox, one project's Workspace daemon on a machine, and read its files and its daemon's log, within the [SDK](README.md). `sandbox.doctor` is one of [the doctors](../../control/doctor/README.md).
+The `sandbox` calls: start, list, read, remove and check a named Sandbox (an environment on a machine, bound to no project, that runs one Workspace daemon per Store its mounts name), and read its files and its daemons' logs, within the [SDK](README.md). `sandbox.doctor` is one of [the doctors](../../control/doctor/README.md).
 
 | | |
 | --- | --- |
@@ -13,21 +13,22 @@ The `sandbox` calls: start, list, read, remove and check a named Sandbox, one pr
 ## Calls
 
 ```text
- project init --> create <project> <name> [--machine M] [--mount B]  (starts the daemon)
+ create <name> [--machine M] [--workspaces K]   (the environment; no daemon yet)
                      |
-                     +--> list / get [--with stats]   (records; get asks the daemon)
+                     +--> workspace mount <project> <branch> --sandbox <name>
+                     |        (the first mount from a Store starts that Store's daemon)
+                     +--> list / get [--with stats]   (records; get asks each daemon)
                      +--> files [path] / log           (its roots, home, root; its log)
                      +--> doctor                       (record, runtime, daemon, Workspaces)
-                     +--> workspace mount ... unmount
                      v
-                  remove <sandbox> [--force]   (ends the daemon; clears an
-                                                unresolved create or remove)
+                  remove <sandbox> [--force]   (ends its daemons and its environment;
+                                                clears an unresolved create or remove)
 ```
 
 | Call | Short answer | MCP |
 | --- | --- | --- |
-| [`sandbox.create`](#sandboxcreate) | `{ ok }`, or with `--mount` `{ workspace, path }` | `work` |
-| [`sandbox.list`](#sandboxlist) | `{ items: [{ sandbox, project }] }` | `admin` |
+| [`sandbox.create`](#sandboxcreate) | `{ ok }` | `work` |
+| [`sandbox.list`](#sandboxlist) | `{ items: [{ sandbox, stores }] }` | `admin` |
 | [`sandbox.get`](#sandboxget) | `{ state }` + `workspaces` when any | `admin` |
 | [`sandbox.remove`](#sandboxremove) | `{ ok }` | `admin` |
 | [`sandbox.files`](#sandboxfiles) | `{ items }`, or a file window `{ text }` | `admin` |
@@ -51,46 +52,54 @@ Sandbox's `fix` is `layerfs sandbox remove <sandbox>`; the long form's
 
 ### sandbox.create
 
-Start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it.
+Start a named Sandbox on a machine; mounts start each project's Store daemon in it.
 
 ```text
-CLI     layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B] [--writeback] [--progress]
-Node    await layerfs.sandbox.create(project, name, { machine, image, mount, writeback, on_progress })
-Python  layerfs.sandbox.create(project, name, *, machine=None, image=None, mount=None, writeback=None, on_progress=None)
+CLI     layerfs sandbox create <name> [--machine M] [--image I] [--workspaces K] [--progress]
+Node    await layerfs.sandbox.create(name, { machine, image, workspaces, on_progress })
+Python  layerfs.sandbox.create(name, *, machine=None, image=None, workspaces=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
-| `project` | project | `<store>/<project>` |
 | `name` | name | the new Sandbox's name |
-| `machine` option | name | the machine to run on; default: the machine of the project's sqlite Store, or the one machine attached to a PostgreSQL Store (none or several attached: refused) |
+| `machine` option | name | the machine to run on; default: this host's machine |
 | `image` option | image | the image the Sandbox runs; default: the machine's own |
-| `mount` option | name | also mount this Branch; the Workspace gets the default name, the Branch's name made valid, and the answer is its handle and path |
-| `writeback` option | bool | mount the `--mount` Workspace with the kernel's writeback cache, as [`workspace mount --writeback`](workspace.md#workspacemount); without `--mount` refused `InvalidInput` before anything starts |
+| `workspaces` option | int | the Workspaces each of its daemons holds at most (K), 1 to 256; default: its machine's (`machine update --workspaces`), else 16 |
 | `on_progress` option | function |  |
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `ok`, `workspace`, `path` |
-| long | `ok, workspace, path, outcome, sandbox, project, machine, platform, image, backend, route, state, created_at, forward_failed` |
+| short | when set: `ok` |
+| long | `ok, outcome, sandbox, machine, platform, image, backend, route, state, created_at, workspaces` |
 | call | sends progress; writes one call-log line; MCP `work` |
 
-The name is checked with the Store's machine and a running `store move`
-under one home lock, where it is claimed with the `op` `create`; a name taken
-anywhere in the home is `Exists`. The machine starts the daemon, and the
-record is written once with the answer, dropping the `op`; a refused start
-removes the record. With no `--machine` the Sandbox runs on its sqlite
-Store's machine, or on the one machine attached to its PostgreSQL Store
-(none attached is refused `InvalidInput` with `layerfs store attach <store>
---machine <machine>` as its fix; several are listed in `next.machines` and
-the call must name one); another machine than a sqlite Store's is
-`Unsupported`, and the support table must accept the platform and Store
-kind. A PostgreSQL Store's Sandbox runs only on a machine attached to it,
-the host machine as much as any other: any other is refused `InvalidInput` with `layerfs store attach
-<store> --machine <machine>` as its fix. The caller puts the Store's user
-and saved password into the URL and sends
-the URL only in this request; the launching side checks that it reaches the
-server and holds the project first. Nothing starts a stopped machine.
+**Records layout 4.** A Sandbox is an *environment*: a runtime on a machine
+(a root of its own under the `namespaces` backend; folders only on macOS
+`macos-host`) bound to no project. It runs no daemon when it is created.
+[`workspace mount <project> <branch> --sandbox <name>`](workspace.md#workspacemount)
+starts the daemon of the project's Store in it when none runs
+([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)),
+and that one daemon serves every project of its Store mounted there: a
+Sandbox runs at most one daemon per Store. Each daemon reads K when it
+starts. The Sandbox record keeps `layout: 4`, its `environment` and one
+`daemons` entry per Store (`store`, `workspaces`, `state` `starting` or
+`started`); each daemon's own record and keys are in the Sandbox's folder
+`daemon/<store>/` (`record.json`, `control.json`), and its run folder is
+`daemon/<store>/` of the environment's folder. A Store is in use (`store
+move`, `remove`, `disconnect`, `backup restore` refuse `InUse`) while a
+Sandbox records a daemon of it, `starting` included: the entry is written
+under the home lock before the mount that starts the daemon is sent.
+
+The name is checked with its machine under one home lock, where it is
+claimed with the `op` `create`; a name taken anywhere in the home is
+`Exists`. The machine starts the environment, and the record is written
+once with the answer, dropping the `op`; a refused start removes the record.
+Nothing starts a stopped machine. A Sandbox recorded by an earlier build
+(layout 3: one project, one daemon) is never migrated: any call that would
+run it is refused `Unsupported` with a message to remove it and create it
+again (`fix` `layerfs sandbox remove <name>`), and `sandbox remove` removes
+only its records ([`record/reopen.rs`](../../../../control/crates/layerfs-sandbox/src/record/reopen.rs) `layout_3`).
 
 `--image` is a `sha256:` digest, a Docker image Id or a Docker reference:
 one the machine holds (unpacked, or in its archive) starts at once; any other
@@ -102,70 +111,38 @@ the sealed bundle's archive
 ([`deploy.rs`](../../../../control/crates/layerfs-sandbox/src/deploy.rs),
 [`load.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/load.rs)).
 Progress: with `--image`, the copy's `inspect`, `lock`, `export`, `send`,
-`unpack`; then `start` and, with `--mount`, `mount`.
-
-`--mount B` mounts Branch `B` in the started Sandbox under its default name
-(the Branch's name lowercased, each other character `-`) and answers the
-Workspace's `workspace` and `path`. A refused mount keeps the Sandbox and
-answers the mount's own refusal with `sandbox` and a `fix`: the mount's own
-when it has one (an `Exists` names `--name`); for a Branch that is not there
-(raised `NoSuchBranch`, answered `NotFound`)
-`layerfs branch fork <project> <B> && layerfs workspace mount <sandbox> <B>`;
-else `layerfs workspace mount <sandbox> <B>`; with `--writeback` that
-mount carries `--writeback` too. `<B>` is one shell word
-(single-quoted when a shell would not take it literally)
-([`sandbox/create.rs`](../../../../api/crates/layerfs-api/src/families/sandbox/create.rs)).
-A create whose outcome is not known is `Unknown`; its record keeps the
-`op`, uncertain, until `sandbox remove`.
+`unpack`; then `start`.
 
 A start that fails is `Failed` in words: "Sandbox `<name>` did not start:
-it stopped `<where>`: `<cause>`", then "Its daemon's last error: …" from
-its log, except when a PostgreSQL Sandbox daemon could not reach its
-Store's server at startup (`Unavailable`: "Sandbox `<name>` did not start:
-its daemon cannot reach PostgreSQL Store `<store>`'s server at `<host>`",
-`<host>` being every host its URL names; on a machine that does not share
-this computer's loopback, when that URL names a host by name, it adds the
-same advice as the loopback refusal: the platform's name for this computer
-or `layerfs store connect <store> <url> --machine <machine>`). The
-Sandbox resolves names as its machine does. Its `detail` holds `daemon`
-(the program that was started), `log` (its last lines), `container` and
-`removed`
+it stopped `<where>`: `<cause>`". Its `detail` holds what was started and
+what was removed
 ([`lifecycle/boot.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/boot.rs) `abandon`).
 Its `fix` is `layerfs machine doctor <machine>` unless the refusal names a
-closer one. On the host machine, when `detail.daemon` is the host machine's
-daemon and it is of another build than this one (or names no build), the
-message says so and the `fix` is
-`layerfs machine update macos-host --daemon <this build's daemon>` when one is
-found beside the program or the bundle, else `layerfs home doctor`
-([`get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs) `native_start`;
-a refusal with no `detail.daemon` is not looked at). A start whose cleanup
-failed is `Unknown` and says what is left.
+closer one. A daemon that a mount starts and that fails is the mount's
+refusal, in the same words. A start whose cleanup failed is `Unknown` and
+says what is left; a create whose outcome is not known is `Unknown`, and its
+record keeps the `op`, uncertain, until `sandbox remove`.
 
 | Refusal | When |
 | --- | --- |
 | `Exists` | the name is taken in the home |
-| `InvalidInput` | the host machine's name or `docker` as the name (they name the built-in machines), or a name ending in `.root` |
-| `Unsupported` | another machine than its sqlite Store's; an `--image` on `macos-host`; an image for another architecture or OS |
+| `InvalidInput` | the host machine's name or `docker` as the name (they name the built-in machines), a name ending in `.root`, or `--workspaces` outside 1 to 256 |
+| `Unsupported` | an `--image` on `macos-host`; an image for another architecture or OS; a Sandbox of an earlier build |
 | `Capacity` | copying the image needs `2 × size × 1.05` bytes, less what a resumed copy staged, and the machine has fewer (`detail { needed_bytes, free_bytes, path }`, `fix: layerfs machine prune <machine> --unused`) |
 | `Unavailable` | the machine is stopped (`detail { what: "machine" }`) or Docker cannot be read (`detail { what: "docker" }`) |
-| `Failed` | the start failed: what stopped it in words, `detail.daemon` and `log`, `fix` as above |
-| the mount's code | `--mount` was refused; the Sandbox is kept (`sandbox`, `fix`: fork first only for a missing Branch) |
+| `Failed` | the start failed: what stopped it in words, `fix` as above |
 | `Unknown` | the start's answer was lost; the record keeps the `op` |
 
-Run on macOS (`macos-host`) with a debug build:
-
 ```console
-$ layerfs sandbox create shop/api tests --progress
+$ layerfs sandbox create tests --progress
 {"phase":"start","done":0,"total":1}
 {"phase":"start","done":1,"total":1}
 {"ok":true}
-$ layerfs sandbox create shop/api macos-host
-{"error":"InvalidInput","message":"a Sandbox is not named macos-host: that names a built-in machine (H §7.6)"}
 ```
 
 ### sandbox.list
 
-Every Sandbox in the home, or one project's or one machine's.
+Every Sandbox in the home, or one project's or one machine's. Records layout 4: a project's Sandboxes are those that run a daemon of its Store.
 
 ```text
 CLI     layerfs sandbox list [--project P] [--machine M] [--limit 100] [--cursor C]
@@ -175,7 +152,7 @@ Python  layerfs.sandbox.list(*, project=None, machine=None, limit=None, cursor=N
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
-| `project` option | project | list only this project's Sandboxes |
+| `project` option | project | list only the Sandboxes running a daemon of this project's Store |
 | `machine` option | name | list only the Sandboxes on this machine |
 | `limit` option | int | the most rows in one page, 1 to 1000; default `100` |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the filters |
@@ -184,14 +161,14 @@ Python  layerfs.sandbox.list(*, project=None, machine=None, limit=None, cursor=N
 | --- | --- |
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor` |
-| `items[]` short | `sandbox`, `project`; when set: `workspaces`, `workspaces_not_listed`, `state`, `op`, `blocked_by`, `reason`, `fix` |
-| `items[]` long | `sandbox, project, workspaces, workspaces_not_listed, state, op, blocked_by, reason, fix, message, machine, platform, image, created_at` |
+| `items[]` short | `sandbox`, `stores`; when set: `workspaces`, `workspaces_not_listed`, `state`, `op`, `blocked_by`, `reason`, `fix` |
+| `items[]` long | `sandbox, stores, workspaces, workspaces_not_listed, state, op, blocked_by, reason, fix, message, machine, platform, image, created_at` |
 | `items[].workspaces[]` short | `workspace`, `branch` |
 | `items[].workspaces[]` long | `workspace, branch` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `admin` |
 
 Reads records only and asks no machine or daemon. A row is the Sandbox's
-name, its project, the Workspaces this home records (`[{workspace,
+name, the Stores its daemons serve, the Workspaces this home records (`[{workspace,
 branch}]`) and its state when not ready; `workspaces_not_listed` is true for
 a Sandbox whose Workspace records live in its machine. A page ends after
 `limit` rows (1 to 1000) or early at 64 KiB, with a `next_cursor` that
@@ -199,7 +176,7 @@ carries the filters; a cursor of other filters is `InvalidInput`.
 
 ```console
 $ layerfs sandbox list
-{"items":[{"sandbox":"tests","project":"shop/api"}]}
+{"items":[{"sandbox":"tests","stores":["shop"]}]}
 ```
 
 ### sandbox.get
@@ -219,7 +196,7 @@ Python  layerfs.sandbox.get(sandbox, *, with_=None)
 | Answer | Keys |
 | --- | --- |
 | short | `state`; when set: `workspaces`, `op`, `blocked_by`, `reason`, `fix`, `observed_at` |
-| long | `state, workspaces, op, blocked_by, reason, fix, observed_at, message, sandbox, project, machine, platform, image, backend, route, created_at, workspace_capacity, network` |
+| long | `state, workspaces, op, blocked_by, reason, fix, observed_at, message, sandbox, stores, machine, platform, image, backend, route, created_at, workspace_capacity, network` |
 | `workspaces[]` short | `workspace`, `branch`; when set: `running`, `state`, `op`, `reason`, `fix` |
 | `workspaces[]` long | `workspace, branch, running, state, op, reason, fix, path, commit, base_layer, mounted_at, branch_moved, pending_merge, commands, id` |
 | `workspaces[].running[]` short | each a `exec` |
@@ -229,8 +206,10 @@ Python  layerfs.sandbox.get(sandbox, *, with_=None)
 | call | writes one call-log line; MCP `admin` |
 
 Starts from the records and, for a Sandbox they say is ready (or `lost`, or
-`not_answering`), asks its daemon for its Workspaces once, on the route its
-other calls take. A list is `ready`; a machine that says the Sandbox does
+`not_answering`), asks each of its daemons for its Workspaces once per
+project its Workspace records name, on the route its other calls take (a
+daemon list is per project). A daemon with no Workspace records here is not
+asked. A list is `ready`; a machine that says the Sandbox does
 not run is `broken` `lost`; a daemon that admits no control connection is
 `broken` `not_answering`, its `message` carrying the refusal's counts; a
 machine or forward that does not answer is `unknown`, with `observed_at`
@@ -246,7 +225,7 @@ Each Workspace is named by its handle `workspace` (`<sandbox>:<name>`), its
 row adds `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
 `pending_merge`, `commands` (`[{exec, started_at, program, tag}]`; no
 argument or environment value is shown) and `id`. The Sandbox's long form
-adds `sandbox, project, machine, platform, image, backend, route,
+adds `sandbox`, `stores` (the Stores its daemons serve), `machine, platform, image, backend, route,
 created_at`, `workspace_capacity` (16) and `network`. `platform` is `docker`, `mac` or
 `linux`; `backend` `process` (a macOS host process) or `namespaces`; `route`
 `nfs` for a macOS host process, else `fuse`

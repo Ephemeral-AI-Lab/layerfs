@@ -85,12 +85,19 @@ fn native_home() -> PathBuf {
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t("sb")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("project", t("s/p")),
             ("id", t("sb")),
             (
-                "daemon",
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("s")),
+                    ("state", t("started")),
+                ])]),
+            ),
+            (
+                "environment",
                 SdkValue::map([
                     ("runtime", t("process")),
                     ("pid", SdkValue::Int(std::process::id().into())),
@@ -107,6 +114,8 @@ fn native_home() -> PathBuf {
             &SdkValue::map([
                 ("id", t(&id(n))),
                 ("name", t(name)),
+                ("project", t("p")),
+                ("store", t("s")),
                 ("branch", t("main")),
                 ("path", t(&format!("/w/{name}"))),
                 ("namespace", SdkValue::Int(1)),
@@ -132,7 +141,11 @@ fn daemon(home: &Path, answer: bool) -> std::thread::JoinHandle<()> {
         ),
         ("instance", SdkValue::Bytes(vec![9; 32])),
     ]);
-    write_record(&paths::sandbox_control(home, "sb"), &keys).unwrap();
+    // records layout 4: the keys of its daemon of Store `s`
+    let folder = paths::sandbox_dir(home, "sb").join("daemon").join("s");
+    layerfs_home::disk::private_dir(folder.parent().unwrap()).unwrap();
+    layerfs_home::disk::private_dir(&folder).unwrap();
+    write_record(&folder.join("control.json"), &keys).unwrap();
     if !answer {
         drop(listener);
         return std::thread::spawn(|| {});
@@ -232,7 +245,8 @@ fn a_native_sandbox_s_daemon_lists_its_workspaces_one_node_each() {
     let tree = long.get("tree").unwrap();
     assert_eq!(tree.get_text("status"), Some("ok"));
     assert_eq!(tree.get_text("coverage"), Some("shallow"));
-    assert_eq!(list(tree, "checks").len(), 15, "{tree:?}");
+    // records layout 4: no project reference (a Sandbox names none)
+    assert_eq!(list(tree, "checks").len(), 14, "{tree:?}");
     let nodes: Vec<String> = list(tree, "workspaces").iter().map(json::print).collect();
     assert_eq!(
         nodes,

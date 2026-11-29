@@ -48,7 +48,7 @@ fn removed(
 fn started_on_dev(home: &Path, name: &str, machine_stopped: bool) {
     let mut fields = vec![
         ("name", t(name)),
-        ("project", t("shop/api")),
+        ("layout", SdkValue::Int(4)),
         ("machine", t("dev")),
         ("id", t(name)),
         ("platform", t("lima")),
@@ -123,7 +123,7 @@ fn a_sandbox_on_a_stopped_machine_goes_by_its_records() {
         &paths::sandbox_record(&home, "half"),
         &SdkValue::map([
             ("name", t("half")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("dev")),
         ]),
     )
@@ -151,12 +151,12 @@ fn worker_record(root: &Path, name: &str, process: LocalProcess) -> PathBuf {
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: folder.display().to_string(),
-        process: (
+        process: Some((
             process.pid,
             process.start,
             format!("{:032x}", process.boot.unwrap()),
-        ),
-        port: 9,
+        )),
+        port: Some(9),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -165,8 +165,8 @@ fn worker_record(root: &Path, name: &str, process: LocalProcess) -> PathBuf {
         &paths::sandbox_record(root, name),
         &SdkValue::map([
             ("name", t(name)),
-            ("project", t("shop/api")),
-            ("daemon", daemon.to_record()),
+            ("layout", SdkValue::Int(4)),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();

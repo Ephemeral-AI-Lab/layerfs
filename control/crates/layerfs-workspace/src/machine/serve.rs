@@ -1,14 +1,15 @@
-//! Workspace calls (#373). `workspace.mount(sandbox, branch)` mounts the new
-//! Workspace in the running Sandbox the call names, and nowhere else: there
-//! is no placement (owner 2026-10-23), so a mount never starts a Sandbox and
-//! takes no project lock; `sandbox.create` is the only start. A Workspace is
-//! `{ sandbox, path }`; status, Commit and unmount go to its Sandbox's
-//! daemon. Nothing is retried: a refused or failed step is the call's answer.
-//! A Sandbox whose daemon ended itself when idle is refused `NoSuchSandbox`
-//! by a mount and reclaimed by its `sandbox.remove`. Each Workspace is
-//! recorded in its Sandbox's folder, `workspace/<id>.json`, with the name
-//! its mount gave it, if any (unique in the Sandbox; the other calls take
-//! it in place of the path, [`by_name`]).
+//! Workspace calls (#373), records layout 4.
+//! `workspace.mount(project, branch, { sandbox })` mounts the new Workspace
+//! in the running Sandbox the call names, and nowhere else: a mount never
+//! starts a Sandbox; it starts the daemon of its project's Store there when
+//! none runs (`route::place`, D3), and `sandbox.create` is the only start
+//! of a Sandbox. A Workspace is `{ sandbox, path }` and names its project
+//! and Store; status, Commit and unmount go to its Store's daemon in its
+//! Sandbox ([`on_workspace`]). Nothing is retried: a refused or failed step
+//! is the call's answer. Each Workspace is recorded in its Sandbox's
+//! folder, `workspace/<id>.json`, with the name its mount gave it, if any
+//! (unique in the Sandbox across its daemons; the other calls take it in
+//! place of the path, [`by_name`]).
 use super::values;
 use layerfs_history::{BranchId, CommitId, WorkspaceId};
 use layerfs_home::lock::mutex::lock;
@@ -20,7 +21,7 @@ use layerfs_home::reply::values::required;
 use layerfs_protocol::daemon::{CommitControl, Reply};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
-use layerfs_sandbox::lifecycle::registry::{sandbox, sandbox_live, Mount};
+use layerfs_sandbox::lifecycle::registry::{sandbox, Mount};
 use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{DaemonRecord, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::refusal;
@@ -32,34 +33,66 @@ use layerfs_sandbox::Unmounted;
 /// step in its message, which agents read.
 fn no_sandbox(mut refusal: SdkRefusal) -> SdkRefusal {
     refusal.message.push_str(
-        ". Create a Sandbox with `layerfs sandbox create` and mount there: `layerfs workspace mount <sandbox> <branch>` with the `sandbox` it returns",
+        ". Create a Sandbox with `layerfs sandbox create <sandbox>` and mount there: `layerfs workspace mount <project> <branch> --sandbox <sandbox>`",
     );
     refusal
 }
 
-/// `workspace.mount(sandbox, branch, { name, writeback })`: a new Workspace of
-/// `branch` in Sandbox `sandbox`, which must be running and hold fewer than
-/// [`WORKSPACES`]; its `sandbox`, `path`, `name`, `image`, `platform` and
-/// `runtime`. Refused `NoSuchSandbox` (no such Sandbox, or it closed
-/// itself), `Exists` (a Workspace of that name is mounted there) and
-/// `Capacity` (full), each naming the calls to make instead. Only the Sandbox's own
-/// guard is taken; its record and count are checked under it. The daemon
-/// finds the Branch by its project's name and its own on the Workspace's
-/// Store reader (#64): this process reads no Store, on every route, and a
-/// missing project or Branch is the daemon's `NoSuchProject` or
-/// `NoSuchBranch`, as the Store service's lookup refuses it. `writeback`
+/// The request on the Store and project of the Workspace at `path` (a
+/// path, or a name) in the Sandbox `host` names (records layout 4: each
+/// Workspace's calls go to its Store's daemon): `host` itself when no
+/// Workspace record there names it, so the call's own refusal answers.
+pub fn on_workspace(host: &Host, path: &str) -> Result<Host, SdkRefusal> {
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
+    match layerfs_sandbox::record::discovery::workspace_at(&directory, path)? {
+        Some(record) => host.select(
+            record.store().unwrap_or(&host.store),
+            record.project().unwrap_or_default(),
+        ),
+        None => Ok(host.clone()),
+    }
+}
+
+/// A refusal of a mount after its placement: its detail says a daemon of
+/// its Store runs in the Sandbox (`daemon: true`), which the caller records
+/// as started (D6).
+fn placed(refusal: SdkRefusal) -> SdkRefusal {
+    SdkRefusal {
+        detail: layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true)),
+        ..refusal
+    }
+}
+
+/// `workspace.mount(project, branch, { sandbox, name, writeback })`: a new
+/// Workspace of `branch` of the call's project (`host.project` in
+/// `host.store`) in Sandbox `sandbox`, which must be running; its
+/// `sandbox`, `path`, `name`, `image`, `platform` and `runtime`. The daemon
+/// of the project's Store in that Sandbox is placed first
+/// (`layerfs_sandbox::route::place`: started there, holding at most
+/// `workspaces` (K, default [`WORKSPACES`]), when none runs). Refused
+/// `NoSuchSandbox` (no such Sandbox, or it ended), `Exists` (a Workspace of
+/// that name is mounted in the Sandbox, by any daemon) and `Capacity` (the
+/// Store's daemon holds K), each naming the calls to make instead. Only the
+/// Sandbox's own guard is taken; its record and count are checked under it.
+/// The daemon finds the Branch by its project's name on its own Store
+/// reader (#64): this process reads no Store, and a missing project or
+/// Branch is the daemon's `NoSuchProject` or `NoSuchBranch`. `writeback`
 /// asks the daemon for the kernel's writeback cache; its `Unsupported`
-/// refusal (the NFS route, or a kernel that does not offer it) is the
-/// call's answer. Later calls read `writeback` from the daemon's Ready
-/// receipt; the record does not store it.
-pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>, writeback: bool) -> Outcome {
+/// refusal is the call's answer. A refusal after the placement says a
+/// daemon runs (`daemon: true`).
+pub fn mount(
+    host: &Host,
+    branch: Option<&str>,
+    name: Option<&str>,
+    (writeback, workspaces): (bool, Option<u32>),
+) -> Outcome {
     let branch = required(branch, "branch")?;
     let sandbox = match host.sandbox.as_deref() {
         Some(id) if !id.is_empty() => id,
         _ => {
             return Err(layerfs_home::reply::outcome::refused(
                 "InvalidInput",
-                "workspace.mount names its Sandbox: `layerfs workspace mount <sandbox> <branch>`, with a Sandbox from `layerfs sandbox create` or `layerfs sandbox list`",
+                "workspace.mount names its Sandbox: `layerfs workspace mount <project> <branch> --sandbox <sandbox>`, with a Sandbox from `layerfs sandbox create` or `layerfs sandbox list`",
             ))
         }
     };
@@ -87,35 +120,44 @@ pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>, writeback: b
     // a name in use is refused before the daemon is reached
     let recorded = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     free(sandbox, &recorded, name.as_ref())?;
-    let state = sandbox_live(host).map_err(|refusal| match refusal.code.as_str() {
-        "NoSuchSandbox" => no_sandbox(refusal),
-        _ => refusal,
-    })?;
-    let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
+    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
     };
-    let workspaces = layerfs_sandbox::record::discovery::workspaces(&directory)?;
+    let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     // checked again under the guard, where it holds
-    free(sandbox, &workspaces, name.as_ref())?;
-    if workspaces.len() >= WORKSPACES as usize {
+    free(sandbox, &workspaces_now, name.as_ref())?;
+    let k = workspaces.unwrap_or(WORKSPACES);
+    let (state, _) =
+        layerfs_sandbox::route::place::place(host, k).map_err(|refusal| {
+            match refusal.code.as_str() {
+                "NoSuchSandbox" => no_sandbox(refusal),
+                _ => refusal,
+            }
+        })?;
+    let held = (workspaces_now.iter())
+        .filter(|(_, record)| record.store() == Some(state.store.as_str()))
+        .count();
+    if held >= state.workspaces as usize {
+        let k = state.workspaces;
         let refusal = layerfs_home::reply::outcome::refused(
             "Capacity",
             format!(
-                "Sandbox {sandbox} already holds {WORKSPACES} Workspaces. Create a new Sandbox with `layerfs sandbox create` and mount there, or list this one's Workspaces with `layerfs workspace list --sandbox {sandbox}` and unmount the ones you are done with (`layerfs workspace unmount <workspace>`)"
+                "Sandbox {sandbox}'s daemon of Store {store} already holds {k} Workspaces. Create a new Sandbox with `layerfs sandbox create` and mount there, or list this one's Workspaces with `layerfs workspace list --sandbox {sandbox}` and unmount the ones you are done with (`layerfs workspace unmount <workspace>`)",
+                store = state.store
             ),
         );
         let fix = format!(
             "layerfs workspace list --sandbox {sandbox}",
             sandbox = shell_word(sandbox)
         );
-        return Err(layerfs_home::reply::outcome::with_fix(refusal, fix));
+        return Err(placed(layerfs_home::reply::outcome::with_fix(refusal, fix)));
     }
     let project = host.project.as_str();
     let id = WorkspaceId::from_authority(random()?).map_err(failed)?;
     let mounted = {
-        let mut control = state.controls.lend()?;
+        let mut control = state.controls.lend().map_err(placed)?;
         // The place the mount records, from the records under the same home
         // the Store uses: this Sandbox's machine and generation and that
         // machine's current incarnation. The daemon that binds the mount
@@ -134,24 +176,27 @@ pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>, writeback: b
     };
     let mounted = mounted.map_err(|failure| match (&failure.bound, &failure.failure.cause) {
         // the daemon's lookup refusal, nothing bound: the call's answer
-        (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => refusal.clone(),
+        (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => placed(refusal.clone()),
         // its refusal of a writeback attach (`Unsupported`), after which it
         // released the bind unless that Workspace has changes
         (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {
-            still_bound(refusal.clone(), sandbox, bound)
+            placed(still_bound(refusal.clone(), sandbox, bound))
         }
-        _ => refusal::mount_failure(failure),
+        _ => placed(refusal::mount_failure(failure)),
     })?;
     let mut value = values::mounted(&mounted, branch);
     if let SdkValue::Map(fields) = &mut value {
         fields.push(("sandbox".to_owned(), SdkValue::text(state.id.as_str())));
         fields.push(("container".to_owned(), SdkValue::text(state.name.as_str())));
-        // a forwarded Sandbox's runtime is its machine's: its record says
-        let image = match &state.runtime {
-            Some(runtime) => layerfs_sandbox::backend::select::image(runtime),
-            None => saved.image().unwrap_or_default().to_owned(),
-        };
-        fields.push(("image".to_owned(), SdkValue::text(image)));
+        fields.push((
+            "project".to_owned(),
+            SdkValue::text(format!("{}/{project}", state.store)),
+        ));
+        // its environment's record says which image it runs
+        fields.push((
+            "image".to_owned(),
+            SdkValue::text(saved.image().unwrap_or_default()),
+        ));
         // what its record names (#529)
         fields.push(("platform".to_owned(), platform_of(&saved)));
         fields.push((
@@ -164,7 +209,8 @@ pub fn mount(host: &Host, branch: Option<&str>, name: Option<&str>, writeback: b
         fields.push(("name".to_owned(), SdkValue::opt_text(shown)));
     }
     let name = name.as_ref().map(WorkspaceName::as_str);
-    layerfs_sandbox::record::discovery::save_workspace(&state, &mounted, branch, name)?;
+    layerfs_sandbox::record::discovery::save_workspace(&state, &mounted, (project, branch), name)
+        .map_err(placed)?;
     lock(&state.mounts)?.insert(
         mounted.ready.directory.clone(),
         Mount {

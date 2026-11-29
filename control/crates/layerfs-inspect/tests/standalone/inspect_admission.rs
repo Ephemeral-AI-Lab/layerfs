@@ -77,8 +77,8 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (me.pid, me.start, format!("{:032x}", me.boot.unwrap())),
-        port: 1,
+        process: Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -86,12 +86,12 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
     write_record(
         &paths::sandbox_record(root, name),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t(name)),
-            ("project", t("shop/api")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -330,8 +330,8 @@ fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
     write_record(
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t("s1")),
-            ("project", t("shop/api")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ]),
     )
@@ -372,9 +372,9 @@ fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
         // `sandbox` names `<directory>/x`; put the directory itself
         let path = paths::sandbox_record(&home, "s1");
         let record = disk::read_record(&path).unwrap().unwrap();
-        let daemon = record.get("daemon").unwrap().clone();
+        let daemon = record.get("environment").unwrap().clone();
         let daemon = disk::with_field(daemon, "directory", t(&directory.display().to_string()));
-        write_record(&path, &disk::with_field(record, "daemon", daemon)).unwrap();
+        write_record(&path, &disk::with_field(record, "environment", daemon)).unwrap();
         let refused = layerfs_inspect::sandbox_log(&home, "s1", &window).unwrap_err();
         assert_eq!(refused.code, "InvalidInput", "{directory:?}: {refused:?}");
         assert!(refused.message.contains("outside"), "{refused:?}");

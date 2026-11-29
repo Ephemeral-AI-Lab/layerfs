@@ -17,14 +17,13 @@ fn spec() -> HelperSpec {
         root: PathBuf::from("/var/lib/layerfs/local/sandbox-1.root"),
         sandbox: PathBuf::from("/var/lib/layerfs/local/sandbox-1"),
         daemon: PathBuf::from("/var/lib/layerfs/local/sandbox-1/bin/layerfs-daemon"),
-        config: PathBuf::from("/var/lib/layerfs/local/sandbox-1/config/daemon.setup"),
         cgroup: PathBuf::from("/sys/fs/cgroup/layerfs/0000000000000000000000000000000000000000000000000000000000000001"),
         lower: PathBuf::from(
             "/var/lib/layerfs/local/images/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ),
         upper: PathBuf::from("/var/lib/layerfs/local/sandbox-1/overlay/upper"),
         work: PathBuf::from("/var/lib/layerfs/local/sandbox-1/overlay/work"),
-        binds: vec![Bind::store(Path::new("/layerfs-store/project/store.sqlite")).unwrap()],
+        binds: vec![Bind::stores(Path::new("/layerfs-store")).unwrap()],
         runtime: None,
         network: None,
         resolver: None,
@@ -77,14 +76,12 @@ fn the_init_spec_roundtrips() {
     assert_eq!(HelperSpec::parse(&encoded).unwrap(), spec);
     // one line per field, key first, then one per bind
     let text = String::from_utf8(encoded).unwrap();
-    assert_eq!(text.lines().count(), 9);
+    assert_eq!(text.lines().count(), 8);
     assert!(text.starts_with("root=/var/lib/layerfs/local/sandbox-1.root\n"));
-    assert!(text.ends_with("\nbind=rw\t/layerfs-store/project\t/layerfs/daemon/store\n"));
+    assert!(text.ends_with("\nbind=rw\t/layerfs-store\t/layerfs/daemon/stores\n"));
 }
 
-/// R5: a spec may name the Sandbox's runtime layer once; it roundtrips, and
-/// a spec written before it (the eight fields and binds, no runtime line)
-/// still parses, with no runtime.
+/// R5: a spec may name the Sandbox's runtime layer once; it roundtrips.
 #[test]
 fn the_runtime_is_optional_and_roundtrips() {
     let with = HelperSpec {
@@ -95,24 +92,7 @@ fn the_runtime_is_optional_and_roundtrips() {
     assert_eq!(HelperSpec::parse(&encoded).unwrap(), with);
     let text = String::from_utf8(encoded).unwrap();
     assert!(text.contains("\nruntime=/var/lib/layerfs/local/sandbox-1/runtime\n"));
-    assert_eq!(text.lines().count(), 10);
-    // an eight-field spec, as a Sandbox made before the runtime layer has it
-    let old = [
-        "root=/var/lib/layerfs/local/sandbox-1.root",
-        "sandbox=/var/lib/layerfs/local/sandbox-1",
-        "daemon=/var/lib/layerfs/local/sandbox-1/bin/layerfs-daemon",
-        "config=/var/lib/layerfs/local/sandbox-1/config/daemon.setup",
-        "cgroup=/sys/fs/cgroup/layerfs/0000000000000000000000000000000000000000000000000000000000000001",
-        "lower=/var/lib/layerfs/local/images/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "upper=/var/lib/layerfs/local/sandbox-1/overlay/upper",
-        "work=/var/lib/layerfs/local/sandbox-1/overlay/work",
-        "bind=rw\t/layerfs-store/project\t/layerfs-store/project",
-    ]
-    .join("\n");
-    // its Store bind is at its own path, as that build wrote it
-    let mut was = spec();
-    was.binds[0].guest = was.binds[0].host.clone();
-    assert_eq!(HelperSpec::parse(old.as_bytes()).unwrap(), was);
+    assert_eq!(text.lines().count(), 9);
     // twice, or not absolute, is refused
     let twice = format!(
         "{}runtime=/a\nruntime=/b\n",
@@ -153,6 +133,11 @@ fn environment(command: &std::process::Command) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// The setup file a daemon of these specs is started with.
+fn setup() -> PathBuf {
+    PathBuf::from("/var/lib/layerfs/local/sandbox-1/config/daemon.setup")
+}
+
 /// R5: with a runtime the daemon starts through the runtime's loader, on its
 /// libraries only, and is told the runtime; without one, as before.
 #[test]
@@ -161,7 +146,7 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
         runtime: Some(PathBuf::from("/var/lib/layerfs/local/sandbox-1/runtime")),
         ..spec()
     };
-    let command = with.daemon_command().unwrap();
+    let command = with.daemon_command(&setup()).unwrap();
     let loader = layerfs_os::runtime::LOADER.unwrap();
     assert_eq!(
         line(&command),
@@ -182,7 +167,7 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
             ("LAYERFS_SANDBOX_RUNTIME", "/layerfs/tools")
         ]
     );
-    let without = spec().daemon_command().unwrap();
+    let without = spec().daemon_command(&setup()).unwrap();
     assert_eq!(
         line(&without),
         [
@@ -197,17 +182,18 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
     );
 }
 
-/// #535 §6.3: a sqlite Store's Sandbox binds its Store's directory
-/// read-write at `/layerfs/daemon/store`; a PostgreSQL Store's binds
-/// nothing; other binds keep their mode, guest path and order.
+/// #535 §6.3, records layout 4: a Sandbox binds the side root's whole
+/// `store/` folder read-write at [`layerfs_sandbox::SANDBOX_STORE`], for the
+/// daemon of every sqlite Store; other binds keep their mode, guest path and
+/// order.
 #[test]
 fn binds_roundtrip_in_order_and_may_be_none() {
-    let store = Bind::store(Path::new("/layerfs/data/stores/shop/store.sqlite")).unwrap();
+    let store = Bind::stores(Path::new("/layerfs/data/store")).unwrap();
     assert_eq!(
         store,
         Bind {
-            host: PathBuf::from("/layerfs/data/stores/shop"),
-            guest: PathBuf::from("/layerfs/daemon/store"),
+            host: PathBuf::from("/layerfs/data/store"),
+            guest: PathBuf::from(layerfs_sandbox::SANDBOX_STORE),
             read_write: true,
         }
     );
@@ -237,12 +223,12 @@ fn binds_roundtrip_in_order_and_may_be_none() {
 }
 
 #[test]
-fn a_store_file_that_names_no_directory_is_refused() {
-    for bad in ["store.sqlite", "/store.sqlite/..", "./store.sqlite", "/"] {
+fn a_stores_folder_that_is_not_a_plain_absolute_path_is_refused() {
+    for bad in ["store", "/store/..", "./store", "/"] {
         assert!(
             matches!(
-                Bind::store(Path::new(bad)),
-                Err(RuntimeError::Protocol("namespaces Store file"))
+                Bind::stores(Path::new(bad)),
+                Err(RuntimeError::Protocol("namespaces Stores folder"))
             ),
             "{bad}"
         );
@@ -305,7 +291,7 @@ fn a_path_the_init_stage_cannot_mount_is_refused() {
     };
     assert!(parent.encode().is_err());
     let newline = HelperSpec {
-        config: PathBuf::from("/var/lib/a\nb"),
+        daemon: PathBuf::from("/var/lib/a\nb"),
         ..spec()
     };
     assert!(newline.encode().is_err());
@@ -365,6 +351,7 @@ fn a_namespaces_record_is_its_own_variant_and_keeps_the_local_facts() {
         local: local.clone(),
         image: image(),
         network: None,
+        inner: None,
     };
     let record = SandboxRecord::Namespaces(namespace.clone());
     assert_eq!(record.namespaces(), Some(&namespace));

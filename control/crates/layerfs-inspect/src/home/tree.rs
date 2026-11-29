@@ -130,7 +130,10 @@ fn sandbox(home: &Path, record: &SandboxRecord, machine: &State) -> SdkValue {
     };
     state.write(SdkValue::map([
         ("sandbox", SdkValue::text(name)),
-        ("project", SdkValue::opt_text(record.project())),
+        (
+            "stores",
+            SdkValue::List(record.stores().into_iter().map(SdkValue::Text).collect()),
+        ),
         ("image", SdkValue::opt_text(record.image())),
         ("workspaces", listed),
         ("workspaces_not_listed", SdkValue::Bool(not_listed)),

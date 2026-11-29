@@ -1,5 +1,6 @@
 //! The concrete runtimes a Sandbox can run on: one enum names the deployment's
-//! choice, and [`Sandbox`] is the launched owner over it. What is fixed per
+//! choice, [`Sandbox`] is the launched owner of an environment over it, and
+//! [`Daemon`] the owner of one Store's daemon in it (records layout 4). What is fixed per
 //! backend (capabilities) comes from its `BackendAdapter` (`backend::adapter`);
 //! each provider and Sandbox is a concrete type, matched here.
 #[cfg(target_os = "linux")]
@@ -66,6 +67,49 @@ impl Runtime {
             Self::Process(provider) => provider.paths(name),
             #[cfg(target_os = "linux")]
             Self::Namespaces(provider) => provider.paths(name),
+        }
+    }
+
+    /// Starts one Store's daemon once in running environment `env`
+    /// (`request.name` names its folder `daemon/<store>`); a failed start
+    /// keeps what it made.
+    pub fn start_daemon(
+        &self,
+        env: &Sandbox,
+        request: LaunchRequest,
+    ) -> Result<Daemon, Box<DaemonFailure>> {
+        match (self, env) {
+            #[cfg(target_os = "macos")]
+            (Self::Process(provider), Sandbox::Process(env)) => provider
+                .start_daemon(env, request)
+                .map(Daemon::Process)
+                .map_err(|failure| {
+                    let LaunchFailure {
+                        phase,
+                        instance,
+                        cause,
+                    } = *failure;
+                    let daemon = instance.map(|instance| match *instance {
+                        Sandbox::Process(daemon) => Box::new(Daemon::Process(daemon)),
+                    });
+                    Box::new(DaemonFailure {
+                        phase,
+                        daemon,
+                        cause,
+                    })
+                }),
+            #[cfg(target_os = "linux")]
+            (Self::Namespaces(provider), Sandbox::Namespaces(env)) => provider
+                .start_daemon(env, &request)
+                .map(|daemon| Daemon::Namespaces(Box::new(daemon)))
+                .map_err(|failure| {
+                    Box::new(DaemonFailure {
+                        phase: failure.phase,
+                        daemon: (failure.daemon)
+                            .map(|daemon| Box::new(Daemon::Namespaces(Box::new(daemon)))),
+                        cause: failure.cause,
+                    })
+                }),
         }
     }
 
@@ -164,12 +208,14 @@ impl Sandbox {
         }
     }
 
-    pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
+    /// Whether the environment still runs: its folder (macOS) or its init
+    /// stage (Linux); one gone is the stopped observation.
+    pub fn live(&self) -> Result<(), Box<WireFailure>> {
         match self {
             #[cfg(target_os = "macos")]
-            Self::Process(sandbox) => sandbox.endpoint(),
+            Self::Process(sandbox) => sandbox.live(),
             #[cfg(target_os = "linux")]
-            Self::Namespaces(sandbox) => sandbox.endpoint(),
+            Self::Namespaces(sandbox) => sandbox.live(),
         }
     }
 
@@ -249,7 +295,7 @@ impl Sandbox {
                 sandbox.reap();
                 Ok(SandboxInspection {
                     identity: sandbox.identity(),
-                    running: sandbox.process().is_some_and(|p| p.alive()),
+                    running: sandbox.live().is_ok(),
                     exit_code: None,
                     process_id: sandbox.process().map(|p| p.pid),
                     scratch_bytes: None,
@@ -329,6 +375,168 @@ impl Sandbox {
             Self::Namespaces(sandbox) => sandbox.record(),
         }
     }
+}
+
+/// One Store's daemon in a running environment, on the runtime that
+/// started it: a process in the environment's folder `daemon/<store>`
+/// (macOS), or that process inside the environment's namespaces (Linux).
+#[derive(Debug)]
+pub enum Daemon {
+    #[cfg(target_os = "macos")]
+    Process(process::Sandbox),
+    #[cfg(target_os = "linux")]
+    Namespaces(Box<namespaces::Daemon>),
+}
+
+impl Daemon {
+    /// Clears the mount points `points` that the Workspace records of a
+    /// daemon found dead name, before the next daemon of its Store starts.
+    /// On macOS its NFS mounts stay in the one kernel until forced off
+    /// (`umount -f`), and its folder is not the environment's, so nothing
+    /// else detaches them; their folders are then removed. On Linux they
+    /// are in the environment's own mount namespace, which this process
+    /// does not enter: nothing is done there.
+    pub fn clear_mounts(points: &[PathBuf]) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            process::macos::mounts::clear(points)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = points;
+            Ok(())
+        }
+    }
+
+    /// Reopens recorded daemon `record` in its folder `directory` while
+    /// that exact process runs; it starts nothing.
+    pub fn reopen(
+        directory: PathBuf,
+        id: ContainerId,
+        record: &LocalRecord,
+    ) -> Result<Self, Box<WireFailure>> {
+        #[cfg(target_os = "macos")]
+        {
+            let process = layerfs_os::process::LocalProcess {
+                pid: record.pid,
+                start: record.start_time,
+                boot: record.boot,
+            };
+            let labels = record.labels.clone();
+            process::Sandbox::reopen(directory, id, process, record.port, labels).map(Self::Process)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            namespaces::Daemon::reopen(directory, id, record)
+                .map(|daemon| Self::Namespaces(Box::new(daemon)))
+        }
+    }
+
+    /// Recorded daemon `record` found gone: only its one Delete is admitted.
+    pub fn stopped(directory: PathBuf, id: ContainerId, record: &LocalRecord) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let process = layerfs_os::process::LocalProcess {
+                pid: record.pid,
+                start: record.start_time,
+                boot: record.boot,
+            };
+            let labels = record.labels.clone();
+            Self::Process(process::Sandbox::stopped(
+                directory,
+                id,
+                process,
+                record.port,
+                labels,
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Namespaces(Box::new(namespaces::Daemon::stopped(directory, id, record)))
+        }
+    }
+
+    pub fn identity(&self) -> ContainerId {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.identity(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.identity(),
+        }
+    }
+
+    /// Its folder, `daemon/<store>` in its environment's directory.
+    pub fn directory(&self) -> &std::path::Path {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.directory(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.directory(),
+        }
+    }
+
+    pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.endpoint(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.endpoint(),
+        }
+    }
+
+    /// Its process, once started.
+    pub fn process(&self) -> Option<layerfs_os::process::LocalProcess> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.process(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.process(),
+        }
+    }
+
+    /// The facts its record keeps, for reopening this exact daemon later.
+    pub fn local_record(&self) -> Option<LocalRecord> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.local_record(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.local_record(),
+        }
+    }
+
+    pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.log_tail(lines, cap),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.log_tail(lines, cap),
+        }
+    }
+
+    pub fn stop(&mut self, timeout_seconds: u16) -> Result<(), Box<WireFailure>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.stop(timeout_seconds),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.stop(timeout_seconds),
+        }
+    }
+
+    pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(daemon) => daemon.delete(),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(daemon) => daemon.delete(),
+        }
+    }
+}
+
+/// A failed daemon start, with what it made for the caller to stop once.
+pub struct DaemonFailure {
+    pub phase: LaunchPhase,
+    pub daemon: Option<Box<Daemon>>,
+    pub cause: RuntimeError,
 }
 
 /// The caller retains the exact resource even when launch fails after creating it.

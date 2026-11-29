@@ -1,10 +1,10 @@
-//! Real native runtime lifecycle and partial launch custody through the Runtime enum.
-//! Native is macOS only (#533 O27).
+//! Real native runtime lifecycle and partial launch custody through the
+//! Runtime enum (records layout 4: an environment, then one Store's daemon
+//! in it). Native is macOS only (#533 O27).
 #![cfg(target_os = "macos")]
 use layerfs_sandbox::process::ProcessProvider;
 use layerfs_sandbox::{
-    CommandIdentity, Image, LaunchPhase, LaunchRequest, ProviderLaunchOptions, Runtime,
-    SandboxRecord,
+    CommandIdentity, Daemon, Image, LaunchPhase, LaunchRequest, ProviderLaunchOptions, Runtime,
 };
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
@@ -42,45 +42,43 @@ fn runtime_preserves_partial_launch_owner_and_reopens_the_exact_process() {
                 gid: nix::unistd::Gid::effective().as_raw(),
             },
             environment: vec![],
-            mount_home: None,
+            mount_home: Some(base.join("home")),
         },
     };
-    let mut sandbox = provider.launch(request("success")).unwrap();
-    let id = sandbox.identity();
-    let local_record = sandbox.local_record().unwrap();
-    let record = sandbox.record().unwrap();
-    assert_eq!(record, SandboxRecord::Local(local_record.clone()));
-    assert!(sandbox.inspect().unwrap().running);
-    let reopened = provider.reopen(id, &record).unwrap();
+    // the environment: folders only, no daemon of its own
+    let mut env = provider.launch(request("box")).unwrap();
+    env.live().unwrap();
+    // one Store's daemon in it, reopened as that exact process
+    let mut daemon = provider.start_daemon(&env, request("shop")).ok().unwrap();
+    assert!(daemon.directory().ends_with("daemon/shop"));
+    let id = daemon.identity();
+    let record = daemon.local_record().unwrap();
+    let reopened = Daemon::reopen(daemon.directory().to_path_buf(), id, &record).unwrap();
     assert_eq!(reopened.identity(), id);
-    assert_eq!(reopened.endpoint().unwrap(), sandbox.endpoint().unwrap());
-    // another backend's record of the same facts is refused before any effect
-    let foreign = SandboxRecord::Namespaces(layerfs_sandbox::NamespaceRecord {
-        local: local_record.clone(),
-        image: Image::parse(&format!("sha256:{}", "a".repeat(64))).unwrap(),
-        network: None,
-    });
-    assert!(!provider.reopen(id, &foreign).err().unwrap().attempted);
+    assert_eq!(reopened.endpoint().unwrap(), daemon.endpoint().unwrap());
     drop(reopened);
-    sandbox.stop(1).unwrap();
-    assert!(!sandbox.inspect().unwrap().running);
-    assert!(provider
-        .reopen(id, &record)
+    daemon.stop(1).unwrap();
+    let directory = daemon.directory().to_path_buf();
+    assert!(Daemon::reopen(directory, id, &record)
         .err()
         .unwrap()
         .container_stopped());
-    sandbox.delete().unwrap();
+    daemon.delete().unwrap();
+    // a daemon that does not listen keeps what it made for one stop
     fs::write(&binary, "#!/bin/sh\nexit 3\n").unwrap();
-    let mut failure = provider.launch(request("failure")).err().unwrap();
+    let failure = provider
+        .start_daemon(&env, request("failure"))
+        .err()
+        .unwrap();
     assert_eq!(failure.phase, LaunchPhase::Listener);
-    let mut partial = failure.instance.take().expect("created resource retained");
+    let mut partial = failure.daemon.expect("created resource retained");
     partial.stop(1).unwrap();
     partial.delete().unwrap();
     let mut invalid = request("../escape");
     invalid.daemon_config = b"NEVER_PRINT_THIS_SECRET".to_vec();
     assert!(!format!("{invalid:?}").contains("NEVER_PRINT_THIS_SECRET"));
     assert_eq!(
-        provider.launch(invalid).err().unwrap().phase,
+        provider.start_daemon(&env, invalid).err().unwrap().phase,
         LaunchPhase::Validate
     );
     let mut wrong_options = request("wrong-options");
@@ -95,13 +93,8 @@ fn runtime_preserves_partial_launch_owner_and_reopens_the_exact_process() {
         provider.launch(wrong_options).err().unwrap().phase,
         LaunchPhase::Validate
     );
-    fs::write(
-        &binary,
-        "#!/bin/sh\necho LAYERFS_DAEMON_LISTEN 127.0.0.1:40405\nexec /bin/sleep 30\n",
-    )
-    .unwrap();
-    let mut chosen = provider.launch(request("chosen-route")).unwrap();
-    chosen.stop(1).unwrap();
-    chosen.delete().unwrap();
+    env.stop(1).unwrap();
+    env.delete().unwrap();
+    assert!(env.live().is_err());
     fs::remove_dir_all(base).unwrap();
 }

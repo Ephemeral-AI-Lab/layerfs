@@ -1,6 +1,7 @@
-//! Linux namespace Sandboxes: each Sandbox is one daemon inside its own
-//! mount, PID and IPC namespaces and its own cgroup v2 directory, on the one
-//! kernel and one Store disk of the project's VM. Commands enter those
+//! Linux namespace Sandboxes: each Sandbox is an environment of its own
+//! mount, PID and IPC namespaces and its own cgroup v2 directory, holding one
+//! daemon per Store its Workspaces are of (records layout 4), on the one
+//! kernel of the machine's VM. Commands enter those
 //! namespaces as a nonroot identity with no capabilities and no-new-privs,
 //! and `cgroup.kill` ends everything the Sandbox started.
 //!
@@ -32,6 +33,8 @@ pub(crate) use adapter::ADAPTER;
 pub(crate) use instance::cgroup::ExecGroup;
 #[cfg(target_os = "linux")]
 pub use instance::cgroup::{give_controllers, leaf, split};
+#[cfg(target_os = "linux")]
+pub use instance::daemon::Daemon;
 #[cfg(target_os = "linux")]
 pub use instance::exec::NO_HELPER_COPY;
 #[cfg(target_os = "linux")]

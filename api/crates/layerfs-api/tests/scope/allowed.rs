@@ -142,7 +142,6 @@ fn a_scope_refuses_every_call_it_does_not_cover() {
         (
             "sandbox.create",
             &[
-                ("project", t("shop/api")),
                 ("name", t("s1")),
                 ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ],
@@ -203,50 +202,97 @@ fn a_scope_refuses_every_call_it_does_not_cover() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// Records layout 4: a Sandbox is bound to no project, so a scoped
+/// Workspace call needs a Workspace of the scope's project: its record
+/// names it, or (no record of that name here) the Sandbox runs a daemon of
+/// the scope's Store. A mount names its project itself.
 #[test]
-fn a_scoped_workspace_call_needs_a_sandbox_of_its_project() {
+fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
     let home = tempdir("sandbox");
     home::open(&home).unwrap();
-    for (name, project) in [("mine", "shop/api"), ("theirs", "shop/other")] {
+    for (name, store) in [("mine", "shop"), ("theirs", "docs")] {
         let record = paths::sandbox_record(&home, name);
         write_record(
             &record,
             &SdkValue::map([
+                ("layout", SdkValue::Int(4)),
                 ("name", t(name)),
-                ("project", t(project)),
                 ("machine", t(layerfs_home::names::HOST_MACHINE)),
+                (
+                    "daemons",
+                    SdkValue::List(vec![SdkValue::map([
+                        ("store", t(store)),
+                        ("state", t("started")),
+                    ])]),
+                ),
             ]),
         )
         .unwrap();
     }
+    // Workspace `w` of shop/api and `o` of shop/other in Sandbox `mine`
+    let records = paths::sandbox_dir(&home, "mine").join("workspace");
+    std::fs::create_dir_all(&records).unwrap();
+    for (n, name, project) in [(1u8, "w", "api"), (2, "o", "other")] {
+        let id = format!("{n:064x}");
+        layerfs_sandbox::record::WorkspaceRecord::mounted(
+            id.clone(),
+            Some(name),
+            (project, "shop"),
+            ("main", &format!("/w/{n}")),
+            i64::from(n),
+        )
+        .write(&records.join(format!("{id}.json")))
+        .unwrap();
+    }
     let scoped = scope("shop/api", Some("agent"));
-    for (call_name, args) in [
-        ("workspace.mount", map(&[("sandbox", t("theirs"))])),
+    for (call_name, args, kind) in [
         (
             "workspace.exec",
             map(&[("workspace", t("theirs:w")), ("command", t("true"))]),
+            "workspace",
         ),
-        ("workspace.status", map(&[("workspace", t("theirs:w"))])),
-        ("workspace.unmount", map(&[("workspace", t("nosuch:w"))])),
-        ("workspace.commit", map(&[("workspace", t("no-colon"))])),
+        (
+            "workspace.status",
+            map(&[("workspace", t("theirs:w"))]),
+            "workspace",
+        ),
+        (
+            "workspace.status",
+            map(&[("workspace", t("mine:o"))]),
+            "workspace",
+        ),
+        (
+            "workspace.unmount",
+            map(&[("workspace", t("nosuch:w"))]),
+            "sandbox",
+        ),
+        (
+            "workspace.commit",
+            map(&[("workspace", t("no-colon"))]),
+            "sandbox",
+        ),
+        ("workspace.mount", map(&[("sandbox", t("../x"))]), "sandbox"),
     ] {
         let refused = scoped
             .owns(&home, layerfs_api::find(call_name).unwrap(), &args)
             .unwrap_err();
         assert!(
-            refused.message.contains("out of scope: sandbox"),
-            "{call_name}"
+            refused.message.contains(&format!("out of scope: {kind}")),
+            "{call_name}: {}",
+            refused.message
         );
     }
-    let mine = map(&[("workspace", t("mine:w"))]);
-    scoped
-        .owns(&home, layerfs_api::find("workspace.status").unwrap(), &mine)
-        .unwrap();
+    for workspace in ["mine:w", "mine:unrecorded"] {
+        let ours = map(&[("workspace", t(workspace))]);
+        scoped
+            .owns(&home, layerfs_api::find("workspace.status").unwrap(), &ours)
+            .unwrap();
+    }
     scoped
         .owns(
             &home,
             layerfs_api::find("workspace.mount").unwrap(),
-            &map(&[("sandbox", t("mine"))]),
+            &map(&[("sandbox", t("theirs"))]),
         )
         .unwrap();
     // through the call: refused before dispatch
@@ -256,7 +302,19 @@ fn a_scoped_workspace_call_needs_a_sandbox_of_its_project() {
         "workspace.status",
         &[("workspace", t("theirs:w"))],
     );
-    assert!(refused.unwrap_err().1.contains("out of scope: sandbox"));
+    assert!(refused.unwrap_err().1.contains("out of scope: workspace"));
+    // a mount of another project is out of scope, whatever its Sandbox
+    let refused = call(
+        &home,
+        Some(&scoped),
+        "workspace.mount",
+        &[
+            ("project", t("shop/other")),
+            ("branch", t("main")),
+            ("sandbox", t("mine")),
+        ],
+    );
+    assert!(refused.unwrap_err().1.contains("out of scope: project"));
     std::fs::remove_dir_all(home).unwrap();
 }
 

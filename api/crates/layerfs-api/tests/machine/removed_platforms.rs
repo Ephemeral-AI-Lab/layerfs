@@ -124,11 +124,7 @@ fn a_removed_platform_is_shown_refused_and_its_record_removed() {
         let sandbox = call(
             &home,
             "sandbox.create",
-            &[
-                ("project", t("shop/api")),
-                ("name", t("s")),
-                ("machine", t(name)),
-            ],
+            &[("name", t("s")), ("machine", t(name))],
         );
         assert_eq!(
             sandbox,

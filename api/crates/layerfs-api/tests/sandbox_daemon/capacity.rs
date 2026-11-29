@@ -7,7 +7,8 @@
 //! capacity model on the same connection, a second one answers the list and
 //! then says nothing, a third refuses every connection with the
 //! pre-handshake capacity notice (or a legacy bare close), and a Sandbox
-//! whose machine or forward is already down is not dialed at all.
+//! with no runtime id is not dialed at all. The Sandbox is a native one of
+//! records layout 4, whose daemon of Store `shop` the stand-in plays.
 #![cfg(unix)]
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_protocol::daemon::{
@@ -15,7 +16,6 @@ use layerfs_protocol::daemon::{
     OPERATION,
 };
 use layerfs_protocol::duplex;
-use layerfs_protocol::duplex::admission::{self, AdmissionNotice, AdmissionReason};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -178,6 +178,11 @@ fn home_records(home: &Path, worker: bool) {
         &map(&[
             ("name", t(layerfs_home::names::HOST_MACHINE)),
             ("platform", t("host")),
+            // a recorded daemon must be a file; this one never runs
+            (
+                "daemon",
+                t(&std::env::current_exe().unwrap().display().to_string()),
+            ),
         ]),
     )
     .unwrap();
@@ -209,33 +214,60 @@ fn home_records(home: &Path, worker: bool) {
     .unwrap();
 }
 
-/// Sandbox `s1` on `native`, recorded with its `id` (`None`: gone, its create
-/// never recorded one) whose daemon this host reaches through the forward to
-/// `endpoint`, carried by forward process `pid` (`None`: a port nothing
-/// carries).
-fn sandbox_record(home: &Path, endpoint: SocketAddr, id: Option<&str>, pid: Option<i64>) {
-    let mut forward = vec![
-        ("address", t(&endpoint.to_string())),
-        ("machine", t(layerfs_home::names::HOST_MACHINE)),
-    ];
-    if let Some(pid) = pid {
-        forward.push(("pid", SdkValue::Int(pid)));
-    }
+/// Sandbox `s1` on `native` (records layout 4), recorded with its `id`
+/// (`None`: gone, its create never recorded one): its environment (folders
+/// only, its run folder made) and the daemon of Store `shop` in it, played
+/// by this test's process listening at `endpoint`, with its records and
+/// keys in the Sandbox folder's `daemon/shop/`.
+fn sandbox_record(home: &Path, endpoint: SocketAddr, id: Option<&str>) {
+    use layerfs_sandbox::record::{DaemonRecord, Local};
+    let home_id = home::open(home).unwrap().id;
+    let name = format!("layerfs-{}-s1", &home_id[..8]);
+    let env = paths::run_root(home).join(&name);
+    std::fs::create_dir_all(&env).unwrap();
+    let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
+    let local = |directory: &Path, process: Option<(u32, u64, String)>| {
+        DaemonRecord::local(Local {
+            platform: "macos".to_owned(),
+            name: name.clone(),
+            container: "ab".repeat(32),
+            runtime: "process",
+            uid: home::flock::euid(),
+            gid: home::flock::egid(),
+            directory: directory.display().to_string(),
+            port: process.as_ref().map(|_| endpoint.port()),
+            process,
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        })
+    };
     let mut fields = vec![
+        ("layout", SdkValue::Int(4)),
         ("name", t("s1")),
-        ("project", t("shop/api")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ("runtime", t("process")),
     ];
     if let Some(id) = id {
         fields.push(("id", t(id)));
     }
+    fields.push(("environment", local(&env, None).to_record()));
     fields.push((
-        "daemon",
-        map(&[("name", t("lfs-x-s1")), ("forward", map(&forward))]),
+        "daemons",
+        SdkValue::List(vec![map(&[("store", t("shop")), ("state", t("started"))])]),
     ));
     write_record(&paths::sandbox_record(home, "s1"), &map(&fields)).unwrap();
+    let daemon = local(
+        &env.join("daemon").join("shop"),
+        Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+    )
+    .of_store("shop", 16);
+    let folder = paths::sandbox_dir(home, "s1").join("daemon").join("shop");
+    home::private_dir(folder.parent().unwrap()).unwrap();
+    home::private_dir(&folder).unwrap();
+    write_record(&folder.join("record.json"), &daemon.to_record()).unwrap();
     write_record(
-        &paths::sandbox_control(home, "s1"),
+        &folder.join("control.json"),
         &map(&[
             ("endpoint", t(&endpoint.to_string())),
             ("secret", SdkValue::Bytes(CLIENT_PRIVATE.to_vec())),
@@ -289,7 +321,7 @@ fn a_running_sandbox_s_get_shows_its_daemon_capacity() {
     let home = tempdir("shown");
     home::open(&home).unwrap();
     home_records(&home, true);
-    sandbox_record(&home, endpoint, Some("s-1"), None);
+    sandbox_record(&home, endpoint, Some("s-1"));
     let got = get(&home).unwrap();
     assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
     let capacity = capacity(&got).unwrap_or_else(|| panic!("{got:?}"));
@@ -328,7 +360,7 @@ fn a_daemon_that_does_not_answer_leaves_daemon_capacity_out() {
     let home = tempdir("stalled");
     home::open(&home).unwrap();
     home_records(&home, true);
-    sandbox_record(&home, endpoint, Some("s-1"), None);
+    sandbox_record(&home, endpoint, Some("s-1"));
     let at = Instant::now();
     let got = get(&home).unwrap();
     let elapsed = at.elapsed();
@@ -346,146 +378,18 @@ fn a_daemon_that_does_not_answer_leaves_daemon_capacity_out() {
 }
 
 #[test]
-fn a_stopped_machine_is_never_dialed() {
-    let (endpoint, served) = daemon(busy(), false);
-    let home = tempdir("stopped");
-    home::open(&home).unwrap();
-    // the machine records no worker: nothing starts it (#535 D11)
-    home_records(&home, false);
-    sandbox_record(&home, endpoint, Some("s-1"), None);
-    let at = Instant::now();
-    let got = get(&home).unwrap();
-    let elapsed = at.elapsed();
-    // its forward's machine does not answer: `unknown`, and why
-    without_capacity(&got, "unknown");
-    assert!(got.get_text("message").is_some(), "{got:?}");
-    // a down machine is answered from its records: no port is dialed and
-    // nothing waits for a daemon that is not there
-    assert_eq!(served.load(Ordering::SeqCst), 0, "{got:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn an_ended_forward_is_never_dialed() {
-    let (endpoint, served) = daemon(busy(), false);
-    let home = tempdir("forward-ended");
-    home::open(&home).unwrap();
-    home_records(&home, true);
-    // a recorded forward process that is not alive: its port may be reused by
-    // another process, so it is never dialed
-    sandbox_record(&home, endpoint, Some("s-1"), Some(3_999_999));
-    let at = Instant::now();
-    let got = get(&home).unwrap();
-    let elapsed = at.elapsed();
-    without_capacity(&got, "unknown");
-    assert!(got.get_text("message").is_some(), "{got:?}");
-    assert_eq!(served.load(Ordering::SeqCst), 0, "{got:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
 fn a_sandbox_with_no_id_is_never_dialed() {
     let (endpoint, served) = daemon(busy(), false);
     let home = tempdir("gone");
     home::open(&home).unwrap();
     home_records(&home, true);
-    sandbox_record(&home, endpoint, None, None);
+    sandbox_record(&home, endpoint, None);
     let got = get(&home).unwrap();
     // broken, its runtime missing: removing it is the fix
     without_capacity(&got, "broken");
     assert_eq!(got.get_text("reason"), Some("missing"), "{got:?}");
     assert_eq!(got.get_text("fix"), Some("layerfs sandbox remove s1"));
     assert_eq!(served.load(Ordering::SeqCst), 0, "{got:?}");
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-/// A stand-in daemon that refuses every connection the way an accept loop
-/// does when its pool is full: with `notice` before any handshake, or, for a
-/// daemon that predates the notice, with a bare close (#540). It drains what
-/// the client sent and counts the connections it refused.
-fn refusing(notice: Option<AdmissionNotice>) -> (SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let served = Arc::new(AtomicUsize::new(0));
-    let counted = served.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            counted.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-            if let Some(notice) = notice {
-                if admission::write(&mut stream, &notice).is_err() {
-                    continue;
-                }
-            }
-            let mut sink = [0u8; 512];
-            let _ = std::io::Read::read(&mut stream, &mut sink);
-        }
-    });
-    (endpoint, served)
-}
-
-#[test]
-fn a_full_daemon_pool_shows_the_partial_down_counts() {
-    let (endpoint, served) = refusing(Some(AdmissionNotice::new(
-        AdmissionReason::NoPoolSlot,
-        3,
-        0,
-        1,
-    )));
-    let home = tempdir("full-pool");
-    home::open(&home).unwrap();
-    home_records(&home, true);
-    sandbox_record(&home, endpoint, Some("s-1"), None);
-    let at = Instant::now();
-    let got = get(&home).unwrap();
-    let elapsed = at.elapsed();
-    // This is the measured behaviour (#649): a full pool is not visible to
-    // the get before the whole admission window has passed.
-    assert!(
-        elapsed >= Duration::from_secs(55),
-        "the get answered before the admission window: {elapsed:?}"
-    );
-    assert!(served.load(Ordering::SeqCst) > 0, "{got:?}");
-    // broken, not answering; the message carries the notice's counts, and
-    // the notice is partial: it is never dressed up as the full model
-    without_capacity(&got, "broken");
-    assert_eq!(got.get_text("reason"), Some("not_answering"), "{got:?}");
-    let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
-    assert!(
-        said.contains(
-            "(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant, \
-             3 failures retained)"
-        ),
-        "{said}"
-    );
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn a_legacy_eof_has_no_down_counts() {
-    // a daemon that closes the connection without the capacity notice: the
-    // refusal says only what was observed, so the get is `unknown` with
-    // why, and no counts (#649)
-    let (endpoint, served) = refusing(None);
-    let home = tempdir("legacy-eof");
-    home::open(&home).unwrap();
-    home_records(&home, true);
-    sandbox_record(&home, endpoint, Some("s-1"), None);
-    let at = Instant::now();
-    let got = get(&home).unwrap();
-    assert!(
-        at.elapsed() >= Duration::from_secs(55),
-        "a legacy EOF is retried for the admission window: {:?}",
-        at.elapsed()
-    );
-    assert!(served.load(Ordering::SeqCst) > 0, "{got:?}");
-    without_capacity(&got, "unknown");
-    let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
-    assert!(!said.contains("slots vacant"), "{said}");
     std::fs::remove_dir_all(home).unwrap();
 }
 

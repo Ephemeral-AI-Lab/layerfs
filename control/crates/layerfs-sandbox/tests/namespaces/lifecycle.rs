@@ -17,9 +17,8 @@ use image::{archive, hex, unpacked_at, Tar, DIGEST};
 use layerfs_sandbox::{
     cancel::{cancel, Cancelled, ExecSlot, Stop},
     namespaces::{NamespaceProvider, Sandbox},
-    Bind, CommandIdentity, ExecRequest, Image, LaunchRequest, ProviderCreate,
-    ProviderLaunchOptions, Runtime, RuntimeError, SandboxApi, SandboxPhase, SandboxRecord,
-    SANDBOX_DAEMON, SANDBOX_HOME, SANDBOX_MOUNTS, SANDBOX_STORE,
+    Bind, CommandIdentity, ExecRequest, Image, LaunchRequest, ProviderLaunchOptions, RuntimeError,
+    SandboxRecord, SANDBOX_DAEMON, SANDBOX_HOME, SANDBOX_MOUNTS, SANDBOX_STORE,
 };
 use nix::sys::signal::Signal;
 use std::{
@@ -128,9 +127,10 @@ impl Fixture {
         }
     }
 
-    /// The bind of the fixture's sqlite Store file (#535 §6.3).
+    /// The bind of the fixture's sqlite Stores folder (#535 §6.3; records
+    /// layout 4: one folder its daemons' Stores are in).
     fn store_bind(&self) -> Bind {
-        Bind::store(&self.store.join("sealed.sqlite")).unwrap()
+        Bind::stores(&self.store).unwrap()
     }
 
     /// Launches `name` with the Store's bind.
@@ -283,9 +283,9 @@ fn a_sandbox_is_its_own_namespaces_and_nothing_of_it_is_left_behind() {
     }
     let fixture = Fixture::new("lifecycle");
     let provider = fixture.provider().unwrap();
+    // records layout 4: an environment, with no daemon (and no port) of
+    // its own; its Stores' daemons start in it later
     let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
-    assert_eq!(sandbox.port(), PORT);
-    assert!(sandbox.endpoint().is_ok());
     assert!(sandbox.process().unwrap().alive());
     assert!(matches!(
         sandbox.record(),
@@ -635,7 +635,6 @@ fn a_record_reopens_the_exact_sandbox_and_nothing_else() {
     let reopened_provider = fixture.provider().unwrap();
     let mut reopened = reopened_provider.reopen(id, &record).unwrap();
     assert_eq!(reopened.identity(), id);
-    assert_eq!(reopened.port(), PORT);
     assert_eq!(reopened.record().unwrap(), record);
     assert_eq!(reopened.image().image().as_str(), DIGEST);
     // on the root its create unpacked and its spec names: the `.2` layout
@@ -671,9 +670,7 @@ fn a_record_reopens_the_exact_sandbox_and_nothing_else() {
     // a stopped Sandbox admits only its one Delete
     reopened.stop(5).unwrap();
     drop(sandbox);
-    let stopped = reopened_provider.reopen_stopped(id, &record).unwrap();
-    assert!(stopped.endpoint().is_err());
-    let mut stopped = stopped;
+    let mut stopped = reopened_provider.reopen_stopped(id, &record).unwrap();
     stopped.delete().unwrap();
     assert!(!fixture.directory("sandbox-1").exists());
 }
@@ -724,7 +721,7 @@ fn a_request_is_refused_before_any_effect() {
         archive: fixture.archive.clone(),
         closed_ports: Vec::new(),
     };
-    let exposed = Bind::store(&fixture.root.join("sealed.sqlite")).unwrap();
+    let exposed = Bind::stores(&fixture.root).unwrap();
     let failure = provider
         .launch_with_binds(request, vec![exposed])
         .unwrap_err();
@@ -768,76 +765,6 @@ fn a_request_is_refused_before_any_effect() {
 /// #535 §6.3: binds are all a namespaces root takes. A PostgreSQL Store's
 /// Sandbox binds nothing (its Store's directory is not there); another
 /// bind is seen at its guest path with its mode.
-/// A namespaces daemon's setup names its directory and its Store as its root
-/// shows them, and `store_file` is the Store file this machine binds: a
-/// machine path for the overlay, a missing or other Store file, or one inside
-/// the Sandbox directory is refused before any effect.
-#[test]
-fn a_setup_that_does_not_name_the_root_s_paths_is_refused_before_any_effect() {
-    use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
-    use layerfs_protocol::{duplex, DaemonStore, KernelRoute};
-    if let Some(reason) = unavailable() {
-        eprintln!("SKIPPED namespaces setup ownership: {reason}");
-        return;
-    }
-    let fixture = Fixture::new("ownership");
-    let directory = fixture.directory("sandbox-1");
-    let api = SandboxApi::with_runtime(Arc::new(Runtime::Namespaces(fixture.provider().unwrap())));
-    let request = ProviderCreate {
-        launch: fixture.request("sandbox-1"),
-        setup: DaemonSetup {
-            listen: "127.0.0.1:0".into(),
-            private_key: [32; 32],
-            control_peer: duplex::public_key(&[31; 32]).unwrap(),
-            route: KernelRoute::Fuse,
-            overlay: format!("{SANDBOX_DAEMON}/overlay/template.sqlite"),
-            mounts: SANDBOX_MOUNTS.into(),
-            command_uid: 501,
-            command_gid: 20,
-            store: DaemonStore::Sqlite {
-                locator: format!("{SANDBOX_STORE}/sealed.sqlite"),
-                install: None,
-            },
-            limits: DaemonLimits {
-                connections: 2,
-                handshake_ms: 1000,
-                idle_ttl_ms: 60_000,
-                request_deadline_ms: 60_000,
-                cache_bytes: 65536,
-                namespaces: 2,
-                pager_kib: 1024,
-                serial_low_water: 0,
-            },
-        },
-        store_file: Some(fixture.store.join("sealed.sqlite")),
-        controller_private: [31; 32],
-        daemon_peer: duplex::public_key(&[32; 32]).unwrap(),
-    };
-    let mut machine = request.clone();
-    machine.setup.overlay = path_text(&directory.join("overlay/template.sqlite"));
-    let mut unnamed = request.clone();
-    unnamed.store_file = None;
-    let mut other = request.clone();
-    other.store_file = Some(fixture.store.join("other.sqlite"));
-    let mut inside = request.clone();
-    inside.store_file = Some(directory.join("sealed.sqlite"));
-    for invalid in [machine, unnamed, other, inside] {
-        let failure = api.start(invalid).err().unwrap();
-        assert_eq!(failure.phase, SandboxPhase::Validate);
-        assert!(
-            format!("{:?}", failure.cause).contains("provider local resource ownership"),
-            "{:?}",
-            failure.cause
-        );
-        assert!(failure.runtime.is_none() && !directory.exists());
-    }
-}
-
-/// A path these tests write into a daemon setup.
-fn path_text(path: &Path) -> String {
-    path.to_str().expect("a UTF-8 path").to_owned()
-}
-
 #[test]
 fn binds_replace_the_store_file() {
     if let Some(reason) = unavailable() {
@@ -1704,7 +1631,6 @@ fn an_init_stage_whose_pool_changed_says_unavailable() {
         root: fixture.root.join("sandbox-1-root"),
         sandbox: directory.clone(),
         daemon: directory.join("bin/layerfs-daemon"),
-        config: directory.join("config/daemon.setup"),
         cgroup: group.clone(),
         lower: fixture.base.join("lower"),
         upper: directory.join("rootfs/upper"),
@@ -1865,7 +1791,6 @@ fn gated(
         root,
         sandbox: directory.clone(),
         daemon: Path::new(SANDBOX_DAEMON).join("bin/layerfs-daemon"),
-        config: Path::new(SANDBOX_DAEMON).join("config/daemon.setup"),
         cgroup: group.clone(),
         lower,
         upper: directory.join("rootfs/upper"),

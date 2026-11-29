@@ -1,6 +1,6 @@
 //! The relationships no record stores (#536 §5, §9.2): which Stores and
 //! Sandboxes a machine holds, which Sandboxes a Store or a project has, and
-//! the `InUse`/`Busy` refusals built from them, with their texts. Layout 3: a
+//! the `InUse`/`Busy` refusals built from them, with their texts. Layout 4: a
 //! Sandbox is read from `sandbox/<name>/` alone; a layout 2 folder under a
 //! machine is never read.
 use layerfs_home::disk::{paths, write_record};
@@ -36,8 +36,9 @@ fn record(path: &Path, text: &str) {
 /// Machines `native`, `dev` (Lima) and `fc` (an old Firecracker record
 /// hosted on `dev`); Stores `shop` (on
 /// `dev`), `docs` (no machine: `native`) and `pg` (PostgreSQL); Sandboxes
-/// `a` (shop/api, on dev), `b` (docs/web, on native) and `c` (shop/api, on
-/// dev); a folder `d` with no record and a layout 2 record `z` under
+/// (records layout 4) `a` (a daemon of shop, on dev), `b` (a daemon of
+/// docs holding a Workspace of docs/web, on native) and `c` (a daemon of
+/// shop starting, on dev); a folder `d` with no record and a layout 2 record `z` under
 /// `machine/dev/sandbox/`, which no call reads.
 fn home() -> PathBuf {
     let home = tempdir();
@@ -65,17 +66,32 @@ fn home() -> PathBuf {
     );
     record(
         &paths::sandbox_record(&home, "a"),
-        r#"{"v":1,"name":"a","project":"shop/api","machine":"dev"}"#,
+        r#"{"v":1,"layout":4,"name":"a","machine":"dev","daemons":[{"store":"shop","state":"started"}]}"#,
     );
     record(
         &paths::sandbox_record(&home, "b"),
-        &r#"{"v":1,"name":"b","project":"docs/web","machine":"HOST_MACHINE"}"#
+        &r#"{"v":1,"layout":4,"name":"b","machine":"HOST_MACHINE","daemons":[{"store":"docs","state":"started"}]}"#
             .replace("HOST_MACHINE", layerfs_home::names::HOST_MACHINE),
     );
     record(
         &paths::sandbox_record(&home, "c"),
-        r#"{"v":1,"name":"c","project":"shop/api","machine":"dev"}"#,
+        r#"{"v":1,"layout":4,"name":"c","machine":"dev","daemons":[{"store":"shop","state":"starting"}]}"#,
     );
+    // b, on this computer, holds a Workspace of docs/web
+    let id = "0b".repeat(32);
+    layerfs_sandbox::record::WorkspaceRecord::mounted(
+        id.clone(),
+        None,
+        ("web", "docs"),
+        ("main", "/w/b"),
+        1,
+    )
+    .write(
+        &paths::sandbox_dir(&home, "b")
+            .join("workspace")
+            .join(format!("{id}.json")),
+    )
+    .unwrap();
     std::fs::create_dir_all(paths::sandbox_dir(&home, "d")).unwrap();
     record(
         &paths::machine_dir(&home, "dev").join("sandbox/z/record.json"),

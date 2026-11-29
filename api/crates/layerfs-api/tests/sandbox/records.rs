@@ -39,8 +39,8 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, 
 /// its create's intent owned by `pid`, uncertain or not, or with none.
 fn unstarted(home: &Path, name: &str, owner: Option<(i64, bool)>) {
     let mut record = SdkValue::map([
+        ("layout", SdkValue::Int(4)),
         ("name", t(name)),
-        ("project", t("shop/app")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
     ]);
     if let Some((pid, uncertain)) = owner {
@@ -248,8 +248,23 @@ fn sandbox_records_without_a_sandbox() {
     // filters: one machine's, one project's
     let none = call(&home, "sandbox.list", &[("machine", t("docker"))]).unwrap();
     assert!(names(&none).is_empty(), "{none:?}");
-    let all = call(&home, "sandbox.list", &[("project", t("shop/app"))]).unwrap();
-    assert_eq!(names(&all), ["a1", "a2", "a3", "busy"]);
+    // records layout 4: a project's Sandboxes are those with a daemon of
+    // its Store, even one still starting; an unstarted one has none
+    let none = call(&home, "sandbox.list", &[("project", t("shop/app"))]).unwrap();
+    assert!(names(&none).is_empty(), "{none:?}");
+    let daemon = SdkValue::map([("store", t("shop")), ("state", t("starting"))]);
+    write_record(
+        &paths::sandbox_record(&home, "d1"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t("d1")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("daemons", SdkValue::List(vec![daemon])),
+        ]),
+    )
+    .unwrap();
+    let of_shop = call(&home, "sandbox.list", &[("project", t("shop/app"))]).unwrap();
+    assert_eq!(names(&of_shop), ["d1"]);
     std::fs::remove_dir_all(&home).unwrap();
 }
 

@@ -161,14 +161,33 @@ impl Local {
             .name
             .as_deref()
             .ok_or(RuntimeError::Protocol("local Sandbox name"))?;
-        let directory = self.root.join(name);
-        Ok(LocalPaths {
+        Ok(LocalPaths::at(self.root.join(name)))
+    }
+}
+
+impl LocalPaths {
+    /// The parts of the Sandbox or daemon folder `directory`.
+    pub fn at(directory: PathBuf) -> Self {
+        Self {
             config: directory.join("config").join("daemon.setup"),
             overlay: directory.join(TEMPLATE),
             mounts: directory.join("workspaces"),
             log: directory.join(LOG),
             tmp: directory.join("tmp"),
             directory,
-        })
+        }
+    }
+
+    /// The folder of the daemon of Store `store` in environment folder
+    /// `environment` (records layout 4): `daemon/<store>`, a plain name.
+    pub fn daemon(environment: &Path, store: &str) -> Result<Self, RuntimeError> {
+        let single = matches!(
+            Path::new(store).components().collect::<Vec<_>>()[..],
+            [Component::Normal(_)]
+        );
+        if !single || store.starts_with('.') {
+            return Err(RuntimeError::Protocol("daemon folder name"));
+        }
+        Ok(Self::at(environment.join("daemon").join(store)))
     }
 }

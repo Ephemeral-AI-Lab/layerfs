@@ -157,18 +157,27 @@ fn removed(
                  Sandbox's daemon and run folder there, if any, stay in the VM or container an \
                  earlier build made, which no call reaches"
             ),
-            false => missing_vm(machine, found.project()),
+            false => missing_vm(machine, None),
         };
         return forget(&home, events, name, first, Worker::Skip, local);
+    }
+    // a record of an earlier layout (3: one project, one daemon) is never
+    // migrated: its records go, and its worker forgets its own (D8)
+    if found.outdated() && !found.retired() {
+        let first = "its record is of an earlier build (one project, one daemon), so only its \
+                     records were removed and no signal was sent: its daemon, if it still runs, \
+                     was not stopped"
+            .to_owned();
+        return forget(&home, events, name, first, Worker::Ask, local);
     }
     if let Some(unnamed) = foreign(&home, &found)? {
         return forget(&home, events, name, unnamed, Worker::Ask, local);
     }
     // a local record this build does not read (RV3 FAIL 2, 3): its
     // identity cannot be checked, so nothing is signalled and no Store or
-    // daemon is resolved. A forwarded record is not local (`unread` answers
-    // `None`): it goes on to its worker below
-    if let Some(daemon) = found.daemon() {
+    // daemon is resolved. A forwarded record is not local (records layout
+    // 4: a daemon entry names the forward): it goes on to its worker below
+    if let Some(daemon) = found.daemon().filter(|_| !direct::forwarded(&found)) {
         if let Some(why) = crate::record::reopen::unread(daemon) {
             let first = crate::lifecycle::serve::unread_left(daemon, &why);
             return forget(&home, events, name, first, Worker::Ask, local);
@@ -299,7 +308,8 @@ fn removed(
             // where this Sandbox ran
             let left = match value.get("left") {
                 Some(SdkValue::List(items)) if !items.is_empty() => {
-                    let remedy = crate::lifecycle::mount_intents::remedy(&home, &record);
+                    let store = record.stores().into_iter().next().unwrap_or_default();
+                    let remedy = crate::lifecycle::mount_intents::remedy(&home, &record, &store);
                     texts(items)
                         .map(|said| format!("{said}; {remedy}"))
                         .collect()

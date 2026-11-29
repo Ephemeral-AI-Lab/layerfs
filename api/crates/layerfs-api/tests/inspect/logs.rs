@@ -145,8 +145,8 @@ fn local_sandbox(root: &Path, log: &str) -> PathBuf {
         uid: home::flock::euid(),
         gid: home::flock::egid(),
         directory: folder.display().to_string(),
-        process: (me.pid, me.start, format!("{:032x}", me.boot.unwrap())),
-        port: 1,
+        process: Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -155,11 +155,11 @@ fn local_sandbox(root: &Path, log: &str) -> PathBuf {
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -173,7 +173,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("box")),
             ("id", t("s1")),
         ]),
@@ -567,7 +567,7 @@ fn a_forwarded_sandbox_s_run_folder_is_read_in_its_machine() {
         &paths::sandbox_record(&home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("box")),
             ("id", t("s1")),
             ("runtime", t("namespaces")),
@@ -581,7 +581,13 @@ fn a_forwarded_sandbox_s_run_folder_is_read_in_its_machine() {
     let mut namespaces = Vec::new();
     for n in [1, 2, 5] {
         let id = format!("{n:064x}");
-        let record = WorkspaceRecord::mounted(id.clone(), None, "main", &format!("/w/{n}"), n);
+        let record = WorkspaceRecord::mounted(
+            id.clone(),
+            None,
+            ("api", "shop"),
+            ("main", &format!("/w/{n}")),
+            n,
+        );
         let file = paths::workspace_dir(&home, "s1").join(format!("{id}.json"));
         record.write(&file).unwrap();
         namespaces.push(n);

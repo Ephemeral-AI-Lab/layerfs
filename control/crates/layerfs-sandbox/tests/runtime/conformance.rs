@@ -24,9 +24,9 @@
 #![cfg(unix)]
 use crate::support_json;
 use layerfs_sandbox::{
-    Backend, Bind, CommandIdentity, ContainerId, HelperSpec, Image, LaunchPhase, LaunchRequest,
-    LocalRecord, MountDriver, NamespaceRecord, ProviderLaunchOptions, Runtime, RuntimeError,
-    SandboxRecord,
+    Backend, Bind, CommandIdentity, ContainerId, Daemon, HelperSpec, Image, LaunchPhase,
+    LaunchRequest, LocalRecord, MountDriver, NamespaceRecord, ProviderLaunchOptions, Runtime,
+    RuntimeError, SandboxRecord,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -63,7 +63,8 @@ fn options(backend: Backend) -> ProviderLaunchOptions {
         Backend::Process => ProviderLaunchOptions::Local {
             command_identity,
             environment: Vec::new(),
-            mount_home: None,
+            // an environment's `workspaces` links to it; nothing is made there
+            mount_home: Some(std::env::temp_dir().join("lfs-kit-mounts")),
         },
         Backend::Namespaces => ProviderLaunchOptions::Namespaces {
             command_identity,
@@ -91,6 +92,7 @@ fn record(backend: Backend) -> SandboxRecord {
             local,
             image: image(),
             network: None,
+            inner: None,
         }),
     }
 }
@@ -200,7 +202,7 @@ fn each_backends_mount_driver_serves_its_support_rows_kernel_route() {
 // ---------------------------------------------------------------------------
 
 fn store_bind() -> Bind {
-    Bind::store(Path::new("/layerfs/data/stores/app/store.sqlite")).unwrap()
+    Bind::stores(Path::new("/layerfs/data/store")).unwrap()
 }
 
 fn request(backend: Backend, daemon: &Path, name: &str) -> LaunchRequest {
@@ -288,7 +290,6 @@ fn a_backend_that_binds_carries_its_binds_through_the_helper_spec() {
                 root: "/layerfs/local/kit-1.root".into(),
                 sandbox: "/layerfs/local/kit-1".into(),
                 daemon: "/layerfs/local/kit-1/bin/layerfs-daemon".into(),
-                config: "/layerfs/local/kit-1/config/daemon.setup".into(),
                 cgroup: "/sys/fs/cgroup/layerfs/kit-1".into(),
                 lower: "/layerfs/local/images/aaaa".into(),
                 upper: "/layerfs/local/kit-1/overlay/upper".into(),
@@ -301,13 +302,13 @@ fn a_backend_that_binds_carries_its_binds_through_the_helper_spec() {
             let encoded = spec.encode().unwrap();
             assert_eq!(HelperSpec::parse(&encoded).unwrap(), spec, "{backend:?}");
         }
-        // the store bind is the Store file's directory, read-write at the
-        // root's `/layerfs/daemon/store`
+        // the Stores' bind is the side root's `store/` folder, read-write
+        // at the root's `/layerfs/daemon/stores`
         let bind = store_bind();
-        assert_eq!(bind.host, Path::new("/layerfs/data/stores/app"));
+        assert_eq!(bind.host, Path::new("/layerfs/data/store"));
         assert_eq!(
             (bind.guest, bind.read_write),
-            (PathBuf::from("/layerfs/daemon/store"), true)
+            (PathBuf::from("/layerfs/daemon/stores"), true)
         );
     }
 }
@@ -430,26 +431,32 @@ fn each_backend_runs_the_lifecycle_it_can_run_here() {
             Lifecycle::Runs => {}
             Lifecycle::NeedsRoot => continue,
         }
+        // records layout 4: an environment, then one Store's daemon in it
         let mut sandbox = runtime
             .launch_with_binds(request(backend, &daemon, "life-1"), Vec::new())
             .unwrap_or_else(|f| panic!("{backend:?}: {f:?}"));
         assert_eq!(sandbox.backend(), backend);
-        let id = sandbox.identity();
-        assert!(sandbox.inspect().unwrap().running, "{backend:?}");
-        let record = sandbox.record().expect("a launched Sandbox has a record");
-        assert_eq!(record_backend(&record), backend);
-        let reopened = runtime.reopen(id, &record).unwrap();
-        assert_eq!(reopened.backend(), backend);
+        sandbox.live().unwrap();
+        let mut started = runtime
+            .start_daemon(&sandbox, request(backend, &daemon, "app"))
+            .unwrap_or_else(|f| panic!("{backend:?}: {:?}", f.cause));
+        let id = started.identity();
+        let record = started
+            .local_record()
+            .expect("a started daemon has a record");
+        let directory = started.directory().to_path_buf();
+        let reopened = Daemon::reopen(directory.clone(), id, &record).unwrap();
         assert_eq!(reopened.identity(), id);
-        assert_eq!(reopened.endpoint().unwrap(), sandbox.endpoint().unwrap());
+        assert_eq!(reopened.endpoint().unwrap(), started.endpoint().unwrap());
         drop(reopened);
-        sandbox.stop(1).unwrap();
-        assert!(!sandbox.inspect().unwrap().running, "{backend:?}");
-        let stopped = runtime.reopen(id, &record).unwrap_err();
+        started.stop(1).unwrap();
+        let stopped = Daemon::reopen(directory.clone(), id, &record).unwrap_err();
         assert!(stopped.container_stopped(), "{backend:?}: {stopped:?}");
-        let known = runtime.reopen_stopped(id, &record).unwrap();
-        assert_eq!((known.backend(), known.identity()), (backend, id));
-        drop(known);
+        let mut known = Daemon::stopped(directory, id, &record);
+        assert_eq!(known.identity(), id);
+        known.delete().unwrap();
+        drop(started);
+        sandbox.stop(1).unwrap();
         sandbox.delete().unwrap();
         // the stand-in daemon is the only file left in the root
         let left: Vec<_> = std::fs::read_dir(&root.0)

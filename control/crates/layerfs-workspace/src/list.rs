@@ -55,7 +55,9 @@ struct Row {
 /// The row of Workspace record `record` of Sandbox `sandbox` (of project
 /// `project`). A record from before every Workspace had a name is named by
 /// its path.
-fn row(sandbox: &str, project: Option<&str>, record: &SdkValue) -> Row {
+fn row(sandbox: &str, record: &SdkValue) -> Row {
+    // records layout 4: each Workspace names its own project
+    let project = record.get_text("project");
     let name = (record.get_text("name").or(record.get_text("path")))
         .unwrap_or("")
         .to_owned();
@@ -87,6 +89,7 @@ fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
 fn shown(record: &WorkspaceRecord) -> SdkValue {
     SdkValue::map([
         ("name", SdkValue::opt_text(record.name())),
+        ("project", SdkValue::opt_text(record.qualified())),
         ("branch", SdkValue::opt_text(record.branch())),
         ("path", SdkValue::opt_text(record.path())),
         (
@@ -248,7 +251,7 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             );
         if local {
             for value in records_in(&record.dir(home))? {
-                rows.push(row(name, record.project(), &value));
+                rows.push(row(name, &value));
             }
         } else {
             asked.entry(machine.to_owned()).or_default().push(record);
@@ -282,12 +285,12 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
         };
         for listed in listed {
             let name = listed.get_text("sandbox").unwrap_or("");
-            let Some(record) = held.iter().find(|record| record.name() == name) else {
+            if !held.iter().any(|record| record.name() == name) {
                 continue;
-            };
+            }
             if let Some(SdkValue::List(values)) = listed.get("workspaces") {
                 for value in values {
-                    rows.push(row(name, record.project(), value));
+                    rows.push(row(name, value));
                 }
             }
         }

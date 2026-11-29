@@ -89,7 +89,6 @@ pub(super) fn fingerprint(home: &Path, budget: &Budget) -> Result<u64, ()> {
             inventory.path(entity, budget)?;
             let files: &[&str] = match kind {
                 "machine" => &["record.json", "worker.json"],
-                "sandbox" => &["record.json", "control.json"],
                 _ => &["record.json"],
             };
             for file in files {
@@ -124,19 +123,33 @@ pub(super) fn fingerprint(home: &Path, budget: &Budget) -> Result<u64, ()> {
                         },
                     )?;
                 }
-                "sandbox" => inventory.entries(
-                    &entity.join("workspace"),
-                    budget,
-                    |inventory, path, directory| {
-                        if directory {
-                            inventory.path(path, budget)?;
-                            inventory.json_files(&path.join("exec"), budget)?;
-                        } else if path.extension().is_some_and(|x| x == "json") {
-                            inventory.path(path, budget)?;
-                        }
-                        Ok(())
-                    },
-                )?,
+                "sandbox" => {
+                    // records layout 4: each daemon's record and keys
+                    inventory.entries(
+                        &entity.join("daemon"),
+                        budget,
+                        |inventory, path, directory| {
+                            if directory {
+                                inventory.path(path, budget)?;
+                                inventory.json_files(path, budget)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    inventory.entries(
+                        &entity.join("workspace"),
+                        budget,
+                        |inventory, path, directory| {
+                            if directory {
+                                inventory.path(path, budget)?;
+                                inventory.json_files(&path.join("exec"), budget)?;
+                            } else if path.extension().is_some_and(|x| x == "json") {
+                                inventory.path(path, budget)?;
+                            }
+                            Ok(())
+                        },
+                    )?
+                }
                 _ => {}
             }
             Ok(())

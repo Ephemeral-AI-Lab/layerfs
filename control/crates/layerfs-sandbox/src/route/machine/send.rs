@@ -21,16 +21,18 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// The host Sandbox operations' request for project `<store>/<project>`,
-/// naming Sandbox `sandbox` with `message`, run with the deploy `settings`
+/// The host Sandbox operations' request for project `<store>/<project>`
+/// (records layout 4: none for a create, whose Sandbox is bound to no
+/// project; every other names the Store it runs on, `record`), naming
+/// Sandbox `sandbox` with `message`, run with the deploy `settings`
 /// [`deploy::resolve`] gave; a PostgreSQL Store's `postgresql` is the one
 /// the caller resolved and reached ([`reached`]). `root` says whether the
 /// request makes its side's run root: one that only asks the daemon
 /// ([`Op::asks_daemon_only`]) names it and changes nothing.
 fn host_args(
     home: &Path,
-    (store, project, record): (&str, &str, &StoreRecord),
-    (kind, postgresql): (StoreKind, Option<PgSelection>),
+    (store, project, record): (&str, &str, Option<&StoreRecord>),
+    postgresql: Option<PgSelection>,
     settings: Deploy,
     (sandbox, message): (Option<String>, Message),
     root: RunRoot,
@@ -65,19 +67,40 @@ fn host_args(
         container_prefix: Some(layerfs_home::names::provider_prefix(&id)),
         ..settings
     };
+    let store_path = match record {
+        Some(record) => {
+            let kind = record.kind()?;
+            Some(store_path(home, store, record, kind).display().to_string())
+        }
+        None => None,
+    };
     Ok(Host {
         home: home.to_path_buf(),
         store: store.to_owned(),
         project: project.to_owned(),
         sandbox,
-        store_record: Some(record.clone()),
-        store_path: Some(store_path(home, store, record, kind).display().to_string()),
+        store_record: record.cloned(),
+        store_path,
         deploy: Some(deploy),
         // a PostgreSQL Store's URL with its password, never written (H §7.4)
         postgresql,
         message,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
+    })
+}
+
+/// The Store `store` a Sandbox's daemon serves, as a target with no
+/// project (records layout 4).
+fn store_target(home: &Path, store: &str) -> Result<resolve::Target> {
+    let record = StoreRecord::read(home, store)?
+        .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?;
+    Ok(resolve::Target {
+        store: store.to_owned(),
+        project: String::new(),
+        store_ref: record.store_ref()?.clone(),
+        record,
     })
 }
 
@@ -213,6 +236,10 @@ pub struct Asked {
     /// the image is on the machine, just before the Sandbox starts, so the
     /// image phases come first (V19-8).
     pub start: Option<(i64, i64)>,
+    /// The project a mount names, `<store>/<project>` (records layout 4):
+    /// the Store it runs on. Every other call runs on its Sandbox's
+    /// daemons' Stores.
+    pub project: Option<String>,
 }
 
 impl From<Call> for Asked {
@@ -222,6 +249,7 @@ impl From<Call> for Asked {
             message: Message::Absent,
             image: None,
             start: None,
+            project: None,
         }
     }
 }
@@ -250,7 +278,17 @@ pub fn reach(
     let mut unreached = None;
     let asked = asked.into();
     let op = asked.call.op();
-    let create = op == Op::SandboxCreate;
+    // a mount that may start a PostgreSQL Store's daemon proves the machine
+    // reached its Store once it is answered (records layout 4)
+    let started_store = match &asked.call {
+        Call::Mount { .. } => asked
+            .project
+            .as_deref()
+            .and_then(|p| p.split_once('/'))
+            .map(|(s, _)| s.to_owned()),
+        _ => None,
+    };
+    let create = started_store.is_some();
     let outcome = host_op(home, events, record, asked, local, &mut unreached);
     // the mount intents a close's side could not end for want of a
     // PostgreSQL Store URL it can dial are ended here, where PostgreSQL
@@ -264,11 +302,7 @@ pub fn reach(
     // a PostgreSQL Sandbox made on a machine proves the machine reached its
     // Store (spec v23 V23-2): recorded here, after the reply, best effort;
     // a sqlite Store's record is left alone
-    if let (true, Ok(_), Some((store, _))) = (
-        create,
-        &outcome,
-        record.project().and_then(|p| p.split_once('/')),
-    ) {
+    if let (true, Ok(_), Some(store)) = (create, &outcome, started_store.as_deref()) {
         let reached = layerfs_store::admin::status::observed::Reach::reached();
         layerfs_store::admin::status::observed::record(
             home,
@@ -298,14 +332,25 @@ fn host_op(
     if let Some(machine) = layerfs_machine::record::machine::MachineRecord::read(&home, machine)? {
         machine.not_held()?;
     }
-    let project = record.project().unwrap_or("");
-    let target = resolve::target(&home, project)?;
     let Asked {
         call,
         message,
         image,
         start,
+        project,
     } = asked;
+    // the Store it runs on (records layout 4): a mount's project's; a
+    // create's none; every other the first of the Sandbox's daemons', the
+    // others carried beside it ([`Host::select`] picks a Workspace's)
+    let stores = record.stores();
+    let target = match (&call, project.as_deref()) {
+        (Call::Mount { .. }, Some(project)) => Some(resolve::target(&home, project)?),
+        (Call::Create { .. }, _) => None,
+        _ => stores
+            .first()
+            .map(|store| store_target(&home, store))
+            .transpose()?,
+    };
     let op = call.op();
     // the Sandbox's name is its identity on every machine
     let sandbox = Some(record.name().to_owned());
@@ -319,7 +364,6 @@ fn host_op(
             .filter(|image| op != Op::SandboxCreate && crate::image::cache::digest(image))
             .map(str::to_owned),
     };
-    let kind = target.store_ref.kind();
     // a PostgreSQL Store's URL is resolved (and a URL the machine cannot
     // dial refused) only for an operation that dials it. A close runs
     // without a URL the machine cannot dial, so such a Sandbox can still
@@ -327,20 +371,45 @@ fn host_op(
     // cannot end, and `reach` ends them here. Any other reason the URL
     // cannot be made (a missing saved login, say) refuses the close, a
     // forced one too
-    let (postgresql, hint) = match (kind, op.store_url()) {
-        (StoreKind::Postgresql, StoreUrl::Dialled) => {
-            let (value, hint) = reached(&home, machine, &target.record)?;
-            (Some(value), hint)
-        }
-        (StoreKind::Postgresql, StoreUrl::Cleanup) => {
-            let url = layerfs_store::admin::record::store::url(&target.record)?;
-            match dialled(&home, machine, &target.record, url)? {
-                Ok((value, hint)) => (Some(value), hint),
-                Err(_cannot_dial) => (None, None),
+    let resolved = |target: &resolve::Target| -> Result<(Option<PgSelection>, Option<String>)> {
+        Ok(match (target.store_ref.kind(), op.store_url()) {
+            (StoreKind::Postgresql, StoreUrl::Dialled) => {
+                let (value, hint) = reached(&home, machine, &target.record)?;
+                (Some(value), hint)
             }
-        }
-        _ => (None, None),
+            (StoreKind::Postgresql, StoreUrl::Cleanup) => {
+                let url = layerfs_store::admin::record::store::url(&target.record)?;
+                match dialled(&home, machine, &target.record, url)? {
+                    Ok((value, hint)) => (Some(value), hint),
+                    Err(_cannot_dial) => (None, None),
+                }
+            }
+            _ => (None, None),
+        })
     };
+    let (postgresql, hint) = match &target {
+        Some(target) => resolved(target)?,
+        None => (None, None),
+    };
+    // the Sandbox's other daemons' Stores, each with its server when the
+    // operation dials it (D3)
+    let mut others = Vec::new();
+    for store in &stores {
+        if target.as_ref().is_some_and(|target| &target.store == store) {
+            continue;
+        }
+        let other = store_target(&home, store)?;
+        let (postgresql, _) = resolved(&other)?;
+        others.push((other.store, other.record, postgresql));
+    }
+    // a mount whose Store's daemon has not started yet starts it: a
+    // PostgreSQL Store's is checked to reach its server first
+    let starts = matches!(call, Call::Mount { .. })
+        && target.as_ref().is_some_and(|target| {
+            record
+                .daemon_of(&target.store)
+                .is_none_or(|entry| entry.is_starting())
+        });
     // a Sandbox's host operations run where its machine runs them, for
     // either Store kind (#535 §7.4)
     let mut executor = executor::on_machine(&home, machine)?;
@@ -386,8 +455,13 @@ fn host_op(
             if op == Op::SandboxCreate {
                 crate::record::sweep::run_root(&home);
             }
-            let key = store_path(&home, &target.store, &target.record, kind);
-            if let (Some(postgresql), Op::SandboxCreate) = (&postgresql, op) {
+            if let (Some(target), Some(postgresql), true) = (&target, &postgresql, starts) {
+                let key = store_path(
+                    &home,
+                    &target.store,
+                    &target.record,
+                    target.store_ref.kind(),
+                );
                 reach_check(
                     &format!("machine {machine}"),
                     (&target.record, &key, &target.project),
@@ -395,8 +469,15 @@ fn host_op(
                     hint.as_deref(),
                 )?;
             }
-            let held = kind == StoreKind::Postgresql;
             let how = deploy::resolve(&Side::Home(&home), &choice)?;
+            let named = |target: &Option<resolve::Target>| match target {
+                Some(target) => (target.store.clone(), target.project.clone()),
+                None => (String::new(), String::new()),
+            };
+            let (store, project) = named(&target);
+            let others = (others.into_iter())
+                .filter_map(|(store, _, postgresql)| Some((store, postgresql?)))
+                .collect();
             // `sandbox.get`'s reads ask only the Sandbox's daemon
             // (layerfs-project#181): no run root is made, no Store lease
             // taken and no Store opened, so a polled get never holds the
@@ -404,20 +485,21 @@ fn host_op(
             if op.asks_daemon_only() {
                 let host = host_args(
                     &home,
-                    (&target.store, &target.project, &target.record),
-                    (kind, None),
+                    (&store, &project, target.as_ref().map(|t| &t.record)),
+                    None,
                     how,
                     (sandbox, message),
                     RunRoot::AsFound,
                 )?;
-                return local(host, call);
+                return local(Host { others, ..host }, call);
             }
             let host = Host {
                 reach_hint: hint,
+                others,
                 ..host_args(
                     &home,
-                    (&target.store, &target.project, &target.record),
-                    (kind, postgresql),
+                    (&store, &project, target.as_ref().map(|t| &t.record)),
+                    postgresql,
                     how,
                     (sandbox, message),
                     RunRoot::Made,
@@ -426,19 +508,25 @@ fn host_op(
             // the host code reads the project's Branches through its open
             // Store, which this process leases. A PostgreSQL Store opens no
             // Store service (#65): the lease covers this call, and a read
-            // (a create's reach check, a status's head) runs on the
+            // (a mount's reach check, a status's head) runs on the
             // process's one held read session, opened when one is needed;
-            // mount, exec, Commit, unmount and close open nothing.
-            let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-            let (_lease, opened) = match held {
-                true => (Some(lease), None),
-                false => (
-                    None,
-                    Some(layerfs_store::admin::open::cache::hold(
-                        &host.open_args(),
-                        Some(lease),
-                    )?),
-                ),
+            // exec, Commit, unmount and close open nothing. A create runs
+            // on no Store.
+            let (_lease, opened) = match &target {
+                None => (None, None),
+                Some(target) => {
+                    let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
+                    match target.store_ref.kind() == StoreKind::Postgresql {
+                        true => (Some(lease), None),
+                        false => (
+                            None,
+                            Some(layerfs_store::admin::open::cache::hold(
+                                &host.open_args(),
+                                Some(lease),
+                            )?),
+                        ),
+                    }
+                }
             };
             if op == Op::Status {
                 return local(host, call);
@@ -454,22 +542,36 @@ fn host_op(
         Executor::Worker(mut worker) => {
             // the guest runs the same call on its own native machine, with
             // the records it needs sent along
-            let project_record = ProjectRecord::read(&home, &target.store, &target.project)?
-                .unwrap_or_else(|| {
-                    ProjectRecord::from_record(&target.store, &target.project, SdkValue::Null)
-                });
+            let (store, project, store_record) = match &target {
+                Some(target) => (
+                    target.store.clone(),
+                    target.project.clone(),
+                    target.record.clone(),
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    StoreRecord::from_record("", SdkValue::Null),
+                ),
+            };
+            let project_record = match project.is_empty() {
+                true => None,
+                false => ProjectRecord::read(&home, &store, &project)?,
+            }
+            .unwrap_or_else(|| ProjectRecord::from_record(&store, &project, SdkValue::Null));
             let sent = Sent {
                 call,
                 message,
                 sandbox,
-                store: target.store.clone(),
-                project: target.project.clone(),
-                store_record: target.record.clone(),
+                store,
+                project,
+                store_record,
                 project_record,
                 choice,
                 machine: postgresql.as_ref().map(|_| machine.to_owned()),
                 reach_hint: postgresql.as_ref().and(hint),
                 postgresql,
+                others,
             };
             let request = crate::route::machine::encode(&sent)?;
             match worker.attempt("sandbox.host", request, &mut |event| events.event(event)) {
@@ -507,13 +609,27 @@ pub fn in_worker(
         postgresql,
         machine,
         reach_hint,
+        others,
     } = sent;
     let op = call.op();
     let (store, project) = (store.as_str(), project.as_str());
-    layerfs_home::names::StoreName::parse(store)?;
-    layerfs_home::names::ProjectName::parse(project)?;
-    let record = store_record.with("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE));
-    let kind = record.kind()?;
+    // records layout 4: a create runs on no Store, and a call on a Sandbox
+    // with no daemon yet on none
+    let named = !store.is_empty();
+    if named {
+        layerfs_home::names::StoreName::parse(store)?;
+    }
+    if !project.is_empty() {
+        layerfs_home::names::ProjectName::parse(project)?;
+    }
+    let on_host = |record: StoreRecord| {
+        record.with("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE))
+    };
+    let record = named.then(|| on_host(store_record));
+    let kind = record.as_ref().map(StoreRecord::kind).transpose()?;
+    let selections = (others.iter())
+        .filter_map(|(store, _, postgresql)| Some((store.clone(), postgresql.clone()?)))
+        .collect::<Vec<_>>();
     // `sandbox.get`'s reads ask only the Sandbox's daemon
     // (layerfs-project#181): this side writes neither record, makes no run
     // root and opens no Store for them; the records a create wrote stay as
@@ -522,76 +638,102 @@ pub fn in_worker(
         let how = deploy::resolve(&Side::Worker(root), &choice)?;
         let host = host_args(
             root,
-            (store, project, &record),
-            (kind, None),
+            (store, project, record.as_ref()),
+            None,
             how,
             (sandbox, message),
             RunRoot::AsFound,
         )?;
         layerfs_home::log::trace::step("host_args");
-        return runner(host, call);
+        return runner(
+            Host {
+                others: selections,
+                ..host
+            },
+            call,
+        );
     }
-    // before a daemon starts on this machine, what earlier starts and
+    // before a Sandbox starts on this machine, what earlier starts and
     // removals left in its run root goes (spec v20)
     if op == Op::SandboxCreate {
         crate::record::sweep::run_root(root);
     }
-    // written only when it changed (#535 R5): most calls find it as it is
-    let thin = StoreRecord::from_record(
-        store,
-        SdkValue::map([
-            ("v", SdkValue::Int(1)),
-            ("name", SdkValue::text(store)),
-            ("kind", SdkValue::text(kind.as_str())),
-        ]),
+    // each Store's thin record, written only when it changed (#535 R5):
+    // most calls find it as it is
+    let thin_records = (record
+        .iter()
+        .map(|record| (store.to_owned(), record.clone())))
+    .chain(
+        others
+            .into_iter()
+            .map(|(store, record, _)| (store, on_host(record))),
     );
-    let local = StoreRecord::read(root, store)?;
-    if local.as_ref().map(StoreRecord::to_record) != Some(thin.to_record()) {
-        thin.write(root)?;
+    for (name, sent) in thin_records {
+        layerfs_home::names::StoreName::parse(&name)?;
+        let thin = StoreRecord::from_record(
+            &name,
+            SdkValue::map([
+                ("v", SdkValue::Int(1)),
+                ("name", SdkValue::text(&name)),
+                ("kind", SdkValue::text(sent.kind()?.as_str())),
+            ]),
+        );
+        let local = StoreRecord::read(root, &name)?;
+        if local.as_ref().map(StoreRecord::to_record) != Some(thin.to_record()) {
+            thin.write(root)?;
+        }
     }
     // the caller's record replaces one left by a project of the same name
     // that was removed and made again (its `created` differs); one this
     // side's own Init wrote (its manifest, no `created`: Init through the
     // worker, H11a) takes the caller's fields and keeps its manifest
-    let sent = project_record;
-    match ProjectRecord::read(root, store, project)? {
-        None => sent.write(root)?,
-        Some(local) if sent.created().is_none() || local.created() == sent.created() => {}
-        Some(local) if local.created().is_none() => local.with_fields_of(&sent).write(root)?,
-        Some(_) => sent.write(root)?,
+    if named && !project.is_empty() {
+        let sent = project_record;
+        match ProjectRecord::read(root, store, project)? {
+            None => sent.write(root)?,
+            Some(local) if sent.created().is_none() || local.created() == sent.created() => {}
+            Some(local) if local.created().is_none() => local.with_fields_of(&sent).write(root)?,
+            Some(_) => sent.write(root)?,
+        }
     }
     layerfs_home::log::trace::step("records");
     let how = deploy::resolve(&Side::Worker(root), &choice)?;
+    let pg = kind == Some(StoreKind::Postgresql);
     // the operations that dial a PostgreSQL Store's URL carry it; the
     // others carry none, or one for a close's cleanup ([`Op::store_url`])
-    if kind == StoreKind::Postgresql && op.store_url() == StoreUrl::Dialled && postgresql.is_none()
-    {
+    if pg && op.store_url() == StoreUrl::Dialled && postgresql.is_none() {
         return Err(refused(
             "InvalidInput",
             "a PostgreSQL Sandbox call carries its server's resolved postgresql value",
         ));
     }
-    let postgresql = postgresql.filter(|_| kind == StoreKind::Postgresql);
-    let key = store_path(root, store, &record, kind);
-    if let (Some(postgresql), Op::SandboxCreate) = (&postgresql, op) {
-        let who = match &machine {
-            Some(machine) => format!("machine {machine}"),
-            None => "the worker's machine".to_owned(),
-        };
-        reach_check(
-            &who,
-            (&record, &key, project),
-            postgresql,
-            reach_hint.as_deref(),
-        )?;
+    let postgresql = postgresql.filter(|_| pg);
+    // a mount that starts its Store's daemon here checks it reaches its
+    // server first
+    if let (Some(record), Some(postgresql), Op::Mount) = (&record, &postgresql, op) {
+        let folder = paths::sandbox_dir(root, sandbox.as_deref().unwrap_or_default());
+        if crate::record::discovery::daemon_record(&folder, store)?.is_none() {
+            let who = match &machine {
+                Some(machine) => format!("machine {machine}"),
+                None => "the worker's machine".to_owned(),
+            };
+            let key = store_path(root, store, record, StoreKind::Postgresql);
+            reach_check(
+                &who,
+                (record, &key, project),
+                postgresql,
+                reach_hint.as_deref(),
+            )?;
+        }
     }
-    let held = kind == StoreKind::Postgresql;
+    let held = pg || !named;
     let host = Host {
         reach_hint,
+        others: selections,
         ..host_args(
             root,
-            (store, project, &record),
-            (kind, postgresql),
+            (store, project, record.as_ref()),
+            postgresql,
             how,
             (sandbox, message),
             RunRoot::Made,
@@ -611,7 +753,6 @@ pub fn in_worker(
     if op == Op::Status {
         return runner(host, call);
     }
-    let name = host.sandbox.clone().unwrap_or_default();
     let out = match &call {
         // a command whose record its caller keeps: its start goes back to
         // that caller as an event while it runs
@@ -623,15 +764,10 @@ pub fn in_worker(
     let out = drain(out?, events);
     closed(op, opened.as_deref(), &out);
     let out = out?;
-    // the caller reaches the new Sandbox's daemon directly where its
-    // machine forwards the port (#535 G4): the answer carries its keys
-    match op {
-        Op::SandboxCreate => {
-            touched(&Side::Worker(root), &choice, &out);
-            crate::route::direct::with_keys(root, &name, out)
-        }
-        _ => Ok(out),
+    if op == Op::SandboxCreate {
+        touched(&Side::Worker(root), &choice, &out);
     }
+    Ok(out)
 }
 
 /// Marks the image a Sandbox was just created from as used (its sidecar's

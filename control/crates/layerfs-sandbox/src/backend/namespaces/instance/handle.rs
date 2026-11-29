@@ -1,5 +1,8 @@
-//! One namespace Sandbox: its directory, the init stage that owns its
-//! namespaces, its cgroup and its exact attempts. Nothing is retried and no
+//! One namespace Sandbox environment (records layout 4): its directory, the
+//! init stages that own its namespaces (the outer one, which commands
+//! enter, and the inner one, PID 1, which each daemon start enters and
+//! which reaps every daemon), its cgroup and its exact attempts. Its
+//! daemons are `instance::daemon`. Nothing is retried and no
 //! Drop cleans up; a Drop only reaps an init process this process started
 //! that has already exited, so it never stays a zombie of this process.
 use super::{
@@ -13,7 +16,6 @@ use layerfs_os::process::LocalProcess;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    net::{Ipv4Addr, SocketAddr},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     process::Child,
@@ -30,11 +32,11 @@ pub(crate) fn process(record: &LocalRecord) -> LocalProcess {
     }
 }
 
-/// The facts a record carries into a reopen: the init stage it saw, the port
-/// it listened on, its labels and the image its root is an overlay of.
+/// The facts a record carries into a reopen: the init stages it saw, its
+/// labels and the image its root is an overlay of.
 pub(crate) struct Recorded {
     pub(crate) init: LocalProcess,
-    pub(crate) port: u16,
+    pub(crate) inner: Option<LocalProcess>,
     pub(crate) labels: Vec<(String, String)>,
     pub(crate) image: ImageRoot,
     pub(crate) network: Option<String>,
@@ -61,7 +63,9 @@ pub struct Sandbox {
     /// `None` after a reopen.
     pub(super) child: Mutex<Option<Child>>,
     pub(super) init: Option<LocalProcess>,
-    pub(super) port: u16,
+    /// The inner init stage, PID 1 of its namespaces: what a daemon start
+    /// enters. Read from the ready file at create, or from its record.
+    pub(super) inner: Option<LocalProcess>,
     /// Its network, `<host end> <guest address>/31`: read from the file its
     /// init stage wrote, or from its record after a reopen.
     pub(super) network: Option<String>,
@@ -73,7 +77,7 @@ pub struct Sandbox {
 
 impl Sandbox {
     /// The owner a start returns once its init stage is spawned and its
-    /// cgroup exists; the listener port follows.
+    /// cgroup exists; its inner stage follows, once ready.
     pub(super) fn unstarted(
         id: ContainerId,
         paths: Paths,
@@ -91,7 +95,7 @@ impl Sandbox {
             image,
             child: Mutex::new(None),
             init: None,
-            port: 0,
+            inner: None,
             network: None,
             stop_attempted: false,
             stopped: false,
@@ -102,8 +106,7 @@ impl Sandbox {
 
     /// Reopens a recorded Sandbox whose init stage still runs: the same
     /// process (id, start time and boot), in its own cgroup's leaf, holding a
-    /// network namespace of its own, and its loopback port. It starts
-    /// nothing. An init stage on the machine's network (an earlier build's
+    /// network namespace of its own. It starts nothing. An init stage on the machine's network (an earlier build's
     /// Sandbox) is the stopped state, whose fix is its removal.
     pub(crate) fn reopen(
         paths: Paths,
@@ -114,16 +117,16 @@ impl Sandbox {
     ) -> Result<Self, Box<WireFailure>> {
         let Recorded {
             init,
-            port,
+            inner,
             labels,
             image,
             network,
         } = recorded;
         let mut owner = Self::unstarted(id, paths, cgroup, labels, helper, image);
         owner.init = Some(init);
-        owner.port = port;
+        owner.inner = inner;
         owner.network = network;
-        if !owner.paths.local.directory.is_absolute() || port == 0 {
+        if !owner.paths.local.directory.is_absolute() {
             return Err(owner.invalid("saved namespaces Sandbox"));
         }
         let grouped = host_checks::in_cgroup(init.pid, &cgroup::leaf(&owner.cgroup));
@@ -133,7 +136,7 @@ impl Sandbox {
             failure.observed_container = Some(owner.id);
             return Err(failure);
         }
-        owner.endpoint()?;
+        owner.live()?;
         Ok(owner)
     }
 
@@ -148,7 +151,7 @@ impl Sandbox {
     ) -> Self {
         let mut owner = Self::unstarted(id, paths, cgroup, recorded.labels, helper, recorded.image);
         owner.init = Some(recorded.init);
-        owner.port = recorded.port;
+        owner.inner = recorded.inner;
         owner.network = recorded.network;
         owner.stop_attempted = true;
         owner.stopped = true;
@@ -177,9 +180,19 @@ impl Sandbox {
         self.init
     }
 
-    /// The loopback port its daemon listens on, once observed.
-    pub fn port(&self) -> u16 {
-        self.port
+    /// Its inner init stage, PID 1 of its namespaces, once ready.
+    pub fn inner(&self) -> Option<LocalProcess> {
+        self.inner
+    }
+
+    /// The helper it runs (its own copy).
+    pub(crate) fn helper(&self) -> &Path {
+        &self.helper
+    }
+
+    /// Its init stages' spec.
+    pub(crate) fn spec(&self) -> &Path {
+        &self.paths.spec
     }
 
     /// Its network, `<host end> <guest address>/31`, once started.
@@ -205,7 +218,7 @@ impl Sandbox {
             pid: init.pid,
             start_time: init.start,
             boot: init.boot,
-            port: self.port(),
+            port: 0,
             labels: self.labels().to_vec(),
         })
     }
@@ -218,18 +231,19 @@ impl Sandbox {
             local,
             image: self.image.image().clone(),
             network: self.network.clone(),
+            inner: self.inner.map(|inner| (inner.pid, inner.start)),
         }))
     }
 
-    /// The daemon's endpoint while its init stage runs. A Sandbox whose init
+    /// Whether it still runs: its init stage alive. A Sandbox whose init
     /// stage exited (crash, kill) is the stopped observation
     /// ([`WireFailure::container_stopped`]): its Workspaces went with it.
-    pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
+    pub fn live(&self) -> Result<(), Box<WireFailure>> {
         let Some(init) = self.init else {
-            return Err(self.invalid("running endpoint admission"));
+            return Err(self.invalid("running Sandbox admission"));
         };
-        if self.port == 0 || self.stop_attempted || self.delete_attempted {
-            return Err(self.invalid("running endpoint admission"));
+        if self.stop_attempted || self.delete_attempted {
+            return Err(self.invalid("running Sandbox admission"));
         }
         self.reap();
         if !init.alive() {
@@ -237,7 +251,7 @@ impl Sandbox {
             failure.observed_container = Some(self.id);
             return Err(failure);
         }
-        Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)))
+        Ok(())
     }
 
     /// Ends the Sandbox once: one write to `cgroup.kill` asks the kernel to
@@ -303,8 +317,8 @@ impl Sandbox {
         Ok(())
     }
 
-    /// The daemon output's last `lines` lines, keeping only the final `cap`
-    /// bytes. Read-only and never retried.
+    /// Its init stages' output's last `lines` lines, keeping only the final
+    /// `cap` bytes. Read-only and never retried.
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
         if self.delete_attempted {
             return Err(self.invalid("log read before Delete"));

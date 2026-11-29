@@ -163,39 +163,16 @@ fn sandboxes(scanned: &Scanned, findings: &mut Findings) {
         // a reference that is gone: the Sandbox cannot be used, and its
         // removal is the one call left; an error, as its own doctor's
         // reference checks say (conformance R4)
-        match sandbox.project().and_then(|p| p.split_once('/')) {
-            None => {
-                findings.error(
-                    entity,
-                    "its record names no project".to_owned(),
-                    fix.clone(),
-                );
-                reference(
-                    findings,
-                    name,
-                    "project",
-                    "a project of the form store/project",
-                );
-            }
-            Some((store, _)) if !scanned.store_names.contains(store) => {
+        // records layout 4: each daemon's Store must have a record
+        for store in sandbox.stores() {
+            if !scanned.store_names.contains(store.as_str()) {
                 findings.error(
                     entity,
                     format!("its record names Store {store}, which has no record"),
                     fix.clone(),
                 );
-                reference(findings, name, "store", store);
+                reference(findings, name, "store", &store);
             }
-            Some((store, project))
-                if !(scanned.projects).contains(&(store.to_owned(), project.to_owned())) =>
-            {
-                findings.error(
-                    entity,
-                    format!("its record names project {store}/{project}, which has no record"),
-                    fix.clone(),
-                );
-                reference(findings, name, "project", &format!("{store}/{project}"));
-            }
-            Some(_) => {}
         }
         let machine = sandbox.machine();
         if !machine.is_empty() && !built_in(machine) && !scanned.machine_names.contains(machine) {

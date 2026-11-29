@@ -309,8 +309,7 @@ export interface FileApplyOptions extends CallOptions {
 export interface SandboxCreateOptions extends CallOptions {
   machine?: string;
   image?: string;
-  mount?: string;
-  writeback?: boolean;
+  workspaces?: WholeNumber;
   on_progress?: ProgressHandler;
 }
 
@@ -362,6 +361,7 @@ export interface WorkspaceListOptions extends CallOptions {
 
 /** Options of `workspace.mount`; an unknown option is refused. */
 export interface WorkspaceMountOptions extends CallOptions {
+  sandbox: string;
   name?: string;
   writeback?: boolean;
 }
@@ -479,6 +479,7 @@ export interface MachineUpdateOptions extends CallOptions {
   docker?: string;
   wsl?: string;
   daemon?: string;
+  workspaces?: WholeNumber;
 }
 
 /** Options of `machine.doctor`; an unknown option is refused. */
@@ -672,8 +673,8 @@ export interface FileFamily {
 }
 
 export interface SandboxFamily {
-  /** start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it */
-  create(project: string, name: string, options?: SandboxCreateOptions): Promise<Result>;
+  /** start a named Sandbox on a machine; mounts start each project's Store daemon in it */
+  create(name: string, options?: SandboxCreateOptions): Promise<Result>;
   /** every Sandbox in the home, or one project's or one machine's */
   list(options?: SandboxListOptions): Promise<Result>;
   /** one Sandbox: its state and its Workspaces */
@@ -692,8 +693,8 @@ export interface SandboxFamily {
 export interface WorkspaceFamily {
   /** every mounted Workspace, or one Sandbox's */
   list(options?: WorkspaceListOptions): Promise<Result>;
-  /** mount a Branch in a Sandbox */
-  mount(sandbox: string, branch: string, options?: WorkspaceMountOptions): Promise<Result>;
+  /** mount a project's Branch in a Sandbox */
+  mount(project: string, branch: string, options: WorkspaceMountOptions): Promise<Result>;
   /** run one bash command in a Workspace */
   exec(workspace: string, command: string, options?: WorkspaceExecOptions): Promise<Result>;
   /** end the commands running in a Workspace, or one of them */
@@ -733,7 +734,7 @@ export interface MachineFamily {
   create(name: string, platform: string, options?: MachineCreateOptions): Promise<Result>;
   /** delete a VM machine and its disk */
   remove(machine: string, options?: MachineRemoveOptions): Promise<Result>;
-  /** set a machine's image, or a built-in machine's Docker socket, WSL distribution and daemon */
+  /** set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon */
   update(machine: string, options?: MachineUpdateOptions): Promise<Result>;
   /** check a machine, then each Store and Sandbox on it */
   doctor(machine: string, options?: MachineDoctorOptions): Promise<Result>;

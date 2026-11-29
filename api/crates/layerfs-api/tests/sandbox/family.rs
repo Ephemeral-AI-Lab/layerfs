@@ -73,27 +73,43 @@ fn named_sandboxes_on_native() {
     )
     .unwrap();
 
-    // a sqlite project's Sandbox runs on its Store's machine
+    // records layout 4: a mount from a sqlite Store starts its daemon in
+    // a Sandbox on the Store's machine only (a Sandbox on box, recorded)
+    write_record(
+        &paths::sandbox_record(&home, "onbox"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t("onbox")),
+            ("machine", t("box")),
+            ("id", t("onbox")),
+        ]),
+    )
+    .unwrap();
     let (code, message) = call(
         &home,
-        "sandbox.create",
+        "workspace.mount",
         &[
             ("project", t("shop/api")),
-            ("name", t("t1")),
-            ("machine", t("box")),
+            ("branch", t("dev")),
+            ("sandbox", t("onbox")),
         ],
     )
     .unwrap_err();
-    assert_eq!(code, "Unsupported");
+    assert_eq!(code, "Unsupported", "{message}");
     assert!(
         message.contains(layerfs_home::names::HOST_MACHINE),
         "{message}"
     );
+    std::fs::remove_dir_all(paths::sandbox_dir(&home, "onbox")).unwrap();
     assert_eq!(
         call(
             &home,
             "workspace.mount",
-            &[("sandbox", t("t1")), ("branch", t("dev"))]
+            &[
+                ("project", t("shop/api")),
+                ("sandbox", t("t1")),
+                ("branch", t("dev"))
+            ]
         )
         .unwrap_err()
         .0,
@@ -126,7 +142,6 @@ fn named_sandboxes_on_native() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("shop/api")),
             ("name", t("t1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("detail", SdkValue::Bool(true)),
@@ -152,7 +167,6 @@ fn named_sandboxes_on_native() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("shop/api")),
             ("name", t("invalid-image")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("image", t("local")),
@@ -169,41 +183,22 @@ fn named_sandboxes_on_native() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("shop/api")),
             ("name", t("t1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],
     );
     assert_eq!(taken.unwrap_err().0, "Exists");
-    // `--mount` of a Branch that is not there: the Sandbox stays, and the
-    // fix forks the Branch before it mounts it (LF2 review: only for a
-    // missing Branch)
-    let missing = layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "sandbox.create",
-        SdkValue::map([
-            ("project", t("shop/api")),
-            ("name", t("t2")),
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("mount", t("ghost")),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert_eq!(missing.code, "NotFound", "{missing:?}");
-    assert_eq!(
-        missing.detail.get_text("fix"),
-        Some("layerfs branch fork shop/api ghost && layerfs workspace mount t2 ghost"),
-        "{missing:?}"
-    );
-    ok(&home, "sandbox.remove", &[("sandbox", t("t2"))]);
     let listed = ok(&home, "sandbox.list", &[]);
     assert!(layerfs_home::json::print(&listed).contains("\"t1\""));
 
     let mounted = ok(
         &home,
         "workspace.mount",
-        &[("sandbox", t("t1")), ("branch", t("dev"))],
+        &[
+            ("project", t("shop/api")),
+            ("sandbox", t("t1")),
+            ("branch", t("dev")),
+        ],
     );
     let ws = text(&mounted, "workspace");
     let ran = ok(
@@ -261,7 +256,11 @@ fn named_sandboxes_on_native() {
     let mounted = ok(
         &home,
         "workspace.mount",
-        &[("sandbox", t("t1")), ("branch", t("fresh"))],
+        &[
+            ("project", t("shop/api")),
+            ("sandbox", t("t1")),
+            ("branch", t("fresh")),
+        ],
     );
     let fresh = text(&mounted, "workspace");
     ok(
@@ -303,6 +302,7 @@ fn named_sandboxes_on_native() {
             &home,
             "workspace.mount",
             &[
+                ("project", t("shop/api")),
                 ("sandbox", t("t1")),
                 ("branch", t("dev")),
                 ("name", t(content)),
@@ -412,7 +412,6 @@ fn named_sandboxes_on_native() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("shop/api")),
             ("name", t("t1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],

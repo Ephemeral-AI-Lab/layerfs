@@ -154,7 +154,6 @@ pub fn home_with_workspace(tag: &str) -> PathBuf {
     )
     .unwrap();
     let args = SdkValue::map([
-        ("project", t("dock/api")),
         ("name", t("d1")),
         ("machine", t("docker")),
         ("image", t(&format!("sha256:{}", "c".repeat(64)))),

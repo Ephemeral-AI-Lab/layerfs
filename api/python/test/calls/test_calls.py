@@ -587,10 +587,10 @@ class Calls(unittest.TestCase):
         self.assertEqual(updated.returncode, 0, updated.stderr)
         lfs.project.init("shop/api", folder)
         lfs.branch.fork("shop/api", "dev", "main")
-        lfs.sandbox.create("shop/api", "s1", machine=("macos-host" if sys.platform == "darwin" else "linux-host"))
+        lfs.sandbox.create("s1", machine=("macos-host" if sys.platform == "darwin" else "linux-host"))
         ws = None
         try:
-            ws = lfs.workspace.mount("s1", "dev")["workspace"]
+            ws = lfs.workspace.mount("shop/api", "dev", sandbox="s1")["workspace"]
             out, err = [], []
             ran = lfs.workspace.exec(ws, "cat README.md; echo oops >&2", stdout=out.append, stderr=err.append)
             self.assertEqual(ran["exit_code"], 0)

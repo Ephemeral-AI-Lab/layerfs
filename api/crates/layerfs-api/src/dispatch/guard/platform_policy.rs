@@ -26,11 +26,16 @@ pub enum Policy {
     Store(&'static str),
     /// The project this argument names: its Store and that Store's machine.
     Project(&'static str),
-    /// The Sandbox this argument names: its platform, machine and project.
+    /// The Sandbox this argument names: its platform, machine and its
+    /// daemons' Stores.
     Sandbox(&'static str),
     /// The Sandbox of the Workspace (`<sandbox>:<workspace>`) this argument names.
     Workspace(&'static str),
-    /// A new Sandbox: its `machine` when given, and its `project`.
+    /// A mount (records layout 4): the Sandbox the first argument names,
+    /// then the project the second names, both before any effect.
+    Mount(&'static str, &'static str),
+    /// A new Sandbox: its `machine` when given (records layout 4: it is
+    /// bound to no project).
     NewSandbox,
     /// A Store's move to a machine: the Store this argument names, the
     /// machines of a move it left unfinished, and the `machine` it goes to.
@@ -75,8 +80,9 @@ fn sandbox(home: &Path, name: &str) -> Result {
         // A saved daemon still names its platform if the machine record is gone.
         platform(record.platform().unwrap_or(""))?;
         machine(home, record.machine())?;
-        if let Some(name) = record.project() {
-            project(home, name)?;
+        // records layout 4: the Stores its daemons serve
+        for name in record.stores() {
+            store(home, &name)?;
         }
     }
     Ok(())
@@ -96,7 +102,7 @@ fn transfer(home: &Path, name: &str) -> Result {
 }
 
 /// Checks the fully validated public call, independent of front end or features.
-pub(in crate::dispatch) fn check(home: &Path, policy: Policy, args: &SdkValue) -> Result {
+pub(crate) fn check(home: &Path, policy: Policy, args: &SdkValue) -> Result {
     let text = |field| args.get_text(field).unwrap_or("");
     match policy {
         Policy::None => Ok(()),
@@ -105,16 +111,18 @@ pub(in crate::dispatch) fn check(home: &Path, policy: Policy, args: &SdkValue) -
         Policy::Store(field) => store(home, text(field)),
         Policy::Project(field) => project(home, text(field)),
         Policy::Sandbox(field) => sandbox(home, text(field)),
+        Policy::Mount(sandbox_field, project_field) => {
+            sandbox(home, text(sandbox_field))?;
+            project(home, text(project_field))
+        }
         Policy::Workspace(field) => match text(field).split_once(':') {
             Some((name, _)) => sandbox(home, name),
             None => Ok(()),
         },
-        Policy::NewSandbox => {
-            if let Some(name) = args.get_text("machine") {
-                machine(home, name)?;
-            }
-            project(home, text("project"))
-        }
+        Policy::NewSandbox => match args.get_text("machine") {
+            Some(name) => machine(home, name),
+            None => Ok(()),
+        },
         Policy::TransferTo(field) => {
             machine(home, text("machine"))?;
             transfer(home, text(field))

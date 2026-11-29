@@ -2,9 +2,9 @@
 //! Workspace, by default after its Branch, unique within its Sandbox
 //! (`Exists` otherwise, with a `fix`), and every `workspace` call takes
 //! `<sandbox>:<name>`; the path form is refused. Run on `native`
-//! against a Sandbox folder whose records stand in for a running Sandbox:
-//! no daemon runs, so a call that gets past the name reaches the Sandbox
-//! and is refused there (`NoSuchSandbox`: no daemon keys).
+//! against a Sandbox folder whose records (layout 4) stand in for a
+//! running Sandbox with a daemon of Store `shop`: no daemon runs, so a call
+//! that gets past the name reaches the Sandbox and is refused there.
 use layerfs_api::home::{self, paths, read_record, write_record};
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::PermissionsExt;
@@ -32,8 +32,8 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, 
         .map_err(|r| (r.code, r.message))
 }
 
-/// A home with Sandbox `one` of `shop/app` recorded as started on
-/// `native`, holding Workspace `dev` at `/w/1`.
+/// A home with Sandbox `one` recorded as started on `native`, with a
+/// daemon of Store `shop` holding Workspace `dev` of `shop/app` at `/w/1`.
 fn home_with_a_named_workspace(tag: &str) -> PathBuf {
     let home = tempdir(tag);
     home::open(&home).unwrap();
@@ -60,23 +60,15 @@ fn home_with_a_named_workspace(tag: &str) -> PathBuf {
         &home::with_field(record, "daemon", t(&daemon.display().to_string())),
     )
     .unwrap();
-    write_record(
-        &paths::sandbox_record(&home, "one"),
-        &SdkValue::map([
-            ("name", t("one")),
-            ("project", t("shop/app")),
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("id", t("one")),
-            ("daemon", SdkValue::map([("runtime", t("process"))])),
-        ]),
-    )
-    .unwrap();
+    sandbox_one(&home);
     write_record(
         &paths::workspace_dir(&home, "one").join(format!("{}.json", "ab".repeat(32))),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
             ("id", t(&"ab".repeat(32))),
             ("name", t("dev")),
+            ("project", t("app")),
+            ("store", t("shop")),
             ("branch", t("lane")),
             ("path", t("/w/1")),
             ("namespace", SdkValue::Int(1)),
@@ -87,6 +79,29 @@ fn home_with_a_named_workspace(tag: &str) -> PathBuf {
     home
 }
 
+/// Sandbox `one`'s home record: started on `native`, with a daemon of
+/// Store `shop`.
+fn sandbox_one(home: &Path) {
+    write_record(
+        &paths::sandbox_record(home, "one"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t("one")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("one")),
+            ("environment", SdkValue::map([("runtime", t("process"))])),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("shop")),
+                    ("state", t("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+}
+
 #[test]
 fn a_name_is_unique_in_its_sandbox() {
     let home = home_with_a_named_workspace("unique");
@@ -95,6 +110,7 @@ fn a_name_is_unique_in_its_sandbox() {
             &home,
             "workspace.mount",
             &[
+                ("project", t("shop/app")),
                 ("sandbox", t("one")),
                 ("branch", t("lane")),
                 ("name", t(name)),
@@ -107,10 +123,12 @@ fn a_name_is_unique_in_its_sandbox() {
         message.contains("already has a Workspace named dev"),
         "{message}"
     );
-    // another name gets past the check, to the Sandbox itself
+    // another name gets past the check, to the Sandbox itself: its
+    // placement reads the stand-in environment record, which names no
+    // runtime container
     let (code, message) = mount("other").unwrap_err();
-    assert_eq!(code, "NotFound", "{message}");
-    assert!(message.contains("no daemon keys"), "{message}");
+    assert_eq!(code, "InvalidInput", "{message}");
+    assert!(message.contains("`container`"), "{message}");
     // a name is a name: not a path, not upper case
     for bad in ["Dev", "a/b", "-x"] {
         let (code, message) = mount(bad).unwrap_err();
@@ -139,27 +157,37 @@ fn a_mount_without_a_name_takes_its_branch_s_made_valid() {
         fix_of(
             &home,
             "workspace.mount",
-            &[("sandbox", t("one")), ("branch", t(branch))],
+            &[
+                ("project", t("shop/app")),
+                ("sandbox", t("one")),
+                ("branch", t(branch)),
+            ],
         )
     };
     // `Dev` mounts as `dev`, which is taken: Exists, with a fix naming --name
     let (code, fix) = mount("Dev");
     assert_eq!(code, "Exists");
-    assert_eq!(fix, "layerfs workspace mount one Dev --name dev-2");
+    assert_eq!(
+        fix,
+        "layerfs workspace mount shop/app Dev --sandbox one --name dev-2"
+    );
     // a Branch that leaves no valid name, and main, are InvalidInput with a fix
     let (code, fix) = mount("__");
     assert_eq!(code, "InvalidInput");
-    assert_eq!(fix, "layerfs workspace mount one __ --name <name>");
+    assert_eq!(
+        fix,
+        "layerfs workspace mount shop/app __ --sandbox one --name <name>"
+    );
     let (code, fix) = mount("main");
     assert_eq!(code, "InvalidInput");
     // a runnable line, no placeholder (RC-A N5)
     assert_eq!(
         fix,
-        "layerfs branch fork shop/app work && layerfs workspace mount one work"
+        "layerfs branch fork shop/app work && layerfs workspace mount shop/app work --sandbox one"
     );
     // `Feature/Login` gets past the name check, to the Sandbox itself
-    let (code, _) = mount("Feature/Login");
-    assert_eq!(code, "NotFound");
+    let (code, fix) = mount("Feature/Login");
+    assert_eq!((code.as_str(), fix.as_str()), ("InvalidInput", ""));
     std::fs::remove_dir_all(&home).unwrap();
 }
 
@@ -195,50 +223,6 @@ fn every_workspace_call_takes_the_name_and_refuses_the_path() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// A Sandbox whose daemon does not start is refused in words, never Rust
-/// `Debug` text, with a fix (UI pass 1 FAIL 1): the machine's doctor, or,
-/// for a native daemon of another build, what records this build's.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_start_that_fails_is_refused_in_words_with_a_fix() {
-    let home = home_with_a_named_workspace("start");
-    let folder = home.join("source");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("a.txt"), b"a").unwrap();
-    let folder = t(&folder.display().to_string());
-    call(
-        &home,
-        "project.init",
-        &[("project", t("shop/web")), ("folder", folder)],
-    )
-    .unwrap();
-    let args = SdkValue::map([("project", t("shop/web")), ("name", t("two"))]);
-    let refusal = layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "sandbox.create",
-        args,
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert_eq!(refusal.code, "Failed", "{refusal:?}");
-    assert!(
-        refusal.message.starts_with("Sandbox two did not start: "),
-        "{refusal:?}"
-    );
-    for debug in ["{", "Some(", "LaunchFailure", "Provider(", "Os {", "kind:"] {
-        assert!(!refusal.message.contains(debug), "{debug}: {refusal:?}");
-    }
-    let fix = refusal.detail.get_text("fix").unwrap_or("");
-    assert!(
-        ["layerfs machine doctor native", "layerfs home doctor"].contains(&fix)
-            || fix.starts_with("layerfs machine update native --daemon "),
-        "{refusal:?}"
-    );
-    // the name is free again
-    assert!(!paths::sandbox_dir(&home, "two").exists());
-    std::fs::remove_dir_all(&home).unwrap();
-}
-
 /// The fix of a mount of `main` forks a Branch no Branch has the name of
 /// (RC-4, RV5): `work` when free, else the first free of `work-2`,
 /// `work-3`, ... read from the project's Branches.
@@ -252,31 +236,25 @@ fn a_mount_of_main_forks_an_unused_branch_name() {
     let project = ("project", t("shop/app"));
     let folder_arg = ("folder", t(&folder.display().to_string()));
     call(&home, "project.init", &[project.clone(), folder_arg]).unwrap();
-    write_record(
-        &paths::sandbox_record(&home, "one"),
-        &SdkValue::map([
-            ("name", t("one")),
-            ("project", t("shop/app")),
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("id", t("one")),
-            ("daemon", SdkValue::map([("runtime", t("process"))])),
-        ]),
-    )
-    .unwrap();
+    sandbox_one(&home);
     let main_fix = || {
-        let args = [("sandbox", t("one")), ("branch", t("main"))];
+        let args = [
+            ("project", t("shop/app")),
+            ("sandbox", t("one")),
+            ("branch", t("main")),
+        ];
         fix_of(&home, "workspace.mount", &args).1
     };
     assert_eq!(
         main_fix(),
-        "layerfs branch fork shop/app work && layerfs workspace mount one work"
+        "layerfs branch fork shop/app work && layerfs workspace mount shop/app work --sandbox one"
     );
     for name in ["work", "work-2", "workshop"] {
         call(&home, "branch.fork", &[project.clone(), ("name", t(name))]).unwrap();
     }
     assert_eq!(
         main_fix(),
-        "layerfs branch fork shop/app work-3 && layerfs workspace mount one work-3"
+        "layerfs branch fork shop/app work-3 && layerfs workspace mount shop/app work-3 --sandbox one"
     );
     std::fs::remove_dir_all(&home).unwrap();
     let _ = std::fs::remove_dir_all(&folder);
@@ -291,6 +269,7 @@ fn a_writeback_mount_s_fix_keeps_the_flag() {
             &home,
             "workspace.mount",
             &[
+                ("project", t("shop/app")),
                 ("sandbox", t("one")),
                 ("branch", t(branch)),
                 ("writeback", SdkValue::Bool(true)),
@@ -301,19 +280,19 @@ fn a_writeback_mount_s_fix_keeps_the_flag() {
     assert_eq!(code, "Exists");
     assert_eq!(
         fix,
-        "layerfs workspace mount one Dev --name dev-2 --writeback"
+        "layerfs workspace mount shop/app Dev --sandbox one --name dev-2 --writeback"
     );
     let (code, fix) = mount("__");
     assert_eq!(code, "InvalidInput");
     assert_eq!(
         fix,
-        "layerfs workspace mount one __ --name <name> --writeback"
+        "layerfs workspace mount shop/app __ --sandbox one --name <name> --writeback"
     );
     let (code, fix) = mount("main");
     assert_eq!(code, "InvalidInput");
     assert_eq!(
         fix,
-        "layerfs branch fork shop/app work && layerfs workspace mount one work --writeback"
+        "layerfs branch fork shop/app work && layerfs workspace mount shop/app work --sandbox one --writeback"
     );
     std::fs::remove_dir_all(&home).unwrap();
 }

@@ -155,7 +155,6 @@ fn home_with_sandbox(tag: &str, seen: Seen) -> PathBuf {
     )
     .unwrap();
     let args = SdkValue::map([
-        ("project", t("dock/api")),
         ("name", t("d1")),
         ("machine", t("docker")),
         ("image", t(&format!("sha256:{}", "c".repeat(64)))),

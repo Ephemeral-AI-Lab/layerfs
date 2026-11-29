@@ -60,7 +60,7 @@ impl Sandbox {
         let init = self
             .init
             .ok_or_else(|| self.invalid("running command admission"))?;
-        self.endpoint()?;
+        self.live()?;
         trace::mark("exec.endpoint");
         let group = match &slot {
             Some(slot) => Some(self.exec_group(slot)?),

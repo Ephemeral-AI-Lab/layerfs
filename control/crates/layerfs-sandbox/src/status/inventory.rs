@@ -141,12 +141,10 @@ pub fn hosted_on(home: &Path, machine: &str) -> Result<Vec<String>> {
     Ok(hosted.map(|record| record.name().to_owned()).collect())
 }
 
-/// The Sandboxes, of any machine, whose project is in Store `store`.
+/// The Sandboxes, of any machine, in which a daemon of Store `store` runs
+/// or is starting (records layout 4: their home records' `daemons`, D6).
 pub fn sandboxes_of_store(home: &Path, store: &str) -> Result<Vec<String>> {
-    let of = sandboxes(home)?.into_iter().filter(|sandbox| {
-        let project = sandbox.project().unwrap_or("");
-        project.split_once('/').map(|(s, _)| s) == Some(store)
-    });
+    let of = (sandboxes(home)?.into_iter()).filter(|sandbox| sandbox.daemon_of(store).is_some());
     Ok(of.map(|sandbox| sandbox.name().to_owned()).collect())
 }
 
@@ -157,10 +155,7 @@ pub fn store_idle_on(home: &Path, store: &str, machine: &str) -> Result<()> {
     let on: Vec<String> = sandboxes(home)?
         .into_iter()
         .filter(|sandbox| sandbox.machine() == machine)
-        .filter(|sandbox| {
-            let project = sandbox.project().unwrap_or("");
-            project.split_once('/').map(|(s, _)| s) == Some(store)
-        })
+        .filter(|sandbox| sandbox.daemon_of(store).is_some())
         .map(|sandbox| sandbox.name().to_owned())
         .collect();
     if on.is_empty() {
@@ -181,11 +176,26 @@ pub fn store_idle_on(home: &Path, store: &str, machine: &str) -> Result<()> {
     Err(with_fix(refusal, then(&on, &detach)))
 }
 
-/// The Sandboxes of project `project` (`<store>/<project>`).
+/// The Sandboxes that may hold a Workspace of project `project`
+/// (`<store>/<project>`): one whose folder in this home records such a
+/// Workspace, and one with a daemon of its Store whose Workspace records
+/// are its machine's worker's, not this home's (records layout 4).
 pub fn sandboxes_of_project(home: &Path, project: &str) -> Result<Vec<String>> {
-    let of = sandboxes(home)?.into_iter();
-    let of = of.filter(|sandbox| sandbox.project() == Some(project));
-    Ok(of.map(|sandbox| sandbox.name().to_owned()).collect())
+    let store = project.split_once('/').map_or("", |(store, _)| store);
+    let mut of = Vec::new();
+    for sandbox in sandboxes(home)? {
+        if sandbox.daemon_of(store).is_none() {
+            continue;
+        }
+        let here = layerfs_machine::runs_here(home, sandbox.machine()).unwrap_or(false);
+        let holds = !here
+            || (crate::record::discovery::workspaces(&sandbox.dir(home))?.iter())
+                .any(|(_, workspace)| workspace.qualified().as_deref() == Some(project));
+        if holds {
+            of.push(sandbox.name().to_owned());
+        }
+    }
+    Ok(of)
 }
 
 /// `machine.remove`: refused `InUse` while the machine holds Stores,

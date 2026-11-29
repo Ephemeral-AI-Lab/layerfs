@@ -11,7 +11,7 @@ use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
 /// What an update answers beside `ok` and `outcome`.
-const ANSWER: [&str; 9] = [
+const ANSWER: [&str; 10] = [
     "machine",
     "platform",
     "cpus",
@@ -21,6 +21,7 @@ const ANSWER: [&str; 9] = [
     "docker",
     "wsl",
     "daemon",
+    "workspaces",
 ];
 
 /// A `machine.update` request. The name stays text: it is checked under the
@@ -40,13 +41,17 @@ pub struct MachineUpdate {
     pub wsl: Option<String>,
     /// A built-in machine's daemon.
     pub daemon: Option<String>,
+    /// The Workspaces each daemon of a Sandbox on it holds at most (K),
+    /// for a Sandbox whose create names none; its caller checks the bound.
+    pub workspaces: Option<i64>,
 }
 
-/// `machine.update(name, { cpus, memory, image, docker, wsl, daemon })`
-/// (O11): the built-in machines' image, Docker socket (`""` clears it: the
-/// next start chooses and records one again), WSL distribution and the
-/// daemon their Sandboxes run (an absolute path to a file). Resizing a VM
-/// is refused while
+/// `machine.update(name, { cpus, memory, image, docker, wsl, daemon,
+/// workspaces })` (O11): the built-in machines' image, Docker socket (`""`
+/// clears it: the next start chooses and records one again), WSL
+/// distribution and the daemon their Sandboxes run (an absolute path to a
+/// file), and any machine's `workspaces` (K, the Workspaces a daemon a
+/// mount starts there holds at most). Resizing a VM is refused while
 /// Sandboxes run on it.
 pub fn update(home: &Path, request: &MachineUpdate, related: Related) -> Outcome {
     let home = home.to_path_buf();
@@ -121,6 +126,9 @@ pub fn update(home: &Path, request: &MachineUpdate, related: Related) -> Outcome
     // automatic choice)
     if docker == Some(None) {
         record = record.with("docker", SdkValue::Null);
+    }
+    if let Some(k) = request.workspaces {
+        record = record.with("workspaces", SdkValue::Int(k));
     }
     record.write(&home)?;
     changed(&record, "updated", &ANSWER)

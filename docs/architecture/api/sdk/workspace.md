@@ -15,7 +15,8 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 ```text
  sandbox create (running Sandbox)      branch fork (a Branch, not main)
             \                              /
-             mount <sandbox> <branch> --> workspace = <sandbox>:<name>
+   mount <project> <branch> --sandbox S --> workspace = <S>:<name>
+                (starts the project's Store daemon in S when none runs)
                 |
    +---> exec <workspace> <command>   (bash -c in the Sandbox runtime)
    |        |   cancel <workspace> [--exec E]  (from any process)
@@ -100,18 +101,19 @@ $ layerfs workspace list
 
 ### workspace.mount
 
-Mount a Branch in a Sandbox.
+Mount a project's Branch in a Sandbox.
 
 ```text
-CLI     layerfs workspace mount <sandbox> <branch> [--name N] [--writeback]
-Node    await layerfs.workspace.mount(sandbox, branch, { name, writeback })
-Python  layerfs.workspace.mount(sandbox, branch, *, name=None, writeback=None)
+CLI     layerfs workspace mount <project> <branch> --sandbox S [--name N] [--writeback]
+Node    await layerfs.workspace.mount(project, branch, { sandbox, name, writeback })
+Python  layerfs.workspace.mount(project, branch, *, sandbox, name=None, writeback=None)
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
-| `sandbox` | name | a Sandbox name |
+| `project` | project | `<store>/<project>` |
 | `branch` | name | a Branch other than `main` |
+| `sandbox` option | name | the Sandbox it mounts in (required) |
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
 
@@ -133,6 +135,19 @@ each character outside `a-z 0-9 _ . -` replaced by `-`, cut to 63 and
 The long form adds `outcome` (`mounted`), `branch`, `commit` (the Commit it
 stands on; on a fresh fork, the publication it was forked at), `base_layer`,
 `root`, `id` (the 64-hex Workspace id) and `namespace`.
+
+**Records layout 4.** A Sandbox is bound to no project: the mount names
+it. When the Sandbox runs no daemon of the project's Store, the mount starts
+one there first ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)):
+under the home lock it records the daemon's entry `starting` (so the Store
+is in use from then on), starts the daemon with the Sandbox's K (its
+`--workspaces`, else its machine's, else 16), and records it `started` once
+the daemon answers. A daemon a dead process left is reclaimed first: its
+Workspace records and folder go, and on macOS the mount points its
+Workspace records name are forced off and removed before the replacement
+starts (they share one mount home there). One daemon serves every project
+of its Store mounted in the Sandbox; Workspaces of another Store start
+another daemon. The Workspace's record keeps its project and Store.
 
 The caller reads no Store: it sends the project and Branch names and the
 daemon finds the Branch as it binds. The mount binds the whole root without
@@ -176,12 +191,13 @@ Workspace.
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
 | `InvalidInput` | the Branch is `main`, or its default name is empty or reserved | `fix`: `layerfs branch fork <project> <name> main` for `main` |
-| `Capacity` | the Sandbox already holds 16 Workspaces | |
+| `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | |
 | `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
-| `Unsupported` | `--writeback` where the daemon cannot serve it (NFS route, or the kernel does not offer the writeback cache) | mount without `--writeback` |
+| `Unsupported` | `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 
-Run on macOS (`macos-host`) with a debug build:
+Run on macOS (`macos-host`) with a debug build (before records layout 4,
+which adds the project positional and `--sandbox`):
 
 ```console
 $ layerfs workspace mount tests main

@@ -448,42 +448,68 @@ fn ended_native_sandbox(home: &Path, project: &str) {
     let name = format!("{}sb1", layerfs_home::names::provider_prefix(&id));
     let run = paths::run_root(home).join(&name);
     std::fs::create_dir_all(&run).unwrap();
-    let daemon = DaemonRecord::local(Local {
-        platform: "mac".to_owned(),
-        name,
-        container: "ab".repeat(32),
-        runtime: "process",
-        uid: layerfs_home::lock::flock::euid(),
-        gid: layerfs_home::lock::flock::egid(),
-        directory: run.display().to_string(),
-        process: (
-            process.pid,
-            process.start,
-            format!("{:032x}", process.boot.unwrap()),
-        ),
-        port: 9,
-        image: "local".to_owned(),
-        labels: Vec::new(),
-        network: None,
-    });
+    let (store, short) = project.split_once('/').unwrap();
+    let local = |directory: &Path, process: Option<(u32, u64, String)>| {
+        DaemonRecord::local(Local {
+            platform: "mac".to_owned(),
+            name: name.clone(),
+            container: "ab".repeat(32),
+            runtime: "process",
+            uid: layerfs_home::lock::flock::euid(),
+            gid: layerfs_home::lock::flock::egid(),
+            directory: directory.display().to_string(),
+            port: process.as_ref().map(|_| 9),
+            process,
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        })
+    };
+    // the environment (folders only) and the Store's daemon in it
+    let environment = local(&run, None);
+    let ended = (
+        process.pid,
+        process.start,
+        format!("{:032x}", process.boot.unwrap()),
+    );
+    let daemon = local(&run.join("daemon").join(store), Some(ended)).of_store(store, 4);
+    std::fs::create_dir_all(run.join("daemon").join(store)).unwrap();
     write_record(
         &paths::sandbox_record(home, "sb1"),
         &map(&[
+            ("layout", SdkValue::Int(4)),
             ("name", t("sb1")),
-            ("project", t(project)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb1")),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", environment.to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![map(&[
+                    ("store", t(store)),
+                    ("workspaces", SdkValue::Int(4)),
+                    ("state", t("started")),
+                ])]),
+            ),
         ]),
     )
     .unwrap();
+    let daemon_dir = paths::sandbox_dir(home, "sb1").join("daemon").join(store);
+    layerfs_home::disk::private_dir(daemon_dir.parent().unwrap()).unwrap();
+    layerfs_home::disk::private_dir(&daemon_dir).unwrap();
+    write_record(&daemon_dir.join("record.json"), &daemon.to_record()).unwrap();
     let workspace = "07".repeat(32);
     let records = paths::sandbox_dir(home, "sb1").join("workspace");
     std::fs::create_dir_all(&records).unwrap();
-    WorkspaceRecord::mounted(workspace.clone(), None, "sb1", "/w/sb1", 1)
-        .write(&records.join(format!("{workspace}.json")))
-        .unwrap();
+    WorkspaceRecord::mounted(
+        workspace.clone(),
+        None,
+        (short, store),
+        ("sb1", "/w/sb1"),
+        1,
+    )
+    .write(&records.join(format!("{workspace}.json")))
+    .unwrap();
 }
 
 /// `sandbox.remove sb1 --force`'s `unmounted` and `left`.

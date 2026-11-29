@@ -20,15 +20,7 @@ fn a_digest_and_a_reference_are_both_text() {
     ] {
         let p = parsed(
             "sandbox.create",
-            &[
-                "store/project",
-                "dev",
-                "--machine",
-                "docker",
-                "--image",
-                image,
-                "--progress",
-            ],
+            &["dev", "--machine", "docker", "--image", image, "--progress"],
         );
         assert_eq!(p.args.get_text("image"), Some(image));
         assert!(p.switches.progress);

@@ -78,10 +78,10 @@ pub fn into_connection(control: Control) -> Connection {
     control.into_connection()
 }
 
-/// Transfers provider runtime, original channel and admitted command identity.
+/// Transfers a started daemon, its original channel and admitted command identity.
 #[cfg(unix)]
 pub fn split_provider(
     sandbox: crate::ProviderSandbox,
-) -> (Box<crate::Sandbox>, Control, crate::CommandIdentity) {
+) -> (Box<crate::Daemon>, Control, crate::CommandIdentity) {
     (sandbox.runtime, sandbox.control, sandbox.command_identity)
 }

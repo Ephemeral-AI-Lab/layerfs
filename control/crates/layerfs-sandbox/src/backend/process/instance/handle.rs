@@ -1,5 +1,8 @@
-//! One local Sandbox: its directory, its daemon process and its exact
-//! attempts. No Drop cleanup or replay, as for a container; a Drop only
+//! One local Sandbox environment or one of its daemons (records layout 4):
+//! an environment is its directory alone (its commands' scratch folder,
+//! process groups and the link to its mount home), and each daemon is a
+//! process in a folder of its own below it, `daemon/<store>`. Both are
+//! this type, with their exact attempts. No Drop cleanup or replay, as for a container; a Drop only
 //! reaps a daemon this process started that has already exited. A stop
 //! returns only once a daemon this process started is reaped, so it never
 //! stays a zombie of this process.
@@ -38,6 +41,8 @@ pub struct Sandbox {
     pub(crate) child: Mutex<Option<Child>>,
     pub(super) stop_attempted: bool,
     pub(super) stopped: bool,
+    /// An environment: folders only, no daemon of its own.
+    pub(super) environment: bool,
     /// Its process groups were killed and found empty (by its stop).
     pub(super) ended: bool,
     pub(super) delete_attempted: bool,
@@ -60,6 +65,7 @@ impl Sandbox {
             child: Mutex::new(None),
             stop_attempted: false,
             stopped: false,
+            environment: false,
             ended: false,
             delete_attempted: false,
             deleted: false,
@@ -82,6 +88,42 @@ impl Sandbox {
         }
         owner.endpoint()?;
         Ok(owner)
+    }
+    /// Reopens a recorded environment: its directory, which must still be
+    /// there. It starts nothing; it has no daemon of its own.
+    pub fn reopen_environment(
+        directory: PathBuf,
+        id: ContainerId,
+        labels: Vec<(String, String)>,
+    ) -> Result<Self, Box<WireFailure>> {
+        let mut owner = Self::unstarted(id, directory, labels);
+        owner.environment = true;
+        if !owner.directory.is_absolute() {
+            return Err(owner.invalid("saved local Sandbox"));
+        }
+        owner.live()?;
+        Ok(owner)
+    }
+    /// Whether it is an environment (folders only).
+    pub fn is_environment(&self) -> bool {
+        self.environment
+    }
+    /// An environment while its directory is there and it was not stopped;
+    /// a daemon while its process runs ([`Self::endpoint`]). One whose
+    /// directory is gone is the stopped observation.
+    pub fn live(&self) -> Result<(), Box<WireFailure>> {
+        if !self.environment {
+            return self.endpoint().map(drop);
+        }
+        if self.stop_attempted || self.delete_attempted {
+            return Err(self.invalid("running environment admission"));
+        }
+        if !self.directory.is_dir() {
+            let mut failure = self.invalid(crate::runtime::STOPPED);
+            failure.observed_container = Some(self.id);
+            return Err(failure);
+        }
+        Ok(())
     }
     /// Reopen only for an explicit crash stop, including a daemon already gone.
     /// No endpoint or daemon RPC is needed. Stop still matches pid, start and boot.
@@ -164,6 +206,9 @@ impl Sandbox {
     /// exited (crash, kill) is the stopped observation
     /// ([`WireFailure::container_stopped`]): its Workspaces went with it.
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
+        if self.environment {
+            return Err(self.invalid("an environment has no daemon endpoint"));
+        }
         let Some(process) = self.process else {
             return Err(self.invalid("running endpoint admission"));
         };

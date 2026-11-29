@@ -47,6 +47,7 @@ fn set_docker(home: &Path, value: &str) -> Result<SdkValue, SdkRefusal> {
         docker: Some(value.into()),
         wsl: None,
         daemon: None,
+        workspaces: None,
     };
     update(home, &request, RELATED)
 }

@@ -131,9 +131,15 @@ fn fixture(tag: &str, runtime: &'static str, live: bool) -> Fixture {
     record(&fx, runtime, process);
     let id = format!("{:064x}", 1);
     let mounted = fx.run.join("workspaces/1");
-    WorkspaceRecord::mounted(id.clone(), None, "main", mounted.to_str().unwrap(), 0)
-        .write(&paths::workspace_dir(&fx.data, "s1").join(format!("{id}.json")))
-        .unwrap();
+    WorkspaceRecord::mounted(
+        id.clone(),
+        None,
+        ("api", "shop"),
+        ("main", mounted.to_str().unwrap()),
+        0,
+    )
+    .write(&paths::workspace_dir(&fx.data, "s1").join(format!("{id}.json")))
+    .unwrap();
     fx
 }
 
@@ -147,8 +153,8 @@ fn record(fx: &Fixture, runtime: &'static str, process: Recorded) {
         uid: COMMANDS,
         gid: 20,
         directory: fx.run.display().to_string(),
-        process,
-        port: 1,
+        process: Some(process),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -157,11 +163,11 @@ fn record(fx: &Fixture, runtime: &'static str, process: Recorded) {
         &paths::sandbox_record(&fx.data, "s1"),
         &SdkValue::map([
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("box")),
             ("id", t("s1")),
             ("runtime", t(runtime)),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();

@@ -60,6 +60,7 @@ fn host(root: &Path) -> Host {
         message: Message::Absent,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
     }
 }
 

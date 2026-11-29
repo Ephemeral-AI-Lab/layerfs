@@ -346,28 +346,33 @@ fn file_family() {
 
 #[test]
 fn sandbox_family() {
-    assert!(
-        code("sandbox.create", map(&[("project", t("shop/api"))])).contains("`name` is required")
-    );
+    assert!(code("sandbox.create", map(&[])).contains("`name` is required"));
     // `machine` is optional (#536 §10): the create reaches the library
-    let reached = code(
-        "sandbox.create",
-        map(&[("project", t("shop/api")), ("name", t("tests"))]),
-    );
+    let reached = code("sandbox.create", map(&[("name", t("tests"))]));
     assert!(!reached.contains("`machine`"), "{reached}");
-    // `writeback` is the `--mount` Workspace's: alone it is refused first
-    let alone = code(
-        "sandbox.create",
-        map(&[
-            ("project", t("shop/api")),
-            ("name", t("tests")),
-            ("writeback", SdkValue::Bool(true)),
-        ]),
-    );
-    assert!(
-        alone.starts_with("InvalidInput: --writeback applies to"),
-        "{alone}"
-    );
+    // records layout 4: a Sandbox is bound to no project, and mounts no
+    // Workspace when it is made
+    for (name, value) in [
+        ("project", t("shop/api")),
+        ("writeback", SdkValue::Bool(true)),
+    ] {
+        let refused = code(
+            "sandbox.create",
+            map(&[("name", t("tests")), (name, value)]),
+        );
+        assert_eq!(
+            refused,
+            format!("InvalidInput: sandbox.create: unknown argument `{name}`")
+        );
+    }
+    // `--workspaces K` is bounded (1..=256)
+    for k in [0, 257] {
+        let refused = code(
+            "sandbox.create",
+            map(&[("name", t("tests")), ("workspaces", SdkValue::Int(k))]),
+        );
+        assert!(refused.starts_with("InvalidInput"), "{k}: {refused}");
+    }
     let reached = code(
         "sandbox.remove",
         map(&[("sandbox", t("tests")), ("force", SdkValue::Bool(true))]),
@@ -398,7 +403,24 @@ fn workspace_family() {
     assert!(refused.starts_with("InvalidInput"), "{refused}");
     let mount = layerfs_api::find("workspace.mount").unwrap();
     let options: Vec<_> = mount.options.iter().map(|o| (o.name, o.kind)).collect();
-    assert_eq!(options, [("name", Kind::Name), ("writeback", Kind::Bool)]);
+    // records layout 4: a mount names its project and Branch, and the
+    // Sandbox it runs in
+    let args: Vec<_> = mount.args.iter().map(|a| a.name).collect();
+    assert_eq!(args, ["project", "branch"]);
+    assert_eq!(
+        options,
+        [
+            ("sandbox", Kind::Name),
+            ("name", Kind::Name),
+            ("writeback", Kind::Bool)
+        ]
+    );
+    let refused = code(
+        "workspace.mount",
+        map(&[("project", t("shop/api")), ("branch", t("main"))]),
+    );
+    assert!(refused.starts_with("InvalidInput"), "{refused}");
+    assert!(refused.contains("`sandbox` is required"), "{refused}");
     // cancel (was exec_cancel): the Workspace, and an exec id to end one
     let cancel = layerfs_api::find("workspace.cancel").unwrap();
     let args: Vec<_> = cancel.args.iter().map(|a| (a.name, a.kind)).collect();

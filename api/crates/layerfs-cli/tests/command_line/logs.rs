@@ -125,8 +125,9 @@ fn the_cli_logs_its_calls_and_reads_and_clears_them() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A native Sandbox `s1` as its home records it, with `log` as the
-/// `daemon.log` of its run folder; answers the folder.
+/// A native Sandbox `s1` as its home records it (records layout 4: an
+/// environment, its folder its run folder), with `log` as the `daemon.log`
+/// of its run folder; answers the folder.
 fn native_sandbox(home: &Path, log: &str) -> std::path::PathBuf {
     use layerfs_api::home::{paths, write_record};
     let t = |text: &str| SdkValue::text(text);
@@ -142,11 +143,11 @@ fn native_sandbox(home: &Path, log: &str) -> std::path::PathBuf {
         &paths::sandbox_record(home, "s1"),
         &SdkValue::map([
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_api::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
-            ("daemon", daemon),
+            ("environment", daemon),
         ]),
     )
     .unwrap();
