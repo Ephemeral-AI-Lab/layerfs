@@ -30,7 +30,12 @@
 //! opened the Store would be refused. While a get runs, the test holds the
 //! Store's lock and the Store's record carries a running `store.move`
 //! intent, as a push does while it checks that the Store is idle.
+//!
+//! The tests that read a `native` Sandbox's record run on macOS only, as
+//! that backend does: elsewhere such a record is refused, never reopened.
 #![cfg(unix)]
+// helpers of the macOS-only tests are idle elsewhere
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 use layerfs_api::home::{self, lease, paths, read_record, write_record};
 use layerfs_protocol::daemon::{
     AdmissionModel, Answer, Call, CapacityModel, ControlCode, ControlRefusal, DaemonPhase,
@@ -583,6 +588,7 @@ fn asked_workspaces_only(seen: &Seen) {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_native_sandbox_s_get_takes_no_lease_and_writes_nothing() {
     for count in [0, 1, 4] {
@@ -614,6 +620,7 @@ fn a_native_sandbox_s_get_takes_no_lease_and_writes_nothing() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_holder_of_the_store_finds_no_lease_after_a_get() {
     let items = vec![item(1)];
@@ -646,6 +653,7 @@ fn the_holder_of_the_store_finds_no_lease_after_a_get() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_daemon_from_before_the_option_gives_the_same_answer() {
     let items: Vec<SdkValue> = (1..=4).map(item).collect();
@@ -681,6 +689,7 @@ fn a_daemon_from_before_the_option_gives_the_same_answer() {
 /// (`layerfs-<id8>-s1`) like the earlier one every other test here records
 /// (layerfs-project#180). A record under any other name is refused, with
 /// nothing it names used.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_get_reopens_a_sandbox_under_the_name_its_record_holds() {
     let items = vec![item(1)];
@@ -755,6 +764,7 @@ fn worker_sandbox(home: &Path) {
     .unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_worker_runs_a_get_s_reads_without_a_record_or_a_store() {
     for count in [0, 1, 4] {
@@ -787,6 +797,7 @@ fn a_worker_runs_a_get_s_reads_without_a_record_or_a_store() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_worker_leaves_the_records_it_holds_as_they_are() {
     let items = vec![item(1), item(2)];
@@ -1049,6 +1060,7 @@ fn execs(ids: &[&str]) -> SdkValue {
     SdkValue::List(ids.iter().map(|id| t(id)).collect())
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
     let _turn = inspect_turn();
@@ -1151,6 +1163,7 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_get_sizes_each_workspace_s_overlay_file_by_path() {
     let _turn = inspect_turn();
@@ -1291,6 +1304,7 @@ fn redaemon(root: &Path, change: impl FnOnce(SdkValue) -> SdkValue) {
     write_record(&path, &home::with_field(record, "daemon", daemon)).unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_get_shows_the_daemon_process_as_the_side_that_runs_it_sees_it() {
     let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
@@ -1341,6 +1355,7 @@ fn a_get_shows_the_daemon_process_as_the_side_that_runs_it_sees_it() {
 /// A Sandbox whose daemon process ended is `broken` `lost` once a get
 /// asks for it: its record says so from then on, and no stats are shown,
 /// since only a ready Sandbox's are. A stopped machine's is not asked.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_get_of_a_sandbox_whose_daemon_ended_finds_it_lost() {
     // a process that ended, as the daemon record names it

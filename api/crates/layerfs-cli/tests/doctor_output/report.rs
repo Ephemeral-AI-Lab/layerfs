@@ -60,9 +60,16 @@ fn home_doctor_text_names_each_finding_and_its_fix() {
     assert!(text.starts_with("2 error(s), "), "{text}");
     assert!(text.contains("error    store bad home.records: "), "{text}");
     assert!(text.contains("error    store bad store.record: "), "{text}");
-    // no shell line repairs a record that does not parse: no fix line
+    // no shell line repairs a record that does not parse: no fix line under
+    // either. The host's own findings may carry one: a debug
+    // `layerfs-daemon` beside this program is offered to `home.host_daemon`.
     assert!(text.contains("no call reads it"), "{text}");
-    assert!(!text.contains("fix: "), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    for pair in lines.windows(2) {
+        if pair[0].starts_with("error    store bad ") {
+            assert!(!pair[1].trim_start().starts_with("fix: "), "{text}");
+        }
+    }
     let json = layerfs(&home, &["home", "doctor"]);
     let json = String::from_utf8_lossy(&json.stdout).into_owned();
     assert!(json.starts_with(r#"{"findings":["#), "{json}");

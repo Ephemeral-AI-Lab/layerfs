@@ -3,11 +3,14 @@
 //! Ranges 7-9 showed 3-5% of slow `file.write` calls with 50-175 ms outside
 //! every daemon timing root, and Commits whose phases wait for another
 //! Commit's publication lane without saying so. Every span of a file call is
-//! now a timing root (resolve, bind, change, commit, close), and time spent
+//! now a timing root (resolve, bind, change, commit, close; a call on a
+//! named Branch with no `expected` binds by name and has no resolve of its
+//! own, #818 W2), and time spent
 //! queued for the Store writer's admission, a reader's admission or the shared
 //! read session is a `wait.*` node below the phase that waited.
 use crate::support;
 
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::telemetry::Recording;
 use layerfs_telemetry::timer::TimingNode;
 use std::sync::mpsc;
@@ -55,13 +58,7 @@ fn a_file_call_names_its_spans_and_its_waits() {
 
     let roots: Vec<&TimingNode> = reports.iter().filter_map(|r| r.root()).collect();
     let names: Vec<&str> = roots.iter().map(|r| r.name()).collect();
-    for expected in [
-        "files.resolve",
-        "files.bind",
-        "files.change",
-        "commit",
-        "files.close",
-    ] {
+    for expected in ["files.bind", "files.change", "commit", "files.close"] {
         assert!(names.contains(&expected), "no {expected} root in {names:?}");
     }
     let covered: Duration = roots.iter().map(|r| r.elapsed()).sum();
@@ -79,5 +76,31 @@ fn a_file_call_names_its_spans_and_its_waits() {
         waited >= HELD / 2,
         "the Commit waited for the held lane ({wall:?}) but its wait.writer nodes total {waited:?}"
     );
+
+    // a call with `expected` resolves before it binds, and times that too
+    let head = fixture.apply("work", vec![write("/b.txt", "b\n")]);
+    let head = SdkValue::text(head.get_text("head").expect("a head"));
+    let recording = Recording::start();
+    fixture.call(
+        "file.apply",
+        vec![
+            ("branch", SdkValue::text("work")),
+            ("changes", SdkValue::List(vec![write("/c.txt", "c\n")])),
+            ("expected", head),
+        ],
+    );
+    let reports = recording.finish();
+    let names: Vec<&str> = (reports.iter())
+        .filter_map(|r| r.root().map(|r| r.name()))
+        .collect();
+    for expected in [
+        "files.resolve",
+        "files.bind",
+        "files.change",
+        "commit",
+        "files.close",
+    ] {
+        assert!(names.contains(&expected), "no {expected} root in {names:?}");
+    }
     fixture.cleanup();
 }

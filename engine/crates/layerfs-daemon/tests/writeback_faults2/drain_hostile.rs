@@ -6,6 +6,7 @@
 //! name or refuses `Busy`; the decoy outside the mount is never touched.
 use crate::{bounded_commit, file, put, rig, rig::root, rw, same_bytes, tree_of, Helper};
 use layerfs_daemon::workspace::Failure;
+use layerfs_protocol::daemon::ControlCode;
 use std::{
     fs,
     os::unix::fs::{symlink, MetadataExt},
@@ -108,6 +109,14 @@ fn directory_swapped_with_symlink_during_drains() {
                         written.len()
                     )),
                 }
+            }
+            // the drain that runs before the Commit refuses in its own
+            // phase, the Commit core in its own
+            Err(Failure::Kernel(refused))
+                if refused.code == ControlCode::Busy && refused.phase == "commit:drain" =>
+            {
+                busy += 1;
+                println!("WB2 symlink_race {n}: Busy {}", refused.detail);
             }
             Err(Failure::Commit(failed)) if format!("{:?}", failed.error).contains("Busy") => {
                 busy += 1;

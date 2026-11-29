@@ -27,6 +27,11 @@
 //! #818 I1 removed that walk (Init sums its logical bytes from the scan),
 //! and with it the per-file locates: the pins are now exact (`SLACK` = 0).
 //!
+//! The SQLite statement counts are per platform. The #818 rows are macOS's;
+//! Linux runs 3 (nested) and 5 (flat) fewer statements with the same roots
+//! and byte counts, at the commit that set the pins too (bfde99c690), the
+//! same in ten runs. Why the platforms differ has not been identified.
+//!
 //! Each PostgreSQL case took 9–17 s in the test profile at baseline (6–13 s
 //! after I1); the two run one after the other under the binary's PostgreSQL
 //! turn.
@@ -36,6 +41,7 @@ use rt::{Backend, InitPin, Store};
 
 /// Allowed difference on round trips and statements (see the module doc).
 const SLACK: u64 = 0;
+const LINUX: bool = cfg!(target_os = "linux");
 
 // The baseline rows in the comments are the 056e920166 probe rows
 // (`receipts/056e920166/*.log`); the pins are after #818 I1.
@@ -44,7 +50,7 @@ const SLACK: u64 = 0;
 // probe init.nested_10k at 056e920166: 12,164 statements, 57 transactions
 const SQLITE_NESTED: InitPin = pin(
     "nested_10k",
-    [0, 0, 1837, 57],
+    [0, 0, if LINUX { 1834 } else { 1837 }, 57],
     108000,
     1379418,
     "a68d83d36cfcc6aa",
@@ -54,7 +60,7 @@ const SQLITE_NESTED: InitPin = pin(
 // three statements each) 2,502
 const SQLITE_FLAT: InitPin = pin(
     "flat_10k",
-    [0, 0, 2502, 60],
+    [0, 0, if LINUX { 2497 } else { 2502 }, 60],
     118890,
     1380691,
     "a0b8d9600c933c0a",

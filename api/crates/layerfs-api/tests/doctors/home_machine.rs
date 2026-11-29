@@ -295,21 +295,29 @@ fn home_and_machine_doctors_answer_from_their_frozen_checks() {
         )
     );
 
-    // a broken record is its first check's error, with nothing to run
-    write_entity(
-        &paths::machine_record(&home, "vm"),
-        &SdkValue::map([
+    // a broken record is its first check's error. One that names a VM gets
+    // nothing to run (its remove would delete the VM and its disk); one that
+    // names none gets the remove, which takes the records alone (#806)
+    for (vm_name, fix) in [
+        (Some("layerfs-test-vm"), None),
+        (None, Some("layerfs machine remove vm")),
+    ] {
+        let mut fields = vec![
             ("name", t("vm")),
             ("platform", t("lima")),
             ("cpus", SdkValue::Int(-1)),
-        ]),
-    )
-    .unwrap();
-    let (answer, _) = call(&home, "machine.doctor", &[("machine", "vm")], false);
-    let found = &list(&answer, "findings")[0];
-    assert_eq!(found.get_text("check"), Some("machine.record"));
-    assert_eq!(found.get_text("severity"), Some("error"));
-    assert!(found.get("fix").is_none(), "{answer:?}");
+        ];
+        fields.extend(vm_name.map(|name| ("vm_name", t(name))));
+        let record = (fields.into_iter())
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        write_entity(&paths::machine_record(&home, "vm"), &SdkValue::Map(record)).unwrap();
+        let (answer, _) = call(&home, "machine.doctor", &[("machine", "vm")], false);
+        let found = &list(&answer, "findings")[0];
+        assert_eq!(found.get_text("check"), Some("machine.record"));
+        assert_eq!(found.get_text("severity"), Some("error"));
+        assert_eq!(found.get_text("fix"), fix, "{answer:?}");
+    }
 
     let _ = std::fs::remove_dir_all(home);
     let _ = std::fs::remove_dir_all(tools);

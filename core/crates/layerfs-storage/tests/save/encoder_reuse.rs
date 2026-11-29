@@ -23,8 +23,35 @@ fn anonymous_mib() -> u64 {
         / 1024
 }
 
+/// Set in the child process that measures.
+const ALONE: &str = "LFS_ENCODER_REUSE_ALONE";
+
+/// Anonymous memory is the whole process's, so the measurement runs in a
+/// process of its own: this test binary, running this one test.
 #[test]
 fn saves_in_turn_on_a_thread_pool_do_not_keep_a_workspace_per_thread() {
+    if std::env::var_os(ALONE).is_some() {
+        return measure();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "encoder_reuse::saves_in_turn_on_a_thread_pool_do_not_keep_a_workspace_per_thread",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    eprint!("{errors}");
+    assert!(
+        child.status.success() && said.contains("1 passed"),
+        "{said}{errors}"
+    );
+}
+
+fn measure() {
     let metadata = Arc::new(metadata::MemoryMetadata::default());
     let mut turns = Vec::new();
     let (done_tx, done_rx) = mpsc::channel::<()>();
