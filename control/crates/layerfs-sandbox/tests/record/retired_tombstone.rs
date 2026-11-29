@@ -156,7 +156,7 @@ fn native_store(home: &Path) -> bool {
     let record = read_record(&machine).unwrap().unwrap_or(SdkValue::Null);
     let record = disk::with_field(record, "daemon", t("/bin/sh"));
     let record = disk::with_field(record, "image_archive", t("/bin/sh"));
-    let record = disk::with_field(record, "platform", t(layerfs_home::names::HOST_MACHINE));
+    let record = disk::with_field(record, "platform", t("host"));
     write_record(&machine, &record).unwrap();
     true
 }

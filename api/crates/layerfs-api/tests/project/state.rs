@@ -342,7 +342,7 @@ mod with_a_store {
             .execute_batch("PRAGMA user_version=36")
             .unwrap();
         let version = "SQLite Store schema version 2 (before each Commit recorded its attempt, \
-#776): not supported by this release and not migrated; create a new Store";
+#776): not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
         let with = |what: &str| ("with", SdkValue::List(vec![t(what)]));
         let stats = call(
             &home,

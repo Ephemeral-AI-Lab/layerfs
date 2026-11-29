@@ -484,7 +484,13 @@ fn a_machine_whose_vm_is_gone_lets_its_holders_go_by_their_records() {
     let sandbox = step(&home, steps[0]);
     assert_eq!(sandbox.get_text("outcome"), Some("already_gone"));
     let left = texts(sandbox.get("left"));
-    assert!(left[0].contains("VM is gone"), "{left:?}");
+    for said in [
+        "VM was found missing",
+        "no retired tombstone was written",
+        "settle --op <op> --force",
+    ] {
+        assert!(left[0].contains(said), "{said}: {left:?}");
+    }
     assert!(!paths::sandbox_record(&home, "sb").exists());
     let store = step(&home, steps[1]);
     assert_eq!(store.get_text("outcome"), Some("removed"));

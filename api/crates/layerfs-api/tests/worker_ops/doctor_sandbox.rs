@@ -647,7 +647,22 @@ fn worker_route_uses_fixed_root_without_lease_or_record_changes() {
         assert!(Instant::now() < until, "worker child readiness deadline");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let before = tree(&home);
+    // `ready` is written before `serve`, which still records the worker's
+    // incarnation and sweeps its root before the first request: wait until
+    // those startup writes are in and the tree holds still
+    let mut before = tree(&home);
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = tree(&home);
+        if now == before && guest.join("worker-incarnation.json").exists() {
+            break;
+        }
+        before = now;
+        assert!(
+            Instant::now() < until,
+            "worker child startup writes deadline"
+        );
+    }
     let report = run(&home);
     assert_eq!(before, tree(&home));
     for id in [

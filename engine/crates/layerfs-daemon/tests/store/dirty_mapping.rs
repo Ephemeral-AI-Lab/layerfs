@@ -4,11 +4,13 @@
 //!
 //! The contract is that Commit forces no kernel writeback and captures exactly
 //! the locally published frontier: a store the kernel has not yet written back
-//! is outside it. The precondition is kernel timing and cannot be forced. It is
-//! observed instead: the mount's received request frames must be the same
-//! before the store and after the Commit returned. If they moved, the attempt
-//! is `not established` and the test fails with that message; nothing loops
-//! until the precondition holds.
+//! is outside it. The kernel may write a dirty page of a mount whenever it
+//! weighs it, so the mount's share of the dirty limit is raised until after
+//! the Commit returns (`support/hold_dirty.rs`). The precondition is still
+//! observed: the mount's received request frames must be the same before the
+//! store and after the Commit returned. If they moved, the attempt is `not
+//! established` and the test fails with that message, which says whether the
+//! share could be raised; nothing loops until the precondition holds.
 //!
 //! Between the store and the first Commit's return nothing here calls `msync`,
 //! `munmap`, `close` or `open` on the file, and nothing reads it with
@@ -20,6 +22,8 @@ mod bytes;
 #[allow(dead_code)]
 #[path = "../support/complete/fixture.rs"]
 mod fixture;
+#[path = "../support/hold_dirty.rs"]
+mod hold_dirty;
 use crate::model;
 use crate::mounted;
 #[allow(dead_code)]
@@ -27,6 +31,7 @@ use crate::mounted;
 mod mutating;
 use crate::rig;
 use crate::support;
+use hold_dirty::hold_dirty_pages;
 use layerfs_fuse::request::Opcode;
 use layerfs_protocol::daemon::{Activity, WorkspaceToken};
 use model::{assert_same, Flat, FILE};
@@ -139,6 +144,10 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
     );
     assert_ne!(frontier, rig.base, "the beside change is in the model");
 
+    // Raised before the record below, so anything it might cause is counted
+    // there and not between the record and the Commit's return.
+    let held = hold_dirty_pages(mount);
+
     // A read through the kept descriptor of pages the kernel already holds
     // sends the daemon nothing: the cached-view check below is itself
     // outside the frame comparison's doubt.
@@ -174,13 +183,17 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
     // The product control Commit, at once.
     let done = rig.commit(ready.token);
     let returned = frames(&rig.harness, ready.token);
+    let hold = match &held {
+        Ok(_) => "held".to_owned(),
+        Err(why) => format!("not held: {why}"),
+    };
     println!(
-        "R5-9-DIRTY frames recorded={recorded} after_first_commit={returned} stored_pages=3 stored_bytes={}",
+        "R5-9-DIRTY frames recorded={recorded} after_first_commit={returned} dirty_pages={hold} stored_pages=3 stored_bytes={}",
         STORES.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
     );
     assert!(
         returned == recorded,
-        "{NOT_ESTABLISHED}: request frames moved from {recorded} to {returned} before the first Commit returned; the stored pages were not shown to be dirty for the whole Commit ({done:?})"
+        "{NOT_ESTABLISHED}: request frames moved from {recorded} to {returned} before the first Commit returned; the stored pages were not shown to be dirty for the whole Commit ({done:?}); dirty pages {hold}"
     );
     // Established: no WRITE, and no request of any kind, reached the daemon
     // between the record and the Commit's return.
@@ -229,6 +242,10 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
     // msync: the kernel writes the pages back, and the daemon has them.
     map.sync();
     let synced = frames(&rig.harness, ready.token);
+    // Only now the share goes back: doing so runs programs, whose exec closes
+    // the descriptors they inherit, and a FUSE close writes dirty pages, which
+    // would stand in for the msync above.
+    drop(held);
     assert!(
         synced > returned,
         "msync sent nothing: {returned} -> {synced}"

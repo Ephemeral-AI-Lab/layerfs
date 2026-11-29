@@ -2,6 +2,7 @@
 //! still open and never synced, and stores through a shared mapping with no
 //! `msync`. `close` and `fsync` return only after the write-out.
 #![cfg(target_os = "linux")]
+use crate::hold_dirty::hold_dirty_pages;
 use crate::rig::{pattern, root, Rig};
 use crate::{file, published, revision, same_bytes, PAGE};
 use std::{
@@ -61,6 +62,15 @@ fn bytes_of_an_open_unsynced_descriptor_are_committed() {
 fn stores_through_a_shared_mapping_without_msync_are_committed() {
     let rig = rig("wb-mapping");
     let ready = rig.mount_writeback(1);
+    // The kernel may write a dirty page of a mount whenever it weighs it, so
+    // the mount's share of the dirty limit is raised while the store has to
+    // stay in the kernel (`support/hold_dirty.rs`).
+    let held = hold_dirty_pages(&root(&ready));
+    let hold = match &held {
+        Ok(_) => "held".to_owned(),
+        Err(why) => format!("not held: {why}"),
+    };
+    println!("WB mapping: dirty pages {hold}");
     let before = revision(&rig, ready.token);
     let mut expected = pattern(3, 3 * PAGE + 11);
     let offset = 2 * PAGE - 3;
@@ -69,11 +79,16 @@ fn stores_through_a_shared_mapping_without_msync_are_committed() {
     assert_eq!(
         revision(&rig, ready.token),
         before,
-        "no msync: nothing sent"
+        "no msync: nothing sent; dirty pages {hold}"
     );
     let tree = published(&rig, ready.token, "unsynced mapping");
     same_bytes(file(&tree, "data"), &expected, "published after the drain");
     assert!(writer.finish(), "the mapping child did not exit cleanly");
+    // Released only here. Releasing runs programs, whose exec closes the
+    // descriptors they inherit, and a FUSE close writes dirty pages: earlier,
+    // that could have done the drain's work. The Commit has written the page
+    // out and the mapping's process has ended.
+    drop(held);
     rig.unmount(&ready);
     rig.finish();
 }

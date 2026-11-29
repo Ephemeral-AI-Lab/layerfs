@@ -1,9 +1,19 @@
 //! Provider state is independent of worker health; observation executes no guest commands.
 #![cfg(unix)]
+use crate::engine::{engine, Engine};
 use crate::standin;
-use layerfs_machine::platform::{provider_within, Code, Platform, State};
+use layerfs_machine::platform::{provider_within, Code, Platform, Spec, State};
 use standin::Scratch;
 use std::time::{Duration, Instant};
+
+/// A Docker machine whose Engine socket is a stand-in in `scratch`, so the
+/// probe never asks the host's Engine.
+fn standing(scratch: &Scratch) -> (Spec, Engine) {
+    let mut spec = scratch.spec(Platform::Docker);
+    spec.tools.docker_socket = scratch.path("docker.sock");
+    let answering = engine(&spec.tools.docker_socket, "HTTP/1.1 200 OK\r\n\r\nOK");
+    (spec, answering)
+}
 
 #[test]
 fn docker_running_provider_does_not_require_a_worker() {
@@ -16,7 +26,7 @@ fn docker_running_provider_does_not_require_a_worker() {
 *) echo unexpected >&2; exit 71;;
 esac"#,
     );
-    let spec = scratch.spec(Platform::Docker);
+    let (spec, _engine) = standing(&scratch);
     let result = provider_within(&spec, Instant::now() + Duration::from_secs(10)).unwrap();
     assert_eq!(result.state, State::Running);
     assert_eq!(result.free_disk, None);
@@ -27,6 +37,7 @@ esac"#,
 #[test]
 fn docker_stopped_missing_foreign_and_transitional_are_distinct() {
     let scratch = Scratch::new("doctor-states");
+    let (spec, _engine) = standing(&scratch);
     for (answer, expected) in [
         ("printf 'exited\\tmachine-worker\\n'", Ok(State::Stopped)),
         ("echo no such object >&2; exit 1", Ok(State::Missing)),
@@ -41,10 +52,7 @@ fn docker_stopped_missing_foreign_and_transitional_are_distinct() {
             "docker",
             &format!("case \"$*\" in *version*) echo 29.0;; *) {answer};; esac"),
         );
-        let result = provider_within(
-            &scratch.spec(Platform::Docker),
-            Instant::now() + Duration::from_secs(10),
-        );
+        let result = provider_within(&spec, Instant::now() + Duration::from_secs(10));
         match expected {
             Ok(state) => assert_eq!(result.unwrap().state, state),
             Err(code) => assert_eq!(result.unwrap_err().code, code),

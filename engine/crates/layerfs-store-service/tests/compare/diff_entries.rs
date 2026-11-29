@@ -131,8 +131,36 @@ fn paged(files: usize) -> Vec<u64> {
     pages
 }
 
+/// Set in the child process that counts.
+const ALONE: &str = "LFS_DIFF_PAGES_ALONE";
+
+/// The kept plans are the process's (`compare::plans`, four at once), so
+/// another test's differences can let this one's plan go between two pages:
+/// the count runs in a process of its own, this binary running this one test.
 #[test]
 fn a_paged_difference_plans_once() {
+    if std::env::var_os(ALONE).is_some() {
+        return count_pages();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "diff_entries::a_paged_difference_plans_once",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    print!("{said}");
+    assert!(
+        child.status.success() && said.contains("1 passed"),
+        "{said}{errors}"
+    );
+}
+
+fn count_pages() {
     let mut later = Vec::new();
     for files in [100usize, 2000] {
         let pages = paged(files);

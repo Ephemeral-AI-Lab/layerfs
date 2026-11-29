@@ -7,6 +7,8 @@ mod bytes;
 #[allow(dead_code)]
 #[path = "../support/complete/fixture.rs"]
 mod fixture;
+#[path = "../support/hold_dirty.rs"]
+mod hold_dirty;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
