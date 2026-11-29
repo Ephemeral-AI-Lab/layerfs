@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `workspace.mount(sandbox, branch, { name })`.
+/// `workspace.mount(sandbox, branch, { name, writeback })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
     /// The Sandbox's name.
@@ -26,6 +26,9 @@ pub struct MountRequest {
     /// A name, unique in the Sandbox, which `ws` then uses (#536 C3);
     /// with none, the Branch's name made valid ([`default_name`]).
     pub name: Option<String>,
+    /// Mount it with the kernel's writeback cache; the daemon refuses it
+    /// `Unsupported` where it cannot serve it.
+    pub writeback: bool,
 }
 
 /// A Workspace just mounted.
@@ -43,6 +46,11 @@ pub struct Mounted {
 /// `.` and `-` trimmed from its ends. A Branch whose default is then empty
 /// or reserved is refused `InvalidInput` with a `fix` naming `--name`.
 pub fn default_name(sandbox: &str, branch: &str) -> Result<WorkspaceName> {
+    default_name_of(sandbox, branch, "")
+}
+
+/// [`default_name`] of a mount whose `fix` keeps the options `flag`.
+fn default_name_of(sandbox: &str, branch: &str, flag: &str) -> Result<WorkspaceName> {
     let mapped: String = (branch.chars())
         .map(|c| c.to_ascii_lowercase())
         .map(|c| match c {
@@ -63,7 +71,7 @@ pub fn default_name(sandbox: &str, branch: &str) -> Result<WorkspaceName> {
         with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {sandbox} {branch} --name <name>",
+                "layerfs workspace mount {sandbox} {branch} --name <name>{flag}",
                 sandbox = shell_word(sandbox),
                 branch = shell_word(branch)
             ),
@@ -145,6 +153,12 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // unresolved (#536 §7.1)
     record.free()?;
     let branch = request.branch.as_deref().unwrap_or("");
+    // every suggested mount keeps the caller's writeback choice
+    let flag = if request.writeback {
+        " --writeback"
+    } else {
+        ""
+    };
     if branch == "main" {
         // main is the project's line of Layers, not a Branch (#535 terminal pass)
         let project = record.project().unwrap_or("<project>").to_owned();
@@ -158,7 +172,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         return Err(with_fix(
             refusal,
             format!(
-                "layerfs branch fork {project} {work} && layerfs workspace mount {sandbox} {work}",
+                "layerfs branch fork {project} {work} && layerfs workspace mount {sandbox} {work}{flag}",
                 project = shell_word(&project),
                 sandbox = shell_word(name),
             ),
@@ -168,17 +182,18 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // default the Branch's own, made valid
     let named = match &request.name {
         Some(text) => WorkspaceName::parse(text)?,
-        None => default_name(name, branch)?,
+        None => default_name_of(name, branch, flag)?,
     };
     let call = Call::Mount {
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
+        writeback: request.writeback,
     };
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
         "Exists" => with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {name} {branch} --name {named}-2",
+                "layerfs workspace mount {name} {branch} --name {named}-2{flag}",
                 name = shell_word(name),
                 branch = shell_word(branch),
                 named = shell_word(&named)
@@ -296,6 +311,26 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
     changing(events, at, call, request.message.clone())
 }
 
+/// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
+/// (`Dirty`): committing them is the fix that keeps them. A write refused at
+/// write-out that no Commit has reported (phase `unmount:writeback`): the
+/// Commit reports it, and the unmount can follow; discard drops it.
+pub fn unmount_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
+    let ws = shell_word(ws);
+    let commit = format!("layerfs workspace commit {ws}");
+    if refusal.code == "Dirty" {
+        return with_fix(refusal, commit);
+    }
+    if refusal.detail.get_text("phase") != Some("unmount:writeback") {
+        return refusal;
+    }
+    let discard = format!("layerfs workspace unmount {ws} --discard");
+    with_fix(
+        refusal,
+        format!("{commit} # reports it once; then unmount. To drop it instead: {discard}"),
+    )
+}
+
 /// `workspace.unmount`: the Workspace's terminal unmount. On a Sandbox
 /// this host reaches directly, this home keeps the Workspace's command
 /// records: they are settled here first (refused `Busy`, or cancelled with
@@ -322,12 +357,7 @@ pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -
         discard: request.discard,
         force: request.force,
     };
-    // uncommitted changes: committing them is the fix that keeps them
-    let commit = format!("layerfs workspace commit {}", shell_word(&request.ws));
-    changing(events, at, call, Message::Absent).map_err(|refusal| match refusal.code == "Dirty" {
-        true => with_fix(refusal, commit),
-        false => refusal,
-    })
+    changing(events, at, call, Message::Absent).map_err(|refusal| unmount_fix(refusal, &request.ws))
 }
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).

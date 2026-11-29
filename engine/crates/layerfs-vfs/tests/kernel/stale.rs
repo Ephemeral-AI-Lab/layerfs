@@ -9,6 +9,11 @@
 //! - A directory of maximum-length base names with local names after them
 //!   lists every name exactly once, through the SDK and through READDIR
 //!   (finding #12).
+//! - A writeback mount's merged install checks the kernel's references in
+//!   its own job: a changed file looked up after the held check refuses it,
+//!   with nothing installed, and it installs once the kernel forgot it.
+//! - A writeback mount records the kernel's names of the files it
+//!   references, moved by a rename and removed by an unlink or FORGET.
 use crate::common;
 use crate::harness;
 use common::name;
@@ -482,4 +487,124 @@ fn maximum_length_base_names_with_local_names_after_them_are_each_listed_once() 
         .close_kernel_directory(mount, 1, directory.owner_id())
         .unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
+/// The next base after `updates`, built as a merged install's would be.
+fn next_root(
+    b: &Bench,
+    updates: Vec<DirectoryUpdate>,
+) -> layerfs_content::filesystem::FilesystemRootId {
+    let store = &b.fixture.store;
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(store, &mut sink);
+    update_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: Some(b.workspace.base().unwrap().identity()),
+            scope: b.fixture.scope,
+            root_serial: 1,
+            directories: &updates,
+            inodes: &[],
+            new_inodes: &[],
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root
+}
+
+#[test]
+fn a_writeback_install_refuses_a_changed_file_the_kernel_references_and_installs_after_forget() {
+    let b = Bench::new("kernel-writeback-recheck");
+    let mount = b.overlay.create_kernel_mount_named(1, true).unwrap();
+    let before = b.workspace.base().unwrap().identity();
+    let next = next_root(&b, vec![changes(1, &[("extra", Some(2))])]);
+    let capture = b.overlay.capture().unwrap();
+    let prepared = b
+        .workspace
+        .prepare_base_install(capture, next)
+        .unwrap()
+        // The merge changed the file (2) and the directory `cache` (6).
+        .merged(Arc::from([2, 6]))
+        .kernel_checked(Some(Arc::from([])));
+    // After the held check the kernel looks up the file and the directory.
+    assert_eq!(value(&b, mount, 1, lookup(1, "file")).serial, 2);
+    assert_eq!(value(&b, mount, 1, lookup(1, "cache")).serial, 6);
+    let (error, prepared) = b
+        .workspace
+        .install_prepared_base(&b.overlay, prepared)
+        .expect_err("a referenced changed file refuses the install");
+    // Only the file: a directory the kernel knows is not cached by size.
+    assert!(
+        matches!(&error, WorkspaceError::KernelReferenced(serials) if serials == &vec![2]),
+        "{error:?}"
+    );
+    assert_eq!(
+        b.workspace.base().unwrap().identity(),
+        before,
+        "nothing installed"
+    );
+    // The same prepared install, once: the kernel forgot the file.
+    b.overlay.kernel_forget(mount, 2, 1).unwrap();
+    b.workspace
+        .install_prepared_base(&b.overlay, prepared)
+        .expect("installs once the kernel forgot the file");
+    assert_eq!(b.workspace.base().unwrap().identity(), next);
+}
+
+#[test]
+fn a_writeback_mount_records_the_kernel_names_of_the_files_it_references() {
+    let b = Bench::new("kernel-writeback-names");
+    let names = |serial: u64| -> Vec<Vec<Vec<u8>>> {
+        b.overlay
+            .kernel_names(&[serial])
+            .unwrap()
+            .into_iter()
+            .flat_map(|names| names.paths)
+            .collect()
+    };
+    let path = |parts: &[&str]| -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.as_bytes().to_vec()).collect()
+    };
+    let mount = b.overlay.create_kernel_mount_named(1, true).unwrap();
+    assert_eq!(value(&b, mount, 1, lookup(1, "file")).serial, 2);
+    assert_eq!(names(2), vec![path(&["file"])]);
+    // A second name of the same file, then a rename of the first.
+    assert_eq!(value(&b, mount, 1, lookup(1, "alias")).serial, 2);
+    assert_eq!(value(&b, mount, 1, lookup(1, "cache")).serial, 6);
+    assert!(mutate(
+        &b,
+        mount,
+        30,
+        1,
+        rename((1, "file"), (6, "moved"), false, None)
+    )
+    .is_ok());
+    let mut seen = names(2);
+    seen.sort();
+    assert_eq!(seen, vec![path(&["alias"]), path(&["cache", "moved"])]);
+    // The directory renamed: the chain follows its retained parent.
+    assert!(mutate(
+        &b,
+        mount,
+        31,
+        1,
+        rename((1, "cache"), (1, "store"), false, None)
+    )
+    .is_ok());
+    let mut seen = names(2);
+    seen.sort();
+    assert_eq!(seen, vec![path(&["alias"]), path(&["store", "moved"])]);
+    // An unlink removes that one name only; FORGET removes the rest.
+    assert!(mutate(&b, mount, 32, 1, unlink(1, "alias")).is_ok());
+    assert_eq!(names(2), vec![path(&["store", "moved"])]);
+    b.overlay.kernel_forget(mount, 2, 2).unwrap();
+    assert!(names(2).is_empty());
+    // A mount without writeback records none.
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+    let plain = b.overlay.create_kernel_mount(1).unwrap();
+    assert_eq!(value(&b, plain, 1, lookup(1, "store")).serial, 6);
+    assert_eq!(value(&b, plain, 6, lookup(6, "moved")).serial, 2);
+    assert!(b.overlay.kernel_names(&[2]).unwrap().is_empty());
 }

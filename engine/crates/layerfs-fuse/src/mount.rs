@@ -202,7 +202,8 @@ pub struct Negotiation {
     pub abi: Version,
     pub offered: InitFlags,
     /// Derived from pinned fuser0.18.0 default_init_flags; offered flags are
-    /// never reported as selected. This adapter adds no optional capability.
+    /// never reported as selected. The adapter adds one optional capability,
+    /// `FUSE_WRITEBACK_CACHE`, and only for a mount that asks for it.
     pub selected: InitFlags,
     pub max_write: u32,
     pub max_readahead: u32,
@@ -222,7 +223,20 @@ impl Negotiation {
         self.selected.bits()
     }
 }
-pub(crate) fn negotiate(config: &mut KernelConfig) -> io::Result<Negotiation> {
+/// Background requests (and the congestion threshold) a writeback mount
+/// lets the kernel queue. Write-out WRITEs are background requests; the
+/// default profile keeps 1/1. 4 was chosen over 1 by one exploratory
+/// sample per value: 2 writers and 2 cold readers finished in 398 ms instead
+/// of 642 ms, with every writeback test area passing at 4.
+pub const WRITEBACK_BACKGROUND: u16 = 4;
+/// The handshake failure of a writeback mount whose kernel does not offer
+/// `FUSE_WRITEBACK_CACHE`; see [`writeback_absent`].
+pub const WRITEBACK_ABSENT: &str = "kernel writeback cache not offered";
+/// True for the handshake failure [`WRITEBACK_ABSENT`] names.
+pub fn writeback_absent(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported && error.to_string() == WRITEBACK_ABSENT
+}
+pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Result<Negotiation> {
     let offered = config.capabilities();
     let defaults = InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_BIG_WRITES;
     if !offered.contains(defaults) {
@@ -231,13 +245,26 @@ pub(crate) fn negotiate(config: &mut KernelConfig) -> io::Result<Negotiation> {
             "required kernel capability absent",
         ));
     }
-    let selected = defaults | (offered & InitFlags::FUSE_MAX_PAGES);
+    let mut selected = defaults | (offered & InitFlags::FUSE_MAX_PAGES);
+    let background = if writeback {
+        config
+            .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
+            .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, WRITEBACK_ABSENT))?;
+        selected |= InitFlags::FUSE_WRITEBACK_CACHE;
+        WRITEBACK_BACKGROUND
+    } else {
+        1
+    };
     let refused = |_| io::Error::new(io::ErrorKind::Unsupported, "kernel profile limit refused");
     let window = layerfs_overlay::READ_WINDOW as u32;
     config.set_max_write(window).map_err(refused)?;
     config.set_max_readahead(window).map_err(refused)?;
-    config.set_max_background(1).map_err(|_| refused(0))?;
-    config.set_congestion_threshold(1).map_err(|_| refused(0))?;
+    config
+        .set_max_background(background)
+        .map_err(|_| refused(0))?;
+    config
+        .set_congestion_threshold(background)
+        .map_err(|_| refused(0))?;
     config
         .set_time_granularity(Duration::from_nanos(1))
         .map_err(|_| refused(0))?;
@@ -252,8 +279,8 @@ pub(crate) fn negotiate(config: &mut KernelConfig) -> io::Result<Negotiation> {
         selected,
         max_write: window,
         max_readahead: window,
-        max_background: 1,
-        congestion_threshold: 1,
+        max_background: background,
+        congestion_threshold: background,
         page_size,
     })
 }

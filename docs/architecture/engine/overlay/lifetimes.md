@@ -110,28 +110,45 @@ instead of run. Source: [`ready.rs`](../../../../engine/crates/layerfs-overlay/s
 [`pieces.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/pieces.rs),
 [`operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/operation_record.rs).
 
+No call drains the queue. Each roster has one thread, `layerfs-reclaim`,
+that takes queued Workspaces in turn, one step each, and sleeps on a
+condition variable while none has work ([`drainer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs),
+[`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs)).
+
 ```text
-job ends: maintenance_pending()      unlock, then OwnerClient::maintain()
-  read under the lock ------yes----> on the same caller thread:
-                                     loop: lock, db.maintain(cursor),
-                                           record step, unlock
-                                     until a step returns None, fails,
-                                     the Workspace is stopping or a
-                                     maintenance hold is live
+job ends: maintenance_pending()      unlock, then hand the Workspace to
+  read under the lock ------yes----> layerfs-reclaim; the call returns
+
+layerfs-reclaim, per turn            lock one queued Workspace
+  a caller waits for the lock -----> park; that caller hands it back
+  else ----------------------------> one db.maintain(cursor), unlock,
+                                     queue it again while work is due
+
+mutation, far ahead of the thread    up to 16 steps of its own, one per
+  (owed > 8 MiB)                     hold, then return
 ```
+
+A step is due when the connection serves, no maintenance hold is live, no
+deferred job left the queue for later, no step has failed and work may be
+ready. A mutation on a nearly full device runs the queue first (Space below).
 
 | Rule | Value or effect | Source |
 | --- | --- | --- |
-| One step is one atomic job over one `cleanup_task` row | `PAGE` = 14 cells, 64 rows; the widest row fits one page | [`ready.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/ready.rs) |
+| One step is one atomic job over one `cleanup_task` row | `PAGE` = 14 cells, 64 rows; the widest row fits one page. On a dense layer one step drops one 32 KiB run | [`ready.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/ready.rs) |
 | Order | Ready rows in key order from a cursor; wraps once to the start | same |
 | `maintenance_ready` hint | False is exact; true may be a false positive the next turn clears | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
-| A step fails | Stored as `maintenance_error`; no more steps; the daemon refuses new Mounts | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| A step fails | Stored as `maintenance_error`; no more steps; the daemon refuses new Mounts | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | Inline release | A job that drops an orphan's last reference may finish one step's page itself | [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs) |
-| Deferred jobs | A Commit's two releases (`release_captured_reader`, `release_operation_deferred`) and terminal `close` leave what they ready queued | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs) |
-| After a Commit's answer | The daemon drains the same loop through `reclaim_after_commit` on a thread of its own (`layerfs-reclaim`), so the connection reads its next call at once (#679; until then the connection thread drained before reading it, and a Sandbox's reused connection held its next call for the whole reclamation); a thread that does not start leaves it to the Workspace's next job | [`workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| Observations (#679) | The daemon's control Status and the operator's Inspect read `state` through `observe_state`, a deferred job: they leave the queue to `reclaim_after_commit`. A Sandbox probes every Workspace's Status before most calls, an unmount's included, so a draining probe made the first call after a Commit run its reclamation | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs), [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs), [`list.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/list.rs) |
-| Drains yield (#679) | A drain loop waits on `changed` while `Shared.waiting` counts foreground jobs or reply attempts waiting for the lock (std's Mutex is not fair, so a loop retaking it step after step would hold them for the whole queue); the last waiter in notifies `changed` | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) `foreground`, [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) `maintain` |
-| Terminal unmount (#679) | The daemon's `unmount` takes a maintenance hold for the whole call: a counter on `Shared` outside the lock, so it lands while a drain loop keeps retaking the lock. While any hold is live no step runs, so neither the end of a job, a reply attempt nor `reclaim_after_commit` drains, and close deletes the queue with the file. An unmount that leaves the Workspace bound (a refusal, or a failure before Close) drains the queue itself after dropping the hold | [`hold.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/hold.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) `maintain`, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
+| What a call pays | Nothing that grows with the queue while the device has room. Before this rule the job that found work queued ran all of it before returning, so the first create after a large Commit, or a truncate or unlink of a large file, waited for one step per 32 KiB | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
+| The bound under load | While work is due, a mutation adds the payload bytes it wrote (at least 4 KiB) to `owed`, and every step, whoever runs it, subtracts the bytes it dropped, at least 4 KiB for each row; a step that leaves no work clears `owed`. Past `OWED_LIMIT` = 8 MiB the mutation runs steps itself, at most `HELP_STEPS` = 16 (512 KiB of dense rows, twice the largest write). So writing adds at most about 8 MiB of unmatched work on top of the queue it found, even with the thread never scheduled; nothing is owed while nothing is due | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs) |
+| Thread cost | One thread for all Workspaces of a roster, round-robin one step at a time. With nothing queued it waits on the condition variable: no timer, no polling | [`drainer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs) |
+| Foreground first (#679) | The thread does not take a lock a foreground job or reply attempt waits for (std's Mutex is not fair): it parks the Workspace, and the waiter hands it back when it leaves, by any path (`HandBack`). A caller waits for at most the one step in progress. The one thread blocks on a held lock, so while one Workspace runs a job the others' steps wait for that job | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) `foreground`, `HandBack` |
+| Deferred jobs | A Commit's two releases (`release_captured_reader`, `release_operation_deferred`) and the Status observation leave what they ready queued, off the thread too. The next job that is not deferred, a reply attempt, `reclaim`, the end of a maintenance hold or a readiness wait hands it over | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
+| After a Commit's answer | The daemon calls `reclaim_after_commit`, which hands the queue to the thread and returns, so the connection reads its next call at once (#679) | [`workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| Observations (#679) | The daemon's control Status and the operator's Inspect read `state` through `observe_state`, a deferred job: they leave the queue to `reclaim_after_commit`. A Sandbox probes every Workspace's Status before most calls | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs), [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs), [`list.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/list.rs) |
+| Terminal unmount (#679) | The daemon's `unmount` takes a maintenance hold for the whole call: a counter on `Shared` outside the lock. While any hold is live no step runs, neither the thread's nor a caller's, and close deletes the queue with the file. The end of the last hold hands the queue over, so an unmount that leaves the Workspace bound (a refusal, or a failure before Close) still drains it | [`hold.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/hold.rs), [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
+| Close and stop | Closing a connection removes the Workspace from the thread's queue and waits for at most the step in progress. Roster stop ends and joins the thread | [`drainer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs) `forget`, `stop`, [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
+| Space | Rows not yet reached by a step still occupy pages of the overlay file (`auto_vacuum=NONE`: freed pages are reused, the file never shrinks). While work is ready and the file can grow by less than `ROOM_FLOOR` = 64 MiB (device available bytes, or a configured page quota counting free pages), a mutation first runs steps, one per hold, until none is ready, then runs once; a deferred job's hold-off does not apply. Its cost then follows the queue. With room, it is one `fstatvfs` per mutation while a queue waits. Other writers of the same device can still use the space first, and a step that itself meets `NoSpace` is retained as the maintenance failure | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs) `make_room`, [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs) `space_below` |
 | A failed Commit's fold | `resolve_failed` sets `consolidating` and queues `FOLD`; until it runs, the active dirty counts are 0. The dirty check, like Commit's up-to-date check, counts `consolidating` as a change, and names no paths for it (`truncated`) | [`failed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/failed.rs), [`dirty.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs) |
 
 Deferring changes when reclamation runs, not what is queued: the overlay

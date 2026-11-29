@@ -138,6 +138,21 @@ fn line(command: &std::process::Command) -> Vec<String> {
         .collect()
 }
 
+/// The daemon's allocator limits, with or without a runtime layer: one arena
+/// per processor and at least eight, and an 8 MiB `mmap` threshold.
+fn limits() -> String {
+    let arenas = std::thread::available_parallelism().unwrap().get().max(8);
+    format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608")
+}
+
+/// What the command adds to the init stage's environment, by name.
+fn environment(command: &std::process::Command) -> Vec<(&str, &str)> {
+    command
+        .get_envs()
+        .map(|(name, value)| (name.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+        .collect()
+}
+
 /// R5: with a runtime the daemon starts through the runtime's loader, on its
 /// libraries only, and is told the runtime; without one, as before.
 #[test]
@@ -160,11 +175,13 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
             "/var/lib/layerfs/local/sandbox-1/config/daemon.setup",
         ]
     );
-    let told = command
-        .get_envs()
-        .find(|(name, _)| *name == "LAYERFS_SANDBOX_RUNTIME")
-        .and_then(|(_, value)| value);
-    assert_eq!(told, Some(std::ffi::OsStr::new("/layerfs/tools")));
+    assert_eq!(
+        environment(&command),
+        [
+            ("GLIBC_TUNABLES", limits().as_str()),
+            ("LAYERFS_SANDBOX_RUNTIME", "/layerfs/tools")
+        ]
+    );
     let without = spec().daemon_command().unwrap();
     assert_eq!(
         line(&without),
@@ -174,7 +191,10 @@ fn the_daemon_starts_through_the_runtime_loader_when_the_spec_has_one() {
             "/var/lib/layerfs/local/sandbox-1/config/daemon.setup",
         ]
     );
-    assert_eq!(without.get_envs().count(), 0);
+    assert_eq!(
+        environment(&without),
+        [("GLIBC_TUNABLES", limits().as_str())]
+    );
 }
 
 /// #535 §6.3: a sqlite Store's Sandbox binds its Store's directory

@@ -333,7 +333,8 @@ pub fn begin_at(path_record: PathBuf, path: &str, forced: bool) -> Result<Attemp
 }
 /// Undo this attempt's own record: what it replaced comes back, or the file
 /// goes when there was none. A forced attempt admitted over an earlier record
-/// that answers `Busy` or `Dirty` changed nothing, so the earlier record —
+/// that answers `Busy` or `Dirty` changed nothing (nor did a refusal of
+/// [`BEFORE_EFFECT`]), so the earlier record —
 /// possibly one that says "do not resend" — must not be lost with it. A call
 /// that sent nothing is the same case.
 fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
@@ -344,11 +345,23 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
         None => std::fs::remove_file(&attempt.path).map_err(failed),
     }
 }
+/// The daemon's phases of a normal unmount that refused `Failed` before any
+/// effect (a writeback mount's drain, or its unreported write-out failure):
+/// the Workspace still serves, and the next call must reach the daemon.
+const BEFORE_EFFECT: [&str; 2] = ["unmount:drain", "unmount:writeback"];
+/// An answer that left the Workspace as it was.
+fn unchanged(error: &SdkRefusal) -> bool {
+    matches!(error.code.as_str(), "Busy" | "Dirty")
+        || error
+            .detail
+            .get_text("phase")
+            .is_some_and(|phase| BEFORE_EFFECT.contains(&phase))
+}
 /// Publish while the Workspace lease prevents another terminal request.
 /// No Sandbox guard is needed to replace this attempt's own result file.
 pub fn finish(attempt: &Attempt, path: &str, outcome: &Outcome) -> Result<(), SdkRefusal> {
     match outcome {
-        Err(error) if matches!(error.code.as_str(), "Busy" | "Dirty") => restore(attempt)?,
+        Err(error) if unchanged(error) => restore(attempt)?,
         _ => {
             let (state, code, message, detail) = match outcome {
                 Ok(_) => ("Unmounted", "", "", SdkValue::Null),

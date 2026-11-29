@@ -19,12 +19,19 @@ pub(crate) struct Binding {
     pub snapshot: BranchSnapshot,
     pub activity: Activity,
     /// The phase of the admitted operation `activity` names (`attach`;
-    /// `flush`, `publish`, `invalidate`; `close`), empty when none runs.
+    /// `flush`, `drain`, `publish`, `invalidate`; `close`), empty when none
+    /// runs.
     pub phase: &'static str,
     /// When `activity` began, in ms since the epoch.
     pub since_ms: i64,
     pub epoch: u64,
     pub published: Option<CommitOutcome>,
+    /// The last admitted Attach asked for the kernel writeback cache: its
+    /// Commits, status and normal unmount drain first.
+    pub writeback: bool,
+    /// A kernel connection or export ever served this binding: until then
+    /// its overlay holds only what its bind wrote.
+    pub attached: bool,
 }
 impl Binding {
     /// Enters `activity` at its first phase; its start time moves only when
@@ -221,4 +228,25 @@ pub(super) fn idle(value: &Binding) -> Result<(), Failure> {
             "Workspace control operation active",
         )),
     }
+}
+
+/// The admission a kernel Attach needs: no retained custody, no admitted
+/// operation and no kernel connection. A second Attach is refused here,
+/// with no side effect.
+pub(super) fn attachable(token: WorkspaceToken, value: &Binding) -> Result<(), Failure> {
+    #[cfg(target_os = "linux")]
+    if let Kernel::Retained(kept) = &value.kernel {
+        return Err(Failure::Retained(Box::new(kept.custody(token))));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = token;
+    idle(value)?;
+    if !matches!(value.kernel, Kernel::Unattached) {
+        return Err(Failure::kernel(
+            ControlCode::Invalid,
+            "attach:admission",
+            "Workspace already owns a kernel connection",
+        ));
+    }
+    Ok(())
 }

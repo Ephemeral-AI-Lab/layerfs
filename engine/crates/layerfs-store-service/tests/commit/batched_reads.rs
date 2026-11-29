@@ -412,6 +412,7 @@ fn commit(workspace: &BoundWorkspace) -> layerfs_store_service::store::CommitSuc
             force: false,
             message: Some("batched reads".to_owned()),
             expected: None,
+            writeback: false,
         })
         .unwrap_or_else(|failure| panic!("commit: {failure}"))
 }

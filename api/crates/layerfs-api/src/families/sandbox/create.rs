@@ -1,10 +1,10 @@
 //! `sandbox.create`: start a named Sandbox of a project on a machine; with
 //! `--mount`, also mount a Branch in it.
 use super::get::facts;
-use crate::dispatch::table::Kind::{Image, Name, Project};
+use crate::dispatch::table::Kind::{Bool, Image, Name, Project};
 use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
-use layerfs_home::reply::outcome::{shell_word, with_fix, with_next, Outcome, FIX};
+use layerfs_home::reply::outcome::{refused, shell_word, with_fix, with_next, Outcome, FIX};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::family::{create, CreateRequest};
 use layerfs_workspace::route::send::{mount, MountRequest};
@@ -40,6 +40,7 @@ pub(crate) const CALL: Call = call(
         opt("machine", Name),
         opt("image", Image),
         opt("mount", Name),
+        opt("writeback", Bool),
         PROGRESS,
     ],
     "start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it",
@@ -58,11 +59,20 @@ pub(crate) const CALL: Call = call(
 /// mount that is refused keeps the Sandbox and answers the mount's refusal
 /// with `sandbox` and a `fix` naming `layerfs workspace mount`: the
 /// mount's own (an `Exists` names `--name`), else one that mounts again,
-/// forking a Branch that is not there first. Progress events are
+/// forking a Branch that is not there first. `writeback` mounts it with
+/// the kernel's writeback cache; without `mount` it is refused
+/// `InvalidInput` before anything starts. Progress events are
 /// the image copy's phases, then `start` and, with `mount`, `mount`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let text = |name: &str| args.get_text(name).map(str::to_owned);
     let branch = text("mount");
+    let writeback = args.get_bool("writeback");
+    if writeback && branch.is_none() {
+        return Err(refused(
+            "InvalidInput",
+            "--writeback applies to the Workspace --mount mounts: name a Branch with --mount",
+        ));
+    }
     let request = CreateRequest {
         project: text("project").unwrap_or_default(),
         name: text("name").unwrap_or_default(),
@@ -92,11 +102,13 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
             sandbox: request.name.clone(),
             branch: Some(branch.clone()),
             name: None,
+            writeback,
         };
         let mounted = mount(home, events, &asked).map_err(|refusal| {
             let sandbox = &request.name;
             let word = shell_word(&branch);
-            let again = format!("layerfs workspace mount {sandbox} {word}");
+            let flag = if writeback { " --writeback" } else { "" };
+            let again = format!("layerfs workspace mount {sandbox} {word}{flag}");
             // the mount's own fix stays (an `Exists` names `--name`); a
             // Branch that is not there is forked first, and only then: a
             // missing Sandbox or path is not mended by a fork

@@ -321,7 +321,8 @@ waiting for a callback needed for progress. Do not add workers to disguise that
 dependency cycle or a global lock. Lifecycle/release/demand work stays runnable.
 
 No optimization removes permissions, changes stable identity, loses alias/page/
-attribute coherence or allows writes to bypass capture. Keep kernel writeback off.
+attribute coherence or allows writes to bypass capture. Keep kernel writeback off
+on default mounts; it is a per-mount opt-in whose Commit drains first.
 Mapped-write requests are a distinct supported-kernel route, not proof that
 mount-wide writeback was enabled. Reply-send attempts are not kernel delivery
 receipts; preserve locally published state after lost replies.

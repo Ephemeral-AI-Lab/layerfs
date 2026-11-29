@@ -11,6 +11,7 @@ mod losing_chunk_bases;
 mod metadata;
 mod program_pages;
 mod rebased_fraction;
+mod region_pool;
 mod sparse_edges;
 #[path = "../support/mod.rs"]
 mod support;

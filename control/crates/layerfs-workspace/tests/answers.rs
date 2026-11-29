@@ -5,7 +5,7 @@
 //! null (RF re-check N-B for status).
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_workspace::answers;
-use layerfs_workspace::route::send::Mounted;
+use layerfs_workspace::route::send::{unmount_fix, Mounted};
 
 const LAYER: &str = "02aa";
 const COMMIT: &str = "01bb";
@@ -124,6 +124,27 @@ fn a_status_names_the_head_commit_else_the_fork_layer() {
     assert_eq!(unread.get("branch_head"), Some(&SdkValue::Null));
 }
 
+/// A status's long form says whether the Workspace was mounted with the
+/// kernel's writeback cache, false when the daemon's answer does not say,
+/// and a refused drain's message, else null.
+#[test]
+fn a_status_says_whether_the_workspace_has_the_writeback_cache() {
+    let plain = status(SdkValue::Null, SdkValue::Null, SdkValue::Bool(false));
+    assert_eq!(plain.get("writeback"), Some(&SdkValue::Bool(false)));
+    assert_eq!(plain.get("drain"), Some(&SdkValue::Null));
+    let cached = answers::status(
+        &SdkValue::map([
+            ("baseLayer", SdkValue::text(LAYER)),
+            ("activity", SdkValue::text("Idle")),
+            ("writeback", SdkValue::Bool(true)),
+            ("drain", SdkValue::text("/db.sqlite was renamed")),
+        ]),
+        "box:agent",
+    );
+    assert_eq!(cached.get("writeback"), Some(&SdkValue::Bool(true)));
+    assert_eq!(cached.get_text("drain"), Some("/db.sqlite was renamed"));
+}
+
 /// `workspace commit --expected` compares with the head `branch get`
 /// answers (RC-A F2): the listed Branch's `commit`, which is the Layer it
 /// was forked at while it has no Commit of its own, and only for the
@@ -197,4 +218,95 @@ fn a_dirty_refusal_counts_only_a_cut_list_and_lists_as_status_does() {
     // a read that hit its bound is cut too
     let next = dirty(vec![change("/a.txt", "file")], true);
     assert_eq!(next.get_int("changes_count"), Some(1));
+}
+
+/// A refused writeback attach whose bind the daemon kept (`released:
+/// false`) names the Workspace and a fix that ends it; one it released is
+/// answered as it came.
+#[test]
+fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    use layerfs_workspace::machine::serve::still_bound;
+    let bound = layerfs_sandbox::BoundWorkspace {
+        token: layerfs_protocol::daemon::WorkspaceToken {
+            workspace: layerfs_history::WorkspaceId::from_authority([0xab; 32]).unwrap(),
+            namespace: 4,
+        },
+        binding: {
+            use layerfs_history::*;
+            let root = layerfs_content::ObjectId::for_bytes(b"root");
+            BranchSnapshot {
+                branch: BranchRecord {
+                    forked_from: None,
+                    id: BranchId::from_authority([1; 16]),
+                    stack: LayerStackId::from_authority([2; 16]),
+                    name: HistoryName::new("agent").unwrap(),
+                    base_layer: LayerId::from_bytes([0x32; 33]).unwrap(),
+                    head_commit: None,
+                },
+                head_root: Some(root),
+                base_root: root,
+                effective_root: root,
+                scope: layerfs_content::ObjectId::for_bytes(b"scope"),
+                profile: layerfs_content::filesystem::profile_id(),
+            }
+        },
+    };
+    let refused = |released: bool| SdkRefusal {
+        code: "Unsupported".to_owned(),
+        message: "the NFS route serves no writeback cache".to_owned(),
+        detail: SdkValue::map([
+            ("phase", SdkValue::text("attach:writeback")),
+            ("released", SdkValue::Bool(released)),
+        ]),
+    };
+    let released = still_bound(refused(true), "box", &bound);
+    assert_eq!(released, refused(true));
+    let kept = still_bound(refused(false), "box", &bound);
+    assert_eq!(kept.code, "Unsupported");
+    let id = "ab".repeat(32);
+    assert!(
+        kept.message
+            .contains(&format!("Workspace {id} stays bound in Sandbox box")),
+        "{kept:?}"
+    );
+    let next = kept.detail.get("next").expect("next");
+    assert_eq!(next.get_text("workspace"), Some(id.as_str()));
+    assert_eq!(
+        kept.detail.get_text("fix"),
+        Some("layerfs sandbox remove box --force")
+    );
+}
+
+/// A refused unmount's `fix`: an unreported write-out failure names the
+/// Commit that reports it and the discard that drops it; uncommitted changes
+/// name the Commit; another refusal has none.
+#[test]
+fn an_unreported_write_out_refusal_names_commit_and_discard() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    let refused = |code: &str, phase: &str| SdkRefusal {
+        code: code.to_owned(),
+        message: "refused".to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text(phase))]),
+    };
+    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w");
+    assert_eq!(
+        unreported.detail.get_text("fix"),
+        Some(
+            "layerfs workspace commit sb:w # reports it once; then unmount. \
+             To drop it instead: layerfs workspace unmount sb:w --discard"
+        )
+    );
+    assert_eq!(unreported.code, "Failed");
+    assert_eq!(
+        unreported.detail.get_text("phase"),
+        Some("unmount:writeback")
+    );
+    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w");
+    assert_eq!(
+        dirty.detail.get_text("fix"),
+        Some("layerfs workspace commit sb:w")
+    );
+    let drain = refused("Failed", "unmount:drain");
+    assert_eq!(unmount_fix(drain.clone(), "sb:w"), drain);
 }

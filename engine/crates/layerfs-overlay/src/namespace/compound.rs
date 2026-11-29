@@ -235,6 +235,25 @@ impl Overlay {
                 .map(|(_, layer)| layer)
                 .ok_or(OverlayError::Invalid("compound payload owner"))
         };
+        // The files whose recorded names a binding change may move: those
+        // this job changed (an unlink or a rename over one changes its link
+        // count) or binds. None without a mount that records names.
+        let holders: Vec<u64> =
+            if self.open.borrow().naming.rows.is_empty() {
+                Vec::new()
+            } else {
+                changes
+                    .inodes
+                    .iter()
+                    .map(|inode| inode.serial)
+                    .chain(changes.directory_entries.iter().filter_map(
+                        |change| match change.binding {
+                            Binding::Bound { serial, .. } => Some(serial),
+                            Binding::Removed { .. } => None,
+                        },
+                    ))
+                    .collect()
+            };
         let mut directory_entries = 0_i64;
         for (change, (parent, target)) in changes.directory_entries.iter().zip(keys) {
             let inherited = match change.binding {
@@ -243,6 +262,16 @@ impl Overlay {
             // Computed once: it decides the row and is the value the row records.
             let (added, lower) =
                 self.name_inheritance(&state, *parent, &change.name, inherited, seen)?;
+            // A writeback mount's recorded file names follow the binding.
+            self.rebind_kernel_name(
+                *parent as u64,
+                &change.name,
+                match change.binding {
+                    Binding::Bound { serial, .. } => Some(serial),
+                    Binding::Removed { .. } => None,
+                },
+                &holders,
+            );
             if target.is_some() || lower {
                 self.bind_name(&state, *parent, &change.name, *target, lower)?;
                 directory_entries += i64::from(added);

@@ -35,17 +35,18 @@ impl KernelSession {
                 },
             })
         };
-        let filesystem = match KernelFilesystem::new(queue.clone(), services, identity) {
-            Ok(filesystem) => filesystem,
-            Err(error) => {
-                return Err(unmounted(
-                    AttachPhase::Filesystem,
-                    io::Error::other(error),
-                    false,
-                    &queue,
-                ))
-            }
-        };
+        let filesystem =
+            match KernelFilesystem::new(queue.clone(), services, identity, config.writeback) {
+                Ok(filesystem) => filesystem,
+                Err(error) => {
+                    return Err(unmounted(
+                        AttachPhase::Filesystem,
+                        io::Error::other(error),
+                        false,
+                        &queue,
+                    ))
+                }
+            };
         if let Err(cause) = mount::create_directory(&config.directory) {
             return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
         }
@@ -63,6 +64,7 @@ impl KernelSession {
         }
         let negotiated = filesystem.negotiation();
         let deferred = filesystem.deferred();
+        let writeouts = filesystem.writeouts();
         let mut session = Self {
             mount: queue.identity(),
             directory: config.directory.clone(),
@@ -82,6 +84,7 @@ impl KernelSession {
             detached: Arc::default(),
             drain_wait: config.drain_wait,
             invalidator: None,
+            writeouts,
         };
         let mut options = Config::default();
         // The command identity differs from the mount owner; kernel permission

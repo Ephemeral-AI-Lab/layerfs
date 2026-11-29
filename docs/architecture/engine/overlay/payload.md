@@ -95,6 +95,7 @@ file bytes [file_offset, file_offset+length) of this layer
 | A regular file this Workspace creates is followed while every byte it gains is an append at its end; the BLAKE3 state (about 2 KiB) is kept in open state | [`digest.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/digest.rs) |
 | A write elsewhere, a cell change, a size that differs from the followed length, a second link or a removal ends the following for good | same |
 | When the last descriptor closes, `fs_digest` gets `(inode, sequence, length, digest)`; a metadata-only change at the same size moves the pin; any other row write leaves it stale | same, [`file.rs`](../../../../engine/crates/layerfs-overlay/src/custody/file.rs) |
+| Deleting an inode row deletes the digest when no row of that inode keeps its content sequence | [`inode.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/inode.rs) `drop_inode`, [`kept_rows.rs`](../../../../engine/crates/layerfs-overlay/tests/payload/kept_rows.rs) |
 | `captured_digests` returns a digest only for a captured row it still describes and a file with no open descriptor; at most `PAGE_ROWS` serials per call | [`digest.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/digest.rs) |
 
 ## Streams

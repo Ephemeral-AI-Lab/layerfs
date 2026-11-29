@@ -38,7 +38,8 @@ Each mounted Workspace's own disposable SQLite file of changed names, inodes, by
 ```
 
 A caller thread locks one Workspace's `State`, runs one typed job on its
-`Overlay`, unlocks, and then drains ready maintenance one step per hold.
+`Overlay`, unlocks, and hands any ready maintenance to the roster's
+`layerfs-reclaim` thread, which runs it one step per hold.
 Workspaces share no connection, file, pager or lock.
 
 ## What it does
@@ -51,7 +52,7 @@ Workspaces share no connection, file, pager or lock.
                     -> <n>.sqlite; Backing(dev, ino, nlink 1); slot Live
  each call          OwnerClient::call(route, class, readiness, job):
                     lock State -> wait behind frontier -> job -> unlock
-                    -> drop disposals -> maintain() while pending
+                    -> drop disposals -> hand pending maintenance on
  terminal unmount   retire(n): Backing.terminal(); checked close
                     -> Backing.closed(); last Arc dropped -> unlink
  daemon stop        stop(): close every Live connection, terminal=false
@@ -67,7 +68,8 @@ Workspaces share no connection, file, pager or lock.
 | A job | `call` / `call_observed`: the closure "performs at most one transaction and does no provider I/O"; a stale route or stopped Workspace is `Unattempted` with the original input kept | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | Frontier | A waiting Capture makes later mutations wait; a waiting known install makes later base-source acquisitions wait. Waits are on the `Condvar`, before any effect, so traffic cannot extend what the waiter awaits | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) `behind_frontier`, [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | Reply attempt | `reply_attempted` holds the lock briefly, with no SQL, to settle one reply ticket | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
-| Deferred job | `call_deferred` leaves the maintenance it readies queued; Commit's releases use it, and the daemon drains it after the Commit's answer, on a thread of its own. A terminal unmount's maintenance hold stops that drain and every other one ([`hold.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/hold.rs)) | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) `reclaim_after_commit` |
+| Deferred job | `call_deferred` leaves the maintenance it readies queued, off the reclaim thread; Commit's releases use it, and the daemon hands it over after the Commit's answer. A terminal unmount's maintenance hold stops every step ([`hold.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/hold.rs)) | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) `reclaim_after_commit` |
+| Reclamation | No call drains the queue. One `layerfs-reclaim` thread per roster runs one step per hold, yields to waiting callers and sleeps while idle; a mutation helps only past 8 MiB of unmatched writes ([Lifetimes](lifetimes.md#maintenance)) | [`reclaim/`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim) |
 | Panic | A panic in a job is caught; the connection and payload are kept in `WorkspacePanicked` and every later call is refused | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) `retain_panic` |
 | Counters | Per service class: jobs, lock wait, hold time, SQL, allocation and payload work; maintenance steps counted apart | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) `record` |
 
@@ -78,7 +80,7 @@ Workspaces share no connection, file, pager or lock.
 | `fs_inode` | One row per changed inode per generation: kind, mode, mtime, nlink, size, `inherited_cutoff`, `born`, `entries`, `subdirs`, shrink `epoch`/`height`, `referenced`, content `sequence` | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |
 | `fs_entry` | One row per changed name per generation; `inode` NULL is a whiteout; `inherited` says the lower view binds the name | same |
 | `fs_data`, `fs_truncate`, `fs_data_ref`, `fs_digest` | Changed bytes, shrink staircase, reference pieces and append digests: see [Payload](payload.md) | same |
-| `fs_predecessor` | The file a rename put this one in place of: an advisory delta base, never a fact about bytes | [`predecessor.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/predecessor.rs) |
+| `fs_predecessor` | The file a rename put this one in place of: an advisory delta base, never a fact about bytes. Kept only for a file with an inode row and deleted with its last one (`drop_inode`), as `fs_digest` rows are with theirs | [`predecessor.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/predecessor.rs) |
 | `cleanup_task` | Queued reclamation: see [Lifetimes](lifetimes.md) | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |
 | `commit_record` | Indexed operation records, value at most 65 536 bytes | same |
 
@@ -169,7 +171,7 @@ release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
 | The lock is held for one short job, never across Store I/O, a whole Exec or a whole Commit | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) `call` |
 | No sync and no space reserved ahead of use: `synchronous=OFF`, `close_database` performs no sync, `reserved_tail_bytes` and `cleanup_headroom_bytes` are 0 | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs), [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs), [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs) |
 | One attempt: `busy_timeout=0`, no replay; an unknown outcome quarantines the engine for good | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
-| A published mutation stays published: a later maintenance failure is retained, not returned to that job | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) `maintain` |
+| A published mutation stays published: a later maintenance failure is retained, not returned to that job | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs) |
 | Mount copies only the template; it scans and copies no tree | [`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs) `copy_template` |
 | The file is unlinked only after both the terminal mark and a checked close, and only if its device, inode and link count still match | [`backing.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs) `Drop` |
 
@@ -180,9 +182,9 @@ release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
 | Job windows (bound one job, not a file or Workspace) | `WRITE_WINDOW` 256 KiB, `READ_WINDOW` 128 KiB, `PAGE_ROWS` 1,024, `RECORD_ROWS` 64, `OPERATION_RECORD_BYTES` 65 536 | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | Open state | Grows with open files, lookups, readers and kernel references; no cap (the one resident exception) | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
 | Admitted Workspaces | `OwnerConfig.namespaces` (daemon: `DaemonLimits.namespaces`; library default 16); one more is `AdmissionFull` | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
-| Full device | Job rolled back, then `OverlayError::NoSpace` | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs), [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs) |
+| Full device | Job rolled back, then `OverlayError::NoSpace`. Near full, a mutation first runs queued reclamation ([Lifetimes](lifetimes.md#maintenance)) | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs), [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs) |
 | Unknown outcome | `Uncertain`; later jobs `Quarantined` | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
-| Maintenance failure | Kept as the Workspace's `maintenance_error`; the daemon then refuses new Mounts (`mount:debt`) | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| Maintenance failure | Kept as the Workspace's `maintenance_error`; the daemon then refuses new Mounts (`mount:debt`) | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | Close or unlink fails | `CloseFailure` keeps the connection; `OwnerError::Deletion` keeps the file handle and marks the slot `Failed` | [`error.rs`](../../../../engine/crates/layerfs-overlay/src/contract/error.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | Platform and SQLite | Linux or macOS, else `UnsupportedPlatform`; SQLite 3.51.0 or 3.53.2 | [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs), [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
 

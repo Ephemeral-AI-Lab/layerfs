@@ -16,6 +16,7 @@ pub fn workspace(control: &mut Control) -> InternalWorkspaceApi<'_> {
     InternalWorkspaceApi(WorkspaceApi {
         control,
         place: MountPlace::default(),
+        writeback: false,
     })
 }
 impl<'a> Deref for InternalWorkspaceApi<'a> {
@@ -36,6 +37,13 @@ impl InternalWorkspaceApi<'_> {
     #[must_use]
     pub fn placed(mut self, place: MountPlace) -> Self {
         self.0.place = place;
+        self
+    }
+    /// Mounts through this channel ask for the kernel's writeback cache
+    /// when `writeback` ([`WorkspaceApi::with_writeback`]).
+    #[must_use]
+    pub fn with_writeback(mut self, writeback: bool) -> Self {
+        self.0.writeback = writeback;
         self
     }
     /// Original logical bind for component proofs; kernel mount still uses both steps.

@@ -98,6 +98,10 @@ impl<R: Ord + Copy, V: Copy> OwnerTable<R, V> {
     pub fn len(&self) -> usize {
         self.owners.rows.len()
     }
+    /// Every held value with its request, in owner order.
+    pub fn values(&self) -> impl Iterator<Item = &(V, R)> {
+        self.owners.rows.values()
+    }
     pub fn commit(&mut self) {
         self.owners.commit();
         self.requests.commit();

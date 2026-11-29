@@ -8,6 +8,12 @@ impl Overlay {
     /// The caller supplies the authenticated bound root serial. Its implicit
     /// connection reference is separate from explicit kernel lookup counts.
     pub fn create_kernel_mount(&self, root: u64) -> OverlayResult<KernelMount> {
+        self.create_kernel_mount_named(root, false)
+    }
+    /// [`Self::create_kernel_mount`]; with `names` (a writeback mount) the
+    /// mount also records the kernel's names of the regular files it
+    /// references (`names.rs`).
+    pub fn create_kernel_mount_named(&self, root: u64, names: bool) -> OverlayResult<KernelMount> {
         if root == 0 {
             return Err(OverlayError::Invalid("zero kernel root"));
         }
@@ -27,6 +33,9 @@ impl Overlay {
                 root,
             };
             self.open.borrow_mut().mount = Some((mount, false));
+            if names {
+                self.open.borrow_mut().naming.put((), owner);
+            }
             self.insert_kernel_lookup(mount, root, true, 0)?;
             self.set_kernel_parent(mount, root, root, &[])?;
             Ok(mount)
@@ -55,7 +64,11 @@ impl Overlay {
         };
         for key in references {
             self.open.borrow_mut().kernel.remove(key);
+            self.forget_kernel_names(key.1);
             self.file_ref(integer(key.1)?, ReferenceKind::Lookup, false)?;
+        }
+        if self.open.borrow().naming.rows.get(&()) == Some(&revoked.owner) {
+            self.open.borrow_mut().naming.remove(());
         }
         for key in parents {
             self.open.borrow_mut().parents.remove(key);
@@ -192,6 +205,7 @@ impl Overlay {
             return Err(OverlayError::Stale);
         }
         self.open.borrow_mut().kernel.remove(key);
+        self.forget_kernel_names(serial);
         self.file_ref(integer(serial)?, ReferenceKind::Lookup, false)
     }
     /// FORGET's fence in one statement: the Workspace row, closed or not,

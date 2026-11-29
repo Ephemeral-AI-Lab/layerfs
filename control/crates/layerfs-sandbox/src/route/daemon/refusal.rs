@@ -51,6 +51,19 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
                 ),
             })
         }
+        // The daemon's SDK refusal of the two control requests it may
+        // refuse so (a writeback attach it cannot serve is `Unsupported`, a
+        // Drain it could not finish): the refusal as it came. Any other
+        // request's SdkRefused answer keeps the mapping below.
+        OperationCause::Unexpected(layerfs_protocol::daemon::Reply::SdkRefused(refused))
+            if matches!(
+                failure.request,
+                layerfs_protocol::daemon::Request::AttachWith { .. }
+                    | layerfs_protocol::daemon::Request::Drain(_)
+            ) =>
+        {
+            Some(refused.clone())
+        }
         // The daemon answered something this build cannot read: a daemon of
         // another build whose record differs. It is never shown raw.
         OperationCause::Exchange(exchange)
@@ -148,7 +161,7 @@ fn unreadable(request: &layerfs_protocol::daemon::Request) -> SdkRefusal {
     use layerfs_protocol::daemon::Request;
     let read = matches!(
         request,
-        Request::Status(_) | Request::Hello(_) | Request::Sdk(_)
+        Request::Status(_) | Request::Drain(_) | Request::Hello(_) | Request::Sdk(_)
     );
     let said = "the Sandbox's daemon answered in a form this LayerFS build cannot read: it runs another build, which `layerfs home doctor` names";
     let refusal = match read {

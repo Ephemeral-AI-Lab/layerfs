@@ -18,10 +18,11 @@ once on its connection's worker thread; a refusal is
 | `Request` | Daemon action | Source |
 | --- | --- | --- |
 | `Mount`, `MountNamed` | Bind: overlay file, Store reader, registry entry. `MountNamed` finds the Branch by project and Branch name on the new Workspace's own reader; a miss withdraws the admission | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
-| `Attach` | Kernel mount over FUSE or NFS | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| `Commit` | Capture, construct, merge or publish, install ([Commit](../commit/README.md)); after the answer, the released reader is reclaimed on the same thread | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| `Attach`, `AttachNamed`, `AttachWith` | Kernel mount over FUSE or NFS; `AttachNamed`, and `AttachWith` when it carries a name, use the Workspace's name as the mount home folder. `AttachWith { writeback: true }` negotiates the FUSE writeback cache; the NFS route, a daemon without FUSE serving and a kernel that does not offer it refuse `SdkRefused` `Unsupported` (detail `phase: attach:writeback`, `released`), after an unmount released the bind, since the caller sends none: with discard when no kernel connection or export ever served the binding (its overlay holds only its bind's marker-frontier whiteouts), so `released: false` then means only a failed close; without discard for one served before, kept with `released: false` when it has changes. Only a binding a plain Attach could still admit is released; any other (attached, busy or in custody) is refused as a second Attach is, with no effect | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs) |
+| `Drain` | A writeback Workspace: write out the kernel's dirty pages of every file open for writing, each opened by a name the kernel gave it ([FUSE](../kernel-routes/fuse.md#writeback-mounts)), answered `Drained(token)`; a refusal is at `drain`: `Busy` for a file it cannot reach, `Failed` for a failed `fsync` ([FUSE](../kernel-routes/fuse.md#writeback-mounts)). Nothing for any other bound Workspace. The control route sends it before `Status`; the reserved recovery slot serves it as it serves `Status` and `Unmount`. It lasts as long as the kernel's write-out of the dirty bytes | [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs) |
+| `Commit` | A writeback Workspace drains first ([Commit](../commit/README.md)); capture, construct, merge or publish, install; after the answer, what the released reader left is handed to the [reclaim thread](../overlay/lifetimes.md#maintenance) | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | `Status`, `Locate`, `Cleanup` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs), [`cleanup.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/cleanup.rs) |
-| `Unmount` | Dirty check, then terminal teardown | [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
+| `Unmount` | Without `discard`, on a writeback mount: a Commit published and not installed (`LocalFailure` with its publication) gets its one resolution first, after a drain (a refusal is at `unmount:drain`: `Busy` for a file it cannot reach, `Failed` for a failed `fsync`; nothing is unmounted), then the drain and the dirty check (rows left after the resolution report `Dirty`), then, for a clean view, the write-out record: a refused write-out no Commit has reported refuses `Failed` at `unmount:writeback`, nothing unmounted and the record kept for that Commit ([FUSE](../kernel-routes/fuse.md#writeback-mounts)). With `discard` no resolution runs; on a writeback mount a known publication not installed is admitted (the Workspace ends and the publication stays in the Branch), while a default mount refuses any retained custody as before (`ForceUnmount` relinquishes it). Then terminal teardown | [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
 | `ForceUnmount` | One abort, then the same teardown | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
 | `Fork`, `History`, `Branches` | Refused `Invalid`: Store calls run in the caller's process | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 
@@ -109,9 +110,11 @@ differs. `Exported`, `ExportLeaving` and `ExportKept` mirror `Ready`,
 Unmount { token, discard }
   Retained(Detach) of a force refused EBUSY ------> detach retry (below)
   discard false and dirty? -----------------------> reply Dirty (no effect)
-  admit: Idle; Ready -> Leaving(Probing)          activity Closing
+  discard false, writeback, record unreported? ---> refused Failed (no effect)
+  admit: Idle (writeback discard: or a published,
+     not installed Commit); Ready -> Leaving(Probing)  activity Closing
   session.detach()
-     Busy ------> Ready again, Idle --------------> refused Busy (reversible)
+     Busy ------> Ready again, prior activity ----> refused Busy (reversible)
      error -----> Retained(Detach)
      Detached
   Draining; session.drain()
@@ -126,7 +129,7 @@ Unmount { token, discard }
 
 | Rule | Source |
 | --- | --- |
-| No daemon-side request count refuses admission: the kernel's reversible `Busy` is the fence, because every caller, descriptor, working directory and mapping holds a mount reference | [`kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs) |
+| No daemon-side request count refuses admission: the kernel's reversible `Busy` is the fence, because every caller, descriptor, working directory and mapping holds a mount reference. The entry returns with the activity it had, so a discard refused while a descriptor is held keeps a published Commit's custody (`LocalFailure`) | [`kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs) |
 | Only a known detach is terminal; after it every stop keeps the exact owner | same |
 | A connection that outlived its mount (another mount namespace holds a copy) is ended by the same one abort write a forced unmount makes | same |
 | A forced teardown kept at `Detach` with `abort: Written` and `detach: Busy` (`Kept::retryable`) is asked for its detach again, before the dirty check (that force already dropped the changes): a fresh local drain and one plain detach, never a second abort. Refused again, the same custody stays with this attempt's facts; detached, it goes through Revoke and Close and replies `Unmounted` (#538) | [`detach_retry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/detach_retry.rs), [`dispatcher.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/dispatcher.rs) |
@@ -153,7 +156,8 @@ with the Workspace. No-op rows (an unbound local inode, a base directory
 with an unchanged mode) neither refuse nor truncate. A failed Commit's
 capture still folding back (`consolidating`) is a change: it refuses and sets
 `truncated`, since its paths are not in the active windows. The whole Unmount
-runs under a maintenance hold, and a refused one drains the queue after it
+runs under a maintenance hold, and a refused one hands the queue back to the
+reclaim thread as the hold ends
 (#679, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs)).
 Force skips it. Source:
 [`dirty.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs).

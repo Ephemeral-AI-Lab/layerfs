@@ -2777,7 +2777,7 @@
       "sandbox.create"
      ],
      "help": "start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it",
-     "cli": "layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B]",
+     "cli": "layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B] [--writeback]",
      "positionals": [
       {
        "name": "project",
@@ -2803,6 +2803,11 @@
        "name": "mount",
        "kind": "Name",
        "help": "also mount this Branch; the Workspace gets the default name, the Branch's name made valid, and the answer is its handle and path"
+      },
+      {
+       "name": "writeback",
+       "kind": "Bool",
+       "help": "mount the `--mount` Workspace with the kernel's writeback cache, as `workspace mount --writeback`; without `--mount` refused `InvalidInput`"
       }
      ],
      "stdin": null,
@@ -3789,7 +3794,7 @@
       "workspace.mount"
      ],
      "help": "mount a Branch in a Sandbox",
-     "cli": "layerfs workspace mount <sandbox> <branch> [--name N]",
+     "cli": "layerfs workspace mount <sandbox> <branch> [--name N] [--writeback]",
      "positionals": [
       {
        "name": "sandbox",
@@ -3805,6 +3810,11 @@
        "name": "name",
        "kind": "Name",
        "help": "the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-`"
+      },
+      {
+       "name": "writeback",
+       "kind": "Bool",
+       "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox serves Workspaces over NFS or the kernel does not offer it"
       }
      ],
      "stdin": null,
@@ -3836,7 +3846,8 @@
       "short": [
        "{\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\"}",
        "Branch Feature/Login: {\"workspace\":\"tests:feature-login\",\"path\":\"/workspaces/2\"}",
-       "--name second: {\"workspace\":\"tests:second\",\"path\":\"/workspaces/3\"}"
+       "--name second: {\"workspace\":\"tests:second\",\"path\":\"/workspaces/3\"}",
+       "--writeback: {\"workspace\":\"tests:agent\",\"path\":\"/workspaces/4\"}"
       ],
       "long": "{\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\",\"outcome\":\"mounted\",\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"root\":\"c41d77e2\",\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\",\"namespace\":1}"
      },
@@ -4309,7 +4320,9 @@
       "branch_head",
       "activity",
       "overlay",
-      "pending_merge"
+      "pending_merge",
+      "writeback",
+      "drain"
      ],
      "item": null,
      "examples": {
@@ -4321,7 +4334,7 @@
        "the bound was hit: {\"changes\":[{\"path\":\"/node_modules\",\"change\":\"added\",\"type\":\"dir\"}],\"changes_count\":256,\"partial\":true}",
        "a Commit is running: {\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\"}],\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}"
       ],
-      "long": "{\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"changes_count\":null,\"partial\":false,\"branch_moved\":false,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"branch_head\":\"5c77a1d0\",\"activity\":\"idle\",\"overlay\":{\"inode_count\":3,\"entry_count\":4},\"pending_merge\":false}"
+      "long": "{\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"changes_count\":null,\"partial\":false,\"branch_moved\":false,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"branch_head\":\"5c77a1d0\",\"activity\":\"idle\",\"overlay\":{\"inode_count\":3,\"entry_count\":4},\"pending_merge\":false,\"writeback\":false,\"drain\":null}"
      },
      "dropped": [
       {

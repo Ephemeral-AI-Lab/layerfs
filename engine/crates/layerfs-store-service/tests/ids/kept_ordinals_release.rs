@@ -177,6 +177,7 @@ fn a_definite_commit_failure_returns_the_kept_ordinals() {
             force: false,
             message: Some("only over the bound head".to_owned()),
             expected: Some(bound),
+            writeback: false,
         });
         let answer = verdict(&failed);
         assert!(

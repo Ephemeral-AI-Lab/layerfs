@@ -103,9 +103,9 @@ $ layerfs workspace list
 Mount a Branch in a Sandbox.
 
 ```text
-CLI     layerfs workspace mount <sandbox> <branch> [--name N]
-Node    await layerfs.workspace.mount(sandbox, branch, { name })
-Python  layerfs.workspace.mount(sandbox, branch, *, name=None)
+CLI     layerfs workspace mount <sandbox> <branch> [--name N] [--writeback]
+Node    await layerfs.workspace.mount(sandbox, branch, { name, writeback })
+Python  layerfs.workspace.mount(sandbox, branch, *, name=None, writeback=None)
 ```
 
 | Argument | Kind | Rule |
@@ -113,6 +113,7 @@ Python  layerfs.workspace.mount(sandbox, branch, *, name=None)
 | `sandbox` | name | a Sandbox name |
 | `branch` | name | a Branch other than `main` |
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
+| `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
 
 | Answer | Keys |
 | --- | --- |
@@ -142,12 +143,42 @@ Sandbox's folder
 After an uncertain mount, `workspace list` or `sandbox get` shows what is
 mounted.
 
+`--writeback` (opt-in, default off) mounts the Workspace with the kernel's
+FUSE writeback cache: a `write()` returns once the kernel's page cache holds
+it, and the kernel writes it out to the Workspace later. `close`, `fsync`,
+a Commit, `workspace status` and a normal unmount write it out first; a
+discard unmount drops what is not yet written out. A write the Workspace
+refused at write-out is reported at the writer's `close` or `fsync` and
+refuses the next Commit `Failed`. When a Commit, status or normal unmount
+meets a failed write-out while writing out, it fails closed: nothing is
+published or unmounted, and once the failing write-outs are over the next
+Commit proceeds (a file still being written out when one Commit refused can
+refuse one more; [FUSE](../../engine/kernel-routes/fuse.md#writeback-mounts)).
+While such a failure has not refused a Commit, a normal unmount refuses
+`Failed` and leaves the Workspace mounted: `workspace commit` reports it
+once and publishes nothing, after which the unmount can follow.
+`unmount --discard` and `--force` do not write out and still end the
+Workspace. A merged Commit that changes a file the
+kernel still references is refused `Busy`. The worker frame carries
+`writeback` only when true; the daemon client then sends
+`Request::AttachWith { token, writeback: true }` instead of
+`Request::Attach`. Later calls read `writeback` from the daemon's Ready or
+Status receipt (`selected` bit `1 << 16`); the Workspace's record does not
+store it. The daemon refuses it `Unsupported` where it serves Workspaces
+over NFS (macOS `macos-host`) or the kernel does not offer the capability,
+with no fallback, and releases the bind first; a bind it cannot release
+(the Workspace has changes) is `released: false`, and the refusal then names
+the Workspace (`next.workspace`) and a `fix` that ends it with a forced
+`sandbox remove`, since no Workspace handle names an unmounted, unrecorded
+Workspace.
+
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
 | `InvalidInput` | the Branch is `main`, or its default name is empty or reserved | `fix`: `layerfs branch fork <project> <name> main` for `main` |
 | `Capacity` | the Sandbox already holds 16 Workspaces | |
 | `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
+| `Unsupported` | `--writeback` where the daemon cannot serve it (NFS route, or the kernel does not offer the writeback cache) | mount without `--writeback` |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 
 Run on macOS (`macos-host`) with a debug build:
@@ -394,6 +425,7 @@ a forced attempt. A Workspace the daemon no longer knows answers `ok`
 | --- | --- |
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit` |
 | `Busy` | without `--force`, commands run (`running`, the exec ids); another unmount is in progress; a process holds the mount |
+| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost; or with `--force` a command's cancel was not confirmed (`running`). Call `unmount` again: a recorded outcome is answered as it was |
 
 ```console
@@ -419,7 +451,7 @@ Python  layerfs.workspace.status(workspace, *, path=None)
 | Answer | Keys |
 | --- | --- |
 | short | `changes`; when set: `changes_count`, `partial`, `branch_moved`, `state`, `op`, `reason`, `fix` |
-| long | `changes, changes_count, partial, branch_moved, state, op, reason, fix, branch, commit, base_layer, branch_head, activity, overlay, pending_merge` |
+| long | `changes, changes_count, partial, branch_moved, state, op, reason, fix, branch, commit, base_layer, branch_head, activity, overlay, pending_merge, writeback, drain` |
 | `changes[]` short | `path`, `change`; when set: `type` |
 | `changes[]` long | `path, change, type` |
 | `overlay[]` short | `{}` |
@@ -437,8 +469,17 @@ when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
 `close`) and `broken` with a `fix` after a failure, from the daemon's
 `activity`. The long form adds `branch`, `commit`, `base_layer`,
-`branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`) and
-`pending_merge`. `--path` narrows the answer to one folder within the same
+`branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`),
+`pending_merge` and `writeback` (whether the mount's negotiated kernel
+profile has the writeback cache). For a writeback Workspace the call first
+sends the daemon `Request::Drain`, which writes out the kernel's cached
+writes, so `changes` is what a Commit would take; whether the Workspace is
+one is read from the Ready receipt (`selected` bit `1 << 16`) the Sandbox
+state holds. A Drain the daemon refuses (phase `drain`: `Busy` for an open
+file renamed or removed, `Failed` for a failed write-out) does not fail the
+status: the Status is still read,
+and the long form's `drain` carries the refusal's message (null otherwise)
+([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer to one folder within the same
 read. It changes nothing, is answered while a `sandbox create` or `remove`
 holds the Sandbox, and is the read after an uncertain `exec` or `commit`.
 

@@ -141,6 +141,12 @@ impl SandboxState {
         self.mounted(path, |mount| mount.workspace.bound.token)
     }
 
+    /// The Workspace mounted at `path`: its binding and Ready receipt.
+    pub fn workspace(&self, path: &str) -> Result<MountedWorkspace, SdkRefusal> {
+        crate::record::unmount_guard::check(self, path)?;
+        self.mounted(path, |mount| mount.workspace.clone())
+    }
+
     /// The kernel directory of the Workspace mounted at `path`.
     pub fn directory(&self, path: &str) -> Result<String, SdkRefusal> {
         crate::record::unmount_guard::check(self, path)?;

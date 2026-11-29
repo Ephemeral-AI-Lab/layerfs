@@ -28,19 +28,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Paths one report names.
 const PATHS: usize = 256;
 /// Base directories one path walk may list.
-pub(super) const WALK: usize = 4096;
+pub(crate) const WALK: usize = 4096;
 /// Deepest local path resolved.
-const DEPTH: usize = 256;
+pub(crate) const DEPTH: usize = 256;
 
 /// Paths of serials: local bindings first, then the local base.
-pub(super) struct Names {
-    pub(super) root: u64,
-    pub(super) local: BTreeMap<u64, (u64, String)>,
-    pub(super) base: BTreeMap<u64, String>,
+pub(crate) struct Names {
+    pub(crate) root: u64,
+    pub(crate) local: BTreeMap<u64, (u64, String)>,
+    pub(crate) base: BTreeMap<u64, String>,
 }
 
 impl Names {
-    pub(super) fn path(&self, serial: u64, depth: usize) -> Option<String> {
+    pub(crate) fn path(&self, serial: u64, depth: usize) -> Option<String> {
         if serial == self.root {
             return Some("/".to_owned());
         }
@@ -55,7 +55,7 @@ impl Names {
     }
 }
 
-pub(super) fn join(parent: &str, name: &str) -> String {
+pub(crate) fn join(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
     } else {

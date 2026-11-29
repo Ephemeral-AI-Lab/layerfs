@@ -60,7 +60,7 @@ impl Service {
     ) -> Result<Success, Failure> {
         match request {
             Request::Commit(control) => layerfs_persistence::one_call(|| {
-                self.commit(control.token, |workspace| workspace.commit(construct))
+                self.commit(control.token, |workspace, _| workspace.commit(construct))
             }),
             other => self.execute_control(other),
         }
@@ -147,11 +147,12 @@ impl Service {
             }),
             Request::Status(token) => self.status(*token),
             Request::Cleanup(token) => self.cleanup(*token),
-            Request::Commit(control) => self.commit(control.token, |workspace| {
+            Request::Commit(control) => self.commit(control.token, |workspace, writeback| {
                 workspace.commit_captured(&CommitOptions {
                     force: control.force,
                     message: control.message.clone(),
                     expected: control.expected,
+                    writeback,
                 })
             }),
             Request::Unmount(control) => self.unmount(*control),
@@ -160,13 +161,21 @@ impl Service {
                 relinquish_unknown,
             } => self.force_unmount(*token, *relinquish_unknown),
             Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(*token, None, timing)
+                self.attach(*token, None, false, timing)
             }),
             Request::AttachNamed { token, name } => {
                 crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                    self.attach(*token, Some(name.as_str()), timing)
+                    self.attach(*token, Some(name.as_str()), false, timing)
                 })
             }
+            Request::AttachWith {
+                token,
+                writeback,
+                name,
+            } => crate::telemetry::timed("sandbox.mount.attach", |timing| {
+                self.attach(*token, name.as_deref(), *writeback, timing)
+            }),
+            Request::Drain(token) => self.drain_request(*token),
             Request::Locate(workspace) => self.locate(*workspace),
             // History calls are Store calls: they run in the SDK's process.
             Request::Fork(_) | Request::Branches { .. } | Request::History(_) => Err(
@@ -273,6 +282,8 @@ impl Service {
                     since_ms: super::super::registry::now_ms(),
                     epoch: 1,
                     published: None,
+                    writeback: false,
+                    attached: false,
                 })),
             )
         });
@@ -287,10 +298,13 @@ impl Service {
     fn commit(
         &self,
         token: WorkspaceToken,
-        run: impl FnOnce(&BoundWorkspace) -> Result<CommitSuccess, Box<CommitFailure>>,
+        run: impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>>,
     ) -> Result<Success, Failure> {
         // Retained custody of an earlier Commit gets its one resolution
-        // first; unresolved, it refuses this Commit as admission would.
+        // first, after a writeback mount's drain; unresolved, it refuses this
+        // Commit as admission would. A failed `fsync` of that drain is in the
+        // write-out record, which refuses this Commit below.
+        self.drain_for_resolution(token, "commit:drain")?;
         self.resolve_custody(token)?;
         let workspace = self.admit(token, Activity::Committing)?;
         // NFS route: what the client buffered is written back first, as a
@@ -299,9 +313,20 @@ impl Service {
             self.settle_activity(token, Activity::Idle);
             return Err(failure);
         }
+        // Writeback mount: the kernel's dirty pages are written out first,
+        // then a refused write-out since the last Commit is its answer.
+        self.phase(token, "drain");
+        let writeback = match self.drain_for_commit(token) {
+            Ok(writeback) => writeback,
+            Err(failure) => {
+                self.settle_activity(token, Activity::Idle);
+                return Err(failure);
+            }
+        };
         // capture, construction, Save and publication, then the install
         self.phase(token, "publish");
-        let result = run(&workspace);
+        let notifier = self.entry_notifier(token, writeback);
+        let result = workspace.with_entry_notifier(notifier, || run(&workspace, writeback));
         // An install that replaced what the Workspace showed is invalidated
         // in the kernel before the answer.
         let invalidated = match &result {
@@ -410,17 +435,21 @@ impl Service {
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(binding) = bound_mut(&mut entries, token) {
+            binding.attached |= !matches!(
+                kernel,
+                super::super::kernel::Kernel::Unattached | super::super::kernel::Kernel::Attaching
+            );
             binding.kernel = kernel;
             binding.enter(activity);
             binding.epoch = binding.epoch.saturating_add(1);
         }
     }
-    /// After a Commit's answer, drains on the calling thread (the daemon
-    /// application's `layerfs-reclaim` thread) the overlay reclamation its
-    /// releases left queued: one bounded step per hold of the Workspace lock, yielding to
-    /// waiting jobs, so requests interleave with it and unmount stops it. A Workspace no longer bound has nothing to drain here. A failed
-    /// step is retained as the maintenance failure that refuses new mounts.
-    /// An unmount that leaves its Workspace bound calls it too (#679).
+    /// After a Commit's answer, hands the overlay reclamation its releases
+    /// left queued to the overlay's `layerfs-reclaim` thread and returns: one
+    /// bounded step per hold of the Workspace lock, yielding to waiting jobs,
+    /// so requests interleave with it and unmount stops it. A Workspace no
+    /// longer bound has nothing to hand over. A failed step is retained as
+    /// the maintenance failure that refuses new mounts.
     pub fn reclaim_after_commit(&self, token: WorkspaceToken) {
         let workspace = match self.entries.lock() {
             Ok(entries) => match super::super::registry::bound(&entries, token) {
@@ -429,7 +458,7 @@ impl Service {
             },
             Err(_) => return,
         };
-        // Only a route that no longer resolves fails here: nothing to drain.
+        // Only a route that no longer resolves fails here: nothing to hand over.
         let _ = workspace.reclaim();
     }
     /// Returns an admitted entry to `activity` when its operation stopped

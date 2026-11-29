@@ -532,6 +532,7 @@ impl Run {
                 force: false,
                 message: Some(name.to_owned()),
                 expected: None,
+                writeback: false,
             })
         });
         let reports = recording.finish();

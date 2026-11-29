@@ -652,6 +652,7 @@ pub fn commit(workspace: &BoundWorkspace) -> Result<CommitSuccess, Box<CommitFai
         force: false,
         message: Some("adversary".to_owned()),
         expected: None,
+        writeback: false,
     })
 }
 
@@ -662,6 +663,7 @@ pub fn commit_forced(workspace: &BoundWorkspace) -> Result<CommitSuccess, Box<Co
         force: true,
         message: Some("adversary forced".to_owned()),
         expected: None,
+        writeback: false,
     })
 }
 

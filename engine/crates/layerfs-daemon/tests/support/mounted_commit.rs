@@ -81,6 +81,14 @@ impl Rig {
     /// `build` fills an empty kernel directory. It runs once for the Store's
     /// base and once more for every `replay`, so it must be deterministic.
     pub fn built(label: &str, build: impl Fn(&Path) + 'static) -> Self {
+        Self::profiled(label, layerfs_overlay::ProfileConfig::default(), build)
+    }
+    /// [`Self::built`] whose overlay files use `profile`.
+    pub fn profiled(
+        label: &str,
+        profile: layerfs_overlay::ProfileConfig,
+        build: impl Fn(&Path) + 'static,
+    ) -> Self {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -102,7 +110,8 @@ impl Rig {
             ReservationBlocks::default(),
         )
         .unwrap();
-        let harness = Harness::new(store.clone(), &fixture.directory, fixture.branch);
+        let harness =
+            Harness::with_profile(store.clone(), &fixture.directory, fixture.branch, profile);
         Self {
             fixture,
             store,
@@ -117,6 +126,10 @@ impl Rig {
     /// Binds a new Workspace of the Branch and mounts it; Ready on return.
     pub fn mount(&self, tag: u8) -> ReadyMount {
         self.harness.mount(tag)
+    }
+    /// [`Self::mount`] with the kernel writeback cache.
+    pub fn mount_writeback(&self, tag: u8) -> ReadyMount {
+        self.harness.mount_writeback(tag)
     }
     /// One product control Commit, attempted once.
     pub fn commit(&self, token: WorkspaceToken) -> Result<Success, Failure> {

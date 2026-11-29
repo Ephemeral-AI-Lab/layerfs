@@ -10,6 +10,7 @@
 //! row that holds those bytes. A later job that changes no byte (a mode or
 //! time change at the same size) moves the pin to its row; every other row
 //! write leaves it behind, so a digest is only read for the row it describes.
+//! The digest leaves with the last row carrying its sequence (`drop_inode`).
 use crate::{
     db::integer, CapturedReader, Changes, InodeKind, Overlay, OverlayResult, StatementKind,
     WorkspaceState,

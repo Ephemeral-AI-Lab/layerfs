@@ -41,11 +41,15 @@ pub fn mounted(workspace: &MountedWorkspace, branch: &str) -> SdkValue {
     ])
 }
 
-/// `sandbox.status`: base, the Branch head now, whether it moved, and the
-/// uncaptured change counts. Status itself reads no Store; `current_head` is
-/// the head the caller read separately (`None` when that read failed).
+/// `sandbox.status`: base, the Branch head now, whether it moved, the
+/// uncaptured change counts and whether the kernel profile its Ready
+/// receipt names has the writeback cache. Status itself reads no Store;
+/// `current_head` is the head the caller read separately (`None` when that
+/// read failed).
 pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) -> SdkValue {
     let binding = &status.binding;
+    let ready = (status.kernel.as_ref()).and_then(|kernel| kernel.ready.as_ref());
+    let writeback = ready.is_some_and(|ready| ready.receipt.writeback());
     SdkValue::map([
         ("kind", SdkValue::text("ok")),
         ("base", head(binding.branch.head_commit)),
@@ -61,6 +65,7 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
             }),
         ),
         ("activity", SdkValue::text(format!("{:?}", status.activity))),
+        ("writeback", SdkValue::Bool(writeback)),
         (
             "overlay",
             status.local.as_ref().map_or(SdkValue::Null, |local| {

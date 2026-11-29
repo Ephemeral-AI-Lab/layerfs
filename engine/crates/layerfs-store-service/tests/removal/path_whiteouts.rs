@@ -417,6 +417,7 @@ fn a_mount_keeps_its_markers_for_every_commit_it_makes() {
             force: false,
             message: Some("over its own Commit".into()),
             expected: None,
+            writeback: false,
         })
         .unwrap_or_else(|failure| panic!("second Commit: {failure:?}"));
     assert!(

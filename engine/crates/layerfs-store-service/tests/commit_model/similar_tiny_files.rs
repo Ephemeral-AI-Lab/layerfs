@@ -379,6 +379,7 @@ impl Opened {
                 force: false,
                 message: Some("similar tiny files".to_owned()),
                 expected: None,
+                writeback: false,
             })
             .unwrap_or_else(|failure| panic!("commit: {failure}"));
         assert!(

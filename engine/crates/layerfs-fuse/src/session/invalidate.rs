@@ -40,8 +40,14 @@ impl Invalidator {
 
     /// Drops the cached binding of `name` in the directory with this serial.
     pub fn entry(&self, parent: u64, name: &str) -> io::Result<()> {
+        self.entry_bytes(parent, name.as_bytes())
+    }
+
+    /// [`Self::entry`] for a name of any bytes.
+    pub fn entry_bytes(&self, parent: u64, name: &[u8]) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
         let inode = self.identity.inode(parent).map_err(errno)?;
-        self.notifier.inval_entry(inode, OsStr::new(name))
+        self.notifier.inval_entry(inode, OsStr::from_bytes(name))
     }
 }
 

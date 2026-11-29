@@ -45,12 +45,7 @@ impl Overlay {
                 })
                 .collect();
             for serial in &stale {
-                self.execute(
-                    StatementKind::Inode,
-                    "DELETE FROM fs_inode WHERE inode=?1 AND generation=?2",
-                    &[serial, &active.0],
-                    24,
-                )?;
+                self.drop_inode(StatementKind::Inode, *serial, active.0)?;
                 self.open.borrow_mut().kept_live.remove(*serial);
             }
             self.change_state(|state| {

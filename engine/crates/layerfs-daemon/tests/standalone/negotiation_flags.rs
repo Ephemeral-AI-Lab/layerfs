@@ -3,6 +3,11 @@
 //! limit, with specification section 8.1
 //! (`core/docs/issues/307/S8-SPECIFICATION-20261008.md`, archived at af2ad92bce).
 //!
+//! This is the default profile, a mount attached without writeback. A mount
+//! that opts in to `FUSE_WRITEBACK_CACHE` differs by that one bit and is
+//! checked by `tests/writeback/negotiation.rs`; the default profile still
+//! forbids it below.
+//!
 //! What is compared, explicitly:
 //!
 //! - The Ready receipt's `selected` set is exactly `FUSE_ASYNC_READ |

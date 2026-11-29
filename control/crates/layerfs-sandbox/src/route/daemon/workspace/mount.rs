@@ -12,6 +12,9 @@ pub struct WorkspaceApi<'a> {
     /// when its caller knows them: the daemon registers the holder with
     /// them. Both absent when the caller knows neither.
     pub place: MountPlace,
+    /// A mount through this channel asks for the kernel's writeback cache
+    /// ([`Request::AttachWith`]); false keeps [`Request::Attach`].
+    pub writeback: bool,
 }
 impl<'a> WorkspaceApi<'a> {
     /// Borrows this Sandbox's original authenticated filesystem control owner.
@@ -25,6 +28,7 @@ impl<'a> WorkspaceApi<'a> {
         Self {
             control,
             place: MountPlace::default(),
+            writeback: false,
         }
     }
     /// Gives a mount through this channel the place it belongs to (its
@@ -33,6 +37,13 @@ impl<'a> WorkspaceApi<'a> {
     #[must_use]
     pub fn placed(mut self, place: MountPlace) -> Self {
         self.place = place;
+        self
+    }
+    /// Mounts through this channel ask for the kernel's writeback cache
+    /// when `writeback`.
+    #[must_use]
+    pub fn with_writeback(mut self, writeback: bool) -> Self {
+        self.writeback = writeback;
         self
     }
     pub fn exchange(&mut self, request: Request) -> Result<Reply, Box<crate::OperationFailure>> {
@@ -57,6 +68,16 @@ pub struct MountedWorkspace {
     /// Second acknowledgement: mount directory and negotiated kernel profile.
     pub ready: ReadyMount,
 }
+impl MountedWorkspace {
+    /// Whether it was mounted with the kernel's writeback cache, as its
+    /// Ready receipt's negotiated profile says ([`MountReceipt::writeback`]).
+    ///
+    /// [`MountReceipt::writeback`]: layerfs_protocol::daemon::MountReceipt::writeback
+    pub fn writeback(&self) -> bool {
+        self.ready.receipt.writeback()
+    }
+}
+
 /// A mount stopped at its second acknowledgement. The binding is known and
 /// stays bound; whether a kernel connection exists is exactly what `attach`
 /// records. Nothing was rebound, re-attached or unmounted on the caller's behalf.

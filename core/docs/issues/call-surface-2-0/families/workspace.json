@@ -110,12 +110,12 @@
   {
    "call": "workspace.mount",
    "badge": "reshaped",
-   "note": "answers the handle every Workspace call takes, <code>sandbox:name</code>, and the directory the daemon mounted it at. The default name is the Branch's name made valid: lowercased, with each character outside the Workspace name alphabet replaced by <code>-</code> (<code>Feature/Login</code> mounts as <code>feature-login</code>). A name in use is refused <code>Exists</code> with a <code>fix</code> naming <code>--name</code>, so a second mount of the same Branch needs <code>--name</code>. There is no <code>--path</code>: the daemon assigns the directory (<code>/workspaces/&lt;n&gt;</code> in the Sandbox; a folder under its run folder on macOS <code>native</code>). <code>main</code> is refused <code>InvalidInput</code> with a <code>fix</code> naming <code>branch fork</code>; a seventeenth Workspace is <code>Capacity</code>. <code>commit</code> is the Commit the Workspace stands on",
+   "note": "answers the handle every Workspace call takes, <code>sandbox:name</code>, and the directory the daemon mounted it at. The default name is the Branch's name made valid: lowercased, with each character outside the Workspace name alphabet replaced by <code>-</code> (<code>Feature/Login</code> mounts as <code>feature-login</code>). A name in use is refused <code>Exists</code> with a <code>fix</code> naming <code>--name</code>, so a second mount of the same Branch needs <code>--name</code>. There is no <code>--path</code>: the daemon assigns the directory (<code>/workspaces/&lt;n&gt;</code> in the Sandbox; a folder under its run folder on macOS <code>native</code>). <code>main</code> is refused <code>InvalidInput</code> with a <code>fix</code> naming <code>branch fork</code>; a seventeenth Workspace is <code>Capacity</code>. <code>commit</code> is the Commit the Workspace stands on. <code>--writeback</code> mounts it with the kernel's writeback cache (opt-in; <code>workspace status --detail</code> shows <code>writeback</code>)",
    "today": [
     "workspace.mount"
    ],
    "help": "mount a Branch in a Sandbox",
-   "cli": "layerfs workspace mount <sandbox> <branch> [--name N]",
+   "cli": "layerfs workspace mount <sandbox> <branch> [--name N] [--writeback]",
    "positionals": [
     {
      "name": "sandbox",
@@ -131,6 +131,11 @@
      "name": "name",
      "kind": "Name",
      "help": "the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-`"
+    },
+    {
+     "name": "writeback",
+     "kind": "Bool",
+     "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox serves Workspaces over NFS or the kernel does not offer it"
     }
    ],
    "stdin": null,
@@ -162,7 +167,8 @@
     "short": [
      "{\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\"}",
      "Branch Feature/Login: {\"workspace\":\"tests:feature-login\",\"path\":\"/workspaces/2\"}",
-     "--name second: {\"workspace\":\"tests:second\",\"path\":\"/workspaces/3\"}"
+     "--name second: {\"workspace\":\"tests:second\",\"path\":\"/workspaces/3\"}",
+     "--writeback: {\"workspace\":\"tests:agent\",\"path\":\"/workspaces/4\"}"
     ],
     "long": "{\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\",\"outcome\":\"mounted\",\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"root\":\"c41d77e2\",\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\",\"namespace\":1}"
    },
@@ -585,7 +591,7 @@
   {
    "call": "workspace.status",
    "badge": "reshaped",
-   "note": "what a Commit would capture now, from one bounded read of the overlay (the daemon's existing bound of 256 rows). <code>changes</code> is the first 20 entries read, each a path with its <code>change</code> (<code>added</code>, <code>modified</code>, <code>removed</code>); <code>changes_count</code> is the number of entries read and is given when it is more than the 20 shown; <code>partial:true</code> when the bound was hit, so there are more. An entry is not a file count: a renamed or removed folder is one entry, the folder's path with <code>type: \"dir\"</code> (<code>type</code> is left out for a file). <code>--path</code> narrows the answer to one folder, within the same bound. A clean Workspace answers <code>{\"changes\":[]}</code>. <code>branch_moved:true</code> when the Branch gained Commits since the mount (a Commit will merge). <code>state</code> is left out when <code>ready</code>: <code>busy</code> with its <code>op</code> while it mounts, commits or unmounts, <code>broken</code> with a <code>fix</code> after a failure. On a machine that is not ready the call is refused <code>Unavailable</code> with a <code>fix</code> naming <code>machine start</code>; it starts no machine",
+   "note": "what a Commit would capture now, from one bounded read of the overlay (the daemon's existing bound of 256 rows). <code>changes</code> is the first 20 entries read, each a path with its <code>change</code> (<code>added</code>, <code>modified</code>, <code>removed</code>); <code>changes_count</code> is the number of entries read and is given when it is more than the 20 shown; <code>partial:true</code> when the bound was hit, so there are more. An entry is not a file count: a renamed or removed folder is one entry, the folder's path with <code>type: \"dir\"</code> (<code>type</code> is left out for a file). <code>--path</code> narrows the answer to one folder, within the same bound. A clean Workspace answers <code>{\"changes\":[]}</code>. <code>branch_moved:true</code> when the Branch gained Commits since the mount (a Commit will merge). <code>state</code> is left out when <code>ready</code>: <code>busy</code> with its <code>op</code> while it mounts, commits or unmounts, <code>broken</code> with a <code>fix</code> after a failure. On a machine that is not ready the call is refused <code>Unavailable</code> with a <code>fix</code> naming <code>machine start</code>; it starts no machine. <code>writeback</code> (long form) says whether the Workspace was mounted with <code>--writeback</code>; such a Workspace's status writes out the kernel's cached writes first, so it lists what a Commit would take; when that drain is refused (a file renamed or removed while open) the status is still answered, with the refusal's message in <code>drain</code> (long form)",
    "today": [
     "workspace.status"
    ],
@@ -640,7 +646,9 @@
     "branch_head",
     "activity",
     "overlay",
-    "pending_merge"
+    "pending_merge",
+    "writeback",
+    "drain"
    ],
    "item": null,
    "examples": {
@@ -652,7 +660,7 @@
      "the bound was hit: {\"changes\":[{\"path\":\"/node_modules\",\"change\":\"added\",\"type\":\"dir\"}],\"changes_count\":256,\"partial\":true}",
      "a Commit is running: {\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\"}],\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}"
     ],
-    "long": "{\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"changes_count\":null,\"partial\":false,\"branch_moved\":false,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"branch_head\":\"5c77a1d0\",\"activity\":\"idle\",\"overlay\":{\"inode_count\":3,\"entry_count\":4},\"pending_merge\":false}"
+    "long": "{\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"changes_count\":null,\"partial\":false,\"branch_moved\":false,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"branch_head\":\"5c77a1d0\",\"activity\":\"idle\",\"overlay\":{\"inode_count\":3,\"entry_count\":4},\"pending_merge\":false,\"writeback\":false,\"drain\":null}"
    },
    "dropped": [
     {

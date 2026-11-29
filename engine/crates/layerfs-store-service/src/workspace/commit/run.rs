@@ -418,7 +418,12 @@ impl BoundWorkspace {
                 // refuses without taking the lane. The held check before the
                 // install repeats it for rows written since (#776 R3).
                 if !changed.is_empty() {
-                    let overlap = phase(timing, "live.early", || self.live_overlap(&changed))?;
+                    let kernel = options
+                        .writeback
+                        .then_some((snapshot.scope, candidate, root));
+                    let overlap = phase(timing, "live.early", || {
+                        self.early_overlap(&changed, kernel)
+                    })?;
                     if !overlap.is_empty() {
                         return Err(self.live_conflict(snapshot.scope, candidate, root, &overlap));
                     }
@@ -500,8 +505,13 @@ impl BoundWorkspace {
                             // The fallback's merge gets the same unheld check
                             // before the lane as a first merge (#776 R3).
                             if !changed.is_empty() {
-                                let overlap =
-                                    phase(timing, "live.early", || self.live_overlap(&changed))?;
+                                let kernel =
+                                    options
+                                        .writeback
+                                        .then_some((snapshot.scope, root, again.root));
+                                let overlap = phase(timing, "live.early", || {
+                                    self.early_overlap(&changed, kernel)
+                                })?;
                                 if !overlap.is_empty() {
                                     return Err(self.live_conflict(
                                         snapshot.scope,
@@ -679,7 +689,11 @@ impl BoundWorkspace {
             // overlaps what the merge changed refuses it before anything is
             // published or installed (`live.rs`).
             let held = if candidate != ours {
-                let (hold, overlap) = phase(timing, "live", || self.hold_live(&changed))?;
+                let kernel = options
+                    .writeback
+                    .then_some((snapshot.scope, ours, candidate));
+                let (hold, overlap, allowed) =
+                    phase(timing, "live", || self.hold_live(&changed, kernel))?;
                 if !overlap.is_empty() {
                     drop(hold);
                     drop(lane);
@@ -687,7 +701,11 @@ impl BoundWorkspace {
                 }
                 let changed: Arc<[u64]> = changed.into();
                 retained.merged_over = Some((ours, changed.clone()));
-                retained.prepared = retained.prepared.take().map(|ready| ready.merged(changed));
+                retained.writeback = options.writeback;
+                retained.prepared = retained
+                    .prepared
+                    .take()
+                    .map(|ready| ready.merged(changed).kernel_checked(allowed));
                 Some(hold)
             } else {
                 None
@@ -697,6 +715,7 @@ impl BoundWorkspace {
                 // merged with, and the merge stays the local base.
                 next = current.clone();
                 Some(super::merge::PendingMerge {
+                    merge_base: None,
                     local_root: candidate.0,
                     conflicted: merge
                         .as_ref()
@@ -754,7 +773,7 @@ impl BoundWorkspace {
                 self.job(|job_client: &crate::OwnerClient, route| {
                     job_client.install_prepared(route, self.workspace.clone(), prepared)
                 })
-                .map_err(CommitError::Owner)
+                .map_err(|error| self.install_refused(error, snapshot.scope, ours, candidate))
             })?;
             // Mutations resume before the daemon invalidates the kernel's
             // caches: a held FUSE mutation keeps its directory's inode lock

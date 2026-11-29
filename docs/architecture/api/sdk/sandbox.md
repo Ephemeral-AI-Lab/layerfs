@@ -54,9 +54,9 @@ Sandbox's `fix` is `layerfs sandbox remove <sandbox>`; the long form's
 Start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it.
 
 ```text
-CLI     layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B] [--progress]
-Node    await layerfs.sandbox.create(project, name, { machine, image, mount, on_progress })
-Python  layerfs.sandbox.create(project, name, *, machine=None, image=None, mount=None, on_progress=None)
+CLI     layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B] [--writeback] [--progress]
+Node    await layerfs.sandbox.create(project, name, { machine, image, mount, writeback, on_progress })
+Python  layerfs.sandbox.create(project, name, *, machine=None, image=None, mount=None, writeback=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -66,6 +66,7 @@ Python  layerfs.sandbox.create(project, name, *, machine=None, image=None, mount
 | `machine` option | name | the machine to run on; default: the machine of the project's sqlite Store, or the one machine attached to a PostgreSQL Store (none or several attached: refused) |
 | `image` option | image | the image the Sandbox runs; default: the machine's own |
 | `mount` option | name | also mount this Branch; the Workspace gets the default name, the Branch's name made valid, and the answer is its handle and path |
+| `writeback` option | bool | mount the `--mount` Workspace with the kernel's writeback cache, as [`workspace mount --writeback`](workspace.md#workspacemount); without `--mount` refused `InvalidInput` before anything starts |
 | `on_progress` option | function |  |
 
 | Answer | Keys |
@@ -110,7 +111,8 @@ answers the mount's own refusal with `sandbox` and a `fix`: the mount's own
 when it has one (an `Exists` names `--name`); for a Branch that is not there
 (raised `NoSuchBranch`, answered `NotFound`)
 `layerfs branch fork <project> <B> && layerfs workspace mount <sandbox> <B>`;
-else `layerfs workspace mount <sandbox> <B>`. `<B>` is one shell word
+else `layerfs workspace mount <sandbox> <B>`; with `--writeback` that
+mount carries `--writeback` too. `<B>` is one shell word
 (single-quoted when a shell would not take it literally)
 ([`sandbox/create.rs`](../../../../api/crates/layerfs-api/src/families/sandbox/create.rs)).
 A create whose outcome is not known is `Unknown`; its record keeps the

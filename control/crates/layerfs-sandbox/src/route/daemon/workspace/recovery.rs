@@ -60,12 +60,11 @@ impl WorkspaceApi<'_> {
     /// Attaches one bound Workspace once. Ready means the kernel mount exists,
     /// the handshake completed and every receive loop is serving. A lost reply
     /// leaves the outcome unknown; observe it with `locate`, never by replay.
+    /// A channel [`Self::with_writeback`] sends [`Request::AttachWith`]; its
+    /// `Unsupported` refusal is the daemon's `SdkRefused` answer, kept as it
+    /// came.
     pub fn attach(&mut self, token: WorkspaceToken) -> Result<ReadyMount, Box<OperationFailure>> {
-        let request = Request::Attach(token);
-        match self.exchange(request.clone())? {
-            Reply::Ready(ready) => Ok(*ready),
-            reply => Err(OperationFailure::unexpected(request, reply)),
-        }
+        self.attach_at(token, None)
     }
     /// [`Self::attach`] at the mount home's folder `name` (#846).
     pub fn attach_named(
@@ -73,9 +72,23 @@ impl WorkspaceApi<'_> {
         token: WorkspaceToken,
         name: &str,
     ) -> Result<ReadyMount, Box<OperationFailure>> {
-        let request = Request::AttachNamed {
-            token,
-            name: name.to_owned(),
+        self.attach_at(token, Some(name.to_owned()))
+    }
+    /// The one attach request. Without writeback it is the request a channel
+    /// that never asked for it sends.
+    fn attach_at(
+        &mut self,
+        token: WorkspaceToken,
+        name: Option<String>,
+    ) -> Result<ReadyMount, Box<OperationFailure>> {
+        let request = match (self.writeback, name) {
+            (true, name) => Request::AttachWith {
+                token,
+                writeback: true,
+                name,
+            },
+            (false, Some(name)) => Request::AttachNamed { token, name },
+            (false, None) => Request::Attach(token),
         };
         match self.exchange(request.clone())? {
             Reply::Ready(ready) => Ok(*ready),

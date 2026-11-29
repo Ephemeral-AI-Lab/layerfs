@@ -13,6 +13,10 @@ pub struct PreparedBase {
     /// Sorted serials a merge changed against the root constructed from the
     /// capture; empty when that root itself is installed.
     merged: std::sync::Arc<[u64]>,
+    /// A writeback Workspace's install: the changed serials its held check
+    /// let the kernel reference (none a regular file), sorted. `None` for
+    /// every other Workspace.
+    kernel: Option<std::sync::Arc<[u64]>>,
 }
 impl PreparedBase {
     pub const fn capture(&self) -> Capture {
@@ -27,6 +31,16 @@ impl PreparedBase {
     #[must_use]
     pub fn merged(mut self, changed: std::sync::Arc<[u64]>) -> Self {
         self.merged = changed;
+        self
+    }
+    /// A writeback Workspace's merged install: right before the root it
+    /// shows changes, in the install's own owner job, any changed serial
+    /// beyond `allowed` that the kernel references as a regular file (one
+    /// the mount recorded a kernel name for) refuses it
+    /// ([`Overlay::kernel_referenced_since`]).
+    #[must_use]
+    pub fn kernel_checked(mut self, allowed: Option<std::sync::Arc<[u64]>>) -> Self {
+        self.kernel = allowed;
         self
     }
     /// The same prepared root over `client`: a preparer that read through an
@@ -63,6 +77,7 @@ impl Workspace {
             expected,
             next,
             merged: std::sync::Arc::from([]),
+            kernel: None,
         })
     }
     /// One local install after exact known upstream publication/UpToDate.
@@ -90,6 +105,16 @@ impl Workspace {
                 },
                 prepared,
             ));
+        }
+        // A first LOOKUP after the held check would cache the old size of a
+        // file the merge changes; owner jobs are serial, so none lands
+        // between this check and the install below.
+        if let Some(allowed) = &prepared.kernel {
+            match overlay.kernel_referenced_since(&prepared.merged, allowed) {
+                Ok(found) if found.is_empty() => {}
+                Ok(found) => return Err((WorkspaceError::KernelReferenced(found), prepared)),
+                Err(error) => return Err((error.into(), prepared)),
+            }
         }
         if let Err(error) = overlay.install_merged(
             prepared.capture,

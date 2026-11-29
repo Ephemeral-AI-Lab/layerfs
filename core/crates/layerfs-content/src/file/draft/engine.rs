@@ -14,6 +14,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+/// Kind of the one record that marks a record scope as used.
+pub(crate) const SCOPE_KIND: u32 = 10;
 pub(crate) struct Engine<'a> {
     pub reader: &'a dyn AuthenticatedObjects,
     pub consumer: &'a mut dyn FinalizedConsumer,
@@ -166,7 +168,7 @@ impl<'a> Engine<'a> {
         if !self.started {
             self.state.apply(vec![change(
                 EditRecordKey {
-                    kind: 10,
+                    kind: SCOPE_KIND,
                     key: [0; 32],
                 },
                 None,
@@ -528,7 +530,7 @@ impl<'a> Engine<'a> {
         self.begin()?;
         let id = self.commit(mapping)?;
         let scope = EditRecordKey {
-            kind: 10,
+            kind: SCOPE_KIND,
             key: [0; 32],
         };
         self.state

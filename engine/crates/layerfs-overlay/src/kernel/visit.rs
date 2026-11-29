@@ -231,6 +231,8 @@ impl Overlay {
                     self.add_kernel_lookup(mount, inode.serial)?;
                     if inode.kind == InodeKind::Directory {
                         self.set_kernel_parent(mount, inode.serial, serial, name)?;
+                    } else if inode.kind == InodeKind::File {
+                        self.note_kernel_name(mount, inode.serial, serial, name)?;
                     }
                 } else if inode.serial != serial {
                     return Err(OverlayError::Invalid("kernel observation serial"));

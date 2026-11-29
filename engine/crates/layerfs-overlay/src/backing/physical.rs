@@ -105,6 +105,19 @@ impl Allocation {
     pub(crate) fn work(&self) -> AllocationWork {
         self.work.get()
     }
+    /// Bytes the descriptor's filesystem still offers this process.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[allow(clippy::useless_conversion)]
+    fn device_available(&self) -> OverlayResult<u64> {
+        let filesystem = nix::sys::statvfs::fstatvfs(&self.file)
+            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        Ok(u64::from(filesystem.blocks_available())
+            .saturating_mul(u64::from(filesystem.fragment_size())))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn device_available(&self) -> OverlayResult<u64> {
+        Err(OverlayError::UnsupportedPlatform)
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn device_full(&self) -> OverlayResult<bool> {
         self.state()?;
@@ -122,6 +135,23 @@ impl Allocation {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn device_full(&self) -> OverlayResult<bool> {
         Err(OverlayError::UnsupportedPlatform)
+    }
+}
+
+impl crate::Overlay {
+    /// Whether this file can grow by less than `bytes`: its device offers
+    /// fewer, or an explicit page quota leaves fewer counting the free pages
+    /// the file would reuse. An observation, never admission of a write.
+    pub fn space_below(&self, bytes: u64) -> OverlayResult<bool> {
+        if self.allocation.device_available()? < bytes {
+            return Ok(true);
+        }
+        let Some(quota) = self.profile().explicit_page_quota else {
+            return Ok(false);
+        };
+        let (pages, free) = self.pages()?;
+        let room = u64::from(quota).saturating_sub(pages).saturating_add(free);
+        Ok(room.saturating_mul(self.profile().page_size.unsigned_abs()) < bytes)
     }
 }
 

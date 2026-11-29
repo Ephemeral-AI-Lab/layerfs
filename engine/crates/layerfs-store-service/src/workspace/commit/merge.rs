@@ -23,14 +23,28 @@ const WRITTEN_PATHS: usize = 4096;
 /// stays short and grows with that change, never with the tree.
 pub const LANE_MERGE_PATHS: usize = 1024;
 
-/// A conflicted Workspace: its local base is the merge with markers, while
-/// its history binding is the head it merged with.
+/// A Workspace whose local base or next merge base is not its history
+/// binding's root. A conflicted Workspace: its local base is the merge with
+/// markers, while its history binding is the head it merged with. A
+/// writeback Workspace whose published merge folded back (`resolve.rs`):
+/// its local base stays, and its next merge is made against the candidate
+/// root of the capture that publication holds, so only what the Workspace
+/// wrote since and what the head gained since are merged.
+///
+/// Neither root is a history root. Both are saved objects of a Commit of
+/// this Workspace, kept from GC as its base is: the Workspace's mount
+/// intent holds GC admission off while it is bound, and the record goes at
+/// the next installed Commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingMerge {
     /// Root installed as the Workspace's local base.
     pub local_root: ObjectId,
     /// Paths that conflicted.
     pub conflicted: Vec<String>,
+    /// The next merge's base in place of the history binding's root: a
+    /// candidate root, above the frontier, so no marker hides anything in
+    /// it.
+    pub merge_base: Option<ObjectId>,
 }
 
 impl BoundWorkspace {
@@ -82,9 +96,11 @@ impl BoundWorkspace {
     }
 
     /// Merges the candidate (ours) into the current head (theirs) against
-    /// the history root this Workspace is bound to. Merged files and the
-    /// merged root go into the same Save. Runs before the publication lane;
-    /// its build state goes to merge records in the Store file.
+    /// the history root this Workspace is bound to, or the pending merge
+    /// base a fold-back left ([`PendingMerge::merge_base`]). Merged files
+    /// and the merged root go into the same Save. Runs before the
+    /// publication lane; its build state goes to merge records in the
+    /// Store file.
     pub(super) fn merge_candidate(
         &self,
         save: &Save<'_>,
@@ -92,7 +108,14 @@ impl BoundWorkspace {
         current: &BranchSnapshot,
         candidate: FilesystemRootId,
     ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
-        self.merge_stage(save, bound, current, candidate, candidate, None)
+        let over = self
+            .pending
+            .lock()
+            .map_err(|_| CommitError::Workspace(WorkspaceError::BindingPoisoned))?
+            .as_ref()
+            .and_then(|pending| pending.merge_base)
+            .map(FilesystemRootId);
+        self.merge_stage(save, bound, current, candidate, candidate, None, over)
     }
 
     /// The in-lane step (#355): the head moved from `merged_with` to
@@ -114,6 +137,7 @@ impl BoundWorkspace {
             result,
             candidate,
             Some(LANE_MERGE_PATHS),
+            None,
         );
         match &merged {
             Ok((_, report)) => self.store.note_lane(report.lane_paths),
@@ -128,6 +152,8 @@ impl BoundWorkspace {
     /// is built in memory on `ours`; otherwise they are named from ours and
     /// the result is built on the head with merge records. `shown` is the
     /// Workspace's candidate, against which written paths are listed.
+    /// `over` replaces `bound`'s root as the base.
+    #[allow(clippy::too_many_arguments)]
     fn merge_stage(
         &self,
         save: &Save<'_>,
@@ -136,6 +162,7 @@ impl BoundWorkspace {
         ours: FilesystemRootId,
         shown: FilesystemRootId,
         lane: Option<usize>,
+        over: Option<FilesystemRootId>,
     ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
         let ports = self.store.ports(bound.scope);
         let mut range = (0u64, 0u64);
@@ -163,15 +190,19 @@ impl BoundWorkspace {
         // §4.3: a side at or below the frontier loses the entries its
         // markers hide before the three-way merge, so a hidden side is absent
         // and a post-frontier re-creation on the other side is an addition.
-        let base = crate::history::whiteout::derive_root(
-            &self.store,
-            bound.branch.stack,
-            &*ports,
-            save,
-            crate::history::whiteout::node_of(bound),
-            FilesystemRootId(bound.effective_root),
-        )
-        .map_err(crate::history::whiteout::commit_error)?;
+        // A pending merge base is a candidate, above the frontier already.
+        let base = match over {
+            Some(root) => root,
+            None => crate::history::whiteout::derive_root(
+                &self.store,
+                bound.branch.stack,
+                &*ports,
+                save,
+                crate::history::whiteout::node_of(bound),
+                FilesystemRootId(bound.effective_root),
+            )
+            .map_err(crate::history::whiteout::commit_error)?,
+        };
         let other = crate::history::whiteout::derive_root(
             &self.store,
             current.branch.stack,

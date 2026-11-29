@@ -42,6 +42,11 @@ pub struct SessionConfig {
     /// Control tree the connection's abort control is bound from; see
     /// [`crate::mount::control_root`].
     pub control: PathBuf,
+    /// Negotiate the kernel writeback cache (`FUSE_WRITEBACK_CACHE`): the
+    /// kernel then owns the file size and writes cached pages out later.
+    /// A kernel that does not offer it fails the handshake with
+    /// [`crate::mount::WRITEBACK_ABSENT`]; there is no fallback.
+    pub writeback: bool,
 }
 
 /// One mounted connection. Dropping it performs no detach, abort, join or
@@ -71,6 +76,8 @@ pub struct KernelSession {
     pub(super) drain_wait: Duration,
     /// Kernel cache invalidation for this connection, once it is serving.
     pub(super) invalidator: Option<super::Invalidator>,
+    /// Refused write-out WRITEs of a writeback mount.
+    pub(super) writeouts: super::Writeouts,
 }
 /// Maintained observations only: no syscall, SQL job or filesystem request.
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +136,35 @@ impl KernelSession {
     /// Invalidation for this connection; absent before the handshake.
     pub fn invalidator(&self) -> Option<super::Invalidator> {
         self.invalidator.clone()
+    }
+    /// The serials whose write-out failed since the last call, in order.
+    /// Always empty for a mount without writeback.
+    pub fn take_writeout_failures(&self) -> Vec<u64> {
+        self.writeouts.take()
+    }
+    /// Records a write-out failure the drain saw at its `fsync`.
+    pub fn record_writeout_failure(&self, serial: u64) {
+        self.writeouts.refused(serial);
+    }
+    /// The serials whose write-out failed since the last take, in order,
+    /// left in the record.
+    pub fn writeout_failures(&self) -> Vec<u64> {
+        self.writeouts.pending()
+    }
+    /// A drain's `fsync` of `serial` succeeded: no refusal's mark on it
+    /// stands any longer.
+    pub fn writeout_flushed(&self, serial: u64) {
+        self.writeouts.flushed(serial);
+    }
+    /// After a Commit read the record: marks `named`, the serials it refused
+    /// over a failed `fsync`, and keeps only the marks of `running`, those
+    /// whose write-outs can still be running.
+    pub fn settle_writeouts(&self, running: &std::collections::BTreeSet<u64>, named: &[u64]) {
+        self.writeouts.settle(running, named);
+    }
+    /// Those of `serials` that are marked.
+    pub fn early_named_writeouts(&self, serials: &[u64]) -> Vec<u64> {
+        self.writeouts.early(serials)
     }
     pub fn facts(&self) -> SessionFacts {
         self.observer().facts()

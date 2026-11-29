@@ -43,7 +43,11 @@ pub fn call(
     let _lease = lease::hold(&home, &target.store)?;
     let host = host(&home, record, &target, message);
     match call {
-        Call::Mount { branch, name } => serve::mount(&host, branch.as_deref(), name.as_deref()),
+        Call::Mount {
+            branch,
+            name,
+            writeback,
+        } => serve::mount(&host, branch.as_deref(), name.as_deref(), writeback),
         Call::Commit {
             ref path,
             force,

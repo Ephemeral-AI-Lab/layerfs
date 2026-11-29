@@ -57,6 +57,28 @@ const NETWORK: &str = "network";
 /// The key of the optional resolver line.
 const RESOLVER: &str = "resolver";
 
+/// The fewest glibc arenas a daemon is limited to.
+const ARENAS: usize = 8;
+/// A block this large or larger is mapped on its own.
+const MAPPED: usize = 8 << 20;
+
+/// The daemon's glibc allocator limits, given to the daemon's process alone (a
+/// command's environment is cleared).
+///
+/// One arena per processor and at least [`ARENAS`], where glibc allows eight
+/// per processor: memory a thread frees then serves other threads instead of
+/// staying in one of dozens of arenas. Fewer costs speed: with eight busy
+/// Workspaces on eight processors, two arenas doubled the time of the same
+/// Commits and four added a fifth. And a fixed `mmap` threshold of
+/// [`MAPPED`], so a block that large (an encode region the pool no longer
+/// keeps) goes back to the machine when freed; left alone glibc raises the
+/// threshold past such a block once one is freed and keeps every later one.
+fn allocator_limits() -> String {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let arenas = processors.max(ARENAS);
+    format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}")
+}
+
 /// A Sandbox's network as its spec names it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpecNetwork {
@@ -301,7 +323,8 @@ impl HelperSpec {
     /// layer (R5) the daemon runs through its loader on its libraries only
     /// (`--inhibit-cache --library-path`), and `LAYERFS_SANDBOX_RUNTIME`
     /// tells it the runtime; without one it runs on the image's own loader
-    /// and libraries, as before. The caller sets the rest of its environment.
+    /// and libraries, as before. Either way it is given the allocator limits
+    /// above; the caller sets the rest of its environment.
     pub fn daemon_command(&self) -> Result<std::process::Command, RuntimeError> {
         use crate::backend::namespaces::linux::runtime::GUEST;
         use layerfs_os::runtime::{command, ENVIRONMENT};
@@ -315,6 +338,7 @@ impl HelperSpec {
             }
             None => std::process::Command::new(&self.daemon),
         };
+        daemon.env("GLIBC_TUNABLES", allocator_limits());
         daemon.arg("--config").arg(&self.config);
         Ok(daemon)
     }

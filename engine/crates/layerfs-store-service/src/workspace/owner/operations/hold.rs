@@ -3,11 +3,10 @@
 //!
 //! The reclamation a Commit leaves queued drops rows of the Workspace's own
 //! overlay file, which terminal close deletes as a whole. While a hold is
-//! taken, no job of the Workspace drains that queue at its end, a reply
-//! attempt does not either, and `reclaim` runs no further step: the unmount
-//! pays only for its own work. Dropping the hold runs nothing; an unmount
-//! that leaves its Workspace bound (a refusal) drains the queue itself after
-//! dropping it (`layerfs-daemon` `control/unmount.rs`).
+//! taken, neither the reclaim thread nor a mutation runs a further step: the
+//! unmount pays only for its own work. Dropping the last hold runs nothing on
+//! its thread; it hands the queue back to the reclaim thread, so a Workspace
+//! that stays bound (a refused unmount) still reclaims while idle.
 use super::super::state::Shared;
 use crate::{OwnerClient, OwnerError};
 use layerfs_overlay::OverlayError;
@@ -32,8 +31,8 @@ impl OwnerClient {
         if shared.route.get() != Some(&route) {
             return Err(OwnerError::Overlay(OverlayError::Stale));
         }
-        // No lock: a drain loop retakes the Workspace lock step after step,
-        // and the hold must land while it runs.
+        // No lock: the reclaim thread retakes the Workspace lock step after
+        // step, and the hold must land while it runs.
         shared.held.fetch_add(1, Ordering::AcqRel);
         Ok(MaintenanceHold {
             shared: Arc::downgrade(shared),
@@ -66,6 +65,8 @@ impl OwnerClient {
         let mut state =
             shared.foreground(|| shared.state.lock().unwrap_or_else(|e| e.into_inner()));
         state.mutation_holds += 1;
+        drop(state);
+        shared.hand_back(false);
         Ok(MutationHold {
             shared: Arc::downgrade(shared),
         })
@@ -84,7 +85,9 @@ impl Drop for MutationHold {
 impl Drop for MaintenanceHold {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade() {
-            shared.held.fetch_sub(1, Ordering::AcqRel);
+            if shared.held.fetch_sub(1, Ordering::AcqRel) == 1 {
+                shared.hand_over();
+            }
         }
     }
 }

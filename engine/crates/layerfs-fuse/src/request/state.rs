@@ -3,8 +3,10 @@ use super::accounting::{Accounting, Disposal, Opcode};
 use super::failure::{failed, KernelInput};
 use super::reply::ReadReply;
 use crate::{
-    attributes::Identity, mount::Negotiation, session::Deferred, DispatchError, MountRequests,
-    RequestFuture, RequestOwner,
+    attributes::Identity,
+    mount::Negotiation,
+    session::{Deferred, Writeouts},
+    DispatchError, MountRequests, RequestFuture, RequestOwner,
 };
 use fuser::{Errno, INodeNo};
 use layerfs_vfs::ports::mount::{Fence, MountServices};
@@ -24,12 +26,18 @@ pub struct KernelFilesystem {
     pub(super) accounting: Arc<Accounting>,
     /// Page invalidations a WRITE reply owes, sent after it.
     pub(super) deferred: Deferred,
+    /// The mount negotiates the kernel writeback cache: every WRITE is a
+    /// write-out of cached pages at the kernel's offset.
+    pub(super) writeback: bool,
+    /// Write-out WRITEs this mount refused, by serial; writeback only.
+    pub(super) writeouts: Writeouts,
 }
 impl KernelFilesystem {
     pub fn new(
         queue: MountRequests,
         services: Arc<dyn MountServices>,
         identity: Identity,
+        writeback: bool,
     ) -> Result<Self, DispatchError> {
         if identity.root != queue.identity().root_serial() {
             return Err(DispatchError::Stale);
@@ -42,6 +50,8 @@ impl KernelFilesystem {
             negotiation: Arc::new(OnceLock::new()),
             accounting: Arc::new(Accounting::default()),
             deferred: Deferred::default(),
+            writeback,
+            writeouts: Writeouts::default(),
         })
     }
     pub fn negotiation(&self) -> Arc<OnceLock<Negotiation>> {
@@ -49,6 +59,9 @@ impl KernelFilesystem {
     }
     pub(crate) fn deferred(&self) -> Deferred {
         self.deferred.clone()
+    }
+    pub(crate) fn writeouts(&self) -> Writeouts {
+        self.writeouts.clone()
     }
     pub fn accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()

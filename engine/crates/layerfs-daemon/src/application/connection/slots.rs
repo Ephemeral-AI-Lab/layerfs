@@ -372,12 +372,13 @@ pub enum Disposition {
 
 /// The recovery operation set the reserved slot serves once the daemon is
 /// ControlReady (#547 slice 3): close, workspace status, the operator read
-/// model and reclaim (#547 slice 5). Everything else is refused `Capacity`
+/// model and reclaim (#547 slice 5), plus the writeback drain an unmount
+/// may need. Everything else is refused `Capacity`
 /// and the connection is closed.
 pub fn recovery_request(request: &layerfs_protocol::daemon::Request) -> bool {
     use layerfs_protocol::daemon::Request;
     match request {
-        Request::Status(_) | Request::Unmount(_) => true,
+        Request::Status(_) | Request::Unmount(_) | Request::Drain(_) => true,
         Request::Sdk(call) => {
             call.method == layerfs_protocol::daemon::OPERATION
                 || call.method == layerfs_protocol::daemon::RECLAIM

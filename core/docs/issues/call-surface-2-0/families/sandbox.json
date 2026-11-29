@@ -18,7 +18,7 @@
     "sandbox.create"
    ],
    "help": "start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it",
-   "cli": "layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B]",
+   "cli": "layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B] [--writeback]",
    "positionals": [
     {
      "name": "project",
@@ -44,6 +44,11 @@
      "name": "mount",
      "kind": "Name",
      "help": "also mount this Branch; the Workspace gets the default name, the Branch's name made valid, and the answer is its handle and path"
+    },
+    {
+     "name": "writeback",
+     "kind": "Bool",
+     "help": "mount the `--mount` Workspace with the kernel's writeback cache, as `workspace mount --writeback`; without `--mount` refused `InvalidInput`"
     }
    ],
    "stdin": null,

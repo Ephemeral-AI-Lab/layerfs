@@ -171,7 +171,9 @@ assignment. Earlier wording of these guides is in the
   mappings or requests are finished.
 - **FUSE** preserves permissions, stable identity, coherent caches and exact
   request/open/lookup ownership; qualify both frequent fresh mounts and
-  sustained same-mount calls and Commits. Kernel writeback stays off.
+  sustained same-mount calls and Commits. Kernel writeback is off by
+  default; a Workspace may opt in per mount (`--writeback`), and its
+  Commit, status and normal unmount drain the kernel's dirty pages first.
 - **No artificial caps.** Large files, huge namespaces and mutation bursts use
   indexed or backed state, bounded windows, streaming and backpressure;
   resident containers and transport frames impose no total file, edit,

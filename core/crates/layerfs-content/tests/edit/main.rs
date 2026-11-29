@@ -1,5 +1,6 @@
 mod backed;
 mod batch;
+mod cached;
 mod indexed_view;
 mod localized;
 mod model;

@@ -95,12 +95,7 @@ impl Overlay {
                     if self.orphan_holds(*serial, gen)? {
                         continue;
                     }
-                    self.execute(
-                        StatementKind::Reclaim,
-                        "DELETE FROM fs_inode WHERE inode=?1 AND generation=?2",
-                        &[serial, &gen],
-                        24,
-                    )?;
+                    self.drop_inode(StatementKind::Reclaim, *serial, gen)?;
                 }
                 if let Some(serial) = rows.last() {
                     self.advance_item(item, 3, *serial, -1, &[])?

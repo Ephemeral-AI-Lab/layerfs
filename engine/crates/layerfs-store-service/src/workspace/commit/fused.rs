@@ -145,7 +145,8 @@ pub(super) fn commit_request(
 impl BoundWorkspace {
     /// Whether this Commit is made fused: the Store has a committer, the
     /// Commit is not forced (a forced Commit reads the head it displaces in
-    /// the lane) and the head it must be made over, if any, is the bound one.
+    /// the lane), the head it must be made over, if any, is the bound one,
+    /// and no fold-back merge base is pending.
     pub(super) fn fused_eligible(
         &self,
         snapshot: &BranchSnapshot,
@@ -155,9 +156,15 @@ impl BoundWorkspace {
             .branch
             .head_commit
             .map_or(NodeId::Layer(snapshot.branch.base_layer), NodeId::Commit);
+        // A fold-back's pending merge base always merges, so a fused
+        // attempt (which asserts the bound head) could only race.
+        let merging = self.pending.lock().map_or(true, |pending| {
+            pending.as_ref().is_some_and(|p| p.merge_base.is_some())
+        });
         self.store.committer().is_some()
             && !options.force
             && options.expected.is_none_or(|node| node == bound)
+            && !merging
     }
 
     /// After a fused attempt that published no Commit: the head read and,
