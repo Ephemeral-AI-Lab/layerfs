@@ -31,7 +31,7 @@
 pub(crate) use super::custody::{ExportKept, ExportLeaving, Exported};
 use super::{
     super::{
-        kernel::Kernel,
+        kernel::{Kernel, MountPoint},
         registry::{bound_mut, idle},
         Failure, Service, Success,
     },
@@ -172,11 +172,16 @@ pub struct ExportServingConfig {
     /// the host's mount table, so a test states which mounts exist without
     /// mounting anything.
     pub mount_table: Option<PathBuf>,
+    /// The AppleDouble companions' scratch root: one directory per mounted
+    /// namespace below it. The daemon sets its own directory's
+    /// `appledouble` (D5): several daemons may share one mount home, and
+    /// nothing of one daemon lives in it. [`Self::new`] keeps
+    /// `<mounts>/.appledouble` for tests and examples that own their home.
+    pub spill_root: PathBuf,
 }
 impl ExportServingConfig {
     pub fn new(mounts: PathBuf, command_uid: u32, command_gid: u32, mounter: Mounter) -> Self {
         Self {
-            mounts,
             command_uid,
             command_gid,
             listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -186,6 +191,8 @@ impl ExportServingConfig {
             helper_wait: HELPER_WAIT,
             reap_wait: REAP_WAIT,
             mount_table: None,
+            spill_root: mounts.join(".appledouble"),
+            mounts,
         }
     }
 }
@@ -212,68 +219,36 @@ impl ExportServing {
     pub fn reaped_helpers(&self) -> Vec<(u32, String)> {
         self.helpers.reaped()
     }
-    fn directory(&self, token: WorkspaceToken, name: Option<&str>) -> PathBuf {
-        crate::workspace::kernel::mount_directory(&self.config.mounts, token, name)
-    }
     /// Whether the host's table still lists this mount. The table comes from
     /// the home the daemon owns, never from the mount itself: see [`listed`].
+    /// The folder holding the mount point stands in for the mount home, so
+    /// an adopted point is judged the same way as one in the home.
     fn is_mounted(&self, directory: &str) -> std::io::Result<bool> {
-        let points = mounted_under(&self.config.mounts, self.config.mount_table.as_deref())?;
-        Ok(listed(
-            &points,
-            &self.config.mounts,
-            std::path::Path::new(directory),
-        ))
+        let directory = std::path::Path::new(directory);
+        let home = directory.parent().unwrap_or(&self.config.mounts);
+        let points = mounted_under(home, self.config.mount_table.as_deref())?;
+        Ok(listed(&points, home, directory))
     }
     fn companion_spill_dir(&self, token: WorkspaceToken) -> PathBuf {
         self.spill_root().join(token.namespace.to_string())
     }
-    /// Every companion's scratch directory lives below this one, outside the
-    /// mount home's mounts.
-    fn spill_root(&self) -> PathBuf {
-        self.config.mounts.join(".appledouble")
+    /// Every companion's scratch directory lives below this one, in the
+    /// daemon's own directory, outside every mount home.
+    fn spill_root(&self) -> &std::path::Path {
+        &self.config.spill_root
     }
-    /// At startup, before any Attach: every mount the host still has at or
-    /// under the mount home is one a daemon that ended without unmounting
-    /// left (its export is gone, so the client would hang on it). Each is
-    /// forced off once with the force helper; one line per mount says what
-    /// happened. Nothing is retried. The companions' scratch directories of
-    /// that daemon belong to exports that are gone too, so they go as well;
-    /// nothing else under the mount home is touched.
+    /// At startup, before any Attach: the companions' scratch directories an
+    /// earlier daemon of this directory left belong to exports that are gone,
+    /// so they go; one line says so. Nothing under the mount home is touched
+    /// (D5): another daemon may share it and serve mounts there. The client
+    /// mounts and folders a daemon that ended left are cleared by its
+    /// launcher, which recorded them.
     pub fn reclaim(&self) -> Vec<String> {
-        let mut lines = Vec::new();
         let spill = self.spill_root();
-        if std::fs::remove_dir_all(&spill).is_ok() {
-            lines.push(format!("removed leftovers under {}", spill.display()));
+        match std::fs::remove_dir_all(spill) {
+            Ok(()) => vec![format!("removed leftovers under {}", spill.display())],
+            Err(_) => Vec::new(),
         }
-        let points = match mounted_under(&self.config.mounts, self.config.mount_table.as_deref()) {
-            Ok(points) => points,
-            Err(error) => {
-                lines.push(format!("mount table unreadable: {error}"));
-                return lines;
-            }
-        };
-        lines.extend((points.into_iter()).map(|point| {
-            let text = point.display().to_string();
-            match self.helpers.run(&self.config.mounter.force, 0, &text) {
-                Ran::Done => format!("forced off {text}"),
-                Ran::Busy(detail) | Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
-                    format!("left {text}: {detail}")
-                }
-            }
-        }));
-        // a mount home that outlives its daemon (#846: the home's
-        // `sandbox/<name>/workspaces`) keeps the empty folders a forced
-        // unmount leaves; each goes once (`rmdir` never enters a mount), so
-        // a named mount finds its point free
-        if let Ok(entries) = std::fs::read_dir(&self.config.mounts) {
-            for path in entries.flatten().map(|entry| entry.path()) {
-                if std::fs::remove_dir(&path).is_ok() {
-                    lines.push(format!("removed empty {}", path.display()));
-                }
-            }
-        }
-        lines
     }
 }
 /// The maintained counters of a serving export.
@@ -364,10 +339,10 @@ impl Service {
         &self,
         serving: &ExportServing,
         token: WorkspaceToken,
-        name: Option<&str>,
+        (name, target): (Option<&str>, Option<&str>),
     ) -> Result<Success, Failure> {
         let workspace = self.admit_export(token)?;
-        match self.export_admitted(serving, (token, name), &workspace) {
+        match self.export_admitted(serving, (token, name, target), &workspace) {
             Ok(exported) => {
                 let reply = Reply::Ready(Box::new(exported.ready.clone()));
                 self.settle(token, Kernel::Exported(Box::new(exported)), Activity::Idle);
@@ -410,12 +385,21 @@ impl Service {
     fn export_admitted(
         &self,
         serving: &ExportServing,
-        (token, name): (WorkspaceToken, Option<&str>),
+        (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
     ) -> Result<Exported, Stop> {
         let config = &serving.config;
-        let directory = serving.directory(token, name);
-        crate::workspace::kernel::named_point_free(&directory, name).map_err(Stop::Unattached)?;
+        let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
+            .map_err(Stop::Unattached)?;
+        let (directory, adopted) = (point.path, point.adopted);
+        self.hold_target(token, point.reserved)
+            .map_err(Stop::Unattached)?;
+        // An adopted point is neither created nor removed here.
+        let remove = |directory: &std::path::Path| {
+            if !adopted {
+                drop(std::fs::remove_dir(directory));
+            }
+        };
         let Some(text) = directory
             .to_str()
             .filter(|text| text.len() <= MOUNT_DIRECTORY_LIMIT)
@@ -455,7 +439,10 @@ impl Service {
             return Err(unknown(failure));
         }
         drop(operation);
-        if let Err(error) = std::fs::create_dir(&directory) {
+        if let Err(error) = (!adopted)
+            .then(|| std::fs::create_dir(&directory))
+            .transpose()
+        {
             return Err(Stop::Unattached(kernel_failure(
                 ControlCode::Failed,
                 "attach:directory",
@@ -467,7 +454,7 @@ impl Service {
         }) {
             Ok(mount) => mount,
             Err(failure) => {
-                drop(std::fs::remove_dir(&directory));
+                remove(&directory);
                 return Err(unknown(failure));
             }
         };
@@ -488,7 +475,7 @@ impl Service {
         let server = match started {
             Ok(server) => server,
             Err(error) => {
-                drop(std::fs::remove_dir(&directory));
+                remove(&directory);
                 return Err(self.unwind_export(
                     workspace,
                     mount,
@@ -514,6 +501,7 @@ impl Service {
                         mount,
                         ready: receipt(token, text, mount, port),
                         tracked: false,
+                        adopted,
                     })),
                     evidence: Box::new(()),
                     forced: None,
@@ -521,7 +509,7 @@ impl Service {
             }
             Ran::Busy(detail) | Ran::Failed(detail) => {
                 let released = server.stop();
-                drop(std::fs::remove_dir(&directory));
+                remove(&directory);
                 drop(std::fs::remove_dir(serving.spill_root()));
                 return Err(self.unwind_export(
                     workspace,
@@ -536,6 +524,7 @@ impl Service {
             mount,
             ready: receipt(token, text.clone(), mount, port),
             tracked: serving.is_mounted(&text).unwrap_or(false),
+            adopted,
         })
     }
     /// No client mount and no export of this attempt remains: revoke its
@@ -729,6 +718,7 @@ impl Service {
             mount,
             ready,
             tracked,
+            adopted,
         } = exported;
         let (released, stopped) = match Arc::try_unwrap(server) {
             Ok(mut server) => (server.shutdown(), work(&server)),
@@ -742,6 +732,7 @@ impl Service {
                         mount,
                         ready,
                         tracked,
+                        adopted,
                     },
                     forced,
                 ))
@@ -767,13 +758,16 @@ impl Service {
             );
             return Err(Failure::Retained(Box::new(reply)));
         }
-        drop(std::fs::remove_dir(&ready.directory));
+        if !adopted {
+            drop(std::fs::remove_dir(&ready.directory));
+        }
         if let Some(serving) = self.export.as_ref() {
             drop(std::fs::remove_dir(serving.spill_root()));
         }
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
                 binding.kernel = Kernel::Unattached;
+                binding.target = None;
             }
         }
         self.released

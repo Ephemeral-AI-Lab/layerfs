@@ -161,19 +161,26 @@ impl Service {
                 relinquish_unknown,
             } => self.force_unmount(*token, *relinquish_unknown),
             Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(*token, None, false, timing)
+                self.attach(*token, None, false, None, timing)
             }),
             Request::AttachNamed { token, name } => {
                 crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                    self.attach(*token, Some(name.as_str()), false, timing)
+                    self.attach(*token, Some(name.as_str()), false, None, timing)
                 })
             }
             Request::AttachWith {
                 token,
                 writeback,
                 name,
+                target,
             } => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(*token, name.as_deref(), *writeback, timing)
+                self.attach(
+                    *token,
+                    name.as_deref(),
+                    *writeback,
+                    target.as_deref(),
+                    timing,
+                )
             }),
             Request::Drain(token) => self.drain_request(*token),
             Request::Locate(workspace) => self.locate(*workspace),
@@ -195,6 +202,15 @@ impl Service {
         let workspace = intent.workspace();
         {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            // An idle ending decided under this lock: refused before any effect.
+            if self.is_ending() {
+                return Err(Failure::Kernel(Box::new(KernelFailure {
+                    code: ControlCode::Busy,
+                    phase: "mount:ending",
+                    detail: "the daemon is ending after its idle period; start another".into(),
+                    evidence: None,
+                })));
+            }
             if entries.contains_key(&workspace) {
                 return Err(Failure::Rejected(
                     ControlCode::Busy,
@@ -219,6 +235,7 @@ impl Service {
                 })));
             }
             entries.insert(workspace, Entry::Binding);
+            self.changes.bump();
         }
         let bound = match crate::telemetry::phase(timing, "store.bind", || match intent {
             BindIntent::Id(request) => self.store.bind_placed(self.owner.clone(), request, place),
@@ -244,6 +261,7 @@ impl Service {
                         entries.remove(&workspace);
                         withdrawn = true;
                     }
+                    self.changes.bump();
                 }
                 // a lookup refusal is the answer only once nothing stays admitted
                 if let (Some(refusal), true) = (missing, withdrawn && !failure.uncertain()) {
@@ -284,6 +302,7 @@ impl Service {
                     published: None,
                     writeback: false,
                     attached: false,
+                    target: None,
                 })),
             )
         });
@@ -439,10 +458,26 @@ impl Service {
                 kernel,
                 super::super::kernel::Kernel::Unattached | super::super::kernel::Kernel::Attaching
             );
+            if matches!(kernel, super::super::kernel::Kernel::Unattached) {
+                binding.target = None;
+            }
             binding.kernel = kernel;
             binding.enter(activity);
             binding.epoch = binding.epoch.saturating_add(1);
         }
+    }
+    /// Hands an attach's hold on its explicit mount point to its binding,
+    /// before any kernel effect, so the hold lasts until it is detached. A
+    /// binding that cannot take it refuses the attach (the hold is
+    /// released); a poisoned registry answers `Poisoned` as elsewhere.
+    pub(crate) fn hold_target(
+        &self,
+        token: WorkspaceToken,
+        reserved: Option<super::super::kernel::Reserved>,
+    ) -> Result<(), Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        bound_mut(&mut entries, token)?.target = reserved;
+        Ok(())
     }
     /// After a Commit's answer, hands the overlay reclamation its releases
     /// left queued to the overlay's `layerfs-reclaim` thread and returns: one

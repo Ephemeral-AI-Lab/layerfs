@@ -6,6 +6,8 @@ mod dispatch;
 #[cfg(target_os = "linux")]
 pub mod attributes;
 #[cfg(target_os = "linux")]
+pub mod fusermount;
+#[cfg(target_os = "linux")]
 pub mod mount;
 #[cfg(target_os = "linux")]
 pub mod request;

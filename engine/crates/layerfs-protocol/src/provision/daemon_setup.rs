@@ -53,6 +53,26 @@ pub struct DaemonSetup {
     pub limits: DaemonLimits,
     /// The Store this daemon opens.
     pub store: DaemonStore,
+    /// Opt-in idle ending (host mode). `None`, the daemon never ends by
+    /// itself. Encoded as an optional trailing section, so a setup without
+    /// it has exactly the bytes it had before the field existed.
+    pub idle_exit: Option<IdleExit>,
+}
+/// The one line a daemon that ended by its [`IdleExit`] writes to its log
+/// (stderr) before it exits 0, so its launcher can tell an idle exit from a
+/// crash, which writes neither.
+pub const IDLE_EXIT_MARKER: &str = "LAYERFS_DAEMON_IDLE_EXIT";
+/// The daemon ends by itself once it has held no Workspace for `after_ms`
+/// and it took its launcher's environment guard without waiting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdleExit {
+    /// Quiet period with no bound Workspace and no bind in flight; any bind
+    /// restarts it. Non-zero.
+    pub after_ms: u32,
+    /// Absolute path of the environment's guard file, which the launcher
+    /// holds with an exclusive `flock` across placement and mount. The
+    /// daemon opens it read-only and never creates or writes it.
+    pub guard: String,
 }
 impl DaemonSetup {
     /// Encodes one bounded private config. No operation/flow byte limit is implied.
@@ -79,8 +99,14 @@ impl DaemonSetup {
         out.byte(match self.route {
             KernelRoute::Fuse => 0,
             KernelRoute::Nfs => 1,
+            KernelRoute::FuseUser => 2,
         })?;
         self.store.encode(&mut out)?;
+        if let Some(idle) = &self.idle_exit {
+            out.byte(1)?;
+            out.put(&idle.after_ms.to_be_bytes())?;
+            out.blob(idle.guard.as_bytes())?;
+        }
         Ok(out.0)
     }
     /// Decodes exactly one config without fallback or profile selection.
@@ -106,9 +132,21 @@ impl DaemonSetup {
         let route = match input.byte()? {
             0 => KernelRoute::Fuse,
             1 => KernelRoute::Nfs,
+            2 => KernelRoute::FuseUser,
             _ => return Err(ControlError("daemon route")),
         };
         let store = DaemonStore::decode(&mut input)?;
+        let idle_exit = if input.at_end() {
+            None
+        } else {
+            if input.byte()? != 1 {
+                return Err(ControlError("daemon idle exit"));
+            }
+            Some(IdleExit {
+                after_ms: u32::from_be_bytes(input.array()?),
+                guard: input.text(4096)?,
+            })
+        };
         input.finish()?;
         let value = Self {
             listen,
@@ -121,6 +159,7 @@ impl DaemonSetup {
             command_gid,
             limits,
             store,
+            idle_exit,
         };
         value.check()?;
         Ok(value)
@@ -134,7 +173,15 @@ impl DaemonSetup {
         {
             return Err(ControlError("daemon address/identity"));
         }
-        for v in [&self.overlay, &self.mounts] {
+        let guard = self.idle_exit.as_ref().map(|idle| &idle.guard);
+        if self
+            .idle_exit
+            .as_ref()
+            .is_some_and(|idle| idle.after_ms == 0)
+        {
+            return Err(ControlError("daemon idle exit"));
+        }
+        for v in [&self.overlay, &self.mounts].into_iter().chain(guard) {
             let p = std::path::Path::new(v);
             if !p.is_absolute()
                 || v.len() > 4096
@@ -180,6 +227,7 @@ impl fmt::Debug for DaemonSetup {
             .field("command_gid", &self.command_gid)
             .field("limits", &self.limits)
             .field("store", &self.store)
+            .field("idle_exit", &self.idle_exit)
             .finish()
     }
 }
@@ -192,6 +240,12 @@ pub enum KernelRoute {
     Fuse,
     /// A loopback NFS export.
     Nfs,
+    /// A kernel FUSE mount made for an ordinary user (host mode on Linux):
+    /// the setuid `fusermount3` helper mounts without `allow_other` and
+    /// unmounts with `fusermount3 -u`; the daemon is not root and its
+    /// commands run as its own identity (`command_uid`/`command_gid` equal
+    /// the daemon's).
+    FuseUser,
 }
 impl KernelRoute {
     /// Its stable lowercase name.
@@ -199,6 +253,7 @@ impl KernelRoute {
         match self {
             Self::Fuse => "fuse",
             Self::Nfs => "nfs",
+            Self::FuseUser => "fuse-user",
         }
     }
     /// The route named `text`, or `None`.
@@ -206,6 +261,7 @@ impl KernelRoute {
         match text {
             "fuse" => Some(Self::Fuse),
             "nfs" => Some(Self::Nfs),
+            "fuse-user" => Some(Self::FuseUser),
             _ => None,
         }
     }

@@ -32,9 +32,18 @@ pub(super) fn read(path: &Path) -> io::Result<DaemonSetup> {
     let config = DaemonSetup::decode(&bytes).map_err(|_| invalid("private config fields"))?;
     super::serving::check_route(config.route)?;
     // The NFS route opens no FUSE device and the native route runs its
-    // commands as the daemon's own user, unconfined (no isolation); every
-    // other route keeps the two identities apart.
-    if config.command_uid == uid && !super::serving::nfs_route(&config) {
+    // commands as the daemon's own user, unconfined (no isolation). The
+    // fuse-user route mounts without `allow_other`, so only the daemon's own
+    // identity reaches its mounts: its commands must share it. Every other
+    // route keeps the two identities apart.
+    if super::serving::user_route(&config) {
+        if config.command_uid != uid || config.command_gid != nix::unistd::Gid::effective().as_raw()
+        {
+            return Err(invalid(
+                "fuse-user route: commands must run as the daemon's own identity",
+            ));
+        }
+    } else if config.command_uid == uid && !super::serving::nfs_route(&config) {
         return Err(invalid("command and daemon identities must differ"));
     }
     // One early reservation restores any value below the refill window; a

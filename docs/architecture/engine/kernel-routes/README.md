@@ -51,7 +51,9 @@ generated from [`support.rs`](../../../../control/crates/layerfs-machine/src/tab
 `"nfs"` for the macOS `host` platform only; `"fuse"` for macOS docker,
 apple-container and lima and for Linux `host` and docker; `null` (unsupported)
 for every other row, Windows included
-([Control: Machines](../../control/machines/README.md)).
+([Control: Machines](../../control/machines/README.md)). A daemon launched for
+host mode on Linux takes `fuse-user` instead: FUSE mounted for an ordinary
+user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
 
 ## What it does
 
@@ -143,7 +145,7 @@ stable media.
 
 | Rule | Enforced by |
 | --- | --- |
-| The kernel decides access: `allow_other,default_permissions`; the library uid filter is off (`SessionACL::All`) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs), [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
+| The kernel decides access: `allow_other,default_permissions` (on `fuse-user` no `allow_other`: only the owner's identity enters); the library uid filter is off (`SessionACL::All`) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs), [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
 | Every inode shows the configured command uid and gid; a chown to anything else is `EPERM`; mode bits beyond `0o7777` and special files are refused | [`unsupported.rs`](../../../../engine/crates/layerfs-vfs/src/requests/unsupported.rs), [`create.rs`](../../../../engine/crates/layerfs-vfs/src/requests/create.rs) |
 | Stable identity: one serial per inode for the mount's life, across rename, Commit and install; NFS handles are stable per mount and stale across mounts | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs), [`handle.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/handle.rs) |
 | Exact request ownership: each received unit has one disposition; a failure is retained with its future and inputs, never replayed | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs), [`failure.rs`](../../../../engine/crates/layerfs-fuse/src/request/failure.rs) |
@@ -185,6 +187,9 @@ stable media.
 | --- | --- | --- | --- |
 | [`mount.rs`](../../../../engine/crates/layerfs-daemon/tests/kernel/mount.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test kernel mount -- --test-threads=1` | Linux, `/dev/fuse`, `SYS_ADMIN` | The complete root read through ordinary calls with exact modes, times, owners, listings, bytes and link targets; refusals; reversible Busy; full drain; two Workspaces mounted independently |
 | [`coherence.rs`](../../../../engine/crates/layerfs-daemon/tests/kernel/coherence.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test kernel coherence -- --test-threads=1` | Linux, `/dev/fuse`, `SYS_ADMIN` | Shared-mapping stores are published; a LOOKUP racing create, unlink or rename never binds a stale inode; under concurrent append no size or read is behind a returned write and reads never shrink ([sizes in flight](fuse.md#sizes-while-a-write-is-in-flight)) |
+| [`fuse_user.rs`](../../../../engine/crates/layerfs-daemon/tests/standalone/fuse_user.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test fuse_user -- --test-threads=1` | Linux, `/dev/fuse`, `fusermount3` (package `fuse3`); run as an ordinary user, or as root (the daemon and commands then run as `nobody`) | The real daemon on `fuse-user`: an explicit target adopted, served without `allow_other` (root is refused), committed and kept; the home's folder with writeback; a full target refused before any mount; forced unmount when the abort control is bound; another command identity refuses startup; a fake `fusermount3` first on the daemon's `PATH` that stalls is killed at `HELPER_WAIT` and the attach refused with nothing mounted; one that mounts but keeps the device has its mount found in the table and detached once |
+| [`explicit_target.rs`](../../../../engine/crates/layerfs-daemon/tests/mounted/explicit_target.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test mounted explicit_target -- --test-threads=1` | Linux, `/dev/fuse`, `SYS_ADMIN` | The direct route at an explicit target: a full one refused at `attach:target`, an empty one adopted, served through `allow_other` and kept after unmount; a held target refused to a second Workspace, sequential or racing, with nothing stacked, and freed by the unmount; a tmpfs mount point and a symbolic link refused; a target under a hung (unserved) FUSE mount stalls only its own attach while another attach and an unmount proceed |
+| [`daemon.rs`](../../../../engine/crates/layerfs-nfs/tests/export/daemon.rs) `explicit_target` | `cargo +1.85.1 test --locked -p layerfs-nfs --test export explicit_target` | macOS, Linux (recording helpers) | The NFS route at an explicit target: refusals before any helper, adoption, and one Workspace holding a target (sequential, another spelling, racing; freed at unmount) |
 | [`dispatch.rs`](../../../../engine/crates/layerfs-fuse/tests/request/dispatch.rs) | `cargo +1.85.1 test --locked -p layerfs-fuse --test request dispatch` | any (no kernel) | A parked request resumes on its own thread and drain waits for it; a panic keeps its future and another mount stays usable |
 | [`protocol.rs`](../../../../engine/crates/layerfs-nfs/tests/export/protocol.rs) | `cargo +1.85.1 test --locked -p layerfs-nfs --test export protocol` | any (no network) | XDR round trips and bounds, fragment joining and `RECORD_LIMIT`, `AUTH_UNIX` headers, handles stable per mount and stale after it |
 | [`write.rs`](../../../../engine/crates/layerfs-nfs/tests/standalone/write.rs) | `cargo +1.85.1 test --locked -p layerfs-nfs --test write` | any (in-process loopback export, no kernel mount) | Every changing NFS procedure; tickets released only after the reply; silly renames and AppleDouble names |

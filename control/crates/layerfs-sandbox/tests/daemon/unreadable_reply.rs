@@ -73,6 +73,7 @@ fn an_sdk_refusal_passes_through_only_for_attach_with_and_drain() {
         token: token(),
         writeback: true,
         name: None,
+        target: None,
     };
     assert_eq!(refusal(&answered(attach)), Some(unsupported.clone()));
     assert_eq!(

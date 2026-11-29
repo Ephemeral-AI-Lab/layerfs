@@ -43,3 +43,7 @@ path = "tests/standalone/unmount_stalled.rs"
 [[test]]
 name = "negotiation_flags"
 path = "tests/standalone/negotiation_flags.rs"
+
+[[test]]
+name = "fuse_user"
+path = "tests/standalone/fuse_user.rs"

@@ -141,6 +141,7 @@ fn native_create(
             pager_kib: 1024,
             serial_low_water: 0,
         },
+        idle_exit: None,
     };
     let request = ProviderCreate {
         setup,

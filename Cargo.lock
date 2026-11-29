@@ -780,6 +780,7 @@ dependencies = [
  "layerfs-vfs",
  "libc",
  "nix",
+ "rustix",
 ]
 
 [[package]]

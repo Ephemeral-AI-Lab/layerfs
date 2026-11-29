@@ -31,7 +31,14 @@ pub const RECEIVE_LOOPS: usize = crate::RECEIVE_SLOTS;
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     /// A new directory created by this attach; an existing path is refused.
+    /// With `adopted`, an existing empty directory the caller checked, which
+    /// this attach neither creates nor removes.
     pub directory: PathBuf,
+    /// `directory` is an explicit mount point (host mode `--path`): it is
+    /// mounted on as it is and kept at every detach and failure.
+    pub adopted: bool,
+    /// Who makes and removes the kernel mount.
+    pub mounting: crate::mount::Mounting,
     /// Daemon identity recorded as the mount owner, never the command identity.
     pub owner_uid: u32,
     pub owner_gid: u32,
@@ -54,6 +61,10 @@ pub struct SessionConfig {
 pub struct KernelSession {
     pub(super) mount: KernelMount,
     pub(super) directory: PathBuf,
+    /// An adopted directory, which no path of this session removes.
+    pub(super) adopted: bool,
+    /// Who removes the kernel mount: every detach of this session uses it.
+    pub(super) mounting: crate::mount::Mounting,
     /// The one removal attempt after a known detach, including its original error.
     pub(super) removed: Option<io::Result<()>>,
     pub(super) queue: MountRequests,
@@ -266,6 +277,10 @@ pub enum AttachRemainder {
     },
     /// Detach, join or request drain is not established; all handles are kept.
     Retained(Box<Undrained>),
+    /// The `fusermount3` helper answered no device and a mount it may have
+    /// made is not known gone (see the cause); no connection of this
+    /// attempt exists to detach, and its directory is kept.
+    Helper { lane: Option<DispatchError> },
 }
 /// Original failing boundary; a later attach is a new operation, never a replay.
 #[derive(Debug)]
@@ -340,7 +355,8 @@ pub struct Drained {
     pub outcome: Option<SessionOutcome>,
     pub work: MountWork,
     pub opcodes: OpcodeWork,
-    /// The one removal attempt of the now unmounted directory.
+    /// The one removal attempt of the now unmounted directory; `Ok` with
+    /// no attempt for an adopted directory, which is kept.
     pub removed: io::Result<()>,
     /// Present when forced teardown drained this connection.
     pub forced: Option<Forced>,

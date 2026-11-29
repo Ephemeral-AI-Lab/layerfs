@@ -214,7 +214,7 @@ does not hold uses the companions.
 | --- | --- | --- | --- |
 | `HELD` | 65,536 slotted companion entries | `Companions::admits` decides the bound in one place, before anything is committed: CREATE, and a WRITE, SETATTR or RENAME that needs a new slot, first reclaim the orphan slotted companions outside the companion lock, once, and then answer the whole operation `NFS3ERR_NOSPC` with the body, its length and its name as they were (CREATE also increments `names_refused` and logs at most once per 60 s per export). A call whose commit needs I/O in between (`Companions::reserve`) holds the slot from the decision, so the bound holds when calls race for the last one | [`companions.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/companions.rs) |
 | `FILE_BYTES` | 1 MiB per companion | WRITE / SETATTR `NFS3ERR_FBIG` | [`companions.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/companions.rs) |
-| `RESIDENT_BYTES` | 32 MiB of companion bodies in all: a body kept as written at its length, a decoded one as `Image::cost`; an edit that leaves a body whole decodes it as it records it, so the count may stand one decoded body over until the next edit needs room | Spill the least recently touched bodies, decoded ones included, to `companion_spill_dir` (`<mounts>/.appledouble/<namespace>/<serial>`); host disk I/O errors map to `NFS3ERR_NOSPC` (`ENOSPC`/`EDQUOT`), `NFS3ERR_FBIG` (`EFBIG`), `NFS3ERR_ACCES` (`EACCES`), `NFS3ERR_PERM` (`EPERM`), `NFS3ERR_ROFS` (`EROFS`) or `NFS3ERR_IO` | [`companions.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/companions.rs), [`spill.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/spill.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| `RESIDENT_BYTES` | 32 MiB of companion bodies in all: a body kept as written at its length, a decoded one as `Image::cost`; an edit that leaves a body whole decodes it as it records it, so the count may stand one decoded body over until the next edit needs room | Spill the least recently touched bodies, decoded ones included, to `companion_spill_dir` (`<daemon directory>/appledouble/<namespace>/<serial>`); host disk I/O errors map to `NFS3ERR_NOSPC` (`ENOSPC`/`EDQUOT`), `NFS3ERR_FBIG` (`EFBIG`), `NFS3ERR_ACCES` (`EACCES`), `NFS3ERR_PERM` (`EPERM`), `NFS3ERR_ROFS` (`EROFS`) or `NFS3ERR_IO` | [`companions.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/companions.rs), [`spill.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/spill.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 | `DECODED_ENTRY_BYTES` | 128 KiB counted for one decoded companion: a cap on what one decoded body is charged, not on what a companion may store | A whole image costing more, or costing at least its own length (many small attributes), keeps its bytes as written, is charged at their length and still takes no `HELD` slot | [`companions.rs`](../../../../engine/crates/layerfs-nfs/src/apple_double/companions.rs) |
 
 A companion whose main inode the export knows belongs to that inode rather than
@@ -307,8 +307,10 @@ is already on disk. With no spill directory, a body that does not fit evicts
 nothing. Eviction follows `Companions::by_use`, the
 `(used tick, serial)` order kept on attach, detach and every use: the victim is
 the first entry (O(log n) per round, no walk of the index), and the rounds end
-when no companion holding memory is left. `ExportServing::reclaim` and release
-delete `<mounts>/.appledouble`.
+when no companion holding memory is left. `ExportServing::reclaim` (at daemon
+start) and release delete the spill root, `appledouble` in the daemon's own
+directory (beside its `overlay/` folder). It never lives in the mount home,
+which several daemons may share (D5).
 
 Release logs one line per export that still holds companions:
 `held= slotted= decoded= resident_bytes= unreachable=`. `unreachable` counts the

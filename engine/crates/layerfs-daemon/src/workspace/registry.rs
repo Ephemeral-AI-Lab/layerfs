@@ -11,7 +11,11 @@ use layerfs_store_service::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::Duration,
 };
 pub(crate) struct Binding {
     pub kernel: Kernel,
@@ -32,6 +36,9 @@ pub(crate) struct Binding {
     /// A kernel connection or export ever served this binding: until then
     /// its overlay holds only what its bind wrote.
     pub attached: bool,
+    /// The explicit mount point its attach holds, released when its kernel
+    /// is known detached (Unattached) or the binding goes.
+    pub target: Option<super::kernel::Reserved>,
 }
 impl Binding {
     /// Enters `activity` at its first phase; its start time moves only when
@@ -73,6 +80,53 @@ pub struct Service {
     pub(super) export: Option<Arc<super::nfs::export::ExportServing>>,
     /// What the last stopped export gave back, for diagnostics.
     pub(super) released: Mutex<Option<(WorkspaceToken, layerfs_nfs::Released)>>,
+    /// Each registry admission and departure, for the opt-in idle ending.
+    pub(super) changes: Changes,
+    /// Set once, under the registry lock, by [`Service::close_if_idle`]:
+    /// every later bind is refused before any Store effect.
+    pub(super) ending: AtomicBool,
+    /// Explicit mount points held by this daemon's Workspaces.
+    pub(super) targets: super::kernel::Targets,
+}
+/// A count of registry admissions and departures that a waiter can sleep on.
+/// It is moved after the registry changed, so a waiter that read the count
+/// before reading the registry sees every later change.
+#[derive(Debug, Default)]
+pub struct Changes {
+    count: Mutex<u64>,
+    moved: Condvar,
+}
+impl Changes {
+    pub(super) fn bump(&self) {
+        if let Ok(mut count) = self.count.lock() {
+            *count = count.wrapping_add(1);
+            self.moved.notify_all();
+        }
+    }
+    /// The current count; `None` when poisoned.
+    pub fn count(&self) -> Option<u64> {
+        self.count.lock().ok().map(|count| *count)
+    }
+    /// Sleeps until the count is no longer `seen`, however long that takes.
+    pub fn wait_moved(&self, seen: u64) {
+        if let Ok(count) = self.count.lock() {
+            drop(self.moved.wait_while(count, |count| *count == seen));
+        }
+    }
+    /// Sleeps until the count is no longer `seen` or `wait` passed: true
+    /// when it moved (or the lock is poisoned).
+    pub fn moved(&self, seen: u64, wait: Duration) -> bool {
+        let Ok(count) = self.count.lock() else {
+            return true;
+        };
+        match self
+            .moved
+            .wait_timeout_while(count, wait, |count| *count == seen)
+        {
+            Ok((count, _)) => *count != seen,
+            Err(_) => true,
+        }
+    }
 }
 impl Service {
     /// Binds control to the already initialized owner and its configured capacity.
@@ -85,6 +139,9 @@ impl Service {
             kernel: None,
             export: None,
             released: Mutex::new(None),
+            changes: Changes::default(),
+            ending: AtomicBool::new(false),
+            targets: super::kernel::Targets::default(),
         }
     }
     /// Binds control and NFS serving (the native route's mount entry) to the
@@ -129,6 +186,30 @@ impl Service {
     /// Workspaces bound or binding; None when the registry is poisoned.
     pub fn workspaces(&self) -> Option<usize> {
         self.entries.lock().ok().map(|entries| entries.len())
+    }
+    /// The registry's admissions and departures.
+    pub fn changes(&self) -> &Changes {
+        &self.changes
+    }
+    /// The idle ending's decision, atomic with every bind: under the
+    /// registry lock, when the registry is empty and [`Changes`] still
+    /// counts `seen`, the Service is marked ending and true is returned.
+    /// From then on every bind is refused `Busy` at `mount:ending` before
+    /// any Store effect. Otherwise nothing changes. Never undone.
+    pub fn close_if_idle(&self, seen: u64) -> bool {
+        let Ok(entries) = self.entries.lock() else {
+            return false;
+        };
+        if !entries.is_empty() || self.changes.count() != Some(seen) {
+            return false;
+        }
+        self.ending.store(true, Ordering::Release);
+        true
+    }
+    /// Whether [`Self::close_if_idle`] ended this Service. Read under the
+    /// registry lock by a bind's admission.
+    pub(super) fn is_ending(&self) -> bool {
+        self.ending.load(Ordering::Acquire)
     }
     pub(super) fn admit(
         &self,
@@ -203,6 +284,7 @@ impl Service {
                 .collect(),
             Err(_) => Vec::new(),
         };
+        self.changes.bump();
         for workspace in workspaces {
             let _ = workspace.close();
         }

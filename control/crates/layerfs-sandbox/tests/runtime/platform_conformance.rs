@@ -51,7 +51,7 @@ fn every_host() -> impl Iterator<Item = HostOs> {
 /// The mount driver a backend must have to serve `route`.
 fn driver(route: KernelRoute) -> MountDriver {
     match route {
-        KernelRoute::Fuse => MountDriver::Fuse,
+        KernelRoute::Fuse | KernelRoute::FuseUser => MountDriver::Fuse,
         KernelRoute::Nfs => MountDriver::LoopbackNfs,
     }
 }
