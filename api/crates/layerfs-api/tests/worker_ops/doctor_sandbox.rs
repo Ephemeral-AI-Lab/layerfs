@@ -347,6 +347,59 @@ fn daemon(home: &Path, mode: Mode) -> (String, std::thread::JoinHandle<usize>) {
     (address, handle)
 }
 #[test]
+fn every_daemon_of_the_sandbox_is_checked() {
+    // records layout 4: two Stores' daemons. Store `s`'s answers (33
+    // Workspaces); Store `t`'s has no saved keys. Both are checked: `t`'s
+    // finding names its Store, and `s`'s Workspaces are still listed
+    let home = home();
+    write_entity(
+        &paths::store_record(&home, "t"),
+        &SdkValue::map([
+            ("kind", t("sqlite")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ]),
+    )
+    .unwrap();
+    write_entity(
+        &paths::sandbox_record(&home, "sb"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("sb")),
+            ("environment", local_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![
+                    SdkValue::map([("store", t("s")), ("state", t("started"))]),
+                    SdkValue::map([("store", t("t")), ("state", t("started"))]),
+                ]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let (_, server) = daemon(&home, Mode::Pages);
+    let report = run(&home);
+    assert_eq!(
+        check(&report, "sandbox.daemon_keys").get_text("outcome"),
+        Some("fail"),
+        "{report:?}"
+    );
+    assert_eq!(
+        check(&report, "sandbox.daemon_ready").get_text("outcome"),
+        Some("pass"),
+        "{report:?}"
+    );
+    let findings = list(&report, "findings");
+    let keys = (findings.iter())
+        .find(|f| f.get_text("check") == Some("sandbox.daemon_keys"))
+        .unwrap_or_else(|| panic!("{report:?}"));
+    let said = keys.get_text("message").unwrap();
+    assert!(said.starts_with("its daemon of Store t: "), "{said}");
+    assert_eq!(workspaces(&report).len(), 33, "{report:?}");
+    assert_eq!(server.join().unwrap(), 2);
+    std::fs::remove_dir_all(home).unwrap();
+}
+#[test]
 fn local_daemon_pages_are_complete_authenticated_and_leave_every_file_unchanged() {
     let home = home();
     sandbox(&home, layerfs_home::names::HOST_MACHINE, local_record());

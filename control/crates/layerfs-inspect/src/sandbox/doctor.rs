@@ -478,12 +478,17 @@ fn operation(record: &SandboxRecord, checks: &mut Checks) {
     }
 }
 
-/// The live checks of a daemon on this kernel, or behind a forward: its
-/// runtime (not behind a forward), its saved keys, its daemon and its
-/// Workspace list, and whether its saved keys changed meanwhile. A
-/// worker's report is this too, from the worker's own root. Records layout
-/// 4: the daemon checked is the Sandbox's first (its Stores in order),
-/// whose keys are in its folder `daemon/<store>/`; a Sandbox that runs no
+/// The live checks of a Sandbox's daemons on this kernel, or behind a
+/// forward: its runtime (not behind a forward), then each daemon's saved
+/// keys, the daemon and its Workspace list, and whether its saved keys
+/// changed meanwhile. A worker's report is this too, from the worker's own
+/// root. Records layout 4: every daemon is checked (its Stores in order),
+/// each from its folder `daemon/<store>/`, into checks of its own whose
+/// messages then name its Store (when it has more than one). A daemon
+/// whose readiness did not pass is put last, so the gate's readiness look
+/// (the last observation) sees it when its checks got that far; one that
+/// failed earlier keeps its finding without blocking another daemon's
+/// Workspaces. Its Workspaces are every daemon's; a Sandbox that runs no
 /// daemon yet has none to check.
 fn local(
     home: &Path,
@@ -493,23 +498,74 @@ fn local(
     forwarded: bool,
     seen: &mut Observed,
 ) {
-    let name = record.name();
     if !forwarded && !runtime::local(home, record, checks) {
         return;
     }
     if !forwarded {
         super::super::machine::network::sandbox(record, checks);
     }
-    let directory = record.dir(home);
-    const KEYS: &str = "sandbox.daemon_keys";
-    let Some(store) = record.stores().into_iter().next() else {
+    let stores = record.stores();
+    if stores.is_empty() {
         checks.pass(
-            KEYS,
+            "sandbox.daemon_keys",
             "it runs no daemon yet: its first mount from a Store starts one",
         );
         return;
+    }
+    let directory = record.dir(home);
+    let mut observed: Vec<(String, Checks, Option<channel::Observed>)> = (stores.into_iter())
+        .map(|store| {
+            let mut own = Checks::default();
+            let listed = daemon(record, &directory, &store, budget, &mut own, forwarded);
+            (store, own, listed)
+        })
+        .collect();
+    let ready = |own: &Checks| matches!(own.outcome("sandbox.daemon_ready"), Some(("pass", _)));
+    observed.sort_by_key(|(_, own, _)| !ready(own));
+    let several = observed.len() > 1;
+    let mut listing = Listing::NotAsked;
+    let mut rows = Vec::new();
+    for (store, own, listed) in observed {
+        let lead = match several {
+            true => format!("its daemon of Store {store}: "),
+            false => String::new(),
+        };
+        checks.absorb(own, &lead);
+        let Some((one, listed)) = listed else {
+            continue;
+        };
+        rows.extend(listed);
+        listing = match (listing, one) {
+            (Listing::NoVerdict(reason), _) | (_, Listing::NoVerdict(reason)) => {
+                Listing::NoVerdict(reason)
+            }
+            (Listing::Read, _) | (_, Listing::Read) => Listing::Read,
+            _ => Listing::NotAsked,
+        };
+    }
+    seen.listing = listing;
+    let recorded = workspace::recorded(&directory);
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    seen.workspaces = match listing {
+        Listing::NotAsked => Vec::new(),
+        _ => workspace::seen(record.name(), &recorded, rows),
     };
-    let folder = layerfs_sandbox::record::discovery::daemon_dir(&directory, &store);
+}
+
+/// The live checks of Sandbox `record`'s daemon of Store `store`, whose
+/// keys are in `directory`'s `daemon/<store>/`: its Workspace list, when
+/// its keys were read.
+fn daemon(
+    record: &SandboxRecord,
+    directory: &Path,
+    store: &str,
+    budget: &Budget,
+    checks: &mut Checks,
+    forwarded: bool,
+) -> Option<channel::Observed> {
+    let name = record.name();
+    const KEYS: &str = "sandbox.daemon_keys";
+    let folder = layerfs_sandbox::record::discovery::daemon_dir(directory, store);
     let modified = || {
         std::fs::metadata(folder.join("control.json"))
             .and_then(|m| m.modified())
@@ -525,12 +581,17 @@ fn local(
             );
             checks.fix(KEYS, remove_fix(name));
             checks.evidence(KEYS, cause("missing_or_unreadable"));
-            return;
+            return None;
         }
     };
-    let forward_endpoint = (record.daemon())
-        .and_then(|d| d.forward())
-        .and_then(|f| f.address());
+    // its own entry's forward (records layout 4), else the record's
+    let forward_endpoint = (record.daemon_of(store))
+        .and_then(|entry| entry.forward().and_then(|f| f.address()))
+        .or_else(|| {
+            (record.daemon())
+                .and_then(|d| d.forward())
+                .and_then(|f| f.address())
+        });
     let saved_endpoint = keys
         .get_text("endpoint")
         .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
@@ -551,9 +612,9 @@ fn local(
                 ),
             ]),
         );
-        return;
+        return None;
     }
-    let (listing, rows) = channel::observe(name, &keys, budget, checks);
+    let listed = channel::observe(name, &keys, budget, checks);
     const OBSERVATION: &str = "sandbox.observation";
     match before == modified() {
         true => checks.pass(
@@ -562,10 +623,5 @@ fn local(
         ),
         false => checks.unknown(OBSERVATION, "its daemon's saved keys changed while read"),
     }
-    seen.listing = listing;
-    let recorded = workspace::recorded(&directory);
-    seen.workspaces = match listing {
-        Listing::NotAsked => Vec::new(),
-        _ => workspace::seen(name, &recorded, rows),
-    };
+    Some(listed)
 }

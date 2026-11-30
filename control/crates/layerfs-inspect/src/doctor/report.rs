@@ -693,6 +693,28 @@ impl Checks {
         let index = self.latest.get(id).copied().flatten()?;
         self.checks.get_mut(index)
     }
+    /// Adds `other`'s observations after this one's, each message led by
+    /// `lead` (which of several things of one kind it is about: a
+    /// Sandbox's daemon of one Store), with its fix, evidence and reason
+    /// as observed. The later of two observations of one check is the one
+    /// [`Checks::outcome`] answers.
+    pub fn absorb(&mut self, other: Checks, lead: &str) {
+        self.truncated |= other.truncated;
+        for check in other.checks {
+            let message = format!("{lead}{}", check.message);
+            self.add(&check.id, check.outcome, check.severity, message);
+            let index = self.latest.get(&check.id).copied().flatten();
+            if let Some(kept) = index.and_then(|index| self.checks.get_mut(index)) {
+                kept.fix = check.fix;
+                kept.evidence = check.evidence;
+                kept.evidence_on_pass = check.evidence_on_pass;
+                kept.about = check.about;
+                kept.from = check.from;
+                kept.reason = check.reason;
+                kept.waits = check.waits;
+            }
+        }
+    }
     /// The observations as a worker sends them to the host: `checks`, one
     /// row per retained observation (`id`, `outcome`, `severity`,
     /// `message`, `fix`, `evidence`), and whether any was left out
