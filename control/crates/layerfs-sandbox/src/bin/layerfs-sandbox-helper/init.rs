@@ -66,6 +66,12 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
         None::<&str>,
     )
     .map_err(|error| format!("making the Sandbox's mount tree private: {error}"))?;
+    // the Sandbox's directory, opened while this mount namespace still
+    // shows it: the inner stage pivots to the private root in this same
+    // namespace and the commands' view covers the daemon's folder, so
+    // [`READY`] is written through this handle, never by its path
+    let directory = File::open(&spec.sandbox)
+        .map_err(|error| format!("opening {}: {error}", spec.sandbox.display()))?;
     let executable =
         std::env::current_exe().map_err(|error| format!("this helper's own path: {error}"))?;
     let (machine, sandbox) = netns::wire(&spec)?;
@@ -97,7 +103,7 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
     // `/proc/<this pid>/ns/mnt`; a failure ends the Sandbox before its
     // daemon starts, so no command ever runs without it
     let viewed = view(gate, spec.resolver.as_deref()).and_then(|made| match made {
-        true => ready(&spec.sandbox, inner.id()),
+        true => ready(&directory, inner.id()),
         false => Ok(()),
     });
     if let Err(error) = viewed {
@@ -131,15 +137,24 @@ pub(super) fn inner(spec_path: &Path) -> Result<i32, String> {
     }
 }
 
-/// Writes [`READY`] in Sandbox directory `sandbox`: the inner stage's host
-/// process id `inner`, written whole to a temporary name and renamed, so the
-/// launcher never reads half of it.
-fn ready(sandbox: &Path, inner: u32) -> Result<(), String> {
-    let file = sandbox.join(READY);
-    let written = sandbox.join(".ready");
-    fs::write(&written, format!("{inner}\n"))
-        .and_then(|()| fs::rename(&written, &file))
-        .map_err(|error| format!("writing {}: {error}", file.display()))
+/// Writes [`READY`] in the Sandbox's directory, open as `directory`: the
+/// inner stage's host process id `inner`, written whole to a temporary name
+/// and renamed, so the launcher never reads half of it.
+fn ready(directory: &File, inner: u32) -> Result<(), String> {
+    use nix::fcntl::{openat, renameat, OFlag};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC;
+    let written = (|| -> std::io::Result<()> {
+        let mut file = File::from(openat(
+            directory,
+            ".ready",
+            flags,
+            Mode::from_bits_truncate(0o600),
+        )?);
+        file.write_all(format!("{inner}\n").as_bytes())?;
+        Ok(renameat(directory, ".ready", directory, READY)?)
+    })();
+    written.map_err(|error| format!("writing the Sandbox's {READY}: {error}"))
 }
 
 /// The outer stage's half of the gate: once the inner stage says its root

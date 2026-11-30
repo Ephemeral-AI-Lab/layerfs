@@ -19,7 +19,7 @@ use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
 use layerfs_protocol::provision::manifest::StoreManifest;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::{DaemonStore, KernelRoute};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -737,6 +737,26 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
 /// Workspaces, under the Sandbox folder's guard, which the caller holds
 /// (`route::place`). Its Store's mount intents are not ended here: nothing
 /// proves its mounts dead to the Store.
+/// Clears `points`, a dead daemon's Workspace mounts, inside the running
+/// namespaces Sandbox `id` recorded in `directory`; one that no longer runs
+/// took them with it.
+fn clear_inside(
+    host: &Host,
+    (id, directory): (&str, &Path),
+    points: &[PathBuf],
+) -> Result<(), SdkRefusal> {
+    let Some(value) = crate::record::discovery::started(directory)? else {
+        return Ok(());
+    };
+    match crate::record::reopen::recorded(host, id, &value)?.reopen() {
+        Ok(environment) => environment
+            .clear_mounts(points)
+            .map_err(crate::route::daemon::refusal::wire),
+        Err(error) if error.container_stopped() => Ok(()),
+        Err(error) => Err(crate::route::daemon::refusal::wire(error)),
+    }
+}
+
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
@@ -757,6 +777,18 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             format!("clearing the mounts of Sandbox {id}'s daemon of Store {store}: {error}"),
         )
     })?;
+    // a namespaces Sandbox's are in its own mount namespace
+    if !process && !points.is_empty() {
+        clear_inside(host, (id, &directory), &points).map_err(|error| {
+            refused(
+                "Failed",
+                format!(
+                    "clearing the mounts of Sandbox {id}'s daemon of Store {store}: {}",
+                    error.message
+                ),
+            )
+        })?;
+    }
     if let Some(value) = crate::record::discovery::daemon_record(&directory, store)? {
         crate::record::reopen::recorded_daemon(host, id, &value)?
             .stopped()

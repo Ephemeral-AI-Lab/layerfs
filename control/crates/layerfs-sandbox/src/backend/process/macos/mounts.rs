@@ -61,12 +61,23 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
 /// the environment's mount home `home` is removed once (`rmdir`, which
 /// never enters a mount; one already gone or not empty is left), so the
 /// next daemon of that Store finds the name free. A host `--path` folder
-/// is the caller's and stays. A point is matched by its path or its real
-/// path.
+/// is the caller's and stays. A point is matched by its path or by its
+/// folder's real path and its own name: a dead NFS point itself is never
+/// resolved or `stat`ed, which can block on its soft mount while the
+/// Sandbox's guard is held.
 pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
+    let real = |point: &PathBuf| -> Option<PathBuf> {
+        Some(
+            point
+                .parent()?
+                .canonicalize()
+                .ok()?
+                .join(point.file_name()?),
+        )
+    };
     let wanted = |table: &[PathBuf]| -> Vec<PathBuf> {
         (points.iter())
-            .flat_map(|point| [Some(point.clone()), point.canonicalize().ok()])
+            .flat_map(|point| [Some(point.clone()), real(point)])
             .flatten()
             .filter(|point| table.contains(point))
             .collect()
@@ -77,9 +88,9 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     if !wanted(&super::mount_points()?).is_empty() {
         return Err(io::Error::other("a mount of the dead daemon remains"));
     }
-    let real = home.canonicalize().ok();
+    let home_real = home.canonicalize().ok();
     let in_home = |point: &&PathBuf| {
-        point.starts_with(home) || real.as_deref().is_some_and(|r| point.starts_with(r))
+        point.starts_with(home) || home_real.as_deref().is_some_and(|r| point.starts_with(r))
     };
     for point in points.iter().filter(in_home) {
         drop(std::fs::remove_dir(point));

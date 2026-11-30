@@ -19,6 +19,8 @@ libc = "=0.2.189"
 nix = { version = "=0.31.3", features = [
     "poll",
     "socket",
+    # SCM_CREDENTIALS messages: the helper's daemon id across PID namespaces
+    "uio",
     "fs",
     "signal",
     "mount",

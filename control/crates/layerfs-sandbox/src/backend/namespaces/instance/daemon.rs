@@ -59,6 +59,54 @@ fn guest(environment: &Path, path: &Path) -> Result<PathBuf, RuntimeError> {
         .map_err(|_| RuntimeError::Protocol("namespaces daemon path"))
 }
 
+/// Reclaims the folder `paths` of a daemon whose start ended before its
+/// record was saved (its caller crashed): the caller starts one only when
+/// no record names a daemon of that Store, under the Sandbox's guard. A
+/// daemon of that start still running is found by what the folder holds,
+/// its setup: a process of the Sandbox's cgroup leaf whose command line
+/// has `--config` and that setup's path inside the root. It is stopped
+/// (TERM, 5 s, KILL), then the folder is removed. One still there after
+/// KILL refuses the start, and the folder stays.
+fn reclaim_unrecorded(env: &Sandbox, paths: &LocalPaths) -> Result<(), RuntimeError> {
+    let config = guest(env.directory(), &paths.config)?;
+    let procs = fs::read_to_string(super::cgroup::leaf(&env.cgroup).join("cgroup.procs"))?;
+    let named = |pid: &str| {
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args: Vec<&[u8]> = line.split(|b| *b == 0).collect();
+        let config = config.as_os_str().as_encoded_bytes();
+        args.windows(2)
+            .any(|pair| pair[0] == b"--config" && pair[1] == config)
+    };
+    for pid in procs.lines().map(str::trim).filter(|pid| named(pid)) {
+        let observed = pid.parse().ok().map(LocalProcess::observe);
+        let Some(Ok(process)) = observed else {
+            continue;
+        };
+        for (signal, wait) in [
+            (Signal::SIGTERM, Duration::from_secs(5)),
+            (Signal::SIGKILL, KILL_WAIT),
+        ] {
+            if !process.alive() {
+                break;
+            }
+            process.signal(signal)?;
+            let deadline = Instant::now() + wait;
+            while process.alive() && Instant::now() < deadline {
+                std::thread::sleep(PAUSE);
+            }
+        }
+        if process.alive() {
+            return Err(RuntimeError::Protocol(
+                "an unrecorded daemon of this Store still runs after KILL; its folder stays",
+            ));
+        }
+    }
+    match fs::remove_dir_all(&paths.directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 impl Daemon {
     /// Starts the daemon of `request` (its `name` is the Store's) once in
     /// running Sandbox `env`: its folder, its 0600 setup, one helper run that
@@ -95,7 +143,11 @@ impl Daemon {
             match fs::symlink_metadata(&paths.directory) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((inner, paths)),
                 Err(error) => Err(error.into()),
-                Ok(_) => Err(RuntimeError::Protocol("namespaces daemon folder exists")),
+                // an earlier start that ended before its record was saved
+                Ok(_) => {
+                    reclaim_unrecorded(env, &paths)?;
+                    Ok((inner, paths))
+                }
             }
         })();
         let (inner, paths) = checked.map_err(|cause| fail(Validate, None, cause))?;
@@ -356,5 +408,40 @@ impl Daemon {
             observed_container: None,
             requested_container: Some(self.id),
         })
+    }
+}
+
+impl Sandbox {
+    /// Lazily detaches, in this running Sandbox's mount namespace, the
+    /// Workspace mounts `points` (paths inside it) a dead daemon left: one
+    /// run of the helper's `clear` stage. A Sandbox whose inner stage is
+    /// gone took its mounts with it: nothing is run.
+    pub fn clear_mounts(&self, points: &[PathBuf]) -> Result<(), Box<WireFailure>> {
+        let local = |cause| WireFailure::local(cause);
+        let Some(inner) = self.inner().filter(|inner| inner.alive()) else {
+            return Ok(());
+        };
+        if points.is_empty() {
+            return Ok(());
+        }
+        let ran = Command::new(self.helper())
+            .arg("clear")
+            .arg("--inner")
+            .arg(format!("{}:{}", inner.pid, inner.start))
+            .args(points)
+            .env_clear()
+            .env("PATH", search_path())
+            .current_dir(self.directory())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| local(RuntimeError::Io(error)))?;
+        if ran.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&ran.stderr);
+        Err(local(RuntimeError::Io(io::Error::other(format!(
+            "the helper's clear stage: {}",
+            said.trim()
+        )))))
     }
 }

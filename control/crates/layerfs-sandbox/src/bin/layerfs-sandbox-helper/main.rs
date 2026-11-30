@@ -17,7 +17,13 @@
 //! - `daemon --spec <file> --inner <pid>:<start> --config <file> --log
 //!   <file>`: starts one Store's `layerfs-daemon` as root inside a running
 //!   Sandbox (its inner stage's mount, PID and IPC namespaces and its
-//!   cgroup), prints its host process id and exits; the inner stage reaps it.
+//!   cgroup), prints its host process id and exits; the daemon's parent is
+//!   inside the Sandbox's PID namespace, so the inner stage adopts and reaps
+//!   it.
+//! - `clear --inner <pid>:<start> <point>...`: lazily detaches the
+//!   Workspace mounts a dead daemon left in a running Sandbox, in its inner
+//!   stage's mount namespace (the commands' view follows), and removes
+//!   their folders.
 //! - `exec …`: enters a running Sandbox's namespaces (its network one
 //!   included, else the command never runs), becomes the requested
 //!   nonroot identity with no-new-privs and runs one command under the
@@ -25,6 +31,8 @@
 //!   `backend/namespaces/seccomp.rs`).
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod clear;
 #[cfg(target_os = "linux")]
 mod daemon;
 #[cfg(target_os = "linux")]
@@ -65,6 +73,7 @@ fn run() -> Result<i32, String> {
         Some("init") => init::outer(spec(rest)?),
         Some("init-inner") => init::inner(spec(rest)?),
         Some("daemon") => daemon::run(rest),
+        Some("clear") => clear::run(rest),
         Some("exec") => exec::run(rest),
         _ => Err(USAGE.to_owned()),
     }
@@ -81,6 +90,7 @@ fn spec(arguments: &[std::ffi::OsString]) -> Result<&std::path::Path, String> {
 
 #[cfg(target_os = "linux")]
 const USAGE: &str = "usage: layerfs-sandbox-helper init|init-inner --spec <file> | daemon \
-                     --spec <file> --inner <pid>:<start> --config <file> --log <file> | exec \
+                     --spec <file> --inner <pid>:<start> --config <file> --log <file> | clear \
+                     --inner <pid>:<start> <point>… | exec \
                      --init <pid> --cgroup <dir> [--leave <dir>] [--trace <file>] --uid <uid> \
                      --gid <gid> --cwd <dir> -- <command> …";

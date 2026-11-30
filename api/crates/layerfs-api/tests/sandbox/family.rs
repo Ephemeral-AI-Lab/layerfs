@@ -417,7 +417,27 @@ fn named_sandboxes_on_native() {
         ],
     );
 
-    // a Sandbox record keeps its Store from being pushed
+    // the name a forced remove freed was made again just above: its run
+    // folder went with it
+    // records layout 4: a daemon of its Store keeps it from being pushed
+    ok(
+        &home,
+        "branch.fork",
+        &[
+            ("project", t("shop/api")),
+            ("name", t("again")),
+            ("from", t("main")),
+        ],
+    );
+    ok(
+        &home,
+        "workspace.mount",
+        &[
+            ("project", t("shop/api")),
+            ("sandbox", t("t1")),
+            ("branch", t("again")),
+        ],
+    );
     assert_eq!(
         call(
             &home,
@@ -428,19 +448,16 @@ fn named_sandboxes_on_native() {
         .0,
         "InUse"
     );
-    ok(&home, "sandbox.remove", &[("sandbox", t("t1"))]);
-    assert!(!paths::sandbox_dir(&home, "t1").exists());
-    // RV5 FAIL-2: its stop ended both Workspaces' mount intents, so
-    // nothing it says is left, and their Branch and the Store are free
-    assert!(
-        matches!(closed.get("left"), None | Some(SdkValue::Null))
-            || closed.get("left") == Some(&SdkValue::List(Vec::new())),
-        "{closed:?}"
+    ok(
+        &home,
+        "sandbox.remove",
+        &[("sandbox", t("t1")), ("force", SdkValue::Bool(true))],
     );
+    assert!(!paths::sandbox_dir(&home, "t1").exists());
     ok(
         &home,
         "branch.remove",
-        &[("project", t("shop/api")), ("branch", t("dev"))],
+        &[("project", t("shop/api")), ("branch", t("again"))],
     );
     ok(&home, "store.compact", &[("store", t("shop"))]);
     let _ = std::fs::remove_dir_all(home);

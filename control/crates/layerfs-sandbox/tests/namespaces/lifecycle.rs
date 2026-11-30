@@ -56,16 +56,16 @@ const PROGRAMS: [&str; 13] = [
 
 /// One test's private directories: the runtime root, the Store's directory,
 /// the stub daemon, a copy of the helper beside it, and the image archive.
-struct Fixture {
+pub(crate) struct Fixture {
     base: PathBuf,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     store: PathBuf,
-    daemon: PathBuf,
+    pub(crate) daemon: PathBuf,
     archive: PathBuf,
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let base =
             std::env::temp_dir().join(format!("layerfs-namespaces-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -99,7 +99,7 @@ impl Fixture {
         }
     }
 
-    fn provider(&self) -> Result<NamespaceProvider, RuntimeError> {
+    pub(crate) fn provider(&self) -> Result<NamespaceProvider, RuntimeError> {
         NamespaceProvider::new(&self.root)
     }
 
@@ -107,7 +107,7 @@ impl Fixture {
         Image::parse(DIGEST).unwrap()
     }
 
-    fn request(&self, name: &str) -> LaunchRequest {
+    pub(crate) fn request(&self, name: &str) -> LaunchRequest {
         LaunchRequest {
             name: name.to_owned(),
             daemon_executable: self.daemon.clone(),
@@ -134,7 +134,7 @@ impl Fixture {
     }
 
     /// Launches `name` with the Store's bind.
-    fn launch(
+    pub(crate) fn launch(
         &self,
         provider: &NamespaceProvider,
         name: &str,
@@ -143,7 +143,7 @@ impl Fixture {
     }
 
     /// The Sandbox directory a launch names.
-    fn directory(&self, name: &str) -> PathBuf {
+    pub(crate) fn directory(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
 }
@@ -228,7 +228,11 @@ fn libraries(program: &Path) -> Vec<PathBuf> {
 }
 
 /// One command in `sandbox`, its streams captured.
-fn run(sandbox: &Sandbox, arguments: &[&str], environment: &[&str]) -> (i32, String, String) {
+pub(crate) fn run(
+    sandbox: &Sandbox,
+    arguments: &[&str],
+    environment: &[&str],
+) -> (i32, String, String) {
     let directory = SANDBOX_HOME.to_owned();
     let request = ExecRequest {
         identity: CommandIdentity { uid: 501, gid: 20 },
@@ -257,7 +261,7 @@ fn daemon_side(sandbox: &Sandbox, path: &str) -> PathBuf {
 }
 
 /// Why this host cannot run the lifecycle test, if it cannot.
-fn unavailable() -> Option<String> {
+pub(crate) fn unavailable() -> Option<String> {
     if !nix::unistd::Uid::effective().is_root() {
         return Some("not root".into());
     }
@@ -402,7 +406,9 @@ fn a_sandbox_is_its_own_namespaces_and_nothing_of_it_is_left_behind() {
         b"stub",
         "the daemon has no Store"
     );
-    for held in ["bin/layerfs-daemon", "config/daemon.setup", "rootfs/upper"] {
+    // records layout 4: the environment's folder holds the daemon binary
+    // and the root's upper layer; each daemon's setup is in its own folder
+    for held in ["bin/layerfs-daemon", "rootfs/upper"] {
         let held = format!("{SANDBOX_DAEMON}/{held}");
         assert!(daemon_side(&sandbox, &held).exists(), "{held}");
         let (code, _, _) = run(&sandbox, &["/bin/test", "-e", &held], &[]);
@@ -428,8 +434,9 @@ fn a_sandbox_is_its_own_namespaces_and_nothing_of_it_is_left_behind() {
 
     // the Store's bind is in the Sandbox's mount namespace alone: on this
     // machine its mount point in the directory stays empty, so deleting the
-    // directory cannot reach the Store
-    assert_eq!(fs::read_dir(directory.join("store")).unwrap().count(), 0);
+    // directory cannot reach the Store (records layout 4: the Stores
+    // folder's mount point, `SANDBOX_STORE` under the daemon's directory)
+    assert_eq!(fs::read_dir(directory.join("stores")).unwrap().count(), 0);
 
     // close: one write ends every process, and nothing is left behind
     sandbox.stop(5).unwrap();
@@ -644,7 +651,9 @@ fn a_record_reopens_the_exact_sandbox_and_nothing_else() {
     );
     let (code, out, _) = run(&reopened, &["/bin/echo", "again"], &[]);
     assert_eq!((code, out.as_str()), (0, "again\n"));
-    assert!(!reopened.log_tail(10, 4096).unwrap().is_empty());
+    // records layout 4: the environment starts no daemon, so its log is
+    // read (each daemon logs in its own folder) and may be empty
+    reopened.log_tail(10, 4096).unwrap();
 
     // a record whose image is gone is refused, not given another root
     let mut without_image = record.clone();
@@ -1861,7 +1870,8 @@ fn end_group(group: &Path) {
 
 /// The commands' view and its gate, from a spec that names a written
 /// resolver file (review of 210f032bc4, finding 2), on any host: once the
-/// daemon listens, the commands' view (the outer stage's mount namespace,
+/// Sandbox is ready (records layout 4: its `ready` file; it starts no
+/// daemon), the commands' view (the outer stage's mount namespace,
 /// which commands join) has the written file at `/etc/resolv.conf` and the
 /// daemon's has this machine's; a mount the daemon's side makes, and its
 /// unmount, reach the commands' view, and nothing reaches the machine.
@@ -1880,10 +1890,13 @@ fn a_spec_naming_a_written_resolver_gives_commands_their_own_view() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         Path::new(SANDBOX_DAEMON).join("resolv.conf")
     });
-    let (mut child, lines, said) = init_stage(&spec);
-    let listening = lines
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_default();
+    let (mut child, _lines, said) = init_stage(&spec);
+    let ready = fixture.directory("sandbox-1").join("ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let became_ready = ready.exists();
     let outer = child.id().to_string();
     let children =
         fs::read_to_string(format!("/proc/{outer}/task/{outer}/children")).unwrap_or_default();
@@ -1923,10 +1936,7 @@ fn a_spec_naming_a_written_resolver_gives_commands_their_own_view() {
     end_group(&group);
     let _ = child.wait();
     let said = said.join().unwrap();
-    assert!(
-        listening.starts_with("LAYERFS_DAEMON_LISTEN"),
-        "the daemon did not start: {listening:?} {said}"
-    );
+    assert!(became_ready, "the Sandbox never became ready: {said}");
     assert!(!inner.is_empty(), "no inner stage: {said}");
     assert_eq!(commands, text, "the commands' view lacks the written file");
     assert_eq!(covered, Some(0), "commands see the daemon's directory");

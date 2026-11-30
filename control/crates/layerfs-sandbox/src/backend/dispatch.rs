@@ -279,6 +279,23 @@ impl Sandbox {
         }
     }
 
+    /// Clears the Workspace mounts `points` (paths inside it) of a daemon
+    /// that died in it. A namespaces Sandbox's are in its own mount
+    /// namespace: the helper's `clear` stage detaches them there. A process
+    /// environment's are in this kernel's mount table
+    /// ([`Daemon::clear_mounts`]): nothing is done here.
+    pub fn clear_mounts(&self, points: &[PathBuf]) -> Result<(), Box<WireFailure>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Process(_) => {
+                let _ = points;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(sandbox) => sandbox.clear_mounts(points),
+        }
+    }
+
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
         match self {
             #[cfg(target_os = "macos")]
@@ -398,7 +415,7 @@ impl Daemon {
     /// forced off (`umount -f`), on Linux detached lazily (`fusermount3
     /// -uz`), and their folders in `home` are then removed. A namespaces
     /// Sandbox's (`None`) are in its own mount namespace, which this
-    /// process does not enter: nothing is done there.
+    /// process does not enter: [`Sandbox::clear_mounts`] clears them.
     pub fn clear_mounts(points: &[PathBuf], home: Option<&std::path::Path>) -> std::io::Result<()> {
         let Some(home) = home else {
             return Ok(());

@@ -411,12 +411,19 @@ impl Recorded {
             Self::Namespaces(runtime, id, record) => runtime.reopen(id, &record).map(Box::new),
         }
     }
-    /// The runtime found stopped, for its one Delete: `None` for a native
-    /// environment, whose folders are already gone.
+    /// The runtime found stopped, for its one Delete: a process
+    /// environment's folder while it is there (it has no process of its
+    /// own, so its Delete needs no stop), `None` once it is gone.
     pub fn stopped(self) -> Option<Box<Sandbox>> {
         match self {
             #[cfg(target_os = "macos")]
-            Self::Local { .. } => None,
+            Self::Local {
+                directory,
+                id,
+                labels,
+            } => process::Sandbox::reopen_environment(directory, id, labels)
+                .ok()
+                .map(|env| Box::new(Sandbox::Process(env))),
             #[cfg(target_os = "linux")]
             Self::Namespaces(runtime, id, record) => Some(Box::new(
                 runtime
