@@ -196,7 +196,7 @@ built addon).
 | `store.remove` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `store.compact` | admin | admin | reclaim one Store's dead bytes; a folder scope refuses it; the `full` profile (administration) |
 | `store.upgrade` | admin | admin | bring an older-format Store to the latest format, in place; Ctrl-C cancels it before COMMIT; the `full` profile (administration) |
-| `store.repair_mount_holders` | admin | admin | the operator's explicit repair of the admissions that hold one Branch: list, preview, settle, release or audit; the `full` profile (administration) |
+| `store.repair_mount_holders` | admin | admin | the operator's explicit repair of the admissions that hold one Branch: list, preview, settle, release, settle_legacy or audit; the `full` profile (administration) |
 | `store.doctor` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `backup.connect` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
 | `backup.disconnect` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
