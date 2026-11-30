@@ -695,7 +695,7 @@ export interface SandboxFamily {
 export interface WorkspaceFamily {
   /** every mounted Workspace, or one Sandbox's */
   list(options?: WorkspaceListOptions): Promise<Result>;
-  /** mount a project's Branch in a Sandbox */
+  /** mount a project's Branch in a Sandbox, or on this host */
   mount(project: string, branch: string, options?: WorkspaceMountOptions): Promise<Result>;
   /** run one bash command in a Workspace */
   exec(workspace: string, command: string, options?: WorkspaceExecOptions): Promise<Result>;
