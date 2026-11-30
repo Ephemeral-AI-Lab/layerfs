@@ -496,3 +496,54 @@ fn an_unrecorded_host_daemon_is_reclaimed_and_holds_its_store_no_longer() {
     assert!(until(Duration::from_secs(10), || !alive(second)));
     ok(&home, "store.remove", &[("store", t("shop"))]);
 }
+
+/// Two first host mounts at once on a fresh home: one makes the built-in
+/// host environment, the other waits for that create on the same turn and
+/// mounts in it, rather than being refused `Busy` while it is made.
+#[test]
+fn two_first_host_mounts_at_once_both_mount() {
+    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+        return;
+    };
+    let home = home_with_project("first");
+    let _leftovers = Leftovers(home.clone());
+    ok(
+        &home,
+        "machine.update",
+        &[
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("daemon", t(&daemon)),
+        ],
+    );
+    assert!(!paths::sandbox_dir(&home, "host").exists());
+    let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mounts: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            let (home, start) = (home.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                call(
+                    &home,
+                    "workspace.mount",
+                    &mount(&[("host", SdkValue::Bool(true)), ("name", t(name))]),
+                )
+            })
+        })
+        .collect();
+    // both end before either is judged, so neither outlives the home
+    let mounted: Vec<_> = mounts.into_iter().map(|m| m.join().unwrap()).collect();
+    for mounted in mounted {
+        assert!(mounted.is_ok(), "{mounted:?}");
+    }
+    for name in ["host:a", "host:b"] {
+        ok(&home, "workspace.unmount", &[("workspace", t(name))]);
+    }
+    if let Some(pid) = daemon_pid(&home) {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        assert!(until(Duration::from_secs(10), || !alive(pid)));
+    }
+}

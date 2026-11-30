@@ -111,14 +111,26 @@ pub fn create_on(
 
 /// The built-in host environment's record and environment, made once on
 /// first use (host mode) on this host's machine: the same start as a
-/// Sandbox's, under its reserved name. One another call made first is
-/// found and kept (`Exists`).
+/// Sandbox's, under its reserved name. First mounts take turns on the host
+/// machine folder's discovery turn (`serve.lock`, held across the whole
+/// create; another call or process waits for it like any discovery turn,
+/// `Busy` past its 60 s): the one that finds no record creates it, and the
+/// others, which found it missing or still being created, wait for that
+/// create and find it made. Nothing is tried twice; a create that failed
+/// or is uncertain is the mount's `free` to refuse.
 pub fn ensure_host(
     home: &Path,
     events: &mut Events<'_>,
     local: crate::route::machine::send::Local,
 ) -> Result<(), SdkRefusal> {
     let name = layerfs_home::names::HOST_ENVIRONMENT;
+    let made = record::SandboxRecord::read(home, name)?;
+    if made.is_some_and(|record| record.free().is_ok()) {
+        return Ok(());
+    }
+    let turn = paths::machine_dir(home, layerfs_home::names::HOST_MACHINE);
+    disk::private_dir(&turn)?;
+    let _turn = layerfs_store::data::project::record::discovery::guard(&turn)?;
     if record::SandboxRecord::read(home, name)?.is_some() {
         return Ok(());
     }

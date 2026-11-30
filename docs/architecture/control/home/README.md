@@ -304,6 +304,7 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 | `store/<s>/lock` | leases, `op` and phase writes, the Store record | 120 s, `Unavailable` | [`lock/entity.rs`](../../../../control/crates/layerfs-home/src/lock/entity.rs) |
 | `sandbox/<n>/lock` | the Sandbox and Workspace records | 120 s, `Unavailable` | [`record/sandbox.rs`](../../../../control/crates/layerfs-sandbox/src/record/sandbox.rs) |
 | `sandbox/<n>/serve.lock` | a Sandbox start, Workspace mount or Sandbox removal (the discovery turn) | 60 s, `Busy` | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |
+| `machine/<host machine>/serve.lock` | the first host mount's create of the built-in host environment (`ensure_host`); concurrent first mounts wait on it | 60 s, `Busy` | [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) |
 | `store/<s>/open/<pid>` | a lease: this process uses the Store | taken under the Store lock | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
 
 `generation` is a seventh lock file, a leaf: its `flock` is taken last, for
