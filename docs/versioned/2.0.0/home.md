@@ -210,7 +210,8 @@ worker's root:
   holds its Store and the host machine no longer, and the next host mount
   of its Store reclaims its records; once its Store is free (`store
   remove`, `move`, `disconnect`, `backup restore`), the host environment
-  forgets it (its `daemons` entry and `daemon/<store>/` go). A host daemon folder that no record
+  forgets it (its `daemons` entry, and `daemon/<store>/` both in its
+  record folder and in its run folder, go). A host daemon folder that no record
   names (a start killed between its spawn and its record) is found by the
   `daemon.process` file the start writes beside it, or by the daemon's
   exact arguments (`--config <its setup>`, on Linux then `--new-session`),

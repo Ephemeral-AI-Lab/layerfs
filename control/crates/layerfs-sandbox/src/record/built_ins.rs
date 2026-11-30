@@ -65,14 +65,16 @@ pub fn never_recorded(directory: &Path, store: &str) -> bool {
 
 /// Forgets the host environment's daemon of Store `store` once it holds
 /// nothing: it ended itself idle, or it never recorded and its process is
-/// gone. Its entry leaves the record and its folder `daemon/<store>/` its
-/// record folder, so no later call of the host environment reads that
-/// Store (`store remove` runs this once the Store is free: a removed
-/// Store's daemon entry would otherwise refuse every host mount and read
-/// `NoSuchStore`). Nothing is done while a start, mount or removal holds
-/// the folder's discovery turn (one non-blocking try): that call settles
-/// the daemon itself. Taken after the home and Store locks, under the
-/// Sandbox lock.
+/// gone. Its entry leaves the record, and its folder `daemon/<store>/`
+/// goes from the record folder and from the environment's run folder (its
+/// log, setup and overlays; a mount left under it refuses, naming it), so
+/// no later call of the host environment reads or lists that Store
+/// (`store remove` runs this once the Store is free: a removed Store's
+/// daemon entry would otherwise refuse every host mount and read
+/// `NoSuchStore`, and its run folder kept it in `sandbox log`). Nothing
+/// is done while a start, mount or removal holds the folder's discovery
+/// turn (one non-blocking try): that call settles the daemon itself.
+/// Taken after the home and Store locks, under the Sandbox lock.
 pub fn forget_held_by_none(
     home: &Path,
     store: &str,
@@ -105,14 +107,26 @@ pub fn forget_held_by_none(
         {
             return Ok(());
         }
-        record.without_daemon(store).write(home)?;
-        let folder = super::discovery::daemon_dir(&directory, store);
-        match std::fs::remove_dir_all(folder) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(layerfs_home::reply::outcome::failed(error))
-            }
-            _ => Ok(()),
+        // its run folder `daemon/<store>/` in the environment's: a mount
+        // left under it refuses the whole forgetting, before any effect
+        let environment = super::discovery::started(&directory)?;
+        let run = (environment.as_ref())
+            .and_then(|environment| environment.directory())
+            .map(|run| Path::new(run).join("daemon").join(store));
+        if let Some(run) = &run {
+            crate::lifecycle::create::unmounted(run)?;
         }
+        record.without_daemon(store).write(home)?;
+        let folders = [Some(super::discovery::daemon_dir(&directory, store)), run];
+        for folder in folders.into_iter().flatten() {
+            match std::fs::remove_dir_all(folder) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(layerfs_home::reply::outcome::failed(error))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     })();
     if let Some(file) = &file {
         layerfs_home::lock::flock::unlock(file);

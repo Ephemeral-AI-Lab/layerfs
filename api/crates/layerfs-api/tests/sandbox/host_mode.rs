@@ -340,6 +340,46 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
     ok(&home, "sandbox.get", &[("sandbox", t("host"))]);
     let listed = ok(&home, "sandbox.list", &[]);
     assert!(!format!("{listed:?}").contains("shop"), "{listed:?}");
+    // nor lists it: its run folder went too, so with Store mall mounted the
+    // host environment's one log is mall's, read without --store
+    let gone = paths::sandbox_dir(&home, "host").join("daemon/shop");
+    assert!(!gone.exists(), "{}", gone.display());
+    ok(&home, "store.create", &[("name", t("mall"))]);
+    let source = home.join("source");
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("mall/web")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    ok(
+        &home,
+        "branch.fork",
+        &[
+            ("project", t("mall/web")),
+            ("name", t("dev")),
+            ("from", t("main")),
+        ],
+    );
+    ok(
+        &home,
+        "workspace.mount",
+        &[
+            ("project", t("mall/web")),
+            ("branch", t("dev")),
+            ("host", SdkValue::Bool(true)),
+            ("name", t("mall")),
+        ],
+    );
+    let log = call(&home, "sandbox.log", &[("sandbox", t("host"))]);
+    ok(&home, "workspace.unmount", &[("workspace", t("host:mall"))]);
+    let log = log.expect("the host environment's one log, mall's");
+    assert!(
+        format!("{log:?}").contains("LAYERFS_DAEMON_LISTEN"),
+        "{log:?}"
+    );
     std::env::remove_var("LAYERFS_TEST_HOST_IDLE_MS");
 }
 

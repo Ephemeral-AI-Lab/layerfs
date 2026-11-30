@@ -491,5 +491,6 @@ fn a_free_store_s_ended_host_daemon_is_forgotten() {
     let host = std::fs::read_to_string(paths::sandbox_record(&home, "host")).unwrap();
     assert!(!host.contains("\"docs\""), "{host}");
     assert!(!records.exists(), "its daemon record folder goes");
+    assert!(!daemon.exists(), "its run folder goes too");
     let _ = std::fs::remove_dir_all(&home);
 }
