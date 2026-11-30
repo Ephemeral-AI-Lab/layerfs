@@ -70,6 +70,8 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let request = StatusRequest {
         ws: ws.clone(),
         path: args.get_text("path").map(str::to_owned),
+        after: None,
+        limit: None,
         scope: args.get_text(IN_PROJECT).map(str::to_owned),
     };
     let (home, events) = context.parts();

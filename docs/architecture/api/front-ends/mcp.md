@@ -116,7 +116,7 @@ built addon).
 
 <!-- BEGIN GENERATED: api/scripts/mcp-profiles.mjs -->
 
-85 calls: 17 in `work` (the table's `agent` profile), 68 in `admin` only (`full`); `--profile admin` lists 85.
+86 calls: 17 in `work` (the table's `agent` profile), 68 in `admin` only (`full`); `--profile admin` lists 85.
 
 | Call | Bucket | Profiles that list it | Why |
 | --- | --- | --- | --- |

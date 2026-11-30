@@ -408,6 +408,13 @@ export interface WorkspaceStatusOptions extends CallOptions {
   path?: string;
 }
 
+/** Options of `workspace.changes`; an unknown option is refused. */
+export interface WorkspaceChangesOptions extends CallOptions {
+  path?: string;
+  limit?: WholeNumber;
+  cursor?: string;
+}
+
 /** Options of `machine.list`; an unknown option is refused. */
 export interface MachineListOptions extends CallOptions {
   with?: readonly ("live")[];
@@ -715,6 +722,8 @@ export interface WorkspaceFamily {
   unmount(workspace: string, options?: WorkspaceUnmountOptions): Promise<Result>;
   /** a Workspace's uncommitted changes, and whether its Branch moved */
   status(workspace: string, options?: WorkspaceStatusOptions): Promise<Result>;
+  /** every uncommitted change of a Workspace, one page at a time */
+  changes(workspace: string, options?: WorkspaceChangesOptions): Promise<Result>;
 }
 
 export interface MachineFamily {

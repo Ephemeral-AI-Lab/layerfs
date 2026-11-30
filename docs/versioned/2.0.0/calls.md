@@ -9,8 +9,8 @@ one file per call under its family in
 help, and the Node and Python functions are all built from that table, so
 the three front ends take the same arguments.
 
-There are 85 calls in ten families: `home` 6, `project` 9, `branch` 6,
-`commit` 3, `file` 14, `sandbox` 7, `workspace` 7, `machine` 14, `store` 13
+There are 86 calls in ten families: `home` 6, `project` 9, `branch` 6,
+`commit` 3, `file` 14, `sandbox` 7, `workspace` 8, `machine` 14, `store` 13
 and `backup` 6. `layerfs help` lists them, `layerfs help <family> [<call>]`
 prints one family or one call, and `layerfs help --json` prints the whole
 table (each call's arguments and the form of its answer). Outside the table
@@ -57,7 +57,7 @@ works with, and the MCP server's default `work` profile lists only them:
 `branch.fork`, `commit.list`, `commit.diff`, `file.read`, `file.list`,
 `file.glob`, `file.grep`, `file.write`, `file.edit`, `file.rm`, `file.mv`,
 `sandbox.create`, `workspace.list`, `workspace.exec`, `workspace.cancel`,
-`workspace.commit` and `workspace.status`. The other 67 are `full`: the MCP
+`workspace.commit` and `workspace.status`. The other 68 are `full`: the MCP
 `admin` profile lists them with the 17. Every call is in the shell, Node
 and Python; an MCP tool is named `<family>_<call>` (`workspace_exec`). Nine `quiet` calls write no line to the home's call log:
 `home.get`, `home.log`, `home.clear_log`, `home.move`, `sandbox.files`, `sandbox.log`,
@@ -1164,7 +1164,7 @@ create's answer was not printed in that run.) The host machine's daemon
 was this build's (`layerfs machine update macos-host --daemon
 target/debug/layerfs-daemon` on each scratch home).
 
-### `workspace` (7)
+### `workspace` (8)
 
 A Workspace is `<sandbox>:<name>` (`host:<name>` in host mode), the handle
 `mount` answers as `workspace`; every other `workspace` call takes it. The
@@ -1180,6 +1180,7 @@ path form of the handle is gone: `<sandbox>:/path` is refused
 | `commit` | `workspace` | `message` (`-m`), `expected`, `force` | commits a Workspace's changes to its Branch |
 | `unmount` | `workspace` | `discard`, `force` | ends a Workspace |
 | `status` | `workspace` | `path` | a Workspace's uncommitted changes, and whether its Branch moved |
+| `changes` | `workspace` | `path`, `limit` (100), `cursor` | every uncommitted change of a Workspace, one page at a time |
 
 - `list` reads Workspace records and asks no daemon: the home's own for a
   Sandbox on the host machine (the host environment included) or one
@@ -1300,7 +1301,19 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   worker is not running carries that fix; a worker of another build carries
   `layerfs machine stop <m> && layerfs machine start <m>`); it starts no
   machine.
-- On `lima`, `mount`, `commit`, `unmount` and `status` go from the caller
+- `changes` lists what `status` would, page by page: `items` of
+  `{path, change}` (and `type: "dir"`), and `next_cursor` until every
+  overlay row was read. A page reads at most `limit` rows (1 to 1000,
+  default 100), changed names first and then changed inodes, in the
+  overlay's order rather than path order, so a page can hold fewer
+  entries than rows, or none under `--path`, while `next_cursor` leads
+  on. `partial: true` when a row's path was not found. A name whose
+  folder was made or renamed on another page still has its path; a base
+  file changed and then removed can be listed twice (`removed`, then
+  `modified` on a later page), and the first listed is the change. The
+  cursor carries the Workspace and `--path`. It is routed as `status` is,
+  and starts no machine.
+- On `lima`, `mount`, `commit`, `unmount`, `status` and `changes` go from the caller
   straight to the Sandbox's daemon (#535 G4); `exec` and `cancel` go
   through the machine's worker. On `docker` every call goes through its
   worker (D-8).

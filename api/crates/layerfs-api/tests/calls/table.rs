@@ -1,4 +1,4 @@
-//! The call table and its dispatcher (#533 step 2): 85 calls in ten
+//! The call table and its dispatcher (#533 step 2): 86 calls in ten
 //! families (the call surface 2.0), arguments checked before any effect, one test per family that
 //! a valid call reaches its family function and a wrong one is refused.
 use layerfs_api::{families, json, keys, size, Call, Kind};
@@ -401,6 +401,26 @@ fn workspace_family() {
         map(&[("workspace", t("tests:/workspaces/1"))]),
     );
     assert!(refused.starts_with("InvalidInput"), "{refused}");
+    // the changes page by page: its limit and cursor are checked before
+    // the Workspace is reached
+    let changes = layerfs_api::find("workspace.changes").unwrap();
+    assert_eq!(changes.paging, layerfs_api::Paging::Cursor);
+    let limit = code(
+        "workspace.changes",
+        map(&[("workspace", t("tests:dev")), ("limit", SdkValue::Int(0))]),
+    );
+    assert!(limit.contains("`limit` is 1 to 1000"), "{limit}");
+    let cursor = code(
+        "workspace.changes",
+        map(&[
+            ("workspace", t("tests:dev")),
+            ("cursor", t("bm90LWEtY3Vyc29y")),
+        ]),
+    );
+    assert!(
+        cursor.contains("`cursor` is not the `next_cursor`"),
+        "{cursor}"
+    );
     let mount = layerfs_api::find("workspace.mount").unwrap();
     let options: Vec<_> = mount.options.iter().map(|o| (o.name, o.kind)).collect();
     // records layout 4: a mount names its project and Branch, and the
@@ -861,6 +881,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "workspace.commit",
         "workspace.unmount",
         "workspace.status",
+        "workspace.changes",
     ];
     let store = [
         "store.list",

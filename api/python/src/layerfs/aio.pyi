@@ -656,6 +656,18 @@ class AsyncWorkspaceFamily:
         log_tag: str | None = None,
     ) -> Result:
         """a Workspace's uncommitted changes, and whether its Branch moved"""
+    async def changes(
+        self,
+        workspace: str,
+        *,
+        path: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        detail: bool | None = None,
+        with_: Sequence[str] | None = None,
+        log_tag: str | None = None,
+    ) -> Result:
+        """every uncommitted change of a Workspace, one page at a time"""
 
 class AsyncMachineFamily:
     async def list(

@@ -214,10 +214,13 @@ pub enum Call {
         force: Option<bool>,
     },
     /// A Workspace's status, its changes listed at or below folder `under`
-    /// when it names one (call surface 2.0).
+    /// when it names one (call surface 2.0); given `after` (the `next` of
+    /// an earlier status) or `limit`, one page of those changes.
     Status {
         path: Option<String>,
         under: Option<String>,
+        after: Option<String>,
+        limit: Option<i64>,
     },
 }
 

@@ -62,8 +62,18 @@ pub fn call(host: Host, call: Call) -> Outcome {
             discard.unwrap_or(false),
             force.unwrap_or(false),
         ),
-        Call::Status { ref under, .. } => {
-            workspace::status(&host, path.as_deref(), under.as_deref())
+        Call::Status {
+            ref under,
+            ref after,
+            limit,
+            ..
+        } => {
+            let listing = workspace::Listing {
+                under: under.as_deref(),
+                after: after.as_deref(),
+                limit,
+            };
+            workspace::status(&host, path.as_deref(), listing)
         }
         Call::Exec {
             directory,

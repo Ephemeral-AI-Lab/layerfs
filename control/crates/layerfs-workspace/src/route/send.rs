@@ -134,6 +134,10 @@ pub struct StatusRequest {
     pub ws: String,
     /// Only the changes under this folder of the Workspace.
     pub path: Option<String>,
+    /// One page of the changes from here: an earlier status's `next`.
+    pub after: Option<String>,
+    /// One page of at most this many overlay rows.
+    pub limit: Option<i64>,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
@@ -528,6 +532,8 @@ pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> 
     let call = Call::Status {
         path: Some(at.path.clone()),
         under: request.path.clone(),
+        after: request.after.clone(),
+        limit: request.limit,
     };
     if at.forwarded {
         return crate::route::direct::call(&at.home, events, &at.record, call, Message::Absent);
