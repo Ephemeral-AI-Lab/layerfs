@@ -41,16 +41,7 @@ pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
 pub fn never_recorded(directory: &Path, store: &str) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if !matches!(super::discovery::daemon_record(directory, store), Ok(None)) {
-            return false;
-        }
-        let run = super::discovery::started(directory).ok().flatten();
-        let run = run.as_ref().and_then(|environment| environment.directory());
-        let noted = run.and_then(|run| {
-            let folder = Path::new(run).join("daemon").join(store);
-            crate::backend::process::instance::orphan::noted(&folder)
-        });
-        if noted.is_some_and(|process| process.alive()) {
+        if !dead(directory, store) {
             return false;
         }
         let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
@@ -64,6 +55,86 @@ pub fn never_recorded(directory: &Path, store: &str) -> bool {
                 free
             }
         }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (directory, store);
+        false
+    }
+}
+
+/// Forgets the host environment's daemon of Store `store` once it holds
+/// nothing: it ended itself idle, or it never recorded and its process is
+/// gone. Its entry leaves the record and its folder `daemon/<store>/` its
+/// record folder, so no later call of the host environment reads that
+/// Store (`store remove` runs this once the Store is free: a removed
+/// Store's daemon entry would otherwise refuse every host mount and read
+/// `NoSuchStore`). Nothing is done while a start, mount or removal holds
+/// the folder's discovery turn (one non-blocking try): that call settles
+/// the daemon itself. Taken after the home and Store locks, under the
+/// Sandbox lock.
+pub fn forget_held_by_none(
+    home: &Path,
+    store: &str,
+) -> Result<(), layerfs_protocol::sdk::SdkRefusal> {
+    // no host environment, or no daemon of that Store in it: nothing to do
+    let recorded = SandboxRecord::read(home, HOST_ENVIRONMENT)?;
+    if recorded.is_none_or(|record| record.daemon_of(store).is_none()) {
+        return Ok(());
+    }
+    let directory = layerfs_home::disk::paths::sandbox_dir(home, HOST_ENVIRONMENT);
+    let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
+    let file = match std::fs::File::open(&turn) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(layerfs_home::reply::outcome::failed(error)),
+    };
+    let free = (file.as_ref()).map_or(Ok(true), |file| {
+        layerfs_home::lock::flock::try_lock(file, true)
+    });
+    if !free.map_err(layerfs_home::reply::outcome::failed)? {
+        return Ok(());
+    }
+    let forgot = (|| {
+        let _lock = super::lock(home, HOST_ENVIRONMENT)?;
+        let Some(record) = SandboxRecord::read(home, HOST_ENVIRONMENT)? else {
+            return Ok(());
+        };
+        if record.daemon_of(store).is_none()
+            || !(ended(&directory, store) || dead(&directory, store))
+        {
+            return Ok(());
+        }
+        record.without_daemon(store).write(home)?;
+        let folder = super::discovery::daemon_dir(&directory, store);
+        match std::fs::remove_dir_all(folder) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(layerfs_home::reply::outcome::failed(error))
+            }
+            _ => Ok(()),
+        }
+    })();
+    if let Some(file) = &file {
+        layerfs_home::lock::flock::unlock(file);
+    }
+    forgot
+}
+
+/// Whether host folder `directory` has no record of its daemon of Store
+/// `store` and no live process its run folder notes for it.
+fn dead(directory: &Path, store: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if !matches!(super::discovery::daemon_record(directory, store), Ok(None)) {
+            return false;
+        }
+        let run = super::discovery::started(directory).ok().flatten();
+        let run = run.as_ref().and_then(|environment| environment.directory());
+        let noted = run.and_then(|run| {
+            let folder = Path::new(run).join("daemon").join(store);
+            crate::backend::process::instance::orphan::noted(&folder)
+        });
+        !noted.is_some_and(|process| process.alive())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

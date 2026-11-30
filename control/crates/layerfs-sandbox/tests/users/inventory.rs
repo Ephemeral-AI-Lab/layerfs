@@ -453,3 +453,43 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A host daemon that ended itself idle holds its Store no longer; once the
+/// Store is free (`store remove` and the other `store_idle` callers), the
+/// host environment forgets it, so no later host call reads that Store.
+#[test]
+fn a_free_store_s_ended_host_daemon_is_forgotten() {
+    let home = home();
+    let run = home.join("run/layerfs-0-host");
+    let daemon = run.join("daemon/docs");
+    std::fs::create_dir_all(&daemon).unwrap();
+    std::fs::write(
+        daemon.join("daemon.log"),
+        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\nLAYERFS_DAEMON_IDLE_EXIT\n",
+    )
+    .unwrap();
+    record(
+        &paths::sandbox_record(&home, "host"),
+        &format!(
+            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","environment":{{"directory":"{}"}},"daemons":[{{"store":"docs","state":"started"}}]}}"#,
+            run.display()
+        ),
+    );
+    let records = home.join("sandbox/host/daemon/docs");
+    record(
+        &records.join("record.json"),
+        &format!(
+            r#"{{"directory":"{}","pid":999999999,"start":"1","boot":"0000000000000000000000000000000a"}}"#,
+            daemon.display()
+        ),
+    );
+    // b, a Sandbox of docs that runs, still holds it: nothing is forgotten
+    assert!(inventory::store_idle(&home, "docs").is_err());
+    assert!(records.is_dir());
+    std::fs::remove_dir_all(home.join("sandbox/b")).unwrap();
+    inventory::store_idle(&home, "docs").unwrap();
+    let host = std::fs::read_to_string(paths::sandbox_record(&home, "host")).unwrap();
+    assert!(!host.contains("\"docs\""), "{host}");
+    assert!(!records.exists(), "its daemon record folder goes");
+    let _ = std::fs::remove_dir_all(&home);
+}

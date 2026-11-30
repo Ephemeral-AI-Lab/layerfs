@@ -335,6 +335,11 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
             ("workspaces", SdkValue::Int(8)),
         ],
     );
+    // the removed Store's ended daemon is forgotten: the host environment
+    // reads no Store that is gone
+    ok(&home, "sandbox.get", &[("sandbox", t("host"))]);
+    let listed = ok(&home, "sandbox.list", &[]);
+    assert!(!format!("{listed:?}").contains("shop"), "{listed:?}");
     std::env::remove_var("LAYERFS_TEST_HOST_IDLE_MS");
 }
 

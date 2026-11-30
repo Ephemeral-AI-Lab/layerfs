@@ -443,7 +443,8 @@ pub(crate) fn store_idle_with(
         why.push(format!("Store {store} has running Sandboxes: {names}"));
     }
     if why.is_empty() {
-        return Ok(());
+        // free: the host environment forgets a daemon of it that ended
+        return crate::record::built_ins::forget_held_by_none(home, store);
     }
     let pids: Vec<String> = holders.iter().map(u32::to_string).collect();
     let mut held = related("lease", &pids);
