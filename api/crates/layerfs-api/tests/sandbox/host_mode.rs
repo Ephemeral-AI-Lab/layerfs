@@ -502,12 +502,53 @@ fn an_unrecorded_host_daemon_is_reclaimed_and_holds_its_store_no_longer() {
     assert_ne!(second, first);
     assert!(!alive(first), "the unrecorded daemon {first} still runs");
     ok(&home, "workspace.unmount", &[("workspace", t("host:two"))]);
+    // record gone again, and the start's `daemon.process` too: the daemon
+    // is found by its exact command line, and a decoy that names the same
+    // setup with one more argument after it is left alone
+    forget();
+    let environment = read_record(&folder.join("record.json")).unwrap().unwrap();
+    let environment = environment.get("environment").unwrap();
+    let run = Path::new(environment.get_text("directory").unwrap()).join("daemon/shop");
+    std::fs::remove_file(run.join("daemon.process")).unwrap();
+    let setup = run.join("config/daemon.setup").display().to_string();
+    let listed = std::process::Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &second.to_string()])
+        .output()
+        .unwrap();
+    let command = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(command.contains(&format!("--config {setup}")), "{command}");
+    // `read` is a shell builtin, so the decoy is one process with no child
+    // left behind once it is killed; it waits on a pipe never written
+    let mut decoy = std::process::Command::new("sh")
+        .args(["-c", "read line", "decoy", "--config", &setup, "extra"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let three = call(
+        &home,
+        "workspace.mount",
+        &mount(&[("host", SdkValue::Bool(true)), ("name", t("three"))]),
+    );
+    let decoy_ran = decoy.try_wait().unwrap().is_none();
+    let _ = decoy.kill();
+    let _ = decoy.wait();
+    assert!(three.is_ok(), "{three:?}");
+    assert!(decoy_ran, "the decoy was signalled");
+    assert!(!alive(second), "the unrecorded daemon {second} still runs");
+    let third = daemon_pid(&home).expect("a third host daemon record");
+    ok(
+        &home,
+        "workspace.unmount",
+        &[("workspace", t("host:three"))],
+    );
     // record gone again, and now its daemon too: nothing holds the Store
     forget();
     let _ = std::process::Command::new("kill")
-        .args(["-s", "KILL", &second.to_string()])
+        .args(["-s", "KILL", &third.to_string()])
         .status();
-    assert!(until(Duration::from_secs(10), || !alive(second)));
+    assert!(until(Duration::from_secs(10), || !alive(third)));
     ok(&home, "store.remove", &[("store", t("shop"))]);
 }
 

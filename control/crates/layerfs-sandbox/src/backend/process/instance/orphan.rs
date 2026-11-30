@@ -8,9 +8,10 @@
 //! The daemon is found by its identity, never by a pid alone: the start
 //! writes [`PROCESS`] (`<pid> <start> <boot>`) right after the spawn, and a
 //! folder from before that write is matched by a process of this user
-//! whose command line ends `--config <this folder's setup>` (`/proc` on
-//! Linux, `ps` on macOS). A daemon that survives KILL keeps its folder and
-//! refuses the start.
+//! whose arguments are exactly those its start gave it: `--config <this
+//! folder's setup>` as its last two (Linux: then `--new-session`, the one
+//! argument the daemon takes after them; `/proc` on Linux, `ps` on macOS).
+//! A daemon that survives KILL keeps its folder and refuses the start.
 use crate::spawn::LocalPaths;
 use crate::RuntimeError;
 use layerfs_os::process::LocalProcess;
@@ -89,7 +90,9 @@ pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
     }
 }
 
-/// The processes of this user whose command line ends `--config <config>`.
+/// The processes of this user whose arguments are exactly a process
+/// daemon's: `--config <config>`, then `--new-session` (its start's) or
+/// nothing.
 #[cfg(target_os = "linux")]
 fn by_command_line(config: &Path) -> Result<Vec<LocalProcess>, RuntimeError> {
     use std::os::unix::fs::MetadataExt;
@@ -103,14 +106,25 @@ fn by_command_line(config: &Path) -> Result<Vec<LocalProcess>, RuntimeError> {
         }
         let line = fs::read(format!("{folder}/cmdline")).unwrap_or_default();
         let args: Vec<&[u8]> = line.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
-        let named = args
-            .windows(2)
-            .any(|pair| pair[0] == b"--config" && pair[1] == config);
+        let named = daemon_arguments(&args, config);
         if let (true, Ok(process)) = (named, LocalProcess::observe(pid)) {
             found.push(process);
         }
     }
     Ok(found)
+}
+
+/// Whether `args` (the program first) are exactly a process daemon's:
+/// `<program> --config <config>`, with `--new-session` after them or not.
+#[cfg(target_os = "linux")]
+fn daemon_arguments(args: &[&[u8]], config: &[u8]) -> bool {
+    let named =
+        |rest: &[&[u8]]| matches!(rest, [flag, path] if *flag == b"--config" && *path == config);
+    match args {
+        [_, rest @ ..] if named(rest) => true,
+        [_, rest @ .., last] if *last == crate::spawn::NEW_SESSION.as_bytes() => named(rest),
+        _ => false,
+    }
 }
 
 /// The processes of this user whose command line ends `--config <config>`,

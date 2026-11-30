@@ -213,7 +213,8 @@ worker's root:
   forgets it (its `daemons` entry and `daemon/<store>/` go). A host daemon folder that no record
   names (a start killed between its spawn and its record) is found by the
   `daemon.process` file the start writes beside it, or by the daemon's
-  command line, stopped and removed by the next start of that Store.
+  exact arguments (`--config <its setup>`, on Linux then `--new-session`),
+  stopped and removed by the next start of that Store.
 - **`machine/<host>/run/`**, the run root, holds each host Sandbox's run folder
   (`layerfs-<id8>-<name>`) and the image cache the namespaces backend
   unpacks once (`images/<64 hex>.2`; `.2` is the cache's layout version).
