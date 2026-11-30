@@ -542,6 +542,7 @@ class SandboxFamily:
         self,
         sandbox: str,
         *,
+        store: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
         detail: bool | None = None,

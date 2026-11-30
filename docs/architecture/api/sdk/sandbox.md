@@ -397,7 +397,7 @@ is checked for its range and not used. `depth` is 1 to 32; `byte_length` is
 | --- | --- | --- |
 | `workspace` | one per mounted Workspace: `type: "dir"`, `not_read: "mount"`, `path` its mount (`/layerfs/workspaces/<name>` in a Sandbox with a root of its own; the home's `sandbox/<sandbox>/workspaces/<name>` on `macos-host`, #846), `workspace` its handle. Ordered by path, shorter first | the Workspace records on the side that keeps them. The mount is never `stat`ed or opened: a stopped daemon cannot hang the answer |
 | `home` | `type: "dir"`, `path` `HOME` for the Sandbox's commands: `/layerfs/home` in a Sandbox with a root of its own, else `<run folder>/tmp`. It is the run folder's `tmp/` either way | the run folder |
-| `log` | `type: "file"`, `path` `<run folder>/daemon.log`, with its `size`. It is read with [`sandbox log`](#sandboxlog), not with this call | the run folder |
+| `log` | `type: "file"`, `path` `<run folder>/daemon.log` (the environment's own log, if it has one), then one per Store daemon, `<run folder>/daemon/<store>/daemon.log` with its `store` (records layout 4), ordered by Store; each with its `size`. It is read with [`sandbox log`](#sandboxlog) (`--store` for a daemon's), not with this call | the run folder |
 | `root` | `type: "dir"`, `path` `/`: what the Sandbox's commands see as `/`. Only for a Sandbox with a root of its own (the `namespaces` backend: `linux-host`, docker, Lima, Apple Container) | the Sandbox's record: nothing of the root is opened for this answer, so a stopped Sandbox lists it too |
 
 A host-process Sandbox (`macos-host`) has no `root` entry: its commands see
@@ -464,14 +464,15 @@ $ layerfs sandbox files tests
 A Sandbox's daemon log: its last lines, or the lines before a cursor.
 
 ```text
-CLI     layerfs sandbox log <sandbox> [--limit 200] [--cursor C]
-Node    await layerfs.sandbox.log(sandbox, { limit, cursor })
-Python  layerfs.sandbox.log(sandbox, *, limit=None, cursor=None)
+CLI     layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]
+Node    await layerfs.sandbox.log(sandbox, { store, limit, cursor })
+Python  layerfs.sandbox.log(sandbox, *, store=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `sandbox` | name | a Sandbox name |
+| `store` option | name | which daemon's log: its Store; needed when the Sandbox runs daemons of several Stores |
 | `limit` option | int | the most lines in one page, 1 to 1000; default `200` |
 | `cursor` option | text | the `next_cursor` of the page before: the lines before it |
 
@@ -483,8 +484,14 @@ Python  layerfs.sandbox.log(sandbox, *, limit=None, cursor=None)
 | `items[]` long | `text, continued` |
 | call | pages by `limit` and `cursor`; writes no call-log line; MCP `admin` |
 
-One page of the log of a Sandbox's daemon: `daemon.log` in its run folder,
-which the backend makes when the daemon starts, never rotates and removes
+One page of the log of a Sandbox's daemon: `daemon.log` in that daemon's
+folder `daemon/<store>/` of the run folder (records layout 4: one daemon
+per Store, each with its own log). `--store` names the daemon; without it
+a Sandbox with one daemon answers that daemon's log, one with several is
+refused `InvalidInput` naming them (with a `fix` naming the first), and one
+with none answers its environment's own `daemon.log` if any (an empty
+page otherwise); a Store with no daemon folder there is `NoSuchSandbox`.
+The backend makes the file when the daemon starts, never rotates and removes
 with the folder when the Sandbox is removed. `items` are the last `limit`
 lines (200 by default), oldest first, or with `cursor` the lines before it,
 at most 64 KiB a call; `next_cursor` continues with older lines and is left

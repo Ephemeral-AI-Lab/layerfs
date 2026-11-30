@@ -193,7 +193,7 @@ Every call of the table, its shell line and what it was:
 | `sandbox.get` | `layerfs sandbox get <sandbox> [--with stats]` | same name |
 | `sandbox.remove` | `layerfs sandbox remove <sandbox> [--force]` | `sandbox.close` |
 | `sandbox.files` | `layerfs sandbox files <sandbox> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]` | same name |
-| `sandbox.log` | `layerfs sandbox log <sandbox> [--limit 200] [--cursor C]` | `logs.sandbox` |
+| `sandbox.log` | `layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]` | `logs.sandbox` |
 | `sandbox.doctor` | `layerfs sandbox doctor <sandbox>` | new |
 | `workspace.list` | `layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]` | new |
 | `workspace.mount` | `layerfs workspace mount <sandbox> <branch> [--name N]` | same name |

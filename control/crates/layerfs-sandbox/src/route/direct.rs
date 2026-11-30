@@ -210,12 +210,12 @@ pub fn list(home: &Path, record: &SandboxRecord) -> std::result::Result<Outcome,
         Err(refusal) if refusal.code == "Unavailable" => Err(Unreached(refusal)),
         Err(refusal) => Ok(Err(refusal)),
         Ok(listed) => {
-            let namespaces = crate::status::run_folder::namespaces(&listed);
+            let workspaces = crate::status::run_folder::sized(&listed);
             let read = crate::status::overlay::overlay_sizes(
                 home,
                 record.machine(),
                 record.name(),
-                &namespaces,
+                &workspaces,
             )
             .unwrap_or_else(|_| crate::status::run_folder::not_observed());
             Ok(Ok(crate::status::run_folder::merged(listed, Some(&read))))

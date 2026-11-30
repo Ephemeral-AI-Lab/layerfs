@@ -131,7 +131,8 @@ fn listed(answer: SdkValue, directory: &std::path::Path) -> Outcome {
 }
 
 /// The Workspace list of every daemon the Sandbox runs (records layout 4),
-/// one answer: `kind` `ok`, each daemon's Workspaces in Store order, the
+/// one answer: `kind` `ok`, each daemon's Workspaces in Store order (each
+/// with its daemon's `store`), the
 /// lists' versions joined (`<store>/<project>=<version>,...`) and
 /// `daemons`, one entry per daemon asked: `{ store, workspaces, mounted }`
 /// (`workspaces` the K its record names, `mounted` how many Workspaces it
@@ -192,29 +193,35 @@ fn every_daemon(host: &Host, call: &Call, directory: &std::path::Path) -> Outcom
             continue;
         }
         let mut mounted = 0;
-        let answered = match projects.is_empty() {
-            // no record names a project of it: its capacity model, which
-            // names none, says whether it answers
-            true => registry::daemon_live_within(host, &store, READ)
-                .and_then(|state| crate::status::capacity::lent(&state.controls))
-                .map(drop),
-            false => projects.into_iter().try_for_each(|project| {
-                let host = Host {
-                    project: project.clone(),
-                    ..host.clone()
-                };
-                let answer = daemon_backend(&host, &store, call)?;
-                if let Some(SdkValue::List(items)) = answer.get("workspaces") {
-                    mounted += items.len();
-                    workspaces.extend(items.iter().cloned());
-                }
-                versions.push(format!(
-                    "{store}/{project}={}",
-                    answer.get_text("version").unwrap_or("")
-                ));
-                Ok(())
-            }),
-        };
+        let answered =
+            match projects.is_empty() {
+                // no record names a project of it: its capacity model, which
+                // names none, says whether it answers
+                true => registry::daemon_live_within(host, &store, READ)
+                    .and_then(|state| crate::status::capacity::lent(&state.controls))
+                    .map(drop),
+                false => projects.into_iter().try_for_each(|project| {
+                    let host = Host {
+                        project: project.clone(),
+                        ..host.clone()
+                    };
+                    let answer = daemon_backend(&host, &store, call)?;
+                    if let Some(SdkValue::List(items)) = answer.get("workspaces") {
+                        mounted += items.len();
+                        // each named by its daemon's Store: two daemons number
+                        // their namespaces apart
+                        let store = SdkValue::text(&store);
+                        workspaces.extend((items.iter().cloned()).map(|item| {
+                            layerfs_home::disk::with_field(item, "store", store.clone())
+                        }));
+                    }
+                    versions.push(format!(
+                        "{store}/{project}={}",
+                        answer.get_text("version").unwrap_or("")
+                    ));
+                    Ok(())
+                }),
+            };
         match answered {
             Ok(()) => entry.push(("mounted".to_owned(), SdkValue::Int(mounted as i64))),
             Err(refusal) => {

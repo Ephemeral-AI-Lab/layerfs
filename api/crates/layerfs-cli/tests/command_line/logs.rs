@@ -169,7 +169,7 @@ fn the_cli_reads_a_sandbox_s_daemon_log_by_cursor_and_logs_no_line() {
     // the home's first call: it is logged, as `sandbox log` is not
     assert_eq!(cli(&home, &["sandbox", "list"], None).0, Some(0));
     // help: the call, with its cursor
-    let usage = "layerfs sandbox log <sandbox> [--limit 200] [--cursor C]\n";
+    let usage = "layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]\n";
     let (code, out, _) = run_cli(&home, &["help", "sandbox", "log"]);
     assert_eq!(code, Some(0));
     assert!(out.starts_with(usage), "{out}");

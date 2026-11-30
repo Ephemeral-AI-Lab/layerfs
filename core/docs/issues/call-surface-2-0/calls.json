@@ -3431,7 +3431,7 @@
       "logs.sandbox"
      ],
      "help": "a Sandbox's daemon log: its last lines, or the lines before a cursor",
-     "cli": "layerfs sandbox log <sandbox> [--limit 200] [--cursor C]",
+     "cli": "layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]",
      "positionals": [
       {
        "name": "sandbox",
@@ -3439,6 +3439,11 @@
       }
      ],
      "options": [
+      {
+       "name": "store",
+       "kind": "Name",
+       "help": "which daemon's log: its Store (records layout 4); needed when the Sandbox runs daemons of several Stores"
+      },
       {
        "name": "limit",
        "kind": "Int",

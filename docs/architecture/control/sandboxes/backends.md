@@ -241,15 +241,18 @@ not prove descendants ended.
 ```text
  <root>/<name>/                0755  one directory per Sandbox (namespaces:
                                      0700; its root shows it as /layerfs/daemon)
-   config/daemon.setup         0600  in a 0700 dir; written once
+   daemon/<store>/             0755  one Store daemon's folder (records layout 4)
+     config/daemon.setup       0600  in a 0700 dir; written once
+     overlay/template.sqlite         in a 0700 dir (daemon's template)
+     overlay/<namespace>.sqlite      one per mounted Workspace
+     daemon.log                0600  daemon stdout + stderr; new with the
+                                     folder, never rotated (below)
+     daemon.process            0600  process only: `<pid> <start> <boot>`
    config/helper.spec          0600  namespaces only
-   overlay/template.sqlite           in a 0700 dir (daemon's template)
-   overlay/<namespace>.sqlite        one per mounted Workspace
    rootfs/upper/  work/        0700  namespaces only: root's writable layer
    owner                       0600  real path of the record's folder
    workspaces -> <home>/sandbox/<sandbox>/workspaces   process only: link to its mount home
-   daemon.log                  0600  daemon stdout + stderr; new with the
-                                     directory, never rotated (below)
+   daemon.log                        namespaces only: the init stages' log
    tmp/                        1777  commands' scratch and HOME
    groups/                     0700  process: one empty file per group
    bin/layerfs-daemon, layerfs-sandbox-helper   namespaces only, 0755

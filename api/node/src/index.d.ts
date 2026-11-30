@@ -343,6 +343,7 @@ export interface SandboxFilesOptions extends CallOptions {
 
 /** Options of `sandbox.log`; an unknown option is refused. */
 export interface SandboxLogOptions extends CallOptions {
+  store?: string;
   limit?: WholeNumber;
   cursor?: string;
 }

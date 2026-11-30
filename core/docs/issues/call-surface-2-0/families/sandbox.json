@@ -671,12 +671,12 @@
   {
    "call": "sandbox.log",
    "badge": "moved",
-   "note": "was <code>logs.sandbox</code>: the Sandbox's daemon log, the same shape as <code>machine log</code>. The first call answers the last <code>--limit</code> lines, oldest first; <code>next_cursor</code> continues with the lines before them and is left out at the start of the log. A call reads at most 64 KiB, so it may answer fewer lines; a line longer than that comes in pieces, each but the last with <code>continued:true</code>. A line is raw text: the daemon writes no time or level. Reading the lines after a cursor (to follow a log) is gone: a log pages backwards only, and a client that follows one reads the newest page again. On a machine that is not ready the call is refused <code>Unavailable</code>. Writes no call-log line, as today",
+   "note": "was <code>logs.sandbox</code>: the Sandbox's daemon log, the same shape as <code>machine log</code>. Records layout 4: each daemon (one per Store) keeps its own log; <code>--store</code> names which, and may be left out when the Sandbox runs one daemon (with several it is refused <code>InvalidInput</code> naming them; with none the environment's own log, if any, is read). The first call answers the last <code>--limit</code> lines, oldest first; <code>next_cursor</code> continues with the lines before them and is left out at the start of the log. A call reads at most 64 KiB, so it may answer fewer lines; a line longer than that comes in pieces, each but the last with <code>continued:true</code>. A line is raw text: the daemon writes no time or level. Reading the lines after a cursor (to follow a log) is gone: a log pages backwards only, and a client that follows one reads the newest page again. On a machine that is not ready the call is refused <code>Unavailable</code>. Writes no call-log line, as today",
    "today": [
     "logs.sandbox"
    ],
    "help": "a Sandbox's daemon log: its last lines, or the lines before a cursor",
-   "cli": "layerfs sandbox log <sandbox> [--limit 200] [--cursor C]",
+   "cli": "layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]",
    "positionals": [
     {
      "name": "sandbox",
@@ -684,6 +684,11 @@
     }
    ],
    "options": [
+    {
+     "name": "store",
+     "kind": "Name",
+     "help": "which daemon's log: its Store (records layout 4); needed when the Sandbox runs daemons of several Stores"
+    },
     {
      "name": "limit",
      "kind": "Int",

@@ -129,13 +129,16 @@ fn home_records(home: &Path, machine: &str, platform: &str, worker: Option<(Sock
 }
 
 /// Sandbox `s1` in `root` (the home, or a worker's root) as the side that
-/// runs it records it, with its run folder made and `log` as its
-/// `daemon.log`; answers the folder.
+/// runs it records it, with its run folder made and in it the folder of
+/// its one daemon, of Store `shop` (records layout 4: `daemon/shop/`, with
+/// its `overlay/`), `log` as that daemon's `daemon.log`; answers the
+/// daemon's folder.
 fn local_sandbox(root: &Path, log: &str) -> PathBuf {
     let name = "layerfs-0a1b2c3d-s1";
     let folder = paths::run_root(root).join(name);
-    std::fs::create_dir_all(folder.join("overlay")).unwrap();
-    std::fs::write(folder.join("daemon.log"), log).unwrap();
+    let daemon_folder = folder.join("daemon").join("shop");
+    std::fs::create_dir_all(daemon_folder.join("overlay")).unwrap();
+    std::fs::write(daemon_folder.join("daemon.log"), log).unwrap();
     let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
     let daemon = DaemonRecord::local(Local {
         platform: "macos".to_owned(),
@@ -163,7 +166,7 @@ fn local_sandbox(root: &Path, log: &str) -> PathBuf {
         ]),
     )
     .unwrap();
-    folder
+    daemon_folder
 }
 
 /// Sandbox `s1` on machine `box` as the home records it: reached through
@@ -300,7 +303,12 @@ fn no_lease(root: &Path) {
 fn the_table_lists_both_calls_with_a_cursor_window() {
     for (name, positional, want) in [
         ("machine.log", "machine", ["limit", "cursor"].as_slice()),
-        ("sandbox.log", "sandbox", ["limit", "cursor"].as_slice()),
+        // records layout 4: `--store` names one daemon of several
+        (
+            "sandbox.log",
+            "sandbox",
+            ["store", "limit", "cursor"].as_slice(),
+        ),
     ] {
         let call = layerfs_api::find(name).unwrap_or_else(|| panic!("{name}"));
         let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
@@ -590,7 +598,7 @@ fn a_forwarded_sandbox_s_run_folder_is_read_in_its_machine() {
         );
         let file = paths::workspace_dir(&home, "s1").join(format!("{id}.json"));
         record.write(&file).unwrap();
-        namespaces.push(n);
+        namespaces.push(("shop".to_owned(), n));
     }
     // the run folder, its log and the overlay files are in the machine
     let folder = local_sandbox(&root, "in the guest\n");
@@ -611,7 +619,11 @@ fn a_forwarded_sandbox_s_run_folder_is_read_in_its_machine() {
     let sizes = sizes.unwrap();
     assert_eq!(
         layerfs_home::json::print(sizes.get("overlay_sizes").unwrap()),
-        r#"[{"namespace":1,"bytes":4096},{"namespace":2,"bytes":null},{"namespace":5,"bytes":12288}]"#
+        concat!(
+            r#"[{"store":"shop","namespace":1,"bytes":4096},"#,
+            r#"{"store":"shop","namespace":2,"bytes":null},"#,
+            r#"{"store":"shop","namespace":5,"bytes":12288}]"#
+        )
     );
     // with them, the daemon process the worker's record names
     // (layerfs-project#164): this test's own, a host process

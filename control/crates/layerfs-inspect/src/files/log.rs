@@ -7,7 +7,7 @@
 use layerfs_home::disk::paths;
 use layerfs_home::log::tail::{self, Pair};
 use layerfs_home::names::MachineName;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, shell_word, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::deploy::Side;
 use layerfs_store::admin::route::executor::Executor;
@@ -40,9 +40,11 @@ impl Window {
     }
 
     /// The request of inspect `kind` for this window, with `more` fields.
-    fn request(&self, more: Option<(&str, &str)>) -> SdkValue {
+    fn request(&self, more: &[(&str, &str)]) -> SdkValue {
         let mut fields = Vec::new();
-        fields.extend(more.map(|(name, value)| (name.to_owned(), SdkValue::text(value))));
+        fields.extend(
+            (more.iter()).map(|(name, value)| ((*name).to_owned(), SdkValue::text(*value))),
+        );
         let text = |value: &Option<String>| value.clone().map(SdkValue::Text);
         fields.extend(text(&self.cursor).map(|value| ("cursor".to_owned(), value)));
         fields.extend(text(&self.before).map(|value| ("before".to_owned(), value)));
@@ -99,25 +101,39 @@ pub fn machine_log(home: &Path, machine: &MachineName, window: &Window) -> Outco
     if let Executor::Local = layerfs_sandbox::route::inspect::on_owner(home, machine)? {
         return Err(no_worker(Some(machine)));
     }
-    crate::ask(home, machine, MACHINE_LOG, window.request(None))
+    crate::ask(home, machine, MACHINE_LOG, window.request(&[]))
 }
 
-/// `sandbox.log(sandbox, { before, limit })`: one window of the
-/// log of Sandbox `name`'s daemon, shaped as [`machine_log`]'s. A name
-/// with no record is `NoSuchSandbox`, and so is a Sandbox whose machine
-/// holds no run folder for it; a machine whose worker does not answer is
-/// `Unavailable`. A daemon that has ended leaves its log readable while
-/// its run folder is there.
+/// `sandbox.log(sandbox, { before, limit })`: [`daemon_log`] with no
+/// Store named.
 pub fn sandbox_log(home: &Path, name: &str, window: &Window) -> Outcome {
+    daemon_log(home, name, None, window)
+}
+
+/// `sandbox.log(sandbox, { store, before, limit })`: one window of the
+/// log of Sandbox `name`'s daemon of Store `store` (records layout 4: the
+/// `daemon.log` in its folder `daemon/<store>/` of the run folder), shaped
+/// as [`machine_log`]'s. With no Store, the Sandbox's one daemon's; one
+/// with several daemons is refused `InvalidInput` naming them, and one
+/// with none answers its environment's own `daemon.log`, if any. A name
+/// with no record is `NoSuchSandbox`, and so is a Sandbox whose machine
+/// holds no run folder for it, or no folder of that Store's daemon; a
+/// machine whose worker does not answer is `Unavailable`. A daemon that
+/// has ended leaves its log readable while its folder is there.
+pub fn daemon_log(home: &Path, name: &str, store: Option<&str>, window: &Window) -> Outcome {
     tail::check(
         "sandbox.log",
         window.cursor.is_some(),
         window.before.is_some(),
         window.limit,
     )?;
+    if let Some(store) = store {
+        layerfs_home::names::StoreName::parse(store)?;
+    }
     let record = layerfs_sandbox::family::sandbox_of(home, name)?;
-    let request = window.request(Some(("sandbox", name)));
-    crate::ask(home, record.machine(), SANDBOX_LOG, request)
+    let mut more = vec![("sandbox", name)];
+    more.extend(store.map(|store| ("store", store)));
+    crate::ask(home, record.machine(), SANDBOX_LOG, window.request(&more))
 }
 
 /// The inspect kind of [`machine_log`].
@@ -135,9 +151,47 @@ pub(crate) fn machine(side: &Side<'_>, args: &SdkValue) -> Outcome {
     Window::of(args).read(&Pair::of(paths::worker_log(root)), "machine.log")
 }
 
-/// [`sandbox_log`] on the side that holds the Sandbox's run folder.
+/// [`daemon_log`] on the side that holds the Sandbox's run folder: the
+/// folder of the daemon its `store` names, or of its one daemon.
 pub(crate) fn sandbox(side: &Side<'_>, args: &SdkValue) -> Outcome {
-    let folder =
-        layerfs_sandbox::route::inspect::run_folder(side, args.get_text("sandbox").unwrap_or(""))?;
+    let name = args.get_text("sandbox").unwrap_or("");
+    let folder = layerfs_sandbox::route::inspect::run_folder(side, name)?;
+    let daemons = folder.join("daemon");
+    let folder = match args.get_text("store") {
+        Some(store) => {
+            layerfs_home::names::StoreName::parse(store)?;
+            let daemon = daemons.join(store);
+            if !daemon.is_dir() {
+                return Err(refused(
+                    "NoSuchSandbox",
+                    format!("Sandbox {name} runs no daemon of Store {store} on this machine"),
+                ));
+            }
+            daemon
+        }
+        None => {
+            let mut stores = paths::names(&daemons).unwrap_or_default();
+            stores.retain(|store| daemons.join(store).is_dir());
+            match stores.as_slice() {
+                [] => folder,
+                [one] => daemons.join(one),
+                several => {
+                    let fix = format!(
+                        "layerfs sandbox log {} --store {}",
+                        shell_word(name),
+                        shell_word(&several[0])
+                    );
+                    let refusal = refused(
+                        "InvalidInput",
+                        format!(
+                            "Sandbox {name} runs a daemon of each of the Stores {}: name one with --store",
+                            several.join(", ")
+                        ),
+                    );
+                    return Err(layerfs_home::reply::outcome::with_fix(refusal, fix));
+                }
+            }
+        }
+    };
     Window::of(args).read(&Pair::of(folder.join(DAEMON_LOG)), "sandbox.log")
 }
