@@ -204,20 +204,26 @@ fn a_scope_refuses_every_call_it_does_not_cover() {
 
 /// Records layout 4: a Sandbox is bound to no project, so a scoped
 /// Workspace call needs a Workspace of the scope's project: its record
-/// names it, or (no record of that name here) the Sandbox runs a daemon of
-/// the scope's Store. A mount names its project itself.
+/// names it, or (no record of that name here, a Sandbox on a machine other
+/// than the host) the Sandbox runs a daemon of the scope's Store and the
+/// call carries the scope's project for the worker to check (D4). A mount
+/// names its project itself.
 #[test]
 fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
     let home = tempdir("sandbox");
     home::open(&home).unwrap();
-    for (name, store) in [("mine", "shop"), ("theirs", "docs")] {
+    for (name, store, machine) in [
+        ("mine", "shop", layerfs_home::names::HOST_MACHINE),
+        ("theirs", "docs", layerfs_home::names::HOST_MACHINE),
+        ("remote", "shop", "box"),
+    ] {
         let record = paths::sandbox_record(&home, name);
         write_record(
             &record,
             &SdkValue::map([
                 ("layout", SdkValue::Int(4)),
                 ("name", t(name)),
-                ("machine", t(layerfs_home::names::HOST_MACHINE)),
+                ("machine", t(machine)),
                 (
                     "daemons",
                     SdkValue::List(vec![SdkValue::map([
@@ -261,6 +267,12 @@ fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
             map(&[("workspace", t("mine:o"))]),
             "workspace",
         ),
+        // the host machine's Workspace records are this home's
+        (
+            "workspace.status",
+            map(&[("workspace", t("mine:unrecorded"))]),
+            "workspace",
+        ),
         (
             "workspace.unmount",
             map(&[("workspace", t("nosuch:w"))]),
@@ -282,11 +294,23 @@ fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
             refused.message
         );
     }
-    for workspace in ["mine:w", "mine:unrecorded"] {
+    // a Workspace recorded by a worker (Sandbox `remote` on machine `box`)
+    // is admitted here; the call then carries the scope's project, which
+    // the worker checks against its record before any effect
+    for workspace in ["mine:w", "remote:unrecorded"] {
         let ours = map(&[("workspace", t(workspace))]);
         scoped
             .owns(&home, layerfs_api::find("workspace.status").unwrap(), &ours)
             .unwrap();
+    }
+    for name in ["workspace.status", "workspace.commit", "workspace.exec"] {
+        let spec = layerfs_api::find(name).unwrap();
+        let given = map(&[
+            ("workspace", t("remote:unrecorded")),
+            ("command", t("true")),
+        ]);
+        let applied = scoped.apply(spec, given).unwrap();
+        assert_eq!(applied.get_text("in_project"), Some("shop/api"), "{name}");
     }
     scoped
         .owns(

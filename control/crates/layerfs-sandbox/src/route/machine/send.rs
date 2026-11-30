@@ -243,6 +243,10 @@ pub struct Asked {
     /// the Store it runs on. Every other call runs on its Sandbox's
     /// daemons' Stores.
     pub project: Option<String>,
+    /// The project a folder-scoped Workspace call's Workspace must be of,
+    /// `<store>/<project>` (records layout 4, D4): a worker, which keeps
+    /// that Workspace's record, checks it before any effect ([`in_worker`]).
+    pub scope: Option<String>,
 }
 
 impl From<Call> for Asked {
@@ -253,6 +257,7 @@ impl From<Call> for Asked {
             image: None,
             start: None,
             project: None,
+            scope: None,
         }
     }
 }
@@ -341,6 +346,7 @@ fn host_op(
         image,
         start,
         project,
+        scope,
     } = asked;
     // the Store it runs on (records layout 4): a mount's project's; a
     // create's none; every other the first of the Sandbox's daemons', the
@@ -575,6 +581,7 @@ fn host_op(
                 reach_hint: postgresql.as_ref().and(hint),
                 postgresql,
                 others,
+                scope,
             };
             let request = crate::route::machine::encode(&sent)?;
             match worker.attempt("sandbox.host", request, &mut |event| events.event(event)) {
@@ -585,6 +592,23 @@ fn host_op(
                 }
             }
         }
+    }
+}
+
+/// Whether the Workspace `call` names in Sandbox `sandbox` under `root` is
+/// of project `scope` (`<store>/<project>`), as its record says: refused
+/// `out of scope: workspace` otherwise, a Workspace with no record here
+/// included.
+fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &str) -> Result<()> {
+    let out = || refused("InvalidInput", "out of scope: workspace");
+    let (Some(sandbox), Some(path)) = (sandbox, call.path()) else {
+        return Err(out());
+    };
+    let name = layerfs_home::names::SandboxName::parse(sandbox)?;
+    let directory = paths::sandbox_dir(root, &name);
+    match crate::record::discovery::workspace_at(&directory, path)? {
+        Some(found) if found.qualified().as_deref() == Some(scope) => Ok(()),
+        _ => Err(out()),
     }
 }
 
@@ -613,7 +637,13 @@ pub fn in_worker(
         machine,
         reach_hint,
         others,
+        scope,
     } = sent;
+    // a folder-scoped call's Workspace is checked here, where its record
+    // is, before anything is written or asked (D4)
+    if let Some(scope) = scope.as_deref() {
+        in_scope(root, sandbox.as_deref(), &call, scope)?;
+    }
     let op = call.op();
     let (store, project) = (store.as_str(), project.as_str());
     // records layout 4: a create runs on no Store, and a call on a Sandbox

@@ -2119,8 +2119,13 @@ Shell: `--scope <folder> --scope-project <store>/<project> [--scope-branch
   Sandboxes, `branch remove`, `workspace list`) is refused `out of scope:
   <call>`, such as `out of scope: store.remove`.
 - Every `file` and `branch` call must name the scope's project (`out of
-  scope: project`); a `workspace` call's Sandbox must be recorded for that
-  project (`out of scope: sandbox`).
+  scope: project`). A Sandbox is bound to no project, so a `workspace`
+  call's Workspace must be one of that project, as its record says (`out
+  of scope: workspace`; a malformed or unknown Sandbox is `out of scope:
+  sandbox`). Where a machine's worker keeps the Workspace records, the call
+  carries the scope's project and the worker refuses one of another project
+  there, before any effect. `workspace.mount` names its project itself, in
+  any Sandbox.
 
 - `folder` is a canonical absolute project path. Every path a `file` call
   names must be the folder or beneath it; paths stay absolute.
@@ -2134,7 +2139,8 @@ Shell: `--scope <folder> --scope-project <store>/<project> [--scope-branch
 - `workspace.mount` mounts only the namespace's `main`; `workspace.exec`
   starts the command in the scope's folder.
 - A refusal is `InvalidInput` with `out of scope: path`, `branch`,
-  `history`, `project`, `sandbox` or the call's name, before any effect.
+  `history`, `project`, `sandbox`, `workspace` or the call's name, before
+  any effect.
 - A scope guards calls. It is not filesystem isolation: a command can still
   `cd` anywhere in the mounted tree.
 

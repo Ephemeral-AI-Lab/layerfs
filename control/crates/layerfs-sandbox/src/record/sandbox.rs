@@ -392,6 +392,37 @@ impl SandboxRecord {
         self
     }
 
+    /// The record after a mount of Store `store` answered (D6), or `None`
+    /// when it stays as it is: `runs` says a daemon of that Store runs in
+    /// the Sandbox (the mount succeeded, or was refused after placement),
+    /// `Some(false)` that the mount was refused before any daemon started,
+    /// `None` that its outcome is unknown; `added` that this mount wrote
+    /// the entry `starting`. A daemon that runs is recorded `started`, and
+    /// recorded anew (holding at most `workspaces`) when its entry is gone:
+    /// another mount that wrote it may have been refused and dropped it
+    /// meanwhile, and the Store must still read as in use. Only the mount
+    /// that added a `starting` entry drops it on a refusal.
+    pub fn after_mount(
+        self,
+        store: &str,
+        workspaces: u32,
+        (runs, added): (Option<bool>, bool),
+    ) -> Option<Self> {
+        match (runs, self.daemon_of(store)) {
+            (Some(true), Some(entry)) if entry.is_starting() => {
+                Some(self.with_daemon_entry(entry.started()))
+            }
+            (Some(true), None) => {
+                let entry = DaemonEntry::starting(store, workspaces).started();
+                Some(self.with_daemon_entry(entry))
+            }
+            (Some(false), Some(entry)) if added && entry.is_starting() => {
+                Some(self.without_daemon(store))
+            }
+            _ => None,
+        }
+    }
+
     /// The record without its daemon of Store `store`.
     pub fn without_daemon(mut self, store: &str) -> Self {
         let daemons = (self.daemons().into_iter())

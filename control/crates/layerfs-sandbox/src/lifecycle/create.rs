@@ -184,6 +184,7 @@ fn started_on(
         image: request.image.clone(),
         start: Some((0, 1)),
         project: None,
+        scope: None,
     };
     let started =
         on_machine(&home, events, &record, asked, local).map(|value| Started::read(&value));

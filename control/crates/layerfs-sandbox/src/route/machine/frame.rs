@@ -41,6 +41,9 @@ pub struct Sent {
     /// one's record and, for a PostgreSQL Store an operation dials, its
     /// resolved server.
     pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
+    /// The project a folder-scoped Workspace call's Workspace must be of
+    /// (D4), checked by the worker before any effect.
+    pub scope: Option<String>,
 }
 
 fn text(value: &str) -> SdkValue {
@@ -209,6 +212,7 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
             .collect();
         frame.push(("others", SdkValue::List(others)));
     }
+    frame.extend(sent.scope.as_deref().map(|scope| ("scope", text(scope))));
     let more = fields(&sent.call, &sent.message, sent.sandbox.as_deref());
     frame.push(("more", map(more)));
     Ok(map(frame))
@@ -281,6 +285,7 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
         machine: frame.get_text("machine").map(str::to_owned),
         reach_hint: frame.get_text("reach_hint").map(str::to_owned),
         others,
+        scope: frame.get_text("scope").map(str::to_owned),
     })
 }
 

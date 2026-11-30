@@ -44,6 +44,9 @@ pub struct ExecRequest {
     /// The call's log tag, kept in the command's record while it runs
     /// (`sandbox.get` shows it under `running`).
     pub tag: Option<String>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// `workspace.cancel(workspace, { exec })`.
@@ -53,6 +56,9 @@ pub struct CancelRequest {
     pub ws: String,
     /// The command's exec id; with none, every command running in it.
     pub exec: Option<String>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// `workspace.exec`: a command in the Workspace, always through the
@@ -63,7 +69,7 @@ pub struct CancelRequest {
 /// A lost reply is the refusal `Unknown` with `exec` and a `fix` naming
 /// `workspace cancel --exec`; nothing is run again.
 pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answer {
-    let at = at(home, &request.ws, false, true)?;
+    let at = at(home, &request.ws, (false, true), request.scope.as_deref())?;
     crate::exec::run::checked_env(&request.env)?;
     // the folder it starts in is checked before anything is sent
     crate::exec::run::start_folder("/", request.cwd.as_deref())?;
@@ -108,6 +114,7 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         image: None,
         start: None,
         project: None,
+        scope: at.scope.clone(),
     };
     let out = match &running {
         // the worker tells when the command started: its stop handle is
@@ -208,7 +215,7 @@ fn started(event: &SdkValue) -> Option<Stop> {
 /// changed.
 pub fn cancel_call(home: &Path, events: &mut Events<'_>, request: &CancelRequest) -> Answer {
     let id = request.exec.as_deref().map(ExecId::parse).transpose()?;
-    let at = at(home, &request.ws, false, true)?;
+    let at = at(home, &request.ws, (false, true), request.scope.as_deref())?;
     if let Some(workspace) = &at.workspace {
         let dir = at.record.dir(&at.home);
         let wsid = workspace.id().unwrap_or_default();
@@ -228,7 +235,11 @@ pub fn cancel_call(home: &Path, events: &mut Events<'_>, request: &CancelRequest
     let named = |outcome| -> Vec<(String, Outcome)> {
         id.iter().map(|id| (id.to_string(), outcome)).collect()
     };
-    match reach(&at.home, events, &at.record, call, dispatch) {
+    let asked = Asked {
+        scope: at.scope.clone(),
+        ..Asked::from(call)
+    };
+    match reach(&at.home, events, &at.record, asked, dispatch) {
         // not sent, or sent with no answer: nothing is known to have changed
         Err(Unreached(_)) => Ok(cancelled(&named(Outcome::Unknown), true)),
         Ok(Err(refusal)) if refusal.code == "Unknown" => {

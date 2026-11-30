@@ -108,6 +108,9 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// `workspace.unmount(ws, { discard, force })`.
@@ -119,6 +122,9 @@ pub struct UnmountRequest {
     pub discard: Option<bool>,
     /// `force`, when sent.
     pub force: Option<bool>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// `workspace.status(ws, { path })`.
@@ -128,6 +134,9 @@ pub struct StatusRequest {
     pub ws: String,
     /// Only the changes under this folder of the Workspace.
     pub path: Option<String>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// The Branch name a fix forks from main in `project`: `work`, or the first
@@ -295,6 +304,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         image: None,
         start: None,
         project: Some(project.to_owned()),
+        scope: None,
     };
     let mounted = on_machine(&home, events, &record, asked, crate::route::dispatch::call);
     // the Store's daemon entry, as the answer says (D6)
@@ -308,14 +318,8 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
                 Err(refusal) if refusal.code == "Unknown" => None,
                 Err(_) => Some(false),
             };
-            match (runs, now.daemon_of(&store)) {
-                (Some(true), Some(entry)) if entry.is_starting() => {
-                    now.with_daemon_entry(entry.started()).write(&home)?
-                }
-                (Some(false), Some(entry)) if added && entry.is_starting() => {
-                    now.without_daemon(&store).write(&home)?
-                }
-                _ => {}
+            if let Some(settled) = now.after_mount(&store, k, (runs, added)) {
+                settled.write(&home)?;
             }
         }
     }
@@ -390,12 +394,21 @@ pub(crate) struct At {
     /// The Workspace's record in the home, for an exec or a cancel on a
     /// Sandbox this host reaches: this home keeps the command's record too.
     pub(crate) workspace: Option<WorkspaceRecord>,
+    /// The project a folder scope binds the call to (D4).
+    pub(crate) scope: Option<String>,
 }
 
 /// Starts a call on `ws`: a status (`reads`) is not refused while an
 /// intent holds the Sandbox; an exec (`exec`) on a Sandbox whose daemon
-/// this host reaches has its directory checked here.
-pub(crate) fn at(home: &Path, ws: &str, reads: bool, exec: bool) -> Result<At> {
+/// this host reaches has its directory checked here. `scope` is the
+/// project a folder scope binds it to (D4), sent to the worker that keeps
+/// its record.
+pub(crate) fn at(
+    home: &Path,
+    ws: &str,
+    (reads, exec): (bool, bool),
+    scope: Option<&str>,
+) -> Result<At> {
     let home = home.to_path_buf();
     let ws = WorkspaceRef::parse(ws)?;
     // every Workspace has a name: the path form of the handle is gone
@@ -436,6 +449,7 @@ pub(crate) fn at(home: &Path, ws: &str, reads: bool, exec: bool) -> Result<At> {
         directory,
         forwarded,
         workspace,
+        scope: scope.map(str::to_owned),
     })
 }
 
@@ -454,6 +468,7 @@ fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Ou
                 image: None,
                 start: None,
                 project: None,
+                scope: at.scope.clone(),
             },
             crate::route::dispatch::call,
         ),
@@ -462,7 +477,7 @@ fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Ou
 
 /// `workspace.commit`: the Workspace's changes as one Commit.
 pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> Outcome {
-    let at = at(home, &request.ws, false, false)?;
+    let at = at(home, &request.ws, (false, false), request.scope.as_deref())?;
     let call = Call::Commit {
         path: Some(at.path.clone()),
         force: request.force,
@@ -496,7 +511,7 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
 /// records: they are settled here first (refused `Busy`, or cancelled with
 /// `force`); every other side settles its own.
 pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -> Outcome {
-    let at = at(home, &request.ws, false, false)?;
+    let at = at(home, &request.ws, (false, false), request.scope.as_deref())?;
     if at.forwarded {
         let dir = at.record.dir(&at.home);
         let by_path = at.path.starts_with('/');
@@ -522,7 +537,7 @@ pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).
 pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> Outcome {
-    let at = at(home, &request.ws, true, false)?;
+    let at = at(home, &request.ws, (true, false), request.scope.as_deref())?;
     let call = Call::Status {
         path: Some(at.path.clone()),
         under: request.path.clone(),
@@ -530,11 +545,15 @@ pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> 
     if at.forwarded {
         return crate::route::direct::call(&at.home, events, &at.record, call, Message::Absent);
     }
+    let asked = Asked {
+        scope: at.scope.clone(),
+        ..Asked::from(call)
+    };
     reach(
         &at.home,
         events,
         &at.record,
-        call,
+        asked,
         crate::route::dispatch::call,
     )
     .unwrap_or_else(|Unreached(why)| Err(why))

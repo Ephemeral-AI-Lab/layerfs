@@ -29,6 +29,7 @@ fn sent(call: Call, message: Message) -> Sent {
         machine: None,
         reach_hint: None,
         others: Vec::new(),
+        scope: None,
     }
 }
 
@@ -233,4 +234,79 @@ fn a_frame_carries_the_postgresql_selection() {
         print(&back.encode()),
         print(&frame.get("postgresql").cloned().unwrap())
     );
+}
+
+/// Whether the worker's runner ran ([`a_worker_refuses_a_scoped_call_on_another_project`]).
+static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn runner(
+    _: layerfs_sandbox::route::machine::Host,
+    _: Call,
+) -> layerfs_home::reply::outcome::Outcome {
+    RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(SdkValue::Null)
+}
+
+/// Records layout 4, D4: a folder-scoped call on a Workspace of a Sandbox
+/// on a worker machine carries the scope's project (`scope`), and the
+/// worker, which keeps that Workspace's record, refuses one of another
+/// project, or one with no record, before any effect.
+#[test]
+fn a_worker_refuses_a_scoped_call_on_another_project() {
+    use layerfs_sandbox::route::machine::send::in_worker;
+    let root = std::env::temp_dir().join(format!("lfs-scope-worker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    layerfs_home::disk::open(&root).unwrap();
+    let name = layerfs_home::names::SandboxName::parse("t1").unwrap();
+    let records = layerfs_home::disk::paths::sandbox_dir(&root, &name).join("workspace");
+    std::fs::create_dir_all(&records).unwrap();
+    for (n, workspace, project) in [(1u8, "w", "api"), (2, "o", "other")] {
+        let id = format!("{n:064x}");
+        layerfs_sandbox::record::WorkspaceRecord::mounted(
+            id.clone(),
+            Some(workspace),
+            (project, "shop"),
+            ("main", &format!("/w/{n}")),
+            i64::from(n),
+        )
+        .write(&records.join(format!("{id}.json")))
+        .unwrap();
+    }
+    let status = |path: &str| Call::Status {
+        path: Some(path.to_owned()),
+        under: None,
+    };
+    // the scope travels in the frame
+    let mut scoped = sent(status("o"), Message::Absent);
+    scoped.scope = Some("shop/api".to_owned());
+    let read = decode(&encode(&scoped).unwrap()).unwrap();
+    assert_eq!(read.scope.as_deref(), Some("shop/api"));
+    let mut none = |_| {};
+    for workspace in ["o", "unrecorded"] {
+        let mut asked = sent(status(workspace), Message::Absent);
+        asked.scope = Some("shop/api".to_owned());
+        let refused = in_worker(&root, asked, &mut none, runner).unwrap_err();
+        assert_eq!(
+            (refused.code.as_str(), refused.message.as_str()),
+            ("InvalidInput", "out of scope: workspace"),
+            "{workspace}"
+        );
+        assert!(
+            !RAN.load(std::sync::atomic::Ordering::SeqCst),
+            "{workspace} ran"
+        );
+    }
+    // nothing was written: no Store or project record on this side
+    assert!(!layerfs_home::disk::paths::store_record(&root, "shop").exists());
+    // the scope's own Workspace passes the check (this bare side then
+    // refuses the sent Store record, which names no binding)
+    let mut ours = sent(status("w"), Message::Absent);
+    ours.scope = Some("shop/api".to_owned());
+    let ran = in_worker(&root, ours, &mut none, runner);
+    assert!(
+        ran.as_ref()
+            .is_err_and(|r| r.message != "out of scope: workspace"),
+        "{ran:?}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }

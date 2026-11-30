@@ -1,5 +1,6 @@
 //! `workspace.exec`: run one bash command in a Workspace.
 use crate::dispatch::guard::scope::Rule;
+use crate::dispatch::guard::scope::IN_PROJECT;
 use crate::dispatch::table::Kind::{Bool, Content, Function, Json, Text};
 use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
@@ -84,6 +85,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         env: env(args.get("env"))?,
         stdin,
         tag: context.tag.clone(),
+        scope: args.get_text(IN_PROJECT).map(str::to_owned),
     };
     let (home, events) = context.parts();
     exec(home, events, &request)
