@@ -20,6 +20,65 @@ fn tempdir(tag: &str) -> PathBuf {
     dir
 }
 
+/// What a live test leaves when it fails midway, undone when it ends either
+/// way: each daemon still running with the home in its command line (its
+/// `--config` is under the home, whether or not a record still names it) is
+/// killed, each mount under the home is forced off (`umount -f` on macOS,
+/// `fusermount3 -uz` on Linux), and the home goes.
+struct Leftovers(PathBuf);
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        let home = &self.0;
+        let named = format!("--config {}/", home.display());
+        let listed = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,command="])
+            .output();
+        let listed = listed.map(|out| out.stdout).unwrap_or_default();
+        for line in String::from_utf8_lossy(&listed).lines() {
+            let mut words = line.split_whitespace();
+            let Some(pid) = words.next() else { continue };
+            if line.contains("layerfs-daemon") && line.contains(&named) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-s", "KILL", pid])
+                    .status();
+            }
+        }
+        let real = home.canonicalize().unwrap_or_else(|_| home.clone());
+        for point in mount_points_under(&real) {
+            let _ = match cfg!(target_os = "linux") {
+                true => std::process::Command::new("fusermount3")
+                    .args(["-uz", &point])
+                    .status(),
+                false => std::process::Command::new("/sbin/umount")
+                    .args(["-f", &point])
+                    .status(),
+            };
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+/// The mount points in this process's mount table under `root`.
+fn mount_points_under(root: &Path) -> Vec<String> {
+    let root = root.display().to_string();
+    let points: Vec<String> = if cfg!(target_os = "linux") {
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        (table.lines())
+            .filter_map(|line| line.split(' ').nth(4).map(str::to_owned))
+            .collect()
+    } else {
+        let listing = std::process::Command::new("/sbin/mount").output();
+        let listing = listing.map(|out| out.stdout).unwrap_or_default();
+        (String::from_utf8_lossy(&listing).lines())
+            .filter_map(|line| Some(line.split(" on ").nth(1)?.split(" (").next()?.to_owned()))
+            .collect()
+    };
+    (points.into_iter())
+        .filter(|point| point.starts_with(&format!("{root}/")))
+        .collect()
+}
+
 fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
 }
@@ -151,6 +210,7 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
     // the host daemon ends after 1.5 s idle here (hidden test knob)
     std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "1500");
     let home = home_with_project("live");
+    let _leftovers = Leftovers(home.clone());
     ok(
         &home,
         "machine.update",
@@ -267,7 +327,6 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
     // ended idle, the host daemon holds its Store no longer
     ok(&home, "store.remove", &[("store", t("shop"))]);
     std::env::remove_var("LAYERFS_TEST_HOST_IDLE_MS");
-    std::fs::remove_dir_all(&home).unwrap();
 }
 
 /// Whether `point` is a mount point in this process's mount table: Linux
@@ -303,6 +362,7 @@ fn a_killed_host_daemon_s_mounts_are_cleared_and_writeback_runs_on_linux() {
         return;
     };
     let home = home_with_project("killed");
+    let _leftovers = Leftovers(home.clone());
     ok(
         &home,
         "machine.update",
@@ -379,5 +439,4 @@ fn a_killed_host_daemon_s_mounts_are_cleared_and_writeback_runs_on_linux() {
         .args(["-TERM", &next.to_string()])
         .status();
     assert!(until(Duration::from_secs(10), || !alive(next)));
-    std::fs::remove_dir_all(&home).unwrap();
 }
