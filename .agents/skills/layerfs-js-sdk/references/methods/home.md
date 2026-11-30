@@ -122,11 +122,17 @@ $ layerfs home doctor                                                          #
 
 Moves this home (such as a legacy `~/.layerfs`) into `<to>` on the same
 filesystem by renaming LayerFS's own entries and rewriting internal record
-paths; client folders stay (`left`). Never copies and writes no call-log line.
-Short: `{ home, left? }`; long adds `from`, `outcome`, `moved`, `rewritten`.
-Refuses a non-empty `<to>` (`Exists`), another filesystem (`Unsupported`), a
-relative path or `..` (`InvalidInput`), or an open host-machine Sandbox, live
-Store lease or running host worker (`InUse`).
+paths; client folders stay (`left`). `<to>` must be an absolute path without
+`..` to a new or empty directory whose parent exists, outside the entries being
+moved. Never copies and writes no call-log line; MCP `admin`. Short:
+`{ home, left? }`; long adds `from`, `outcome` (`"moved"`), `moved`, `left`,
+`rewritten`. Preflight refusals include missing home (`NotFound`), foreign
+folder or another filesystem (`Unsupported`), older layout or bad `<to>`
+(`InvalidInput`), non-empty `<to>` (`Exists`), and an open host-machine
+Sandbox, live Store lease or running host worker (`InUse`). A failed rename
+puts back the entries already moved; a failed path rewrite returns `Failed` and
+names the new home, where the entries now live
+([home.move](../../../../../docs/architecture/api/sdk/home.md#homemove)).
 
 ## Leftovers
 

@@ -7,7 +7,7 @@ description: Use when building, editing, testing or inspecting a project through
 
 > **Status:** Current general guide for the LayerFS 2.0 call surface: 84
 > calls in 10 families. Sources: the built call table (`layerfs help --json`;
-> one file per call, `api/crates/layerfs-api/src/<family>/<call>.rs`), the
+> under `api/crates/layerfs-api/src/families/`), the
 > frozen spec rows
 > ([calls.json](../../../core/docs/issues/call-surface-2-0/calls.json),
 > [decisions](../../../core/docs/issues/call-surface-2-0/DECISIONS.md)), the
