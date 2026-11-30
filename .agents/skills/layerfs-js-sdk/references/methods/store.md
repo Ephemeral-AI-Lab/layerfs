@@ -20,6 +20,8 @@ store.detach(store, { machine })
 store.move(store, machine, { on_progress })
 store.remove(store)
 store.compact(store, { on_progress })
+store.upgrade(store, { on_progress })
+store.repair_mount_holders(project, branch, action, { op, legacy, force, operator, limit, cursor })
 store.doctor(store, { machine, on_progress })
 ```
 
@@ -85,4 +87,6 @@ $ layerfs store get shop --with live,stats                                     #
 | `move(store, machine)` | Moves a sqlite Store between this computer and a machine | To or from `native` only (seen when already there: `store move, check: Store shop is already on native`, `InvalidInput`; moving off a machine whose record lacks `vm_name` is `Unavailable` with `blocked_by`). Progress `check`, `snapshot`, `send`, `verify`, `install`, `record`, `retire`. Short `{ moved_bytes }`. A sqlite Store's Sandboxes run only on its machine |
 | `remove(store)` | Deletes a sqlite Store with every project in it | `{"ok":true}`. `NotFound` for an unknown name (seen). A PostgreSQL Store is disconnected instead. A record this build does not read, or a Store on a machine whose record has no 2.0 name, goes by its records alone, with `left` saying what may remain |
 | `compact(store)` | Reclaims the dead bytes of one Store | The only byte-reclaiming call. Short `{ freed_bytes }` (seen: `{"freed_bytes":0}`); long `outcome` (`compacted` or `unchanged`), `dead_bytes`, `kept_waste`, `peak_temp_bytes`, `zero_reasons`, …. Progress `mark`, `build`, `verify`, `install` (sqlite; an `unchanged` run sends `mark` only). A sqlite Store on another machine is compacted by its worker. `InUse` while Workspaces are mounted; `Busy` (with `op`); `Unavailable`, `Unknown` and `Unresolved` (each with a `fix`) |
+| `upgrade(store)` | Brings an older Store to the latest format in place, in one transaction | Nothing else converts a Store (`OldStore` points here). Short `{ outcome }` (`upgraded` or `current`); long adds `store`, `engine`, `format_before`, `format_after`, `steps`, `warnings`. Progress `check`, `convert`, `verify`, `commit` (sqlite) or `check`, `convert` (PostgreSQL). `InUse` while Workspaces, leases, Sandboxes or another sqlite opener hold it |
+| `repair_mount_holders(project, branch, action, …)` | Explicit, operator-only repair of the admissions holding one Branch | `action`: `list`, `preview`, `settle`, `release`, `settle_legacy` or `audit`. `list`, `preview` and `audit` write nothing and answer `{ action, items, next_cursor }`; `settle` marks `--op` uncertain (`InUse` if still `live` unless `--force` or `--legacy`); `release` requires a prior settle and retains a `done` audit row. MCP `admin` |
 | `doctor(store)` | Checks the Store, then each of its projects | See [doctors](doctor.md); seen: `{"ok":true}` |

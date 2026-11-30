@@ -15,6 +15,7 @@ home.get({ with: ["platforms", "tree"] })
 home.log({ call, project, client, tag, outcome, since, limit, cursor })
 home.clear_log()
 home.doctor({ on_progress })
+home.move(to)
 ```
 
 The home is found in the LayerFS root, `LAYERFS_ROOT` (default
@@ -116,6 +117,16 @@ The report is the [doctors'](doctor.md) shared shape.
 $ layerfs home doctor                                                          # seen
 {"ok":true}
 ```
+
+## `home.move`
+
+Moves this home (such as a legacy `~/.layerfs`) into `<to>` on the same
+filesystem by renaming LayerFS's own entries and rewriting internal record
+paths; client folders stay (`left`). Never copies and writes no call-log line.
+Short: `{ home, left? }`; long adds `from`, `outcome`, `moved`, `rewritten`.
+Refuses a non-empty `<to>` (`Exists`), another filesystem (`Unsupported`), a
+relative path or `..` (`InvalidInput`), or an open host-machine Sandbox, live
+Store lease or running host worker (`InUse`).
 
 ## Leftovers
 

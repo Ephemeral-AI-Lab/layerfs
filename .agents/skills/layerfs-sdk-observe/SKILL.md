@@ -5,7 +5,7 @@ description: Use when observing, measuring or troubleshooting a LayerFS 2.0 run 
 
 # Observing a LayerFS run
 
-> **Status:** Current general guide for the LayerFS 2.0 call surface (83
+> **Status:** Current general guide for the LayerFS 2.0 call surface (84
 > calls in 10 families). For whoever watches or troubleshoots a run (an
 > orchestrator, a maintainer), not for an agent doing the work; that is the
 > [`layerfs-js-sdk`](../layerfs-js-sdk/SKILL.md) skill, whose method pages
