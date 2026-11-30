@@ -28,8 +28,8 @@ const CONCEPTS: &[&str] = &[
     "Project     files with history, kept in a Store; written <store>/<project>",
     "Branch      a line of Commits; main moves only by `branch publish`",
     "Commit      a saved tree; its id, or a prefix of 8 or more characters",
-    "Sandbox     an isolated place to run commands for one project",
-    "Workspace   a Branch mounted in a Sandbox; written <sandbox>:<branch>",
+    "Sandbox     an isolated place to run commands; `host` is this host itself",
+    "Workspace   a Branch mounted in a Sandbox; written <sandbox>:<name>",
     "Machine     where Stores and Sandboxes live: macos-host or linux-host, docker, lima, apple-container",
     "Store       the database that holds projects: sqlite or postgresql",
 ];
@@ -41,7 +41,8 @@ const START: &[&str] = &[
     "layerfs branch fork shop/web work",
     "echo hi | layerfs file write shop/web work /hello.txt -m \"say hi\"",
     "layerfs branch publish shop/web work",
-    "layerfs sandbox create shop/web box --mount work",
+    "layerfs sandbox create box",
+    "layerfs workspace mount shop/web work --sandbox box",
     "layerfs workspace exec box:work \"npm test\"",
     "layerfs workspace commit box:work -m \"tests pass\"",
 ];

@@ -70,16 +70,17 @@ fn create(home: &Path, name: &str) -> PathBuf {
         home,
         "sandbox.create",
         &[
-            ("project", t("shop/app")),
             ("name", t(name)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],
     );
+    // records layout 4: the environment's run folder; its daemons start
+    // below it on mount
     let record = read_record(&paths::sandbox_record(home, name))
         .unwrap()
         .unwrap();
-    let daemon = record.get("daemon").unwrap();
-    PathBuf::from(daemon.get_text("directory").unwrap())
+    let environment = record.get("environment").unwrap();
+    PathBuf::from(environment.get_text("directory").unwrap())
 }
 
 /// Mounts `<name>:work`, runs a command in it and reads the Sandbox's
@@ -89,6 +90,7 @@ fn used(home: &Path, name: &str, run: &Path) {
         home,
         "workspace.mount",
         &[
+            ("project", t("shop/app")),
             ("sandbox", t(name)),
             ("branch", t("work")),
             ("name", t("work")),

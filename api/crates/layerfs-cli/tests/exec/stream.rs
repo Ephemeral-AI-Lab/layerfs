@@ -86,7 +86,6 @@ fn exec_stream_passes_output_and_the_commands_exit_code() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("shop/api")),
             ("name", t("s1")),
             ("machine", t(layerfs_api::names::HOST_MACHINE)),
         ],
@@ -94,7 +93,11 @@ fn exec_stream_passes_output_and_the_commands_exit_code() {
     let mounted = ok(
         &home,
         "workspace.mount",
-        &[("sandbox", t("s1")), ("branch", t("dev"))],
+        &[
+            ("project", t("shop/api")),
+            ("sandbox", t("s1")),
+            ("branch", t("dev")),
+        ],
     );
     let ws = mounted.get_text("workspace").unwrap().to_owned();
 

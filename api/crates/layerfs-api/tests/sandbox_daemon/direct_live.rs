@@ -1,11 +1,13 @@
 //! A Sandbox reached directly (#535 G4) against a real daemon: a native
-//! (macOS host process) Sandbox stands in for a machine's, its record made
-//! a forwarded one on Lima machine `box` whose port nothing carries (the
-//! daemon's own loopback port, as `forward` answers on `native`), and whose
-//! worker is a stand-in that refuses every call. Mount, status, a Commit of
-//! a file written into the Workspace, `sandbox.get`'s list and unmount then
-//! run from this process against the home folder, and no call is sent to
-//! the worker (the get dials it for overlay sizes, layerfs-project#164; the
+//! (macOS host process) Sandbox stands in for a machine's. A Workspace is
+//! mounted in it on this host (records layout 4: a mount starts its Store's
+//! daemon, and a mount always runs on the Sandbox's machine); then its
+//! record is made one on Lima machine `box`, its daemon's entry forwarded
+//! on a port nothing carries (the daemon's own loopback port, as `forward`
+//! answers on `native`), and the machine's worker is a stand-in that
+//! refuses every call. Status, a Commit of a file written into the
+//! Workspace, `sandbox.get`'s list and unmount then run from this process
+//! against the home folder, and no call is sent to the worker (the get dials it for overlay sizes, layerfs-project#164; the
 //! stand-in's hello stops it before a call). The Sandbox is created and closed by helper processes (this
 //! test binary run again), so this process opens it only through its
 //! forwarded record. It does not prove an `ssh -L` carries the port, nor
@@ -68,7 +70,6 @@ fn helper() {
                 home,
                 "sandbox.create",
                 &[
-                    ("project", t("shop/api")),
                     ("name", t("t1")),
                     ("machine", t(layerfs_home::names::HOST_MACHINE)),
                 ],
@@ -170,6 +171,19 @@ fn a_forwarded_sandbox_s_workspace_calls_dial_its_daemon_from_here() {
     )
     .unwrap();
     in_helper(&home, "create");
+    // mounted on this host: the Store's daemon starts
+    let mounted = ok(
+        &home,
+        "workspace.mount",
+        &[
+            ("project", t("shop/api")),
+            ("sandbox", t("t1")),
+            ("branch", t("dev")),
+            ("name", t("one")),
+        ],
+    );
+    assert_eq!(mounted.get_text("workspace"), Some("t1:one"), "{mounted:?}");
+    let directory = mounted.get_text("path").unwrap().to_owned();
 
     // the record of a Sandbox on machine `box` whose daemon's port this
     // host reaches as it is
@@ -191,41 +205,21 @@ fn a_forwarded_sandbox_s_workspace_calls_dial_its_daemon_from_here() {
     .unwrap();
     let path = paths::sandbox_record(&home, "t1");
     let native = read_record(&path).unwrap().unwrap();
-    let keys = read_record(&paths::sandbox_dir(&home, "t1").join("control.json"))
-        .unwrap()
-        .unwrap();
+    let keys = paths::sandbox_dir(&home, "t1").join("daemon/shop/control.json");
+    let keys = read_record(&keys).unwrap().unwrap();
     let endpoint = keys.get_text("endpoint").unwrap().to_owned();
-    let daemon = native.get("daemon").unwrap();
-    let copied = |name: &str| daemon.get(name).cloned().unwrap_or_default();
+    let forward = SdkValue::map([("address", t(&endpoint)), ("machine", t("box"))]);
+    let Some(SdkValue::List(entries)) = native.get("daemons") else {
+        panic!("no daemon entry: {native:?}");
+    };
+    let entries = (entries.iter())
+        .map(|entry| home::with_field(entry.clone(), "forward", forward.clone()))
+        .collect();
     let forwarded = home::with_field(native.clone(), "machine", t("box"));
-    let forwarded = home::with_field(
-        forwarded,
-        "daemon",
-        SdkValue::map([
-            (
-                "forward",
-                SdkValue::map([("address", t(&endpoint)), ("machine", t("box"))]),
-            ),
-            ("name", copied("name")),
-            ("runtime", copied("runtime")),
-            ("platform", copied("platform")),
-            ("image", copied("image")),
-        ]),
-    );
+    let forwarded = home::with_field(forwarded, "daemons", SdkValue::List(entries));
     write_record(&path, &forwarded).unwrap();
 
     let result = std::panic::catch_unwind(|| {
-        let mounted = ok(
-            &home,
-            "workspace.mount",
-            &[
-                ("sandbox", t("t1")),
-                ("branch", t("dev")),
-                ("name", t("one")),
-            ],
-        );
-        assert_eq!(mounted.get_text("workspace"), Some("t1:one"), "{mounted:?}");
-        let directory = mounted.get_text("path").unwrap().to_owned();
         // its record is in the home's folder
         let records = std::fs::read_dir(paths::sandbox_dir(&home, "t1").join("workspace"))
             .unwrap()

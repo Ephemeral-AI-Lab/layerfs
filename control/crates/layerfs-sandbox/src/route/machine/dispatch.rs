@@ -118,8 +118,7 @@ fn listed(answer: SdkValue, directory: &std::path::Path) -> Outcome {
             })
             .collect(),
     );
-    let read =
-        crate::status::run_folder::read(directory, &crate::status::run_folder::namespaces(&listed));
+    let read = crate::status::run_folder::read(directory, &listed);
     Ok(crate::status::run_folder::merged(listed, read.as_ref()))
 }
 

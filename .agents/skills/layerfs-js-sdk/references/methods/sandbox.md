@@ -5,10 +5,13 @@
 > `layerfs` command on a throwaway home on 2026-11-18 (macOS, a `native`
 > Sandbox; paths shortened only where marked); the rest is from the table,
 > the spec rows and the manual, not run. `sandbox.close` (now `remove`) and
-> `logs.sandbox` (now `sandbox.log`) are gone, with no alias.
+> `logs.sandbox` (now `sandbox.log`) are gone, with no alias. Since records
+> layout 4 (2026-11-30) a Sandbox is bound to no project and `create` takes
+> no `project`, `mount` or `writeback`: the examples below that show the
+> older shape are marked so and were not run again.
 
 ```js
-sandbox.create(project, name, { machine, image, mount, writeback, on_progress })
+sandbox.create(name, { machine, image, workspaces, on_progress })
 sandbox.list({ project, machine, limit, cursor })
 sandbox.get(sandbox, { with: ["stats"] })
 sandbox.remove(sandbox, { force, on_progress })
@@ -17,19 +20,23 @@ sandbox.log(sandbox, { limit, cursor })
 sandbox.doctor(sandbox, { on_progress })
 ```
 
-A Sandbox is named (unique in the home), bound to one project when created,
-and runs one LayerFS daemon on one machine. It holds up to 16 Workspaces of
-any Branches of its project. `sandbox.create` is the only call that starts
-one; `workspace.mount(sandbox, branch)` mounts in the one it names. It runs
-until `sandbox.remove`.
+A Sandbox is named (unique in the home): an environment on one machine,
+bound to no project. It runs no daemon until a mount names a project:
+`workspace.mount(project, branch, { sandbox })` starts that project's Store
+daemon in it when none runs, and one daemon serves every project of its
+Store, holding up to `workspaces` Workspaces (default: its machine's, else
+16). `sandbox.create` is the only call that starts one; it runs until
+`sandbox.remove`. The built-in Sandbox `host` is this host itself (host
+mode): `workspace.mount(project, branch, { host: true })` mounts there with
+no `create`, and it is never removed.
 
 ```js
 import layerfs from "@layerfs/node";
 
 const P = "shop/api";
-await layerfs.sandbox.create(P, "build-1");
+await layerfs.sandbox.create("build-1");
 try {
-  const { workspace } = await layerfs.workspace.mount("build-1", "agent");
+  const { workspace } = await layerfs.workspace.mount(P, "agent", { sandbox: "build-1" });
   try {
     const run = await layerfs.workspace.exec(workspace, "timeout 110 npm run build");
     await layerfs.workspace.commit(workspace, { message: `step 20: npm run build (exit ${run.exit_code})` });
@@ -54,44 +61,43 @@ found it so; else `ready`. Every broken Sandbox's `fix` is
 
 ## `sandbox.create`
 
-Starts a named Sandbox of a project. With no `machine` it runs on its sqlite
-Store's machine, or on the one machine attached to its PostgreSQL Store
-(none attached, or several: `InvalidInput`; `store.attach` attaches one);
-another machine than a sqlite Store's is `Unsupported`. `image` (a `sha256:` digest, a Docker image id or a Docker
+Starts a named Sandbox. With no `machine` it runs on this host's machine.
+A later mount checks that its project's Store can run there: a sqlite
+Store's own machine, or a machine attached to its PostgreSQL Store
+(`store.attach`); another is refused `Unsupported`. `workspaces` (1 to 256)
+is the Workspaces each of its daemons holds at most. The name `host` is
+refused `InvalidInput`: it names the built-in host Sandbox. `image` (a `sha256:` digest, a Docker image id or a Docker
 reference) picks its root on every machine but macOS `native`, which refuses
 it `Unsupported`; an image the machine does not hold is copied from the
 host's Docker first, as [`machine.load_image`](machine.md) does, with its
-refusals. With `mount: "B"` it also mounts Branch `B` and answers that
-Workspace's `{ workspace, path }`; otherwise `{"ok":true}`. `writeback: true`
-mounts that Workspace as [`workspace.mount`](workspace.md) with `writeback`
-does; without `mount` it is refused `InvalidInput`.
+refusals. It answers `{"ok":true}`.
 
 ```bash
-$ layerfs sandbox create shop/api tests --progress                             # seen
+$ layerfs sandbox create shop/api tests --progress                             # seen, older shape (now: layerfs sandbox create tests)
 {"phase":"start","done":0,"total":1}
 {"phase":"start","done":1,"total":1}
 {"ok":true}
 ```
 
 Progress: with `image`, the copy's `inspect`, `lock`, `export`, `send`,
-`unpack`; then `start` and, with `mount`, `mount`. The long form adds
-`outcome`, `sandbox`, `project`, `machine`, `platform`, `image`, `backend`,
-`route`, `state`, `created_at` and `forward_failed`.
+`unpack`; then `start`. The long form adds `outcome`, `sandbox`, `machine`,
+`platform`, `image`, `backend`, `route`, `state`, `created_at` and
+`workspaces`.
 
 | `error` | When | Do |
 | --- | --- | --- |
 | `Exists` | A Sandbox of that name is recorded in the home | Pick another name, or `sandbox.remove` the old one |
-| `InvalidInput` | A bad name, or `native` / `docker` (seen: `a Sandbox is not named native: that names a built-in machine`) | Fix the name |
-| `NotFound` | No such machine, Store or project | `machine.list`, `project.get` |
-| `Unsupported` | Not the sqlite Store's machine; a platform that cannot run it; an image on macOS `native` | Use the Store's machine, or `store.move` the Store |
+| `InvalidInput` | A bad name, or `native` / `docker` / `host` (seen: `a Sandbox is not named native: that names a built-in machine`) | Fix the name |
+| `NotFound` | No such machine | `machine.list` |
+| `Unsupported` | A platform that cannot run it; an image on macOS `native` | Pick another machine or image |
 | `Unavailable` | The machine is stopped, or a server or Docker cannot be reached | `machine.start`; read `message` |
-| the mount's own code | With `mount`: the Sandbox started and the mount was refused; the Sandbox is kept and named as `sandbox`, with `fix: layerfs workspace mount <sandbox> <B>` | Mount again, or fix the Branch |
 | `Unknown` | The outcome is not known; the record keeps its `op`, uncertain | Stop and report; `sandbox.remove` clears it |
 
 ## `sandbox.list`
 
-Every Sandbox in the home, or one project's or one machine's, from records;
-it asks no machine or daemon. Rows: `sandbox`, `project`, the Workspaces the
+Every Sandbox in the home, or the ones running a daemon of one project's
+Store, or one machine's, from records; it asks no machine or daemon. Rows:
+`sandbox`, `stores` (the Stores whose daemons it runs), the Workspaces the
 home records (`[{ workspace, branch }]`) and the state when not ready;
 `workspaces_not_listed: true` for a Sandbox whose Workspace records live in
 its machine. Long adds `message`, `machine`, `platform`, `image`,
@@ -99,7 +105,7 @@ its machine. Long adds `message`, `machine`, `platform`, `image`,
 
 ```bash
 $ layerfs sandbox list                                                         # seen
-{"items":[{"sandbox":"tests","project":"shop/api"}]}
+{"items":[{"sandbox":"tests","project":"shop/api"}]}                          # older shape: rows now name `stores`, not a project
 ```
 
 ## `sandbox.get`
@@ -111,8 +117,8 @@ companion. A machine that does not answer gives `unknown` with `observed_at`
 and `workspaces` null. Long adds, per Workspace, `path`, `commit`,
 `base_layer`, `mounted_at`, `branch_moved`, `pending_merge`, `commands`
 (`[{ exec, started_at, program, tag }]`) and `id`, and for the Sandbox
-`message`, `sandbox`, `project`, `machine`, `platform`, `image`, `backend`,
-`route`, `created_at` and `workspace_capacity` (16).
+`message`, `sandbox`, `stores`, `machine`, `platform`, `image`, `backend`,
+`route`, `created_at`, `workspace_capacity` and `network`.
 
 ```bash
 $ layerfs sandbox get tests                                                    # seen, no Workspace mounted

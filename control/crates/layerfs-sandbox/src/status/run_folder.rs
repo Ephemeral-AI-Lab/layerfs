@@ -33,15 +33,42 @@ pub fn namespaces(listed: &SdkValue) -> Vec<i64> {
     }
 }
 
-/// One read of the run folder of the Sandbox recorded in `directory` (its
-/// record folder on this side): the size of each of `namespaces`' overlay
-/// files. `None` when this side has no run folder for it: its record names
-/// none (the home's record of a Sandbox it reaches directly) or is not
-/// read.
-pub fn read(directory: &Path, namespaces: &[i64]) -> Option<SdkValue> {
-    let daemon = crate::record::discovery::started(directory).ok()??;
-    let run = daemon.directory()?.to_owned();
-    Some(observed(&daemon, Path::new(&run), namespaces))
+/// One read of the run folders of the Sandbox recorded in `directory` (its
+/// record folder on this side), for the Workspaces `listed` holds: each
+/// one's overlay file is in the folder of its Store's daemon (records
+/// layout 4), which its Workspace record names, so each size is keyed by
+/// the Workspace's `path` as well as its `namespace` (two Stores' daemons
+/// number their namespaces apart). The process fields are the
+/// environment's. `None` when this side has no run folder for it: its
+/// record names none (the home's record of a Sandbox it reaches directly)
+/// or is not read.
+pub fn read(directory: &Path, listed: &SdkValue) -> Option<SdkValue> {
+    let environment = crate::record::discovery::started(directory).ok()??;
+    let records = crate::record::discovery::workspaces(directory).ok()?;
+    let items = match listed.get("workspaces") {
+        Some(SdkValue::List(items)) => items.as_slice(),
+        _ => &[],
+    };
+    let size = |item: &SdkValue| {
+        let (path, namespace) = (item.get_text("path")?, item.get_int("namespace")?);
+        let (_, record) = (records.iter()).find(|(_, record)| record.path() == Some(path))?;
+        let store = record.store()?;
+        let daemon = crate::record::discovery::daemon_record(directory, store).ok()??;
+        let bytes = overlay_bytes(Path::new(daemon.directory()?), namespace);
+        Some(SdkValue::map([
+            ("namespace", SdkValue::Int(namespace)),
+            ("path", SdkValue::text(path)),
+            ("bytes", bytes),
+        ]))
+    };
+    let sizes = SdkValue::List(items.iter().filter_map(size).collect());
+    let mut fields = vec![("overlay_sizes".to_owned(), sizes)];
+    fields.extend(stats::observed(&environment));
+    fields.extend(stats::workspaces(
+        &environment,
+        Path::new(stats::CGROUP_ROOT),
+    ));
+    Some(SdkValue::Map(fields))
 }
 
 /// The whole read of the Sandbox `daemon` records, whose run folder is
@@ -117,10 +144,15 @@ pub fn merged(listed: SdkValue, read: Option<&SdkValue>) -> SdkValue {
         Some(SdkValue::List(sizes)) => sizes.as_slice(),
         _ => &[],
     };
+    // by path when the size names one ([`read`]), else by namespace
     let bytes_of = |item: &SdkValue| {
         let namespace = item.get_int("namespace");
+        let path = item.get_text("path");
         (sizes.iter())
-            .find(|size| namespace.is_some() && size.get_int("namespace") == namespace)
+            .find(|size| match size.get_text("path") {
+                Some(sized) => path == Some(sized),
+                None => namespace.is_some() && size.get_int("namespace") == namespace,
+            })
             .and_then(|size| size.get("bytes").cloned())
             .unwrap_or_default()
     };
