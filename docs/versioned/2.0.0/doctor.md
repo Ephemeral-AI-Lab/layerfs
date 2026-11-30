@@ -22,7 +22,7 @@ what it observed of the connection. When it knows a command that would repair a 
 | `layerfs machine doctor <machine>` | The machine and its worker, then each Store and Sandbox on it |
 | `layerfs store doctor <store> [--machine M]` | The Store (record, connection, identity, schema, backups), then each of its projects |
 | `layerfs project doctor <project> [--full]` | The project's record against its Store's own list; `--full` also reads all its data |
-| `layerfs sandbox doctor <sandbox>` | The Sandbox's record, runtime and daemon, then each of its Workspaces |
+| `layerfs sandbox doctor <sandbox>` | The Sandbox's record and runtime, each of its daemons (one per Store), then each of its Workspaces |
 | `layerfs backup doctor <bucket> [--full]` | The bucket's record, credentials and reach; `--full` also writes, reads and deletes one test object |
 
 A Workspace has no doctor of its own; `sandbox doctor` reports on it.

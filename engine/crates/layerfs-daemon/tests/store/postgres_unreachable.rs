@@ -72,6 +72,7 @@ fn daemon_reports_unreachable_postgres_store_without_pack_persistence_debug_text
                 cursor_key: [2; 32],
             },
         },
+        idle_exit: None,
     };
     let config = dir.join("daemon.config");
     fs::write(&config, setup.encode().unwrap()).unwrap();

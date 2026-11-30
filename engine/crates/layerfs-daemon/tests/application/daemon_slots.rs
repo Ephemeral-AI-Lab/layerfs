@@ -12,9 +12,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[allow(dead_code)]
-#[path = "../support/install/host.rs"]
-mod host;
+use crate::host;
 
 use layerfs_protocol::daemon::{
     Answer, Call, CapacityModel, ControlCode, DaemonPhase, HelloRequest, Reply, Request, OPERATION,
@@ -110,6 +108,7 @@ fn start(label: &str, handshake_ms: u32, idle_ttl_ms: u32, request_deadline_ms: 
             locator: directory.join("store.sqlite").display().to_string(),
             install: None,
         },
+        idle_exit: None,
     };
     let config = directory.join("daemon.config");
     fs::write(&config, setup.encode().unwrap()).unwrap();
@@ -486,6 +485,7 @@ fn start_ready(label: &str) -> Daemon {
             locator: manifest.locator.clone(),
             install: Some(manifest),
         },
+        idle_exit: None,
     };
     let config = directory.join("daemon.config");
     fs::write(&config, setup.encode().unwrap()).unwrap();

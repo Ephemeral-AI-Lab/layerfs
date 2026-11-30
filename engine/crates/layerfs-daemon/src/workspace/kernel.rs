@@ -1,7 +1,10 @@
 //! Kernel half of one registry entry and its bounded status block.
 use layerfs_protocol::daemon::{MountPhase, MountStatus, WorkspaceToken};
 use std::{
+    collections::BTreeSet,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -22,6 +25,10 @@ pub struct KernelConfig {
     pub drain_wait: Duration,
     /// Control tree each connection's abort control is bound from.
     pub control: PathBuf,
+    /// Who makes each mount: the daemon itself, or `fusermount3` for an
+    /// ordinary user (the `fuse-user` route).
+    #[cfg(target_os = "linux")]
+    pub mounting: layerfs_fuse::mount::Mounting,
 }
 /// Kernel serving is a Linux capability; elsewhere it cannot be constructed.
 #[cfg(not(target_os = "linux"))]
@@ -35,7 +42,7 @@ pub use super::fuse::dispatcher::KernelServing;
 /// lands on one path; else its namespace's, which this daemon never
 /// reuses. Each is created exclusively by its attach: a folder an earlier
 /// mount of that name has not released yet refuses it.
-pub(crate) fn mount_directory(mounts: &Path, token: WorkspaceToken, name: Option<&str>) -> PathBuf {
+fn mount_directory(mounts: &Path, token: WorkspaceToken, name: Option<&str>) -> PathBuf {
     match name {
         Some(name) => mounts.join(name),
         None => mounts.join(token.namespace.to_string()),
@@ -46,7 +53,7 @@ pub(crate) fn mount_directory(mounts: &Path, token: WorkspaceToken, name: Option
 /// before any effect (#846): an earlier mount of that name has not been
 /// unmounted, or its folder not removed. Its exclusive create would refuse
 /// it too; this says why. A numbered point is new by construction.
-pub(crate) fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::Failure> {
+fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::Failure> {
     if name.is_none() || std::fs::symlink_metadata(directory).is_err() {
         return Ok(());
     }
@@ -62,6 +69,125 @@ pub(crate) fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(
             evidence: None,
         },
     )))
+}
+
+/// Where one Attach mounts. A point under the mount home is created by the
+/// attach and removed at its unmount; an adopted one (host mode `--path`)
+/// is an existing empty directory, mounted on as it is and always kept,
+/// and held in this daemon's [`Targets`] until its Workspace detaches.
+#[derive(Debug)]
+pub(crate) struct MountPoint {
+    pub path: PathBuf,
+    pub adopted: bool,
+    /// The hold on an adopted point; the attach hands it to its binding.
+    pub reserved: Option<Reserved>,
+}
+impl MountPoint {
+    /// The mount home's folder of `name` (#846) or of the namespace, after
+    /// [`named_point_free`]; or the explicit `target`, after [`Targets::reserve`].
+    pub(crate) fn select(
+        mounts: &Path,
+        targets: &Targets,
+        (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
+    ) -> Result<Self, super::Failure> {
+        if let Some(target) = target {
+            let reserved = targets.reserve(Path::new(target))?;
+            return Ok(Self {
+                path: reserved.path.clone(),
+                adopted: true,
+                reserved: Some(reserved),
+            });
+        }
+        let path = mount_directory(mounts, token, name);
+        named_point_free(&path, name)?;
+        Ok(Self {
+            path,
+            adopted: false,
+            reserved: None,
+        })
+    }
+}
+/// The explicit mount points this daemon's Workspaces hold, from the check
+/// that admitted each to its detach: two attaches never share one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Targets(Arc<Mutex<BTreeSet<PathBuf>>>);
+/// One held explicit mount point; dropping it releases it with no I/O,
+/// under the set's lock alone, which no filesystem call ever holds.
+#[derive(Debug)]
+pub(crate) struct Reserved {
+    targets: Targets,
+    path: PathBuf,
+}
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.targets.0.lock() {
+            held.remove(&self.path);
+        }
+    }
+}
+impl Targets {
+    /// An explicit mount point is refused `Invalid` at `attach:target`
+    /// before any kernel effect unless it is an existing directory (not a
+    /// symbolic link) with no entry, on its parent's filesystem (not already
+    /// a mount point), and no Workspace of this daemon holds it. The hold
+    /// names the canonical path, the one the kernel's mount table names.
+    /// Every filesystem check runs outside this set's lock, which is held
+    /// only to read or change the set: a target under a hung mount stalls
+    /// this attach alone, and a release ([`Reserved`]'s drop, which may run
+    /// under the registry lock) never waits on I/O. Two attaches that both
+    /// pass the checks meet at the insert, where the second is refused.
+    pub(crate) fn reserve(&self, target: &Path) -> Result<Reserved, super::Failure> {
+        let refused = |detail: String| {
+            super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
+                code: layerfs_protocol::daemon::ControlCode::Invalid,
+                phase: "attach:target",
+                detail,
+                evidence: None,
+            }))
+        };
+        let shown = target.display();
+        let taken = |path: &PathBuf| -> Result<(), super::Failure> {
+            let held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
+            if held.contains(path) {
+                return Err(refused(format!(
+                    "mount target {shown} is held by another Workspace of this daemon"
+                )));
+            }
+            Ok(())
+        };
+        let metadata = match std::fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => return Err(refused(format!("mount target {shown} is not a directory"))),
+            Err(error) => return Err(refused(format!("mount target {shown}: {error}"))),
+        };
+        let path = std::fs::canonicalize(target)
+            .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
+        // Held already: refused before the target's contents are read.
+        taken(&path)?;
+        let parent = path.parent().map(std::fs::metadata);
+        if !matches!(parent, Some(Ok(parent)) if parent.dev() == metadata.dev()) {
+            return Err(refused(format!(
+                "mount target {shown} is already a mount point"
+            )));
+        }
+        let empty = std::fs::read_dir(target)
+            .map(|mut entries| entries.next().is_none())
+            .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
+        if !empty {
+            return Err(refused(format!("mount target {shown} is not empty")));
+        }
+        let mut held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
+        if !held.insert(path.clone()) {
+            return Err(refused(format!(
+                "mount target {shown} is held by another Workspace of this daemon"
+            )));
+        }
+        drop(held);
+        Ok(Reserved {
+            targets: self.clone(),
+            path,
+        })
+    }
 }
 
 /// The registry is the sole authority for which connection an entry owns.

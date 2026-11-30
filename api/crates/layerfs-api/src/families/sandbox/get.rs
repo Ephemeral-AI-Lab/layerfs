@@ -43,6 +43,19 @@ const WORKSPACE: Form = Form::of(
     ("running", Part::Scalars("exec")),
     ("commands", Part::Rows(&COMMAND)),
 ]);
+/// One daemon of the Sandbox: its Store and K, then what it answered.
+const DAEMON: Form = Form::of(
+    &["store", "workspaces"],
+    &["mounted", "ended", "message"],
+    &[
+        "store",
+        "workspaces",
+        "started",
+        "mounted",
+        "ended",
+        "message",
+    ],
+);
 const FORM: Form = Form::of(
     &["state"],
     &[
@@ -63,7 +76,7 @@ const FORM: Form = Form::of(
         "observed_at",
         "message",
         "sandbox",
-        "project",
+        "stores",
         "machine",
         "platform",
         "image",
@@ -71,10 +84,14 @@ const FORM: Form = Form::of(
         "route",
         "created_at",
         "workspace_capacity",
+        "daemons",
         "network",
     ],
 )
-.parts(&[("workspaces", Part::Rows(&WORKSPACE))]);
+.parts(&[
+    ("workspaces", Part::Rows(&WORKSPACE)),
+    ("daemons", Part::Rows(&DAEMON)),
+]);
 
 /// What one Workspace uses, in `--with stats`.
 const STATS_WORKSPACE: Form = Form::of(
@@ -129,6 +146,23 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
             SdkValue::Int(i64::from(got.workspace_capacity)),
         ),
     ];
+    let daemons = (got.daemons.iter()).map(|daemon| {
+        SdkValue::map([
+            ("store", SdkValue::text(&daemon.store)),
+            (
+                "workspaces",
+                (daemon.workspaces).map_or(SdkValue::Null, |k| SdkValue::Int(i64::from(k))),
+            ),
+            ("started", SdkValue::Bool(daemon.started)),
+            (
+                "mounted",
+                daemon.mounted.map_or(SdkValue::Null, SdkValue::Int),
+            ),
+            ("ended", SdkValue::Bool(daemon.ended)),
+            ("message", SdkValue::opt_text(daemon.message.clone())),
+        ])
+    });
+    fields.push(("daemons", SdkValue::List(daemons.collect())));
     fields.extend(facts(&got.record));
     fields.push(("network", SdkValue::opt_text(got.record.network())));
     if request.stats {
@@ -146,7 +180,11 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
 pub(super) fn facts(record: &SandboxRecord) -> Vec<(&'static str, SdkValue)> {
     vec![
         ("sandbox", SdkValue::text(record.name())),
-        ("project", SdkValue::opt_text(record.project())),
+        // records layout 4: bound to no project; the Stores its daemons serve
+        (
+            "stores",
+            SdkValue::List(record.stores().into_iter().map(SdkValue::Text).collect()),
+        ),
         ("machine", SdkValue::text(record.machine())),
         ("platform", SdkValue::opt_text(record.platform())),
         ("image", SdkValue::opt_text(record.image())),

@@ -72,7 +72,7 @@ pub use store::doctor::in_worker as diagnose_store_in_worker;
 // deadlines are `owner`'s; the caller's wait for a worker is
 // `place::READ`.
 
-pub use files::log::{machine_log, sandbox_log, Window};
+pub use files::log::{daemon_log, machine_log, sandbox_log, Window};
 pub use files::walk::{
     sandbox_files, sandbox_page, FilesRequest, DEPTH, ENTRIES, MAX_DEPTH, MAX_ENTRIES, MAX_WINDOW,
     WINDOW,

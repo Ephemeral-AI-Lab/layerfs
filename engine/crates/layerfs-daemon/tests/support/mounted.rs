@@ -104,6 +104,7 @@ impl Harness {
                 ready_wait: Duration::from_secs(3),
                 drain_wait: Duration::from_secs(3),
                 control: layerfs_fuse::mount::CONTROL.into(),
+                mounting: layerfs_fuse::mount::Mounting::Direct,
             })
             .unwrap(),
         );
@@ -154,6 +155,16 @@ impl Harness {
             token,
             writeback,
             name: None,
+            target: None,
+        })
+    }
+    /// One Attach at an explicit mount target, attempted once.
+    pub fn try_attach_at(&self, token: WorkspaceToken, target: &Path) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+            target: Some(target.display().to_string()),
         })
     }
     /// A new Workspace mounted with the kernel writeback cache; Ready on return.

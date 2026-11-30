@@ -1,23 +1,22 @@
 //! Private, permission-authorized Sandbox records on the side that runs a
-//! Sandbox (layout 3, #536 §5, §6; project records are `layerfs-store`
-//! `project/discovery.rs`): each Sandbox's folder
+//! Sandbox (records layout 4, #536 §5, §6; project records are
+//! `layerfs-store` `project/discovery.rs`): each Sandbox's folder
 //! `<root>/sandbox/<name>/` holds its record (`record.json`, with what
-//! reopens it under `daemon`), its daemon keys (`control.json`) and one
-//! record per Workspace (`workspace/<id>.json`). No mutation replay.
+//! reopens its environment under `environment`), one folder per daemon
+//! (`daemon/<store>/`: its record `record.json` and its keys
+//! `control.json`) and one record per Workspace (`workspace/<id>.json`,
+//! naming its project and Store). No mutation replay.
 #[cfg(target_os = "linux")]
 use crate::backend::select::NAMESPACES;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::backend::select::{LOCAL, NATIVE};
 use crate::lifecycle::registry::{Mount, SandboxState};
-use crate::record::reopen::{gone, recorded};
+use crate::record::reopen::gone;
 use crate::record::{DaemonRecord, Local, SandboxRecord, WorkspaceRecord};
 use crate::route::machine::Host;
-use crate::LocalRecord;
-#[cfg(target_os = "linux")]
-use crate::SandboxRecord as BackendRecord;
 use crate::{internal::workspace, BoundWorkspace, MountedWorkspace};
-use crate::{CommandIdentity, Sandbox};
-use layerfs_home::disk::paths;
+use crate::{CommandIdentity, Daemon, Sandbox};
+use layerfs_home::disk::{paths, read_record, write_entity};
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::data::project::record::discovery::{home_of, private};
@@ -37,90 +36,197 @@ pub fn user() -> (u32, u32) {
     )
 }
 /// The folder of the Sandbox a call names (`sandbox`, its name):
-/// `<root>/sandbox/<name>/`, in the home on `native` and for a Sandbox
-/// whose daemon the home reaches directly (#535 G4), and under a worker's
+/// `<root>/sandbox/<name>/`, in the home on `native` and under a worker's
 /// root on every other machine.
 pub fn sandbox_dir(host: &Host) -> Result<PathBuf> {
     let name = layerfs_home::names::SandboxName::parse(host.sandbox()?)?;
     Ok(paths::sandbox_dir(&home_of(Some(&host.home))?, &name))
 }
-/// What reopens the Sandbox recorded in `directory` (its record's
-/// `daemon`), or `None` before its start recorded one.
+/// What reopens the environment of the Sandbox recorded in `directory`
+/// (its record's `environment`), or `None` before its start recorded one.
+/// A record of an earlier layout (3: one project, one daemon) is refused
+/// with a recreate message ([`crate::record::reopen::layout_3`]).
 pub fn started(directory: &Path) -> Result<Option<DaemonRecord>> {
+    let Some(record) = SandboxRecord::read_in(directory, "")? else {
+        return Ok(None);
+    };
+    if record.outdated() && !record.retired() {
+        let name = directory.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        return Err(crate::record::reopen::layout_3(name));
+    }
+    Ok(record.environment().cloned())
+}
+/// The Sandbox record in `directory` when it is of an earlier layout (3)
+/// or of the retired docker backend: what `sandbox remove` forgets.
+pub fn outdated(directory: &Path) -> Result<Option<SandboxRecord>> {
     let record = SandboxRecord::read_in(directory, "")?;
-    Ok(record.and_then(|record| record.daemon().cloned()))
+    Ok(record.filter(|record| record.outdated() || record.retired()))
+}
+/// The folder of the daemon of Store `store` in Sandbox folder `directory`.
+pub fn daemon_dir(directory: &Path, store: &str) -> PathBuf {
+    directory.join("daemon").join(store)
+}
+/// The record of the daemon of Store `store` in Sandbox folder
+/// `directory`, if one started.
+pub fn daemon_record(directory: &Path, store: &str) -> Result<Option<DaemonRecord>> {
+    let value = read_record(&daemon_dir(directory, store).join("record.json"))?;
+    Ok(value.as_ref().and_then(DaemonRecord::decode))
+}
+/// The Stores whose daemons Sandbox folder `directory` records.
+pub fn daemon_stores(directory: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(directory.join("daemon")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(failed)?,
+    };
+    let mut stores = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with('.') && entry.path().join("record.json").is_file() {
+            stores.push(name);
+        }
+    }
+    stores.sort();
+    Ok(stores)
+}
+/// Removes the records of the daemon of Store `store` in Sandbox folder
+/// `directory` (its process is gone or stopped).
+pub fn forget_daemon(directory: &Path, store: &str) -> Result<()> {
+    match fs::remove_dir_all(daemon_dir(directory, store)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
+        _ => Ok(()),
+    }
 }
 
-/// Records started Sandbox `state` in its folder `directory`: its daemon
-/// keys in `control.json`, then what reopens it in its record (`daemon`,
-/// with its backend, route and runtime id, and `platform`, which `create`
-/// checked before any effect, #529), the record's other fields kept, and
-/// its place in the same write ([`write_started`]).
-pub fn save_sandbox(
+/// Records started environment `runtime` of Sandbox `id` (runtime name
+/// `name`) in its folder `directory`: what reopens it in its record
+/// (`environment`, with its backend, route and runtime id and `platform`,
+/// which `create` checked before any effect, #529), the record's other
+/// fields kept, and its place in the same write ([`write_started`]).
+pub fn save_environment(
     directory: &Path,
-    state: &SandboxState,
+    runtime: &Sandbox,
+    (id, name, identity): (&str, &str, CommandIdentity),
     (host, platform, place): (&Host, &str, Option<&(String, String)>),
-    secret: [u8; 32],
-    peer: [u8; 32],
-    instance: [u8; 32],
 ) -> Result<()> {
     let platform = platform.to_owned();
-    let runtime = state.runtime()?;
-    let daemon = match runtime {
-        #[cfg(target_os = "macos")]
-        Sandbox::Process(runtime) => {
-            let record = runtime
-                .local_record()
-                .ok_or_else(|| refused("Failed", "local Sandbox has no daemon process"))?;
-            local_fields(host, state, platform, (&record, None), NATIVE, LOCAL)?
-        }
+    let run = crate::lifecycle::boot::directory(host.deploy(), id, name, None)?;
+    let environment = match runtime {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Sandbox::Process(env) => DaemonRecord::local(Local {
+            platform,
+            name: name.to_owned(),
+            container: env.identity().to_string(),
+            runtime: NATIVE,
+            uid: identity.uid,
+            gid: identity.gid,
+            directory: run.display().to_string(),
+            process: None,
+            port: None,
+            image: LOCAL.to_owned(),
+            labels: env.labels().to_vec(),
+            network: None,
+        }),
         #[cfg(target_os = "linux")]
-        Sandbox::Namespaces(runtime) => {
-            let Some(BackendRecord::Namespaces(record)) = runtime.record() else {
+        Sandbox::Namespaces(env) => {
+            let Some(crate::SandboxRecord::Namespaces(record)) = env.record() else {
                 return Err(refused("Failed", "namespace Sandbox has no init process"));
             };
-            let image = record.image().as_str().to_owned();
-            let network = record.network().map(str::to_owned);
-            local_fields(
-                host,
-                state,
+            let init = record.local();
+            let boot = init
+                .boot
+                .ok_or_else(|| refused("Failed", "local Sandbox init has no boot id"))?;
+            let inner = record
+                .inner
+                .ok_or_else(|| refused("Failed", "namespace Sandbox has no inner init stage"))?;
+            DaemonRecord::local(Local {
                 platform,
-                (record.local(), network),
-                NAMESPACES,
-                &image,
-            )?
+                name: name.to_owned(),
+                container: env.identity().to_string(),
+                runtime: NAMESPACES,
+                uid: identity.uid,
+                gid: identity.gid,
+                directory: run.display().to_string(),
+                process: Some((init.pid, init.start_time, format!("{boot:032x}"))),
+                port: None,
+                image: record.image().as_str().to_owned(),
+                labels: init.labels.clone(),
+                network: record.network().map(str::to_owned),
+            })
+            .with_inner(inner.0, inner.1)
         }
     };
-    // the keys first: a record with `daemon` is a started Sandbox
+    let facts = [
+        crate::backend::select::kind(runtime).to_owned(),
+        route(runtime).to_owned(),
+        runtime.identity().to_string(),
+    ];
+    let worker = layerfs_home::disk::guest::is_root(&host.home);
+    write_started(directory, id, (facts, environment), (place, worker))
+}
+
+/// Records started daemon `state` in its folder `daemon/<store>/` of its
+/// Sandbox's folder: its keys in `control.json` first, then what reopens
+/// it (`record.json`, naming its Store and the Workspaces it holds at
+/// most). A daemon folder with a record is a started daemon.
+pub fn save_daemon(
+    state: &SandboxState,
+    (platform, image): (&str, &str),
+    (secret, peer, instance): ([u8; 32], [u8; 32], [u8; 32]),
+) -> Result<()> {
+    let daemon = state
+        .daemon
+        .as_deref()
+        .ok_or_else(|| refused("Failed", "a daemon this process did not start"))?;
+    let record = daemon
+        .local_record()
+        .ok_or_else(|| refused("Failed", "local Sandbox has no daemon process"))?;
+    let boot = record
+        .boot
+        .ok_or_else(|| refused("Failed", "local Sandbox daemon has no boot id"))?;
+    let folder = daemon_dir(&state.directory, &state.store);
+    layerfs_home::disk::private_dir(&folder)?;
     layerfs_home::secret::keys::save_daemon_keys(
-        directory,
+        &folder,
         &SdkValue::map([
             (
                 "endpoint",
-                SdkValue::opt_text(runtime.endpoint().ok().map(|e| e.to_string())),
+                SdkValue::opt_text(daemon.endpoint().ok().map(|e| e.to_string())),
             ),
             ("secret", SdkValue::Bytes(secret.to_vec())),
             ("peer", SdkValue::Bytes(peer.to_vec())),
             ("instance", SdkValue::Bytes(instance.to_vec())),
         ]),
     )?;
-    let facts = [
-        crate::backend::select::kind(runtime).to_owned(),
-        route(runtime).to_owned(),
-        runtime.identity().to_string(),
-    ];
-    let project = format!("{}/{}", host.store, state.project);
-    let worker = layerfs_home::disk::guest::is_root(&host.home);
-    write_started(
-        directory,
-        &state.id,
-        (project, facts, daemon),
-        (place, worker),
-    )
+    let runtime = match daemon {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Daemon::Process(_) => NATIVE,
+        #[cfg(target_os = "linux")]
+        Daemon::Namespaces(_) => NAMESPACES,
+    };
+    let value = DaemonRecord::local(Local {
+        platform: platform.to_owned(),
+        name: state.name.clone(),
+        container: daemon.identity().to_string(),
+        runtime,
+        uid: state.identity.uid,
+        gid: state.identity.gid,
+        directory: daemon.directory().display().to_string(),
+        process: Some((record.pid, record.start_time, format!("{boot:032x}"))),
+        port: Some(record.port),
+        image: image.to_owned(),
+        labels: record.labels,
+        network: None,
+    })
+    .of_store(&state.store, state.workspaces);
+    let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
+    write_entity(&folder.join("record.json"), &value.to_record())
 }
 
-/// Writes the record of Sandbox `name` in `directory` once it started: its
-/// `project`, backend, route and runtime id (`facts`) and `daemon`
+/// Writes the record of Sandbox `name` in `directory` once its environment
+/// started: its backend, route and runtime id (`facts`) and `environment`
 /// ([`SandboxRecord::with_start`]), with its place in the same write, so a
 /// mount never reads a place from another write (#783 gap 1). `place` is
 /// the machine and generation the caller's home minted; the caller's values
@@ -134,13 +240,13 @@ pub fn save_sandbox(
 pub fn write_started(
     directory: &Path,
     name: &str,
-    (project, facts, daemon): (String, [String; 3], DaemonRecord),
+    (facts, environment): ([String; 3], DaemonRecord),
     (place, worker): (Option<&(String, String)>, bool),
 ) -> Result<()> {
     let _sandbox = crate::record::lock_in(directory, name)?;
     let record = SandboxRecord::read_in(directory, name)?
         .unwrap_or_else(|| SandboxRecord::from_record(name, SdkValue::Null))
-        .with_start(project, facts, daemon);
+        .with_start(facts, environment);
     match (place, worker) {
         (Some((machine, generation)), _) => record.with_place(machine, generation),
         (None, true) => record.without_place(),
@@ -150,53 +256,22 @@ pub fn write_started(
 }
 
 /// The kernel route a running Sandbox's Workspaces use: loopback NFS for a
-/// native (macOS) one, FUSE for every other.
+/// process one on macOS, FUSE through `fusermount3` for the host
+/// environment on Linux (`fuse-user`), FUSE for every other.
 pub fn route(runtime: &Sandbox) -> &'static str {
     match runtime {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Sandbox::Process(_) if cfg!(target_os = "linux") => "fuse-user",
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Sandbox::Process(_) => "nfs",
         #[cfg(target_os = "linux")]
         Sandbox::Namespaces(_) => "fuse",
     }
 }
-/// The fields a local Sandbox record keeps: its directory, its daemon or init
-/// process identity, its listener port and the image it runs, under `runtime`
-/// `native` (whose image is `local`) or `namespaces` (whose image is the
-/// digest its root is an overlay of).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn local_fields(
-    host: &Host,
-    state: &SandboxState,
-    platform: String,
-    (record, network): (&LocalRecord, Option<String>),
-    runtime: &'static str,
-    image: &str,
-) -> Result<DaemonRecord> {
-    let boot = record
-        .boot
-        .ok_or_else(|| refused("Failed", "local Sandbox daemon has no boot id"))?;
-    // the directory its start launched it in, under the name it gave it
-    let directory = crate::lifecycle::boot::directory(host.deploy(), &state.id, &state.name, None)?;
-    Ok(DaemonRecord::local(Local {
-        platform,
-        name: state.name.clone(),
-        container: state.runtime()?.identity().to_string(),
-        runtime,
-        uid: state.identity.uid,
-        gid: state.identity.gid,
-        directory: directory.display().to_string(),
-        process: (record.pid, record.start_time, format!("{boot:032x}")),
-        port: record.port,
-        image: image.to_owned(),
-        labels: record.labels.clone(),
-        network,
-    }))
-}
 
-/// Reopens the Sandbox a call names from its folder: its record's `daemon`
-/// and its keys, its runtime observed running once, then a control
-/// connection and its Workspace records.
-pub fn reopen(host: &Host) -> Result<Arc<SandboxState>> {
+/// Reopens the environment of the Sandbox a call names from its record,
+/// observed running once.
+pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
     let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
     let Some(value) = started(&directory)? else {
@@ -206,59 +281,87 @@ pub fn reopen(host: &Host) -> Result<Arc<SandboxState>> {
         ));
     };
     private(&directory, true)?;
-    let keys = layerfs_home::secret::keys::daemon_keys(&directory)?
-        .ok_or_else(|| refused("NoSuchSandbox", format!("Sandbox {id} has no daemon keys")))?;
-    let project = &host.project;
-    // a Sandbox in a machine whose daemon's port is forwarded here (#535
-    // G4): only its forward is checked; its runtime is the machine's
-    let (runtime, endpoint) = match crate::route::direct::forward_of(&value) {
-        Some(address) => {
-            crate::route::direct::check(&home_of(Some(&host.home))?, id, &value)?;
-            (None, address)
-        }
-        None => {
-            let runtime = observed(host, id, &value)?;
-            let endpoint = runtime
-                .endpoint()
-                .map_err(crate::route::daemon::refusal::wire)?;
-            (Some(runtime), endpoint)
-        }
+    let container = layerfs_home::reply::values::required(value.container(), "container")?;
+    crate::record::reopen::recorded(host, id, &value)?
+        .reopen()
+        .map(|runtime| *runtime)
+        .map_err(|failure| {
+            if failure.container_stopped() {
+                gone(id, container, true)
+            } else {
+                crate::route::daemon::refusal::wire(failure)
+            }
+        })
+}
+
+/// Reopens the daemon of Store `store` in the Sandbox a call names from its
+/// folder: its record and keys, its process observed running once, then a
+/// control connection and its Workspace records. A Sandbox with no daemon
+/// of that Store is `NoSuchDaemon`'s `NotMounted`: nothing of that Store is
+/// mounted there. Its first connection waits at most `wait` to be
+/// admitted, and so do the status probes of its Workspace records together:
+/// the ordinary admission wait for an operation, a read's short bound for
+/// a read.
+pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc<SandboxState>> {
+    let id = host.sandbox()?;
+    let directory = sandbox_dir(host)?;
+    let Some(environment) = started(&directory)? else {
+        return Err(refused(
+            "NoSuchSandbox",
+            format!("no Sandbox {id} runs on this machine"),
+        ));
     };
+    private(&directory, true)?;
+    let Some(value) = daemon_record(&directory, store)? else {
+        return Err(refused(
+            "NotMounted",
+            format!("Sandbox {id} runs no daemon of Store {store}"),
+        ));
+    };
+    let folder = daemon_dir(&directory, store);
+    let keys = layerfs_home::secret::keys::daemon_keys(&folder)?.ok_or_else(|| {
+        refused(
+            "NoSuchSandbox",
+            format!("Sandbox {id}'s daemon of Store {store} has no keys"),
+        )
+    })?;
+    let runtime = crate::lifecycle::registry::environment(host)?;
+    let container = layerfs_home::reply::values::required(value.container(), "container")?;
+    let daemon = crate::record::reopen::recorded_daemon(host, id, &value)?
+        .reopen()
+        .map_err(|failure| {
+            if failure.container_stopped() {
+                gone(id, container, true)
+            } else {
+                crate::route::daemon::refusal::wire(failure)
+            }
+        })?;
+    let endpoint = daemon
+        .endpoint()
+        .map_err(crate::route::daemon::refusal::wire)?;
     let dial = crate::route::daemon::channel::pool::Dial {
         endpoint,
         secret: layerfs_home::secret::keys::key(&keys, "secret")?,
         peer: layerfs_home::secret::keys::key(&keys, "peer")?,
         instance: layerfs_home::secret::keys::key(&keys, "instance")?,
     };
-    let forwarded = runtime.is_none();
-    let control = dial.open_waiting().map_err(|refusal| match forwarded {
-        true => crate::route::direct::unanswered(id, &value, refusal),
-        false => refusal,
-    })?;
+    let control = dial.open_waiting(wait)?;
     let state = Arc::new(SandboxState {
         id: id.to_owned(),
-        project: project.to_owned(),
-        name: value.name().unwrap_or_default().to_owned(),
+        store: store.to_owned(),
+        name: environment.name().unwrap_or_default().to_owned(),
         directory,
-        runtime,
+        runtime: Some(runtime),
+        daemon: Some(Box::new(daemon)),
+        workspaces: value
+            .workspaces()
+            .unwrap_or(crate::lifecycle::serve::WORKSPACES),
         identity: recorded_identity(&value),
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
         mounts: Default::default(),
     });
-    refresh(&state)?;
+    refresh_within(&state, wait)?;
     Ok(state)
-}
-/// The runtime a Sandbox record's `daemon` names, observed running once;
-/// its daemon listens on this kernel's loopback.
-fn observed(host: &Host, id: &str, value: &DaemonRecord) -> Result<Box<Sandbox>> {
-    let container = layerfs_home::reply::values::required(value.container(), "container")?;
-    recorded(host, id, value)?.reopen().map_err(|failure| {
-        if failure.container_stopped() {
-            gone(id, container, true)
-        } else {
-            crate::route::daemon::refusal::wire(failure)
-        }
-    })
 }
 /// The command identity a Sandbox record names: a native Sandbox's is the
 /// user who started it (`uid`, `gid`); every other runs as 501:20.
@@ -302,6 +405,9 @@ pub fn refresh_except_within(
     let deadline = std::time::Instant::now() + wait;
     let mut mounts = std::collections::BTreeMap::new();
     for (_, value) in workspaces(&state.directory)? {
+        if value.store() != Some(state.store.as_str()) {
+            continue;
+        }
         let path = layerfs_home::reply::values::required(value.path(), "path")?;
         if retained.iter().any(|kept| kept == path) {
             continue;
@@ -339,6 +445,17 @@ pub fn refresh_except_within(
     }
     *layerfs_home::lock::mutex::lock(&state.mounts)? = mounts;
     Ok(())
+}
+/// The Workspace record in Sandbox folder `directory` whose path or name
+/// is `path` (a name when it is not absolute), if any.
+pub fn workspace_at(directory: &Path, path: &str) -> Result<Option<WorkspaceRecord>> {
+    let named = !path.starts_with('/');
+    Ok((workspaces(directory)?.into_iter())
+        .map(|(_, record)| record)
+        .find(|record| match named {
+            true => record.name() == Some(path),
+            false => record.path() == Some(path),
+        }))
 }
 /// The Workspace records in Sandbox folder `directory`
 /// (`workspace/<id>.json`), each with its file; one its owner removed after
@@ -394,19 +511,25 @@ pub fn workspace_file(
         layerfs_protocol::sdk::hex(&token.workspace.to_bytes())
     ))
 }
-/// Records the Workspace `mount` mounted of `branch`, with its `name` if
-/// it has one: `{ v, id, name?, branch, path, namespace, created }`,
-/// after the mount succeeded, under the Sandbox lock (#536 §8).
+/// Records the Workspace `mount` mounted of `branch` of `project` (in its
+/// daemon's Store), with its `name` if it has one: `{ v, id, name?,
+/// project, store, branch, path, namespace, created }`, after the mount
+/// succeeded, under the Sandbox lock (#536 §8).
 pub fn save_workspace(
     state: &SandboxState,
     mount: &MountedWorkspace,
-    branch: &str,
+    (project, branch): (&str, &str),
     name: Option<&str>,
 ) -> Result<()> {
     let token = mount.bound.token;
     let id = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let record =
-        WorkspaceRecord::mounted(id, name, branch, &mount.ready.directory, token.namespace);
+    let record = WorkspaceRecord::mounted(
+        id,
+        name,
+        (project, &state.store),
+        (branch, &mount.ready.directory),
+        token.namespace,
+    );
     let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
     record.write(&workspace_file(state, token))
 }

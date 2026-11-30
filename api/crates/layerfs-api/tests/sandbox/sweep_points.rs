@@ -108,7 +108,6 @@ fn a_sandbox_create_on_native_sweeps_its_run_root_first() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("shop/app")),
             ("name", t("tests")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],

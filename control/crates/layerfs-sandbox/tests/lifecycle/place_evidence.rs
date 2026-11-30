@@ -22,14 +22,14 @@ fn scratch(tag: &str, home: bool) -> PathBuf {
     root
 }
 
-/// What a Sandbox's own side records once it started (`files::save_sandbox`
-/// writes it through `files::write_started`): its project, facts and daemon.
-fn started() -> (String, [String; 3], DaemonRecord) {
-    let daemon = parse(r#"{"runtime":"namespaces","name":"lfs-t1"}"#).unwrap();
+/// What a Sandbox's own side records once its environment started
+/// (`discovery::save_environment` writes it through
+/// `discovery::write_started`): its facts and environment.
+fn started() -> ([String; 3], DaemonRecord) {
+    let environment = parse(r#"{"runtime":"namespaces","name":"lfs-t1"}"#).unwrap();
     (
-        "shop/api".to_owned(),
         ["namespaces".to_owned(), "fuse".to_owned(), "ab".repeat(32)],
-        DaemonRecord::from_record(&daemon),
+        DaemonRecord::from_record(&environment),
     )
 }
 
@@ -65,7 +65,7 @@ fn a_leftover_worker_record_never_keeps_its_older_generation() {
         SandboxRecord::from_record(
             "t1",
             parse(&format!(
-                r#"{{"name":"t1","project":"shop/api","machine":"box","generation":"{old}"}}"#
+                r#"{{"layout":4,"name":"t1","machine":"box","generation":"{old}"}}"#
             ))
             .unwrap(),
         )
@@ -142,7 +142,7 @@ fn a_recreated_name_drops_its_older_tombstone() {
     .write(&home)
     .unwrap();
     let op = Op::begin("sandbox.create", "claim", SdkValue::Null).unwrap();
-    let record = SandboxRecord::creating(&home, "t1", "shop/api", "box", &op).unwrap();
+    let record = SandboxRecord::creating(&home, "t1", "box", None, &op).unwrap();
     // a tombstone newer than the record (a restore) is kept
     let newer = format!("p1:{id}.sandbox:{:016}:bb", u64::MAX / 4);
     SandboxTombstone {

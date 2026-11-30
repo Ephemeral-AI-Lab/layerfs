@@ -94,8 +94,9 @@ jobs:
           sudo modprobe fuse
           ls -l /dev/fuse
           # Same Ubuntu release as the runner, so the host-built binaries' glibc matches.
+          # fuse3 gives the setuid fusermount3 the fuse_user target mounts through.
           printf '%s\n' 'FROM ubuntu:24.04' \
-            'RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*' \
+            'RUN apt-get update && apt-get install -y --no-install-recommends python3 fuse3 && rm -rf /var/lib/apt/lists/*' \
             | docker build -t layerfs-mount-test -
       - name: Run each mount binary in its own container (each capped at 120 s)
         run: |

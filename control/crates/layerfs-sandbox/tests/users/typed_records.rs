@@ -63,12 +63,12 @@ fn a_bucket_shows_its_record() {
 fn a_sandbox_shows_its_record() {
     use layerfs_home::reply::state::State;
     use layerfs_sandbox::record::SandboxRecord;
-    let text = r#"{"name":"t1","project":"shop/api","machine":"macos-host","created":3,"id":"t1","platform":"macos","runtime":"process","image":null,"backend":"process","route":"nfs"}"#;
+    let text = r#"{"layout":4,"name":"t1","machine":"macos-host","created":3,"id":"t1","platform":"macos","runtime":"process","image":null,"backend":"process","route":"nfs","daemons":[{"store":"shop","workspaces":16,"state":"started"}]}"#;
     let record = SandboxRecord::from_record("t1", value(text));
     let read = |record: &SandboxRecord| {
         (
             record.name().to_owned(),
-            record.project().map(str::to_owned),
+            record.stores(),
             record.machine().to_owned(),
             record.id().map(str::to_owned),
             record.platform().map(str::to_owned),
@@ -80,7 +80,7 @@ fn a_sandbox_shows_its_record() {
     };
     let shown = (
         "t1".to_owned(),
-        Some("shop/api".to_owned()),
+        vec!["shop".to_owned()],
         "macos-host".to_owned(),
         Some("t1".to_owned()),
         Some("macos".to_owned()),
@@ -92,10 +92,10 @@ fn a_sandbox_shows_its_record() {
     assert_eq!(read(&record), shown);
     // its state is derived, never stored (#536 H4): ready on a ready machine
     assert_eq!(record.status(&State::Ready), State::Ready);
-    // layout 3: `v`, `runtime_id` and what reopens it (`daemon`) read the same
+    // `v`, `runtime_id` and what reopens it (`environment`) read the same
     let hidden = text.replacen('{', r#"{"v":1,"#, 1).replacen(
         r#""route":"nfs""#,
-        r#""route":"nfs","runtime_id":"c0ffee","daemon":{"pid":7}"#,
+        r#""route":"nfs","runtime_id":"c0ffee","environment":{"pid":7}"#,
         1,
     );
     let versioned = SandboxRecord::from_record("t1", value(&hidden));

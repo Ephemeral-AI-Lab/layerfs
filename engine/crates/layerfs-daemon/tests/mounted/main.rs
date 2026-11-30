@@ -6,6 +6,7 @@
 mod bytes;
 mod drain;
 mod execute;
+mod explicit_target;
 mod failure_scope;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

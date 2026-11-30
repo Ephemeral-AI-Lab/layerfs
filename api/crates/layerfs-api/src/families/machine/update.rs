@@ -1,5 +1,6 @@
-//! `machine.update`: set a machine's image, or a built-in machine's Docker
-//! socket, WSL distribution and daemon.
+//! `machine.update`: set a machine's image and the Workspaces each daemon
+//! of its Sandboxes holds, or a built-in machine's Docker socket, WSL
+//! distribution and daemon.
 use crate::dispatch::table::Kind::{Int, Name, Size, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 #[cfg(feature = "machine")]
@@ -26,6 +27,7 @@ const FORM: Form = Form::of(
         "docker",
         "wsl",
         "daemon",
+        "workspaces",
     ],
 );
 
@@ -41,17 +43,23 @@ pub(crate) const CALL: Call = call(
         opt("docker", Text),
         opt("wsl", Text),
         opt("daemon", Text),
+        opt("workspaces", Int),
     ],
-    "set a machine's image, or a built-in machine's Docker socket, WSL distribution and daemon",
+    "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon",
     run,
 )
 .policy(Policy::Machine("machine"))
 .form(&FORM);
 
-/// Runs `machine.update`.
+/// Runs `machine.update`; `workspaces` (K) is checked (1 to
+/// `MAX_WORKSPACES`) before any effect.
 #[cfg(feature = "machine")]
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let text = |name: &str| args.get_text(name).map(str::to_owned);
+    let workspaces = match args.get_int("workspaces") {
+        Some(k) => Some(i64::from(layerfs_sandbox::lifecycle::workspaces_bound(k)?)),
+        None => None,
+    };
     let request = layerfs_machine::MachineUpdate {
         name: text("machine").unwrap_or_default(),
         cpus: args.get_int("cpus"),
@@ -60,6 +68,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         docker: text("docker"),
         wsl: text("wsl"),
         daemon: text("daemon"),
+        workspaces,
     };
     layerfs_machine::with_users::update(&context.home, &request, &layerfs_sandbox::users::MACHINE)
 }

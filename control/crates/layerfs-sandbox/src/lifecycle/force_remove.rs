@@ -33,6 +33,7 @@ pub fn local_host(home: &Path, sandbox: &str) -> Result<Host, SdkRefusal> {
         message: Message::Absent,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
     })
 }
 
@@ -72,15 +73,20 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         .ok_or_else(|| refused("NoSuchSandbox", format!("no Sandbox {id} is recorded")))?;
     let mut bound = crate::record::discovery::workspaces(&directory)?
         .into_iter()
-        .map(|(path, record)| Bound {
-            path: (record.path().map(str::to_owned)).unwrap_or_else(|| path.display().to_string()),
-            bound: recorded_bound(&record),
+        .map(|(path, record)| {
+            let store = record.store().unwrap_or_default().to_owned();
+            let bound = Bound {
+                path: (record.path().map(str::to_owned))
+                    .unwrap_or_else(|| path.display().to_string()),
+                bound: recorded_bound(&record),
+            };
+            (store, bound)
         })
         .collect::<Vec<_>>();
     for path in held {
-        if !bound.iter().any(|known| &known.path == path) {
+        if !bound.iter().any(|(_, known)| &known.path == path) {
             let path = path.to_owned();
-            bound.push(Bound { path, bound: None });
+            bound.push((String::new(), Bound { path, bound: None }));
         }
     }
     // its running commands are each marked and cancelled first (D-10), so
@@ -94,28 +100,70 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         refusal.detail = disk::with_field(refusal.detail, RUNTIME_STOPPED, SdkValue::Bool(true));
         refusal
     };
-    crate::record::reopen::recorded(host, &id, &value)
+    // each daemon, then the environment, each stopped and deleted once
+    for store in crate::record::discovery::daemon_stores(&directory).map_err(after_stop)? {
+        let Some(daemon) =
+            crate::record::discovery::daemon_record(&directory, &store).map_err(after_stop)?
+        else {
+            continue;
+        };
+        let recorded = || crate::record::reopen::recorded_daemon(host, &id, &daemon);
+        let mut owner = match recorded().and_then(|r| r.for_stop()).map_err(after_stop)? {
+            Some(mut live) => {
+                live.stop(0)
+                    .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;
+                live
+            }
+            None => recorded().map_err(after_stop)?.stopped(),
+        };
+        owner
+            .delete()
+            .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;
+    }
+    let stopped = crate::record::reopen::recorded(host, &id, &value)
         .map_err(after_stop)?
-        .stopped()
-        .delete()
-        .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;
-    // their owner is stopped: each Workspace's mount intent is ended once
+        .stopped();
+    if let Some(mut runtime) = stopped {
+        runtime
+            .delete()
+            .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;
+    }
+    // their owner is stopped: each Workspace's mount intent is ended once,
+    // on its own Store
     let record = crate::record::SandboxRecord::read(&host.home, &id).map_err(after_stop)?;
-    let open = match &record {
-        Some(record) => crate::lifecycle::mount_intents::store_of(&host.home, record),
-        None => Err(format!("no Sandbox {id} is recorded")),
-    };
     // the runtime is confirmed stopped: write the durable home tombstone
     // before the record (the folder) goes, best effort as a close does
     // (`crate::lifecycle::not_retired`): a failed write is reported in `left`
     let unretired = (record.as_ref())
         .and_then(|record| crate::record::retire(&host.home, record).err())
         .map(|refusal| crate::lifecycle::serve::not_retired(&id, &refusal.message));
-    let mut left =
-        crate::lifecycle::mount_intents::end(open.as_ref().map_err(String::as_str), &bound);
+    let mut left = Vec::new();
+    for store in crate::record::discovery::daemon_stores(&directory)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(bound.iter().map(|(store, _)| store.clone()))
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let of_store = (bound.iter())
+            .filter(|(owner, _)| *owner == store)
+            .map(|(_, bound)| bound.clone())
+            .collect::<Vec<_>>();
+        if of_store.is_empty() {
+            continue;
+        }
+        let open = crate::lifecycle::mount_intents::store_of(&host.home, &store);
+        left.extend(crate::lifecycle::mount_intents::end(
+            open.as_ref().map_err(String::as_str),
+            &of_store,
+        ));
+    }
     left.extend(unretired);
-    // the table is whole after a holder's panic (layerfs-project#177)
+    // the tables are whole after a holder's panic (layerfs-project#177)
     crate::lifecycle::registry::SANDBOXES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(folder, _), _| *folder != directory);
+    crate::lifecycle::registry::ENVIRONMENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&directory);
@@ -127,7 +175,11 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         ("sandbox", SdkValue::text(id)),
         (
             "unknown",
-            SdkValue::List(bound.into_iter().map(|b| SdkValue::Text(b.path)).collect()),
+            SdkValue::List(
+                (bound.into_iter())
+                    .map(|(_, b)| SdkValue::Text(b.path))
+                    .collect(),
+            ),
         ),
         ("left", SdkValue::List(left)),
     ]))
@@ -137,6 +189,6 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
 /// are readable.
 fn recorded_bound(record: &crate::record::WorkspaceRecord) -> Option<([u8; 32], Branch)> {
     let id = layerfs_protocol::sdk::unhex(record.id()?)?;
-    let branch = Branch::Named(record.branch()?.to_owned());
+    let branch = Branch::Named(record.project()?.to_owned(), record.branch()?.to_owned());
     Some((id.try_into().ok()?, branch))
 }

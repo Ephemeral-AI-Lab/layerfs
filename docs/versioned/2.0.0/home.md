@@ -63,9 +63,12 @@ steps.
     worker.json                endpoint, secret, live forward (0600)
     start.lock                 taken while a process starts, makes or removes the machine
     forward.log, forward.1.log what a lima machine's ssh forwards said, and its one rotated file
+  machine/<host>/serve.lock    taken by the first host mount while it makes the built-in
+                               host environment (concurrent first mounts wait on it)
   machine/<host>/run/          the host machine's Sandboxes' run folders and image cache
                                (<host> is macos-host or linux-host)
-    layerfs-<id8>-<sandbox>/   one run folder per Sandbox
+    layerfs-<id8>-<sandbox>/   one run folder per Sandbox (the host environment's too)
+      daemon/<store>/          one daemon's folder: config/daemon.setup, overlay/, daemon.log
     layerfs-<id8>-<sandbox>.root/  its private root (Linux; empty from outside)
     images/<64 hex>.2/         an unpacked image, with <64 hex>.2.lock and <64 hex>.2.json
   machine/<host>/spool/        0700: a piped CLI write's input until it is sent to the
@@ -79,11 +82,13 @@ steps.
   machine/<host>/worker-starting.json
                                a background start in progress; removed when its
                                worker publishes its endpoints
-  sandbox/<name>/
-    record.json                v, name, project, machine, backend, route, ..., op?
-    control.json               the Sandbox daemon's keys (0600; the host machine, and machines reached directly)
+  sandbox/<name>/              one per Sandbox; sandbox/host/ is the built-in host environment
+    record.json                v, layout: 4, name, machine, environment, daemons, ..., op?
+    daemon/<store>/record.json one daemon's record: what reopens it (the host machine, and machines reached directly)
+    daemon/<store>/control.json  that daemon's keys (0600; the same)
     lock                       the Sandbox lock: its record and Workspace record changes
-    serve.lock                 held by the call that runs the Sandbox (the host machine, and machines reached directly)
+    serve.lock                 held by a Sandbox start, Workspace mount or Sandbox removal (the host
+                               machine, and machines reached directly); a host daemon's idle exit tries it
     workspace/<id>.json        one per mounted Workspace: v, id, name?, branch, path, namespace, created
     workspace/<id>.unmount     who owns an unmount of it, with <id>.unmount-lock; kept until the Sandbox is removed
     workspace/<id>/exec/<x>.json  one per running command (exec id <x>): owner, route, stop handle
@@ -111,7 +116,7 @@ worker's root:
 /layerfs/data/
   store/<name>/                record.json (v, name, kind), store.sqlite, store.sqlite.incoming
                                (a store move's partial copy), store.sqlite.backup
-  sandbox/<name>/              record.json, control.json, lock, workspace/ as above
+  sandbox/<name>/              record.json, daemon/<store>/, lock, workspace/ as above
   machine/linux-guest/run/     the machine's Sandboxes' run folders and image cache, as above
   incoming/init-<16 hex>/      the folder copy of a project init, while it runs
   log/                         worker.log, worker.1.log (private to root), exec.jsonl,
@@ -164,34 +169,64 @@ worker's root:
   list`, `store get`, the doctors) ignore it and change nothing.
 - **`sandbox/<name>/`** is all a Sandbox has in the home, whatever its
   machine: listing Sandboxes reads `sandbox/*` and nothing else, and one
-  Sandbox is one folder read. Its `record.json` holds facts: its name,
-  project and machine and, once started, its id, `backend`, kernel `route`
-  (`fuse`, or `nfs` on a macOS `process` Sandbox) and `runtime_id`; and,
+  Sandbox is one folder read. Its `record.json` holds facts (records
+  layout 4: `layout: 4`): its name and machine (no project: a Sandbox is
+  an environment) and, once started, its id, `backend`, kernel `route`
+  (`fuse`, or `nfs` on a macOS `process` Sandbox), `runtime_id` and its
+  `environment` (what reopens the runtime); one `daemons` entry per Store
+  a daemon of runs in it (`store`, `workspaces` its K, `state` `starting`
+  or `started`, written under the home lock before the mount that starts
+  it); and,
   while a `sandbox.create` or `sandbox.remove` runs or after one lost its
   answer, one `op` intent (`{id, name, phase, args, owner: {pid,
   pid_start, pid_boot}, started, updated, uncertain}`, #536 §7.1). Its
   state is derived, never stored. Its `lock` is taken after the home lock
   for each change of the record and of its Workspace records, and never
   held across a machine or daemon call; the call that runs a host-machine
-  Sandbox takes turns on `serve.lock`, a different file. On the host machine the side
-  that runs the Sandbox adds what reopens its runtime (`daemon`) to the
-  same file, and its daemon keys to `control.json`. A Sandbox on
-  `lima` whose daemon the caller reaches directly (#535 G4)
-  has its keys in `control.json` too, and a `daemon` of `{ forward:
-  { address, machine, pid?, pid_start?, pid_boot? }, name, runtime,
-  platform, image }`: the host loopback address the caller dials and, on
-  `lima`, the `ssh -L` that carries it, named by id, start time
-  and boot. Its Workspace records are then in the home's `workspace/`,
-  not the machine's. `runtime_id` and `daemon` are never shown. The
-  Sandbox's `id` is its name.
+  Sandbox takes turns on `serve.lock`, a different file. On the host
+  machine the side that runs a daemon writes what reopens it to
+  `daemon/<store>/record.json` and its keys to `daemon/<store>/control.json`.
+  A Sandbox on `lima` whose daemons the caller reaches directly (#535 G4)
+  has each daemon's keys in the home's `daemon/<store>/control.json` too,
+  and its `daemons` entries carry a `forward` (`{ address, machine, pid?,
+  pid_start?, pid_boot? }`): the host loopback address the caller dials
+  and the `ssh -L` that carries it, named by id, start time and boot. Its
+  Workspace records are then in the home's `workspace/`, not the
+  machine's. `runtime_id`, `environment` and the daemon records are never
+  shown. The Sandbox's `id` is its name. A Sandbox recorded by an earlier
+  build (layout 3: one project, one daemon) is never migrated: a call that
+  would run it is refused `Unsupported`, fix `layerfs sandbox remove
+  <name>`.
+- **`sandbox/host/`** is the built-in host environment (host mode): a
+  `process` Sandbox on the host machine that the first `workspace mount
+  <project> <branch> --host` makes, under `machine/<host>/serve.lock` so
+  that concurrent first mounts make it once, and that nothing removes
+  (`sandbox remove host` and `sandbox create host` are `InvalidInput`).
+  Its daemons end themselves after 60 s with no mounted Workspace, taking
+  `sandbox/host/serve.lock` (the lock a start, mount or removal holds for
+  its whole run) with one non-blocking try first, so none ends during a
+  mount; the daemon writes `LAYERFS_DAEMON_IDLE_EXIT` to its log. A host
+  daemon whose process is gone with that marker in its log has ended: it
+  holds its Store and the host machine no longer, and the next host mount
+  of its Store reclaims its records; once its Store is free (`store
+  remove`, `move`, `disconnect`, `backup restore`), the host environment
+  forgets it (its `daemons` entry, and `daemon/<store>/` both in its
+  record folder and in its run folder, go). A host daemon folder that no record
+  names (a start killed between its spawn and its record) is found by the
+  `daemon.process` file the start writes beside it, or by the daemon's
+  exact arguments (`--config <its setup>`, on Linux then `--new-session`),
+  stopped and removed by the next start of that Store.
 - **`machine/<host>/run/`**, the run root, holds each host Sandbox's run folder
   (`layerfs-<id8>-<name>`) and the image cache the namespaces backend
   unpacks once (`images/<64 hex>.2`; `.2` is the cache's layout version).
   A Sandbox's run folder is created by its create and deleted by its
-  close. It holds the daemon's setup and log, the Workspaces' mount points
-  and overlay databases (`overlay/<namespace>.sqlite`, where `namespace`
-  is the number in the Workspace's record `workspace/<id>.json`), and
-  `tmp/`, the `HOME` of the Sandbox's commands. Nothing limits what a
+  close. It holds one folder per daemon, `daemon/<store>/` (records
+  layout 4): that daemon's setup (`config/daemon.setup`), log
+  (`daemon.log`) and its Workspaces' overlay databases
+  (`overlay/<namespace>.sqlite`, where `namespace` is the number in the
+  Workspace's record `workspace/<id>.json`; two Stores' daemons number
+  their namespaces apart); and the Workspaces' mount points and `tmp/`,
+  the `HOME` of the Sandbox's commands. Nothing limits what a
   Sandbox writes there: it shares the disk of the home, or of the
   machine's data disk, with the Stores. The run root is named for its
   side: `machine/macos-host/run/` in a home on a Mac,
@@ -225,9 +260,9 @@ worker's root:
   does. A machine's `forward.log` is copied to `forward.1.log` and
   emptied when a forward starts and finds it past that size. A machine's
   worker log is renamed to `worker.1.log` only when its worker starts,
-  never while it runs. A Sandbox's `daemon.log` is not rotated: it is new
-  with the Sandbox's run folder and deleted with it, so there is no
-  `daemon.1.log`.
+  never while it runs. A daemon's `daemon.log` is not rotated: it is new
+  with its folder `daemon/<store>/` and deleted with the Sandbox's run
+  folder, so there is no `daemon.1.log`.
 - **Names outside the home.** A machine's VM or worker container is named
   `layerfs-<id8>-<machine>`, where `<id8>` is the first 8 digits of the
   home's id and every character of the machine's name that is not a
@@ -269,11 +304,11 @@ worker's root:
 
 ### Where each record lives
 
-| Sandbox on | Its record | Daemon keys (`control.json`) | Workspace and command records | Run folder |
+| Sandbox on | Its record | Each daemon's record and keys (`daemon/<store>/`) | Workspace and command records | Run folder |
 | --- | --- | --- | --- | --- |
-| the host machine (`macos-host` or `linux-host`) | the home | the home | the home | the home's `machine/<host>/run/` |
-| `lima`, daemon reached directly (its port forwarded to the host) | the home, and the machine | both | the home | the machine |
-| any other machine | the home (without `daemon`), and the machine | the machine | the machine | the machine |
+| the host machine (`macos-host` or `linux-host`; the host environment too) | the home, with `environment` and `daemons` | the home | the home | the home's `machine/<host>/run/` |
+| `lima`, daemons reached directly (their ports forwarded to the host) | the home, with `daemons[].forward`; the machine, with `environment` | both | the home | the machine |
+| any other machine | the home (without `environment`), and the machine | the machine | the machine | the machine |
 
 Machine, project and bucket records are only in the home.
 
@@ -281,8 +316,8 @@ A machine's own disk (a VM's data disk) is mounted at
 `/layerfs/data` inside the machine. It holds `store/<name>/store.sqlite`
 with a thin `store/<name>/record.json` (`{"v":1,"name","kind"}`, written
 only when it changed), and `sandbox/<name>/` for the Sandboxes on that
-machine (`record.json`: `v`, `name`, `project`, `backend`, `runtime_id`
-and `daemon`; `control.json`; `workspace/`), with their local directories
+machine (`record.json`: `v`, `layout`, `name`, `backend`, `runtime_id`,
+`environment` and `daemons`; `daemon/<store>/`; `workspace/`), with their local directories
 under `machine/linux-guest/run/`. The worker's own output is in
 `/layerfs/data/log/worker.log` on every machine kind, docker included
 (private to root; a start that finds it past 16 MiB renames it to
@@ -291,9 +326,10 @@ under `machine/linux-guest/run/`. The worker's own output is in
 ## Secrets, and moving or copying a home
 
 - **Secrets in the home.** `machine/<name>/worker.json` holds a worker's
-  secret and `sandbox/<name>/control.json` a Sandbox daemon's keys (both
-  0600). A started host-machine Sandbox's run folder holds its daemon's setup
-  (`config/daemon.setup`, 0600), with the daemon's private key and, for a
+  secret and `sandbox/<name>/daemon/<store>/control.json` a Sandbox
+  daemon's keys (both 0600). A started host-machine Sandbox's run folder
+  holds each daemon's setup (`daemon/<store>/config/daemon.setup`, 0600),
+  with the daemon's private key and, for a
   PostgreSQL Store, the URL with its password. A PostgreSQL password or a
   bucket key is otherwise kept only in the secret folder, `secret/`
   ([secrets](machines-and-stores.md#secrets)). An
@@ -302,7 +338,7 @@ under `machine/linux-guest/run/`. The worker's own output is in
 - **Moving.** `layerfs home move <to>` ([calls](calls.md)) moves a home
   by renaming its own entries into `<to>`, on the same filesystem, and
   rewrites the paths into them that its records hold (a machine's `daemon`
-  and `image_archive`, a Sandbox's `daemon`, each run folder's `owner`).
+  and `image_archive`, a Sandbox's `environment` and daemon records, each run folder's `owner`).
   It is refused while a host-machine Sandbox is open, a Store is open in
   another process or the host worker runs. A client's folder beside the
   home (`dsh/`, `connect/`) stays. A home moved into `<root>/home` is found

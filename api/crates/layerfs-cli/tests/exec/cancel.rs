@@ -184,12 +184,16 @@ fn exec_ids_records_and_cancel_on_native() {
         ],
     );
     let sandbox = [
-        ("project", t("shop/api")),
         ("name", t("s1")),
         ("machine", t(layerfs_api::names::HOST_MACHINE)),
     ];
     ok(&home, "sandbox.create", &sandbox);
-    let mount = [("sandbox", t("s1")), ("branch", t("dev")), ("name", t("w"))];
+    let mount = [
+        ("project", t("shop/api")),
+        ("sandbox", t("s1")),
+        ("branch", t("dev")),
+        ("name", t("w")),
+    ];
     let mounted = long(&home, "workspace.mount", &mount);
     let wsid = mounted.get_text("id").unwrap().to_owned();
     let execs = home.join("sandbox/s1/workspace").join(&wsid).join("exec");
@@ -250,11 +254,13 @@ fn exec_ids_records_and_cancel_on_native() {
     assert!(record.get_int("started").is_some(), "{record:?}");
     let running = SdkValue::List(vec![t(&long_1)]);
     assert_eq!(workspace.get("running"), Some(&running), "{got:?}");
+    // records layout 4: the Store daemon's folder in the environment's run
+    // folder holds its overlays
     let run = std::fs::read_dir(home::paths::run_root(&home))
         .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .map(|entry| entry.unwrap().path().join("daemon").join("shop"))
         .find(|path| path.join("overlay").is_dir())
-        .expect("the Sandbox's run folder");
+        .expect("the Store daemon's run folder");
     // the Workspace's own overlay file: `<namespace>.sqlite`
     let overlay = std::fs::read_dir(run.join("overlay"))
         .unwrap()
@@ -469,12 +475,16 @@ fn two_commands_run_at_once_in_one_workspace_on_native() {
         ],
     );
     let sandbox = [
-        ("project", t("shop/api")),
         ("name", t("s1")),
         ("machine", t(layerfs_api::names::HOST_MACHINE)),
     ];
     ok(&home, "sandbox.create", &sandbox);
-    let mount = [("sandbox", t("s1")), ("branch", t("dev")), ("name", t("w"))];
+    let mount = [
+        ("project", t("shop/api")),
+        ("sandbox", t("s1")),
+        ("branch", t("dev")),
+        ("name", t("w")),
+    ];
     let mounted = long(&home, "workspace.mount", &mount);
     let wsid = mounted.get_text("id").unwrap().to_owned();
     let execs = home.join("sandbox/s1/workspace").join(&wsid).join("exec");
@@ -581,12 +591,16 @@ fn forced_native_machine_stop_cancels_running_commands() {
         ],
     );
     let sandbox = [
-        ("project", t("shop/api")),
         ("name", t("s1")),
         ("machine", t(layerfs_api::names::HOST_MACHINE)),
     ];
     ok(&home, "sandbox.create", &sandbox);
-    let mount = [("sandbox", t("s1")), ("branch", t("dev")), ("name", t("w"))];
+    let mount = [
+        ("project", t("shop/api")),
+        ("sandbox", t("s1")),
+        ("branch", t("dev")),
+        ("name", t("w")),
+    ];
     let wsid = long(&home, "workspace.mount", &mount)
         .get_text("id")
         .unwrap()

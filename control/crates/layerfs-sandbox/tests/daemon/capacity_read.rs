@@ -196,7 +196,7 @@ fn trickle(raw: &mut TcpStream, seen: &Seen) {
 /// Sandbox `s1`'s folder in `home`, recording the daemon keys its queries
 /// read (`control.json`) and, with `forward`, the record that reaches its
 /// daemon through that forward.
-fn sandbox_folder(home: &Path, endpoint: SocketAddr, forward: bool) {
+fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     let dir = paths::sandbox_dir(home, "s1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -210,27 +210,28 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, forward: bool) {
         ("instance", SdkValue::Bytes(DAEMON_INSTANCE.to_vec())),
     ]);
     keys::save_daemon_keys(&dir, &keys).unwrap();
-    if forward {
+    if registered {
+        // records layout 4: the environment, and its daemon of Store `shop`
         let record = SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t("s1")),
-            ("project", t("shop/api")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s-1")),
+            ("environment", SdkValue::map([("name", t("layerfs-0-s1"))])),
             (
-                "daemon",
-                SdkValue::map([(
-                    "forward",
-                    SdkValue::map([
-                        ("address", t(&endpoint.to_string())),
-                        ("machine", t(layerfs_home::names::HOST_MACHINE)),
-                    ]),
-                )]),
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("shop")),
+                    ("state", t("started")),
+                ])]),
             ),
         ]);
         layerfs_home::record::file::write_record(&dir.join("record.json"), &record).unwrap();
+        let daemon = dir.join("daemon").join("shop");
+        std::fs::create_dir_all(&daemon).unwrap();
         layerfs_home::record::file::write_record(
-            &paths::worker_record(home, layerfs_home::names::HOST_MACHINE),
-            &SdkValue::map([("address", t("127.0.0.1:1")), ("secret", t("5e"))]),
+            &daemon.join("record.json"),
+            &SdkValue::map([("name", t("layerfs-0-s1"))]),
         )
         .unwrap();
     }
@@ -316,7 +317,28 @@ fn the_worker_s_side_reads_the_capacity_model() {
         message: Message::Absent,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
     };
+    // the daemon this process reaches, as a mount that started it leaves it
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host).unwrap();
+    let state = layerfs_sandbox::lifecycle::registry::SandboxState {
+        id: "s1".to_owned(),
+        store: "shop".to_owned(),
+        name: "layerfs-0-s1".to_owned(),
+        directory: directory.clone(),
+        runtime: None,
+        daemon: None,
+        workspaces: 4,
+        identity: layerfs_sandbox::CommandIdentity {
+            uid: 1000,
+            gid: 1000,
+        },
+        controls: Controls::new(dial(endpoint).open().unwrap(), dial(endpoint)),
+        mounts: Default::default(),
+    };
+    (layerfs_sandbox::lifecycle::registry::SANDBOXES.lock())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert((directory, "shop".to_owned()), Arc::new(state));
     let answer =
         layerfs_sandbox::route::machine::dispatch::call(host, HostCall::Capacity, &NoDrain);
     // the call left its Sandbox live in this process's table: it goes,
@@ -324,7 +346,7 @@ fn the_worker_s_side_reads_the_capacity_model() {
     let real = home.canonicalize().unwrap();
     let live = layerfs_sandbox::lifecycle::registry::SANDBOXES.lock();
     live.unwrap_or_else(|poisoned| poisoned.into_inner())
-        .retain(|directory, _| !directory.starts_with(&home) && !directory.starts_with(&real));
+        .retain(|(directory, _), _| !directory.starts_with(&home) && !directory.starts_with(&real));
     let answer = answer.unwrap();
     let model = CapacityModel::parse(&answer);
     assert_eq!(model.admission.pool_vacant, 0, "{answer:?}");
@@ -370,10 +392,12 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
     let directory = tempdir("registry");
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),
-        project: "shop/api".to_owned(),
+        store: "shop".to_owned(),
         name: "layerfs-00000000-s1".to_owned(),
         directory: directory.clone(),
         runtime: None,
+        daemon: None,
+        workspaces: 16,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
@@ -381,13 +405,14 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
         controls: Controls::new(first, dial),
         mounts: Default::default(),
     });
-    SANDBOXES.lock().unwrap().insert(directory.clone(), state);
+    let key = (directory.clone(), "shop".to_owned());
+    SANDBOXES.lock().unwrap().insert(key.clone(), state);
     let at = Instant::now();
     assert_eq!(end_idle_sessions(SESSION_END), 1);
     assert!(at.elapsed() < SESSION_END + Duration::from_millis(500));
     assert!(seen.ended.load(Ordering::SeqCst), "no EndSession was sent");
     assert_eq!(end_idle_sessions(SESSION_END), 0);
-    SANDBOXES.lock().unwrap().remove(&directory);
+    SANDBOXES.lock().unwrap().remove(&key);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

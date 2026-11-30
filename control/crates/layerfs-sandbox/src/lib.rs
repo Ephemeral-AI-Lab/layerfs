@@ -77,7 +77,7 @@ pub use lifecycle::{SandboxCause, SandboxPhase};
 #[cfg(unix)]
 pub use backend::capabilities as backend_capabilities;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use backend::dispatch::{LaunchFailure, Runtime, Sandbox};
+pub use backend::dispatch::{Daemon, DaemonFailure, LaunchFailure, Runtime, Sandbox};
 #[cfg(target_os = "linux")]
 pub use backend::namespaces::{self, NamespaceProvider};
 #[cfg(unix)]
@@ -85,7 +85,7 @@ pub use backend::namespaces::{
     network, rootfs, HelperSpec, SpecNetwork, RESOLVER_FILES, SANDBOX_DAEMON, SANDBOX_HOME,
     SANDBOX_MOUNTS, SANDBOX_STORE,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use backend::process::{self, ProcessProvider};
 #[cfg(unix)]
 pub use layerfs_home::json;

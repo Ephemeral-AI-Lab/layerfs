@@ -497,8 +497,9 @@ fn huge_wal(store: &Path) -> PathBuf {
 fn a_move_names_what_holds_the_store_and_needs_room_on_the_target() {
     let (home, root) = home_with_shop();
     let push = [("store", t("shop")), ("machine", t("box"))];
-    // a live lease (process 1 is always alive) and a Sandbox record, even
-    // one that is not running: `InUse`, `detail.related` names both
+    // a live lease (process 1 is always alive) and a Sandbox recording a
+    // daemon of the Store, even one still starting (records layout 4):
+    // `InUse`, `detail.related` names both
     let lease = paths::lease_dir(&home, "shop").join("1");
     std::fs::create_dir_all(lease.parent().unwrap()).unwrap();
     std::fs::write(&lease, "1\n").unwrap();
@@ -506,9 +507,16 @@ fn a_move_names_what_holds_the_store_and_needs_room_on_the_target() {
         &paths::sandbox_record(&home, "t1"),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
+            ("layout", SdkValue::Int(4)),
             ("name", t("t1")),
-            ("project", t("shop/api")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("shop")),
+                    ("state", t("starting")),
+                ])]),
+            ),
         ]),
     )
     .unwrap();

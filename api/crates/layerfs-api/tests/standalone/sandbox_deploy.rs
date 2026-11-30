@@ -60,7 +60,6 @@ fn the_daemon_and_the_linux_bundle_come_from_the_versioned_cache() {
     // phase (V19-8; no image named, so no copy phases come before it)
     let mut events = Vec::new();
     let args = SdkValue::map([
-        ("project", t("shop/app")),
         ("name", t("t")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
     ]);

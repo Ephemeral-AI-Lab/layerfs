@@ -265,7 +265,7 @@ fn a_missing_vm_and_a_nameless_machine_write_no_tombstone() {
     assert!(
         left.iter().any(|said| said.contains("VM was found missing")
             && said.contains("no retired tombstone was written")
-            && said.contains("layerfs store repair-mount-holders shop/api <branch> list")),
+            && said.contains("layerfs store repair-mount-holders <project> <branch> list")),
         "{left:?}"
     );
     assert!(!paths::sandbox_dir(&home, "s1").exists());
@@ -294,9 +294,9 @@ fn a_machine_recorded_stopped_writes_the_tombstone() {
     let home = new_home("stopped");
     on_dev(&home, &[("state", t("stopped"))]);
     let record = map(vec![
+        ("layout", SdkValue::Int(4)),
         ("name", t("s1")),
         ("id", t("s1")),
-        ("project", t("shop/api")),
         ("machine", t("dev")),
         ("generation", t(GENERATION)),
         ("platform", t("lima")),
@@ -337,6 +337,7 @@ fn the_close_forgets_docker_and_unread_records_without_a_tombstone() {
         message: Message::Absent,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
     };
     sandbox(
         &home,
@@ -422,7 +423,6 @@ fn a_recreate_drops_the_older_tombstone() {
     let mut sink = |_| {};
     let mut events = layerfs_home::reply::events::Events::new(&mut sink);
     let request = layerfs_sandbox::family::CreateRequest {
-        project: "shop/api".to_owned(),
         name: "s1".to_owned(),
         ..Default::default()
     };

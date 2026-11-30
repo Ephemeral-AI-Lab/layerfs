@@ -1,7 +1,9 @@
 //! A Workspace's record in its Sandbox's folder, `workspace/<id>.json`
-//! (#536 C3; typed by layerfs-project#108): `{ v, id, name?, branch, path,
-//! namespace, created }`, written once after its mount succeeded and
-//! removed by its unmount. As the Sandbox record does, it keeps unknown,
+//! (#536 C3; typed by layerfs-project#108): `{ v, id, name?, project,
+//! store, branch, path, namespace, created }`, written once after its mount
+//! succeeded and removed by its unmount. A Sandbox binds no project (records
+//! layout 4): the Workspace names its project and the Store whose daemon
+//! serves it, so every later call on it finds that daemon. As the Sandbox record does, it keeps unknown,
 //! null and mistyped fields as read, in file order.
 use layerfs_home::disk::{read_record, write_entity};
 use layerfs_home::record::fields::{self, Fields};
@@ -16,6 +18,8 @@ enum Field {
     V(i64),
     Id(String),
     Name(String),
+    Project(String),
+    Store(String),
     Branch(String),
     Path(String),
     Namespace(i64),
@@ -30,6 +34,8 @@ impl fields::Field for Field {
             "v" => Self::V(int()?),
             "id" => Self::Id(text()?),
             "name" => Self::Name(text()?),
+            "project" => Self::Project(text()?),
+            "store" => Self::Store(text()?),
             "branch" => Self::Branch(text()?),
             "path" => Self::Path(text()?),
             "namespace" => Self::Namespace(int()?),
@@ -43,6 +49,8 @@ impl fields::Field for Field {
             Self::V(_) => "v",
             Self::Id(_) => "id",
             Self::Name(_) => "name",
+            Self::Project(_) => "project",
+            Self::Store(_) => "store",
             Self::Branch(_) => "branch",
             Self::Path(_) => "path",
             Self::Namespace(_) => "namespace",
@@ -53,9 +61,12 @@ impl fields::Field for Field {
     fn encode(&self) -> SdkValue {
         match self {
             Self::V(n) | Self::Namespace(n) | Self::Created(n) => SdkValue::Int(*n),
-            Self::Id(text) | Self::Name(text) | Self::Branch(text) | Self::Path(text) => {
-                SdkValue::text(text)
-            }
+            Self::Id(text)
+            | Self::Name(text)
+            | Self::Project(text)
+            | Self::Store(text)
+            | Self::Branch(text)
+            | Self::Path(text) => SdkValue::text(text),
         }
     }
 }
@@ -75,17 +86,21 @@ impl WorkspaceRecord {
     }
 
     /// The record of a Workspace just mounted: its id (64 hex digits), its
-    /// `name` if it has one, its Branch, kernel path, namespace and now.
+    /// `name` if it has one, its project and Store (`of`: the project's
+    /// name in its Store, and the Store's), Branch, kernel path, namespace
+    /// and now.
     pub fn mounted(
         id: String,
         name: Option<&str>,
-        branch: &str,
-        path: &str,
+        (project, store): (&str, &str),
+        (branch, path): (&str, &str),
         namespace: i64,
     ) -> Self {
         let mut known = vec![Field::Id(id)];
         known.extend(name.map(|name| Field::Name(name.to_owned())));
         known.extend([
+            Field::Project(project.to_owned()),
+            Field::Store(store.to_owned()),
             Field::Branch(branch.to_owned()),
             Field::Path(path.to_owned()),
             Field::Namespace(namespace),
@@ -119,6 +134,27 @@ impl WorkspaceRecord {
             Field::Name(text) => Some(text),
             _ => None,
         })
+    }
+
+    /// Its project's name in its Store.
+    pub fn project(&self) -> Option<&str> {
+        self.text(|f| match f {
+            Field::Project(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    /// The Store whose daemon serves it.
+    pub fn store(&self) -> Option<&str> {
+        self.text(|f| match f {
+            Field::Store(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    /// Its project as a call names it, `<store>/<project>`.
+    pub fn qualified(&self) -> Option<String> {
+        Some(format!("{}/{}", self.store()?, self.project()?))
     }
 
     /// Its Branch.

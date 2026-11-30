@@ -9,7 +9,7 @@ use std::io::Write;
 
 #[test]
 fn a_default_name_is_the_branch_s_made_valid() {
-    let name = |branch: &str| default_name("sb", branch).map(|n| n.as_str().to_owned());
+    let name = |branch: &str| default_name("shop/api", "sb", branch).map(|n| n.as_str().to_owned());
     assert_eq!(name("dev").unwrap(), "dev");
     assert_eq!(name("Feature/Login").unwrap(), "feature-login");
     assert_eq!(name("-.v2_").unwrap(), "v2");
@@ -18,7 +18,7 @@ fn a_default_name_is_the_branch_s_made_valid() {
     assert_eq!(refused.code, "InvalidInput");
     assert_eq!(
         refused.detail.get_text("fix"),
-        Some("layerfs workspace mount sb __ --name <name>")
+        Some("layerfs workspace mount shop/api __ --sandbox sb --name <name>")
     );
 }
 

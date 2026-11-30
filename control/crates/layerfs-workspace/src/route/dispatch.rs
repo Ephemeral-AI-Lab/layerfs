@@ -30,12 +30,24 @@ pub fn call(host: Host, call: Call) -> Outcome {
         None => None,
     };
     layerfs_home::log::trace::step("by_name");
+    // a call on a Workspace runs on its own Store (records layout 4)
+    let host = match path.as_deref() {
+        Some(path) => workspace::on_workspace(&host, path)?,
+        None => host,
+    };
     match call {
         Call::Mount {
             branch,
             name,
             writeback,
-        } => workspace::mount(&host, branch.as_deref(), name.as_deref(), writeback),
+            workspaces,
+            target,
+        } => workspace::mount(
+            &host,
+            branch.as_deref(),
+            name.as_deref(),
+            (writeback, workspaces, target.as_deref()),
+        ),
         Call::Commit {
             force,
             ref expected,

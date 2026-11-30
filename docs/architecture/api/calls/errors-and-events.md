@@ -103,7 +103,7 @@ Refusals that come before any effect, in the order a call meets them
 | 5. find the home in the root | `InvalidInput`: the root not absolute, or neither `LAYERFS_ROOT` nor `HOME` set | [`disk/root.rs`](../../../../control/crates/layerfs-home/src/disk/root.rs) `home` |
 | 6. platform policy | `Unsupported`: new work on a removed platform's machine | [`guard/platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | 7. open the home | the home's refusal: a folder that is not a LayerFS 2.0 home (a `layerfs.json` of another layout, or anything but `layerfs.lock`, the integration folders and `.DS_Store` with no `layerfs.json`) `Unsupported` with the fix `mv <home> <home>.old && layerfs home init`, an unreadable `layerfs.json` `Failed`, the home lock `Unavailable` | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `open` |
-| 8. scope owns the Sandbox | `InvalidInput` `out of scope: sandbox` | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) `owns` |
+| 8. scope owns the Workspace | `InvalidInput` `out of scope: sandbox` or `workspace`; on a worker machine the worker's own `out of scope: workspace`, before any effect (`in_scope` in [`route/machine/send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) `owns` |
 | 9. family checks | `NoSuch*`, `NotFound`, `Busy`, `Unresolved`, `InUse`, worker `Unavailable` | family code |
 
 The CLI refuses a wrong command line itself, with exit 2, before any call

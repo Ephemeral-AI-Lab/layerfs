@@ -111,10 +111,17 @@ fn sandbox(home: &Path, machine: &str, daemon: SdkValue) {
     write_entity(
         &paths::sandbox_record(home, "sb"),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("machine", t(machine)),
-            ("project", t("s/p")),
             ("id", t("sb")),
-            ("daemon", daemon),
+            ("environment", daemon),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("s")),
+                    ("state", t("started")),
+                ])]),
+            ),
         ]),
     )
     .unwrap();
@@ -137,6 +144,8 @@ fn recorded(home: &Path, id: &str, name: &str) {
         &SdkValue::map([
             ("id", t(id)),
             ("name", t(name)),
+            ("project", t("p")),
+            ("store", t("s")),
             ("branch", t("main")),
             ("path", t(&format!("/w/{name}"))),
             ("namespace", SdkValue::Int(1)),
@@ -154,7 +163,15 @@ fn keys_record(home: &Path, endpoint: &str, secret: Vec<u8>) {
         ),
         ("instance", SdkValue::Bytes(vec![9; 32])),
     ]);
-    write_record(&paths::sandbox_control(home, "sb"), &keys).unwrap();
+    write_record(&keys_file(home), &keys).unwrap();
+}
+/// The saved keys of the Sandbox's one daemon, of Store `s` (records
+/// layout 4: in its folder `daemon/s/`).
+fn keys_file(home: &Path) -> PathBuf {
+    let folder = paths::sandbox_dir(home, "sb").join("daemon").join("s");
+    private_dir(folder.parent().unwrap()).unwrap();
+    private_dir(&folder).unwrap();
+    folder.join("control.json")
 }
 /// A daemon on a loopback port that answers one `Hello` with `instance` and
 /// `phase`, then its Workspace `rows` (`n`, activity, mounted), and ends the
@@ -377,7 +394,7 @@ fn record_findings_name_their_cause_and_no_fix() {
 fn references_keep_the_remove_fix_and_carry_evidence() {
     let home = home();
     sandbox(&home, "vm9", SdkValue::map([("runtime", t("process"))]));
-    std::fs::remove_file(paths::project_record(&home, "s", "p")).unwrap();
+    std::fs::remove_file(paths::store_record(&home, "s")).unwrap();
     let report = run(&home);
     let machine = finding(
         &report,
@@ -390,17 +407,15 @@ fn references_keep_the_remove_fix_and_carry_evidence() {
         machine.get("evidence").unwrap().get_text("machine"),
         Some("vm9")
     );
-    let project = finding(
+    // records layout 4: the Store its daemon serves
+    let store = finding(
         &report,
-        "sandbox.project_reference",
+        "sandbox.store_reference",
         "error",
         Some("layerfs sandbox remove sb"),
-        &["cause", "project"],
+        &["cause", "store"],
     );
-    assert_eq!(
-        project.get("evidence").unwrap().get_text("project"),
-        Some("s/p")
-    );
+    assert_eq!(store.get("evidence").unwrap().get_text("store"), Some("s"));
     std::fs::remove_dir_all(home).unwrap();
 }
 

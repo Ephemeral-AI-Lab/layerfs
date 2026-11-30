@@ -43,7 +43,8 @@ The Workspace daemon process: it opens the global Store, owns every mounted Work
 ### Startup
 
 ```text
-layerfs-daemon --config <file>
+layerfs-daemon --config <file> [--new-session]
+  0 setsid              only with --new-session
   1 secure_process      umask 077; Linux: not dumpable; macOS: RLIMIT_CORE 0
   2 config::read        protected file -> DaemonSetup (Bridge)
   3 bind listen address
@@ -54,15 +55,48 @@ layerfs-daemon --config <file>
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| Takes one argument | `--config <protected-file>`; argv and env carry no key and no command ("no launcher or shell command mode") | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs) |
+| Takes one argument and one flag | `--config <protected-file>`, then optionally `--new-session` (`layerfs_daemon::application::NEW_SESSION`): one `setsid()` before anything else, so a daemon started from a terminal (host mode) outlives it; a process-group leader is refused `EPERM` and the daemon does not start. Without the flag it stays in its launcher's session. argv and env carry no key and no command ("no launcher or shell command mode") | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs) |
 | Checks the config | Opened `O_NOFOLLOW`; regular file owned by the daemon user, no group/other bits, private directory; at most 8 192 bytes; one `DaemonSetup` record | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs) |
-| Separates identities and paths | `command_uid` differs from the daemon uid (except on NFS); Store, overlay and config sit outside the mount home in private `0700` directories (failing with `private directory ownership/mode/type at <path>: …` and a `chmod 700` hint on mode errors); the Store is not the overlay file; `serial_low_water` below `SERIAL_REFILL` | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs) |
-| Chooses the route | `fuse` or `nfs`; macOS accepts only `nfs` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+| Separates identities and paths | `command_uid` differs from the daemon uid (except on NFS; on `fuse-user` `command_uid`/`command_gid` must equal the daemon's, `fuse-user route: commands must run as the daemon's own identity`); Store, overlay and config sit outside the mount home in private `0700` directories (failing with `private directory ownership/mode/type at <path>: …` and a `chmod 700` hint on mode errors); the Store is not the overlay file; `serial_low_water` below `SERIAL_REFILL` | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs) |
+| Chooses the route | `fuse`, `fuse-user` (an ordinary user's FUSE mounts through `fusermount3`, host mode) or `nfs`; macOS accepts only `nfs` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
 | Starts the overlay owner | Creates and closes the overlay template (`pager_kib`, `namespaces`); every later start failure is `AfterOverlay`, keeping the owner | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [Overlay](../overlay/README.md) |
 | Takes a fresh incarnation | `generate_keypair()`; the public half is `DaemonStatus.instance` | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | Opens the Store | An installed SQLite file with the `Normal` profile, or PostgreSQL; `Sqlite { install: None }` waits for an install | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [`Cargo.toml`](../../../../engine/crates/layerfs-daemon/Cargo.toml) |
-| Starts FUSE serving (Linux) | `/dev/fuse` to `0600`, checks the mount home, mounts a private `fusectl` tree for abort controls at `fusectl/` beside the overlay's folder (a Sandbox's `/layerfs/daemon/fusectl`); if that fails, writes `LAYERFS_DAEMON_ABORT_UNBOUND` and starts without forced unmount | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
-| Starts NFS serving | `ExportServing`; force-unmounts client mounts a previous daemon left (`LAYERFS_NFS_RECLAIM` lines); the same reclaim deletes `<mounts>/.appledouble`, the AppleDouble companions' disposable scratch area (directories `0700`, files `0600`, no fsync, no space reserved ahead), and touches nothing else under the mount home; helper overrides `LAYERFS_NFS_MOUNT`, `_UNMOUNT`, `_FORCE`, `_FLUSH` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| Starts FUSE serving (Linux) | `/dev/fuse` to `0600` (not on `fuse-user`, which never opens it), checks the mount home (traversable by others only when commands run as another identity), mounts a private `fusectl` tree for abort controls at `fusectl/` beside the overlay's folder (a Sandbox's `/layerfs/daemon/fusectl`); if that fails, writes `LAYERFS_DAEMON_ABORT_UNBOUND` and starts without forced unmount | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+| Starts NFS serving | `ExportServing`; deletes its own leftover `appledouble` folder in the daemon's directory (beside `overlay/`), the AppleDouble companions' disposable scratch area (directories `0700`, files `0600`, no fsync, no space reserved ahead), in one `LAYERFS_NFS_RECLAIM` line. It touches nothing under the mount home, which several daemons may share (D5): client mounts and folders of a daemon that ended are cleared by its launcher, which recorded them; helper overrides `LAYERFS_NFS_MOUNT`, `_UNMOUNT`, `_FORCE`, `_FLUSH` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+
+### Idle ending
+
+Opt-in, for host mode only: `DaemonSetup::idle_exit = Some(IdleExit {
+after_ms, guard })`. Without it the daemon never ends by itself.
+
+```text
+ControlReady, a Workspace held
+  -> the watcher sleeps on the registry's change counter, no timer
+ControlReady, registry empty (no bound Workspace, no bind in flight)
+  -> quiet period after_ms; any admission or departure restarts it
+  -> flock(guard, LOCK_EX | LOCK_NB), guard opened read-only, never created
+       not taken   -> the period starts again (first refusal logged once:
+                      LAYERFS_DAEMON_IDLE_GUARD <cause>)
+       taken       -> under the startup state's lock: still ControlReady,
+                      and Service::close_if_idle(seen): under the registry's
+                      lock, empty and unchanged since the period began?
+                        no  -> unlock, the period starts again
+                        yes -> the Service is marked ending (every later
+                               bind refused Busy mount:ending before any
+                               Store effect), leaves the state, close_bound()
+                               (as a normal stop), stderr
+                               LAYERFS_DAEMON_IDLE_EXIT, exit 0 holding the
+                               guard (released with the process)
+```
+
+| Behaviour | Detail | Source |
+| --- | --- | --- |
+| What counts as idle | `Service::workspaces() == 0`: the registry holds no `Binding` or `Bound` entry; a daemon that is not ControlReady never ends by itself | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
+| What restarts the period | `Changes`, a counter moved after each registry admission (`Mount`, `MountNamed`, placed forms), withdrawn bind and departure (Close, `close_bound`) | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`teardown/normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
+| A bind racing the ending | The decision and every bind admission take the registry's entries lock: a bind admitted first keeps the Service open; a bind after the decision, even through a `Service` a connection cloned earlier, is refused `Busy` at `mount:ending` ("start another") before any overlay file or Store effect | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| The guard | The launcher's environment guard, which it holds exclusively across placement and mount; the daemon reads and writes no launcher record | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
+| The marker | `LAYERFS_DAEMON_IDLE_EXIT` (`layerfs_protocol::provision::daemon_setup::IDLE_EXIT_MARKER`, re-exported as `layerfs_daemon::application::IDLE_EXIT`, so a launcher reads it without depending on the daemon), one stderr line, then exit status 0; a crash writes neither | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
 
 ### Phases and Hello
 
@@ -204,6 +238,8 @@ Per-call failures (refusal codes, `TeardownStage`, forced facts) are in
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`daemon_slots.rs`](../../../../engine/crates/layerfs-daemon/tests/application/daemon_slots.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application daemon_slots` | macOS, Linux | The real daemon binary: undecodable records keep capacity, a full pool answers the capacity notice, a failure storm leaks no slot |
+| [`lifetime.rs`](../../../../engine/crates/layerfs-daemon/tests/application/lifetime.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application lifetime` | macOS, Linux | The real daemon binary: `--new-session` leads its own session (a group leader does not start); an idle daemon ends after its quiet period with the marker and status 0, a held guard keeps it alive, a bind restarts the period, a bound Workspace leaves the watcher asleep (under half a CPU second in two) |
+| [`idle_ending.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/idle_ending.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace idle_ending` | macOS, Linux | Both orders of a bind racing the idle decision: bind first keeps the Service open; decision first refuses later binds `Busy` `mount:ending` with no file made |
 | [`slot_state.rs`](../../../../engine/crates/layerfs-daemon/tests/application/slot_state.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application slot_state` | macOS, Linux | A retained failure owns no slot, stale finishes change nothing, the ring is bounded and timed |
 | [`host_install.rs`](../../../../engine/crates/layerfs-daemon/tests/install/host_install.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test install host_install` | macOS, Linux (loopback TCP) | One-time install of a sealed Init Store, then a full-root read; an existing Store is refused before upload; a partial transfer blocks another installer |
 | [`doctor_registry.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace doctor_registry` | macOS, Linux | The registry page reads no Store SQL or overlay job |

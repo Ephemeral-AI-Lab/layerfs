@@ -60,6 +60,7 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
         token,
         writeback: true,
         name: None,
+        target: None,
     });
     let text = match &refused {
         Ok(done) => format!("{:?}", done.reply),

@@ -93,16 +93,26 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             token,
             writeback: true,
             name: None,
+            target: None,
         },
         Request::AttachWith {
             token,
             writeback: false,
             name: None,
+            target: None,
         },
         Request::AttachWith {
             token,
             writeback: true,
             name: Some("feature-login".into()),
+            target: None,
+        },
+        // host mode `--path`: an explicit mount point travels exactly
+        Request::AttachWith {
+            token,
+            writeback: false,
+            name: Some("feature-login".into()),
+            target: Some("/home/agent/work tree".into()),
         },
         Request::Drain(token),
         Request::Locate(token.workspace),
@@ -185,6 +195,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
                 token,
                 writeback: true,
                 name: Some(name.into()),
+                target: None,
             },
         ] {
             let call = Call { id: 1, request };
@@ -192,6 +203,53 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         }
     }
     assert_eq!(checked_mount_name("a.b_c-1"), Ok("a.b_c-1"));
+    // an explicit target is one absolute plain path, not the root
+    for target in ["", "/", "relative/dir", "/a/../b", "/a/./b", "/a\0b"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([format!("/{}", "a".repeat(MOUNT_DIRECTORY_LIMIT))])
+    {
+        let call = Call {
+            id: 1,
+            request: Request::AttachWith {
+                token,
+                writeback: false,
+                name: None,
+                target: Some(target.clone()),
+            },
+        };
+        assert!(call.encode().is_err(), "{target:?}");
+    }
+    assert_eq!(checked_mount_target("/a/b"), Ok("/a/b"));
+}
+/// Without a target the attach record keeps the bytes it had before the
+/// field existed; with one it is a separate kind.
+#[test]
+fn an_attach_without_a_target_keeps_its_original_record() {
+    let token = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
+        namespace: 9,
+    };
+    let plain = |target: Option<String>| {
+        Call {
+            id: 7,
+            request: Request::AttachWith {
+                token,
+                writeback: true,
+                name: None,
+                target,
+            },
+        }
+        .encode()
+        .unwrap()
+    };
+    let without = plain(None);
+    let with = plain(Some("/mnt/work".into()));
+    let kind = 5 + 8;
+    assert_eq!(without[kind], 22);
+    assert_eq!(with[kind], 23);
+    assert_eq!(with[..kind], without[..kind]);
+    assert_eq!(with[kind + 1..without.len()], without[kind + 1..]);
 }
 #[test]
 fn replies_preserve_scoped_status_conflict_and_known_publication() {

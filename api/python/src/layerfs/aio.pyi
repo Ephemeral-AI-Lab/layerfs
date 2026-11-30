@@ -478,19 +478,17 @@ class AsyncFileFamily:
 class AsyncSandboxFamily:
     async def create(
         self,
-        project: str,
         name: str,
         *,
         machine: str | None = None,
         image: str | None = None,
-        mount: str | None = None,
-        writeback: bool | None = None,
+        workspaces: int | None = None,
         on_progress: Callable[[Progress], object] = ...,
         detail: bool | None = None,
         with_: Sequence[str] | None = None,
         log_tag: str | None = None,
     ) -> Result:
-        """start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it"""
+        """start a named Sandbox on a machine; mounts start each project's Store daemon in it"""
     async def list(
         self,
         *,
@@ -542,6 +540,7 @@ class AsyncSandboxFamily:
         self,
         sandbox: str,
         *,
+        store: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
         detail: bool | None = None,
@@ -574,16 +573,19 @@ class AsyncWorkspaceFamily:
         """every mounted Workspace, or one Sandbox's"""
     async def mount(
         self,
-        sandbox: str,
+        project: str,
         branch: str,
         *,
+        sandbox: str | None = None,
+        host: bool | None = None,
+        path: str | None = None,
         name: str | None = None,
         writeback: bool | None = None,
         detail: bool | None = None,
         with_: Sequence[str] | None = None,
         log_tag: str | None = None,
     ) -> Result:
-        """mount a Branch in a Sandbox"""
+        """mount a project's Branch in a Sandbox, or on this host"""
     async def exec(
         self,
         workspace: str,
@@ -786,11 +788,12 @@ class AsyncMachineFamily:
         docker: str | None = None,
         wsl: str | None = None,
         daemon: str | None = None,
+        workspaces: int | None = None,
         detail: bool | None = None,
         with_: Sequence[str] | None = None,
         log_tag: str | None = None,
     ) -> Result:
-        """set a machine's image, or a built-in machine's Docker socket, WSL distribution and daemon"""
+        """set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon"""
     async def doctor(
         self,
         machine: str,

@@ -467,7 +467,7 @@ and a path outside its LayerFS folders is `InvalidInput`.
 | Mounts | none is entered: `not_read: "mount"` | entered when its type is `ext4`, `xfs`, `btrfs`, `zfs`, `f2fs`, `overlay` or `tmpfs`; any other is `not_read: "mount"` with its `fs` |
 | What is opened | everything but what LayerFS keeps private | a file others may read (`o+r`) and a folder others may list and search (`o+rx`), under folders that are so too; the rest is `not_read: "unreadable"` |
 | `system` | — | `/proc`, `/sys`, `/dev`, `/run`: listed, never `stat`ed or entered |
-| `restricted` | `store.sqlite*`; a run folder's `config/`, `overlay/` and `rootfs/`; `control.json`, `worker.json`; `lock`, `*.lock`; a Store's `open/`; `/layerfs/state/secret` | `store.sqlite*` |
+| `restricted` | `store.sqlite*`; a run folder's `config/`, `overlay/` and `rootfs/`, and each Store daemon's `daemon/<store>/config/` and `overlay/`; `control.json`, `worker.json`; `lock`, `*.lock`; a Store's `open/`; `/layerfs/state/secret` | `store.sqlite*` |
 | Workspace mounts | an entry of a run folder's `workspaces/` is `not_read: "mount"` with `workspace` (its handle) | — |
 
 `worker.log`, `worker.1.log` and a run folder's `daemon.log` are listed as
@@ -768,7 +768,12 @@ next `machine start` or `sandbox create`
 Refused `InUse` while Sandboxes run on the machine: the next field
 `sandboxes` names them and the `fix` removes each
 (`layerfs sandbox remove a && layerfs sandbox remove b`;
-[`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `can_change_machine`). There is no `--disk`:
+[`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `can_change_machine`).
+The built-in host environment holds the host machine only while a daemon
+of it runs (host mode): once its daemons have ended themselves idle,
+`machine update <host machine> --workspaces K` goes through; while one
+runs, the message says to unmount its Workspaces, and it is never a step of
+the `fix` (it is never removed). There is no `--disk`:
 resizing is not in 2.0.
 
 | Option | Applies to | Rule |

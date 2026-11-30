@@ -31,6 +31,12 @@ pub const BUILT_IN: [&str; 2] = [HOST_MACHINE, "docker"];
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const BUILT_IN: [&str; 1] = ["docker"];
 
+/// The built-in environment (host mode): Workspaces mounted straight on
+/// this host with `workspace mount --host`, handles `host:<name>`. Its
+/// record `sandbox/host/` is made on first use and never removed, and no
+/// Sandbox may take its name.
+pub const HOST_ENVIRONMENT: &str = "host";
+
 /// Platform recorded for a built-in machine on this operating system.
 pub fn built_in_platform(name: &str) -> Option<&'static str> {
     match name {

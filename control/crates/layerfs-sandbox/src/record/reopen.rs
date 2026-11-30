@@ -9,7 +9,7 @@
 #[cfg(target_os = "linux")]
 use crate::backend::select::NAMESPACES;
 use crate::backend::select::NATIVE;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process;
 use crate::record::DaemonRecord;
 use crate::route::machine::Host;
@@ -67,6 +67,24 @@ pub fn retired(id: &str, container: Option<&str>) -> SdkRefusal {
     )
 }
 
+/// The refusal of every call but `sandbox.remove` on Sandbox `id`, whose
+/// record an earlier build wrote (records layout 3: one project, one
+/// daemon): it is never migrated or reopened. `sandbox remove` forgets its
+/// records (its daemon, if it still runs, is not signalled) and `sandbox
+/// create` makes it again.
+pub fn layout_3(id: &str) -> SdkRefusal {
+    let refusal = refused(
+        "Unsupported",
+        format!(
+            "Sandbox {id} was created by an earlier build (one project, one daemon), which this \
+             build does not run: `layerfs sandbox remove {id}` removes its records, then \
+             `layerfs sandbox create {id}` makes it again as an environment its mounts start \
+             daemons in"
+        ),
+    );
+    with_fix(refusal, crate::status::state::remove_fix(id))
+}
+
 /// How the container of a Sandbox of the retired docker backend goes:
 /// `docker rm -f` with the name its record keeps; a record that keeps none
 /// says so, since this build does not compute an older name.
@@ -81,12 +99,10 @@ pub fn container_fix(container: Option<&str>) -> String {
 /// `native`) with its directory and port, or a namespace Sandbox (`runtime`
 /// `namespaces`) with its own runtime, record and directory.
 pub enum Recorded {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Local {
         directory: PathBuf,
         id: ContainerId,
-        process: LocalProcess,
-        port: u16,
         labels: Vec<(String, String)>,
     },
     #[cfg(target_os = "linux")]
@@ -110,7 +126,9 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
     if value.runtime() == Some(NAMESPACES) {
         return namespaces_record(host, id, value);
     }
-    #[cfg(target_os = "macos")]
+    // a process environment: every macOS one, and the host environment
+    // on Linux
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if value.runtime() == Some(NATIVE) {
         return local_record(host, id, value);
     }
@@ -136,7 +154,8 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
 /// platform and image), and the worker reads its own local record (B10:
 /// checking it here sent every Sandbox remove on a machine down the
 /// records-only path). A local record is unread when it is a native
-/// record anywhere but macOS (Linux starts none, #533 O27), or a field a
+/// record on a build that runs no process Sandbox (only macOS and Linux,
+/// for the host environment, run one), or a field a
 /// 2.0 record always has that is missing or of another shape (`directory`,
 /// `name`, `container`, `pid`, `boot`, `start`, `port`, `labels`; a
 /// namespaces record's `image`). Its identity cannot be checked, so
@@ -146,8 +165,8 @@ pub fn unread(value: &DaemonRecord) -> Option<String> {
         return None;
     }
     let runtime = value.runtime()?;
-    if runtime == NATIVE && !cfg!(target_os = "macos") {
-        return Some("a native Sandbox, which this build runs on macOS only".to_owned());
+    if runtime == NATIVE && !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Some("a native Sandbox, which this build runs on macOS and Linux only".to_owned());
     }
     if runtime != NATIVE && runtime != crate::backend::select::NAMESPACES {
         return None;
@@ -156,11 +175,19 @@ pub fn unread(value: &DaemonRecord) -> Option<String> {
         layerfs_home::reply::values::required(value.directory(), "directory")?;
         layerfs_home::reply::values::required(value.name(), "name")?;
         ContainerId::parse(container(value)?).map_err(failed)?;
-        recorded_process(value)?;
-        let port = value
-            .port()
-            .ok_or_else(|| refused("InvalidInput", "local Sandbox record port"))?;
-        u16::try_from(port).map_err(failed)?;
+        // a daemon's record names its process and port; a namespaces
+        // environment's its init stage; a native environment neither, and
+        // one that names a process names all of it
+        let named = value.store().is_some() || value.pid().is_some();
+        if named || runtime == crate::backend::select::NAMESPACES {
+            recorded_process(value)?;
+        }
+        if value.store().is_some() {
+            let port = value
+                .port()
+                .ok_or_else(|| refused("InvalidInput", "local Sandbox record port"))?;
+            u16::try_from(port).map_err(failed)?;
+        }
         value.labels()?;
         if runtime == crate::backend::select::NAMESPACES {
             let image = layerfs_home::reply::values::required(value.image(), "image")?;
@@ -176,23 +203,17 @@ pub fn unread(value: &DaemonRecord) -> Option<String> {
 /// directory exactly `<LAYERFS_LOCAL_DIR>/<that name>`, so a damaged,
 /// edited or stale record (another
 /// LAYERFS_LOCAL_DIR or prefix) never points a delete elsewhere.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_record(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded> {
     let (directory, record) = local_record_of(host, id, value)?;
     local(directory, record, value)
 }
-/// The local Sandbox in `directory` that `record` names.
-#[cfg(target_os = "macos")]
+/// The local environment in `directory` that `record` names.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local(directory: PathBuf, record: LocalRecord, value: &DaemonRecord) -> Result<Recorded> {
     Ok(Recorded::Local {
         directory,
         id: ContainerId::parse(container(value)?).map_err(failed)?,
-        process: LocalProcess {
-            pid: record.pid,
-            start: record.start_time,
-            boot: record.boot,
-        },
-        port: record.port,
         labels: record.labels,
     })
 }
@@ -247,7 +268,8 @@ fn local_record_of(host: &Host, id: &str, value: &DaemonRecord) -> Result<(PathB
     }
     local_parts(value)
 }
-/// A local record's directory and physical facts, unchecked.
+/// A local record's directory and physical facts, unchecked: a native
+/// environment has no process (its pid is 0) and no environment a port.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_parts(value: &DaemonRecord) -> Result<(PathBuf, LocalRecord)> {
     let directory = PathBuf::from(layerfs_home::reply::values::required(
@@ -255,16 +277,24 @@ fn local_parts(value: &DaemonRecord) -> Result<(PathBuf, LocalRecord)> {
         "directory",
     )?);
     let name = layerfs_home::reply::values::required(value.name(), "name")?;
-    let process = recorded_process(value)?;
-    let port = value
-        .port()
-        .ok_or_else(|| refused("InvalidInput", "local Sandbox record port"))?;
+    let process = match value.pid() {
+        Some(_) => recorded_process(value)?,
+        None => LocalProcess {
+            pid: 0,
+            start: 0,
+            boot: None,
+        },
+    };
+    let port = match value.port() {
+        Some(port) => u16::try_from(port).map_err(failed)?,
+        None => 0,
+    };
     let record = LocalRecord {
         name: name.to_owned(),
         pid: process.pid,
         start_time: process.start,
         boot: process.boot,
-        port: u16::try_from(port).map_err(failed)?,
+        port,
         labels: value.labels()?,
     };
     Ok((directory, record))
@@ -319,6 +349,7 @@ fn namespaces(
         local,
         image,
         network,
+        inner: value.inner(),
     };
     let root = (directory.parent())
         .ok_or_else(|| refused("InvalidInput", "namespaces Sandbox directory"))?;
@@ -351,17 +382,16 @@ impl Recorded {
     /// `None`: the runtime is already stopped.
     pub fn for_stop(self) -> Result<Option<Box<Sandbox>>> {
         Ok(Some(match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
-                process,
-                port,
                 labels,
-            } => Box::new(Sandbox::Process(
-                process::Sandbox::reopen_for_stop(directory, id, process, port, labels)
-                    .map_err(crate::route::daemon::refusal::wire)?,
-            )),
+            } => match process::Sandbox::reopen_environment(directory, id, labels) {
+                Ok(owner) => Box::new(Sandbox::Process(owner)),
+                Err(error) if error.container_stopped() => return Ok(None),
+                Err(error) => return Err(crate::route::daemon::refusal::wire(error)),
+            },
             #[cfg(target_os = "linux")]
             Self::Namespaces(runtime, id, record) => match runtime.reopen(id, &record) {
                 Ok(owner) => Box::new(owner),
@@ -373,39 +403,115 @@ impl Recorded {
     /// The runtime, observed running once (it starts nothing).
     pub fn reopen(self) -> std::result::Result<Box<Sandbox>, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
-                process,
-                port,
                 labels,
-            } => process::Sandbox::reopen(directory, id, process, port, labels)
+            } => process::Sandbox::reopen_environment(directory, id, labels)
                 .map(|s| Box::new(Sandbox::Process(s))),
             #[cfg(target_os = "linux")]
             Self::Namespaces(runtime, id, record) => runtime.reopen(id, &record).map(Box::new),
         }
     }
-    /// The runtime found stopped: only its one Delete is admitted.
-    pub fn stopped(self) -> Box<Sandbox> {
+    /// The runtime found stopped, for its one Delete: a process
+    /// environment's folder while it is there (it has no process of its
+    /// own, so its Delete needs no stop), `None` once it is gone.
+    pub fn stopped(self) -> Option<Box<Sandbox>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
-                process,
-                port,
                 labels,
-            } => Box::new(Sandbox::Process(process::Sandbox::stopped(
-                directory, id, process, port, labels,
-            ))),
+            } => process::Sandbox::reopen_environment(directory, id, labels)
+                .ok()
+                .map(|env| Box::new(Sandbox::Process(env))),
             #[cfg(target_os = "linux")]
-            Self::Namespaces(runtime, id, record) => Box::new(
+            Self::Namespaces(runtime, id, record) => Some(Box::new(
                 runtime
                     .reopen_stopped(id, &record)
                     .map_err(failed)
                     .expect("validated record"),
+            )),
+        }
+    }
+}
+
+/// What a daemon's record (`daemon/<store>/record.json`) names: its
+/// process in its folder `daemon/<store>` of its environment's directory.
+pub struct RecordedDaemon {
+    directory: PathBuf,
+    id: ContainerId,
+    record: LocalRecord,
+    /// A process daemon (`runtime` `process`), not a namespaces one.
+    process: bool,
+}
+
+/// Reads the record of a daemon of Sandbox `id`: used only when its folder
+/// is `daemon/<store>` of the directory this deployment gives that
+/// Sandbox (checked as an environment's is), and its record a local one
+/// this build reads.
+pub fn recorded_daemon(host: &Host, id: &str, value: &DaemonRecord) -> Result<RecordedDaemon> {
+    if let Some(why) = unread(value) {
+        let refusal = refused(
+            "InvalidInput",
+            format!(
+                "a daemon record of Sandbox {id} is not one this build reads ({why}), so it is \
+                 neither reopened nor signalled: `layerfs sandbox remove {id}` removes its records"
             ),
+        );
+        return Err(with_fix(refusal, crate::status::state::remove_fix(id)));
+    }
+    let store = layerfs_home::reply::values::required(value.store(), "store")?;
+    let (directory, record) = local_parts(value)?;
+    let name = layerfs_home::reply::values::required(value.name(), "name")?;
+    let given = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
+    let environment = directory.parent().and_then(std::path::Path::parent);
+    let expected = crate::lifecycle::boot::directory(host.deploy(), id, &given, None)
+        .or_else(|_| {
+            let recorded = environment.and_then(std::path::Path::parent);
+            crate::lifecycle::boot::directory(host.deploy(), id, &given, recorded)
+        })?
+        .join("daemon")
+        .join(store);
+    if name != given || directory != expected {
+        return Err(refused(
+            "InvalidInput",
+            format!(
+                "Sandbox {id}'s daemon record names {}, but this deployment puts that daemon at \
+                 {}: the record is damaged or from another root, so it is neither used nor deleted",
+                directory.display(),
+                expected.display()
+            ),
+        ));
+    }
+    Ok(RecordedDaemon {
+        directory,
+        id: ContainerId::parse(container(value)?).map_err(failed)?,
+        record,
+        process: value.runtime() == Some(NATIVE),
+    })
+}
+
+impl RecordedDaemon {
+    /// The daemon, observed running once (it starts nothing).
+    pub fn reopen(self) -> std::result::Result<crate::Daemon, Box<WireFailure>> {
+        crate::Daemon::reopen(self.directory, self.id, &self.record, self.process)
+    }
+    /// The daemon found stopped: only its one Delete is admitted.
+    pub fn stopped(self) -> crate::Daemon {
+        crate::Daemon::stopped(self.directory, self.id, &self.record, self.process)
+    }
+    /// The daemon reopened for a stop that has not started: nothing is
+    /// signalled here, and a recorded pid that now names another process
+    /// is refused. `None` when it is already gone.
+    pub fn for_stop(self) -> Result<Option<crate::Daemon>> {
+        let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
+        match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
+            Ok(daemon) => Ok(Some(daemon)),
+            Err(error) if error.container_stopped() => Ok(None),
+            Err(error) => Err(crate::route::daemon::refusal::wire(error)),
         }
     }
 }

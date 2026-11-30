@@ -1,6 +1,8 @@
 //! The `workspace` family: each call goes to its Sandbox's machine, or,
 //! for a Sandbox whose daemon this host reaches (#535 G4), straight to its
-//! daemon; an exec always runs through the Sandbox's runtime, in its machine.
+//! daemon; an exec always runs through the Sandbox's runtime, in its
+//! machine. A mount names its project and starts that Store's daemon in
+//! the Sandbox when none runs there (records layout 4).
 use layerfs_home::names::{WorkspaceAt, WorkspaceName, WorkspaceRef};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
@@ -16,11 +18,19 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `workspace.mount(sandbox, branch, { name, writeback })`.
+/// `workspace.mount(project, branch, { sandbox, host, path, name,
+/// writeback })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
-    /// The Sandbox's name.
+    /// The project, `<store>/<project>`.
+    pub project: String,
+    /// The Sandbox's name; empty for a host mount.
     pub sandbox: String,
+    /// Mount on this host, in the built-in host environment (host mode).
+    pub host: bool,
+    /// A host mount's folder: an existing empty directory the caller
+    /// owns; with none, `<home>/sandbox/host/workspaces/<name>`.
+    pub path: Option<String>,
     /// The Branch it mounts.
     pub branch: Option<String>,
     /// A name, unique in the Sandbox, which `ws` then uses (#536 C3);
@@ -44,13 +54,20 @@ pub struct Mounted {
 /// character outside the Workspace name alphabet (lowercase letters,
 /// digits, `_`, `.`, `-`) replaced by `-`, cut to 63 characters and `_`,
 /// `.` and `-` trimmed from its ends. A Branch whose default is then empty
-/// or reserved is refused `InvalidInput` with a `fix` naming `--name`.
-pub fn default_name(sandbox: &str, branch: &str) -> Result<WorkspaceName> {
-    default_name_of(sandbox, branch, "")
+/// or reserved is refused `InvalidInput` with a `fix` naming `--name`; the
+/// mount it repeats is of `project` into Sandbox `sandbox`.
+pub fn default_name(project: &str, sandbox: &str, branch: &str) -> Result<WorkspaceName> {
+    let place = format!("--sandbox {}", shell_word(sandbox));
+    default_name_of((project, &place), branch, "")
 }
 
-/// [`default_name`] of a mount whose `fix` keeps the options `flag`.
-fn default_name_of(sandbox: &str, branch: &str, flag: &str) -> Result<WorkspaceName> {
+/// [`default_name`] of a mount at `place` (`--sandbox S` or `--host`)
+/// whose `fix` keeps the options `flag`.
+fn default_name_of(
+    (project, place): (&str, &str),
+    branch: &str,
+    flag: &str,
+) -> Result<WorkspaceName> {
     let mapped: String = (branch.chars())
         .map(|c| c.to_ascii_lowercase())
         .map(|c| match c {
@@ -71,8 +88,8 @@ fn default_name_of(sandbox: &str, branch: &str, flag: &str) -> Result<WorkspaceN
         with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {sandbox} {branch} --name <name>{flag}",
-                sandbox = shell_word(sandbox),
+                "layerfs workspace mount {project} {branch} {place} --name <name>{flag}",
+                project = shell_word(project),
                 branch = shell_word(branch)
             ),
         )
@@ -91,6 +108,9 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// `workspace.unmount(ws, { discard, force })`.
@@ -102,6 +122,9 @@ pub struct UnmountRequest {
     pub discard: Option<bool>,
     /// `force`, when sent.
     pub force: Option<bool>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// `workspace.status(ws, { path })`.
@@ -111,6 +134,9 @@ pub struct StatusRequest {
     pub ws: String,
     /// Only the changes under this folder of the Workspace.
     pub path: Option<String>,
+    /// The project a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses one of another project.
+    pub scope: Option<String>,
 }
 
 /// The Branch name a fix forks from main in `project`: `work`, or the first
@@ -144,14 +170,18 @@ fn unused_work(home: &Path, events: &mut Events<'_>, project: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A Workspace of the Sandbox, named `ws` from then on.
+/// A Workspace of the project in the Sandbox, named `ws` from then on.
+/// Under the home and Sandbox locks, before any effect: the Store may be
+/// used (`unblocked`), a daemon of it may run on the Sandbox's machine
+/// (`store_allowed`), a writeback mount is refused `Unsupported` where the
+/// Sandbox's route serves NFS (Phase B), and the Store's daemon entry is
+/// written `starting` when the Sandbox has none (D6), so a Store in-use
+/// check sees it from then on. The answer marks it started; a refusal after
+/// placement (`daemon: true`) too; `Unknown` leaves it starting; any other
+/// refusal drops the entry this mount added.
 pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Result<Mounted> {
     let home = home.to_path_buf();
-    let name = request.sandbox.as_str();
-    let record = sandbox_of(&home, name)?;
-    // refused while a create or close holds the Sandbox, or left it
-    // unresolved (#536 §7.1)
-    record.free()?;
+    let project = request.project.as_str();
     let branch = request.branch.as_deref().unwrap_or("");
     // every suggested mount keeps the caller's writeback choice
     let flag = if request.writeback {
@@ -159,22 +189,34 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     } else {
         ""
     };
+    // a host mount (H-2): its refusals before any effect, then the
+    // built-in environment, made on first use
+    let target = match request.host {
+        true => host_target(request)?,
+        false => None,
+    };
+    let name = match request.host {
+        true => layerfs_home::names::HOST_ENVIRONMENT,
+        false => request.sandbox.as_str(),
+    };
+    let place = match request.host {
+        true => "--host".to_owned(),
+        false => format!("--sandbox {}", shell_word(name)),
+    };
     if branch == "main" {
         // main is the project's line of Layers, not a Branch (#535 terminal pass)
-        let project = record.project().unwrap_or("<project>").to_owned();
         let refusal = refused(
             "InvalidInput",
             "main is the project's published line, not a Branch, and is not mounted: fork a Branch from it and mount that",
         );
         // a runnable line (RC-4): fork a Branch no other has the name of
         // from main, then mount it
-        let work = unused_work(&home, events, &project);
+        let work = unused_work(&home, events, project);
         return Err(with_fix(
             refusal,
             format!(
-                "layerfs branch fork {project} {work} && layerfs workspace mount {sandbox} {work}{flag}",
-                project = shell_word(&project),
-                sandbox = shell_word(name),
+                "layerfs branch fork {project} {work} && layerfs workspace mount {project} {work} {place}{flag}",
+                project = shell_word(project),
             ),
         ));
     }
@@ -182,31 +224,92 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // default the Branch's own, made valid
     let named = match &request.name {
         Some(text) => WorkspaceName::parse(text)?,
-        None => default_name_of(name, branch, flag)?,
+        None => default_name_of((project, &place), branch, flag)?,
+    };
+    if request.host {
+        // the project and where its Store's daemon may run, read before
+        // the host environment is made
+        let target = layerfs_store::admin::route::resolve::target(&home, project)?;
+        let machine = layerfs_home::names::HOST_MACHINE;
+        layerfs_sandbox::lifecycle::store_allowed(&home, machine, &target)?;
+        layerfs_sandbox::lifecycle::ensure_host(
+            &home,
+            events,
+            layerfs_sandbox::route::machine::dispatch::unclosing,
+        )?;
+    }
+    let record = sandbox_of(&home, name)?;
+    // refused while a create or close holds the Sandbox, or left it
+    // unresolved (#536 §7.1)
+    record.free()?;
+    let (store, k, added) = {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        let target = layerfs_store::admin::route::resolve::target(&home, project)?;
+        target.record.unblocked()?;
+        let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
+        let record = sandbox_of(&home, name)?;
+        record.free()?;
+        layerfs_sandbox::lifecycle::store_allowed(&home, record.machine(), &target)?;
+        if request.writeback && record.route() == Some("nfs") {
+            return Err(refused(
+                "Unsupported",
+                format!(
+                    "Sandbox {name} serves its Workspaces over NFS, which has no kernel writeback cache: mount without --writeback"
+                ),
+            ));
+        }
+        let k = layerfs_sandbox::lifecycle::workspaces_k(&home, &record)?;
+        let added = record.daemon_of(&target.store).is_none();
+        if added {
+            let entry = layerfs_sandbox::record::DaemonEntry::starting(&target.store, k);
+            record.with_daemon_entry(entry).write(&home)?;
+        }
+        (target.store, k, added)
     };
     let call = Call::Mount {
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
         writeback: request.writeback,
+        workspaces: Some(k),
+        target,
     };
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
         "Exists" => with_fix(
             refusal,
             format!(
-                "layerfs workspace mount {name} {branch} --name {named}-2{flag}",
-                name = shell_word(name),
+                "layerfs workspace mount {project} {branch} {place} --name {named}-2{flag}",
+                project = shell_word(project),
                 branch = shell_word(branch),
                 named = shell_word(&named)
             ),
         ),
         _ => refusal,
     };
-    // a Sandbox whose daemon this host reaches is mounted from here
-    // (#535 G4); every other through its machine
-    let mounted = match direct::forwarded(&record) {
-        true => crate::route::direct::call(&home, events, &record, call, Message::Absent),
-        false => on_machine(&home, events, &record, call, crate::route::dispatch::call),
+    let asked = Asked {
+        call,
+        message: Message::Absent,
+        image: None,
+        start: None,
+        project: Some(project.to_owned()),
+        scope: None,
     };
+    let mounted = on_machine(&home, events, &record, asked, crate::route::dispatch::call);
+    // the Store's daemon entry, as the answer says (D6)
+    {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
+        if let Some(now) = layerfs_sandbox::record::SandboxRecord::read(&home, name)? {
+            let runs = match &mounted {
+                Ok(_) => Some(true),
+                Err(refusal) if refusal.detail.get_bool("daemon") => Some(true),
+                Err(refusal) if refusal.code == "Unknown" => None,
+                Err(_) => Some(false),
+            };
+            if let Some(settled) = now.after_mount(&store, k, (runs, added)) {
+                settled.write(&home)?;
+            }
+        }
+    }
     let mounted = mounted.map_err(taken)?;
     let ws = WorkspaceRef {
         sandbox: name.to_owned(),
@@ -216,6 +319,53 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         ws: ws.to_string(),
         answer: mounted,
     })
+}
+
+/// A host mount's refusals, each before any effect (H-2, §7), and its
+/// `--path` as the absolute folder the daemon mounts at: host mode runs on
+/// macOS and Linux only, as an ordinary user; a writeback mount is refused
+/// where the host serves NFS (macOS); `--path` must be an existing empty
+/// directory this user owns.
+fn host_target(request: &MountRequest) -> Result<Option<String>> {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err(refused(
+            "Unsupported",
+            "--host mounts on this host's own OS, which this build runs on macOS and Linux only: mount in a Sandbox with --sandbox",
+        ));
+    }
+    if layerfs_home::lock::flock::euid() == 0 {
+        return Err(refused(
+            "Unsupported",
+            "--host runs a Workspace's daemon and commands as the calling user, never as root: mount as an ordinary user, or in a Sandbox with --sandbox",
+        ));
+    }
+    if request.writeback && cfg!(target_os = "macos") {
+        return Err(refused(
+            "Unsupported",
+            "this host serves its Workspaces over NFS, which has no kernel writeback cache: mount without --writeback",
+        ));
+    }
+    let Some(path) = request.path.as_deref() else {
+        return Ok(None);
+    };
+    let wrong = |why: &str| refused("InvalidInput", format!("--path {path} {why}"));
+    let real = std::fs::canonicalize(path)
+        .map_err(|error| wrong(&format!("cannot be resolved: {error}")))?;
+    let metadata = std::fs::metadata(&real).map_err(|error| wrong(&error.to_string()))?;
+    if !metadata.is_dir() {
+        return Err(wrong("is not a directory"));
+    }
+    if std::os::unix::fs::MetadataExt::uid(&metadata) != layerfs_home::lock::flock::euid() {
+        return Err(wrong("is not a directory you own"));
+    }
+    let mut entries = std::fs::read_dir(&real).map_err(|error| wrong(&error.to_string()))?;
+    if entries.next().is_some() {
+        return Err(wrong(
+            "is not empty: a Workspace mounts at an empty directory",
+        ));
+    }
+    let text = real.to_str().ok_or_else(|| wrong("is not UTF-8"))?;
+    Ok(Some(text.to_owned()))
 }
 
 /// The Workspace `ws` names, as every call but mount starts: the home, the
@@ -231,12 +381,21 @@ pub(crate) struct At {
     /// The Workspace's record in the home, for an exec or a cancel on a
     /// Sandbox this host reaches: this home keeps the command's record too.
     pub(crate) workspace: Option<WorkspaceRecord>,
+    /// The project a folder scope binds the call to (D4).
+    pub(crate) scope: Option<String>,
 }
 
 /// Starts a call on `ws`: a status (`reads`) is not refused while an
 /// intent holds the Sandbox; an exec (`exec`) on a Sandbox whose daemon
-/// this host reaches has its directory checked here.
-pub(crate) fn at(home: &Path, ws: &str, reads: bool, exec: bool) -> Result<At> {
+/// this host reaches has its directory checked here. `scope` is the
+/// project a folder scope binds it to (D4), sent to the worker that keeps
+/// its record.
+pub(crate) fn at(
+    home: &Path,
+    ws: &str,
+    (reads, exec): (bool, bool),
+    scope: Option<&str>,
+) -> Result<At> {
     let home = home.to_path_buf();
     let ws = WorkspaceRef::parse(ws)?;
     // every Workspace has a name: the path form of the handle is gone
@@ -277,6 +436,7 @@ pub(crate) fn at(home: &Path, ws: &str, reads: bool, exec: bool) -> Result<At> {
         directory,
         forwarded,
         workspace,
+        scope: scope.map(str::to_owned),
     })
 }
 
@@ -294,6 +454,8 @@ fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Ou
                 message,
                 image: None,
                 start: None,
+                project: None,
+                scope: at.scope.clone(),
             },
             crate::route::dispatch::call,
         ),
@@ -302,7 +464,7 @@ fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Ou
 
 /// `workspace.commit`: the Workspace's changes as one Commit.
 pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> Outcome {
-    let at = at(home, &request.ws, false, false)?;
+    let at = at(home, &request.ws, (false, false), request.scope.as_deref())?;
     let call = Call::Commit {
         path: Some(at.path.clone()),
         force: request.force,
@@ -336,7 +498,7 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
 /// records: they are settled here first (refused `Busy`, or cancelled with
 /// `force`); every other side settles its own.
 pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -> Outcome {
-    let at = at(home, &request.ws, false, false)?;
+    let at = at(home, &request.ws, (false, false), request.scope.as_deref())?;
     if at.forwarded {
         let dir = at.record.dir(&at.home);
         let by_path = at.path.starts_with('/');
@@ -362,7 +524,7 @@ pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).
 pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> Outcome {
-    let at = at(home, &request.ws, true, false)?;
+    let at = at(home, &request.ws, (true, false), request.scope.as_deref())?;
     let call = Call::Status {
         path: Some(at.path.clone()),
         under: request.path.clone(),
@@ -370,11 +532,15 @@ pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> 
     if at.forwarded {
         return crate::route::direct::call(&at.home, events, &at.record, call, Message::Absent);
     }
+    let asked = Asked {
+        scope: at.scope.clone(),
+        ..Asked::from(call)
+    };
     reach(
         &at.home,
         events,
         &at.record,
-        call,
+        asked,
         crate::route::dispatch::call,
     )
     .unwrap_or_else(|Unreached(why)| Err(why))

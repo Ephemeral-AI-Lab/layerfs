@@ -1,10 +1,10 @@
-//! One process Sandbox start (macOS only): its private directory, its 0600
-//! setup, one spawn of the daemon in its own process group and its
-//! listener line, the twin of the namespaces backend's
+//! One process Sandbox start (macOS, and the host environment on Linux):
+//! its private directory, its 0600 setup, one spawn of the daemon in its
+//! own process group (macOS) or session (Linux) and its listener line, the twin of the namespaces backend's
 //! `instance/create.rs`. Nothing is retried, and a failure returns what it
 //! made so the caller can end and delete it once.
 use super::handle::Sandbox;
-use crate::spawn::{listener, search_path::search_path, Local, LocalPaths, LocalPhase};
+use crate::spawn::{listener, search_path::host_search_path, Local, LocalPaths, LocalPhase};
 use crate::RuntimeError;
 use layerfs_os::process::LocalProcess;
 use nix::fcntl::OFlag;
@@ -33,12 +33,65 @@ pub struct LocalCreateFailure {
 }
 
 impl Local {
+    /// Makes the named environment's directory (0755) once: its commands'
+    /// scratch folder `tmp` (1777), `daemon` (0755), where each of its
+    /// daemons gets a folder of its own, and `workspaces`, a link to
+    /// `mount_home` (#846), where every daemon of it mounts. No process is
+    /// started. A failure after the directory was made returns it.
+    pub fn create_environment(
+        &self,
+        labels: Vec<(String, String)>,
+        mount_home: &Path,
+    ) -> Result<Sandbox, Box<LocalCreateFailure>> {
+        let fail = |phase, sandbox, cause| {
+            Box::new(LocalCreateFailure {
+                phase,
+                sandbox,
+                cause,
+            })
+        };
+        let paths = self
+            .paths()
+            .map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
+        match fs::symlink_metadata(&paths.directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(fail(LocalPhase::Validate, None, error.into())),
+            Ok(_) => {
+                let cause = RuntimeError::Protocol("local Sandbox directory exists");
+                return Err(fail(LocalPhase::Validate, None, cause));
+            }
+        }
+        let id = crate::ContainerId::random()
+            .map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&paths.directory)
+            .map_err(|error| fail(LocalPhase::Create, None, error.into()))?;
+        let mut sandbox = Sandbox::unstarted(id, paths.directory.clone(), labels);
+        sandbox.environment = true;
+        let made = (|| {
+            fs::set_permissions(&paths.directory, Permissions::from_mode(0o755))?;
+            fs::DirBuilder::new().mode(0o700).create(&paths.tmp)?;
+            fs::set_permissions(&paths.tmp, Permissions::from_mode(0o1777))?;
+            let daemons = paths.directory.join("daemon");
+            fs::DirBuilder::new().mode(0o755).create(&daemons)?;
+            fs::set_permissions(&daemons, Permissions::from_mode(0o755))?;
+            std::os::unix::fs::symlink(mount_home, &paths.mounts)
+        })();
+        match made {
+            Ok(()) => Ok(sandbox),
+            Err(error) => Err(fail(LocalPhase::Create, Some(sandbox), error.into())),
+        }
+    }
+
     /// Makes the named Sandbox's directory, writes `config` (the encoded
     /// daemon setup naming [`Self::paths`]) 0600, spawns `executable
-    /// --config <setup>` in its own process group with no inherited
+    /// --config <setup>` in its own process group (Linux: its own session,
+    /// `--new-session`) with no inherited
     /// environment but the search path, and waits up to `wait` for its
     /// listener line. Once anything is made, a failure returns it. A process
-    /// daemon's start, macOS only.
+    /// daemon's start (macOS; on Linux the host environment's). A folder of
+    /// that name no record named is reclaimed first (`orphan`).
     pub fn create(
         &self,
         executable: &Path,
@@ -67,7 +120,9 @@ impl Local {
             match fs::symlink_metadata(&paths.directory) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
-                Ok(_) => Err(RuntimeError::Protocol("local Sandbox directory exists")),
+                // no record names it (a start killed before saving one):
+                // its daemon is stopped and the folder removed
+                Ok(_) => super::orphan::reclaim(&paths),
             }
         })();
         checked.map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
@@ -84,18 +139,26 @@ impl Local {
             Err(error) => return Err(fail(LocalPhase::Create, Some(sandbox), error.into())),
         };
         let spawned = log.try_clone().and_then(|output| {
-            Command::new(executable)
+            let mut command = Command::new(executable);
+            command
                 .arg("--config")
                 .arg(&paths.config)
                 .env_clear()
-                .env("PATH", search_path())
+                .env("PATH", host_search_path())
                 .envs(self.environment.iter().map(|(k, v)| (k, v)))
                 .current_dir(&paths.directory)
                 .stdin(Stdio::null())
                 .stdout(output)
-                .stderr(log)
-                .process_group(0)
-                .spawn()
+                .stderr(log);
+            // Linux (the host environment): a session of its own, which the
+            // daemon makes itself (`setsid`, so never with a process group
+            // set here), so closing the caller's terminal does not end it;
+            // macOS: a process group of its own
+            match cfg!(target_os = "linux") {
+                true => command.arg(crate::spawn::NEW_SESSION),
+                false => command.process_group(0),
+            };
+            command.spawn()
         });
         let mut child = match spawned {
             Ok(child) => child,
@@ -110,6 +173,12 @@ impl Local {
                 return Err(fail(LocalPhase::Start, Some(sandbox), error.into()));
             }
         };
+        // named in the folder at once, so a start killed before its record
+        // is saved leaves the process identifiable (`orphan`)
+        if let Err(error) = super::orphan::note(&paths.directory, &process) {
+            sandbox.process = Some(process);
+            return Err(fail(LocalPhase::Start, Some(sandbox), error.into()));
+        }
         sandbox.process = Some(process);
         *sandbox
             .child

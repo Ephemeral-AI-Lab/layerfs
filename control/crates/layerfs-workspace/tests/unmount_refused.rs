@@ -185,6 +185,7 @@ fn host(home: &Path) -> Host {
         message: Message::Absent,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
     }
 }
 
@@ -213,9 +214,12 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     let directory = paths::sandbox_dir(&home, "s1");
     private(&directory);
     private(&directory.join("workspace"));
+    let daemon_dir = layerfs_sandbox::record::discovery::daemon_dir(&directory, "shop");
+    private(&directory.join("daemon"));
+    private(&daemon_dir);
     let text = |value: &str| SdkValue::text(value);
     keys::save_daemon_keys(
-        &directory,
+        &daemon_dir,
         &SdkValue::map([
             ("endpoint", text(&endpoint.to_string())),
             ("secret", SdkValue::Bytes(CLIENT_PRIVATE.to_vec())),
@@ -230,17 +234,31 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     layerfs_home::record::file::write_record(
         &directory.join("record.json"),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", text("s1")),
-            ("project", text("shop/api")),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", text("shop")),
+                    ("workspaces", SdkValue::Int(4)),
+                    ("state", text("started")),
+                ])]),
+            ),
             ("machine", text(layerfs_home::names::HOST_MACHINE)),
             ("id", text("s-1")),
         ]),
     )
     .unwrap();
     let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
-    WorkspaceRecord::mounted(id.clone(), None, "agent", MOUNT, token().namespace)
-        .write(&directory.join("workspace").join(format!("{id}.json")))
-        .unwrap();
+    WorkspaceRecord::mounted(
+        id.clone(),
+        None,
+        ("api", "shop"),
+        ("agent", MOUNT),
+        token().namespace,
+    )
+    .write(&directory.join("workspace").join(format!("{id}.json")))
+    .unwrap();
     let dial = Dial {
         endpoint,
         secret: CLIENT_PRIVATE,
@@ -250,10 +268,12 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host(&home)).unwrap();
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),
-        project: "shop/api".to_owned(),
+        store: "shop".to_owned(),
         name: "layerfs-00000000-s1".to_owned(),
         directory: directory.clone(),
         runtime: None,
+        daemon: None,
+        workspaces: 4,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
@@ -261,7 +281,10 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
         controls: Controls::new(dial.open().unwrap(), dial),
         mounts: Default::default(),
     });
-    SANDBOXES.lock().unwrap().insert(directory, state);
+    SANDBOXES
+        .lock()
+        .unwrap()
+        .insert((directory, "shop".to_owned()), state);
     (home, sent)
 }
 
@@ -324,7 +347,7 @@ fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
         SANDBOXES
             .lock()
             .unwrap()
-            .retain(|directory, _| !directory.starts_with(&home));
+            .retain(|(directory, _), _| !directory.starts_with(&home));
         std::fs::remove_dir_all(home).unwrap();
     }
 }
@@ -374,7 +397,7 @@ fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
         SANDBOXES
             .lock()
             .unwrap()
-            .retain(|directory, _| !directory.starts_with(&home));
+            .retain(|(directory, _), _| !directory.starts_with(&home));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

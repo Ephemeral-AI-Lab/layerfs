@@ -79,7 +79,7 @@ const STORE: Form = Form::of(
 ]);
 const WORKSPACE: Form = Form::of(&["workspace", "branch"], &[], &["workspace", "branch"]);
 const SANDBOX: Form = Form::of(
-    &["sandbox", "project"],
+    &["sandbox", "stores"],
     &[
         "image",
         "workspaces",
@@ -92,7 +92,7 @@ const SANDBOX: Form = Form::of(
     ],
     &[
         "sandbox",
-        "project",
+        "stores",
         "image",
         "workspaces",
         "workspaces_not_listed",

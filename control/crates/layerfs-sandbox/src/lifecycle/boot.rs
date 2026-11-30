@@ -1,26 +1,30 @@
 //! Native and namespaces Sandboxes (`deploy.sandbox` `native` on macOS or
-//! `namespaces` on Linux, LAYERFS_SANDBOX): the project's daemon runs as a
-//! process on this kernel. Native isolates nothing
-//! beyond the caller's own sandbox; namespaces adds Linux namespaces and a
-//! cgroup. Linux starts no native Sandbox (#533 O27): `native` there is
-//! refused before any effect.
+//! `namespaces` on Linux, LAYERFS_SANDBOX), records layout 4: a Sandbox is
+//! an environment bound to no project ([`start`]) and each Store's daemon
+//! in it a process on this kernel ([`start_daemon`], started by the first
+//! mount from that Store, `route::place`). Native isolates nothing beyond
+//! the caller's own sandbox; namespaces adds Linux namespaces and a cgroup.
+//! On Linux the process runtime runs only the built-in host environment
+//! (host mode): its daemon mounts with FUSE as this user (`fuse-user`) and
+//! gets the namespaces daemon's allocator limits.
 //!
 //! Each Sandbox gets a directory `<deploy.localDir>/<prefix><name>` (the
 //! side's run root, `paths::run_root`, beside the image cache the
-//! namespaces backend keeps there) holding its setup, overlay template and Workspace
-//! mounts. A process daemon opens the installed Store where this process
-//! opens it (`storePath`), so the daemon setup and the Store's locator name
-//! that path; a namespaces daemon names its directory and the Store as its
-//! own root shows them (`SANDBOX_DAEMON`, `SANDBOX_STORE`). The daemon
-//! listens on 127.0.0.1 only. macOS serves loopback NFS as this user; Linux
-//! namespaces keep the root FUSE daemon and nonroot commands (501:20) from
-//! #402. Start, failure and reclaim: one attempt,
-//! `Unknown` while the outcome is open, and a failed start's daemon stopped
-//! and its directory deleted, each once.
-use crate::lifecycle::registry::{SandboxState, SANDBOXES};
+//! namespaces backend keeps there), and each of its daemons a folder
+//! `daemon/<store>` in it holding its setup, overlay template and log. A
+//! process daemon opens its Store where this process opens it
+//! (`storePath`); a namespaces root binds the side root's `store/` folder
+//! at `SANDBOX_STORE` when the environment starts (D1), and its daemons name
+//! their folder and Store as that root shows them (`SANDBOX_DAEMON`,
+//! `SANDBOX_STORE`). A daemon listens on 127.0.0.1 only. macOS serves
+//! loopback NFS as this user; Linux namespaces keep the root FUSE daemon and
+//! nonroot commands (501:20) from #402. Start, failure and reclaim: one
+//! attempt, `Unknown` while the outcome is open, and a failed start's
+//! daemon stopped and its folder deleted, each once.
+use crate::lifecycle::registry::{SandboxState, ENVIRONMENTS, SANDBOXES};
 use crate::lifecycle::serve::OpenedStore;
 use crate::route::machine::{Deploy, Host};
-use crate::{CommandIdentity, Runtime, Sandbox};
+use crate::{CommandIdentity, Daemon, Runtime, Sandbox};
 use crate::{LaunchRequest, ProviderLaunchOptions};
 use crate::{ProviderCreate, SandboxApi};
 use layerfs_home::lock::mutex::lock;
@@ -31,32 +35,19 @@ use layerfs_protocol::{DaemonStore, KernelRoute};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// Starts the Sandbox the call names as a native (macOS) or namespaces
-/// (Linux) daemon. Linux refuses `native` and requires root before any
-/// effect. Called by
-/// [`crate::lifecycle::serve::start`] under its folder's guard, with the
-/// project's installed Store file or its PostgreSQL Store already read. A
-/// namespaces root binds a sqlite Store's file and nothing for a PostgreSQL
-/// Store, whose daemon dials the server (#535 §7.4). `platform` is the
-/// one `create` checked, recorded with it.
-pub fn start(
-    (host, platform, place): (&Host, &str, Option<&(String, String)>),
-    directory: &Path,
-    project: OpenedStore,
-    backend: crate::backend::select::Backend,
-) -> Result<Arc<SandboxState>, SdkRefusal> {
+/// What a start reads from the deployment before any effect: a namespaces
+/// Sandbox requires root (a process one, the host environment's on Linux,
+/// runs as this user); the runtime over `deploy.localDir` and the daemon
+/// executable.
+fn deployed(
+    host: &Host,
+) -> Result<(Runtime, crate::backend::select::Backend, PathBuf), SdkRefusal> {
     let deploy = host
         .deploy()
         .ok_or_else(|| refused("InvalidInput", "missing `deploy`"))?;
-    // Inputs are read first, so a refused request leaves no creation intent.
-    #[cfg(target_os = "linux")]
-    if backend == crate::backend::select::Backend::HostProcess {
-        return Err(refused(
-            "Unsupported",
-            crate::backend::select::NATIVE_ON_LINUX,
-        ));
-    }
-    if cfg!(target_os = "linux") && crate::record::discovery::user().0 != 0 {
+    let backend = crate::backend::select::backend(deploy)?;
+    let namespaces = backend == crate::backend::select::Backend::Namespaces;
+    if cfg!(target_os = "linux") && namespaces && crate::record::discovery::user().0 != 0 {
         return Err(refused(
             "Unsupported",
             "LAYERFS_SANDBOX=namespaces on Linux needs root for FUSE and commands as uid 501, gid 20; run inside the VM or CI box that isolates it",
@@ -71,113 +62,221 @@ pub fn start(
     let runtime = native_runtime(root, backend)
         .map_err(|error| refused("InvalidInput", format!("deploy.localDir {root}: {error}")))?;
     let executable = PathBuf::from(required(deploy.daemon.as_deref(), "daemon")?);
-    let store = match host.store_path.as_deref() {
-        Some(path) if Path::new(path).is_absolute() => path.to_owned(),
-        _ => {
-            return Err(refused(
-                "InvalidInput",
-                "a local Sandbox's daemon opens the client's storePath (LAYERFS_STORE_PATH), an absolute path",
-            ))
-        }
-    };
-    let id = host.sandbox()?;
-    start_named(
-        (host, platform, place),
-        directory,
-        id,
-        project,
-        (runtime, backend, executable, store),
-    )
+    Ok((runtime, backend, executable))
 }
 
-/// Starts Sandbox `id`: directory and daemon on the installed Store, its
-/// first control connection, then its records in its folder `directory`.
-fn start_named(
+/// The command identity of a Sandbox on `backend`: macOS uses the caller;
+/// Linux keeps #402's separate nonroot identity.
+fn command_identity(backend: crate::backend::select::Backend) -> CommandIdentity {
+    match backend {
+        crate::backend::select::Backend::HostProcess => {
+            let (uid, gid) = crate::record::discovery::user();
+            CommandIdentity { uid, gid }
+        }
+        crate::backend::select::Backend::Namespaces => CommandIdentity { uid: 501, gid: 20 },
+    }
+}
+
+/// Starts the environment of the Sandbox the call names, in its folder
+/// `directory` (under its guard): its run directory, and for namespaces
+/// its root (binding the side root's `store/` folder, D1) and init
+/// stages, observed ready; no daemon. Then its record (`environment`,
+/// with `platform`, which `create` checked, and `place`). A start whose
+/// record cannot be written is stopped and its directory deleted.
+pub fn start(
     (host, platform, place): (&Host, &str, Option<&(String, String)>),
     directory: &Path,
-    id: &str,
-    project: OpenedStore,
-    (runtime, backend, executable, store): (
-        Runtime,
-        crate::backend::select::Backend,
-        PathBuf,
-        String,
-    ),
-) -> Result<Arc<SandboxState>, SdkRefusal> {
-    let name = host.project.as_str();
+) -> Result<Arc<Sandbox>, SdkRefusal> {
+    let (runtime, backend, executable) = deployed(host)?;
+    let id = host.sandbox()?;
     let sandbox_name = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
-    let paths = runtime.native_paths(&sandbox_name).map_err(failed)?;
+    let identity = command_identity(backend);
+    let mount_home = match backend {
+        crate::backend::select::Backend::HostProcess => Some(directory.join("workspaces")),
+        crate::backend::select::Backend::Namespaces => None,
+    };
+    let binds = match backend {
+        crate::backend::select::Backend::Namespaces => {
+            // the side root's `store/` folder, made if no Store is there yet
+            let stores = host.home.join("store");
+            std::fs::create_dir_all(&stores).map_err(failed)?;
+            vec![crate::Bind::stores(&stores).map_err(failed)?]
+        }
+        crate::backend::select::Backend::HostProcess => Vec::new(),
+    };
+    let request = LaunchRequest {
+        name: sandbox_name.clone(),
+        daemon_executable: executable.clone(),
+        daemon_config: Vec::new(),
+        labels: crate::lifecycle::serve::labels(id),
+        startup_timeout: crate::lifecycle::serve::STARTUP,
+        options: launch_options(backend, identity, host, mount_home)?,
+    };
+    let started = runtime
+        .launch_with_binds(request, binds)
+        .map_err(|failure| {
+            let crate::LaunchFailure {
+                phase,
+                instance,
+                cause,
+            } = *failure;
+            let unavailable = matches!(cause, crate::RuntimeError::Unavailable(_));
+            let mut refusal = abandon_environment(
+                id,
+                format!("Sandbox {id} did not start: it stopped at {phase:?}: {cause}"),
+                instance,
+            );
+            if unavailable && refusal.code == "Failed" {
+                refusal.code = "Unavailable".to_owned();
+            }
+            refusal
+        })?;
+    let recorded = (|| {
+        let own = self::directory(host.deploy(), id, &sandbox_name, None)?;
+        mark_owner(&own, directory)?;
+        crate::record::discovery::save_environment(
+            directory,
+            &started,
+            (id, &sandbox_name, identity),
+            (host, platform, place),
+        )
+    })();
+    if let Err(refusal) = recorded {
+        return Err(abandon_environment(
+            id,
+            format!(
+                "Sandbox {id} did not start: its records could not be written: {}",
+                refusal.message
+            ),
+            Some(Box::new(started)),
+        ));
+    }
+    let started = Arc::new(started);
+    lock(&ENVIRONMENTS)?.insert(directory.to_owned(), started.clone());
+    Ok(started)
+}
+
+/// How long a host daemon stays with no bound Workspace before it ends
+/// itself (H-5): 60 s. `LAYERFS_TEST_HOST_IDLE_MS` (hidden, for tests
+/// only) shortens it; a value that is not a nonzero number is ignored.
+pub const HOST_IDLE_MS: u32 = 60_000;
+
+fn host_idle_ms() -> u32 {
+    std::env::var("LAYERFS_TEST_HOST_IDLE_MS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(HOST_IDLE_MS)
+}
+
+/// Starts the daemon of the call's Store (`host.store`, opened as `store`)
+/// in running environment `env` of the Sandbox the call names, holding at
+/// most `workspaces` Workspaces (K): its folder `daemon/<store>` and
+/// daemon on the Store, its first control connection, then its records in
+/// the Sandbox's folder. Called by `route::place` under the Sandbox
+/// folder's guard, when no daemon of that Store runs there.
+pub fn start_daemon(
+    host: &Host,
+    env: Arc<Sandbox>,
+    store: OpenedStore,
+    workspaces: u32,
+) -> Result<Arc<SandboxState>, SdkRefusal> {
+    let (runtime, backend, executable) = deployed(host)?;
+    let id = host.sandbox()?;
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    let environment = crate::record::discovery::started(&directory)?.ok_or_else(|| {
+        refused(
+            "NoSuchSandbox",
+            format!("no Sandbox {id} runs on this machine"),
+        )
+    })?;
+    let sandbox_name = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
+    let env_dir = runtime
+        .native_paths(&sandbox_name)
+        .map_err(failed)?
+        .directory;
+    let paths = crate::spawn::LocalPaths::daemon(&env_dir, &host.store).map_err(failed)?;
     let path_text = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
             .ok_or_else(|| refused("InvalidInput", "deploy.localDir must be UTF-8"))
     };
+    let namespaces = backend == crate::backend::select::Backend::Namespaces;
     let controller = layerfs_protocol::duplex::generate_keypair().map_err(failed)?;
     let daemon = layerfs_protocol::duplex::generate_keypair().map_err(failed)?;
+    // a process daemon: loopback NFS on macOS; on Linux (the host
+    // environment) FUSE as this user through the setuid `fusermount3`
     let route = match backend {
+        crate::backend::select::Backend::HostProcess if cfg!(target_os = "linux") => {
+            KernelRoute::FuseUser
+        }
         crate::backend::select::Backend::HostProcess => KernelRoute::Nfs,
         _ => KernelRoute::Fuse,
     };
-    // the Store's path in the daemon's filesystem: this one for a process; a
-    // namespaces root binds the Store's directory at `SANDBOX_STORE`
-    let namespaces = backend == crate::backend::select::Backend::Namespaces;
-    let (machine_store, mut store_file) = (PathBuf::from(&store), None);
-    let store = match machine_store.file_name() {
-        Some(name) if namespaces => path_text(&Path::new(crate::SANDBOX_STORE).join(name))?,
-        _ => store,
-    };
-    let (file, daemon_store) = match project {
+    let (file, daemon_store, store_file) = match store {
         OpenedStore::File(file) => {
             let (project, installed) = *file;
+            let machine_store = match host.store_path.as_deref() {
+                Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
+                _ => {
+                    return Err(refused(
+                        "InvalidInput",
+                        "a local Sandbox's daemon opens the client's storePath (LAYERFS_STORE_PATH), an absolute path",
+                    ))
+                }
+            };
+            // the Store's path in the daemon's filesystem: this one for a
+            // process; a namespaces root shows the side root's `store/`
+            // folder at `SANDBOX_STORE`
+            let locator = match machine_store.parent().and_then(Path::parent) {
+                Some(stores) if namespaces => path_text(
+                    &Path::new(crate::SANDBOX_STORE)
+                        .join(machine_store.strip_prefix(stores).map_err(failed)?),
+                )?,
+                _ => path_text(&machine_store)?,
+            };
             let mut existing = project.manifest.clone();
             existing.daemon_sqlite = installed.daemon_sqlite.clone();
-            existing.locator = store.clone();
-            store_file = namespaces.then(|| machine_store.clone());
+            existing.locator = locator.clone();
             (
-                Some((project, installed)),
+                Some((project, installed, locator.clone())),
                 DaemonStore::Sqlite {
-                    locator: store.clone(),
+                    locator,
                     install: Some(existing),
                 },
+                Some(machine_store),
             )
         }
-        OpenedStore::Postgres(selected) => (None, *selected),
+        OpenedStore::Postgres(selected) => (None, *selected, None),
     };
     let mut setup =
         crate::lifecycle::serve::setup(daemon.private, controller.public, daemon_store, route);
-    // macOS uses the caller; Linux keeps #402's separate nonroot identity.
-    #[cfg(target_os = "macos")]
-    {
-        (setup.command_uid, setup.command_gid) = crate::record::discovery::user();
-    }
-    // a namespaces daemon names its directory as its own root shows it
-    setup.overlay = match paths.overlay.strip_prefix(&paths.directory) {
+    setup.limits.namespaces = workspaces;
+    let identity = command_identity(backend);
+    (setup.command_uid, setup.command_gid) = (identity.uid, identity.gid);
+    // a namespaces daemon names its folder as its Sandbox's root shows it
+    setup.overlay = match paths.overlay.strip_prefix(&env_dir) {
         Ok(overlay) if namespaces => path_text(&Path::new(crate::SANDBOX_DAEMON).join(overlay))?,
         _ => path_text(&paths.overlay)?,
     };
-    // #846: a process daemon mounts in the home's `sandbox/<name>/workspaces`,
-    // beside the Sandbox's records; a namespaces one at `/layerfs/workspaces`
-    // in the Sandbox's own root
-    let mount_home = match backend {
-        crate::backend::select::Backend::HostProcess => Some(directory.join("workspaces")),
-        crate::backend::select::Backend::Namespaces => None,
+    // every daemon of a Sandbox mounts in its one mount home: a process
+    // daemon in the home's `sandbox/<name>/workspaces` (#846), a namespaces
+    // one at `/layerfs/workspaces` in the Sandbox's own root
+    let mount_home = (!namespaces).then(|| directory.join("workspaces"));
+    setup.mounts = match &mount_home {
+        Some(home) => path_text(home)?,
+        None => crate::SANDBOX_MOUNTS.to_owned(),
     };
-    setup.mounts = match (backend, &mount_home) {
-        (_, Some(home)) => path_text(home)?,
-        (crate::backend::select::Backend::Namespaces, None) => crate::SANDBOX_MOUNTS.to_owned(),
-        _ => path_text(&paths.mounts)?,
-    };
-    let identity = CommandIdentity {
-        uid: setup.command_uid,
-        gid: setup.command_gid,
-    };
+    // a host daemon ends itself once idle (H-5), under the guard placement
+    // and mount hold
+    if id == layerfs_home::names::HOST_ENVIRONMENT {
+        let guard = directory.join(layerfs_store::data::project::record::discovery::TURN);
+        setup.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
+            after_ms: host_idle_ms(),
+            guard: path_text(&guard)?,
+        });
+    }
     setup.encode().map_err(failed)?;
-    let daemon_locator = match &setup.store {
-        DaemonStore::Sqlite { locator, .. } => locator.clone(),
-        _ => String::new(),
-    };
-    let store = host.open_args().store;
-    let labels = crate::lifecycle::serve::labels(name, store.as_deref(), id);
     let api = SandboxApi::with_runtime(Arc::new(runtime));
     let options = launch_options(backend, identity, host, mount_home)?;
     let pg_host = match &setup.store {
@@ -190,67 +289,61 @@ fn start_named(
     };
     let request = ProviderCreate {
         launch: LaunchRequest {
-            name: sandbox_name.clone(),
+            name: host.store.clone(),
             daemon_executable: executable.clone(),
             daemon_config: Vec::new(),
-            labels,
+            labels: crate::lifecycle::serve::daemon_labels(id, &host.store),
             startup_timeout: crate::lifecycle::serve::STARTUP,
             options,
         },
         setup,
+        directory: paths.directory.clone(),
         store_file,
         controller_private: controller.private,
         daemon_peer: daemon.public,
     };
-    let created = match &file {
-        Some((project, _)) => {
-            let mut manifest = project.manifest.clone();
-            manifest.locator = daemon_locator.clone();
-            api.create_provider_file(request, &project.store, &manifest)
-        }
-        None => api.create_provider_postgres(request),
-    };
+    let manifest = file.as_ref().map(|(project, _, locator)| {
+        let mut manifest = project.manifest.clone();
+        manifest.locator = locator.clone();
+        manifest
+    });
+    let selected = file
+        .as_ref()
+        .zip(manifest.as_ref())
+        .map(|((project, _, _), manifest)| (&project.store, manifest));
+    let created = api.start_daemon(&env, request, selected);
     let created = created.map_err(|mut failure| {
         drop(failure.control.take());
-        // the machine cannot give the Sandbox its network: `Unavailable`,
-        // naming the fix, once whatever the start made is removed
-        let unavailable = matches!(
-            &failure.cause,
-            crate::SandboxCause::Provider(provider)
-                if matches!(provider.cause, crate::RuntimeError::Unavailable(_))
-        );
         let pg = pg_host
             .as_deref()
             .filter(|_| failure.phase == crate::SandboxPhase::Listener)
             .map(|pg_host| (pg_host, host.store.as_str(), host.reach_hint.as_deref()));
-        let mut refusal = abandon(
+        abandon(
             id,
             format!(
-                "Sandbox {id} did not start: it stopped {}: {}",
+                "the daemon of Store {} in Sandbox {id} did not start: it stopped {}: {}",
+                host.store,
                 failure.phase.words(),
                 failure.cause
             ),
             failure.runtime.take(),
             &executable,
             pg,
-        );
-        if unavailable && refusal.code == "Failed" {
-            refusal.code = "Unavailable".to_owned();
-        }
-        refusal
+        )
     })?;
     let instance = created.startup.instance;
-    let (sandbox, control, identity) = crate::internal::split_provider(created);
-    let endpoint = match sandbox.endpoint() {
+    let (started, control, identity) = crate::internal::split_provider(created);
+    let endpoint = match started.endpoint() {
         Ok(endpoint) => endpoint,
         Err(error) => {
             drop(control);
             return Err(abandon(
                 id,
                 format!(
-                    "Sandbox {id} did not start: its daemon's address could not be read: {error}"
+                    "the daemon of Store {} in Sandbox {id} did not start: its address could not be read: {error}",
+                    host.store
                 ),
-                Some(sandbox),
+                Some(started),
                 &executable,
                 None,
             ));
@@ -264,51 +357,50 @@ fn start_named(
     };
     let state = SandboxState {
         id: id.to_owned(),
-        project: name.to_owned(),
+        store: host.store.clone(),
         name: sandbox_name,
-        directory: directory.to_owned(),
-        runtime: Some(sandbox),
+        directory: directory.clone(),
+        runtime: Some(env),
+        daemon: Some(started),
+        workspaces,
         identity,
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
         mounts: Default::default(),
     };
-    let recorded = (|| {
-        let own = self::directory(host.deploy(), id, &state.name, None)?;
-        mark_owner(&own, directory)?;
-        crate::record::discovery::save_sandbox(
-            &state.directory,
-            &state,
-            (host, platform, place),
-            controller.private,
-            daemon.public,
-            instance,
-        )
-    })();
+    let recorded = crate::record::discovery::save_daemon(
+        &state,
+        (
+            environment.platform().unwrap_or_default(),
+            environment.image().unwrap_or_default(),
+        ),
+        (controller.private, daemon.public, instance),
+    );
     if let Err(refusal) = recorded {
         // The daemon runs and is this start's own: it is stopped and its
-        // directory deleted like any failed start's, and the keys written
-        // so far are removed, so the name is free again.
-        let SandboxState { runtime, .. } = state;
-        let _ = std::fs::remove_file(directory.join("control.json"));
+        // folder deleted like any failed start's, and the records written
+        // so far are removed.
+        let SandboxState { daemon, .. } = state;
+        let _ = crate::record::discovery::forget_daemon(&directory, &host.store);
         return Err(abandon(
             id,
             format!(
-                "Sandbox {id} did not start: its records could not be written: {}",
-                refusal.message
+                "the daemon of Store {} in Sandbox {id} did not start: its records could not be written: {}",
+                host.store, refusal.message
             ),
-            runtime,
+            daemon,
             &executable,
             None,
         ));
     }
     let state = Arc::new(state);
-    lock(&SANDBOXES)?.insert(state.directory.clone(), state.clone());
+    lock(&SANDBOXES)?.insert((directory, host.store.clone()), state.clone());
     Ok(state)
 }
 
 /// The local runtime this host offers, over `root`: macOS loopback NFS as
-/// this user, or Linux namespaces with a root FUSE daemon (this module is
-/// built on those two only). Linux has no native runtime (#533 O27).
+/// this user; on Linux namespaces with a root FUSE daemon, or the process
+/// runtime for the built-in host environment (host mode), a FUSE daemon as
+/// this user.
 #[cfg(target_os = "macos")]
 fn native_runtime(
     root: &str,
@@ -323,9 +415,9 @@ fn native_runtime(
     backend: crate::backend::select::Backend,
 ) -> Result<Runtime, crate::RuntimeError> {
     match backend {
-        crate::backend::select::Backend::HostProcess => Err(crate::RuntimeError::Unsupported(
-            crate::backend::select::NATIVE_ON_LINUX,
-        )),
+        crate::backend::select::Backend::HostProcess => {
+            crate::process::ProcessProvider::new(root).map(Runtime::Process)
+        }
         crate::backend::select::Backend::Namespaces => {
             crate::namespaces::NamespaceProvider::new(root).map(Runtime::Namespaces)
         }
@@ -334,21 +426,25 @@ fn native_runtime(
 
 /// How the daemon of `backend` is launched: the same local options, and for
 /// the namespace backend the image archive its root is unpacked from. Its
-/// binds follow from the daemon's Store when it is launched.
+/// binds follow from the daemon's Store when it is launched. A process
+/// daemon on Linux (the host environment's) runs on glibc as a namespaces
+/// one does, and gets the same allocator limits, on its process alone.
 #[cfg(target_os = "linux")]
 fn launch_options(
     backend: crate::backend::select::Backend,
     identity: CommandIdentity,
     host: &Host,
-    _: Option<PathBuf>,
+    mount_home: Option<PathBuf>,
 ) -> Result<ProviderLaunchOptions, SdkRefusal> {
     Ok(match backend {
-        crate::backend::select::Backend::HostProcess => {
-            return Err(refused(
-                "Unsupported",
-                crate::backend::select::NATIVE_ON_LINUX,
-            ))
-        }
+        crate::backend::select::Backend::HostProcess => ProviderLaunchOptions::Local {
+            command_identity: identity,
+            environment: vec![(
+                "GLIBC_TUNABLES".to_owned(),
+                crate::backend::namespaces::instance::spec::allocator_limits(),
+            )],
+            mount_home,
+        },
         crate::backend::select::Backend::Namespaces => {
             let deploy = host
                 .deploy()
@@ -502,7 +598,7 @@ pub fn owned(host: &Host, id: &str, own: &Path) -> Result<(), SdkRefusal> {
 fn abandon(
     id: &str,
     mut cause: String,
-    sandbox: Option<Box<Sandbox>>,
+    sandbox: Option<Box<Daemon>>,
     daemon: &Path,
     pg: Option<(&str, &str, Option<&str>)>,
 ) -> SdkRefusal {
@@ -556,6 +652,39 @@ fn abandon(
             ("removed", SdkValue::Bool(removed)),
             ("log", SdkValue::opt_text(log)),
             ("daemon", SdkValue::text(daemon.display().to_string())),
+        ]),
+    }
+}
+
+/// The refusal for a failed environment start: what it made (`sandbox`,
+/// its directory and, for namespaces, its init stages) is stopped and
+/// deleted, each once (`Failed`); if that fails the outcome is `Unknown`,
+/// saying what is left.
+fn abandon_environment(id: &str, cause: String, sandbox: Option<Box<Sandbox>>) -> SdkRefusal {
+    let container = sandbox.as_ref().map(|s| s.identity().to_string());
+    let left = sandbox.and_then(|mut sandbox| {
+        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
+        removed.err().map(|error| {
+            format!(
+                "its runtime {} could not be stopped and removed: {error}",
+                sandbox.identity()
+            )
+        })
+    });
+    let (code, message, removed) = match left {
+        None => ("Failed", cause, container.is_some()),
+        Some(left) => (
+            "Unknown",
+            format!("creation of Sandbox {id} failed ({cause}); {left}"),
+            false,
+        ),
+    };
+    SdkRefusal {
+        code: code.to_owned(),
+        message,
+        detail: SdkValue::map([
+            ("container", SdkValue::opt_text(container)),
+            ("removed", SdkValue::Bool(removed)),
         ]),
     }
 }

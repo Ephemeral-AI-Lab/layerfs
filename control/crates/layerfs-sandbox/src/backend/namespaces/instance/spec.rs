@@ -1,19 +1,23 @@
 //! The init stage's inputs: absolute paths only, one per line, in a 0600 file:
 //! the three directories of the Sandbox root's overlay (the unpacked image as
 //! its read-only lower layer, and the Sandbox's own upper and work
-//! directories), the daemon it starts, the cgroup it joins, and the host
-//! directories it binds in (#535 §6.3: a sqlite Store's directory; none for
-//! a PostgreSQL Store).
+//! directories), the daemon program each of its daemons runs, the cgroup it
+//! joins, and the host directories it binds in (records layout 4: the side
+//! root's whole `store/` folder, so every sqlite Store's daemon finds its
+//! Store there). The init stage starts no daemon; the `daemon` stage reads
+//! the same spec to start one, with that daemon's own setup file.
 //!
 //! What the init stage mounts or opens before it pivots is a path of this
 //! host (`root`, `sandbox`, `cgroup`, the overlay's three, `runtime` and a
 //! bind's host side); what is used inside the root is a path there
-//! (`daemon`, `config`, `resolver` and a bind's guest side).
+//! (`daemon`, `resolver` and a bind's guest side).
 //!
 //! A format, not a platform behaviour: it is compiled wherever the crate is and
 //! tested without root; only the helper that reads it is Linux only. It is
 //! not versioned: the launcher and the helper come from one bundle, and a
-//! spec of another field set (the former single `store=` line) is refused.
+//! spec of another field set (the former single `store=` line, or the
+//! `config=` line of a spec whose init stage started the one daemon) is
+//! refused.
 //!
 //! The daemon's setup (its keys and every secret in it) is a separate file the
 //! helper never reads; this spec names only what the init stage mounts and
@@ -45,8 +49,8 @@ use std::{
 
 /// The fields every spec has once, in the order they are written; `bind`
 /// lines follow them, any number.
-const FIELDS: [&str; 8] = [
-    "root", "sandbox", "daemon", "config", "cgroup", "lower", "upper", "work",
+const FIELDS: [&str; 7] = [
+    "root", "sandbox", "daemon", "cgroup", "lower", "upper", "work",
 ];
 /// The key of a bind line.
 const BIND: &str = "bind";
@@ -73,7 +77,7 @@ const MAPPED: usize = 8 << 20;
 /// [`MAPPED`], so a block that large (an encode region the pool no longer
 /// keeps) goes back to the machine when freed; left alone glibc raises the
 /// threshold past such a block once one is freed and keeps every later one.
-fn allocator_limits() -> String {
+pub(crate) fn allocator_limits() -> String {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     let arenas = processors.max(ARENAS);
     format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}")
@@ -118,9 +122,11 @@ pub const SANDBOX_DAEMON: &str = "/layerfs/daemon";
 /// Sandbox.
 pub const SANDBOX_HOME: &str = "/layerfs/home";
 
-/// Where a sqlite Store's directory is bound in a namespaces Sandbox's root,
-/// so its daemon names the Store file there.
-pub const SANDBOX_STORE: &str = "/layerfs/daemon/store";
+/// Where the side root's `store/` folder is bound in a namespaces Sandbox's
+/// root (records layout 4): a sqlite Store `<name>`'s daemon names its file
+/// `/layerfs/daemon/stores/<name>/store.sqlite`. Under [`SANDBOX_DAEMON`],
+/// which commands see covered.
+pub const SANDBOX_STORE: &str = "/layerfs/daemon/stores";
 
 /// The launcher's name-resolution files, which the init stage binds
 /// read-only over the Sandbox root's own, so the Sandbox resolves names as
@@ -142,10 +148,10 @@ pub struct HelperSpec {
     /// The Sandbox directory, bound at [`SANDBOX_DAEMON`] inside the private
     /// root; its `tmp` also at [`SANDBOX_HOME`].
     pub sandbox: PathBuf,
-    /// The daemon executable inside the private root.
+    /// The daemon executable inside the private root, which every daemon
+    /// of the Sandbox runs (each with its own setup file, the `daemon`
+    /// stage's `--config`).
     pub daemon: PathBuf,
-    /// The daemon's setup file, 0600.
-    pub config: PathBuf,
     /// The cgroup v2 group the Sandbox's init stage joins: its group's leaf
     /// (`namespaces::leaf`), so its daemon and commands are in it too.
     pub cgroup: PathBuf,
@@ -156,9 +162,9 @@ pub struct HelperSpec {
     pub upper: PathBuf,
     pub work: PathBuf,
     /// The host directories bound in, in order, after the Sandbox
-    /// directory: a sqlite Store's directory read-write at
+    /// directory: the side root's `store/` folder read-write at
     /// [`SANDBOX_STORE`] (SQLite's WAL and the writers' directory lock still
-    /// see the same inode as every other opener); none for a PostgreSQL Store.
+    /// see the same inode as every other opener).
     pub binds: Vec<Bind>,
     /// The Sandbox's copy of the bundle's runtime layer, bound read-only,
     /// nosuid and nodev at `/layerfs/tools`; the daemon then starts
@@ -237,7 +243,7 @@ impl HelperSpec {
         Ok(out)
     }
 
-    /// Decodes a spec written by [`Self::encode`]: exactly the eight fields,
+    /// Decodes a spec written by [`Self::encode`]: exactly the seven fields,
     /// each once, in any order, the runtime at most once, and any number of
     /// binds, kept in order.
     pub fn parse(bytes: &[u8]) -> Result<Self, RuntimeError> {
@@ -245,7 +251,7 @@ impl HelperSpec {
             return Err(RuntimeError::Protocol(PATH));
         }
         let text = std::str::from_utf8(bytes).map_err(|_| RuntimeError::Protocol(PATH))?;
-        let mut values: [Option<PathBuf>; 8] = Default::default();
+        let mut values: [Option<PathBuf>; 7] = Default::default();
         let mut binds = Vec::new();
         let mut runtime = None;
         let mut network = None;
@@ -303,11 +309,10 @@ impl HelperSpec {
             root: take(0)?,
             sandbox: take(1)?,
             daemon: take(2)?,
-            config: take(3)?,
-            cgroup: take(4)?,
-            lower: take(5)?,
-            upper: take(6)?,
-            work: take(7)?,
+            cgroup: take(3)?,
+            lower: take(4)?,
+            upper: take(5)?,
+            work: take(6)?,
             binds,
             runtime,
             network,
@@ -319,13 +324,14 @@ impl HelperSpec {
         Ok(spec)
     }
 
-    /// The daemon's command line inside the Sandbox's root. With a runtime
+    /// The command line of a daemon whose setup is `config` (a path inside
+    /// the Sandbox's root), inside that root. With a runtime
     /// layer (R5) the daemon runs through its loader on its libraries only
     /// (`--inhibit-cache --library-path`), and `LAYERFS_SANDBOX_RUNTIME`
     /// tells it the runtime; without one it runs on the image's own loader
     /// and libraries, as before. Either way it is given the allocator limits
     /// above; the caller sets the rest of its environment.
-    pub fn daemon_command(&self) -> Result<std::process::Command, RuntimeError> {
+    pub fn daemon_command(&self, config: &Path) -> Result<std::process::Command, RuntimeError> {
         use crate::backend::namespaces::linux::runtime::GUEST;
         use layerfs_os::runtime::{command, ENVIRONMENT};
         let mut daemon = match &self.runtime {
@@ -339,20 +345,19 @@ impl HelperSpec {
             None => std::process::Command::new(&self.daemon),
         };
         daemon.env("GLIBC_TUNABLES", allocator_limits());
-        daemon.arg("--config").arg(&self.config);
+        daemon.arg("--config").arg(config);
         Ok(daemon)
     }
 
-    fn fields(&self) -> [(&'static str, &Path); 8] {
+    fn fields(&self) -> [(&'static str, &Path); 7] {
         [
             (FIELDS[0], &self.root),
             (FIELDS[1], &self.sandbox),
             (FIELDS[2], &self.daemon),
-            (FIELDS[3], &self.config),
-            (FIELDS[4], &self.cgroup),
-            (FIELDS[5], &self.lower),
-            (FIELDS[6], &self.upper),
-            (FIELDS[7], &self.work),
+            (FIELDS[3], &self.cgroup),
+            (FIELDS[4], &self.lower),
+            (FIELDS[5], &self.upper),
+            (FIELDS[6], &self.work),
         ]
     }
 }
@@ -386,7 +391,7 @@ fn text(path: &Path) -> Result<&str, RuntimeError> {
     path.to_str().ok_or(RuntimeError::Protocol(PATH))
 }
 
-/// The largest spec accepted: the eight paths and the binds, each well
+/// The largest spec accepted: the seven paths and the binds, each well
 /// under a page.
 const MAX: usize = 8192;
 
@@ -407,7 +412,7 @@ fn check(path: &Path) -> Result<(), RuntimeError> {
 }
 
 /// The three fields from here on are the Sandbox root's overlay.
-const LAYERS: usize = 5;
+const LAYERS: usize = 4;
 
 /// The three overlay paths travel in one mount option string, where `,`
 /// separates options and `:` would separate layers, so neither may appear.

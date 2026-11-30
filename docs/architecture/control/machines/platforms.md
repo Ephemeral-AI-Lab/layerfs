@@ -259,9 +259,12 @@ Windows column is table data, not a built host (`#![cfg(unix)]`).
 | `docker through WSL2 is not designed yet` | `docker` on Windows |
 | `apple-container runs on macOS hosts only`, `lima runs on macOS hosts only` | those off macOS |
 
-`machine create` and `sandbox create` refuse `Unsupported` with the row's
-reason; `sandbox create` wraps it as "a Sandbox of <kind> Store <s> cannot
-run on machine <m> (<platform>): <reason>". `machine.list` and `get` give
+`machine create` and a `workspace mount` that would start a Store's daemon
+in a Sandbox refuse `Unsupported` with the row's reason, before any effect;
+the mount wraps it as "a daemon of <kind> Store <s> cannot run on machine
+<m> (<platform>): <reason>" (records layout 4: a Sandbox is bound to no
+Store, so `sandbox create` checks no Store kind;
+[`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) `store_allowed`). `machine.list` and `get` give
 each machine its row's `supports: {sqlite, postgresql_sandbox, reason, log}`;
 `log` is true where the row's sqlite call site is a worker and the table
 refuses the platform nothing on the host (a worker this build starts, so a

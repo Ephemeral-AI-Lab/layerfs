@@ -74,7 +74,7 @@ impl KernelSession {
             Err(stop) => return Err(self.stopped(stop)),
         };
         if !attempted {
-            match mount::detach(&self.directory) {
+            match mount::detach(self.mounting, &self.directory) {
                 Ok(()) => {
                     self.forced_detach = DetachAttempt::Detached;
                     self.detached.store(true, Ordering::Release);

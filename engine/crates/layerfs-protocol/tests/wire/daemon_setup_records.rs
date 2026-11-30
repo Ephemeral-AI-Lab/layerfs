@@ -1,5 +1,5 @@
 //! The daemon's private config: its Store kind, route and redacted Debug.
-use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
+use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup, IdleExit};
 use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
 use layerfs_protocol::{DaemonStore, KernelRoute, StoreAuthority};
 
@@ -52,6 +52,7 @@ fn setup(store: DaemonStore, route: KernelRoute) -> DaemonSetup {
             serial_low_water: 256,
         },
         store,
+        idle_exit: None,
     }
 }
 
@@ -133,4 +134,43 @@ fn unknown_route_or_store_bytes_and_the_old_magic_are_refused() {
     let mut old = bytes;
     old[4] = 8;
     assert!(DaemonSetup::decode(&old).is_err());
+}
+
+/// The idle ending is an optional trailing section: absent, a setup has the
+/// bytes it had before the field existed; present, it round-trips; a zero
+/// period, a relative guard and an unknown section tag are refused.
+#[test]
+fn the_idle_exit_section_is_optional_and_checked() {
+    let store = || DaemonStore::Sqlite {
+        locator: "/x/store.sqlite".into(),
+        install: None,
+    };
+    let plain = setup(store(), KernelRoute::Nfs);
+    let without = plain.encode().unwrap();
+    assert!(without.ends_with(b"/x/store.sqlite\x00"));
+    let mut idle = plain.clone();
+    idle.idle_exit = Some(IdleExit {
+        after_ms: 60_000,
+        guard: "/home/u/.layerfs/sandbox/host/lock".into(),
+    });
+    let with = idle.encode().unwrap();
+    assert!(with.starts_with(&without));
+    assert_eq!(DaemonSetup::decode(&with).unwrap(), idle);
+    let mut unknown = with.clone();
+    unknown[without.len()] = 2;
+    assert!(DaemonSetup::decode(&unknown).is_err());
+    for bad in [
+        IdleExit {
+            after_ms: 0,
+            guard: "/lock".into(),
+        },
+        IdleExit {
+            after_ms: 1,
+            guard: "relative/lock".into(),
+        },
+    ] {
+        let mut value = plain.clone();
+        value.idle_exit = Some(bad);
+        assert!(value.encode().is_err());
+    }
 }

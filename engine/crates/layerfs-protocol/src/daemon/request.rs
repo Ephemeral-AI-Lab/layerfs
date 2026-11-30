@@ -35,6 +35,22 @@ pub fn checked_mount_name(name: &str) -> Result<&str, ControlError> {
         Err(ControlError("mount name"))
     }
 }
+/// `target` as an explicit mount point: absolute, at most
+/// [`MOUNT_DIRECTORY_LIMIT`](crate::daemon::MOUNT_DIRECTORY_LIMIT) bytes, no
+/// NUL, no `.` or `..` component and not the root directory.
+pub fn checked_mount_target(target: &str) -> Result<&str, ControlError> {
+    let path = std::path::Path::new(target);
+    let plain = path.is_absolute()
+        && path.parent().is_some()
+        && target.len() <= crate::daemon::MOUNT_DIRECTORY_LIMIT
+        && !target.as_bytes().contains(&0)
+        && !target.split('/').any(|part| part == "." || part == "..");
+    if plain {
+        Ok(target)
+    } else {
+        Err(ControlError("mount target"))
+    }
+}
 impl Call {
     /// Encodes one checked request. Failure before send has no remote effect.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
@@ -142,13 +158,18 @@ impl Call {
                 token,
                 writeback,
                 name,
+                target,
             } => {
-                out.byte(22)?;
+                // Without a target the record keeps its original form (22).
+                out.byte(if target.is_some() { 23 } else { 22 })?;
                 put_token(&mut out, *token)?;
                 out.byte(u8::from(*writeback))?;
                 out.byte(u8::from(name.is_some()))?;
                 if let Some(name) = name {
                     out.blob(checked_mount_name(name)?.as_bytes())?;
+                }
+                if let Some(target) = target {
+                    out.blob(checked_mount_target(target)?.as_bytes())?;
                 }
             }
             Request::Drain(token) => {
@@ -256,12 +277,19 @@ impl Call {
                 token: token(&mut input)?,
                 name: checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned(),
             },
-            22 => Request::AttachWith {
+            kind @ (22 | 23) => Request::AttachWith {
                 token: token(&mut input)?,
                 writeback: boolean(&mut input)?,
                 name: match boolean(&mut input)? {
                     true => Some(checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned()),
                     false => None,
+                },
+                target: match kind {
+                    23 => Some(
+                        checked_mount_target(&input.text(crate::daemon::MOUNT_DIRECTORY_LIMIT)?)?
+                            .to_owned(),
+                    ),
+                    _ => None,
                 },
             },
             19 => Request::Drain(token(&mut input)?),
@@ -575,6 +603,13 @@ pub enum Request {
         /// Its mount home folder, as for [`Request::AttachNamed`]; `None`
         /// keeps the namespace number, as for [`Request::Attach`].
         name: Option<String>,
+        /// An explicit mount point instead of the mount home's folder: one
+        /// [`checked_mount_target`], an existing empty directory the daemon
+        /// adopts and never creates or removes (host mode `--path`). A
+        /// target that is not an empty directory is refused before any
+        /// kernel effect. `None` keeps the mount home, and the record its
+        /// original form.
+        target: Option<String>,
     },
     /// Write out every page a writeback Workspace's kernel holds dirty for a
     /// file open for writing, answered when they reached the overlay. A

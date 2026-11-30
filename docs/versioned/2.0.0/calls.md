@@ -863,13 +863,36 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
-| `create` | `project`, `name` | `machine`, `image`, `mount`, `writeback`, `on_progress` | starts a named Sandbox of a project on a machine; with `--mount B`, also mounts Branch `B` in it |
+| `create` | `name` | `machine`, `image`, `workspaces`, `on_progress` | starts a named Sandbox, an environment bound to no project, on a machine |
 | `list` | — | `project`, `machine`, `limit` (100), `cursor` | every Sandbox in the home, or one project's or one machine's, from records |
-| `get` | `sandbox` | `--with stats` | one Sandbox: its state and its Workspaces, a live read of its daemon |
-| `remove` | `sandbox` | `force`, `on_progress` | stops a Sandbox and removes it |
+| `get` | `sandbox` | `--with stats` | one Sandbox: its state, its Workspaces and its daemons, a live read of each daemon |
+| `remove` | `sandbox` | `force`, `on_progress` | stops a Sandbox and its daemons and removes it |
 | `files` | `sandbox`, `[path]` | `depth` (1), `limit` (100), `cursor`, `byte_offset` (0), `byte_length` (262144) | a Sandbox's roots, one page of a folder, or one byte window of a file |
-| `log` | `sandbox` | `limit` (200), `cursor` | a Sandbox's daemon log: its last lines, then the lines before a cursor |
-| `doctor` | `sandbox` | `on_progress` | checks one Sandbox and its Workspaces (see [the doctors](#the-doctors)) |
+| `log` | `sandbox` | `store`, `limit` (200), `cursor` | one of a Sandbox's daemon logs: its last lines, then the lines before a cursor |
+| `doctor` | `sandbox` | `on_progress` | checks one Sandbox, each of its daemons and its Workspaces (see [the doctors](#the-doctors)) |
+
+- **A Sandbox is an environment (records layout 4).** `create` starts a
+  runtime on a machine (a root of its own under the `namespaces` backend;
+  folders only on macOS `macos-host`) bound to no project and running no
+  daemon. `workspace mount <project> <branch> --sandbox <name>` starts
+  the daemon of the project's Store in it when none runs, and that daemon
+  serves every project of its Store mounted there: one daemon per Store.
+  Each daemon holds at most K Workspaces, read when it starts: the
+  create's `--workspaces` (1 to 256), else its machine's (`machine update
+  <m> --workspaces K`), else 16. The record keeps one `daemons` entry per
+  Store; each daemon's own record and keys are in `sandbox/<name>/daemon/
+  <store>/`, its setup, overlays and log in `daemon/<store>/` of the run
+  folder. A Store is in use (`store move`, `remove`, `disconnect`,
+  `backup restore` refuse `InUse`) while a Sandbox records a daemon of it.
+  A Sandbox recorded by an earlier build (layout 3: one project, one
+  daemon) is never migrated: a call that would run it is `Unsupported`
+  with `fix: layerfs sandbox remove <name>`.
+- **The host environment** `host` is built in: `workspace mount
+  <project> <branch> --host` mounts in it with no `create` (host mode,
+  [below](#workspace-7)). `sandbox create host` and `sandbox remove host`
+  are `InvalidInput`; `list`, `get`, `files`, `log` and `doctor` read it
+  like any Sandbox. Its daemons end themselves once idle, so it holds a
+  Store or its machine only while one runs.
 
 - **State from records.** A Sandbox's `state` is derived from its record
   and its machine's record, with no probe, in this order: `busy` with `op
@@ -884,14 +907,20 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   `message` says why. `list` reads records only and asks no machine or
   daemon; `list` and `get` start no machine (#535 P4).
 - **`get`** starts from the records and, for a Sandbox they say is ready
-  (or `lost`, or `not_answering`), asks its daemon for its Workspaces once,
-  on the route its other calls take. A list is `ready`; a machine that says
-  the Sandbox does not run is `broken` `lost`; a daemon that admits no
-  control connection is `broken` `not_answering`, its `message` carrying
-  the refusal's counts (`(Capacity on daemon_control_slot: 0 pool and 1
-  reserved slots vacant, 3 failures retained)`); a machine or forward that
-  does not answer is `unknown`, with `observed_at` (when its state was last
-  known) and why in `message`. The record is written only when that
+  (or `lost`, or `not_answering`), asks each of its daemons once, on the
+  route its other calls take: for its Workspaces once per project its
+  Workspace records name, and a daemon with no Workspace records here for
+  its capacity model, so every daemon is asked; a host daemon that ended
+  itself idle is not. A read waits at most 2 s for a daemon to admit it,
+  not the 60 s an operation waits. A list is `ready` while one daemon
+  answers, the others' refusals kept in their `daemons` rows; when none
+  answers, the first refusal decides: a machine that says the Sandbox does
+  not run is `broken` `lost`; a daemon that admits no control connection
+  is `broken` `not_answering`, its `message` carrying the refusal's counts
+  (`(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant,
+  3 failures retained)`); a daemon that does not admit the read in the
+  bound, and a machine or forward that does not answer, is `unknown`, with
+  `observed_at` (when its state was last known) and why in `message`. The record is written only when that
   changes its `reason` (which moves the home's `generation`); when it was
   observed is kept in `observed.json` beside the record, which does not.
   Reading never clears an `op`.
@@ -904,47 +933,50 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
   `pending_merge`, `commands` (`[{exec, started_at, program, tag}]`: no
   argument and no environment value is shown) and `id`. The Sandbox's long
-  form adds `sandbox, project, machine, platform, image, backend, route,
-  created_at`, `workspace_capacity` (16, whatever its state) and `network`
-  (a namespaces Sandbox's host end and its commands' address,
-  `lfs<id12> <address>/31`; null for a `process` one).
+  form adds `sandbox`, `stores` (the Stores its daemons serve), `machine,
+  platform, image, backend, route, created_at`, `workspace_capacity` (K:
+  what its next daemon starts with), `daemons` and `network` (a namespaces
+  Sandbox's host end and its commands' address, `lfs<id12> <address>/31`;
+  null for a `process` one). `daemons` is one row per daemon its record
+  names: `store`, its K as recorded when it started (`workspaces`),
+  `started` (false while a mount starts it), how many Workspaces it
+  `mounted` when it answered, `ended` for a host daemon that ended itself
+  idle, and the `message` of one that did not answer.
   ```text
   $ layerfs sandbox get s1
-  {"workspaces":[{"workspace":"s1:w","branch":"dev","running":["exec-9c0f6f0d2a1b4e77"]}]}
+  {"state":"ready","workspaces":[{"workspace":"s1:w","branch":"dev","running":["exec-9c0f6f0d2a1b4e77"]}]}
   ```
 - **`get --with stats`** adds `stats`, null unless the Sandbox is ready:
-  `daemon` (`{pid, started_at}` of the process its record names),
+  `daemon` (`{pid, started_at}` of the environment's process; both null on
+  macOS `macos-host`, whose environment is folders only),
   `usage` (`{cpu_ms, memory_bytes, memory_peak_bytes, memory_file_bytes,
   pid_count, oom_kill_count}` of its cgroup, or null with `usage_reason`:
   `host_process`, `not_supported`, `cgroup_v1`, `no_cgroup`,
-  `not_observed`, `no_controller`), `daemon_capacity` (the daemon's
-  control-capacity model, one more bounded call) and `workspaces`
+  `not_observed`, `no_controller`), `daemon_capacity` (the first
+  daemon's control-capacity model, one more bounded call) and `workspaces`
   (`[{workspace, overlay_bytes, usage, usage_reason}]`; `overlay_bytes` is
   the overlay file's size from its folder entry, null when it could not be
   read).
-- **`list`** answers `items` by name, each with `sandbox`, `project`, the
+- **`list`** answers `items` by name, each with `sandbox`, `stores` (the
+  Stores its daemons serve), the
   Workspaces this home records (`[{workspace, branch}]`) and its state
   when not ready; `workspaces_not_listed` is true for a Sandbox whose
   Workspace records live in its machine. The long form adds `message,
   machine, platform, image, created_at`. A page ends after `limit` rows
   (1 to 1000) or early at 64 KiB, with `next_cursor`, which carries the
-  filters; a cursor of other filters is `InvalidInput`.
-- **`create`** checks the Store's machine, a running `store move` and the
-  name under one home lock, where it claims the name
-  with its `op` (`create`, #536 §7.1); its success records the result and
-  drops the `op` in one write, a refused start removes the record. A name
-  taken anywhere in the home is `Exists`. With no `machine` it runs on its
-  sqlite Store's machine, or on the one machine attached to its PostgreSQL
-  Store (none or several attached: refused, [below](#store-11)); another
-  machine than a sqlite Store's is `Unsupported`. Its short answer is `{"ok":true}`, or with
-  `--mount B` the Workspace's `workspace` (its name is the Branch's,
-  lowercased, each other character `-`) and `path`; `--writeback` mounts
-  it as `workspace mount --writeback` does and without `--mount` is
-  `InvalidInput`. A refused mount keeps
-  the Sandbox and answers the mount's refusal with `next.sandbox` and
-  `fix: layerfs workspace mount <sandbox> <B>`. Progress: with `--image`, the
-  copy's `inspect, lock, export, send, unpack`; then `start` and, with
-  `--mount`, `mount`. A create whose outcome is not known is
+  filters; a cursor of other filters is `InvalidInput`. `--project P`
+  keeps the Sandboxes that run a daemon of `P`'s Store.
+- **`create`** checks the machine and the name under one home lock, where
+  it claims the name with its `op` (`create`, #536 §7.1); its success
+  records the result and drops the `op` in one write, a refused start
+  removes the record. A name taken anywhere in the home is `Exists`; the
+  host machine's name, `docker`, `host` (the built-in host environment), a
+  name ending in `.root` and `--workspaces` outside 1 to 256 are
+  `InvalidInput`. With no `machine` it runs on this host's machine.
+  Nothing starts a stopped machine (`Unavailable`). Its short answer is
+  `{"ok":true}`; the Sandbox runs no daemon until a Workspace is mounted in
+  it. Progress: with `--image`, the copy's `inspect, lock, export, send,
+  unpack`; then `start`. A create whose outcome is not known is
   `Unknown`; its record keeps the `op`, uncertain.
 - On `docker` a Sandbox runs `namespaces` in the docker machine's worker
   container (D-8). Its root is the sealed bundle's `sandbox-image.tar`
@@ -1021,7 +1053,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
 - **`files`**, with no path, answers the Sandbox's roots, each with a
   `role` (long form): one `workspace` per mounted Workspace (`not_read:
   mount`, its handle in `workspace`), `home` (the folder that is `HOME`
-  for its commands), `log` (its daemon's log, read with `sandbox log`)
+  for its commands), `log` (each daemon's log, `daemon/<store>/daemon.log`
+  with its `store`, read with `sandbox log`)
   and, for a Sandbox with a root of its own (every one but a `process` macOS
   Sandbox), `/` with role `root`. With the path of a folder it answers
   `items` (`path`, `type` `file`, `dir`, `symlink` or `other`, `size` and,
@@ -1042,7 +1075,11 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   $ layerfs sandbox files s1 "$HOME_PATH" --depth 2 --limit 2
   {"items":[{"path":"/…/tmp/a.txt","type":"file","size":6},{"path":"/…/tmp/src","type":"dir"}],"next_cursor":"/…/tmp/src"}
   ```
-- **`log`** answers `items` (`[{text, continued?}]`), oldest first: the
+- **`log`** reads one daemon's log, `daemon/<store>/daemon.log` in the
+  run folder: the one `--store` names; without it, the Sandbox's one
+  daemon (several are `InvalidInput`, with a `fix` naming the first;
+  none, the environment's own log, if any). A Store with no daemon there
+  is `NotFound`. It answers `items` (`[{text, continued?}]`), oldest first: the
   last `limit` lines (200 by default, 1 to 1000), or with `cursor` the
   lines before it, at most 64 KiB a call; `next_cursor` continues with
   older lines and is absent at the start of the log. Control characters in
@@ -1054,22 +1091,26 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   calls: the MCP server lists them in its `admin` profile.
 
 
-Run for this manual (macOS `macos-host`, a debug build of `61960e3f5f`, a scratch
-home; ids shortened to 8 characters and `…`):
+Run for this manual (macOS `macos-host`, a debug build of `c0df3f4046`,
+records layout 4, on 2026-11-30 (rerun at `2855e15c4b`, the same answers apart from ids, ports and times); a scratch home shortened to `/tmp/demo`,
+ids to 8 characters and `…`; Store `shop`, Branch `agent` of `shop/api`;
+commands of the run between these are left out):
 
 ```console
-$ layerfs sandbox create shop/api tests --progress
+$ layerfs sandbox create tests --progress
 {"phase":"start","done":0,"total":1}
 {"phase":"start","done":1,"total":1}
 {"ok":true}
-$ layerfs sandbox list
-{"items":[{"sandbox":"tests","project":"shop/api"}]}
+$ layerfs workspace mount shop/api agent --sandbox tests
+{"workspace":"tests:agent","path":"/tmp/demo/home/sandbox/tests/workspaces/agent"}
 $ layerfs sandbox get tests
-{"state":"ready"}
+{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}]}
 $ layerfs sandbox get tests --with stats
-{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"daemon":{"pid":75696,"started_at":"2026-11-18T22:05:16Z"},"usage_reason":"host_process","daemon_capacity":{"admission":{"pool_vacant":7,"pool_running":1,"reserved_vacant":1,"reserved_running":0},"retained":{"limit":64,"ttl_ms":3600000,"count":0,"dropped":0,"recorded":0}},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
+{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"usage_reason":"host_process","daemon_capacity":{"admission":{"pool_vacant":7,"pool_running":1,"reserved_vacant":1,"reserved_running":0},"retained":{"limit":64,"ttl_ms":3600000,"count":0,"dropped":0,"recorded":0}},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
 $ layerfs sandbox log tests --limit 2
-{"items":[{"text":"LAYERFS_DAEMON_LISTEN 127.0.0.1:62804"}]}
+{"items":[{"text":"LAYERFS_DAEMON_LISTEN 127.0.0.1:64603"}]}
+$ layerfs sandbox files tests
+{"items":[{"path":"/tmp/demo/home/sandbox/tests/workspaces/agent","type":"dir","not_read":"mount"},{"path":"/tmp/demo/home/machine/macos-host/run/layerfs-98742cd6-tests/tmp","type":"dir"},{"path":"/tmp/demo/home/machine/macos-host/run/layerfs-98742cd6-tests/daemon/shop/daemon.log","type":"file","size":38}]}
 $ layerfs sandbox doctor tests
 {"ok":true}
 $ layerfs sandbox remove tests
@@ -1083,19 +1124,44 @@ $ layerfs sandbox remove tests --progress
 {"ok":true}
 ```
 
-The host machine's daemon was this build's (`layerfs machine update macos-host --daemon
-target/debug/layerfs-daemon` on the scratch home).
+Two Stores' daemons in one Sandbox, from a second scratch home of the same
+build (Stores `shop` and `docs`, Branch `agent` of `shop/api` and of
+`docs/web`), whose Sandbox was created with `--workspaces 4`:
+
+```console
+$ layerfs sandbox create tests --workspaces 4
+$ layerfs workspace mount shop/api agent --sandbox tests
+{"workspace":"tests:agent","path":"/tmp/demo/home/sandbox/tests/workspaces/agent"}
+$ layerfs workspace mount docs/web agent --sandbox tests --name web
+{"workspace":"tests:web","path":"/tmp/demo/home/sandbox/tests/workspaces/web"}
+$ layerfs sandbox list
+{"items":[{"sandbox":"tests","stores":["shop","docs"],"workspaces":[{"workspace":"tests:agent","branch":"agent"},{"workspace":"tests:web","branch":"agent"}]}]}
+$ layerfs sandbox get tests --detail
+{"state":"ready","workspaces":[…],"op":null,"blocked_by":null,"reason":null,"fix":null,"observed_at":null,"message":null,"sandbox":"tests","stores":["shop","docs"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:06:05Z","workspace_capacity":4,"daemons":[{"store":"shop","workspaces":4,"started":true,"mounted":1,"ended":false,"message":null},{"store":"docs","workspaces":4,"started":true,"mounted":1,"ended":false,"message":null}],"network":null}
+$ layerfs sandbox log tests --limit 1
+{"error":"InvalidInput","message":"Sandbox tests runs a daemon of each of the Stores docs, shop: name one with --store","fix":"layerfs sandbox log tests --store docs"}
+$ layerfs sandbox log tests --store docs --limit 1
+{"items":[{"text":"LAYERFS_DAEMON_LISTEN 127.0.0.1:65443"}]}
+$ layerfs sandbox doctor tests
+{"ok":true}
+```
+
+(The `workspaces` list of `get --detail` is shortened to `[…]`; the
+create's answer was not printed in that run.) The host machine's daemon
+was this build's (`layerfs machine update macos-host --daemon
+target/debug/layerfs-daemon` on each scratch home).
 
 ### `workspace` (7)
 
-A Workspace is `<sandbox>:<name>`, the handle `mount` answers as
-`workspace`; every other `workspace` call takes it. The path form of the
-handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
+A Workspace is `<sandbox>:<name>` (`host:<name>` in host mode), the handle
+`mount` answers as `workspace`; every other `workspace` call takes it. The
+path form of the handle is gone: `<sandbox>:/path` is refused
+`InvalidInput`.
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
 | `list` | — | `sandbox`, `limit` (100), `cursor` | every mounted Workspace, or one Sandbox's (agent profile) |
-| `mount` | `sandbox`, `branch` | `name`, `writeback` | mounts a Branch in a Sandbox |
+| `mount` | `project`, `branch` | `sandbox`, `host`, `path`, `name`, `writeback` | mounts a Branch of a project in a Sandbox, or on this host |
 | `exec` | `workspace`, `command` | `cwd`, `env` (repeat), `stdin`, `stream`, `stdout`, `stderr`, `on_progress` | runs one bash command in a Workspace |
 | `cancel` | `workspace` | `exec` | ends the commands running in a Workspace, or one of them |
 | `commit` | `workspace` | `message` (`-m`), `expected`, `force` | commits a Workspace's changes to its Branch |
@@ -1103,7 +1169,8 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
 | `status` | `workspace` | `path` | a Workspace's uncommitted changes, and whether its Branch moved |
 
 - `list` reads Workspace records and asks no daemon: the home's own for a
-  Sandbox on the host machine or one reached directly, and one `workspace.list`
+  Sandbox on the host machine (the host environment included) or one
+  reached directly, and one `workspace.list`
   request to each other ready machine's worker. A Sandbox whose machine,
   or which itself, is not ready is named in `not_listed` with
   `blocked_by`; one whose worker did not answer with `reason` (`timeout`,
@@ -1111,6 +1178,34 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   `{workspace, branch}` (long: `sandbox`, `project`, `path`, `mounted_at`),
   ordered by Sandbox then name, paged by `limit` (1 to 1000, default 100)
   and `cursor`, which carries `--sandbox`.
+- `mount` takes the project and the Branch, and where to mount: exactly
+  one of `--sandbox S` and `--host` (neither or both is `InvalidInput`).
+  In a Sandbox it starts the daemon of the project's Store there when none
+  runs; that daemon serves every project of its Store mounted in it. The
+  caller reads no Store: the daemon finds the Branch as it binds.
+- **Host mode** (`--host`): the Workspace mounts straight on this host,
+  with no `sandbox create`, in the built-in environment `host` (handles
+  `host:<name>`), whose record `sandbox/host/` the first host mount makes
+  (concurrent first mounts wait for the one create) and nothing removes.
+  Its daemons are this user's processes and its commands run as the
+  caller: on macOS a loopback NFS mount (`--writeback` is `Unsupported`);
+  on Linux FUSE as this user through the setuid `fusermount3`
+  (`--writeback` allowed), the daemon in a session of its own. It is
+  refused `Unsupported` on Windows and as root, before any effect. It
+  mounts at `<home>/sandbox/host/workspaces/<name>`, or at `--path P`,
+  which must be an existing empty directory the caller owns (checked and
+  resolved to its real path before any effect; `--path` without `--host`
+  is `InvalidInput`); the daemon neither makes nor removes it, and `exec`
+  runs there. A host mount always runs in the caller's process; the host
+  machine's `--workspaces` (`machine update <host machine> --workspaces
+  K`) sets its daemons' K. **Idle grace period:** a host daemon with no
+  mounted Workspace for 60 s ends itself and writes
+  `LAYERFS_DAEMON_IDLE_EXIT` to its log; `sandbox get host` then shows it
+  `ended`, it holds its Store and its machine no longer (once its Store
+  is free, `store remove` and the like, the host environment forgets it),
+  and the next host mount from its Store starts another. A host daemon that died without
+  ending itself is lost as in a Sandbox: the next start of its Store clears
+  the mount points its Workspace records name; a `--path` folder stays.
 - `mount` answers `{workspace, path}` (long: `outcome: mounted`, `branch`,
   `commit` the Commit it stands on (on a fresh fork, the Layer it was
   forked at, as `branch get` names it), `base_layer`, `root`, `id` the 64-hex
@@ -1119,7 +1214,7 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   `-`, cut to 63 and `_ . -` trimmed from the ends (`Feature/Login` mounts
   as `feature-login`). A name in use is `Exists`; a Branch whose default is
   empty or reserved, and `main`, are `InvalidInput`; each with a `fix`. A
-  seventeenth Workspace is `Capacity`. `--writeback` (default off) mounts
+  Workspace past its daemon's K (16 by default) is `Capacity`. `--writeback` (default off) mounts
   it with the kernel's writeback cache: a `write()` returns once the
   kernel holds it; `close`, `fsync`, a Commit, `status` and a normal
   unmount write it out first, a discard unmount drops what is not written
@@ -1129,7 +1224,7 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   `unmount --discard`), and a merged Commit that
   changes a file the kernel still references is `Busy`. It is
   `Unsupported` where the daemon serves Workspaces over NFS (macOS
-  `macos-host`) or the kernel does not offer it.
+  `macos-host`, host mode included) or the kernel does not offer it.
 - `exec` answers `{exit_code}` and `stdout`, `stderr` when not empty; long:
   `stdout_file`, `stderr_file`, `cancelled`, `exec`, `stop` (`cgroup` on
   Linux kernels, `group` on macOS `macos-host`), `stdout_bytes`,
@@ -1197,11 +1292,12 @@ handle is gone: `<sandbox>:/path` is refused `InvalidInput`.
   through the machine's worker. On `docker` every call goes through its
   worker (D-8).
 
-Run for this manual (macOS `macos-host`, a debug build of `61960e3f5f`, a scratch
-home; ids shortened to 8 characters and `…`):
+Run for this manual (macOS `macos-host`, a debug build of `c0df3f4046`,
+records layout 4, on 2026-11-30 (rerun at `2855e15c4b`, the same answers apart from ids, ports and times); a scratch home shortened to `/tmp/demo`,
+ids to 8 characters and `…`; Sandbox `tests` created as above):
 
 ```console
-$ layerfs workspace mount tests agent
+$ layerfs workspace mount shop/api agent --sandbox tests
 {"workspace":"tests:agent","path":"/tmp/demo/home/sandbox/tests/workspaces/agent"}
 $ layerfs workspace list
 {"items":[{"workspace":"tests:agent","branch":"agent"}]}
@@ -1212,15 +1308,66 @@ $ layerfs workspace exec tests:agent 'exit 3'
 $ echo $?
 3
 $ layerfs workspace status tests:agent
-{"changes":[{"path":"/out.txt","change":"added"},{"path":"/x.txt","change":"removed"}]}
+{"changes":[{"path":"/out.txt","change":"added"}]}
 $ layerfs workspace commit tests:agent -m "test output"
-{"commit":"12bb5eae…"}
+{"commit":"12decd57…"}
 $ layerfs workspace cancel tests:agent
 {"already_ended":true}
 ```
 
-(`/x.txt` is listed `removed` because `project hide-path` hid it after the
-Branch's head was written; see [limitations](limitations.md#observed-in-the-runs-for-this-manual).)
+Host mode, in the same home (Branches `local` and `there` forked from
+`main`):
+
+```console
+$ layerfs workspace mount shop/api local --host
+{"workspace":"host:local","path":"/tmp/demo/home/sandbox/host/workspaces/local"}
+$ mkdir /tmp/demo/dest
+$ layerfs workspace mount shop/api there --host --path /tmp/demo/dest
+{"workspace":"host:there","path":"/tmp/demo/dest"}
+$ layerfs workspace exec host:local 'echo from-host > host.txt; cat README.md'
+{"exit_code":0,"stdout":"# api\n"}
+$ layerfs workspace status host:local
+{"changes":[{"path":"/host.txt","change":"added"}]}
+$ layerfs workspace commit host:local -m "host output"
+{"commit":"127dd68b…"}
+$ layerfs workspace list
+{"items":[{"workspace":"host:local","branch":"local"},{"workspace":"host:there","branch":"there"}]}
+$ layerfs workspace unmount host:local
+{"ok":true}
+$ layerfs workspace unmount host:there
+{"ok":true}
+$ layerfs store remove shop
+{"error":"InUse","message":"Store shop has running Sandboxes: host; the host environment is never removed: unmount its Workspaces (`layerfs workspace list --sandbox host`) and its daemons end by themselves once idle","sandboxes":["host"]}
+$ layerfs sandbox remove host
+{"error":"InvalidInput","message":"host is the built-in host environment and is never removed: unmount its Workspaces (`layerfs workspace list --sandbox host`), and its daemons end by themselves once idle"}
+$ layerfs sandbox get host --detail
+{"state":"ready","workspaces":[],…,"sandbox":"host","stores":["shop"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:04:57Z","workspace_capacity":16,"daemons":[{"store":"shop","workspaces":16,"started":true,"mounted":null,"ended":true,"message":null}],"network":null}
+$ layerfs store remove shop
+{"ok":true}
+$ layerfs sandbox get host
+{"state":"ready"}
+$ layerfs sandbox list
+{"items":[{"sandbox":"host","stores":[]}]}
+```
+
+The last `sandbox get` ran once its daemon had ended itself idle; for this
+run the idle period was cut to 3 s with the test-only
+`LAYERFS_TEST_HOST_IDLE_MS=3000` (60 s otherwise), and `…` in its answer
+stands for the null fields between. The last three commands are from the
+rerun at `2855e15c4b`, in the same home and at the same point: once its
+Store was removed, the host environment forgot the ended daemon (`stores`
+empty). Refusals of the same build:
+
+```console
+$ layerfs workspace mount shop/api agent
+{"error":"InvalidInput","message":"name where it mounts: --sandbox <sandbox> (from `layerfs sandbox create`), or --host to mount on this host"}
+$ layerfs workspace mount shop/api agent --sandbox tests --host
+{"error":"InvalidInput","message":"name either --sandbox <sandbox> or --host, not both"}
+$ layerfs workspace mount shop/api agent --host --writeback
+{"error":"Unsupported","message":"this host serves its Workspaces over NFS, which has no kernel writeback cache: mount without --writeback"}
+$ layerfs workspace mount shop/api agent --host --path /tmp/demo/full
+{"error":"InvalidInput","message":"--path /tmp/demo/full is not empty: a Workspace mounts at an empty directory"}
+```
 
 ### `machine` (14)
 
@@ -1514,12 +1661,13 @@ attached to the Store and dial with both.
   reach is its own, apart from this computer's; `connect` attaches
   nothing. A machine that reaches the server only
   through this computer's loopback is refused with advice to connect the
-  Store again with an address the machine reaches. `sandbox create` on a
-  machine that is not attached is refused `InvalidInput` with `layerfs
-  store attach <store> --machine <machine>` as its fix; with no
-  `--machine` it uses the one attached machine (none: the same refusal
-  naming `<machine>`; several: `InvalidInput` listing them in
-  `next.machines`).
+  Store again with an address the machine reaches. A `workspace mount`
+  that would start a daemon of the Store in a Sandbox on a machine that is
+  not attached is refused `InvalidInput` with `layerfs store attach <store>
+  --machine <machine>` as its fix (records layout 4: a Sandbox is bound to
+  no Store, so the check is at the mount that starts its daemon; a sqlite
+  Store's daemon runs only on that Store's machine, `Unsupported`
+  elsewhere).
 - **`detach --machine M`** long `ok, outcome: "detached", store, machine`;
   forgets `M`'s reach. Refused `InUse` while a Sandbox of the Store's
   projects is on `M` (counted and named, the removals as `fix`), `NotFound`
@@ -1883,8 +2031,9 @@ every check was made and nothing was found; otherwise `findings` and
   The Full check of `project doctor` (and of `backup doctor`, which sends
   none today) may also send `{ phase: "data", done, total }` events, with
   no `node`, while it reads.
-- A Workspace has no doctor of its own: `sandbox doctor` reads its daemon's
-  list once and gives each Workspace it lists or the home records one node,
+- A Workspace has no doctor of its own: `sandbox doctor` checks each of
+  the Sandbox's daemons (records layout 4; with several, each message
+  names its Store), reads each one's list once and gives each Workspace it lists or the home records one node,
   `<sandbox>:<name>`, with `workspace.mounted` and `workspace.activity`; a
   failed or uncertain one is an error fixed by `layerfs workspace unmount
   <workspace> --discard --force`. A daemon that is not ready leaves its
@@ -2021,8 +2170,8 @@ $ echo $?
 $ layerfs file read nope/p main /a --detail
 {"error":"NotFound","message":"no Store named nope","fix":null,"detail":{"code":"NoSuchStore"}}
 
-$ layerfs workspace mount tests main
-{"error":"InvalidInput","message":"main is the project's published line, not a Branch, and is not mounted: fork a Branch from it and mount that","fix":"layerfs branch fork shop/api work && layerfs workspace mount tests work"}
+$ layerfs workspace mount shop/api main --sandbox tests
+{"error":"InvalidInput","message":"main is the project's published line, not a Branch, and is not mounted: fork a Branch from it and mount that","fix":"layerfs branch fork shop/api work && layerfs workspace mount shop/api work --sandbox tests"}
 
 $ layerfs sandbox remove tests
 {"error":"InUse","message":"Sandbox tests still holds 1 Workspace(s); commit or unmount them first","workspaces":["tests:agent"]}
@@ -2119,8 +2268,13 @@ Shell: `--scope <folder> --scope-project <store>/<project> [--scope-branch
   Sandboxes, `branch remove`, `workspace list`) is refused `out of scope:
   <call>`, such as `out of scope: store.remove`.
 - Every `file` and `branch` call must name the scope's project (`out of
-  scope: project`); a `workspace` call's Sandbox must be recorded for that
-  project (`out of scope: sandbox`).
+  scope: project`). A Sandbox is bound to no project, so a `workspace`
+  call's Workspace must be one of that project, as its record says (`out
+  of scope: workspace`; a malformed or unknown Sandbox is `out of scope:
+  sandbox`). Where a machine's worker keeps the Workspace records, the call
+  carries the scope's project and the worker refuses one of another project
+  there, before any effect. `workspace.mount` names its project itself, in
+  any Sandbox.
 
 - `folder` is a canonical absolute project path. Every path a `file` call
   names must be the folder or beneath it; paths stay absolute.
@@ -2134,7 +2288,8 @@ Shell: `--scope <folder> --scope-project <store>/<project> [--scope-branch
 - `workspace.mount` mounts only the namespace's `main`; `workspace.exec`
   starts the command in the scope's folder.
 - A refusal is `InvalidInput` with `out of scope: path`, `branch`,
-  `history`, `project`, `sandbox` or the call's name, before any effect.
+  `history`, `project`, `sandbox`, `workspace` or the call's name, before
+  any effect.
 - A scope guards calls. It is not filesystem isolation: a command can still
   `cd` anywhere in the mounted tree.
 

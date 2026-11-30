@@ -1,9 +1,9 @@
 //! A Sandbox's runtime: `LAYERFS_SANDBOX=process` on macOS (loopback NFS,
 //! caller identity) or `LAYERFS_SANDBOX=namespaces` on Linux (root FUSE
 //! daemon, nonroot commands; a VM's worker and the docker machine's worker
-//! container, D-8). Linux starts no process Sandbox (#533 O27), and a process
-//! record found there is refused, its fix the records-only `sandbox
-//! remove` (RV3 FAIL 3). The
+//! container, D-8). On Linux the process runtime runs only the built-in host
+//! environment (host mode: a FUSE daemon as this user through `fusermount3`,
+//! the `fuse-user` route); every other Sandbox there runs in namespaces. The
 //! docker backend is retired (D-8): a deployment naming it is refused. All
 //! use the same authenticated daemon control pipeline and the same concrete
 //! `crate::backend::dispatch::Sandbox` handle. A Sandbox also names its
@@ -29,13 +29,6 @@ pub const LOCAL: &str = "local";
 /// `process` backend stores this word, G6): a local daemon serving
 /// loopback NFS on macOS. A runtime's name, not the machine `process`.
 pub const NATIVE: &str = "process";
-/// Why a process Sandbox does not start on Linux: its host-process pairing is
-/// removed (#533 O27), and a Linux host runs local Sandboxes in namespaces.
-/// Refused before any effect; another backend is never chosen in its place.
-#[cfg(target_os = "linux")]
-pub const NATIVE_ON_LINUX: &str =
-    "deploy.sandbox (LAYERFS_SANDBOX) process starts host-process Sandboxes on macOS only; \
-     on Linux set LAYERFS_SANDBOX=namespaces";
 /// A namespace Sandbox record's `runtime` (LAYERFS_SANDBOX=namespaces,
 /// Linux): a local daemon in its own mount, PID and IPC namespaces and cgroup.
 pub const NAMESPACES: &str = "namespaces";
@@ -145,7 +138,7 @@ pub fn platform(named: Option<&str>, deploy: &Deploy) -> Result<String, SdkRefus
 /// A running Sandbox's `runtime`, as its record names it.
 pub fn kind(runtime: &Sandbox) -> &'static str {
     match runtime {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Sandbox::Process(_) => NATIVE,
         #[cfg(target_os = "linux")]
         Sandbox::Namespaces(_) => NAMESPACES,

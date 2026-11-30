@@ -14,7 +14,8 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    CommitControl, MountPhase, ReadyMount, Reply, Request, UnmountControl, WorkspaceToken,
+    CommitControl, ControlCode, MountPhase, ReadyMount, Reply, Request, UnmountControl,
+    WorkspaceToken,
 };
 use std::{
     fs,
@@ -300,19 +301,30 @@ fn workspace_control_over_the_nfs_route() {
 }
 
 /// A daemon that ended without unmounting leaves the companions' scratch
-/// directories behind. Its successor clears them before serving anything, and
-/// touches nothing else under the mount home.
+/// directories in its own directory. Its successor clears them before
+/// serving anything. The mount home may be shared with other daemons (D5):
+/// their mounts and folders there are never forced off or removed.
 #[test]
-fn startup_reclaim_clears_leftover_companion_spill_directories() {
+fn startup_reclaim_clears_only_its_own_spill_and_leaves_the_shared_home() {
     let mounts = temp("reclaim-mounts");
+    let own = temp("reclaim-own");
     let log = temp("reclaim-helpers.log");
-    drop(fs::remove_dir_all(&mounts));
+    let table = temp("reclaim-table");
+    for path in [&mounts, &own] {
+        drop(fs::remove_dir_all(path));
+    }
     drop(fs::remove_file(&log));
-    fs::create_dir_all(mounts.join(".appledouble/7")).unwrap();
-    fs::write(mounts.join(".appledouble/7/stale"), b"stale").unwrap();
+    fs::create_dir_all(own.join("appledouble/7")).unwrap();
+    fs::write(own.join("appledouble/7/stale"), b"stale").unwrap();
+    // Another daemon's live mount point and an empty folder of a mount it
+    // is attaching right now; the old sweep forced the first off and
+    // removed the second.
+    fs::create_dir_all(mounts.join("other")).unwrap();
+    fs::create_dir_all(mounts.join("attaching")).unwrap();
     fs::create_dir_all(mounts.join("kept")).unwrap();
     fs::write(mounts.join("kept/note"), b"keep").unwrap();
-    let export = ExportServing::start(ExportServingConfig::new(
+    fs::write(&table, format!("{}\n", mounts.join("other").display())).unwrap();
+    let mut config = ExportServingConfig::new(
         mounts.clone(),
         UID,
         GID,
@@ -322,15 +334,240 @@ fn startup_reclaim_clears_leftover_companion_spill_directories() {
             force: recording("force", &log, None),
             flush: None,
         },
-    ));
+    );
+    config.mount_table = Some(table.clone());
+    config.spill_root = own.join("appledouble");
+    let export = ExportServing::start(config);
     let lines = export.reclaim();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].starts_with("removed leftovers under "),
         "{lines:?}"
     );
-    assert!(!mounts.join(".appledouble").exists());
+    assert!(!own.join("appledouble").exists());
+    assert!(
+        !log.exists(),
+        "no helper ran: {:?}",
+        fs::read_to_string(&log)
+    );
+    assert!(mounts.join("other").is_dir());
+    assert!(mounts.join("attaching").is_dir());
     assert_eq!(fs::read(mounts.join("kept/note")).unwrap(), b"keep");
-    drop(fs::remove_dir_all(&mounts));
+    for path in [&mounts, &own] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&table));
+}
+
+/// An explicit mount target (host mode `--path`): a non-empty directory, a
+/// file and a symbolic link are refused `Invalid` at `attach:target` before
+/// any effect (no helper runs, the entry stays attachable); an empty
+/// directory is adopted under its canonical path, mounted on and kept at
+/// unmount, and the mount home gains no folder.
+#[test]
+fn an_explicit_target_is_adopted_and_kept() {
+    let source = temp("target-src");
+    let work = temp("target-work");
+    let mounts = temp("target-mounts");
+    let places = temp("target-places");
+    let log = temp("target-helpers.log");
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("README.md"), b"base readme\n").unwrap();
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir_all(places.join("full")).unwrap();
+    fs::write(places.join("full/note"), b"x").unwrap();
+    fs::write(places.join("file"), b"x").unwrap();
+    fs::create_dir_all(places.join("empty")).unwrap();
+    std::os::unix::fs::symlink(places.join("empty"), places.join("link")).unwrap();
+    let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    let mounter = Mounter {
+        mount: recording("mount", &log, None),
+        unmount: recording("unmount", &log, None),
+        force: recording("force", &log, None),
+        flush: Some(recording("flush", &log, None)),
+    };
+    let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
+    config.spill_root = work.join("appledouble");
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let token = bind(&service, 61, rig.branch);
+    let attach_at = |target: &Path| {
+        service.execute_control(&Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+            target: Some(target.display().to_string()),
+        })
+    };
+    for refused in ["full", "file", "link", "missing"] {
+        match attach_at(&places.join(refused)) {
+            Err(Failure::Kernel(kernel)) => {
+                assert_eq!(kernel.code, ControlCode::Invalid, "{refused}");
+                assert_eq!(kernel.phase, "attach:target", "{refused}");
+            }
+            other => panic!("{refused}: {other:?}"),
+        }
+        assert_eq!(phase(&service, token), MountPhase::Unattached, "{refused}");
+    }
+    assert!(!log.exists(), "no helper ran before the refusals");
+    let ready = match attach_at(&places.join("empty")).unwrap().reply {
+        Reply::Ready(ready) => *ready,
+        other => panic!("{other:?}"),
+    };
+    let canonical = fs::canonicalize(places.join("empty")).unwrap();
+    assert_eq!(Path::new(&ready.directory), canonical);
+    assert_eq!(fs::read_dir(&mounts).unwrap().count(), 0);
+    match unmount(&service, token, true).unwrap() {
+        Reply::Unmounted(_) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(canonical.is_dir(), "an adopted target is kept");
+    let helpers = fs::read_to_string(&log).unwrap();
+    assert!(
+        helpers.contains(&format!(
+            "mount {} {}",
+            ready.receipt.mount_id,
+            canonical.display()
+        )),
+        "{helpers}"
+    );
+    assert!(helpers.contains("unmount "), "{helpers}");
+    drop(service);
+    drop(rig);
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+}
+
+/// One explicit mount target is held by one Workspace at a time, from its
+/// check to its detach: a second attach to it (by any spelling) is refused
+/// `Invalid` at `attach:target` before any helper runs, whether it comes
+/// after the first or races it; once the first is unmounted it is free.
+/// (The recording helper mounts nothing, so only the hold can refuse.)
+#[test]
+fn an_explicit_target_is_held_by_one_workspace() {
+    let source = temp("held-src");
+    let work = temp("held-work");
+    let mounts = temp("held-mounts");
+    let places = temp("held-places");
+    let log = temp("held-helpers.log");
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("README.md"), b"base readme\n").unwrap();
+    fs::create_dir_all(&mounts).unwrap();
+    fs::create_dir_all(places.join("one")).unwrap();
+    fs::create_dir_all(places.join("race")).unwrap();
+    let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    let mounter = Mounter {
+        mount: recording("mount", &log, None),
+        unmount: recording("unmount", &log, None),
+        force: recording("force", &log, None),
+        flush: Some(recording("flush", &log, None)),
+    };
+    let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
+    config.spill_root = work.join("appledouble");
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let attach_at = |token: WorkspaceToken, target: &Path| {
+        service.execute_control(&Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+            target: Some(target.display().to_string()),
+        })
+    };
+    let held = |outcome: Result<_, Failure>, what: &str| match outcome {
+        Err(Failure::Kernel(kernel)) => {
+            assert_eq!(
+                (kernel.code, kernel.phase),
+                (ControlCode::Invalid, "attach:target"),
+                "{what}"
+            );
+            assert!(
+                kernel.detail.contains("held by another"),
+                "{what}: {kernel:?}"
+            );
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    // Sequential: the second attach, by the same and by another spelling.
+    let (first, second) = (
+        bind(&service, 81, rig.branch),
+        bind(&service, 82, rig.branch),
+    );
+    assert!(matches!(
+        attach_at(first, &places.join("one")).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    let mounted = fs::read_to_string(&log).unwrap().lines().count();
+    held(attach_at(second, &places.join("one")), "same spelling");
+    held(
+        attach_at(second, &places.join("race/../one")),
+        "another spelling",
+    );
+    assert_eq!(phase(&service, second), MountPhase::Unattached);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), mounted);
+    assert!(matches!(
+        unmount(&service, first, true).unwrap(),
+        Reply::Unmounted(_)
+    ));
+    // Released at the detach: the other Workspace takes it now.
+    assert!(matches!(
+        attach_at(second, &places.join("one")).unwrap().reply,
+        Reply::Ready(_)
+    ));
+    assert!(matches!(
+        unmount(&service, second, true).unwrap(),
+        Reply::Unmounted(_)
+    ));
+    // Concurrent: two attaches race for one target; exactly one holds it.
+    let tokens = [
+        bind(&service, 83, rig.branch),
+        bind(&service, 84, rig.branch),
+    ];
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let racers: Vec<_> = (tokens.iter())
+            .map(|&token| {
+                let (barrier, attach_at, places) = (&barrier, &attach_at, &places);
+                scope.spawn(move || {
+                    barrier.wait();
+                    attach_at(token, &places.join("race"))
+                })
+            })
+            .collect();
+        racers
+            .into_iter()
+            .map(|racer| racer.join().unwrap())
+            .collect()
+    });
+    let won: Vec<_> = (tokens.iter().zip(outcomes))
+        .filter_map(|(&token, outcome)| match outcome {
+            Ok(success) => {
+                assert!(matches!(success.reply, Reply::Ready(_)));
+                Some(token)
+            }
+            refused => {
+                held(refused, "race");
+                None
+            }
+        })
+        .collect();
+    assert_eq!(won.len(), 1, "exactly one attach holds the target");
+    assert!(matches!(
+        unmount(&service, won[0], true).unwrap(),
+        Reply::Unmounted(_)
+    ));
+    drop(service);
+    drop(rig);
+    for path in [&source, &work, &mounts, &places] {
+        drop(fs::remove_dir_all(path));
+    }
     drop(fs::remove_file(&log));
 }

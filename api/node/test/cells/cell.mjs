@@ -91,7 +91,7 @@ const mounted = new Set();
 const exec = (ws, text, label) => step(label, () => lfs.workspace.exec(ws, text));
 const summary = ({ value, ms }) => ({ wallMs: ms, exitCode: value.exit_code, stdout: value.stdout?.slice(0, 2000), stderr: value.stderr?.slice(0, 2000), ...parseTimed(value.stdout) });
 const mount = async (label) => {
-  const result = await step(`${label}.mount`, () => lfs.workspace.mount(sandbox, "lane"));
+  const result = await step(`${label}.mount`, () => lfs.workspace.mount(project, "lane", { sandbox }));
   mounted.add(result.value.workspace);
   return result;
 };
@@ -126,7 +126,7 @@ try {
     await step("store.move", () => lfs.store.move(storeName, machine));
     pushed = true;
   }
-  out.sandbox = (await step("sandbox.create", () => lfs.sandbox.create(project, name, { machine }))).value;
+  out.sandbox = (await step("sandbox.create", () => lfs.sandbox.create(name, { machine }))).value;
   sandbox = name;
   const line = timedLine(command(cell));
   if (CF[cell][1]) {

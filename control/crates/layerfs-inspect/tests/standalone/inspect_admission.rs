@@ -77,8 +77,8 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (me.pid, me.start, format!("{:032x}", me.boot.unwrap())),
-        port: 1,
+        process: Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -86,25 +86,35 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
     write_record(
         &paths::sandbox_record(root, name),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t(name)),
-            ("project", t("shop/api")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
 }
 
-/// Sandbox `s1` of `home` with its run folder made, holding `log` as its
-/// `daemon.log`.
+/// Sandbox `s1` of `home` with its run folder made and in it the folder of
+/// its one daemon, of Store `shop` (records layout 4: `daemon/shop/`, with
+/// its `overlay/`), holding `log` as its `daemon.log`. Answers that
+/// daemon's folder.
 fn running_sandbox(home: &Path, log: &str) -> PathBuf {
     let folder = paths::run_root(home).join("layerfs-0a1b2c3d-s1");
-    std::fs::create_dir_all(folder.join("overlay")).unwrap();
-    std::fs::write(folder.join("daemon.log"), log).unwrap();
+    let daemon = folder.join("daemon").join("shop");
+    std::fs::create_dir_all(daemon.join("overlay")).unwrap();
+    std::fs::write(daemon.join("daemon.log"), log).unwrap();
     sandbox(home, "s1", &folder);
-    folder
+    daemon
+}
+
+/// `(store, namespace)` of a Workspace of the daemon of Store `shop`.
+fn shop(namespaces: &[i64]) -> Vec<(String, i64)> {
+    (namespaces.iter())
+        .map(|namespace| ("shop".to_owned(), *namespace))
+        .collect()
 }
 
 fn texts(answer: &SdkValue) -> Vec<String> {
@@ -171,7 +181,7 @@ fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline()
         "Busy"
     );
     let sizes =
-        layerfs_inspect::overlay_sizes(&home, layerfs_home::names::HOST_MACHINE, "s1", &[1]);
+        layerfs_inspect::overlay_sizes(&home, layerfs_home::names::HOST_MACHINE, "s1", &shop(&[1]));
     assert_eq!(sizes.unwrap_err().code, "Busy");
 
     // each caller is answered at the hard deadline, before its work ends
@@ -295,6 +305,19 @@ fn the_local_route_reads_a_native_sandbox_s_log_from_its_recorded_run_folder() {
         .message
         .starts_with("sandbox.log: the cursor is stale"));
 
+    // a second Store's daemon: the log names its daemon (records layout 4)
+    let other = folder.parent().unwrap().join("ware");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("daemon.log"), "ware's\n").unwrap();
+    let several = layerfs_inspect::sandbox_log(&home, "s1", &Window::default()).unwrap_err();
+    assert_eq!(several.code, "InvalidInput", "{several:?}");
+    assert!(several.message.contains("shop, ware"), "{several:?}");
+    let of = |store| layerfs_inspect::daemon_log(&home, "s1", Some(store), &Window::default());
+    assert_eq!(texts(&of("ware").unwrap()), ["ware's"]);
+    assert_eq!(texts(&of("shop").unwrap()), ["again"]);
+    assert_eq!(code(of("none")), "NoSuchSandbox");
+    assert_eq!(code(of("../shop")), "InvalidInput");
+
     // the host machine has no machine worker, so no machine worker log
     let native = MachineName::parse(layerfs_home::names::HOST_MACHINE).unwrap();
     let none = layerfs_inspect::machine_log(&home, &native, &Window::default()).unwrap_err();
@@ -330,8 +353,8 @@ fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
     write_record(
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
             ("name", t("s1")),
-            ("project", t("shop/api")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ]),
     )
@@ -372,9 +395,9 @@ fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
         // `sandbox` names `<directory>/x`; put the directory itself
         let path = paths::sandbox_record(&home, "s1");
         let record = disk::read_record(&path).unwrap().unwrap();
-        let daemon = record.get("daemon").unwrap().clone();
+        let daemon = record.get("environment").unwrap().clone();
         let daemon = disk::with_field(daemon, "directory", t(&directory.display().to_string()));
-        write_record(&path, &disk::with_field(record, "daemon", daemon)).unwrap();
+        write_record(&path, &disk::with_field(record, "environment", daemon)).unwrap();
         let refused = layerfs_inspect::sandbox_log(&home, "s1", &window).unwrap_err();
         assert_eq!(refused.code, "InvalidInput", "{directory:?}: {refused:?}");
         assert!(refused.message.contains("outside"), "{refused:?}");
@@ -400,7 +423,7 @@ fn overlay_sizes_are_read_by_stat_without_opening_a_file() {
     }
     // a link is not a Workspace's overlay file, whatever it points at
     std::os::unix::fs::symlink(overlay.join("1.sqlite"), overlay.join("4.sqlite")).unwrap();
-    let asked = [1, 2, 3, 4];
+    let asked = shop(&[1, 2, 3, 4]);
     // the answer, as a worker sends it and the home side answers it: null
     // for a Workspace with no overlay file (2) and for the link (4)
     let sizes =
@@ -414,8 +437,10 @@ fn overlay_sizes_are_read_by_stat_without_opening_a_file() {
         layerfs_home::json::print(&sizes),
         format!(
             concat!(
-                r#"{{"overlay_sizes":[{{"namespace":1,"bytes":8192}},{{"namespace":2,"bytes":null}},"#,
-                r#"{{"namespace":3,"bytes":0}},{{"namespace":4,"bytes":null}}],"#,
+                r#"{{"overlay_sizes":[{{"store":"shop","namespace":1,"bytes":8192}},"#,
+                r#"{{"store":"shop","namespace":2,"bytes":null}},"#,
+                r#"{{"store":"shop","namespace":3,"bytes":0}},"#,
+                r#"{{"store":"shop","namespace":4,"bytes":null}}],"#,
                 r#""daemon":{{"pid":{},"started_at":{}}},"usage":null,"usage_reason":"host_process","#,
                 r#""workspace_usage":null,"workspace_usage_reason":"host_process"}}"#
             ),
@@ -429,12 +454,15 @@ fn overlay_sizes_are_read_by_stat_without_opening_a_file() {
     assert_eq!(none.get("overlay_sizes"), Some(&SdkValue::List(Vec::new())));
     assert_eq!(none.get("daemon"), sizes.get("daemon"));
     // the request by its kind is the same read
+    let named = asked.iter().map(|(store, namespace)| {
+        SdkValue::map([
+            ("store", t(store)),
+            ("namespace", SdkValue::Int(*namespace)),
+        ])
+    });
     let request = SdkValue::map([
         ("sandbox", t("s1")),
-        (
-            "namespaces",
-            SdkValue::List(asked.iter().map(|n| SdkValue::Int(*n)).collect()),
-        ),
+        ("workspaces", SdkValue::List(named.collect())),
     ]);
     let answer = layerfs_inspect::ask(
         &home,
@@ -444,13 +472,34 @@ fn overlay_sizes_are_read_by_stat_without_opening_a_file() {
     )
     .unwrap();
     assert_eq!(answer, sizes);
-    // what is not a list of namespaces is refused, and so is a lost Sandbox
-    for namespaces in [
+    // a Store that is not a Store name is never a folder: its size is null
+    let odd = layerfs_inspect::overlay_sizes(
+        &home,
+        layerfs_home::names::HOST_MACHINE,
+        "s1",
+        &[("../shop".to_owned(), 1)],
+    )
+    .unwrap();
+    let Some(SdkValue::List(odd)) = odd.get("overlay_sizes") else {
+        panic!("{odd:?}")
+    };
+    assert_eq!(odd[0].get("bytes"), Some(&SdkValue::Null), "{odd:?}");
+    // what is not a list of `{ store, namespace }` is refused, and so is a
+    // lost Sandbox
+    let one = |store: SdkValue, namespace: SdkValue| {
+        SdkValue::List(vec![SdkValue::map([
+            ("store", store),
+            ("namespace", namespace),
+        ])])
+    };
+    for workspaces in [
         SdkValue::Null,
-        SdkValue::List(vec![t("1")]),
-        SdkValue::List(vec![SdkValue::Int(-1)]),
+        SdkValue::List(vec![SdkValue::Int(1)]),
+        one(t("shop"), t("1")),
+        one(t("shop"), SdkValue::Int(-1)),
+        one(SdkValue::Null, SdkValue::Int(1)),
     ] {
-        let request = SdkValue::map([("sandbox", t("s1")), ("namespaces", namespaces)]);
+        let request = SdkValue::map([("sandbox", t("s1")), ("workspaces", workspaces)]);
         let refused = layerfs_inspect::ask(
             &home,
             layerfs_home::names::HOST_MACHINE,

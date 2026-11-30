@@ -1,6 +1,7 @@
-//! `sandbox.create`'s `installed` step repairs an incomplete SQLite project
-//! record (missing `manifest`/`installed`, no `op`) from the local Store file
-//! before launching the daemon (#749).
+//! The Store open that starts a Store's daemon (`serve::opened`, at the
+//! first mount from that Store; records layout 4) repairs an incomplete
+//! SQLite project record (missing `manifest`/`installed`, no `op`) from the
+//! local Store file before the daemon is launched (#749).
 use layerfs_home::disk::{paths, private_dir};
 use layerfs_home::names::StoreName;
 use layerfs_protocol::sdk::SdkValue;
@@ -14,7 +15,7 @@ use layerfs_store::data::project::record::project::ProjectRecord;
 use layerfs_store::data::project::record::restored;
 
 #[test]
-fn sandbox_create_repairs_an_incomplete_sqlite_project_record() {
+fn the_store_open_repairs_an_incomplete_sqlite_project_record() {
     let home = std::env::temp_dir().join(format!("lfs-installed-repair-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     private_dir(&home).unwrap();
@@ -81,29 +82,20 @@ fn sandbox_create_repairs_an_incomplete_sqlite_project_record() {
         message: Message::Absent,
         started: None,
         reach_hint: None,
+        others: Vec::new(),
     };
-    // the repair happens before launch; a host that can launch a daemon
-    // starts one, which is removed again
-    match serve::create(&host, None, None) {
-        Ok(_) => {
-            serve::close(&host, true, &[], &NoDrain).expect("the started Sandbox is removed");
-        }
-        Err(err) => assert_ne!(
+    // the repair happens in the open, before any launch
+    if let Err(err) = serve::opened(&host) {
+        assert_ne!(
             err.code, "NoSuchProject",
             "must heal manifest instead of failing NoSuchProject: {err:?}"
-        ),
+        );
     }
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     let repaired = ProjectRecord::read(&home, "shop", "api").unwrap().unwrap();
     assert_eq!(repaired.created(), Some(&SdkValue::Int(55)));
     assert!(restored::complete(&repaired));
     discovery::project(Some(&home), Some("shop"), Some("api"))
         .expect("repaired project opens cleanly");
     let _ = std::fs::remove_dir_all(&home);
-}
-
-/// A close here has no mounted Workspace to drain.
-struct NoDrain;
-
-impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
 }

@@ -1,5 +1,7 @@
+mod environments;
 mod family;
 mod get_no_lease;
+mod host_mode;
 mod lost;
 mod machines;
 mod records;

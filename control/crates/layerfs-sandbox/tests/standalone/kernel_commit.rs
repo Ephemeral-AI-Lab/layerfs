@@ -135,6 +135,7 @@ fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
             locator: f.project.manifest.locator.clone(),
             install: None,
         },
+        idle_exit: None,
     };
     let config = f.directory.join("daemon.config");
     fs::write(&config, setup.encode().unwrap()).unwrap();

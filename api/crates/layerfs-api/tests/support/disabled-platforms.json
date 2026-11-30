@@ -43,17 +43,21 @@
       }
     },
     "sandbox/box/record.json": {
+      "layout": 4,
       "name": "box",
-      "project": "shop/api",
       "machine": "legacy",
       "platform": "$platform",
       "id": "retained",
-      "daemon": {
-        "forward": {
-          "machine": "legacy",
-          "address": "$address"
+      "daemons": [
+        {
+          "store": "shop",
+          "state": "started",
+          "forward": {
+            "machine": "legacy",
+            "address": "$address"
+          }
         }
-      }
+      ]
     }
   },
   "cases": [
@@ -80,22 +84,6 @@
     {
       "call": "sandbox.create",
       "args": {
-        "project": "shop/api",
-        "name": "new",
-        "machine": "legacy"
-      }
-    },
-    {
-      "call": "sandbox.create",
-      "args": {
-        "project": "shop/api",
-        "name": "new"
-      }
-    },
-    {
-      "call": "sandbox.create",
-      "args": {
-        "project": "pg/api",
         "name": "new",
         "machine": "legacy"
       }
@@ -103,8 +91,17 @@
     {
       "call": "workspace.mount",
       "args": {
-        "sandbox": "box",
-        "branch": "main"
+        "project": "shop/api",
+        "branch": "main",
+        "sandbox": "box"
+      }
+    },
+    {
+      "call": "workspace.mount",
+      "args": {
+        "project": "pg/api",
+        "branch": "main",
+        "sandbox": "box"
       }
     },
     {

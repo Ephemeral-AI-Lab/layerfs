@@ -18,41 +18,46 @@ pub const KIND: &str = "overlay_sizes";
 /// The most Workspaces one request names.
 const MOST: usize = 1024;
 
-/// The overlay file sizes of the Workspaces with `namespaces` (each
-/// Workspace record's `namespace`) of Sandbox `sandbox` on machine
-/// `machine`, read where its run folder is: `{ overlay_sizes: [{
+/// The overlay file sizes of the Workspaces `workspaces` names (each its
+/// daemon's Store and its namespace) of Sandbox `sandbox` on machine
+/// `machine`, read where its run folder is: `{ overlay_sizes: [{ store,
 /// namespace, bytes }], daemon, usage, usage_reason?, workspace_usage,
-/// workspace_usage_reason? }`, `bytes` null for
-/// a Workspace that has no overlay file there, with what that side sees
-/// of the Sandbox's daemon process (layerfs-project#164;
-/// [`crate::status::run_folder::observed`]). `namespaces` may be empty. Refusals
-/// are an inspect request's: `Busy`, `Unavailable`, `NoSuchSandbox`.
+/// workspace_usage_reason? }`, `bytes` null for a Workspace that has no
+/// overlay file there, with what that side sees of the Sandbox's process
+/// (layerfs-project#164; [`crate::status::run_folder::observed`]).
+/// `workspaces` may be empty. Refusals are an inspect request's: `Busy`,
+/// `Unavailable`, `NoSuchSandbox`.
 pub fn overlay_sizes(
     home: &std::path::Path,
     machine: &str,
     sandbox: &str,
-    namespaces: &[i64],
+    workspaces: &[(String, i64)],
 ) -> Outcome {
+    let named = workspaces.iter().map(|(store, namespace)| {
+        SdkValue::map([
+            ("store", SdkValue::text(store)),
+            ("namespace", SdkValue::Int(*namespace)),
+        ])
+    });
     let request = SdkValue::map([
         ("sandbox", SdkValue::text(sandbox)),
-        (
-            "namespaces",
-            SdkValue::List(namespaces.iter().map(|n| SdkValue::Int(*n)).collect()),
-        ),
+        ("workspaces", SdkValue::List(named.collect())),
     ]);
     super::super::route::inspect::ask(home, machine, KIND, request, |side, request, _| {
         serve(side, request)
     })
 }
 
-/// The request on the side that holds the run folder.
-/// One `overlay_sizes` request on `side`.
+/// One `overlay_sizes` request on `side`, the side that holds the run
+/// folder.
 pub fn serve(side: &Side<'_>, args: &SdkValue) -> Outcome {
-    let namespaces: Vec<i64> = match args.get("namespaces") {
+    let workspaces: Vec<(String, i64)> = match args.get("workspaces") {
         Some(SdkValue::List(items)) if items.len() <= MOST => items
             .iter()
-            .map(|item| match item {
-                SdkValue::Int(namespace) if *namespace >= 0 => Some(*namespace),
+            .map(|item| match (item.get_text("store"), item.get_int("namespace")) {
+                (Some(store), Some(namespace)) if namespace >= 0 => {
+                    Some((store.to_owned(), namespace))
+                }
                 _ => None,
             })
             .collect::<Option<_>>(),
@@ -61,17 +66,19 @@ pub fn serve(side: &Side<'_>, args: &SdkValue) -> Outcome {
     .ok_or_else(|| {
         refused(
             "InvalidInput",
-            format!("overlay_sizes: `namespaces` is a list of at most {MOST} Workspace namespaces"),
+            format!(
+                "overlay_sizes: `workspaces` is a list of at most {MOST} {{ store, namespace }} of Workspaces"
+            ),
         )
     })?;
     let sandbox = args.get_text("sandbox").unwrap_or("");
     // the read: one `lstat` per Workspace, in the run folder the Sandbox's
-    // daemon record on this side names, and that record's process
+    // record on this side names, and its environment's process
     let run = super::super::route::inspect::run_folder(side, sandbox)?;
     let (Side::Home(root) | Side::Worker(root)) = side;
     let directory = layerfs_home::disk::paths::sandbox_dir(root, sandbox);
     Ok(match crate::record::discovery::started(&directory)? {
-        Some(daemon) => crate::status::run_folder::observed(&daemon, &run, &namespaces),
-        None => crate::status::run_folder::sizes(&run, &namespaces),
+        Some(daemon) => crate::status::run_folder::observed(&daemon, &run, &workspaces),
+        None => crate::status::run_folder::sizes(&run, &workspaces),
     })
 }

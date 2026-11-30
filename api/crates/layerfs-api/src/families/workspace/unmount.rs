@@ -1,5 +1,6 @@
 //! `workspace.unmount`: end a Workspace.
 use crate::dispatch::guard::scope::Rule;
+use crate::dispatch::guard::scope::IN_PROJECT;
 use crate::dispatch::table::Kind::{Bool, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form};
@@ -32,6 +33,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         ws: args.get_text("workspace").unwrap_or("").to_owned(),
         discard: args.get("discard").map(|_| args.get_bool("discard")),
         force: args.get("force").map(|_| args.get_bool("force")),
+        scope: args.get_text(IN_PROJECT).map(str::to_owned),
     };
     let (home, events) = context.parts();
     Ok(unmounted(&unmount(home, events, &request)?))

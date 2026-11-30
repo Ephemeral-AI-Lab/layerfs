@@ -17,6 +17,7 @@ pub fn workspace(control: &mut Control) -> InternalWorkspaceApi<'_> {
         control,
         place: MountPlace::default(),
         writeback: false,
+        target: None,
     })
 }
 impl<'a> Deref for InternalWorkspaceApi<'a> {
@@ -44,6 +45,13 @@ impl InternalWorkspaceApi<'_> {
     #[must_use]
     pub fn with_writeback(mut self, writeback: bool) -> Self {
         self.0.writeback = writeback;
+        self
+    }
+    /// Mounts through this channel attach at `target` when given
+    /// ([`WorkspaceApi::at_target`]).
+    #[must_use]
+    pub fn at_target(mut self, target: Option<String>) -> Self {
+        self.0.target = target;
         self
     }
     /// Original logical bind for component proofs; kernel mount still uses both steps.
@@ -78,10 +86,10 @@ pub fn into_connection(control: Control) -> Connection {
     control.into_connection()
 }
 
-/// Transfers provider runtime, original channel and admitted command identity.
+/// Transfers a started daemon, its original channel and admitted command identity.
 #[cfg(unix)]
 pub fn split_provider(
     sandbox: crate::ProviderSandbox,
-) -> (Box<crate::Sandbox>, Control, crate::CommandIdentity) {
+) -> (Box<crate::Daemon>, Control, crate::CommandIdentity) {
     (sandbox.runtime, sandbox.control, sandbox.command_identity)
 }

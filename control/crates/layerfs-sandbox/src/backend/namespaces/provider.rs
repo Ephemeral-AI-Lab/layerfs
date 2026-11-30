@@ -1,7 +1,8 @@
 //! The Linux namespace runtime as a concrete backend: the same local runtime
-//! root and daemon control as the process one, with each Sandbox's daemon in
-//! its own mount, PID and IPC namespaces and its own cgroup, and its commands
-//! entering them as a nonroot identity. The VM that holds this kernel is the
+//! root as the process one, with each Sandbox environment's own mount, PID
+//! and IPC namespaces and its own cgroup, each Store's daemon started inside
+//! them (`instance::daemon`), and its commands entering them as a nonroot
+//! identity. The VM that holds this kernel is the
 //! boundary; the namespaces keep Sandboxes on one Store out of each other.
 use super::{
     instance::{
@@ -53,9 +54,10 @@ impl NamespaceProvider {
         self.local.clone().naming(name)?.paths()
     }
 
-    /// Starts one Sandbox once with exactly `binds` in its private root
-    /// (#535 §6.3): a sqlite Store's [`Bind::store`], or none for a
-    /// PostgreSQL Store. A failed start keeps the acknowledged owner.
+    /// Starts one Sandbox environment once with exactly `binds` in its
+    /// private root (records layout 4: the side root's Stores folder,
+    /// [`Bind::stores`]); no daemon. A failed start keeps the acknowledged
+    /// owner.
     pub fn launch_with_binds(
         &self,
         request: LaunchRequest,
@@ -105,8 +107,19 @@ impl NamespaceProvider {
         })
     }
 
-    /// Reopen starts nothing: it checks the recorded init process, its cgroup,
-    /// that it holds a network namespace of its own, and its listener.
+    /// Starts one Store's daemon once in running environment `env`
+    /// (`request.name` is the Store's). A failed start keeps what it made.
+    pub(crate) fn start_daemon(
+        &self,
+        env: &Sandbox,
+        request: &LaunchRequest,
+    ) -> Result<super::instance::daemon::Daemon, Box<super::instance::daemon::DaemonCreateFailure>>
+    {
+        super::instance::daemon::Daemon::start(env, request)
+    }
+
+    /// Reopen starts nothing: it checks the recorded init process, its cgroup
+    /// and that it holds a network namespace of its own.
     pub fn reopen(
         &self,
         id: ContainerId,
@@ -125,13 +138,7 @@ impl NamespaceProvider {
         // process runs the helper it was started with; a Sandbox without
         // one (an earlier build's) is refused when a command needs it
         let helper = paths.helper.clone();
-        let recorded = super::instance::handle::Recorded {
-            init: super::instance::handle::process(record.local()),
-            port: record.local().port,
-            labels: record.local().labels.clone(),
-            image,
-            network: record.network.clone(),
-        };
+        let recorded = recorded(record, image);
         Sandbox::reopen(paths, cgroup::path(&id), id, helper, recorded)
     }
 
@@ -154,13 +161,7 @@ impl NamespaceProvider {
         // process runs the helper it was started with; a Sandbox without
         // one (an earlier build's) is refused when a command needs it
         let helper = paths.helper.clone();
-        let recorded = super::instance::handle::Recorded {
-            init: super::instance::handle::process(record.local()),
-            port: record.local().port,
-            labels: record.local().labels.clone(),
-            image,
-            network: record.network.clone(),
-        };
+        let recorded = recorded(record, image);
         Ok(Sandbox::stopped(
             paths,
             cgroup::path(&id),
@@ -191,6 +192,27 @@ impl NamespaceProvider {
         })?;
         let lower = crate::HelperSpec::parse(&spec)?.lower;
         rootfs::lookup(record.image(), &rootfs::cache(root), &lower)
+    }
+}
+
+/// The facts a namespaces record carries into a reopen, over `image`.
+fn recorded(
+    record: &crate::NamespaceRecord,
+    image: rootfs::ImageRoot,
+) -> super::instance::handle::Recorded {
+    let init = super::instance::handle::process(record.local());
+    super::instance::handle::Recorded {
+        init,
+        inner: record
+            .inner
+            .map(|(pid, start)| layerfs_os::process::LocalProcess {
+                pid,
+                start,
+                boot: init.boot,
+            }),
+        labels: record.local().labels.clone(),
+        image,
+        network: record.network.clone(),
     }
 }
 

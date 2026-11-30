@@ -63,7 +63,6 @@ fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdo
         &home,
         "sandbox.create",
         &[
-            ("project", t("live/p")),
             ("name", t("s1")),
             ("machine", t(layerfs_api::names::HOST_MACHINE)),
         ],
@@ -72,6 +71,7 @@ fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdo
         &home,
         "workspace.mount",
         &[
+            ("project", t("live/p")),
             ("sandbox", t("s1")),
             ("branch", t("dev")),
             ("name", t("one")),

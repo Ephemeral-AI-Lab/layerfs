@@ -73,9 +73,9 @@ impl Op {
     }
 
     /// What it does with a PostgreSQL Store's URL on the side that runs it.
-    /// A create starts a daemon that dials it (after the reach check), a
-    /// Commit reads its Branch's head and `expected` there and a status its
-    /// head: [`StoreUrl::Dialled`]. A close dials it only to end the mount
+    /// A mount may start a daemon that dials it (after the reach check; a
+    /// create starts none, records layout 4), a Commit reads its Branch's
+    /// head and `expected` there and a status its head: [`StoreUrl::Dialled`]. A close dials it only to end the mount
     /// intents a forced unmount left; where the machine cannot dial it, it
     /// hands them back to its caller, which ends them:
     /// [`StoreUrl::Cleanup`]. Every other operation asks only the
@@ -83,11 +83,11 @@ impl Op {
     /// [`StoreUrl::Unused`].
     pub fn store_url(self) -> StoreUrl {
         match self {
-            Self::SandboxCreate | Self::Commit | Self::Status => StoreUrl::Dialled,
+            Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
             Self::SandboxClose => StoreUrl::Cleanup,
-            Self::ListWorkspaces
+            Self::SandboxCreate
+            | Self::ListWorkspaces
             | Self::Capacity
-            | Self::Mount
             | Self::Exec
             | Self::ExecCancel
             | Self::Unmount => StoreUrl::Unused,
@@ -157,13 +157,19 @@ pub enum Call {
     /// `backend.daemon.connection_failures`: its daemon's control-capacity
     /// read model (#540).
     Capacity,
-    /// `workspace.mount(branch, { name, writeback })`; `writeback` asks
-    /// the daemon for the kernel's writeback cache (a frame carries it only
-    /// when true).
+    /// `workspace.mount(project, branch, { sandbox, name, writeback })`,
+    /// on the project the request names (records layout 4); `writeback`
+    /// asks the daemon for the kernel's writeback cache (a frame carries it
+    /// only when true); `workspaces` is the K a daemon this mount starts
+    /// holds at most (its Sandbox's or its machine's, D9); `target` is a
+    /// host mount's `--path`, an existing empty folder the daemon mounts
+    /// at (host mode).
     Mount {
         branch: Option<String>,
         name: Option<String>,
         writeback: bool,
+        workspaces: Option<u32>,
+        target: Option<String>,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
     /// id; `directory` and the Workspace's id (`workspace`) from a caller
@@ -316,6 +322,10 @@ pub struct Host {
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.
     pub reach_hint: Option<String>,
+    /// The resolved servers of the Sandbox's other daemons' PostgreSQL
+    /// Stores (records layout 4, D3), by Store name, never written: a
+    /// Workspace call runs on its Workspace's Store ([`Host::select`]).
+    pub others: Vec<(String, PgSelection)>,
 }
 
 impl Host {
@@ -327,6 +337,40 @@ impl Host {
     /// Its deployment, when it has one.
     pub fn deploy(&self) -> Option<&Deploy> {
         self.deploy.as_ref()
+    }
+
+    /// The request on Store `store` and its project `project` (records
+    /// layout 4: a Workspace call runs on its Workspace's Store): the
+    /// request itself when it names that Store, else that Store's record
+    /// as this side keeps it, its path, and its server when the caller
+    /// sent it among [`Self::others`]. A Store this side has no record of
+    /// is `NoSuchStore`.
+    pub fn select(&self, store: &str, project: &str) -> Result<Host, SdkRefusal> {
+        let mut host = self.clone();
+        host.project = project.to_owned();
+        if store == self.store {
+            return Ok(host);
+        }
+        let record = StoreRecord::read(&self.home, store)?.ok_or_else(|| {
+            layerfs_home::reply::outcome::refused(
+                "NoSuchStore",
+                format!("no Store named {store} on this side"),
+            )
+        })?;
+        let postgresql = (self.others.iter()).find(|(name, _)| name == store);
+        host.store_path = Some(match record.kind() {
+            Ok(layerfs_protocol::StoreKind::Postgresql) => record
+                .postgresql_key(&self.home, store)
+                .display()
+                .to_string(),
+            _ => layerfs_home::disk::paths::store_file(&self.home, store)
+                .display()
+                .to_string(),
+        });
+        host.store = store.to_owned();
+        host.store_record = Some(record);
+        host.postgresql = postgresql.map(|(_, selection)| selection.clone());
+        Ok(host)
     }
 }
 

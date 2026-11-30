@@ -237,13 +237,22 @@ fn home_records_findings_carry_evidence_and_their_fix() {
     let incoming = paths::store_file(&home, "partial").with_file_name("store.sqlite.incoming");
     std::fs::create_dir_all(incoming.parent().unwrap()).unwrap();
     std::fs::write(&incoming, "x").unwrap();
-    // a Sandbox naming no project, and a machine whose daemon is not there
+    // a Sandbox whose daemon names a Store with no record (records layout
+    // 4), and a machine whose daemon is not there
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
             ("name", t("sb")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb")),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("gone")),
+                    ("state", t("started")),
+                ])]),
+            ),
         ]),
     )
     .unwrap();
@@ -280,7 +289,11 @@ fn home_records_findings_carry_evidence_and_their_fix() {
     assert_eq!(fix(&partial), format!("rm {}", incoming.display()));
     keys(&partial, &["store", "path"]);
 
-    let sandbox = found(&report, "home.records", "names no project");
+    let sandbox = found(
+        &report,
+        "home.records",
+        "names Store gone, which has no record",
+    );
     assert_eq!(fix(&sandbox), "layerfs sandbox remove sb");
     keys(&sandbox, &["sandbox", "reference", "expected"]);
 

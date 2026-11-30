@@ -173,12 +173,15 @@ fn retryable(refusal: &SdkRefusal) -> bool {
 
 impl Dial {
     /// The first connection a process opens to a Sandbox. While the daemon
-    /// refuses admission, waits for one to be released, up to
-    /// [`ADMISSION_WAIT`], instead of failing the caller's operation with a
-    /// bare `UnexpectedEof`. Its final refusal names what the client actually
-    /// observed: no vacant control slot, or a failed connection (#540).
-    pub fn open_waiting(&self) -> Result<Control, SdkRefusal> {
-        self.open_admitted(ADMISSION_WAIT)
+    /// refuses admission, waits for one to be released, up to `wait`,
+    /// instead of failing the caller's operation with a bare
+    /// `UnexpectedEof`: [`ADMISSION_WAIT`] for an operation, a read's short
+    /// bound ([`crate::status::capacity::WAIT`]) for a read, so a daemon that
+    /// refuses every connection answers a reader in that time. Its final
+    /// refusal names what the client actually observed: no vacant control
+    /// slot, or a failed connection (#540).
+    pub fn open_waiting(&self, wait: Duration) -> Result<Control, SdkRefusal> {
+        self.open_admitted(wait)
     }
 
     /// [`Dial::open_within`], with the fence that ends this connection at
@@ -337,6 +340,21 @@ impl Controls {
     /// while a daemon refuses connections (an explicit close) uses a short
     /// wait and reports the exact refusal (#540).
     pub fn lend_within(&self, wait: Duration) -> Result<Lease<'_>, SdkRefusal> {
+        self.lend_admitted(wait, wait)
+    }
+
+    /// A connection for one read: it takes turns on this process's busy
+    /// connections for the ordinary [`LEND_WAIT`], but a pool with no open
+    /// connection (the daemon refused or ended every one) waits at most
+    /// `admit` for the daemon to admit a new one, so a daemon that refuses
+    /// every connection is reported to a reader in that time.
+    pub fn lend_read(&self, admit: Duration) -> Result<Lease<'_>, SdkRefusal> {
+        self.lend_admitted(LEND_WAIT, admit.min(LEND_WAIT))
+    }
+
+    /// [`Controls::lend_within`], waiting at most `admit` for the daemon to
+    /// admit a pool's only connection.
+    fn lend_admitted(&self, wait: Duration, admit: Duration) -> Result<Lease<'_>, SdkRefusal> {
         let started = Instant::now();
         // the pool is counts, a time and a list, each changed in one step, so
         // it is whole after a holder's panic: its guard is taken back
@@ -353,7 +371,7 @@ impl Controls {
                 let only = pool.open == 1;
                 drop(pool);
                 let opened = if only {
-                    self.dial.open_admitted(wait)
+                    self.dial.open_admitted(admit)
                 } else {
                     self.dial.open()
                 };

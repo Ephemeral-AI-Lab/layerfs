@@ -58,13 +58,14 @@ fn recorded(home: &Path, store: &str, row: &SdkValue) -> Result<bool, SdkRefusal
     let Some(record) = SandboxRecord::read(home, sandbox)? else {
         return Ok(false);
     };
-    if record.project() != Some(format!("{store}/{project}").as_str())
-        || record.machine() != machine
-    {
+    if record.daemon_of(store).is_none() || record.machine() != machine {
         return Ok(false);
     }
     let path = paths::workspace_dir(home, sandbox).join(format!("{id}.json"));
-    Ok(WorkspaceRecord::read(&path)?.is_some_and(|workspace| workspace.id() == Some(id)))
+    let qualified = format!("{store}/{project}");
+    Ok(WorkspaceRecord::read(&path)?.is_some_and(|workspace| {
+        workspace.id() == Some(id) && workspace.qualified().as_deref() == Some(qualified.as_str())
+    }))
 }
 
 pub(super) fn report(

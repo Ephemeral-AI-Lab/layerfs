@@ -83,30 +83,33 @@ fn forced_stop(home: &Path) -> SdkValue {
     assert_eq!(record.get_text("state"), Some("stopped"));
     stopped
 }
+/// The record of Sandbox `sandbox`'s daemon of Store `shop` (records
+/// layout 4: `daemon/<store>/record.json` in its folder).
+fn daemon_record(home: &Path, sandbox: &str) -> std::path::PathBuf {
+    paths::sandbox_dir(home, sandbox).join("daemon/shop/record.json")
+}
 fn live_case(home: &Path, name: &str, machine: bool) {
     call(
         home,
         "sandbox.create",
         &[
-            ("project", t("shop/app")),
             ("name", t(name)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],
     );
+    // records layout 4: the mount starts Store shop's daemon in it
     let mounted = call(
         home,
         "workspace.mount",
         &[
-            ("sandbox", t(name)),
+            ("project", t("shop/app")),
             ("branch", t("work")),
+            ("sandbox", t(name)),
             ("name", t("work")),
         ],
     );
     let mount = mounted.get_text("path").unwrap().to_owned();
-    let record = read_record(&paths::sandbox_record(home, name))
-        .unwrap()
-        .unwrap();
-    let daemon = record.get("daemon").unwrap();
+    let daemon = read_record(&daemon_record(home, name)).unwrap().unwrap();
     let process = LocalProcess::observe(daemon.get_int("pid").unwrap() as u32).unwrap();
     let mut helper = Helper(
         Command::new(std::env::current_exe().unwrap())
@@ -198,18 +201,31 @@ fn identity_case(home: &Path) {
         home,
         "sandbox.create",
         &[
-            ("project", t("shop/app")),
             ("name", t("moved")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],
     );
-    let path = paths::sandbox_record(home, "moved");
+    // records layout 4: its Store's daemon starts with its first mount
+    call(
+        home,
+        "workspace.mount",
+        &[
+            ("project", t("shop/app")),
+            ("branch", t("work")),
+            ("sandbox", t("moved")),
+            ("name", t("moved")),
+        ],
+    );
+    let path = daemon_record(home, "moved");
     let original = read_record(&path).unwrap().unwrap();
-    let daemon = original.get("daemon").unwrap().clone();
-    let real = LocalProcess::observe(daemon.get_int("pid").unwrap() as u32).unwrap();
+    let real = LocalProcess::observe(original.get_int("pid").unwrap() as u32).unwrap();
     let mut other = Helper(Command::new("/bin/sleep").arg("30").spawn().unwrap());
-    let moved = home::with_field(daemon, "pid", SdkValue::Int(i64::from(other.0.id())));
-    write_record(&path, &home::with_field(original.clone(), "daemon", moved)).unwrap();
+    let moved = home::with_field(
+        original.clone(),
+        "pid",
+        SdkValue::Int(i64::from(other.0.id())),
+    );
+    write_record(&path, &moved).unwrap();
     let refused = layerfs_api::call(
         Some(crate::root::root_of(home)),
         "machine.stop",

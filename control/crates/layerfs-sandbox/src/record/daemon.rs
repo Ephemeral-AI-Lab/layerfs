@@ -1,13 +1,14 @@
-//! What reopens a started Sandbox: its record's `daemon` (layerfs-project
-//! #108, typed). On the side that runs it (`native`'s home, a machine's
-//! worker) it names the local daemon or init process, its directory, port,
-//! identity, image and labels (`files::save_sandbox`); in a home that
-//! reaches a worker's Sandbox directly (#535 G4) it names the forward of
-//! its daemon's port and what its create answered (`direct::open`). A
-//! record of the retired docker backend has no `runtime` (D-8). As the
-//! Sandbox record does, it keeps unknown, null and mistyped fields as read,
-//! in file order.
-use crate::route::machine::Started;
+//! What reopens a started Sandbox's environment and each of its daemons
+//! (layerfs-project #108, typed; records layout 4). On the side that runs
+//! it (`native`'s home, a machine's worker) the Sandbox record's
+//! `environment` names the environment: its directory, identity, image,
+//! labels and, for a namespaces one, its init stages
+//! (`discovery::save_environment`); each daemon's own record,
+//! `daemon/<store>/record.json` in the Sandbox folder, names that Store's
+//! daemon process, its directory, port and the Workspaces it holds at most
+//! (`discovery::save_daemon`). A record of the retired docker backend has
+//! no `runtime` (D-8). As the Sandbox record does, it keeps unknown, null
+//! and mistyped fields as read, in file order.
 use layerfs_home::record::fields::{self, Fields};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -33,6 +34,9 @@ enum Field {
     Labels(Vec<(String, String)>),
     Forward(Forward),
     Network(String),
+    Store(String),
+    Workspaces(i64),
+    Inner(String),
 }
 
 /// Labels stored as `[{ key, value }]`, each exactly those two texts.
@@ -75,6 +79,9 @@ impl fields::Field for Field {
             "labels" => Self::Labels(labels(value)?),
             "forward" => Self::Forward(Forward::decode(value)?),
             "network" => Self::Network(text()?),
+            "store" => Self::Store(text()?),
+            "workspaces" => Self::Workspaces(int()?),
+            "inner" => Self::Inner(text()?),
             _ => return None,
         })
     }
@@ -96,12 +103,17 @@ impl fields::Field for Field {
             Self::Labels(_) => "labels",
             Self::Forward(_) => "forward",
             Self::Network(_) => "network",
+            Self::Store(_) => "store",
+            Self::Workspaces(_) => "workspaces",
+            Self::Inner(_) => "inner",
         }
     }
 
     fn encode(&self) -> SdkValue {
         match self {
-            Self::Uid(n) | Self::Gid(n) | Self::Pid(n) | Self::Port(n) => SdkValue::Int(*n),
+            Self::Uid(n) | Self::Gid(n) | Self::Pid(n) | Self::Port(n) | Self::Workspaces(n) => {
+                SdkValue::Int(*n)
+            }
             Self::Labels(labels) => SdkValue::List(
                 (labels.iter())
                     .map(|(key, value)| {
@@ -121,12 +133,14 @@ impl fields::Field for Field {
             | Self::Start(text)
             | Self::Boot(text)
             | Self::Image(text)
-            | Self::Network(text) => SdkValue::text(text),
+            | Self::Network(text)
+            | Self::Store(text)
+            | Self::Inner(text) => SdkValue::text(text),
         }
     }
 }
 
-/// A local daemon or init process as its Sandbox's side records it.
+/// A local environment or daemon as its Sandbox's side records it.
 pub struct Local {
     /// The platform the call named (#529).
     pub platform: String,
@@ -142,10 +156,12 @@ pub struct Local {
     pub gid: u32,
     /// Its directory.
     pub directory: String,
-    /// Its process id, start time and boot (32 hex digits).
-    pub process: (u32, u64, String),
-    /// Its listener port.
-    pub port: u16,
+    /// Its process id, start time and boot (32 hex digits): a daemon's,
+    /// or a namespaces environment's outer init stage; none for a process
+    /// (macOS) environment, which is folders only.
+    pub process: Option<(u32, u64, String)>,
+    /// A daemon's listener port; none for an environment.
+    pub port: Option<u16>,
     /// The image it runs (`local` for native).
     pub image: String,
     /// Its labels.
@@ -178,46 +194,46 @@ impl DaemonRecord {
         self.fields.encode()
     }
 
-    /// A local daemon (native) or init (namespaces) process.
+    /// A local environment or daemon.
     pub fn local(local: Local) -> Self {
-        let (pid, start, boot) = local.process;
-        let mut record = Self {
-            fields: Fields::of([
-                Field::Platform(local.platform),
-                Field::Name(local.name),
-                Field::Container(local.container),
-                Field::Runtime(local.runtime.to_owned()),
-                Field::Uid(i64::from(local.uid)),
-                Field::Gid(i64::from(local.gid)),
-                Field::Directory(local.directory),
+        let mut known = vec![
+            Field::Platform(local.platform),
+            Field::Name(local.name),
+            Field::Container(local.container),
+            Field::Runtime(local.runtime.to_owned()),
+            Field::Uid(i64::from(local.uid)),
+            Field::Gid(i64::from(local.gid)),
+            Field::Directory(local.directory),
+        ];
+        if let Some((pid, start, boot)) = local.process {
+            known.extend([
                 Field::Pid(i64::from(pid)),
                 Field::Start(start.to_string()),
                 Field::Boot(boot),
-                Field::Port(i64::from(local.port)),
-                Field::Image(local.image),
-                Field::Labels(local.labels),
-            ]),
-        };
-        if let Some(network) = local.network {
-            record.fields.set(Field::Network(network));
+            ]);
         }
-        record
+        known.extend(local.port.map(|port| Field::Port(i64::from(port))));
+        known.extend([Field::Image(local.image), Field::Labels(local.labels)]);
+        known.extend(local.network.map(Field::Network));
+        Self {
+            fields: Fields::of(known),
+        }
     }
 
-    /// A worker's Sandbox reached through `forward`, with what its create
-    /// answered (`started`): its `name`, `runtime`, `platform` and `image`,
-    /// each null when it gave none.
-    pub fn forwarded(forward: Forward, started: &Started) -> Self {
-        let mut fields = Fields::of([Field::Forward(forward)]);
-        for (name, value) in [
-            ("name", &started.name),
-            ("runtime", &started.runtime),
-            ("platform", &started.platform),
-            ("image", &started.image),
-        ] {
-            fields.put(name, SdkValue::opt_text(value.clone()));
-        }
-        Self { fields }
+    /// The record naming the Store its daemon serves and the Workspaces it
+    /// holds at most (`workspaces`).
+    pub fn of_store(mut self, store: &str, workspaces: u32) -> Self {
+        self.fields.set(Field::Store(store.to_owned()));
+        self.fields.set(Field::Workspaces(i64::from(workspaces)));
+        self
+    }
+
+    /// The record naming a namespaces environment's inner init stage,
+    /// PID 1 of its namespaces, which every daemon start enters (`<pid>:<start
+    /// time>`).
+    pub fn with_inner(mut self, pid: u32, start: u64) -> Self {
+        self.fields.set(Field::Inner(format!("{pid}:{start}")));
+        self
     }
 
     fn text(&self, pick: fn(&Field) -> Option<&String>) -> Option<&str> {
@@ -325,6 +341,34 @@ impl DaemonRecord {
         })
     }
 
+    /// The Store a daemon serves.
+    pub fn store(&self) -> Option<&str> {
+        self.text(|f| match f {
+            Field::Store(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    /// The Workspaces a daemon holds at most, as recorded.
+    pub fn workspaces(&self) -> Option<u32> {
+        self.int(|f| match f {
+            Field::Workspaces(n) => Some(*n),
+            _ => None,
+        })
+        .and_then(|n| u32::try_from(n).ok())
+    }
+
+    /// A namespaces environment's inner init stage: its process id and
+    /// start time.
+    pub fn inner(&self) -> Option<(u32, u64)> {
+        let text = self.text(|f| match f {
+            Field::Inner(text) => Some(text),
+            _ => None,
+        })?;
+        let (pid, start) = text.split_once(':')?;
+        Some((pid.parse().ok()?, start.parse().ok()?))
+    }
+
     /// A namespaces Sandbox's own network, `<host end> <guest
     /// address>/31`, when recorded.
     pub fn network(&self) -> Option<&str> {
@@ -419,10 +463,16 @@ pub struct Forward {
 }
 
 impl Forward {
-    fn decode(value: &SdkValue) -> Option<Self> {
+    /// The forward `value` holds, when it is a map.
+    pub(super) fn decode(value: &SdkValue) -> Option<Self> {
         matches!(value, SdkValue::Map(_)).then(|| Self {
             fields: Fields::decode(value),
         })
+    }
+
+    /// The forward as written.
+    pub(super) fn encode(&self) -> SdkValue {
+        self.fields.encode()
     }
 
     /// A forward to `address` that machine `machine` carries, by process

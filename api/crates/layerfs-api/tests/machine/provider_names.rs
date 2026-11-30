@@ -426,24 +426,19 @@ fn a_sandbox_name_ending_in_root_is_refused() {
     let home = tempdir("root");
     home::open(&home).unwrap();
     for name in ["x.root", "a.b.root"] {
-        let (code, message) = call(
-            &home,
-            "sandbox.create",
-            &[("project", t("shop/api")), ("name", t(name))],
-        )
-        .unwrap_err();
+        let (code, message) = call(&home, "sandbox.create", &[("name", t(name))]).unwrap_err();
         assert_eq!(code, "InvalidInput", "{name}: {message}");
         assert!(message.contains("`.root`"), "{message}");
         assert!(!paths::sandbox_dir(&home, name).exists(), "{name}");
     }
-    // a name that only contains it is an ordinary name: refused for its
-    // project, which this home does not have, not for its name
-    let (code, message) = call(
-        &home,
-        "sandbox.create",
-        &[("project", t("shop/api")), ("name", t("x.rooted"))],
-    )
-    .unwrap_err();
-    assert_ne!(code, "InvalidInput", "{message}");
+    // a name that only contains it is an ordinary name: not refused for
+    // its name (records layout 4: a Sandbox names no project, so it may
+    // start, and is then removed)
+    match call(&home, "sandbox.create", &[("name", t("x.rooted"))]) {
+        Ok(_) => {
+            call(&home, "sandbox.remove", &[("sandbox", t("x.rooted"))]).unwrap();
+        }
+        Err((code, message)) => assert_ne!(code, "InvalidInput", "{message}"),
+    }
     std::fs::remove_dir_all(home).unwrap();
 }

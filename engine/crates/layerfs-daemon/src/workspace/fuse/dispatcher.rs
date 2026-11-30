@@ -9,7 +9,7 @@ use layerfs_protocol::daemon::{
     AbortDisposition, DetachDisposition, ForcedFacts, MountPhase, MountReceipt, MountWork,
     ReadyMount, TeardownCustody, TeardownStage, WorkspaceToken,
 };
-use std::{fmt, path::PathBuf};
+use std::fmt;
 
 /// Process-wide kernel serving registry: each mount has its own receive workers.
 pub struct KernelServing {
@@ -27,11 +27,6 @@ impl KernelServing {
     }
     pub fn config(&self) -> &KernelConfig {
         &self.config
-    }
-    /// The Workspace's mount point: its name's folder (#846), else its
-    /// namespace's, which this daemon never reuses.
-    pub(super) fn directory(&self, token: WorkspaceToken, name: Option<&str>) -> PathBuf {
-        super::super::kernel::mount_directory(&self.config.mounts, token, name)
     }
 }
 impl fmt::Debug for KernelServing {

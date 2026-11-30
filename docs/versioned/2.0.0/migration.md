@@ -118,10 +118,10 @@ short form; `detail: true` asks the long form
 | `branch.diff_branches(from, to, ...)` | `commit.diff(project, ref, { from })` | **Replaced.** A ref is a Branch name first, then a Commit |
 | `branch.merge(a, b, name, message?, units?)` | `branch.merge(project, branch, from, { into, units, expected, message })` | **Changed.** Merges `from` into `branch`, or with `into` into a new Branch (1.1.0's form) |
 | `branch.publish(branch, commit?)` | `branch.publish(project, branch, { at, expected, force })` | **Replaced.** |
-| `sandbox.create({ image })` answering a numbered Sandbox | `sandbox.create(project, name, { machine, image, mount })` | **Changed.** A Sandbox is named, bound to one project and runs on a machine: with no `machine`, on its sqlite Store's machine, else the host machine. [`sandbox`](../../architecture/api/sdk/sandbox.md) |
+| `sandbox.create({ image })` answering a numbered Sandbox | `sandbox.create(name, { machine, image, workspaces })` | **Changed.** A Sandbox is named and is an environment on a machine (this host's with no `machine`), bound to no project: `workspace.mount` starts one daemon per Store in it, each holding at most `workspaces` (K, default the machine's, else 16) Workspaces (records layout 4). [`sandbox`](../../architecture/api/sdk/sandbox.md) |
 | `sandbox.list_workspaces(sandbox, ...)` | `sandbox.get(sandbox)` (its `workspaces`), `workspace.list({ sandbox, limit, cursor })` | **Replaced.** |
 | `sandbox.close(sandbox)` | `sandbox.remove(sandbox, { force })` | **Changed.** `InUse` while a Workspace is mounted, `Busy` while a command runs, unless `force` |
-| `workspace.mount(sandbox, branch)` answering `{ sandbox, path }` | `workspace.mount(sandbox, branch, { name })` answering `{ workspace, path }` | **Changed.** `workspace` is `<sandbox>:<name>`, the name the Branch's unless given; `main` is refused, mount a forked Branch |
+| `workspace.mount(sandbox, branch)` answering `{ sandbox, path }` | `workspace.mount(project, branch, { sandbox, host, path, name, writeback })` answering `{ workspace, path }` | **Changed.** It names the project and where to mount: `sandbox`, or `host: true` for host mode (no Sandbox: the built-in environment `host`, handles `host:<name>`, at `path` if given; its daemon ends itself after 60 s idle). `workspace` is `<sandbox>:<name>`, the name the Branch's unless given; `main` is refused, mount a forked Branch |
 | `workspace.exec(ws, command, message?, { stdout?, stderr? })` | `workspace.exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })` | **Replaced.** See [section 7](#7-progress-and-exec-output) |
 | `workspace.commit(ws, message?, force?)`, `workspace.unmount(ws, discard?)` | `workspace.commit(workspace, { message, expected, force })`, `workspace.unmount(workspace, { discard, force })` | **Replaced.** |
 | `backend.daemon.workspace.status(ws)` | `workspace.status(workspace, { path })` | **Replaced** (O14). |
@@ -188,15 +188,15 @@ Every call of the table, its shell line and what it was:
 | `file.mv` | `layerfs file mv <project> <branch> <from> <to> [--expected C] [-m msg]` | same name |
 | `file.cp` | `layerfs file cp <project> <branch> <from> <to> [--expected C] [-m msg]` | same name |
 | `file.apply` | `layerfs file apply <project> <branch> [--expected C] [-m msg] < changes.json` | same name |
-| `sandbox.create` | `layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B]` | same name |
+| `sandbox.create` | `layerfs sandbox create <name> [--machine M] [--image I] [--workspaces K]` | same name |
 | `sandbox.list` | `layerfs sandbox list [--project P] [--machine M] [--limit 100] [--cursor C]` | same name |
 | `sandbox.get` | `layerfs sandbox get <sandbox> [--with stats]` | same name |
 | `sandbox.remove` | `layerfs sandbox remove <sandbox> [--force]` | `sandbox.close` |
 | `sandbox.files` | `layerfs sandbox files <sandbox> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]` | same name |
-| `sandbox.log` | `layerfs sandbox log <sandbox> [--limit 200] [--cursor C]` | `logs.sandbox` |
+| `sandbox.log` | `layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]` | `logs.sandbox` |
 | `sandbox.doctor` | `layerfs sandbox doctor <sandbox>` | new |
 | `workspace.list` | `layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]` | new |
-| `workspace.mount` | `layerfs workspace mount <sandbox> <branch> [--name N]` | same name |
+| `workspace.mount` | `layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]` | same name |
 | `workspace.exec` | `layerfs workspace exec <workspace> <command> [--cwd D] [--env K=V] [--stdin] [--stream]` | same name |
 | `workspace.cancel` | `layerfs workspace cancel <workspace> [--exec E]` | `workspace.exec_cancel` |
 | `workspace.commit` | `layerfs workspace commit <workspace> [-m msg] [--expected C] [--force]` | same name |
@@ -291,7 +291,7 @@ Every argument the table renamed or dropped, from the frozen rows
 | `sandbox.list` | `--page-pos` | `--cursor` | one paging convention |
 | `sandbox.list` | `--live` | gone | a state comes from records; `sandbox get` asks one Sandbox and `machine stats` counts a machine's running daemons |
 | `sandbox.get` | `<name>` | `<sandbox>` | a thing goes by its own word |
-| `sandbox.get` | `--page-size · --page-pos` | gone | no paging: a Sandbox holds at most 16 Workspaces |
+| `sandbox.get` | `--page-size · --page-pos` | gone | no paging: each of a Sandbox's daemons holds at most K Workspaces (256 at most) |
 | `sandbox.remove` | `<name>` | `<sandbox>` | a thing goes by its own word |
 | `sandbox.files` | `--offset` | `--byte-offset` | a byte window says bytes |
 | `sandbox.files` | `--length` | `--byte-length` | a byte window says bytes |
@@ -380,7 +380,7 @@ tests: [Table: Scopes](../../architecture/api/calls/README.md#folder-scope),
 | Old (#521) | 2.0.0 | Status and reason |
 | --- | --- | --- |
 | `{ folder, branch? }`, the project implicit | `{ project, folder, branch? }`. Every `file` and `branch` call must name `project` (`out of scope: project`) | **Changed.** The scope is bound to one project |
-| `sandbox.create`, `sandbox.close`, `sandbox.list` allowed | refused `InvalidInput`, `out of scope: sandbox.create` and so on; so is `workspace.list`. The other `workspace` calls are allowed only on a Sandbox whose record names the scope's project | **Changed.** A scoped client cannot start a Sandbox |
+| `sandbox.create`, `sandbox.close`, `sandbox.list` allowed | refused `InvalidInput`, `out of scope: sandbox.create` and so on; so is `workspace.list`. The other `workspace` calls are allowed only on a Workspace whose record names the scope's project | **Changed.** A scoped client cannot start a Sandbox |
 | `workspace.exec` with a working directory | the command is prefixed `cd '.<folder>' && ...` | **Changed.** A scope guards call arguments, not processes: the command can still reach anywhere in the mounted tree |
 | `workspace.mount` of the namespace's `main` | the same; mounted as `<ns>.main`, any other Branch is refused | unchanged |
 | `commit.*`, `file.history` | refused `out of scope: history` | unchanged |
@@ -479,15 +479,19 @@ scratch home ([the calls](calls.md#project-8)).
 ## 9. The Workspace flow
 
 A Workspace is a mounted side Branch where ordinary commands run. The route is
-`sandbox.create`, `workspace.mount`, `workspace.exec`, `workspace.commit`,
-`workspace.unmount`, `sandbox.remove`
+`sandbox.create`, `workspace.mount --sandbox`, `workspace.exec`,
+`workspace.commit`, `workspace.unmount`, `sandbox.remove`
 ([workspace family](../../architecture/api/sdk/workspace.md),
-[quickstart section 4](quickstart.md#4-a-sandbox-a-workspace-and-a-commit)).
+[quickstart section 4](quickstart.md#4-a-sandbox-a-workspace-and-a-commit)),
+or with no Sandbox `workspace.mount --host`, `exec`, `commit`, `unmount`
+([quickstart section 5](quickstart.md#5-host-mode-a-workspace-with-no-sandbox)).
 
 | Old | 2.0.0 | Status and reason |
 | --- | --- | --- |
 | a single-project MCP session that unmounted at end of input or on a signal (#521) | nothing commits or unmounts for you | **Removed.** `workspace.unmount` is `Dirty` while changes are uncommitted, unless `discard`; `sandbox.remove` is `InUse` while a Workspace is mounted, unless `force` |
 | `mount` of `main` | refused `InvalidInput`: fork a Branch from it | **Changed** |
+| a Sandbox of one project with one daemon (records layout 3) | a Sandbox is an environment bound to no project; each mount starts or reuses the daemon of its project's Store there, one per Store (records layout 4). `sandbox get --detail` shows each daemon (`daemons`) and the K the next one starts with (`workspace_capacity`); `sandbox log --store S` reads one daemon's log; `sandbox doctor` checks every daemon | **Changed** (no backward compatibility): a layout 3 Sandbox is refused `Unsupported` with `fix: layerfs sandbox remove <name>`; create it again |
+| (new) | host mode: `workspace mount <project> <branch> --host [--path P]` mounts on this host with no Sandbox, in the built-in environment `host`, as this user (macOS loopback NFS, `--writeback` refused; Linux FUSE through the setuid `fusermount3`); its daemon ends itself after 60 s with no mounted Workspace and then holds its Store and machine no longer; `sandbox remove host` and `sandbox create host` are refused | **New.** Refused on Windows and as root |
 | `commit` | one Commit; merges first when the Branch moved since the mount, `force` publishes over a moved head; a conflict writes markers and commits nothing (`Conflict`) | unchanged in meaning |
 | a Sandbox's commands on its machine's network (a server another Sandbox ran was reachable on `127.0.0.1`, two Sandboxes could not use one port) | every namespaces Sandbox's commands have a network of their own: their own `127.0.0.1`, out to anything, siblings, the daemon's and the worker's port at the machine's addresses closed (forwards on the host stay, guarded by their secrets) | **Changed** (2026-11-24, no backward compatibility): reach a machine service at the machine's address, not `127.0.0.1`; a Sandbox started by an earlier build is broken after the upgrade (`layerfs sandbox remove` and create it again); on a Linux host forwarding off, a dropping forward chain or a resolver with no IPv4 server a Sandbox reaches refuses `sandbox.create` `Unavailable` with the fix; IPv6 other than `::1` fails at once. macOS `macos-host` unchanged. [Backends](../../architecture/control/sandboxes/backends.md#every-namespaces-sandboxs-own-network) |
 | the Store profile | WAL with `synchronous=NORMAL`, the only SQLite profile (record label `normal`; a record that says `disposable` reads as `normal` and is never rewritten); Durable is disabled by the owner | **Changed** from 1.1.0's `synchronous=OFF` (owner, 2026-11-17; OFF removed 2026-11-23); no power-loss guarantee is claimed yet |
@@ -536,6 +540,12 @@ run on Linux x64 for the earlier version of this
 page (tree pinned in the
 [interface report](../../general/interface-report-2.0.0.md#pinned-identity))
 and not rerun.
+
+The Sandbox and Workspace rows above (records layout 4, host mode) were
+run again on 2026-11-30 with the debug builds of `c0df3f4046` (rerun at `2855e15c4b`, the same answers apart from ids, ports and times) on macOS
+arm64: the [quickstart](quickstart.md) sections 4 to 7 (shell, Node and
+Python, a Sandbox and the host environment), and the runs in
+[the calls](calls.md#sandbox-7).
 
 **NOT RUN for this version:** the installed artifacts; Linux, Lima, Apple
 Container, Windows; PostgreSQL through Node or Python; Python 3.10 to 3.13

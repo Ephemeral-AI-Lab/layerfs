@@ -18,17 +18,19 @@ use layerfs_store::admin::open::args::OpenArgs;
 use std::path::Path;
 
 /// The Branch a mounted Workspace is bound to: its id, as the process that
-/// mounted it holds it, or its name in the Sandbox's project, as its
-/// Workspace record keeps it.
+/// mounted it holds it, or its project and name, as its Workspace record
+/// keeps them.
+#[derive(Clone)]
 pub enum Branch {
     /// The Branch's id.
     Id(BranchId),
-    /// The Branch's name in the Sandbox's project.
-    Named(String),
+    /// The Branch's project and name in its Store.
+    Named(String, String),
 }
 
 /// One Workspace a forced close ends: its kernel path, and its Workspace
 /// id and Branch when they are known.
+#[derive(Clone)]
 pub struct Bound {
     /// The Workspace's kernel path.
     pub path: String,
@@ -62,8 +64,7 @@ fn end_one(open: Result<&OpenArgs, &str>, workspace: &Bound) -> Result<(), Strin
     let open = open.map_err(str::to_owned)?;
     let branch = match branch {
         Branch::Id(branch) => *branch,
-        Branch::Named(name) => {
-            let project = open.project.as_deref().unwrap_or_default();
+        Branch::Named(project, name) => {
             layerfs_store::data::branch::branch_named(open, project, name)
                 .map_err(|refusal| refusal.message)?
         }
@@ -121,7 +122,10 @@ pub fn end_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkV
         .map(|workspace| not_ended(&workspace.path, why))
         .collect();
     if !bound.is_empty() {
-        let open = store_of(home, record);
+        let open = match record.stores().first() {
+            Some(store) => store_of(home, store),
+            None => Err(format!("Sandbox {} records no daemon", record.name())),
+        };
         more.extend(end(open.as_ref().map_err(String::as_str), &bound));
     }
     match fields.iter_mut().find(|(name, _)| name == "left") {
@@ -143,29 +147,26 @@ fn taken(item: &SdkValue) -> Bound {
     }
 }
 
-/// The Store of Sandbox `record`'s project in home `home`, opened as a
-/// Store call there opens it.
-pub fn store_of(home: &Path, record: &SandboxRecord) -> Result<OpenArgs, String> {
-    let project = record.project().unwrap_or_default();
-    let target =
-        layerfs_store::admin::route::resolve::target(home, project).map_err(|r| r.message)?;
-    let mut open = OpenArgs::of_record(home, &target.store, &target.record)
-        .map_err(|refusal| refusal.message)?;
-    open.project = Some(target.project);
-    Ok(open)
+/// Store `store` in home `home`, opened as a Store call there opens it
+/// (records layout 4: a Sandbox's daemons each serve one Store).
+pub fn store_of(home: &Path, store: &str) -> Result<OpenArgs, String> {
+    let record = layerfs_store::admin::record::store::StoreRecord::read(home, store)
+        .map_err(|r| r.message)?
+        .ok_or_else(|| format!("no Store named {store}"))?;
+    OpenArgs::of_record(home, store, &record).map_err(|refusal| refusal.message)
 }
 
 /// What ends a mount intent a forced remove of Sandbox `record` could not
-/// end: only the Store's own admission, once it can prove the intent's
-/// owner gone (another boot of the kernel that ran it, for a sqlite Store),
-/// and never for an intent the Store marked uncertain.
-pub fn remedy(home: &Path, record: &SandboxRecord) -> String {
-    let target =
-        layerfs_store::admin::route::resolve::target(home, record.project().unwrap_or_default());
-    let (store, kind) = match &target {
-        Ok(target) => (shell_word(&target.store), target.store_ref.kind()),
-        Err(_) => ("<store>".to_owned(), StoreKind::Sqlite),
-    };
+/// end on Store `store`: only the Store's own admission, once it can prove
+/// the intent's owner gone (another boot of the kernel that ran it, for a
+/// sqlite Store), and never for an intent the Store marked uncertain.
+pub fn remedy(home: &Path, record: &SandboxRecord, store: &str) -> String {
+    let kind = layerfs_store::admin::record::store::StoreRecord::read(home, store)
+        .ok()
+        .flatten()
+        .and_then(|record| record.kind().ok())
+        .unwrap_or(StoreKind::Sqlite);
+    let store = shell_word(store);
     let adopts =
         format!("`layerfs store compact {store}` adopts it unless the Store marked it uncertain");
     let machine = record.machine();
@@ -217,7 +218,7 @@ mod tests {
             },
             Bound {
                 path: "/w/named".to_owned(),
-                bound: Some(([3; 32], Branch::Named("main".to_owned()))),
+                bound: Some(([3; 32], Branch::Named("p".to_owned(), "main".to_owned()))),
             },
             Bound {
                 path: "/w/b".to_owned(),
@@ -260,9 +261,13 @@ mod tests {
     #[test]
     fn an_item_whose_ids_do_not_decode_says_so() {
         let home = std::env::temp_dir().join(format!("layerfs-handed-{}", std::process::id()));
+        let daemon = SdkValue::map([("store", SdkValue::text("shop"))]);
         let record = SandboxRecord::from_record(
             "sb",
-            SdkValue::map([("project", SdkValue::text("shop/api"))]),
+            SdkValue::map([
+                ("layout", SdkValue::Int(4)),
+                ("daemons", SdkValue::List(vec![daemon])),
+            ]),
         );
         let SdkValue::List(mut items) = handed(&workspaces()) else {
             panic!("handed is a list");

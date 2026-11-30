@@ -39,7 +39,17 @@ pub fn call(
     {
         machine.not_held()?;
     }
-    let target = resolve::target(&home, record.project().unwrap_or(""))?;
+    // the Store of the Workspace the call names (records layout 4), from
+    // its record in the home's folder
+    let qualified = (call.path())
+        .and_then(|path| {
+            layerfs_sandbox::record::discovery::workspace_at(&record.dir(&home), path)
+                .ok()
+                .flatten()
+        })
+        .and_then(|workspace| workspace.qualified())
+        .unwrap_or_default();
+    let target = resolve::target(&home, &qualified)?;
     let _lease = lease::hold(&home, &target.store)?;
     let host = host(&home, record, &target, message);
     match call {
@@ -47,7 +57,14 @@ pub fn call(
             branch,
             name,
             writeback,
-        } => serve::mount(&host, branch.as_deref(), name.as_deref(), writeback),
+            workspaces,
+            target: at,
+        } => serve::mount(
+            &host,
+            branch.as_deref(),
+            name.as_deref(),
+            (writeback, workspaces, at.as_deref()),
+        ),
         Call::Commit {
             ref path,
             force,
@@ -70,7 +87,7 @@ pub fn call(
                     },
                     &mut |text| {
                         let get = CommitGet {
-                            project: record.project().unwrap_or("").to_owned(),
+                            project: target.project.clone(),
                             commit: text.to_owned(),
                             branch: None,
                         };

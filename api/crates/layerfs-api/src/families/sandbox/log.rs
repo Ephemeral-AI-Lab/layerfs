@@ -5,7 +5,7 @@ use crate::dispatch::table::Kind::{Int, Name, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Paging, Part};
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_inspect::{sandbox_log, Window};
+use layerfs_inspect::{daemon_log, Window};
 use layerfs_protocol::sdk::SdkValue;
 
 /// One line, or a piece of a line longer than a read.
@@ -19,7 +19,11 @@ pub(crate) const CALL: Call = call(
     "sandbox",
     "log",
     &[a("sandbox", Name)],
-    &[opt("limit", Int), opt("cursor", Text).redact()],
+    &[
+        opt("store", Name),
+        opt("limit", Int),
+        opt("cursor", Text).redact(),
+    ],
     "a Sandbox's daemon log: its last lines, or the lines before a cursor",
     run,
 )
@@ -27,7 +31,8 @@ pub(crate) const CALL: Call = call(
 .form(&FORM)
 .paged(Paging::Cursor);
 
-/// Runs `sandbox.log`: the last `limit` lines (200 by default), oldest
+/// Runs `sandbox.log`: of the daemon of Store `store` (records layout 4;
+/// none: the Sandbox's one daemon), the last `limit` lines (200 by default), oldest
 /// first, or with `cursor` the lines before it, at most 64 KiB a call;
 /// `next_cursor` continues with the lines before these, and is null at the
 /// start of the log. It is read where the Sandbox's run folder is, with no
@@ -39,7 +44,8 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         before: args.get_text("cursor").map(str::to_owned),
         limit: args.get_int("limit"),
     };
-    Ok(page(&sandbox_log(&context.home, sandbox, &window)?))
+    let store = args.get_text("store");
+    Ok(page(&daemon_log(&context.home, sandbox, store, &window)?))
 }
 
 /// A log read (`{ lines, before }`) as [`FORM`] names it, `machine.log`'s

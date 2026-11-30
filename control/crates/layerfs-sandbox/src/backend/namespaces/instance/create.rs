@@ -1,6 +1,10 @@
-//! One namespace Sandbox start: its private directory (setup, executable,
-//! overlay, mounts), its cgroup, the machine's firewall table and one spawn
-//! of the init stage, then the wait for its daemon's listener. Before any
+//! One namespace Sandbox environment start (records layout 4): its private
+//! directory (the daemon program each of its daemons runs, its helper, its
+//! root's writable layer), its cgroup, the machine's firewall table and one
+//! spawn of the init stage, then the wait for the init stage's `ready` file:
+//! the root is built, the commands' view made, and the inner stage (PID 1
+//! of its namespaces, which each daemon start enters) named in it. It starts
+//! no daemon: one per Store starts later (`instance::daemon`). Before any
 //! effect it checks what the Sandbox's own network needs of the machine
 //! (forwarding on, no forward chain that drops it, a free pool, a resolver
 //! the Sandbox reaches). Nothing is retried, and a failure returns what it
@@ -15,7 +19,6 @@ use super::{
     paths::Paths,
 };
 use crate::network::{self, pool::Ipv4Net, resolver::Resolver};
-use crate::spawn::listener;
 use crate::spawn::{search_path::search_path, Local, LocalPhase};
 use crate::{Bind, CommandIdentity, Image, RuntimeError};
 use crate::{HelperSpec, SpecNetwork, SANDBOX_DAEMON};
@@ -64,6 +67,11 @@ struct NetworkPlan {
 const RESOLVER_FILE: &str = "resolv.conf";
 /// The file the init stage writes the Sandbox's network to.
 const NETWORK_FILE: &str = "network";
+/// The file the init stage writes once the Sandbox is ready: the host
+/// process id of its inner stage.
+pub(crate) const READY_FILE: &str = "ready";
+/// Pause between two looks for the ready file.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// A failed start. `sandbox` holds what it made (its directory, cgroup and,
 /// once spawned, its init stage) for the caller to end and delete once.
@@ -154,13 +162,13 @@ pub(crate) fn create(
         .child
         .get_mut()
         .unwrap_or_else(|error| error.into_inner()) = Some(child);
-    match listener::await_listener(&paths.local.log, request.startup_timeout, &|| {
+    match ready(&paths.local.directory, request.startup_timeout, &|| {
         sandbox.reap();
         sandbox.init.is_some_and(LocalProcess::alive)
     }) {
-        Ok(port) => {
-            sandbox.port = port;
-            // written by the init stage before the daemon started
+        Ok(inner) => {
+            sandbox.inner = Some(inner);
+            // written by the init stage before it said it was ready
             let line = fs::read_to_string(paths.local.directory.join(NETWORK_FILE));
             match line.map(|line| line.trim().to_owned()) {
                 Ok(line) if !line.is_empty() => sandbox.network = Some(line),
@@ -178,6 +186,39 @@ pub(crate) fn create(
             let cause = unavailable(&paths.local.log).map_or(cause, RuntimeError::Unavailable);
             Err(fail(LocalPhase::Listener, Some(sandbox), cause))
         }
+    }
+}
+
+/// Waits until the init stage wrote `ready` in Sandbox folder `directory`
+/// (its inner stage's host process id), the init stage is no longer alive
+/// (as `alive` reports), or `wait` ends: the inner stage, observed.
+fn ready(
+    directory: &Path,
+    wait: std::time::Duration,
+    alive: &dyn Fn() -> bool,
+) -> Result<LocalProcess, RuntimeError> {
+    let deadline = std::time::Instant::now() + wait;
+    let file = directory.join(READY_FILE);
+    loop {
+        match fs::read_to_string(&file) {
+            Ok(text) if text.ends_with('\n') => {
+                let pid = (text.trim().parse::<u32>())
+                    .map_err(|_| RuntimeError::Protocol("the Sandbox's ready file"))?;
+                return Ok(LocalProcess::observe(pid)?);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if !alive() {
+            return Err(RuntimeError::Protocol(
+                "the Sandbox's init stage exited before it was ready",
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        std::thread::sleep(PAUSE);
     }
 }
 
@@ -225,13 +266,8 @@ fn start_request(
     if !helper.is_absolute() || !helper_metadata.is_file() || helper_metadata.len() == 0 {
         return Err(RuntimeError::Protocol("namespaces helper executable"));
     }
-    if request.daemon_config.is_empty()
-        || request.daemon_config.len() > 8192
-        || request.startup_timeout.is_zero()
-    {
-        return Err(RuntimeError::Protocol(
-            "namespaces daemon setup/startup wait",
-        ));
+    if request.startup_timeout.is_zero() {
+        return Err(RuntimeError::Protocol("namespaces startup wait"));
     }
     check_environment(&options.environment)?;
     for bind in &options.binds {
@@ -286,8 +322,8 @@ fn check_environment(environment: &[(String, String)]) -> Result<(), RuntimeErro
     Ok(())
 }
 
-/// A bind's host directory (a sqlite Store's, bound into every Sandbox of
-/// it) must not hold the runtime root, which would expose every Sandbox's
+/// A bind's host directory (the side root's Stores folder, bound into every
+/// Sandbox) must not hold the runtime root, which would expose every Sandbox's
 /// directory to all of them, and must be a real directory that is not the
 /// filesystem root. Its guest path must not be `/` or hold
 /// [`SANDBOX_DAEMON`], where the private root binds the Sandbox's own
@@ -340,12 +376,17 @@ fn prepare(
             .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
             .open(path)
     };
-    for file in [&paths.local.config, &paths.local.overlay] {
-        let parent = file
+    fs::DirBuilder::new().mode(0o700).create(
+        paths
+            .local
+            .config
             .parent()
-            .ok_or(RuntimeError::Protocol("namespaces path"))?;
-        fs::DirBuilder::new().mode(0o700).create(parent)?;
-    }
+            .ok_or(RuntimeError::Protocol("namespaces path"))?,
+    )?;
+    // each daemon's own folder, `daemon/<store>` (`instance::daemon`)
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(paths.local.directory.join("daemon"))?;
     // no `workspaces` here: the daemon mounts at `/layerfs/workspaces` in
     // the Sandbox's own root (#846)
     fs::DirBuilder::new()
@@ -361,7 +402,6 @@ fn prepare(
     for directory in [layer, &paths.upper, &paths.work] {
         fs::DirBuilder::new().mode(0o700).create(directory)?;
     }
-    private(&paths.local.config)?.write_all(&request.daemon_config)?;
     fs::copy(&request.daemon_executable, &paths.bin)?;
     fs::set_permissions(&paths.bin, Permissions::from_mode(0o755))?;
     fs::copy(helper, &paths.helper)?;
@@ -393,7 +433,6 @@ fn prepare(
         root: paths.root.clone(),
         sandbox: paths.local.directory.clone(),
         daemon: inside(&paths.bin)?,
-        config: inside(&paths.local.config)?,
         // the leaf, so the Sandbox's own group never holds a process
         cgroup: cgroup::leaf(&cgroup::path(id)),
         lower: image.directory().to_owned(),

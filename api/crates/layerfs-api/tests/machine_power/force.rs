@@ -235,10 +235,18 @@ fn native_force_stop_refused_before_any_signal_leaves_no_uncertain_op() {
         ("c-new", None, false),
     ];
     for (name, id, stopped) in sandboxes {
+        // records layout 4: an environment with a daemon of Store `shop`
         let mut fields = vec![
             ("name", t(name)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("project", t("shop/app")),
+            ("layout", SdkValue::Int(4)),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("shop")),
+                    ("state", t("started")),
+                ])]),
+            ),
         ];
         if let Some(id) = id {
             fields.push(("id", t(id)));

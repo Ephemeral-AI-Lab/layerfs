@@ -85,21 +85,19 @@ fn pg_record(home: &Path, attached: &[&str]) {
     .unwrap();
 }
 
-/// Sandbox `s1` of project `pg/app`, started on machine `machine`, as its
-/// record keeps it (nothing runs).
-fn sandbox_on(home: &Path, machine: &str) {
+/// Sandbox `name` on machine `machine` as records layout 4 keeps it: an
+/// environment running no daemon (nothing runs).
+fn environment_on(home: &Path, name: &str, machine: &str) {
     home::write_record(
-        &paths::sandbox_record(home, "s1"),
+        &paths::sandbox_record(home, name),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
-            ("name", t("s1")),
-            ("project", t("pg/app")),
+            ("layout", SdkValue::Int(4)),
+            ("name", t(name)),
             ("machine", t(machine)),
             ("created", SdkValue::Int(1)),
-            ("id", t("s1")),
-            ("platform", t("lima")),
-            ("runtime", t("namespaces")),
-            ("backend", t("namespaces")),
+            ("id", t(name)),
+            ("daemons", SdkValue::List(Vec::new())),
         ]),
     )
     .unwrap();
@@ -132,7 +130,11 @@ fn work(home: &Path, project: &str, sandbox: &str, branch: &str, file: &str) {
     let mounted = ok(
         home,
         "workspace.mount",
-        &[("sandbox", t(sandbox)), ("branch", t(branch))],
+        &[
+            ("project", t(project)),
+            ("branch", t(branch)),
+            ("sandbox", t(sandbox)),
+        ],
     );
     let ws = mounted.get_text("workspace").unwrap().to_owned();
     let ran = ok(
@@ -168,238 +170,11 @@ fn work(home: &Path, project: &str, sandbox: &str, branch: &str, file: &str) {
     assert_eq!(read.get_text("text"), Some(format!("{file}\n").as_str()));
 }
 
-#[test]
-fn a_sandbox_runs_where_its_store_can_be_reached() {
-    let home = tempdir("refusals");
-    home::open(&home).unwrap();
-    ok(&home, "machine.list", &[]);
-    // a PostgreSQL Store and a sqlite Store on native, written as records:
-    // the refusals come before any connection
-    pg_record(&home, &[]);
-    home::write_record(
-        &paths::store_record(&home, "shop"),
-        &SdkValue::map([("name", t("shop")), ("kind", t("sqlite"))]),
-    )
-    .unwrap();
-    for store in ["pg", "shop"] {
-        home::write_record(
-            &paths::project_record(&home, store, "app"),
-            &SdkValue::map([("name", t("app"))]),
-        )
-        .unwrap();
-    }
-    home::write_record(
-        &paths::machine_record(&home, "dev"),
-        &SdkValue::map([
-            ("name", t("dev")),
-            ("platform", t("lima")),
-            ("vm_name", t("layerfs-test-dev")),
-        ]),
-    )
-    .unwrap();
-    home::write_record(
-        &paths::machine_record(&home, "box"),
-        &SdkValue::map([
-            ("name", t("box")),
-            ("platform", t("ssh")),
-            ("ssh", SdkValue::map([("host", t("box.invalid"))])),
-        ]),
-    )
-    .unwrap();
-    let create = |machine: &str| {
-        call(
-            &home,
-            "sandbox.create",
-            &[
-                ("project", t("pg/app")),
-                ("name", t("t")),
-                ("machine", t(machine)),
-            ],
-        )
-        .unwrap_err()
-    };
-    // lima runs PostgreSQL Sandboxes on macOS (G7 live receipt): its
-    // stopped machine is refused naming its start; elsewhere the support
-    // table's reason, word for word (#535 §7.3)
-    let (code, message) = create("dev");
-    match layerfs_machine::platform::sandbox_allowed(
-        layerfs_machine::platform::Platform::Lima,
-        layerfs_machine::platform::HostOs::current(),
-        layerfs_protocol::StoreKind::Postgresql,
-    ) {
-        Ok(()) => {
-            // a machine not attached to the Store is refused first, with
-            // the attach as its fix
-            assert_eq!(code, "InvalidInput", "{message}");
-            assert_eq!(
-                message, "machine dev is not attached to PostgreSQL Store pg",
-                "{message}"
-            );
-            let args = SdkValue::map([
-                ("project", t("pg/app")),
-                ("name", t("t")),
-                ("machine", t("dev")),
-            ]);
-            let refusal = layerfs_api::call(
-                Some(crate::root::root_of(&home)),
-                "sandbox.create",
-                args,
-                &mut |_| {},
-            )
-            .unwrap_err();
-            assert_eq!(
-                refusal.detail.get_text("fix"),
-                Some("layerfs store attach pg --machine dev")
-            );
-            pg_record(&home, &["dev"]);
-            let (code, message) = create("dev");
-            // a loopback URL is refused before the machine is asked: lima
-            // does not share this host's loopback, and nothing rewrites it
-            assert_eq!(code, "Unsupported", "{message}");
-            assert!(message.contains("host.lima.internal"), "{message}");
-            assert!(
-                message.contains("`layerfs store connect pg <url>`"),
-                "{message}"
-            );
-            // a Sandbox already on the machine is still read and removed:
-            // the calls that never dial the Store's URL are not refused for
-            // it, and reach the machine (here stopped) instead
-            sandbox_on(&home, "dev");
-            ok(&home, "sandbox.get", &[("sandbox", t("s1"))]);
-            let (code, message) =
-                call(&home, "sandbox.remove", &[("sandbox", t("s1"))]).unwrap_err();
-            assert!(!message.contains("loopback"), "{code}: {message}");
-            assert!(message.contains("layerfs machine start dev"), "{message}");
-            std::fs::remove_dir_all(paths::sandbox_dir(&home, "s1")).unwrap();
-            // any other host: the stopped machine is refused naming its start
-            let record = paths::store_record(&home, "pg");
-            let mut fields = home::read_record(&record).unwrap().unwrap();
-            if let SdkValue::Map(entries) = &mut fields {
-                for (name, value) in entries.iter_mut() {
-                    if name == "url" {
-                        *value = t("postgres://db.invalid:1/db");
-                    }
-                }
-            }
-            home::write_record(&record, &fields).unwrap();
-            let (code, message) = create("dev");
-            assert_eq!(code, "Unavailable", "{message}");
-            assert!(message.contains("layerfs machine start dev"), "{message}");
-            pg_record(&home, &[]);
-        }
-        Err(reason) => {
-            assert_eq!(code, "Unsupported", "{message}");
-            assert!(message.ends_with(reason), "{message}");
-        }
-    }
-    // an ssh machine left by an older home: its platform was removed in
-    // 2.0, refused before any reach or startup
-    let (code, message) = create("box");
-    assert_eq!(code, "Unsupported", "{message}");
-    assert!(
-        message == layerfs_machine::table::removed::SSH_REMOVED,
-        "{message}"
-    );
-    let (code, message) = call(
-        &home,
-        "sandbox.create",
-        &[
-            ("project", t("shop/app")),
-            ("name", t("t")),
-            ("machine", t("docker")),
-        ],
-    )
-    .unwrap_err();
-    assert_eq!(code, "Unsupported", "{message}");
-    let host = layerfs_home::names::HOST_MACHINE;
-    assert!(
-        message.contains(&format!("is on machine {host}")),
-        "{message}"
-    );
-    // nothing was claimed
-    assert_eq!(
-        ok(&home, "sandbox.list", &[]).get("items"),
-        Some(&SdkValue::List(Vec::new()))
-    );
-    std::fs::remove_dir_all(&home).unwrap();
-}
-
-/// A close runs without a PostgreSQL Store URL its machine cannot dial (a
-/// loopback lima does not share), so a Sandbox can always be removed; any
-/// other reason the URL cannot be made refuses the remove, forced or not,
-/// with that reason's own words and fix: the Store's password is not saved
-/// in this home, or its record names no user. Nothing is removed then.
-#[test]
-fn a_forced_remove_says_why_its_store_s_url_cannot_be_made() {
-    let home = tempdir("lost-login");
-    home::open(&home).unwrap();
-    ok(&home, "machine.list", &[]);
-    home::write_record(
-        &paths::project_record(&home, "pg", "app"),
-        &SdkValue::map([("name", t("app"))]),
-    )
-    .unwrap();
-    home::write_record(
-        &paths::machine_record(&home, "dev"),
-        &SdkValue::map([
-            ("name", t("dev")),
-            ("platform", t("lima")),
-            ("vm_name", t("layerfs-test-dev")),
-        ]),
-    )
-    .unwrap();
-    sandbox_on(&home, "dev");
-    let store = |field: (&str, &str)| {
-        let fields = vec![
-            ("name".to_owned(), t("pg")),
-            ("kind".to_owned(), t("postgresql")),
-            ("url".to_owned(), t("postgres://127.0.0.1:1/db")),
-            (field.0.to_owned(), t(field.1)),
-        ];
-        home::write_record(&paths::store_record(&home, "pg"), &SdkValue::Map(fields)).unwrap();
-    };
-    let remove = || {
-        let args = SdkValue::map([("sandbox", t("s1")), ("force", SdkValue::Bool(true))]);
-        layerfs_api::call(
-            Some(crate::root::root_of(&home)),
-            "sandbox.remove",
-            args,
-            &mut |_| {},
-        )
-        .unwrap_err()
-    };
-    // the Store's password is not saved: the fix connects it with one
-    store(("user", "u"));
-    let refusal = remove();
-    assert_eq!(refusal.code, "InvalidInput", "{}", refusal.message);
-    assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs store connect pg <url> --password-stdin"),
-        "{}",
-        refusal.message
-    );
-    // a record naming no user
-    store(("schema", "layerfs"));
-    let refusal = remove();
-    assert_eq!(refusal.code, "InvalidInput", "{}", refusal.message);
-    assert!(refusal.message.contains("user"), "{}", refusal.message);
-    assert!(paths::sandbox_record(&home, "s1").exists());
-    // with its login saved, the loopback URL lima does not share refuses
-    // nothing: the remove reaches the machine (here stopped)
-    pg_record(&home, &["dev"]);
-    let refusal = remove();
-    assert!(!refusal.message.contains("loopback"), "{}", refusal.message);
-    assert!(
-        refusal.message.contains("layerfs machine start dev"),
-        "{}",
-        refusal.message
-    );
-    std::fs::remove_dir_all(&home).unwrap();
-}
-
-/// Every refusal `sandbox.create` gives for a platform and Store kind is
-/// the support table's reason (#535 §7.3, D10): one machine record per
-/// platform, a sqlite Store on each and one PostgreSQL Store, all records.
+/// Every refusal a mount gives for a platform and Store kind is the
+/// support table's reason (#535 §7.3, D10; records layout 4: the mount
+/// that would start the Store's daemon in the Sandbox checks it): one
+/// machine record per platform with a Sandbox on it, a sqlite Store on
+/// each and one PostgreSQL Store, all records.
 #[test]
 fn every_platform_refusal_is_the_support_table_s() {
     use layerfs_machine::platform::{sandbox_allowed, HostOs, Platform, StoreKind};
@@ -447,13 +222,15 @@ fn every_platform_refusal_is_the_support_table_s() {
             let Err(reason) = sandbox_allowed(platform, HostOs::current(), kind) else {
                 continue;
             };
+            let sandbox = format!("t-{}", platform.name());
+            environment_on(&home, &sandbox, &machine);
             let (code, message) = call(
                 &home,
-                "sandbox.create",
+                "workspace.mount",
                 &[
                     ("project", t(&project)),
-                    ("name", t("t")),
-                    ("machine", t(&machine)),
+                    ("branch", t("dev")),
+                    ("sandbox", t(&sandbox)),
                 ],
             )
             .unwrap_err();
@@ -527,12 +304,13 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
         &home,
         "sandbox.create",
         &[
-            ("project", t("pg/app")),
             ("name", t("n")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ],
     );
-    // the create proved `native` reaches the Store: its own row's reach
+    work(&home, "pg/app", "n", "on-native", "native.txt");
+    // the mount that started the Store's daemon proved `native` reaches
+    // the Store (records layout 4): its own row's reach
     let got = ok(
         &home,
         "store.get",
@@ -548,7 +326,6 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
         "{got:?}"
     );
     assert_eq!(rows[0].get_text("reached"), Some("ok"), "{got:?}");
-    work(&home, "pg/app", "n", "on-native", "native.txt");
     ok(&home, "sandbox.remove", &[("sandbox", t("n"))]);
     if let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUNDLE")) {
         ok(
@@ -559,20 +336,22 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
         let outcome = std::panic::catch_unwind(|| {
             // only `machine.start` starts a machine (D11)
             ok(&home, "machine.start", &[("machine", t("docker"))]);
-            let create = || {
-                call(
-                    &home,
-                    "sandbox.create",
-                    &[
-                        ("project", t("pg/app")),
-                        ("name", t("d")),
-                        ("machine", t("docker")),
-                    ],
-                )
-            };
-            // not attached yet: refused with the attach as its fix
-            let (code, message) = create().unwrap_err();
+            // records layout 4: the Sandbox names no Store; the mount
+            // that would start the Store's daemon in it is what an
+            // unattached machine refuses, with the attach as its fix
+            ok(
+                &home,
+                "sandbox.create",
+                &[("name", t("d")), ("machine", t("docker"))],
+            );
+            let mount = [
+                ("project", t("pg/app")),
+                ("branch", t("unforked")),
+                ("sandbox", t("d")),
+            ];
+            let (code, message) = call(&home, "workspace.mount", &mount).unwrap_err();
             assert_eq!(code, "InvalidInput", "{message}");
+            assert!(message.contains("not attached"), "{message}");
             let attach = || {
                 call(
                     &home,
@@ -599,8 +378,7 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
             }
             let attached = attach().unwrap();
             assert_eq!(attached.get_text("outcome"), Some("attached"));
-            // the create's reach check dials from the worker container
-            create().unwrap();
+            // the mount's reach check dials from the worker container
             resolves_as_the_worker(&home, "pg/app", "d");
             work(&home, "pg/app", "d", "on-docker", "docker.txt");
             ok(&home, "sandbox.remove", &[("sandbox", t("d"))]);
@@ -649,7 +427,11 @@ fn resolves_as_the_worker(home: &Path, project: &str, sandbox: &str) {
     let mounted = ok(
         home,
         "workspace.mount",
-        &[("sandbox", t(sandbox)), ("branch", t("resolver"))],
+        &[
+            ("project", t(project)),
+            ("branch", t("resolver")),
+            ("sandbox", t(sandbox)),
+        ],
     );
     let ws = mounted.get_text("workspace").unwrap().to_owned();
     let name = if cfg!(target_os = "linux") {
@@ -747,11 +529,7 @@ fn a_sqlite_store_s_sandbox_on_the_docker_machine() {
         let created = ok(
             &home,
             "sandbox.create",
-            &[
-                ("project", t("shop/app")),
-                ("name", t("t")),
-                ("machine", t("docker")),
-            ],
+            &[("name", t("t")), ("machine", t("docker"))],
         );
         // namespaces in the docker machine's worker container, which keeps
         // showing the docker platform (D-8)
@@ -823,11 +601,7 @@ fn a_sqlite_store_s_sandbox_on_each_running_vm_machine() {
         let created = ok(
             &home,
             "sandbox.create",
-            &[
-                ("project", t(&project)),
-                ("name", t(&store)),
-                ("machine", t(machine)),
-            ],
+            &[("name", t(&store)), ("machine", t(machine))],
         );
         assert_eq!(
             created.get_text("backend"),
@@ -841,159 +615,4 @@ fn a_sqlite_store_s_sandbox_on_each_running_vm_machine() {
         std::fs::remove_dir_all(&folder).unwrap();
         eprintln!("RAN on {machine}: {created:?}");
     }
-}
-
-/// With no machine named, `sandbox.create` runs where the Store's calls
-/// run (#536 §10): a sqlite Store's machine (here a docker machine with no worker,
-/// so the create is refused naming its start), and the one machine attached
-/// to a PostgreSQL Store (none or several are refused; with machine native
-/// attached, the reach check runs there).
-#[test]
-fn a_sandbox_with_no_machine_runs_on_its_store_s() {
-    let home = tempdir("default");
-    home::open(&home).unwrap();
-    home::write_record(
-        &paths::machine_record(&home, "box"),
-        // docker runs on macOS and Linux hosts, so the support table passes
-        // this machine on either
-        &SdkValue::map([
-            ("name", t("box")),
-            ("platform", t("docker")),
-            ("vm_name", t("layerfs-00000000-box")),
-        ]),
-    )
-    .unwrap();
-    home::write_record(
-        &paths::store_record(&home, "shop"),
-        &SdkValue::map([
-            ("name", t("shop")),
-            ("kind", t("sqlite")),
-            ("machine", t("box")),
-        ]),
-    )
-    .unwrap();
-    home::write_record(
-        &paths::project_record(&home, "shop", "api"),
-        &SdkValue::map([("name", t("api"))]),
-    )
-    .unwrap();
-    let (code, message) = call(
-        &home,
-        "sandbox.create",
-        &[("project", t("shop/api")), ("name", t("t1"))],
-    )
-    .unwrap_err();
-    assert_eq!(code, "Unavailable", "{message}");
-    assert!(message.contains("layerfs machine start box"), "{message}");
-    assert!(
-        !paths::sandbox_dir(&home, "t1").exists(),
-        "a refused create leaves no claim"
-    );
-
-    pg_record(&home, &[]);
-    home::write_record(
-        &paths::project_record(&home, "pg", "app"),
-        &SdkValue::map([("name", t("app"))]),
-    )
-    .unwrap();
-    // a machine not attached to the Store is refused before any dial,
-    // with the attach as its fix
-    let args = SdkValue::map([
-        ("project", t("pg/app")),
-        ("name", t("t3")),
-        ("machine", t("box")),
-    ]);
-    let refusal = layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "sandbox.create",
-        args,
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
-    assert_eq!(
-        refusal.message,
-        "machine box is not attached to PostgreSQL Store pg"
-    );
-    assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs store attach pg --machine box")
-    );
-    assert!(!paths::sandbox_dir(&home, "t3").exists());
-    // with no machine named, a Store with no machine attached is refused
-    // with the attach as its fix: there is no default machine
-    let args = SdkValue::map([("project", t("pg/app")), ("name", t("t2"))]);
-    let none = layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "sandbox.create",
-        args.clone(),
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert_eq!(none.code, "InvalidInput", "{none:?}");
-    assert_eq!(
-        none.message,
-        "no machine is attached to PostgreSQL Store pg to run a Sandbox on"
-    );
-    assert_eq!(
-        none.detail.get_text("fix"),
-        Some("layerfs store attach pg --machine <machine>")
-    );
-    // several attached: the call names one
-    pg_record(&home, &["box", layerfs_home::names::HOST_MACHINE]);
-    let several = layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "sandbox.create",
-        args,
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert_eq!(several.code, "InvalidInput", "{several:?}");
-    assert!(
-        several.message.contains("name one with --machine"),
-        "{several:?}"
-    );
-    assert_eq!(
-        several
-            .detail
-            .get("next")
-            .and_then(|next| next.get("machines")),
-        Some(&SdkValue::List(vec![
-            t("box"),
-            t(layerfs_home::names::HOST_MACHINE)
-        ])),
-        "{several:?}"
-    );
-    // one attached (machine native, here): the Sandbox runs there
-    pg_record(&home, &[layerfs_home::names::HOST_MACHINE]);
-    let refused = call(
-        &home,
-        "sandbox.create",
-        &[("project", t("pg/app")), ("name", t("t2"))],
-    )
-    .unwrap_err();
-    assert_ne!(refused.0, "NotFound", "{refused:?}");
-    assert!(!refused.1.contains("machine start"), "{refused:?}");
-    // the reach check names the machine; a build without the PostgreSQL
-    // engine says so instead of "cannot reach", and a server that takes
-    // no connection is said to, not shown as an engine status
-    let (code, message) = refused;
-    let host = layerfs_home::names::HOST_MACHINE;
-    if true {
-        assert_eq!(code, "Unavailable", "{message}");
-        assert!(
-            message.starts_with(&format!("machine {host} cannot reach PostgreSQL Store pg's server at 127.0.0.1: no connection to the server was made")),
-            "{message}"
-        );
-    } else {
-        assert_eq!(code, "Unsupported", "{message}");
-        assert!(
-            message.starts_with(&format!(
-                "machine {host} cannot check PostgreSQL Store pg's server:"
-            )),
-            "{message}"
-        );
-    }
-    assert!(!message.contains("Closed"), "{message}");
-    let _ = std::fs::remove_dir_all(home);
 }

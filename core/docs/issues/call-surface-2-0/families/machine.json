@@ -1101,8 +1101,8 @@
       "today": [
         "machine.update"
       ],
-      "help": "set a machine's image, or a built-in machine's Docker socket, WSL distribution and daemon",
-      "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P]",
+      "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon",
+      "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P] [--workspaces K]",
       "positionals": [
         {
           "name": "machine",
@@ -1139,6 +1139,11 @@
           "name": "daemon",
           "kind": "Text",
           "help": "the absolute path of the daemon a built-in machine's Sandboxes run"
+        },
+        {
+          "name": "workspaces",
+          "kind": "Int",
+          "help": "the Workspaces each daemon of a Sandbox on it holds at most, 1 to 256, for a Sandbox whose create names none"
         }
       ],
       "stdin": null,
@@ -1164,14 +1169,15 @@
         "image",
         "docker",
         "wsl",
-        "daemon"
+        "daemon",
+        "workspaces"
       ],
       "item": null,
       "examples": {
         "short": [
           "{\"ok\":true}"
         ],
-        "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null}"
+        "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"workspaces\":null}"
       },
       "dropped": [
         {

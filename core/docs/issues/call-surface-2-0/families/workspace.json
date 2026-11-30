@@ -110,16 +110,16 @@
   {
    "call": "workspace.mount",
    "badge": "reshaped",
-   "note": "answers the handle every Workspace call takes, <code>sandbox:name</code>, and the directory the daemon mounted it at. The default name is the Branch's name made valid: lowercased, with each character outside the Workspace name alphabet replaced by <code>-</code> (<code>Feature/Login</code> mounts as <code>feature-login</code>). A name in use is refused <code>Exists</code> with a <code>fix</code> naming <code>--name</code>, so a second mount of the same Branch needs <code>--name</code>. There is no <code>--path</code>: the daemon assigns the directory (<code>/workspaces/&lt;n&gt;</code> in the Sandbox; a folder under its run folder on macOS <code>native</code>). <code>main</code> is refused <code>InvalidInput</code> with a <code>fix</code> naming <code>branch fork</code>; a seventeenth Workspace is <code>Capacity</code>. <code>commit</code> is the Commit the Workspace stands on. <code>--writeback</code> mounts it with the kernel's writeback cache (opt-in; <code>workspace status --detail</code> shows <code>writeback</code>)",
+   "note": "mounts a Branch of the project in Sandbox <code>--sandbox S</code> (records layout 4): the project's Store daemon starts there when none runs, under the Sandbox's guard in the same call, and serves every project of its Store; <code>Capacity</code> when that daemon holds K Workspaces (<code>sandbox create --workspaces</code>, <code>machine update --workspaces</code>, else 16). Workspace names are unique in the Sandbox across its daemons. <code>--writeback</code> is refused <code>Unsupported</code> before any effect where the Sandbox serves Workspaces over NFS. It answers the handle every Workspace call takes, <code>sandbox:name</code>, and the directory the daemon mounted it at. The default name is the Branch's name made valid: lowercased, with each character outside the Workspace name alphabet replaced by <code>-</code> (<code>Feature/Login</code> mounts as <code>feature-login</code>). A name in use is refused <code>Exists</code> with a <code>fix</code> naming <code>--name</code>, so a second mount of the same Branch needs <code>--name</code>. In a Sandbox the daemon assigns the directory (<code>/layerfs/workspaces/&lt;name&gt;</code> in a namespaces Sandbox; <code>&lt;home&gt;/sandbox/&lt;name&gt;/workspaces/&lt;name&gt;</code> on macOS). <code>--host</code> (host mode) mounts in the built-in host environment instead, made on first use and never removed: handles <code>host:&lt;name&gt;</code>, default directory <code>&lt;home&gt;/sandbox/host/workspaces/&lt;name&gt;</code>, or <code>--path P</code>, an existing empty directory the caller owns. Exactly one of <code>--sandbox</code> and <code>--host</code> is named and <code>--path</code> goes only with <code>--host</code>, each refused <code>InvalidInput</code> before any effect, as is a <code>--path</code> that is not an empty directory of the caller's; <code>--host</code> is refused <code>Unsupported</code> on Windows and as root, and with <code>--writeback</code> on macOS (NFS). A host daemon runs as the caller and ends itself after 60 s with no bound Workspace. <code>main</code> is refused <code>InvalidInput</code> with a <code>fix</code> naming <code>branch fork</code>. <code>commit</code> is the Commit the Workspace stands on. <code>--writeback</code> mounts it with the kernel's writeback cache (opt-in; <code>workspace status --detail</code> shows <code>writeback</code>)",
    "today": [
     "workspace.mount"
    ],
-   "help": "mount a Branch in a Sandbox",
-   "cli": "layerfs workspace mount <sandbox> <branch> [--name N] [--writeback]",
+   "help": "mount a project's Branch in a Sandbox, or on this host",
+   "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]",
    "positionals": [
     {
-     "name": "sandbox",
-     "kind": "Name"
+     "name": "project",
+     "kind": "Project"
     },
     {
      "name": "branch",
@@ -128,6 +128,21 @@
    ],
    "options": [
     {
+     "name": "sandbox",
+     "kind": "Name",
+     "help": "the Sandbox it mounts in; the project's Store daemon starts there when none runs. Exactly one of --sandbox and --host"
+    },
+    {
+     "name": "host",
+     "kind": "Bool",
+     "help": "mount on this host, in the built-in host environment (handles host:<name>), with no sandbox create; its Store daemon runs as you and ends itself after 60 s with no Workspace. Refused Unsupported on Windows and as root"
+    },
+    {
+     "name": "path",
+     "kind": "Text",
+     "help": "with --host only: an existing empty directory you own, where the Workspace mounts; default <home>/sandbox/host/workspaces/<name>. The call log keeps only its length"
+    },
+    {
      "name": "name",
      "kind": "Name",
      "help": "the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-`"
@@ -135,7 +150,7 @@
     {
      "name": "writeback",
      "kind": "Bool",
-     "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox serves Workspaces over NFS or the kernel does not offer it"
+     "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
     }
    ],
    "stdin": null,
@@ -172,7 +187,13 @@
     ],
     "long": "{\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\",\"outcome\":\"mounted\",\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"root\":\"c41d77e2\",\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\",\"namespace\":1}"
    },
-   "dropped": [],
+   "dropped": [
+    {
+     "today": "<sandbox>",
+     "now": "--sandbox S",
+     "why": "the project comes first: a mount names the project it mounts and the Sandbox it mounts in"
+    }
+   ],
    "new_work": "The default name is new: today a mount without `name` has none and its handle is `<sandbox>:<path>`. With the default, every handle is `<sandbox>:<name>` and the path form of the handle goes (the parser accepts both today). The default is the Branch's name made valid: lowercased, each character outside the Workspace name alphabet replaced by `-`. The code's name rule also wants 1 to 63 characters, a letter or digit at both ends and no reserved name, which that mapping alone does not give: the result is cut to 63 characters and `_`, `.` and `-` are trimmed from its ends, and a Branch whose default is then empty or reserved is refused `InvalidInput` with a `fix` naming `--name`. A default that is in use is refused `Exists` with a `fix` naming `--name`. Renames: `ws` to `workspace`, the 64-hex `workspace` to `id`, `base` to `commit`, `kind: Mounted` to `outcome: mounted`. `sandbox`, `container`, `image`, `platform`, `runtime` and `name` leave the answer (`sandbox get` answers the Sandbox's facts; the name is in the handle).",
    "refusals": [
     {
@@ -184,7 +205,7 @@
     },
     {
      "error": "Capacity",
-     "when": "the Sandbox already holds 16 Workspaces",
+     "when": "the Sandbox's daemon of the project's Store already holds K Workspaces (16 by default)",
      "adds": []
     },
     {
@@ -193,6 +214,11 @@
      "adds": [
       "fix"
      ]
+    },
+    {
+     "error": "Unsupported",
+     "when": "--writeback where the Sandbox serves Workspaces over NFS; decided before any effect",
+     "adds": []
     }
    ]
   },

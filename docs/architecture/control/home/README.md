@@ -42,7 +42,9 @@ home](#the-root-and-its-home) says where a call looks for its home.
                  backup.lock  backup.staging  store.sqlite.backup
                  open/<pid>   one lease per process using the Store
                  project/<p>/record.json
-   sandbox/<n>/  record.json  control.json (0600)  lock  serve.lock
+   sandbox/<n>/  record.json  lock  serve.lock   (records layout 4)
+                 daemon/<s>/record.json  daemon/<s>/control.json (0600)
+                              one per Store a daemon of runs in it
                  workspace/<id>.json  <id>.unmount  <id>.unmount-lock
                  workspace/<id>/exec/<x>.json  one per running command
    backup/<b>/record.json     provider, url, prefix, region, access key id
@@ -200,10 +202,10 @@ in `layerfs-sandbox`):
 | `machines`, `stores_on`, `sandboxes_on`, `hosted_on` | every machine record; the sqlite Stores and Sandboxes of a machine; old Firecracker records a Lima machine hosted |
 | `sandboxes_of_store`, `sandboxes_of_project` | the Sandboxes of a Store or project |
 | `can_remove_machine` | `machine.remove`: `InUse` while it holds sqlite Stores, Sandboxes or hosted Firecracker records (a PostgreSQL Store is on no machine); next fields `stores`, `sandboxes`, `machines`; held by Sandboxes alone, `fix` `layerfs sandbox remove <s> && … && layerfs machine remove <m>`, none when its record says it is stopped |
-| `can_stop_machine` | `machine.stop`: `InUse` while Sandboxes are recorded on it; next field `sandboxes`; `fix` `layerfs sandbox remove <s> && … && layerfs machine stop <m>` (the message names `--force` as the other way) |
-| `can_change_machine` | `machine.update`: `InUse` while Sandboxes are recorded on it; next field `sandboxes`; `fix` `layerfs sandbox remove <s> && …` |
-| `store_idle` | `store.move`, `remove`, `disconnect`, `backup.restore`: `InUse` while another live process holds a lease or a project's Sandbox is recorded (removes stale leases); next field `sandboxes`; with no live holder, `fix` `layerfs sandbox remove <s> && …` |
-| `can_remove_project` | `project.delete`: `Busy` while a Sandbox of the project is recorded |
+| `can_stop_machine` | `machine.stop`: `InUse` while Sandboxes are recorded on it; next field `sandboxes`; `fix` `layerfs sandbox remove <s> && … && layerfs machine stop <m>` (the message names `--force` as the other way). The built-in host environment counts only while a daemon of it runs (one whose daemons all ended themselves idle, or never recorded, holds nothing: `built_ins::idle`), and it is never a step of a `fix`: when it holds, the message adds that it is never removed and that its daemons end by themselves once its Workspaces are unmounted, and a fix that would only have stopped, changed or removed the machine is none |
+| `can_change_machine` | `machine.update`: `InUse` while Sandboxes are recorded on it; next field `sandboxes`; `fix` `layerfs sandbox remove <s> && …`; the host environment as for `can_stop_machine` |
+| `store_idle` | `store.move`, `remove`, `disconnect`, `backup.restore`: `InUse` while another live process holds a lease or a Sandbox records a daemon of the Store, `starting` included (records layout 4; removes stale leases); next field `sandboxes`; with no live holder, `fix` `layerfs sandbox remove <s> && …`; the host environment as for `can_stop_machine` (a host daemon that ended itself idle holds no Store, and once the check passes the host environment forgets it: its `daemons` entry, its record folder `daemon/<s>/` and its run folder `daemon/<s>/` go; a mount left under the run folder refuses) |
+| `can_remove_project` | `project.delete`: `Busy` while a Sandbox that runs a daemon of the project's Store may hold a Workspace of the project (its Workspace records here name it, or they are its machine's worker's) |
 
 Each `InUse` or `Busy` lists what holds the entity in `detail.related` as
 `{kind, name}`; an `InUse` also names them in the next fields above, flat
@@ -254,11 +256,11 @@ each removal is a line of `log/sweep.jsonl`
 
 ### Where each record lives
 
-| Sandbox on | `sandbox/<n>/record.json` | `control.json` | Workspace and command records | Run folder | Source |
+| Sandbox on | `sandbox/<n>/record.json` | `daemon/<s>/` (each daemon's record and `control.json`) | Workspace and command records | Run folder | Source |
 | --- | --- | --- | --- | --- | --- |
-| the host machine (`macos-host` or `linux-host`) | the home, with `daemon` | the home | the home | the home's `machine/<host>/run/` | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `host_args`, [`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs) `save_sandbox` |
-| a machine whose daemon port is forwarded here (`lima`) | the home, with `daemon.forward`; the worker's root, with `daemon` | both | the home | the worker's root | [`direct.rs`](../../../../control/crates/layerfs-sandbox/src/route/direct.rs), [`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs) |
-| any other machine | the home, without `daemon`; the worker's root, with `daemon` | the worker's root | the worker's root | the worker's root | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `in_worker` |
+| the host machine (`macos-host` or `linux-host`) | the home, with `environment` and `daemons` | the home | the home | the home's `machine/<host>/run/` | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `host_args`, [`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs) `save_sandbox` |
+| a machine whose daemon port is forwarded here (`lima`) | the home, with a `daemons[].forward`; the worker's root, with `environment` | both | the home | the worker's root | [`direct.rs`](../../../../control/crates/layerfs-sandbox/src/route/direct.rs), [`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs) |
+| any other machine | the home, without `environment`; the worker's root, with `environment` | the worker's root | the worker's root | the worker's root | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `in_worker` |
 
 Machine, project and bucket records are only in the home. A Store's record
 is in the home; a worker's root that holds a sqlite Store's file keeps
@@ -302,6 +304,7 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 | `store/<s>/lock` | leases, `op` and phase writes, the Store record | 120 s, `Unavailable` | [`lock/entity.rs`](../../../../control/crates/layerfs-home/src/lock/entity.rs) |
 | `sandbox/<n>/lock` | the Sandbox and Workspace records | 120 s, `Unavailable` | [`record/sandbox.rs`](../../../../control/crates/layerfs-sandbox/src/record/sandbox.rs) |
 | `sandbox/<n>/serve.lock` | a Sandbox start, Workspace mount or Sandbox removal (the discovery turn) | 60 s, `Busy` | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |
+| `machine/<host machine>/serve.lock` | the first host mount's create of the built-in host environment (`ensure_host`); concurrent first mounts wait on it | 60 s, `Busy` | [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) |
 | `store/<s>/open/<pid>` | a lease: this process uses the Store | taken under the Store lock | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
 
 `generation` is a seventh lock file, a leaf: its `flock` is taken last, for
@@ -354,11 +357,11 @@ and its prefix
 | PostgreSQL password | the Store's password in `secret/login/<store>.json` (0600, `{ password, changed }`), saved by `store connect`; with the record's `user` it is put into an in-memory URL on each dial. A record naming no `user` is refused `InvalidInput`; a password this home does not hold is refused `InvalidInput` with the fix `layerfs store connect <store> <url> --password-stdin`; no other password reference is read | [`secret/saved.rs`](../../../../control/crates/layerfs-home/src/secret/saved.rs), [`postgresql/login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/login.rs) |
 | Bucket key | its id (`access_key`) in `backup/<bucket>/record.json`, its secret in `secret/bucket/<bucket>.json` (0600); a record with no `access_key` is refused `Failed` with the fix that connects it again | [`bucket/record.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/record.rs) `credentials`, [`bucket/secret.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/secret.rs) |
 | Worker secret | `machine/<m>/worker.json` (0600) | [`keys.rs`](../../../../control/crates/layerfs-home/src/secret/keys.rs) |
-| Sandbox daemon keys | `sandbox/<n>/control.json` (0600) | same |
+| Sandbox daemon keys | `sandbox/<n>/daemon/<store>/control.json` (0600), one per daemon (records layout 4) | same |
 | A daemon's private key and, for a PostgreSQL Store, its URL with the password | `config/daemon.setup` (0600, in a 0700 folder) of a started Sandbox's run folder: under the home for a Sandbox on the host machine | [`spawn/daemon.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/daemon.rs) `prepare`, [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs) `DaemonStore` |
 
-A copy of a home carries its secrets: every `worker.json` and
-`control.json`, each started host-machine Sandbox's `daemon.setup`, and every
+A copy of a home carries its secrets: every `worker.json` and every
+daemon's `control.json`, each started host-machine Sandbox's `daemon.setup`, and every
 PostgreSQL Store password and bucket key in `secret/`.
 
 ### Moving or copying a home
@@ -373,12 +376,14 @@ Nothing copies a home.
    not inside a moved entry                         else refused, no effect
    take layerfs.lock; same id again
    nothing runs: host worker locks free, no live Store lease,
-   no host-machine Sandbox with a runtime id or op  else InUse, no effect
+   no host-machine Sandbox with a runtime id or op (the host
+   environment only while a daemon of it runs)     else InUse, no effect
    rename each own entry into <to> (layerfs.json last)
      a rename fails -> put back what moved, Failed
    rewrite paths into moved entries:
      machine/*/record.json      daemon, image_archive
-     sandbox/*/record.json      every text in daemon
+     sandbox/*/record.json      every text in daemon and environment
+     sandbox/*/daemon/*/record.json  directory, inner, labels (layout 4)
      machine/*/run/*/owner      0600 file renamed over it
    generation moves once            -> {home, left: what stayed}
 ```

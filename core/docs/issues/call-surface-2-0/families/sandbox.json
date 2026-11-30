@@ -12,18 +12,14 @@
  "calls": [
   {
    "call": "sandbox.create",
-   "badge": "extended",
-   "note": "with <code>--mount B</code> the call also mounts Branch <code>B</code> and answers the Workspace handle and its path, as <code>workspace mount</code> does, under the same default name (the Branch's name made valid); the call has no name option of its own, so a name already in use is the mount's <code>Exists</code> refusal, whose <code>fix</code> names <code>workspace mount … --name</code>; without it <code>{\"ok\":true}</code>. If the Sandbox starts and the mount is refused, the Sandbox is kept (<code>ready</code>): the call is refused with the mount's own code, and the refusal carries <code>sandbox</code> and a <code>fix</code> naming <code>layerfs workspace mount</code>. <code>--machine</code> defaults to the machine of the project's sqlite Store; a project of a PostgreSQL Store runs on this computer (<code>native</code>) without it, as today: the Store itself records no machine. The names <code>native</code>, <code>docker</code> and <code>*.root</code> stay refused. With <code>--image</code> the image is copied as <code>machine load-image</code> copies it, and the call refuses what that call refuses, with the same shapes (<code>Capacity</code> included); the copy's lock is held until the Sandbox is built on the image, so a <code>machine prune --unused</code> meanwhile leaves it. Progress phases: <code>inspect</code>, <code>lock</code>, <code>export</code>, <code>send</code> (bytes), <code>unpack</code>, <code>start</code>, then <code>mount</code> with <code>--mount</code>",
+   "badge": "reshaped",
+   "note": "starts a Sandbox: an environment on a machine, bound to no project (records layout 4). It runs no daemon until a mount names a project: <code>workspace mount &lt;project&gt; &lt;branch&gt; --sandbox S</code> starts that project's Store daemon in it when none runs, and one daemon serves every project of its Store. <code>--machine</code> defaults to this host's machine. <code>--workspaces K</code> (1 to 256) is the Workspaces each of its daemons holds at most; without it, its machine's (<code>machine update --workspaces</code>), else 16. The names <code>native</code>, <code>docker</code> and <code>*.root</code> stay refused. With <code>--image</code> the image is copied as <code>machine load-image</code> copies it, and the call refuses what that call refuses, with the same shapes (<code>Capacity</code> included); the copy's lock is held until the Sandbox is built on the image. A Sandbox recorded by an earlier build (one project, one daemon) is refused with a message to remove and create it again. Progress phases: <code>inspect</code>, <code>lock</code>, <code>export</code>, <code>send</code> (bytes), <code>unpack</code>, <code>start</code>",
    "today": [
     "sandbox.create"
    ],
-   "help": "start a named Sandbox of a project on a machine; with --mount, also mount a Branch in it",
-   "cli": "layerfs sandbox create <project> <name> [--machine M] [--image I] [--mount B] [--writeback]",
+   "help": "start a named Sandbox on a machine; mounts start each project's Store daemon in it",
+   "cli": "layerfs sandbox create <name> [--machine M] [--image I] [--workspaces K]",
    "positionals": [
-    {
-     "name": "project",
-     "kind": "Project"
-    },
     {
      "name": "name",
      "kind": "Name"
@@ -33,7 +29,7 @@
     {
      "name": "machine",
      "kind": "Name",
-     "help": "the machine to run on; default: the machine of the project's sqlite Store, or the one machine attached to a PostgreSQL Store (none or several attached: refused)"
+     "help": "the machine to run on; default: this host's machine"
     },
     {
      "name": "image",
@@ -41,14 +37,9 @@
      "help": "the image the Sandbox runs; default: the machine's own"
     },
     {
-     "name": "mount",
-     "kind": "Name",
-     "help": "also mount this Branch; the Workspace gets the default name, the Branch's name made valid, and the answer is its handle and path"
-    },
-    {
-     "name": "writeback",
-     "kind": "Bool",
-     "help": "mount the `--mount` Workspace with the kernel's writeback cache, as `workspace mount --writeback`; without `--mount` refused `InvalidInput`"
+     "name": "workspaces",
+     "kind": "Int",
+     "help": "the Workspaces each of its daemons holds at most, 1 to 256; default: its machine's, else 16"
     }
    ],
    "stdin": null,
@@ -60,18 +51,13 @@
    "short": {
     "always": [],
     "sometimes": [
-     "ok",
-     "workspace",
-     "path"
+     "ok"
     ]
    },
    "long": [
     "ok",
-    "workspace",
-    "path",
     "outcome",
     "sandbox",
-    "project",
     "machine",
     "platform",
     "image",
@@ -79,38 +65,39 @@
     "route",
     "state",
     "created_at",
-    "forward_failed"
+    "workspaces"
    ],
    "item": null,
    "examples": {
     "short": [
-     "{\"ok\":true}",
-     "with --mount agent: {\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\"}"
+     "{\"ok\":true}"
     ],
-    "long": "{\"ok\":true,\"workspace\":\"tests:agent\",\"path\":\"/workspaces/1\",\"outcome\":\"created\",\"sandbox\":\"tests\",\"project\":\"shop/api\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"forward_failed\":null}"
+    "long": "{\"ok\":true,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
    },
    "dropped": [
+    {
+     "today": "<project>",
+     "now": "workspace mount <project> <branch> --sandbox S",
+     "why": "a Sandbox is bound to no project: each mount names its project and starts that Store's daemon"
+    },
     {
      "today": "[machine]",
      "now": "--machine M",
      "why": "anything optional is an option"
     }
    ],
-   "new_work": "`--mount` is new: today create and mount are two calls. One call must start the Sandbox, record it, then run the mount; a refused mount must leave the Sandbox recorded and ready and answer a refusal that carries `sandbox` and a `fix` (`layerfs workspace mount <sandbox> <branch>`). The mount's default name (the Branch's name made valid) is new work of `workspace.mount`; this call takes no name option. `ok` is true in every long answer; `workspace` and `path` are null there without `--mount`. The default machine is today's: the sqlite Store's machine, else `native`. The record's `runtime` (the same word as `backend`) and `id` leave the answer; `created` (milliseconds) becomes `created_at`. v19: the image copy's lock is held until the Sandbox is built on the image (today it is let go when the copy ends, and a `machine prune --unused` in between removes the image just copied); the `lock` phase and the load-image refusal shapes are as `machine load-image`'s.",
+   "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`.",
    "refusals": [
     {
-     "error": "the mount's own code (NotFound, Exists, Capacity, InvalidInput, Unavailable, ...)",
-     "when": "the Sandbox started and the --mount was refused; the Sandbox is kept",
-     "adds": [
-      "sandbox",
-      "fix"
-     ]
+     "error": "InvalidInput",
+     "when": "--workspaces is not 1 to 256, or the name is a built-in machine's or ends in .root",
+     "adds": []
     },
     {
-     "error": "every code machine load-image refuses (Capacity, Unsupported, InvalidInput, Unavailable, InUse, Failed)",
-     "when": "the --image copy is refused; nothing is started",
+     "error": "Unsupported",
+     "when": "a Sandbox of this name was recorded by an earlier build (one project, one daemon): remove it and create it again",
      "adds": [
-      "as machine load-image"
+      "fix"
      ]
     }
    ],
@@ -174,7 +161,7 @@
     "short": {
      "always": [
       "sandbox",
-      "project"
+      "stores"
      ],
      "sometimes": [
       "workspaces",
@@ -188,7 +175,7 @@
     },
     "long": [
      "sandbox",
-     "project",
+     "stores",
      "workspaces",
      "workspaces_not_listed",
      "state",
@@ -205,10 +192,10 @@
    },
    "examples": {
     "short": [
-     "{\"items\":[{\"sandbox\":\"tests\",\"project\":\"shop/api\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]},{\"sandbox\":\"build-1\",\"project\":\"shop/api\",\"workspaces_not_listed\":true},{\"sandbox\":\"sim-1\",\"project\":\"sim-website/website\",\"state\":\"blocked\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
-     "more pages: {\"items\":[{\"sandbox\":\"tests\",\"project\":\"shop/api\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]}],\"next_cursor\":\"dGVzdHM\"}"
+     "{\"items\":[{\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]},{\"sandbox\":\"build-1\",\"stores\":[\"shop\"],\"workspaces_not_listed\":true},{\"sandbox\":\"sim-1\",\"stores\":[\"sim-website\"],\"state\":\"blocked\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
+     "more pages: {\"items\":[{\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]}],\"next_cursor\":\"dGVzdHM\"}"
     ],
-    "long": "{\"items\":[{\"sandbox\":\"tests\",\"project\":\"shop/api\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"workspaces_not_listed\":false,\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"message\":null,\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"created_at\":\"2026-11-18T09:02:11Z\"},{\"sandbox\":\"sim-1\",\"project\":\"sim-website/website\",\"workspaces\":null,\"workspaces_not_listed\":false,\"state\":\"blocked\",\"op\":null,\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"reason\":null,\"fix\":null,\"message\":\"machine docker is stopped\",\"machine\":\"docker\",\"platform\":\"docker\",\"image\":\"node:22\",\"created_at\":\"2026-11-18T09:02:11Z\"}],\"next_cursor\":null}"
+    "long": "{\"items\":[{\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"workspaces_not_listed\":false,\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"message\":null,\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"created_at\":\"2026-11-18T09:02:11Z\"},{\"sandbox\":\"sim-1\",\"stores\":[\"sim-website\"],\"workspaces\":null,\"workspaces_not_listed\":false,\"state\":\"blocked\",\"op\":null,\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"reason\":null,\"fix\":null,\"message\":\"machine docker is stopped\",\"machine\":\"docker\",\"platform\":\"docker\",\"image\":\"node:22\",\"created_at\":\"2026-11-18T09:02:11Z\"}],\"next_cursor\":null}"
    },
    "dropped": [
     {
@@ -265,7 +252,7 @@
   {
    "call": "sandbox.get",
    "badge": "reshaped",
-   "note": "asks the Sandbox's own side, as today: its daemon lists the Workspaces. No paging: a Sandbox holds at most 16 Workspaces (<code>workspace_capacity</code>). Each Workspace answers its handle, its Branch and the exec ids of the commands <code>running</code> in it; a Workspace leaves <code>state</code> out when <code>ready</code> (<code>busy</code> while it mounts, commits or unmounts; <code>broken</code> after a failure). On a machine that is not ready the Sandbox answers <code>blocked</code> and no Workspaces (long form: <code>workspaces</code> is null); when its machine does not answer the Sandbox is <code>unknown</code> with <code>observed_at</code> (when its state was last known) and no Workspaces, never <code>blocked</code>; a Sandbox whose machine says it does not run is <code>broken</code> with <code>reason: lost</code>, and one whose daemon admits no connection is <code>broken</code> with <code>reason: not_answering</code>. <code>--with stats</code> adds the daemon's process, the Sandbox's CPU and memory and each Workspace's overlay size. The long form's <code>network</code> is a namespaces Sandbox's own network as recorded at create: its host end on the machine and its commands' address, <code>lfs&lt;id12&gt; &lt;address&gt;/31</code>; null for a native Sandbox and for one created before Sandboxes had their own network",
+   "note": "asks the Sandbox's own side, as today: its daemon lists the Workspaces. Every daemon of the Sandbox (one per Store) is asked, one with no Workspace for its capacity model; <code>daemons</code> (long form) is one row per daemon: its <code>store</code>, its K (<code>workspaces</code>), <code>started</code>, how many Workspaces it <code>mounted</code>, <code>ended</code> for a host daemon that ended itself idle, and the <code>message</code> of one that did not answer (the Sandbox is <code>broken</code> only when none answered). No paging: each daemon holds at most K Workspaces (<code>workspace_capacity</code>: the create's <code>--workspaces</code>, else its machine's, else 16). Each Workspace answers its handle, its Branch and the exec ids of the commands <code>running</code> in it; a Workspace leaves <code>state</code> out when <code>ready</code> (<code>busy</code> while it mounts, commits or unmounts; <code>broken</code> after a failure). On a machine that is not ready the Sandbox answers <code>blocked</code> and no Workspaces (long form: <code>workspaces</code> is null); when its machine does not answer the Sandbox is <code>unknown</code> with <code>observed_at</code> (when its state was last known) and no Workspaces, never <code>blocked</code>; a Sandbox whose machine says it does not run is <code>broken</code> with <code>reason: lost</code>, and one whose daemon admits no connection is <code>broken</code> with <code>reason: not_answering</code>. <code>--with stats</code> adds the daemon's process, the Sandbox's CPU and memory and each Workspace's overlay size. The long form's <code>network</code> is a namespaces Sandbox's own network as recorded at create: its host end on the machine and its commands' address, <code>lfs&lt;id12&gt; &lt;address&gt;/31</code>; null for a native Sandbox and for one created before Sandboxes had their own network",
    "today": [
     "sandbox.get"
    ],
@@ -342,7 +329,7 @@
     "observed_at",
     "message",
     "sandbox",
-    "project",
+    "stores",
     "machine",
     "platform",
     "image",
@@ -350,6 +337,7 @@
     "route",
     "created_at",
     "workspace_capacity",
+    "daemons",
     "network"
    ],
    "item": null,
@@ -364,7 +352,7 @@
      "a Workspace mid-Commit: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}]}",
      "--with stats: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"stats\":{\"daemon\":{\"pid\":4121,\"started_at\":\"2026-11-18T09:02:11Z\"},\"usage\":{\"cpu_ms\":8120,\"memory_bytes\":48234496,\"memory_peak_bytes\":61865984,\"memory_file_bytes\":12582912,\"pid_count\":3,\"oom_kill_count\":0},\"workspaces\":[{\"workspace\":\"tests:agent\",\"overlay_bytes\":8675328}]}}"
     ],
-    "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"project\":\"shop/api\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
+    "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"daemons\":[{\"store\":\"shop\",\"workspaces\":16,\"started\":true,\"mounted\":1,\"ended\":false,\"message\":null}],\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
    },
    "dropped": [
     {
@@ -432,6 +420,27 @@
       "started_at",
       "program",
       "tag"
+     ]
+    },
+    "daemons": {
+     "short": {
+      "always": [
+       "store",
+       "workspaces"
+      ],
+      "sometimes": [
+       "mounted",
+       "ended",
+       "message"
+      ]
+     },
+     "long": [
+      "store",
+      "workspaces",
+      "started",
+      "mounted",
+      "ended",
+      "message"
      ]
     }
    },
@@ -662,12 +671,12 @@
   {
    "call": "sandbox.log",
    "badge": "moved",
-   "note": "was <code>logs.sandbox</code>: the Sandbox's daemon log, the same shape as <code>machine log</code>. The first call answers the last <code>--limit</code> lines, oldest first; <code>next_cursor</code> continues with the lines before them and is left out at the start of the log. A call reads at most 64 KiB, so it may answer fewer lines; a line longer than that comes in pieces, each but the last with <code>continued:true</code>. A line is raw text: the daemon writes no time or level. Reading the lines after a cursor (to follow a log) is gone: a log pages backwards only, and a client that follows one reads the newest page again. On a machine that is not ready the call is refused <code>Unavailable</code>. Writes no call-log line, as today",
+   "note": "was <code>logs.sandbox</code>: the Sandbox's daemon log, the same shape as <code>machine log</code>. Records layout 4: each daemon (one per Store) keeps its own log; <code>--store</code> names which, and may be left out when the Sandbox runs one daemon (with several it is refused <code>InvalidInput</code> naming them; with none the environment's own log, if any, is read). The first call answers the last <code>--limit</code> lines, oldest first; <code>next_cursor</code> continues with the lines before them and is left out at the start of the log. A call reads at most 64 KiB, so it may answer fewer lines; a line longer than that comes in pieces, each but the last with <code>continued:true</code>. A line is raw text: the daemon writes no time or level. Reading the lines after a cursor (to follow a log) is gone: a log pages backwards only, and a client that follows one reads the newest page again. On a machine that is not ready the call is refused <code>Unavailable</code>. Writes no call-log line, as today",
    "today": [
     "logs.sandbox"
    ],
    "help": "a Sandbox's daemon log: its last lines, or the lines before a cursor",
-   "cli": "layerfs sandbox log <sandbox> [--limit 200] [--cursor C]",
+   "cli": "layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]",
    "positionals": [
     {
      "name": "sandbox",
@@ -675,6 +684,11 @@
     }
    ],
    "options": [
+    {
+     "name": "store",
+     "kind": "Name",
+     "help": "which daemon's log: its Store (records layout 4); needed when the Sandbox runs daemons of several Stores"
+    },
     {
      "name": "limit",
      "kind": "Int",

@@ -167,12 +167,12 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
         uid: home::flock::euid(),
         gid: home::flock::egid(),
         directory: paths::run_root(root).join(folder).display().to_string(),
-        process: (
+        process: Some((
             process.pid,
             process.start,
             format!("{:032x}", process.boot.unwrap()),
-        ),
-        port: 1,
+        )),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -181,11 +181,11 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
         &paths::sandbox_record(root, name),
         &map(&[
             ("name", t(name)),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(machine)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -197,7 +197,7 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
 fn worker_sandbox(home: &Path, name: &str, machine: &str, forwarded: bool) {
     let mut fields = vec![
         ("name", t(name)),
-        ("project", t("shop/api")),
+        ("layout", SdkValue::Int(4)),
         ("machine", t(machine)),
         ("id", t(name)),
     ];

@@ -61,6 +61,14 @@ fn run_folder(root: &Path, run: &Path, name: &str, sandbox: &str) -> PathBuf {
     std::fs::write(folder.join("daemon.log"), "listening\n").unwrap();
     std::fs::write(folder.join("config/daemon.setup"), "private key").unwrap();
     std::fs::write(folder.join("tmp/notes.txt"), "by a command\n").unwrap();
+    // records layout 4: one Store daemon's folder, `daemon/<store>/`
+    let daemon = folder.join("daemon/shop");
+    for part in ["config", "overlay"] {
+        std::fs::create_dir_all(daemon.join(part)).unwrap();
+    }
+    std::fs::write(daemon.join("daemon.log"), "shop listening\n").unwrap();
+    std::fs::write(daemon.join("config/daemon.setup"), "private key").unwrap();
+    std::fs::write(daemon.join("overlay/1.sqlite"), "private key").unwrap();
     std::fs::create_dir_all(root.join("sandbox")).unwrap();
     let records = std::fs::canonicalize(root.join("sandbox")).unwrap();
     let owner = folder.join("owner");
@@ -82,8 +90,8 @@ fn recorded(root: &Path, name: &str, directory: &Path) {
         uid: layerfs_home::lock::flock::euid(),
         gid: layerfs_home::lock::flock::egid(),
         directory: directory.display().to_string(),
-        process: (4_000_000, 1, format!("{:032x}", 7)),
-        port: 1,
+        process: Some((4_000_000, 1, format!("{:032x}", 7))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -93,11 +101,11 @@ fn recorded(root: &Path, name: &str, directory: &Path) {
         &SdkValue::map([
             ("v", SdkValue::Int(disk::RECORD_VERSION)),
             ("name", t(name)),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -202,6 +210,26 @@ fn inspection_reads_run_folders_in_the_named_run_root_only() {
         !format!("{refused:?}").contains("private key"),
         "{refused:?}"
     );
+    // so are each Store daemon's key and overlays, and its log is listed
+    // as a log, with its Store
+    let daemon = folder.join("daemon/shop");
+    assert!(
+        shown.contains(&daemon.join("daemon.log").display().to_string())
+            && shown.contains("\"shop\""),
+        "{shown}"
+    );
+    for private in ["config/daemon.setup", "overlay/1.sqlite", "daemon.log"] {
+        let key = SdkValue::map([
+            ("sandbox", t("s1")),
+            ("path", t(&daemon.join(private).display().to_string())),
+        ]);
+        let read = layerfs_inspect::sandbox_page(&side, &key, &|| false);
+        let read = format!("{read:?}");
+        assert!(
+            !read.contains("private key") && !read.contains("shop listening"),
+            "{private}: {read}"
+        );
+    }
     // the machine's folders list the named run root
     let roots =
         layerfs_inspect::machine_page(&side, &SdkValue::Map(Vec::new()), &|| false).unwrap();

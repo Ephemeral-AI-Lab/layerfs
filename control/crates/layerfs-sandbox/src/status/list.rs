@@ -43,8 +43,12 @@ struct Filters {
 
 impl Filters {
     fn keeps(&self, record: &SandboxRecord) -> bool {
-        (self.project.is_none() || record.project() == self.project.as_deref())
-            && (self.machine.is_none() || Some(record.machine()) == self.machine.as_deref())
+        // records layout 4: a Sandbox is bound to no project; one of a
+        // project runs a daemon of its Store
+        (self.project.as_deref()).is_none_or(|project| {
+            let store = project.split_once('/').map_or("", |(store, _)| store);
+            record.daemon_of(store).is_some()
+        }) && (self.machine.is_none() || Some(record.machine()) == self.machine.as_deref())
     }
 }
 

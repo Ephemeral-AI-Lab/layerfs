@@ -127,8 +127,8 @@ fn local_sandbox(root: &Path) -> PathBuf {
         uid: home::flock::euid(),
         gid: home::flock::egid(),
         directory: folder.display().to_string(),
-        process: (me.pid, me.start, format!("{:032x}", me.boot.unwrap())),
-        port: 1,
+        process: Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+        port: Some(1),
         image: "local".to_owned(),
         labels: Vec::new(),
         network: None,
@@ -137,11 +137,11 @@ fn local_sandbox(root: &Path) -> PathBuf {
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
@@ -155,7 +155,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("box")),
             ("id", t("s1")),
         ]),
@@ -283,7 +283,13 @@ fn no_lease(root: &Path) {
 /// entry names it (call surface 2.0).
 fn workspace(root: &Path, n: u8, path: &Path) -> String {
     let id = format!("{n:064x}");
-    let record = WorkspaceRecord::mounted(id.clone(), None, "main", path.to_str().unwrap(), 0);
+    let record = WorkspaceRecord::mounted(
+        id.clone(),
+        None,
+        ("api", "shop"),
+        ("main", path.to_str().unwrap()),
+        0,
+    );
     let file = paths::workspace_dir(root, "s1").join(format!("{id}.json"));
     record.write(&file).unwrap();
     format!("s1:{}", path.display())
@@ -569,50 +575,6 @@ fn a_worker_reads_its_machine_s_files_and_neither_side_changes() {
     assert_eq!(files(&scratch.join("state")), guest);
     no_lease(&home);
     no_lease(&root);
-    std::fs::remove_dir_all(scratch).unwrap();
-}
-
-#[test]
-fn a_forwarded_sandbox_s_workspaces_are_named_from_the_home_s_records() {
-    let _turn = crate::serial();
-    let (scratch, home, root) = boxed("forwarded");
-    // the home reaches the daemon directly and keeps the Workspace
-    // records; the run folder is in the machine, which keeps none
-    let forward = map(&[("address", t("127.0.0.1:1")), ("machine", t("box"))]);
-    write_record(
-        &paths::sandbox_record(&home, "s1"),
-        &map(&[
-            ("name", t("s1")),
-            ("project", t("shop/api")),
-            ("machine", t("box")),
-            ("id", t("s1")),
-            ("runtime", t("namespaces")),
-            (
-                "daemon",
-                map(&[("name", t("layerfs-0a1b2c3d-s1")), ("forward", forward)]),
-            ),
-        ]),
-    )
-    .unwrap();
-    let folder = local_sandbox(&root);
-    std::fs::create_dir(folder.join("workspaces/2")).unwrap();
-    std::fs::create_dir(folder.join("workspaces/10")).unwrap();
-    let ten = workspace(&home, 10, &folder.join("workspaces/10"));
-    let two = workspace(&home, 2, &folder.join("workspaces/2"));
-    assert!(!paths::workspace_dir(&root, "s1").exists());
-    settle(&home);
-    let (before, guest) = (files(&home), files(&root));
-
-    let listed = files_of(&home, "box", &[("path", p(&folder.join("workspaces")))]).unwrap();
-    assert_eq!(
-        shown(&listed, &folder),
-        [
-            format!("workspaces/10 dir mount {ten}"),
-            format!("workspaces/2 dir mount {two}"),
-        ]
-    );
-    assert_eq!(files(&home), before);
-    assert_eq!(files(&root), guest);
     std::fs::remove_dir_all(scratch).unwrap();
 }
 

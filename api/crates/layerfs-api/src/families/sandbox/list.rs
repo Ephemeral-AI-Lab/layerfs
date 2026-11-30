@@ -14,10 +14,10 @@ const PAGE_BYTES: usize = 65536;
 
 /// One Workspace the home records.
 const WORKSPACE: Form = Form::of(&["workspace", "branch"], &[], &["workspace", "branch"]);
-/// One Sandbox: its name and project, its Workspaces, its state when not
+/// One Sandbox: its name and its daemons' Stores, its Workspaces, its state when not
 /// ready, then what its record holds.
 const ITEM: Form = Form::of(
-    &["sandbox", "project"],
+    &["sandbox", "stores"],
     &[
         "workspaces",
         "workspaces_not_listed",
@@ -29,7 +29,7 @@ const ITEM: Form = Form::of(
     ],
     &[
         "sandbox",
-        "project",
+        "stores",
         "workspaces",
         "workspaces_not_listed",
         "state",
@@ -119,7 +119,7 @@ fn item(sandbox: &ListedSandbox) -> SdkValue {
     ];
     let shown = [
         "sandbox",
-        "project",
+        "stores",
         "machine",
         "platform",
         "image",

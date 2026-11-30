@@ -1,11 +1,19 @@
-//! A Sandbox's record, `sandbox/<name>/record.json` (layout 3, #536 §5):
-//! facts and at most one `op` intent (§7.1). A create claims the name with
-//! its project, machine and an `op` (`sandbox.create`); its success records
-//! the backend, kernel route, runtime id, platform, runtime and image and
-//! drops the `op` in one write. A remove records its `op` (`sandbox.remove`)
-//! before it stops the runtime. On `native` the side that runs the Sandbox
-//! adds what reopens it (`daemon`) to the same file; its daemon keys are in
-//! `control.json` beside it. The name is the folder's: one read finds it.
+//! A Sandbox's record, `sandbox/<name>/record.json` (records layout 4,
+//! host mode and Sandbox environments): facts and at most one `op` intent
+//! (#536 §7.1). A Sandbox is an environment bound to no project: a create
+//! claims the name with its machine, the Workspaces each of its daemons
+//! holds at most (`workspaces`, K, when the create names one) and an `op`
+//! (`sandbox.create`); its success records the backend, kernel route,
+//! runtime id, platform, runtime and image and drops the `op` in one write.
+//! Each Store's daemon in it is one entry of `daemons`
+//! ([`super::DaemonEntry`]), written `starting` before the mount that starts
+//! it is sent. A remove records its `op` (`sandbox.remove`) before it stops
+//! the runtime. On `native` the side that runs the Sandbox adds what
+//! reopens its environment (`environment`) to the same file, and each
+//! daemon's record and keys in `daemon/<store>/`. The name is the folder's:
+//! one read finds it. A record of layout 3 (one project and one daemon) is
+//! refused with a recreate message ([`SandboxRecord::current`]); nothing
+//! migrates it.
 //! Its state is derived (`crate::status::state`, call surface 2.0); the one part a
 //! live read writes is why it is broken (`reason`, with the sentence in
 //! `error`) when `sandbox get` found it lost or not answering.
@@ -17,6 +25,7 @@
 //! is kept as read, and the file's order is kept, so a record read and
 //! written back is the same JSON.
 use super::daemon::DaemonRecord;
+use super::entry::DaemonEntry;
 use crate::route::machine::Started;
 use layerfs_home::disk::{self, paths, read_record, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
@@ -73,13 +82,19 @@ fn generation(home: &Path, name: &str, machine: &str) -> Result<String> {
     ))
 }
 
+/// The records layout a Sandbox record of this build carries (`layout`):
+/// environments bound to no project, one daemon per Store.
+pub const LAYOUT: i64 = 4;
+
 /// The fields a Sandbox record knows.
 #[derive(Clone, Debug, PartialEq)]
 enum Field {
     V(i64),
+    Layout(i64),
     Name(String),
-    Project(String),
     Machine(String),
+    Workspaces(i64),
+    Daemons(Vec<DaemonEntry>),
     Created(i64),
     Generation(String),
     Op(Op),
@@ -92,7 +107,7 @@ enum Field {
     RuntimeId(String),
     /// A namespaces Sandbox's own network: `lfs<id12> <address>/31`.
     Network(String),
-    Daemon(DaemonRecord),
+    Environment(DaemonRecord),
     MachineStopped(bool),
     MachineStopUnknown(bool),
     Reason(String),
@@ -104,9 +119,17 @@ impl fields::Field for Field {
         let text = || fields::text(value);
         Some(match name {
             "v" => Self::V(fields::int(value)?),
+            "layout" => Self::Layout(fields::int(value)?),
             "name" => Self::Name(text()?),
-            "project" => Self::Project(text()?),
             "machine" => Self::Machine(text()?),
+            "workspaces" => Self::Workspaces(fields::int(value)?),
+            "daemons" => Self::Daemons(match value {
+                SdkValue::List(items) => items
+                    .iter()
+                    .map(DaemonEntry::decode)
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            }),
             "created" => Self::Created(fields::int(value)?),
             "generation" => Self::Generation(text()?),
             intent::FIELD => Self::Op(Op::decode(value)?),
@@ -118,7 +141,7 @@ impl fields::Field for Field {
             "route" => Self::Route(text()?),
             "runtime_id" => Self::RuntimeId(text()?),
             "network" => Self::Network(text()?),
-            "daemon" => Self::Daemon(DaemonRecord::decode(value)?),
+            "environment" => Self::Environment(DaemonRecord::decode(value)?),
             "machine_stopped" => Self::MachineStopped(match value {
                 SdkValue::Bool(v) => *v,
                 _ => return None,
@@ -136,9 +159,11 @@ impl fields::Field for Field {
     fn name(&self) -> &'static str {
         match self {
             Self::V(_) => "v",
+            Self::Layout(_) => "layout",
             Self::Name(_) => "name",
-            Self::Project(_) => "project",
             Self::Machine(_) => "machine",
+            Self::Workspaces(_) => "workspaces",
+            Self::Daemons(_) => "daemons",
             Self::Created(_) => "created",
             Self::Generation(_) => "generation",
             Self::Op(_) => intent::FIELD,
@@ -150,7 +175,7 @@ impl fields::Field for Field {
             Self::Route(_) => "route",
             Self::RuntimeId(_) => "runtime_id",
             Self::Network(_) => "network",
-            Self::Daemon(_) => "daemon",
+            Self::Environment(_) => "environment",
             Self::MachineStopped(_) => "machine_stopped",
             Self::MachineStopUnknown(_) => "machine_stop_unknown",
             Self::Reason(_) => "reason",
@@ -160,12 +185,16 @@ impl fields::Field for Field {
 
     fn encode(&self) -> SdkValue {
         match self {
-            Self::V(n) | Self::Created(n) => SdkValue::Int(*n),
+            Self::V(n) | Self::Layout(n) | Self::Workspaces(n) | Self::Created(n) => {
+                SdkValue::Int(*n)
+            }
             Self::Op(op) => op.to_record().clone(),
-            Self::Daemon(daemon) => daemon.to_record(),
+            Self::Daemons(daemons) => {
+                SdkValue::List(daemons.iter().map(DaemonEntry::to_record).collect())
+            }
+            Self::Environment(environment) => environment.to_record(),
             Self::MachineStopped(v) | Self::MachineStopUnknown(v) => SdkValue::Bool(*v),
             Self::Name(text)
-            | Self::Project(text)
             | Self::Machine(text)
             | Self::Generation(text)
             | Self::Id(text)
@@ -210,26 +239,30 @@ impl SandboxRecord {
         Ok(read_record(&path)?.map(|value| Self::from_record(name, value)))
     }
 
-    /// The record a create claims the name with in `home`: the project, the
-    /// machine, now, this create's generation and its intent `op`.
+    /// The record a create claims the name with in `home`: this layout,
+    /// the machine, the Workspaces each daemon holds at most when the
+    /// create names it, now, this create's generation and its intent `op`.
     pub fn creating(
         home: &Path,
         name: &str,
-        project: &str,
         machine: &str,
+        workspaces: Option<u32>,
         op: &Op,
     ) -> Result<Self> {
-        let fields = Fields::of([
+        let mut known = vec![
+            Field::Layout(LAYOUT),
             Field::Name(name.to_owned()),
-            Field::Project(project.to_owned()),
             Field::Machine(machine.to_owned()),
+        ];
+        known.extend(workspaces.map(|k| Field::Workspaces(i64::from(k))));
+        known.extend([
             Field::Created(disk::now_ms()),
             Field::Generation(generation(home, name, machine)?),
             Field::Op(op.clone()),
         ]);
         Ok(Self {
             name: name.to_owned(),
-            fields,
+            fields: Fields::of(known),
         })
     }
 
@@ -254,19 +287,19 @@ impl SandboxRecord {
         self
     }
 
-    /// What the side that runs a Sandbox records once it started (on
-    /// `native`, in the home's record): its name, `project`, backend,
-    /// kernel route and runtime id (`facts`) and what reopens it (`daemon`),
-    /// the record's other fields kept.
-    pub fn with_start(mut self, project: String, facts: [String; 3], daemon: DaemonRecord) -> Self {
+    /// What the side that runs a Sandbox records once its environment
+    /// started (on `native`, in the home's record): this layout, its name,
+    /// backend, kernel route and runtime id (`facts`) and what reopens it
+    /// (`environment`), the record's other fields kept.
+    pub fn with_start(mut self, facts: [String; 3], environment: DaemonRecord) -> Self {
         let [backend, route, runtime_id] = facts;
         for field in [
+            Field::Layout(LAYOUT),
             Field::Name(self.name.clone()),
-            Field::Project(project),
             Field::Backend(backend),
             Field::Route(route),
             Field::RuntimeId(runtime_id),
-            Field::Daemon(daemon),
+            Field::Environment(environment),
         ] {
             self.fields.set(field);
         }
@@ -311,10 +344,99 @@ impl SandboxRecord {
         self
     }
 
-    /// The record with what reopens it, `daemon`.
-    pub fn with_daemon(mut self, daemon: DaemonRecord) -> Self {
-        self.fields.set(Field::Daemon(daemon));
+    /// Whether it is a record of this layout ([`LAYOUT`]): one of layout 3
+    /// (a project and its one daemon) is refused with a recreate message
+    /// (`crate::record::reopen::layout_3`), never migrated.
+    pub fn current(&self) -> bool {
+        self.fields.get(|f| match f {
+            Field::Layout(n) => Some(*n),
+            _ => None,
+        }) == Some(LAYOUT)
+    }
+
+    /// The Workspaces each of its daemons holds at most, when its create
+    /// named it (`--workspaces`).
+    pub fn workspaces(&self) -> Option<u32> {
+        self.fields
+            .get(|f| match f {
+                Field::Workspaces(n) => Some(*n),
+                _ => None,
+            })
+            .and_then(|n| u32::try_from(n).ok())
+    }
+
+    /// Its daemons, one per Store, as its home records them.
+    pub fn daemons(&self) -> Vec<DaemonEntry> {
+        self.fields
+            .get(|f| match f {
+                Field::Daemons(daemons) => Some(daemons.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The entry of its daemon of Store `store`, if it records one.
+    pub fn daemon_of(&self, store: &str) -> Option<DaemonEntry> {
+        (self.daemons().into_iter()).find(|entry| entry.store() == Some(store))
+    }
+
+    /// The record with `entry` as its daemon of that entry's Store, in place
+    /// of one it had, or last.
+    pub fn with_daemon_entry(mut self, entry: DaemonEntry) -> Self {
+        let mut daemons = self.daemons();
+        match (daemons.iter_mut()).find(|known| known.store() == entry.store()) {
+            Some(known) => *known = entry,
+            None => daemons.push(entry),
+        }
+        self.fields.set(Field::Daemons(daemons));
         self
+    }
+
+    /// The record after a mount of Store `store` answered (D6), or `None`
+    /// when it stays as it is: `runs` says a daemon of that Store runs in
+    /// the Sandbox (the mount succeeded, or was refused after placement),
+    /// `Some(false)` that the mount was refused before any daemon started,
+    /// `None` that its outcome is unknown; `added` that this mount wrote
+    /// the entry `starting`. A daemon that runs is recorded `started`, and
+    /// recorded anew (holding at most `workspaces`) when its entry is gone:
+    /// another mount that wrote it may have been refused and dropped it
+    /// meanwhile, and the Store must still read as in use. Only the mount
+    /// that added a `starting` entry drops it on a refusal.
+    pub fn after_mount(
+        self,
+        store: &str,
+        workspaces: u32,
+        (runs, added): (Option<bool>, bool),
+    ) -> Option<Self> {
+        match (runs, self.daemon_of(store)) {
+            (Some(true), Some(entry)) if entry.is_starting() => {
+                Some(self.with_daemon_entry(entry.started()))
+            }
+            (Some(true), None) => {
+                let entry = DaemonEntry::starting(store, workspaces).started();
+                Some(self.with_daemon_entry(entry))
+            }
+            (Some(false), Some(entry)) if added && entry.is_starting() => {
+                Some(self.without_daemon(store))
+            }
+            _ => None,
+        }
+    }
+
+    /// The record without its daemon of Store `store`.
+    pub fn without_daemon(mut self, store: &str) -> Self {
+        let daemons = (self.daemons().into_iter())
+            .filter(|entry| entry.store() != Some(store))
+            .collect();
+        self.fields.set(Field::Daemons(daemons));
+        self
+    }
+
+    /// The Stores its daemons serve, as its home records them.
+    pub fn stores(&self) -> Vec<String> {
+        (self.daemons().iter())
+            .filter_map(|entry| entry.store().map(str::to_owned))
+            .collect()
     }
 
     /// The record of a Sandbox whose runtime ended: its `id` null, so
@@ -382,14 +504,6 @@ impl SandboxRecord {
     pub fn generation(&self) -> Option<&str> {
         self.text(|f| match f {
             Field::Generation(text) => Some(text),
-            _ => None,
-        })
-    }
-
-    /// Its project, `<store>/<project>`, as recorded.
-    pub fn project(&self) -> Option<&str> {
-        self.text(|f| match f {
-            Field::Project(text) => Some(text),
             _ => None,
         })
     }
@@ -491,12 +605,31 @@ impl SandboxRecord {
         self
     }
 
-    /// What reopens it, when its record keeps that (`daemon`).
-    pub fn daemon(&self) -> Option<&DaemonRecord> {
+    /// What reopens its environment, when its record keeps that
+    /// (`environment`, written by the side that runs it).
+    pub fn environment(&self) -> Option<&DaemonRecord> {
         self.fields.get(|f| match f {
-            Field::Daemon(daemon) => Some(daemon),
+            Field::Environment(environment) => Some(environment),
             _ => None,
         })
+    }
+
+    /// [`Self::environment`]: what reopens the Sandbox's runtime (records
+    /// layout 4: its environment; each daemon has its own record).
+    pub fn daemon(&self) -> Option<&DaemonRecord> {
+        self.environment()
+    }
+
+    /// The one daemon a layout 3 record named (`daemon`), kept as read:
+    /// such a record is refused with a recreate message, never migrated.
+    pub fn layout_3_daemon(&self) -> Option<DaemonRecord> {
+        (self.fields.kept("daemon")).and_then(DaemonRecord::decode)
+    }
+
+    /// Whether it is a started record of an earlier layout (3): neither
+    /// this layout nor a create's claim, but a runtime id or a daemon.
+    pub fn outdated(&self) -> bool {
+        !self.current() && (self.id().is_some() || self.layout_3_daemon().is_some())
     }
 
     /// The container of a Sandbox recorded under the retired docker
@@ -509,8 +642,11 @@ impl SandboxRecord {
         if !self.retired() {
             return None;
         }
-        let kept = (self.daemon()).and_then(DaemonRecord::name);
-        Some(kept.map(str::to_owned))
+        // a docker record is of layout 3, which named its runtime `daemon`
+        let kept = (self.fields.kept("daemon"))
+            .and_then(DaemonRecord::decode)
+            .and_then(|daemon| daemon.name().map(str::to_owned));
+        Some(kept)
     }
 
     /// Whether it was recorded under the retired docker backend (D-8): see

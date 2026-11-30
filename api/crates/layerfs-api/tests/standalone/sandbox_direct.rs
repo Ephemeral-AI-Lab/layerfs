@@ -224,11 +224,7 @@ fn ssh_is_refused_and_docker_goes_through_its_worker() {
     let (code, message) = call(
         &home,
         "sandbox.create",
-        &[
-            ("project", t("shop/api")),
-            ("name", t("t1")),
-            ("machine", t("box")),
-        ],
+        &[("name", t("t1")), ("machine", t("box"))],
     )
     .unwrap_err();
     assert_eq!(code, "Unsupported", "{message}");
@@ -244,15 +240,12 @@ fn ssh_is_refused_and_docker_goes_through_its_worker() {
     call(
         &home,
         "sandbox.create",
-        &[
-            ("project", t("dock/api")),
-            ("name", t("d1")),
-            ("machine", t("docker")),
-        ],
+        &[("name", t("d1")), ("machine", t("docker"))],
     )
     .unwrap();
     let dir = paths::sandbox_dir(&home, "d1");
-    assert!(!dir.join("control.json").exists());
+    // records layout 4: no daemon's keys here
+    assert!(!dir.join("daemon").exists());
     let record = read_record(&dir.join("record.json")).unwrap().unwrap();
     assert!(record.get("daemon").is_none(), "{record:?}");
     let (code, message) = call(&home, "workspace.status", &[("workspace", t("d1:x"))]).unwrap_err();

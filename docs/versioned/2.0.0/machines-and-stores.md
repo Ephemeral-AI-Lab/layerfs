@@ -198,6 +198,14 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   sqlite Store returns or a Sandbox on it closes, its write-ahead log is
   checkpointed into the file and truncated (#86), unless another process
   was still writing or reading it then.
+- One exception (owner, 2026-11-30, amending D11 for host mode): a
+  host-mode daemon may end itself after an idle grace period. Its setup's
+  `idle_exit { after_ms, guard }` makes it wait that long with no bound
+  Workspace, take the environment's guard lock without waiting, close its
+  Store, log `LAYERFS_DAEMON_IDLE_EXIT` and exit 0. Without `idle_exit` a
+  daemon never ends by itself. Machines, workers and Sandbox daemons stay
+  manual; `tools/check_product_boundary.py` admits only the daemon's own
+  idle exit.
 - A call that needs the worker of a machine whose record has no `vm_name`
   is refused before anything is dialled, with the chain of removes of what
   is on it (the machine's own last) as its fix: a machine call `Failed`, a
@@ -306,11 +314,11 @@ its owner exits. Direct PostgreSQL calls continue while the host is stopped.
   on Linux included (its sqlite Stores live in a Docker volume). Checked in
   the terminal pass on a Linux VM.
 - Workspace calls skip the worker where the caller reaches the Sandbox's
-  daemon (#535 G4). On `lima`, `sandbox.create` (through the
-  worker) answers the daemon's port and keys, and the caller forwards the
-  port to its own loopback (`ssh -L`). The
-  keys go to the home's `sandbox/<name>/control.json` (0600), the forward
-  to its record. `workspace.mount`, `commit`, `unmount`, `status` and
+  daemons (#535 G4). On `lima`, the mount that starts a Store's daemon
+  (through the worker) answers that daemon's port and keys, and the caller
+  forwards the port to its own loopback (`ssh -L`). The keys go to the
+  home's `sandbox/<name>/daemon/<store>/control.json` (0600), the forward
+  to that daemon's entry of the record (records layout 4). `workspace.mount`, `commit`, `unmount`, `status` and
   `sandbox.get`'s Workspace list then go from the caller straight to the
   daemon; the Workspace records are in the home's `sandbox/<name>/`. A
   Branch lookup (mount) or head read (status) on a sqlite Store still goes
@@ -606,14 +614,13 @@ stopped host machine, other platforms, and SDK calls.
   Sandbox or Workspace uses the Store.
 - `project init` into a PostgreSQL Store runs in the caller's process,
   under the Store's lease. PostgreSQL is built into every artifact.
-- A PostgreSQL Store is on no machine and has no default machine. A
-  Sandbox of it runs on the machine `sandbox create --machine M` names, or,
-  with none named, on the one machine attached to the Store (none attached
-  is refused with `store attach` as its fix; several are listed and one
-  must be named). The machine must be attached to the Store (refused
+- A PostgreSQL Store is on no machine and has no default machine. Its
+  daemon runs in the Sandbox a `workspace mount --sandbox S` names, on
+  that Sandbox's machine (records layout 4: a Sandbox is bound to no
+  Store). The machine must be attached to the Store (the mount is refused
   `InvalidInput`, with `store attach` as its fix, otherwise) and its
-  platform must run PostgreSQL Sandboxes (`host` on
-  macOS and Linux, `docker`, `lima`, `apple-container`); `sandbox create`
+  platform must run PostgreSQL daemons (`host` on macOS and Linux,
+  `docker`, `lima`, `apple-container`); the mount that starts the daemon
   checks from the machine that the server answers and holds this Store.
   The URL is dialled exactly as configured, never rewritten. On a machine
   that does not share this computer's loopback (`docker` on Docker
@@ -625,8 +632,8 @@ stopped host machine, other platforms, and SDK calls.
   connect the Store again with an address the machine reaches (`layerfs
   store connect <store> <url>`); the host machine and `docker` on a Linux Engine
   share the loopback and dial it as given. A Sandbox resolves names as its
-  machine does. Only the calls that dial the URL (`sandbox create`,
-  Commit, a Workspace status) are refused for it: a Sandbox whose URL its
+  machine does. Only the calls that dial the URL (the mount that starts
+  its daemon, Commit, a Workspace status) are refused for it: a Sandbox whose URL its
   machine cannot dial can still be read and removed. A forced `sandbox
   remove` there still ends the mount intent each of its Workspaces held:
   the machine closes the Sandbox without the URL and hands those intents

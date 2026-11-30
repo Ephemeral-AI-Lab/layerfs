@@ -15,6 +15,10 @@ pub struct WorkspaceApi<'a> {
     /// A mount through this channel asks for the kernel's writeback cache
     /// ([`Request::AttachWith`]); false keeps [`Request::Attach`].
     pub writeback: bool,
+    /// The existing empty folder a mount through this channel attaches at
+    /// (a host mount's `--path`, [`Request::AttachWith`]'s `target`); none
+    /// mounts in the daemon's mount home.
+    pub target: Option<String>,
 }
 impl<'a> WorkspaceApi<'a> {
     /// Borrows this Sandbox's original authenticated filesystem control owner.
@@ -29,6 +33,7 @@ impl<'a> WorkspaceApi<'a> {
             control,
             place: MountPlace::default(),
             writeback: false,
+            target: None,
         }
     }
     /// Gives a mount through this channel the place it belongs to (its
@@ -37,6 +42,13 @@ impl<'a> WorkspaceApi<'a> {
     #[must_use]
     pub fn placed(mut self, place: MountPlace) -> Self {
         self.place = place;
+        self
+    }
+    /// Mounts through this channel attach at `target` when given
+    /// ([`Self::target`]).
+    #[must_use]
+    pub fn at_target(mut self, target: Option<String>) -> Self {
+        self.target = target;
         self
     }
     /// Mounts through this channel ask for the kernel's writeback cache

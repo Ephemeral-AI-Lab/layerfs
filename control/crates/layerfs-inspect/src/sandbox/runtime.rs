@@ -137,6 +137,15 @@ pub(super) fn local(home: &Path, record: &SandboxRecord, checks: &mut Checks) ->
     if !matches!(daemon.runtime(), Some("process" | "namespaces")) {
         return true;
     }
+    // records layout 4: a native environment is folders only, with no
+    // process of its own (its daemons are checked through their keys)
+    if daemon.runtime() == Some("process") && daemon.pid().is_none() {
+        checks.pass(
+            ID,
+            "it is a native environment: folders, with no process of its own",
+        );
+        return true;
+    }
     let pid = daemon.pid().and_then(|p| u32::try_from(p).ok());
     let start = daemon.start().and_then(|s| s.parse::<u64>().ok());
     let boot = (daemon.boot())

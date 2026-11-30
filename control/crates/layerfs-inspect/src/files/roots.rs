@@ -31,6 +31,8 @@ pub(super) const HOME: &str = "tmp";
 pub(super) const OUTPUTS: &str = "exec";
 /// The daemon's log in a run folder.
 pub(super) const LOG: &str = "daemon.log";
+/// A run folder's Store daemons' folders, `daemon/<store>/` (records layout 4).
+const DAEMONS: &str = "daemon";
 /// The folder of a run folder that holds its Workspace mounts.
 const WORKSPACES: &str = "workspaces";
 /// The uid a Sandbox's commands run as when its record names none.
@@ -114,6 +116,13 @@ pub(super) fn kept(root: &Path, path: &Path) -> Kept {
         return match names[at + 1].to_str() {
             Some("config" | "overlay" | "rootfs") => Kept::Restricted,
             Some(LOG) if names.len() == at + 2 => Kept::Log,
+            // records layout 4: one Store daemon's folder, `daemon/<store>/`,
+            // holds that daemon's setup, overlays and log
+            Some(DAEMONS) if names.len() > at + 3 => match names[at + 3].to_str() {
+                Some("config" | "overlay") => Kept::Restricted,
+                Some(LOG) if names.len() == at + 4 => Kept::Log,
+                _ => Kept::Open,
+            },
             Some(WORKSPACES) if names.len() > at + 2 => Kept::Workspace,
             // the image cache's own locks, beside its unpacked images
             Some(lock)
@@ -330,9 +339,8 @@ pub(super) fn sandbox(
         .collect();
     // the run folder is LayerFS's own; its two entries are `stat`ed as
     // entries, nothing is followed
-    let folder = Base::open(run, View::Beneath)
-        .and_then(|base| base.open_at(Path::new("")))
-        .map_err(|why| refusal(CALL, run, why))?;
+    let base = Base::open(run, View::Beneath).map_err(|why| refusal(CALL, run, why))?;
+    let folder = (base.open_at(Path::new(""))).map_err(|why| refusal(CALL, run, why))?;
     for (name, kind, shown, role) in [
         (HOME, Kind::Folder, "folder", "home"),
         (LOG, Kind::File, "file", "log"),
@@ -350,10 +358,39 @@ pub(super) fn sandbox(
             entries.push(SdkValue::Map(root));
         }
     }
+    // records layout 4: each Store daemon's own log, `daemon/<store>/daemon.log`
+    entries.extend(daemon_logs(&base, run));
     if rooted {
         let mut root = entry("/", 1, "folder", None);
         root.push(("role".to_owned(), SdkValue::text("root")));
         entries.push(SdkValue::Map(root));
     }
     Ok(page_of(entries))
+}
+
+/// A `log` entry, with its `store`, for the log of each Store daemon whose
+/// folder run folder `base` (at `run`) holds; names are listed, nothing
+/// is followed, and a folder that cannot be read lists none.
+fn daemon_logs(base: &Base, run: &Path) -> Vec<SdkValue> {
+    let Ok(daemons) = base.open_at(Path::new(DAEMONS)) else {
+        return Vec::new();
+    };
+    let mut stores = Vec::new();
+    let _ = daemons.names(&mut |name| {
+        stores.extend(std::str::from_utf8(name).ok().map(str::to_owned));
+        stores.len() < MOST
+    });
+    stores.sort();
+    (stores.into_iter())
+        .filter_map(|store| {
+            let own = base.open_at(&Path::new(DAEMONS).join(&store)).ok()?;
+            let stat = own.stat_of(OsStr::new(LOG)).ok()?;
+            let path = run.join(DAEMONS).join(&store).join(LOG);
+            let mut log = (stat.kind == Kind::File)
+                .then(|| entry(&path.to_string_lossy(), 1, "file", Some(&stat)))?;
+            log.push(("role".to_owned(), SdkValue::text("log")));
+            log.push(("store".to_owned(), SdkValue::text(store)));
+            Some(SdkValue::Map(log))
+        })
+        .collect()
 }

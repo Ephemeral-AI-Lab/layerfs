@@ -83,6 +83,7 @@ const WORDS: &[(&str, &str)] = &[
     ("tag", "T"),
     ("units", "JSON"),
     ("user", "U"),
+    ("workspaces", "K"),
     ("wsl", "D"),
 ];
 

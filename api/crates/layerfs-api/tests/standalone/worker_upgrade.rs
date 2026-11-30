@@ -136,19 +136,26 @@ fn this_process_s_lease_refuses_in_use_and_drops_the_operation() {
     assert_eq!(file_state(&home), before);
 }
 
-/// F: a Sandbox of one of the Store's projects is `InUse` (the control
-/// call reads the Sandbox records).
+/// F: a Sandbox running a daemon of the Store is `InUse` (the control
+/// call reads the Sandbox records; records layout 4).
 #[test]
-fn a_sandbox_of_its_projects_refuses_in_use() {
+fn a_sandbox_running_its_daemon_refuses_in_use() {
     let Some(home) = home_with_shop("sandbox") else {
         return;
     };
     let before = file_state(&home);
     let sandbox = SdkValue::map([
         ("v", SdkValue::Int(1)),
+        ("layout", SdkValue::Int(4)),
         ("name", t("s1")),
-        ("project", t("shop/web")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        (
+            "daemons",
+            SdkValue::List(vec![SdkValue::map([
+                ("store", t("shop")),
+                ("state", t("started")),
+            ])]),
+        ),
     ]);
     write_record(&paths::sandbox_record(&home, "s1"), &sandbox).unwrap();
     let (outcome, _) = upgrade(&home);

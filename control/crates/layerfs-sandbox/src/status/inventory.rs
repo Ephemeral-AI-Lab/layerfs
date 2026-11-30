@@ -5,6 +5,7 @@
 //! Sandboxes), and the checks the calls that need them make. Layout 3
 //! keeps each Sandbox at `sandbox/<name>/`: a Sandbox by name is one read;
 //! only the relationships (by machine, Store or project) list `sandbox/*`.
+use crate::record::built_ins::is_host;
 use crate::status::state::remove_fix;
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, with_next};
@@ -124,10 +125,13 @@ pub fn stores_on(home: &Path, machine: &str) -> Result<Vec<String>> {
     Ok(on)
 }
 
-/// The Sandboxes whose record names machine `machine`.
+/// The Sandboxes whose record names machine `machine`; the host
+/// environment only while a daemon of it runs (H-5: one whose daemons all
+/// ended itself idle holds its machine no longer).
 pub fn sandboxes_on(home: &Path, machine: &str) -> Result<Vec<String>> {
     let on = sandboxes(home)?.into_iter();
     let on = on.filter(|sandbox| sandbox.machine() == machine);
+    let on = on.filter(|sandbox| !crate::record::built_ins::idle(home, sandbox));
     Ok(on.map(|sandbox| sandbox.name().to_owned()).collect())
 }
 
@@ -141,12 +145,12 @@ pub fn hosted_on(home: &Path, machine: &str) -> Result<Vec<String>> {
     Ok(hosted.map(|record| record.name().to_owned()).collect())
 }
 
-/// The Sandboxes, of any machine, whose project is in Store `store`.
+/// The Sandboxes, of any machine, in which a daemon of Store `store` runs
+/// or is starting (records layout 4: their home records' `daemons`, D6).
 pub fn sandboxes_of_store(home: &Path, store: &str) -> Result<Vec<String>> {
-    let of = sandboxes(home)?.into_iter().filter(|sandbox| {
-        let project = sandbox.project().unwrap_or("");
-        project.split_once('/').map(|(s, _)| s) == Some(store)
-    });
+    // a host daemon that ended itself idle holds its Store no longer (H-5)
+    let of = (sandboxes(home)?.into_iter())
+        .filter(|sandbox| crate::record::built_ins::holds(home, sandbox, store));
     Ok(of.map(|sandbox| sandbox.name().to_owned()).collect())
 }
 
@@ -157,10 +161,7 @@ pub fn store_idle_on(home: &Path, store: &str, machine: &str) -> Result<()> {
     let on: Vec<String> = sandboxes(home)?
         .into_iter()
         .filter(|sandbox| sandbox.machine() == machine)
-        .filter(|sandbox| {
-            let project = sandbox.project().unwrap_or("");
-            project.split_once('/').map(|(s, _)| s) == Some(store)
-        })
+        .filter(|sandbox| crate::record::built_ins::holds(home, sandbox, store))
         .map(|sandbox| sandbox.name().to_owned())
         .collect();
     if on.is_empty() {
@@ -178,14 +179,29 @@ pub fn store_idle_on(home: &Path, store: &str, machine: &str) -> Result<()> {
     );
     let refusal = in_use(message, related("sandbox", &on));
     let refusal = with_next(refusal, "sandboxes", listed(&on));
-    Err(with_fix(refusal, then(&on, &detach)))
+    Err(then(refusal, &on, &detach))
 }
 
-/// The Sandboxes of project `project` (`<store>/<project>`).
+/// The Sandboxes that may hold a Workspace of project `project`
+/// (`<store>/<project>`): one whose folder in this home records such a
+/// Workspace, and one with a daemon of its Store whose Workspace records
+/// are its machine's worker's, not this home's (records layout 4).
 pub fn sandboxes_of_project(home: &Path, project: &str) -> Result<Vec<String>> {
-    let of = sandboxes(home)?.into_iter();
-    let of = of.filter(|sandbox| sandbox.project() == Some(project));
-    Ok(of.map(|sandbox| sandbox.name().to_owned()).collect())
+    let store = project.split_once('/').map_or("", |(store, _)| store);
+    let mut of = Vec::new();
+    for sandbox in sandboxes(home)? {
+        if !crate::record::built_ins::holds(home, &sandbox, store) {
+            continue;
+        }
+        let here = layerfs_machine::runs_here(home, sandbox.machine()).unwrap_or(false);
+        let holds = !here
+            || (crate::record::discovery::workspaces(&sandbox.dir(home))?.iter())
+                .any(|(_, workspace)| workspace.qualified().as_deref() == Some(project));
+        if holds {
+            of.push(sandbox.name().to_owned());
+        }
+    }
+    Ok(of)
 }
 
 /// `machine.remove`: refused `InUse` while the machine holds Stores,
@@ -256,7 +272,7 @@ pub fn can_remove_machine(home: &Path, name: &str) -> Result<()> {
     } else if stores.is_empty() && hosted.is_empty() && !stopped {
         // Sandboxes alone: removing them lets the machine go, when it runs
         let last = format!("layerfs machine remove {}", shell_word(name));
-        refusal = with_fix(refusal, then(sandboxes, &last));
+        refusal = then(refusal, sandboxes, &last);
     }
     Err(refusal)
 }
@@ -278,13 +294,8 @@ pub fn can_stop_machine(home: &Path, name: &str) -> Result<()> {
     );
     let refusal = in_use(message, related("sandbox", &sandboxes));
     let refusal = with_next(refusal, "sandboxes", listed(&sandboxes));
-    Err(with_fix(
-        refusal,
-        then(
-            &sandboxes,
-            &format!("layerfs machine stop {}", shell_word(name)),
-        ),
-    ))
+    let stop = format!("layerfs machine stop {}", shell_word(name));
+    Err(then(refusal, &sandboxes, &stop))
 }
 
 /// `Sandbox a` or `Sandboxes a, b`.
@@ -300,15 +311,34 @@ fn listed(names: &[String]) -> SdkValue {
     SdkValue::List(names.iter().map(SdkValue::text).collect())
 }
 
-/// One shell line: `layerfs sandbox remove` of each of `sandboxes`, then
-/// `last` when there is one, joined by `&&`.
-fn then(sandboxes: &[String], last: &str) -> String {
-    let removes = sandboxes.iter().map(|s| remove_fix(s));
-    let steps: Vec<String> = removes
-        .chain((!last.is_empty()).then(|| last.to_owned()))
+/// `refusal` with a `fix`: one shell line, `layerfs sandbox remove` of
+/// each of `sandboxes`, then `last` when there is one, joined by `&&`. The
+/// host environment is never removed, so it has no step: when it holds the
+/// entity, the message says what frees it instead ([`HOST_NOTE`]), and a
+/// fix that would only have `last` is none (`last` would be refused too).
+fn then(refusal: SdkRefusal, sandboxes: &[String], last: &str) -> SdkRefusal {
+    let host = sandboxes.iter().any(|s| is_host(s));
+    let mut refusal = refusal;
+    if host {
+        refusal.message.push_str(HOST_NOTE);
+    }
+    let removes: Vec<String> = (sandboxes.iter())
+        .filter(|s| !is_host(s))
+        .map(|s| remove_fix(s))
         .collect();
-    steps.join(" && ")
+    if removes.is_empty() && (host || last.is_empty()) {
+        return refusal;
+    }
+    let steps: Vec<String> = (removes.into_iter())
+        .chain((!last.is_empty() && !host).then(|| last.to_owned()))
+        .collect();
+    with_fix(refusal, steps.join(" && "))
 }
+
+/// What frees an entity the host environment holds: it is never removed,
+/// and its daemons end by themselves once idle (H-5).
+const HOST_NOTE: &str = "; the host environment is never removed: unmount its Workspaces \
+     (`layerfs workspace list --sandbox host`) and its daemons end by themselves once idle";
 
 /// `{kind, name}` for each of `names`, as `detail.related` lists them.
 fn related(kind: &str, names: &[String]) -> Vec<SdkValue> {
@@ -347,7 +377,7 @@ pub fn can_change_machine(home: &Path, name: &str) -> Result<()> {
         },
     );
     let refusal = with_next(refusal, "sandboxes", listed(&running));
-    Err(with_fix(refusal, then(&running, "")))
+    Err(then(refusal, &running, ""))
 }
 
 /// `project.delete`: refused `Busy` while a Sandbox of `project`
@@ -413,7 +443,8 @@ pub(crate) fn store_idle_with(
         why.push(format!("Store {store} has running Sandboxes: {names}"));
     }
     if why.is_empty() {
-        return Ok(());
+        // free: the host environment forgets a daemon of it that ended
+        return crate::record::built_ins::forget_held_by_none(home, store);
     }
     let pids: Vec<String> = holders.iter().map(u32::to_string).collect();
     let mut held = related("lease", &pids);
@@ -424,7 +455,7 @@ pub(crate) fn store_idle_with(
     }
     // Sandboxes alone: removing them frees the Store
     if holders.is_empty() {
-        refusal = with_fix(refusal, then(&sandboxes, ""));
+        refusal = then(refusal, &sandboxes, "");
     }
     Err(refusal)
 }

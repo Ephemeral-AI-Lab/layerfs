@@ -403,45 +403,72 @@ fn local_sandbox(root: &Path, home_id: &str, endpoint: SocketAddr, items: &[SdkV
     sandbox_named(root, &name, endpoint, items);
 }
 
-/// [`local_sandbox`], under the run-folder name `name`.
+/// [`local_sandbox`], under the run-folder name `name` (records layout 4):
+/// its environment (folders only: its run folder is made) and, in it, the daemon
+/// of Store `shop` that the stand-in at `endpoint` plays, with its records
+/// and keys in the Sandbox folder's `daemon/shop/`.
 fn sandbox_named(root: &Path, name: &str, endpoint: SocketAddr, items: &[SdkValue]) {
     let name = name.to_owned();
     let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
-    let daemon = DaemonRecord::local(Local {
-        platform: "macos".to_owned(),
-        name: name.clone(),
-        container: "ab".repeat(32),
-        runtime: "process",
-        uid: home::flock::euid(),
-        gid: home::flock::egid(),
-        directory: paths::run_root(root).join(&name).display().to_string(),
-        process: (me.pid, me.start, format!("{:032x}", me.boot.unwrap())),
-        port: endpoint.port(),
-        image: "local".to_owned(),
-        labels: Vec::new(),
-        network: None,
-    });
+    let env = paths::run_root(root).join(&name);
+    std::fs::create_dir_all(&env).unwrap();
+    let local = |directory: &Path, process: Option<(u32, u64, String)>| {
+        DaemonRecord::local(Local {
+            platform: "macos".to_owned(),
+            name: name.clone(),
+            container: "ab".repeat(32),
+            runtime: "process",
+            uid: home::flock::euid(),
+            gid: home::flock::egid(),
+            directory: directory.display().to_string(),
+            port: process.as_ref().map(|_| endpoint.port()),
+            process,
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        })
+    };
+    let daemon = local(
+        &env.join("daemon").join("shop"),
+        Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+    )
+    .of_store("shop", 16);
     write_record(
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
-            ("daemon", daemon.to_record()),
+            ("environment", local(&env, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![map(&[
+                    ("store", t("shop")),
+                    ("workspaces", SdkValue::Int(16)),
+                    ("state", t("started")),
+                ])]),
+            ),
         ]),
     )
     .unwrap();
-    write_record(&paths::sandbox_control(root, "s1"), &keys(endpoint)).unwrap();
+    let folder = paths::sandbox_dir(root, "s1").join("daemon").join("shop");
+    home::private_dir(folder.parent().unwrap()).unwrap();
+    home::private_dir(&folder).unwrap();
+    write_record(&folder.join("record.json"), &daemon.to_record()).unwrap();
+    layerfs_home::secret::keys::save_daemon_keys(&folder, &keys(endpoint)).unwrap();
     for item in items {
         let id = item.get_text("workspace").unwrap();
         let n = item.get_int("namespace").unwrap();
         let record = WorkspaceRecord::mounted(
             id.to_owned(),
             name_of(n).as_deref(),
-            item.get_text("branch").unwrap(),
-            item.get_text("directory").unwrap(),
+            ("api", "shop"),
+            (
+                item.get_text("branch").unwrap(),
+                item.get_text("directory").unwrap(),
+            ),
             n,
         );
         let file = paths::sandbox_dir(root, "s1")
@@ -523,9 +550,13 @@ fn untouched(root: &Path) {
         !layerfs_store::admin::open::close::close(&file).unwrap(),
         "the Store was open in this process"
     );
+    // a run root holds no more than the environment folder a fixture made
+    let made: Vec<_> = std::fs::read_dir(paths::run_root(root))
+        .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
     assert!(
-        !paths::run_root(root).exists(),
-        "a run root was made in {}",
+        made.len() <= 1 && made.iter().all(|n| n.to_string_lossy().ends_with("-s1")),
+        "a run root was made in {}: {made:?}",
         root.display()
     );
 }
@@ -533,7 +564,11 @@ fn untouched(root: &Path) {
 /// The answer's fields a client reads for a running Sandbox that answered.
 fn running(got: &SdkValue, items: &[SdkValue]) {
     assert_eq!(got.get_text("sandbox"), Some("s1"), "{got:?}");
-    assert_eq!(got.get_text("project"), Some("shop/api"), "{got:?}");
+    assert_eq!(
+        got.get("stores"),
+        Some(&SdkValue::List(vec![t("shop")])),
+        "{got:?}"
+    );
     assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
     assert_eq!(workspaces(got), shown(items), "{got:?}");
     for gone in ["name", "next_page_pos", "down_reason", "down", "daemon"] {
@@ -574,9 +609,11 @@ fn running(got: &SdkValue, items: &[SdkValue]) {
 
 /// Every list the stand-in answered asked for the Workspaces alone, named
 /// the project and carried no PostgreSQL selection.
-fn asked_workspaces_only(seen: &Seen) {
+fn asked_workspaces_only(seen: &Seen, items: &[SdkValue]) {
     let lists = seen.lists.lock().unwrap();
-    assert!(!lists.is_empty(), "the daemon was never asked");
+    // records layout 4: a daemon is asked once per project its Workspace
+    // records here name, so one holding none is not asked
+    assert_eq!(lists.is_empty(), items.is_empty(), "{lists:?}");
     for args in lists.iter() {
         assert_eq!(
             args.get("history"),
@@ -609,7 +646,7 @@ fn a_native_sandbox_s_get_takes_no_lease_and_writes_nothing() {
         running(&got, &items);
         assert_eq!(files(&home), before, "a get changed a file in the home");
         untouched(&home);
-        asked_workspaces_only(&seen);
+        asked_workspaces_only(&seen, &items);
         // a second get is the same answer, from the connection it kept
         let again = get(&home).unwrap();
         assert_eq!(workspaces(&again), shown(&items));
@@ -667,7 +704,7 @@ fn a_daemon_from_before_the_option_gives_the_same_answer() {
         settle(&home);
         let got = get(&home).unwrap();
         running(&got, &items);
-        asked_workspaces_only(&seen);
+        asked_workspaces_only(&seen, &items);
         // the answer's own field names, the Workspaces' included
         let SdkValue::Map(fields) = &got else {
             panic!("{got:?}")
@@ -700,7 +737,7 @@ fn a_get_reopens_a_sandbox_under_the_name_its_record_holds() {
     home_records(&home, layerfs_home::names::HOST_MACHINE, "host", None);
     sandbox_named(&home, &format!("layerfs-{}-s1", &id[..8]), endpoint, &items);
     running(&get(&home).unwrap(), &items);
-    asked_workspaces_only(&seen);
+    asked_workspaces_only(&seen, &items);
     std::fs::remove_dir_all(home).unwrap();
 
     // a machine's worker reopens it under its root, with the caller's id
@@ -714,7 +751,7 @@ fn a_get_reopens_a_sandbox_under_the_name_its_record_holds() {
     worker_sandbox(&home);
     sandbox_named(&root, &format!("layerfs-{}-s1", &id[..8]), endpoint, &items);
     running(&get(&home).unwrap(), &items);
-    asked_workspaces_only(&seen);
+    asked_workspaces_only(&seen, &items);
     std::fs::remove_dir_all(scratch).unwrap();
 
     // neither name: refused before the daemon is asked
@@ -756,9 +793,13 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("project", t("shop/api")),
+            ("layout", SdkValue::Int(4)),
             ("machine", t("box")),
             ("id", t("s1")),
+            (
+                "daemons",
+                SdkValue::List(vec![map(&[("store", t("shop")), ("state", t("started"))])]),
+            ),
         ]),
     )
     .unwrap();
@@ -783,7 +824,7 @@ fn a_worker_runs_a_get_s_reads_without_a_record_or_a_store() {
         let (before, guest) = (files(&home), files(&root));
         let got = get(&home).unwrap();
         running(&got, &items);
-        asked_workspaces_only(&seen);
+        asked_workspaces_only(&seen, &items);
         // the caller's side: no lease, no Store, no record changed
         assert_eq!(files(&home), before, "a get changed a file in the home");
         untouched(&home);
@@ -827,77 +868,8 @@ fn a_worker_leaves_the_records_it_holds_as_they_are() {
         Some(project)
     );
     assert!(!paths::lease_dir(&root, "shop").exists());
-    assert!(!paths::run_root(&root).exists());
+    untouched(&root);
     std::fs::remove_dir_all(scratch).unwrap();
-}
-
-/// Sandbox `s1` on `native` whose daemon this host reaches through a
-/// forward to `endpoint` (a port nothing carries), with one Workspace
-/// record per listed `items` in the home's folder.
-fn forwarded_sandbox(home: &Path, endpoint: SocketAddr, items: &[SdkValue]) {
-    let forward = map(&[
-        ("address", t(&endpoint.to_string())),
-        ("machine", t(layerfs_home::names::HOST_MACHINE)),
-    ]);
-    write_record(
-        &paths::sandbox_record(home, "s1"),
-        &map(&[
-            ("name", t("s1")),
-            ("project", t("shop/api")),
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("id", t("s-1")),
-            (
-                "daemon",
-                map(&[("name", t("lfs-x-s1")), ("forward", forward)]),
-            ),
-        ]),
-    )
-    .unwrap();
-    write_record(&paths::sandbox_control(home, "s1"), &keys(endpoint)).unwrap();
-    for item in items {
-        let id = item.get_text("workspace").unwrap();
-        let n = item.get_int("namespace").unwrap();
-        let record = WorkspaceRecord::mounted(
-            id.to_owned(),
-            name_of(n).as_deref(),
-            item.get_text("branch").unwrap(),
-            item.get_text("directory").unwrap(),
-            n,
-        );
-        let file = paths::sandbox_dir(home, "s1")
-            .join("workspace")
-            .join(format!("{id}.json"));
-        record.write(&file).unwrap();
-    }
-}
-
-#[test]
-fn a_forwarded_sandbox_s_get_takes_no_lease_and_writes_nothing() {
-    let _turn = inspect_turn();
-    for count in [0, 1, 4] {
-        let items: Vec<SdkValue> = (1..=count).map(item).collect();
-        let (endpoint, seen) = daemon(items.clone(), false);
-        let home = tempdir(&format!("forwarded-{count}"));
-        home::open(&home).unwrap();
-        // the forward's machine answers: its worker is recorded
-        let nowhere: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        home_records(
-            &home,
-            layerfs_home::names::HOST_MACHINE,
-            "host",
-            Some((nowhere, "5e")),
-        );
-        forwarded_sandbox(&home, endpoint, &items);
-        settle(&home);
-        let _push = pushing(&home);
-        let before = files(&home);
-        let got = get(&home).unwrap();
-        running(&got, &items);
-        asked_workspaces_only(&seen);
-        assert_eq!(files(&home), before, "a get changed a file in the home");
-        untouched(&home);
-        std::fs::remove_dir_all(home).unwrap();
-    }
 }
 
 #[test]
@@ -961,8 +933,9 @@ fn unasked(got: &SdkValue) {
     assert_eq!(got.get_int("workspace_capacity"), Some(16), "{got:?}");
 }
 
-/// The three sides a get's Workspace list is built on.
-const SIDES: [&str; 3] = [layerfs_home::names::HOST_MACHINE, "worker", "forwarded"];
+/// The sides a get's Workspace list is built on (records layout 4: no
+/// call of this build forwards a daemon's port, so none is forwarded).
+const SIDES: [&str; 2] = [layerfs_home::names::HOST_MACHINE, "worker"];
 
 /// Sandbox `s1` with Workspaces `items` on `side`: the scratch folder to
 /// remove, the home, and the root that keeps the Sandbox's Workspace and
@@ -986,17 +959,7 @@ fn on_side(side: &str, tag: &str, items: &[SdkValue]) -> (PathBuf, PathBuf, Path
             local_sandbox(&root, &id, endpoint, items);
             (scratch, home, root)
         }
-        _ => {
-            let nowhere: SocketAddr = "127.0.0.1:1".parse().unwrap();
-            home_records(
-                &home,
-                layerfs_home::names::HOST_MACHINE,
-                "host",
-                Some((nowhere, "5e")),
-            );
-            forwarded_sandbox(&home, endpoint, items);
-            (scratch, home.clone(), home)
-        }
+        _ => unreachable!("{side}"),
     }
 }
 
@@ -1065,7 +1028,7 @@ fn execs(ids: &[&str]) -> SdkValue {
 fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
     let _turn = inspect_turn();
     use layerfs_sandbox::exec::id::ExecId;
-    use layerfs_sandbox::record::exec::{file, ExecRecord, Route};
+    use layerfs_sandbox::record::exec::{file, ExecRecord};
     for side in SIDES {
         let items: Vec<SdkValue> = (1..=4).map(item).collect();
         let (scratch, home, root) = on_side(side, "running", &items);
@@ -1085,9 +1048,6 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
                 ExecRecord::new(&exec, &workspace, ("/workspaces", None)).started_by(tag, line);
             made.started = started;
             made.owner = owner;
-            if side == "forwarded" {
-                made.route = Route::Machine(layerfs_home::names::HOST_MACHINE.to_owned());
-            }
             let SdkValue::Map(fields) = made.encode() else {
                 panic!()
             };
@@ -1159,292 +1119,6 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
         assert_eq!(each(&got, "running"), vec![none.clone(); 4], "{side}");
         assert_eq!(each(&got, "commands"), vec![none; 4], "{side}: {got:?}");
         assert!(stale.exists() && file(&folder, &format!("{:064x}", 3), "e-before").exists());
-        std::fs::remove_dir_all(scratch).unwrap();
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn a_get_sizes_each_workspace_s_overlay_file_by_path() {
-    let _turn = inspect_turn();
-    for side in SIDES {
-        let items: Vec<SdkValue> = (1..=4).map(item).collect();
-        let (scratch, home, root) = on_side(side, "overlay", &items);
-        // the run folder the Sandbox's record names on the side that runs
-        // it; a forwarded Sandbox's is in its machine, not in this home
-        let record = read_record(&paths::sandbox_record(&root, "s1")).unwrap();
-        let named = record
-            .unwrap()
-            .get("daemon")
-            .unwrap()
-            .get_text("directory")
-            .map(PathBuf::from);
-        assert_eq!(named.is_none(), side == "forwarded", "{side}");
-        let run = named.unwrap_or_else(|| paths::run_root(&root).join("lfs-x-s1"));
-        let overlay = run.join("overlay");
-        std::fs::create_dir_all(&overlay).unwrap();
-        std::fs::write(overlay.join("overlay.sqlite"), vec![0; 4096]).unwrap();
-        std::fs::write(overlay.join("1.sqlite"), vec![1; 8192]).unwrap();
-        // one nobody can open: its size is read from its folder entry
-        std::fs::write(overlay.join("2.sqlite"), vec![2; 20_480]).unwrap();
-        let closed = std::fs::Permissions::from_mode(0o000);
-        std::fs::set_permissions(overlay.join("2.sqlite"), closed).unwrap();
-        // a link is not followed, and Workspace 4 has no file
-        std::os::unix::fs::symlink(overlay.join("1.sqlite"), overlay.join("3.sqlite")).unwrap();
-        settle(&home);
-        let _push = pushing(&home);
-        let before = (files(&home), files(&root));
-
-        let got = get(&home).unwrap();
-        assert_eq!(got.get_text("state"), Some("ready"), "{side}: {got:?}");
-        let sizes = match side {
-            "forwarded" => vec![SdkValue::Null; 4],
-            _ => vec![
-                SdkValue::Int(8192),
-                SdkValue::Int(20_480),
-                SdkValue::Null,
-                SdkValue::Null,
-            ],
-        };
-        assert_eq!(each_stat(&got, "overlay_bytes"), sizes, "{side}: {got:?}");
-        assert_eq!((files(&home), files(&root)), before, "{side}");
-        assert!(!paths::lease_dir(&home, "shop").exists(), "{side}");
-        std::fs::remove_dir_all(scratch).unwrap();
-    }
-}
-
-/// Sandbox `s1` on machine `box`, its daemon reached from this host
-/// through a forward to `endpoint`: the home keeps its record, its keys
-/// and one Workspace record per listed `items`, and names no run folder.
-fn forwarded_on_box(home: &Path, endpoint: SocketAddr, items: &[SdkValue]) {
-    forwarded_sandbox(home, endpoint, items);
-    let path = paths::sandbox_record(home, "s1");
-    let record = read_record(&path).unwrap().unwrap();
-    let forward = map(&[("address", t(&endpoint.to_string())), ("machine", t("box"))]);
-    let daemon = map(&[("name", t("lfs-x-s1")), ("forward", forward)]);
-    let record = home::with_field(record, "machine", t("box"));
-    write_record(&path, &home::with_field(record, "daemon", daemon)).unwrap();
-}
-
-#[test]
-fn a_forwarded_get_sizes_its_overlays_in_its_machine_or_leaves_them_null() {
-    let items: Vec<SdkValue> = (1..=4).map(item).collect();
-    let (endpoint, _seen) = daemon(items.clone(), false);
-    let scratch = tempdir("forwarded-sizes");
-    let (home, root) = (scratch.join("home"), scratch.join("data"));
-    home::open(&home).unwrap();
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    // the machine's worker answers: the run folder and the overlay files
-    // are under its root, the Workspace records are in the home
-    home_records(&home, "box", "docker", Some((worker(&root), "k")));
-    forwarded_on_box(&home, endpoint, &items);
-    sandbox_named(&root, "lfs-x-s1", endpoint, &[]);
-    let overlay = paths::run_root(&root).join("lfs-x-s1/overlay");
-    std::fs::create_dir_all(&overlay).unwrap();
-    std::fs::write(overlay.join("overlay.sqlite"), vec![0; 4096]).unwrap();
-    std::fs::write(overlay.join("1.sqlite"), vec![1; 8192]).unwrap();
-    std::fs::write(overlay.join("2.sqlite"), vec![2; 20_480]).unwrap();
-    assert!(!paths::run_root(&home).join("lfs-x-s1").exists());
-    settle(&home);
-    let _push = pushing(&home);
-    let before = (files(&home), files(&root));
-
-    let got = get(&home).unwrap();
-    assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
-    let ids: Vec<SdkValue> = (items.iter())
-        .map(|item| item.get("workspace").unwrap().clone())
-        .collect();
-    assert_eq!(each(&got, "id"), ids, "{got:?}");
-    let sizes = vec![
-        SdkValue::Int(8192),
-        SdkValue::Int(20_480),
-        SdkValue::Null,
-        SdkValue::Null,
-    ];
-    assert_eq!(each_stat(&got, "overlay_bytes"), sizes, "{got:?}");
-    assert_eq!((files(&home), files(&root)), before);
-    assert!(!paths::lease_dir(&home, "shop").exists());
-    assert!(!paths::lease_dir(&root, "shop").exists());
-
-    // the worker stops answering (its port takes a connection and says
-    // nothing): the get is still answered, every size null
-    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    write_record(
-        &paths::worker_record(&home, "box"),
-        &map(&[
-            ("address", t(&silent.local_addr().unwrap().to_string())),
-            ("secret", t("k")),
-        ]),
-    )
-    .unwrap();
-    let before = files(&home);
-    let at = std::time::Instant::now();
-    let got = get(&home).unwrap();
-    assert!(at.elapsed() < Duration::from_secs(15), "{:?}", at.elapsed());
-    running(&got, &items);
-    assert_eq!(each_stat(&got, "overlay_bytes"), vec![SdkValue::Null; 4]);
-    assert_eq!(files(&home), before);
-    drop(silent);
-    std::fs::remove_dir_all(scratch).unwrap();
-}
-
-/// Whether ISO time `at` (`started_at`) is within the last day.
-fn recent(at: &str) -> bool {
-    let now = home::now_ms();
-    let iso = layerfs_home::reply::time::iso;
-    at > iso(now - 86_400_000).as_str() && at <= iso(now + 2_000).as_str()
-}
-
-/// The record in `root` of Sandbox `s1`, with its `daemon` changed by `change`.
-fn redaemon(root: &Path, change: impl FnOnce(SdkValue) -> SdkValue) {
-    let path = paths::sandbox_record(root, "s1");
-    let record = read_record(&path).unwrap().unwrap();
-    let daemon = change(record.get("daemon").unwrap().clone());
-    write_record(&path, &home::with_field(record, "daemon", daemon)).unwrap();
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn a_get_shows_the_daemon_process_as_the_side_that_runs_it_sees_it() {
-    let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
-    for side in [layerfs_home::names::HOST_MACHINE, "worker"] {
-        let items = vec![item(1)];
-        let (scratch, home, root) = on_side(side, "process", &items);
-        settle(&home);
-        let _push = pushing(&home);
-        let before = (files(&home), files(&root));
-        let got = get(&home).unwrap();
-        running(&got, &items);
-        // the record names this test's process: a host process, since when
-        let daemon = stats(&got).get("daemon").unwrap();
-        assert_eq!(daemon.get_int("pid"), Some(i64::from(me.pid)), "{side}");
-        let started = daemon.get_text("started_at").unwrap();
-        assert!(recent(started), "{started}");
-        assert_eq!(
-            (
-                stats(&got).get("usage"),
-                stats(&got).get_text("usage_reason")
-            ),
-            (Some(&SdkValue::Null), Some("host_process")),
-            "{side}: {got:?}"
-        );
-        assert_eq!((files(&home), files(&root)), before, "{side}");
-        untouched(&home);
-
-        // a namespaces Sandbox's usage is its cgroup's: this kernel has no
-        // such group (or no cgroup v2 at all), and the get says which
-        redaemon(&root, |daemon| {
-            home::with_field(daemon, "runtime", t("namespaces"))
-        });
-        let got = get(&home).unwrap();
-        let v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").is_file();
-        let why = if v2 { "no_cgroup" } else { "cgroup_v1" };
-        assert_eq!(
-            (
-                stats(&got).get("usage"),
-                stats(&got).get_text("usage_reason")
-            ),
-            (Some(&SdkValue::Null), Some(why)),
-            "{side}: {got:?}"
-        );
-        std::fs::remove_dir_all(scratch).unwrap();
-    }
-}
-
-/// A Sandbox whose daemon process ended is `broken` `lost` once a get
-/// asks for it: its record says so from then on, and no stats are shown,
-/// since only a ready Sandbox's are. A stopped machine's is not asked.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_get_of_a_sandbox_whose_daemon_ended_finds_it_lost() {
-    // a process that ended, as the daemon record names it
-    let mut other = Client::start();
-    let owner = other.owner();
-    other.end();
-    let dead = |daemon: SdkValue| {
-        let daemon = home::with_field(daemon, "pid", owner.get("pid").unwrap().clone());
-        let start = owner.get("pid_start").unwrap().clone();
-        let daemon = home::with_field(daemon, "start", start);
-        home::with_field(daemon, "boot", owner.get("pid_boot").unwrap().clone())
-    };
-    for side in [layerfs_home::names::HOST_MACHINE, "worker"] {
-        let (scratch, home, root) = on_side(side, "ended", &[item(1)]);
-        redaemon(&root, dead);
-        settle(&home);
-        let got = get(&home).unwrap();
-        assert_eq!(got.get_text("state"), Some("broken"), "{side}: {got:?}");
-        assert_eq!(got.get_text("reason"), Some("lost"), "{side}: {got:?}");
-        assert_eq!(got.get_text("fix"), Some("layerfs sandbox remove s1"));
-        assert_eq!(got.get("stats"), Some(&SdkValue::Null), "{side}: {got:?}");
-        // the reason is the record's now: a list that asks nothing says it
-        let record = read_record(&paths::sandbox_record(&home, "s1")).unwrap();
-        assert_eq!(record.unwrap().get_text("reason"), Some("lost"), "{side}");
-        let listed = layerfs_api::call(
-            Some(crate::root::root_of(&home)),
-            "sandbox.list",
-            SdkValue::Null,
-            &mut |_| {},
-        );
-        let row = match listed.unwrap().get("items") {
-            Some(SdkValue::List(rows)) => rows[0].clone(),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(row.get_text("reason"), Some("lost"), "{side}: {row:?}");
-        std::fs::remove_dir_all(scratch).unwrap();
-    }
-
-    // a stopped machine: not asked, no stats
-    let home = tempdir("ended-stopped");
-    home::open(&home).unwrap();
-    home_records(&home, "box", "docker", None);
-    worker_sandbox(&home);
-    let got = get(&home).unwrap();
-    assert_eq!(got.get_text("state"), Some("blocked"), "{got:?}");
-    unasked(&got);
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn a_forwarded_sandbox_s_process_comes_from_its_machine_s_worker() {
-    let _turn = inspect_turn();
-    for count in [0, 2] {
-        let items: Vec<SdkValue> = (1..=count).map(item).collect();
-        let (endpoint, _seen) = daemon(items.clone(), false);
-        let scratch = tempdir(&format!("forwarded-process-{count}"));
-        let (home, root) = (scratch.join("home"), scratch.join("data"));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let id = home::open(&home).unwrap().id;
-        home_records(&home, "box", "docker", Some((worker(&root), "k")));
-        // the home reaches the daemon directly and keeps its Workspace
-        // records; the daemon record with the process and the run folder
-        // are the worker's
-        forwarded_sandbox(&home, endpoint, &items);
-        let path = paths::sandbox_record(&home, "s1");
-        let record = read_record(&path).unwrap().unwrap();
-        let record = home::with_field(record, "machine", t("box"));
-        let forward = map(&[("address", t(&endpoint.to_string())), ("machine", t("box"))]);
-        let daemon = map(&[("name", t("lfs-x-s1")), ("forward", forward)]);
-        write_record(&path, &home::with_field(record, "daemon", daemon)).unwrap();
-        local_sandbox(&root, &id, endpoint, &[]);
-        let run = paths::run_root(&root).join(format!("layerfs-{}-s1", &id[..8]));
-        std::fs::create_dir_all(run.join("overlay")).unwrap();
-        settle(&home);
-        let _push = pushing(&home);
-        let before = (files(&home), files(&root));
-        let got = get(&home).unwrap();
-        running(&got, &items);
-        let daemon = stats(&got).get("daemon").unwrap();
-        assert_eq!(
-            daemon.get_int("pid"),
-            Some(i64::from(std::process::id())),
-            "{count}: {got:?}"
-        );
-        assert!(daemon.get_text("started_at").is_some_and(recent), "{got:?}");
-        assert_eq!(stats(&got).get_text("usage_reason"), Some("host_process"));
-        assert_eq!((files(&home), files(&root)), before, "{count}");
-        untouched(&home);
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }

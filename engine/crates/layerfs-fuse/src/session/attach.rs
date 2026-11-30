@@ -3,7 +3,12 @@ use super::state::{
     AttachFailure, AttachPhase, AttachRemainder, DetachAttempt, KernelSession, SessionConfig,
     RECEIVE_LOOPS,
 };
-use crate::{attributes::Identity, mount, request::KernelFilesystem, MountRequests};
+use crate::{
+    attributes::Identity,
+    mount::{self, Mounting},
+    request::KernelFilesystem,
+    MountRequests,
+};
 use fuser::{Config, Session, SessionACL, SessionMonitor, SessionPhase};
 use layerfs_vfs::ports::mount::MountServices;
 use std::{fs, io, sync::Arc, thread, time::Duration};
@@ -19,8 +24,10 @@ impl KernelSession {
         services: Arc<dyn MountServices>,
         identity: Identity,
     ) -> Result<Self, Box<AttachFailure>> {
+        // An adopted directory is neither created nor removed here.
+        let owned = !config.adopted;
         let unmounted = |phase, cause, directory: bool, queue: &MountRequests| {
-            let directory = directory
+            let directory = (directory && owned)
                 .then(|| fs::remove_dir(&config.directory).err())
                 .flatten();
             let lane = queue.stop_receive().and_then(|()| queue.finish()).err();
@@ -47,27 +54,53 @@ impl KernelSession {
                     ))
                 }
             };
-        if let Err(cause) = mount::create_directory(&config.directory) {
-            return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
+        if owned {
+            if let Err(cause) = mount::create_directory(&config.directory) {
+                return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
+            }
         }
-        let device = match mount::open_device() {
-            Ok(device) => device,
-            Err(cause) => return Err(unmounted(AttachPhase::Device, cause, true, &queue)),
+        let device = match config.mounting {
+            Mounting::Direct => {
+                let device = match mount::open_device() {
+                    Ok(device) => device,
+                    Err(cause) => return Err(unmounted(AttachPhase::Device, cause, true, &queue)),
+                };
+                if let Err(errno) = mount::attach(
+                    &device,
+                    &config.directory,
+                    config.owner_uid,
+                    config.owner_gid,
+                ) {
+                    return Err(unmounted(AttachPhase::Mount, errno.into(), true, &queue));
+                }
+                device
+            }
+            // The helper opens the device, mounts and hands it back. A
+            // refusal says whether anything of it may remain.
+            Mounting::User => match mount::attach_user(&config.directory) {
+                Ok(device) => device,
+                Err(refused) if refused.settled => {
+                    return Err(unmounted(AttachPhase::Mount, refused.cause, true, &queue))
+                }
+                Err(refused) => {
+                    let lane = queue.stop_receive().and_then(|()| queue.finish()).err();
+                    return Err(Box::new(AttachFailure {
+                        phase: AttachPhase::Mount,
+                        cause: refused.cause,
+                        mounted: false,
+                        remainder: AttachRemainder::Helper { lane },
+                    }));
+                }
+            },
         };
-        if let Err(errno) = mount::attach(
-            &device,
-            &config.directory,
-            config.owner_uid,
-            config.owner_gid,
-        ) {
-            return Err(unmounted(AttachPhase::Mount, errno.into(), true, &queue));
-        }
         let negotiated = filesystem.negotiation();
         let deferred = filesystem.deferred();
         let writeouts = filesystem.writeouts();
         let mut session = Self {
             mount: queue.identity(),
             directory: config.directory.clone(),
+            adopted: config.adopted,
+            mounting: config.mounting,
             removed: None,
             accounting: filesystem.accounting(),
             fence: queue.fence(),
@@ -87,8 +120,9 @@ impl KernelSession {
             writeouts,
         };
         let mut options = Config::default();
-        // The command identity differs from the mount owner; kernel permission
-        // checks, not a library uid filter, decide access.
+        // Kernel permission checks, not a library uid filter, decide access:
+        // with `allow_other` (direct) the command identity differs from the
+        // mount owner; without it (user) only the owner's identity enters.
         options.acl = SessionACL::All;
         options.n_threads = Some(RECEIVE_LOOPS);
         // The session takes the only descriptor: losing it aborts the connection.
@@ -143,6 +177,12 @@ impl KernelSession {
         };
         match mount::abort_control(&entry, &config.control) {
             Ok(abort) => session.abort = abort,
+            // Best effort for an ordinary user: the kernel gives a
+            // connection's control files to its mount owner, but a refused
+            // open leaves forced unmount unavailable rather than the mount.
+            Err(cause)
+                if config.mounting == Mounting::User
+                    && cause.kind() == io::ErrorKind::PermissionDenied => {}
             Err(cause) => return Err(session.abandon(AttachPhase::Receipt, cause)),
         }
         session.entry = Some(entry);

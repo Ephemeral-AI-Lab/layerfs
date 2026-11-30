@@ -114,10 +114,10 @@ test("exec output: the stdout and stderr functions, and stream: true without the
   assert.equal(updated.status, 0, String(updated.stderr));
   await lfs.project.init("shop/api", folder);
   await lfs.branch.fork("shop/api", "dev", "main");
-  await lfs.sandbox.create("shop/api", "s1", { machine: hostMachine });
+  await lfs.sandbox.create("s1", { machine: hostMachine });
   let ws;
   try {
-    ({ workspace: ws } = await lfs.workspace.mount("s1", "dev"));
+    ({ workspace: ws } = await lfs.workspace.mount("shop/api", "dev", { sandbox: "s1" }));
     const out = [];
     const err = [];
     const ran = await lfs.workspace.exec(ws, "cat README.md; echo oops >&2", {

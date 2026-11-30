@@ -51,7 +51,7 @@ fn every_host() -> impl Iterator<Item = HostOs> {
 /// The mount driver a backend must have to serve `route`.
 fn driver(route: KernelRoute) -> MountDriver {
     match route {
-        KernelRoute::Fuse => MountDriver::Fuse,
+        KernelRoute::Fuse | KernelRoute::FuseUser => MountDriver::Fuse,
         KernelRoute::Nfs => MountDriver::LoopbackNfs,
     }
 }
@@ -104,7 +104,14 @@ fn each_profile_is_its_support_rows_on_every_host() {
             }
             // a backend serves exactly one kernel route, which it can mount
             assert_eq!(row.backend.is_some(), row.kernel.is_some(), "{at}");
-            if let (Some(backend), Some(route)) = (row.backend, row.kernel) {
+            // the process backend's driver is its build's (FUSE on Linux,
+            // for the host environment, which no row names)
+            let process = row.backend == Some(layerfs_sandbox::Backend::Process);
+            if let (Some(backend), Some(route), false) = (
+                row.backend,
+                row.kernel,
+                process && !cfg!(target_os = "macos"),
+            ) {
                 assert_eq!(
                     layerfs_sandbox::backend_capabilities(backend).mount_driver,
                     driver(route),

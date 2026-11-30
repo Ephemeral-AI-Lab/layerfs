@@ -90,16 +90,25 @@ fn machine(home: &Path, name: &str, platform: &str) {
     .unwrap();
 }
 
-/// Sandbox `sandbox` of project `project`, on machine `machine`, as its
-/// record keeps it (nothing runs).
+/// Sandbox `sandbox` running a daemon of project `project`'s Store, on
+/// machine `machine`, as its record keeps it (records layout 4; nothing
+/// runs).
 #[cfg(feature = "machine")]
 fn sandbox_on(home: &Path, sandbox: &str, project: &str, machine: &str) {
+    let store = project.split_once('/').map_or(project, |(store, _)| store);
     write_record(
         &paths::sandbox_record(home, sandbox),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
+            ("layout", SdkValue::Int(4)),
             ("name", t(sandbox)),
-            ("project", t(project)),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t(store)),
+                    ("state", t("started")),
+                ])]),
+            ),
             ("machine", t(machine)),
             ("created", SdkValue::Int(1)),
             ("id", t(sandbox)),

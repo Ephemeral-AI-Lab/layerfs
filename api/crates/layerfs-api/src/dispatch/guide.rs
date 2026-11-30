@@ -295,23 +295,22 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "sandbox.create",
         "machine",
-        "the machine it runs on; when left out, a sqlite Store's machine or the one machine attached to a PostgreSQL Store",
+        "the machine it runs on; this host's machine when left out",
     ),
     (
         "sandbox.create",
         "image",
         "the image it runs; the machine's own when left out",
     ),
-    ("sandbox.create", "mount", "also mount this Branch in it"),
     (
         "sandbox.create",
-        "writeback",
-        "mount it with the kernel's writeback cache (needs --mount)",
+        "workspaces",
+        "the Workspaces each of its daemons holds at most, 1 to 256; its machine's, else 16, when left out",
     ),
     (
         "sandbox.list",
         "project",
-        "list only this project's Sandboxes",
+        "list only the Sandboxes running a daemon of this project's Store",
     ),
     (
         "sandbox.list",
@@ -334,7 +333,23 @@ const ARGS: &[(&str, &str, &str)] = &[
         "sandbox",
         "list only this Sandbox's Workspaces",
     ),
+    ("workspace.mount", "project", "the project whose Branch it mounts"),
     ("workspace.mount", "branch", "a Branch other than main"),
+    (
+        "workspace.mount",
+        "sandbox",
+        "the Sandbox it mounts in; the project's Store daemon starts there if none runs",
+    ),
+    (
+        "workspace.mount",
+        "host",
+        "mount on this host instead, with no Sandbox: handles host:<name>",
+    ),
+    (
+        "workspace.mount",
+        "path",
+        "with --host: an empty folder of yours to mount at; <home>/sandbox/host/workspaces/<name> when left out",
+    ),
     (
         "workspace.mount",
         "name",
@@ -475,6 +490,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "machine.update",
         "daemon",
         "the absolute path of the daemon a built-in machine's Sandboxes run",
+    ),
+    (
+        "machine.update",
+        "workspaces",
+        "the Workspaces each daemon of a Sandbox on it holds at most, 1 to 256, when its create names none",
     ),
     (
         "store.list",
@@ -680,7 +700,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "sandbox.create",
-        "layerfs sandbox create shop/web box --mount work",
+        "layerfs sandbox create box",
     ),
     ("sandbox.list", "layerfs sandbox list --project shop/web"),
     ("sandbox.get", "layerfs sandbox get box --with stats"),
@@ -689,7 +709,10 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("sandbox.log", "layerfs sandbox log box --limit 50"),
     ("sandbox.doctor", "layerfs sandbox doctor box"),
     ("workspace.list", "layerfs workspace list --sandbox box"),
-    ("workspace.mount", "layerfs workspace mount box work"),
+    (
+        "workspace.mount",
+        "layerfs workspace mount shop/web work --sandbox box",
+    ),
     (
         "workspace.exec",
         "layerfs workspace exec box:work \"npm test\"",
