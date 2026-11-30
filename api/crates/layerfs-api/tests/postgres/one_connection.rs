@@ -79,13 +79,8 @@ fn one_login_per_postgresql_read_and_a_fresh_full_check() {
         return;
     };
     let config: Config = url.parse().expect("a valid PostgreSQL test URL");
-    let (scheme, rest) = url.split_once("://").expect("a PostgreSQL test URL");
-    let (server, database_with_query) = rest.rsplit_once('/').expect("a database URL path");
-    let address = server.rsplit_once('@').map_or(server, |(_, host)| host);
-    let query = database_with_query
-        .split_once('?')
-        .map_or(String::new(), |(_, query)| format!("?{query}"));
     let database = format!("lfs819_pa_{}", std::process::id());
+    let pg = crate::postgres_url::TestPostgres::with_database(&url, &database);
     let mut admin = config.connect(NoTls).unwrap();
     admin
         .batch_execute(&format!("CREATE DATABASE {database}"))
@@ -106,20 +101,9 @@ fn one_login_per_postgresql_read_and_a_fresh_full_check() {
         "store.connect",
         SdkValue::map([
             ("store", SdkValue::text("shop")),
-            (
-                "url",
-                SdkValue::text(format!("{scheme}://{address}/{}{query}", fixture.database)),
-            ),
-            (
-                "user",
-                SdkValue::text(fixture.admin.get_user().unwrap_or("postgres")),
-            ),
-            (
-                "password",
-                SdkValue::text(
-                    std::str::from_utf8(fixture.admin.get_password().unwrap_or(b"unused")).unwrap(),
-                ),
-            ),
+            ("url", SdkValue::text(&pg.address)),
+            ("user", SdkValue::text(&pg.user)),
+            ("password", SdkValue::text(&pg.password)),
         ]),
     )
     .unwrap();

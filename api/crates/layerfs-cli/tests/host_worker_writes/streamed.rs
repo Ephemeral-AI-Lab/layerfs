@@ -467,19 +467,18 @@ fn writes_on_a_postgresql_store_go_to_the_worker() {
     };
     let home = Fixture::new();
     let path = &home.paths.home;
-    let (scheme, rest) = url.split_once("://").unwrap();
-    let (user, address) = rest.split_once('@').unwrap();
-    let address = format!("{scheme}://{address}");
+    let pg = crate::postgres_url::TestPostgres::parse(&url);
+    let password_stdin = format!("{}\n", pg.password);
     let words = [
         "store",
         "connect",
         "q",
-        &address,
+        &pg.address,
         "--user",
-        user,
+        &pg.user,
         "--password-stdin",
     ];
-    ok(path, &words, b"unused\n");
+    ok(path, &words, password_stdin.as_bytes());
     // the project lives in the shared database: a name of its own per run
     let project = format!(
         "q/w{}",

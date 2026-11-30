@@ -7,6 +7,8 @@ mod exit_codes;
 mod gc_calls;
 mod global_options;
 mod logs;
+#[path = "../../../layerfs-api/tests/support/postgres_url.rs"]
+mod postgres_url;
 mod progress;
 #[path = "../../../layerfs-api/tests/support/root.rs"]
 mod root;
