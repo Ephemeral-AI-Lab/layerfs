@@ -170,19 +170,6 @@ fn unused_work(home: &Path, events: &mut Events<'_>, project: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The Workspaces a daemon of Sandbox `record` holds at most (K, D9): its
-/// create's `--workspaces`, else its machine's, else
-/// [`layerfs_sandbox::lifecycle::serve::WORKSPACES`].
-pub fn workspaces_k(home: &Path, record: &SandboxRecord) -> Result<u32> {
-    if let Some(k) = record.workspaces() {
-        return Ok(k);
-    }
-    let machine = layerfs_machine::record::machine::MachineRecord::read(home, record.machine())?;
-    Ok((machine.and_then(|machine| machine.int("workspaces")))
-        .and_then(|k| u32::try_from(k).ok())
-        .unwrap_or(layerfs_sandbox::lifecycle::serve::WORKSPACES))
-}
-
 /// A Workspace of the project in the Sandbox, named `ws` from then on.
 /// Under the home and Sandbox locks, before any effect: the Store may be
 /// used (`unblocked`), a daemon of it may run on the Sandbox's machine
@@ -271,7 +258,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
                 ),
             ));
         }
-        let k = workspaces_k(&home, &record)?;
+        let k = layerfs_sandbox::lifecycle::workspaces_k(&home, &record)?;
         let added = record.daemon_of(&target.store).is_none();
         if added {
             let entry = layerfs_sandbox::record::DaemonEntry::starting(&target.store, k);

@@ -221,13 +221,20 @@ fn home_records(home: &Path, worker: bool) {
 /// by this test's process listening at `endpoint`, with its records and
 /// keys in the Sandbox folder's `daemon/shop/`.
 fn sandbox_record(home: &Path, endpoint: SocketAddr, id: Option<&str>) {
+    sandbox_daemons(home, &[("shop", endpoint)], id, None);
+}
+
+/// [`sandbox_record`] with a daemon of each of `daemons` (a Store and the
+/// stand-in that plays its daemon), each recorded with K `k` (none: 16) and
+/// the Sandbox's create naming `k` as its `--workspaces`.
+fn sandbox_daemons(home: &Path, daemons: &[(&str, SocketAddr)], id: Option<&str>, k: Option<u32>) {
     use layerfs_sandbox::record::{DaemonRecord, Local};
     let home_id = home::open(home).unwrap().id;
     let name = format!("layerfs-{}-s1", &home_id[..8]);
     let env = paths::run_root(home).join(&name);
     std::fs::create_dir_all(&env).unwrap();
     let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
-    let local = |directory: &Path, process: Option<(u32, u64, String)>| {
+    let local = |directory: &Path, endpoint: SocketAddr, process: Option<(u32, u64, String)>| {
         DaemonRecord::local(Local {
             platform: "macos".to_owned(),
             name: name.clone(),
@@ -252,34 +259,45 @@ fn sandbox_record(home: &Path, endpoint: SocketAddr, id: Option<&str>) {
     if let Some(id) = id {
         fields.push(("id", t(id)));
     }
-    fields.push(("environment", local(&env, None).to_record()));
-    fields.push((
-        "daemons",
-        SdkValue::List(vec![map(&[("store", t("shop")), ("state", t("started"))])]),
-    ));
+    if let Some(k) = k {
+        fields.push(("workspaces", SdkValue::Int(i64::from(k))));
+    }
+    let any = daemons[0].1;
+    fields.push(("environment", local(&env, any, None).to_record()));
+    let entries = (daemons.iter()).map(|(store, _)| {
+        let mut entry = vec![("store", t(store)), ("state", t("started"))];
+        if let Some(k) = k {
+            entry.push(("workspaces", SdkValue::Int(i64::from(k))));
+        }
+        map(&entry)
+    });
+    fields.push(("daemons", SdkValue::List(entries.collect())));
     write_record(&paths::sandbox_record(home, "s1"), &map(&fields)).unwrap();
-    let daemon = local(
-        &env.join("daemon").join("shop"),
-        Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
-    )
-    .of_store("shop", 16);
-    let folder = paths::sandbox_dir(home, "s1").join("daemon").join("shop");
-    home::private_dir(folder.parent().unwrap()).unwrap();
-    home::private_dir(&folder).unwrap();
-    write_record(&folder.join("record.json"), &daemon.to_record()).unwrap();
-    write_record(
-        &folder.join("control.json"),
-        &map(&[
-            ("endpoint", t(&endpoint.to_string())),
-            ("secret", SdkValue::Bytes(CLIENT_PRIVATE.to_vec())),
-            (
-                "peer",
-                SdkValue::Bytes(duplex::public_key(&DAEMON_PRIVATE).unwrap().to_vec()),
-            ),
-            ("instance", SdkValue::Bytes(DAEMON_INSTANCE.to_vec())),
-        ]),
-    )
-    .unwrap();
+    for (store, endpoint) in daemons {
+        let daemon = local(
+            &env.join("daemon").join(store),
+            *endpoint,
+            Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+        )
+        .of_store(store, k.unwrap_or(16));
+        let folder = paths::sandbox_dir(home, "s1").join("daemon").join(store);
+        home::private_dir(folder.parent().unwrap()).unwrap();
+        home::private_dir(&folder).unwrap();
+        write_record(&folder.join("record.json"), &daemon.to_record()).unwrap();
+        write_record(
+            &folder.join("control.json"),
+            &map(&[
+                ("endpoint", t(&endpoint.to_string())),
+                ("secret", SdkValue::Bytes(CLIENT_PRIVATE.to_vec())),
+                (
+                    "peer",
+                    SdkValue::Bytes(duplex::public_key(&DAEMON_PRIVATE).unwrap().to_vec()),
+                ),
+                ("instance", SdkValue::Bytes(DAEMON_INSTANCE.to_vec())),
+            ]),
+        )
+        .unwrap();
+    }
 }
 
 /// A model with no vacant pool slot and one retained failure.
@@ -365,7 +383,9 @@ fn a_daemon_that_does_not_answer_leaves_daemon_capacity_out() {
     let at = Instant::now();
     let got = get(&home).unwrap();
     let elapsed = at.elapsed();
-    // the read model's own bound ends the wait; the get still answers
+    // the read model's own bound ends the wait; the get still answers. Its
+    // one daemon holds no Workspace, so the capacity read is how it is
+    // asked: one that never answers it leaves the Sandbox `unknown`
     assert!(
         elapsed < Duration::from_secs(4),
         "sandbox.get stalled for {elapsed:?}"
@@ -374,7 +394,8 @@ fn a_daemon_that_does_not_answer_leaves_daemon_capacity_out() {
         elapsed >= Duration::from_secs(1),
         "the bounded query did not wait: {elapsed:?}"
     );
-    without_capacity(&got, "ready");
+    without_capacity(&got, "unknown");
+    assert!(got.get_text("message").is_some(), "{got:?}");
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -442,17 +463,124 @@ fn full_pool() -> Option<AdmissionNotice> {
 }
 
 #[test]
-fn a_daemon_that_refuses_every_connection_answers_a_get_within_the_read_bound() {
-    // a read waits the read's bound for admission, not the ordinary 60 s
-    // admission wait of an operation: both refusals answer in seconds
-    for (tag, notice) in [("full-pool", full_pool()), ("legacy-eof", None)] {
-        let (got, elapsed) = refused_get(tag, notice);
-        assert!(
-            elapsed < Duration::from_secs(8),
-            "{tag}: sandbox.get waited {elapsed:?}"
-        );
-        assert!(capacity(&got).is_none(), "{tag}: {got:?}");
+fn a_full_daemon_pool_shows_the_partial_down_counts() {
+    // the Sandbox's one daemon holds no Workspace and is asked all the same
+    // (its capacity model); a read waits the read's bound for admission,
+    // not the ordinary 60 s admission wait of an operation
+    let (got, elapsed) = refused_get("full-pool", full_pool());
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "sandbox.get waited {elapsed:?}"
+    );
+    // broken, not answering; the message carries the notice's counts, and
+    // the notice is partial: it is never dressed up as the full model
+    without_capacity(&got, "broken");
+    assert_eq!(got.get_text("reason"), Some("not_answering"), "{got:?}");
+    let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
+    assert!(
+        said.contains(
+            "(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant, \
+             3 failures retained)"
+        ),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_legacy_eof_has_no_down_counts() {
+    // a daemon that closes the connection without the capacity notice: the
+    // refusal says only what was observed, so the get is `unknown` with
+    // why, and no counts (#649), in the read's bound
+    let (got, elapsed) = refused_get("legacy-eof", None);
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "sandbox.get waited {elapsed:?}"
+    );
+    without_capacity(&got, "unknown");
+    let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
+    assert!(!said.contains("slots vacant"), "{said}");
+}
+
+/// The `daemons` rows of `got`.
+fn daemon_rows(got: &SdkValue) -> Vec<SdkValue> {
+    match got.get("daemons") {
+        Some(SdkValue::List(rows)) => rows.clone(),
+        _ => panic!("{got:?}"),
     }
+}
+
+#[test]
+fn a_get_asks_every_daemon_and_shows_each_one_s_k() {
+    // two Stores' daemons, neither holding a Workspace: one answers, one
+    // refuses every connection. Both are asked; the Sandbox stays ready and
+    // the refusing one's row says why
+    let (answering, served) = daemon(busy(), false);
+    let (refusing, refused) = refusing(full_pool());
+    let home = tempdir("every");
+    home::open(&home).unwrap();
+    home_records(&home, true);
+    write_record(
+        &paths::store_record(&home, "ware"),
+        &map(&[
+            ("name", t("ware")),
+            ("kind", t("sqlite")),
+            ("binding", SdkValue::Bytes(vec![9; 16])),
+            ("cursor", SdkValue::Bytes(vec![8; 32])),
+            ("profile", t("normal")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ]),
+    )
+    .unwrap();
+    let daemons = [("shop", answering), ("ware", refusing)];
+    sandbox_daemons(&home, &daemons, Some("s-1"), Some(4));
+    let at = Instant::now();
+    let got = get(&home).unwrap();
+    assert!(at.elapsed() < Duration::from_secs(8), "{:?}", at.elapsed());
+    assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
+    // K from the create's `--workspaces`, not the constant
+    assert_eq!(got.get_int("workspace_capacity"), Some(4), "{got:?}");
+    let rows = daemon_rows(&got);
+    assert_eq!(rows.len(), 2, "{got:?}");
+    assert_eq!(rows[0].get_text("store"), Some("shop"), "{got:?}");
+    assert_eq!(rows[0].get_int("workspaces"), Some(4), "{got:?}");
+    assert_eq!(rows[0].get_int("mounted"), Some(0), "{got:?}");
+    assert_eq!(rows[0].get("message"), Some(&SdkValue::Null), "{got:?}");
+    assert_eq!(rows[1].get_text("store"), Some("ware"), "{got:?}");
+    assert_eq!(rows[1].get("mounted"), Some(&SdkValue::Null), "{got:?}");
+    let said = rows[1]
+        .get_text("message")
+        .unwrap_or_else(|| panic!("{got:?}"));
+    assert!(said.contains("no vacant control slot"), "{said}");
+    assert!(served.load(Ordering::SeqCst) > 0, "{got:?}");
+    assert!(refused.load(Ordering::SeqCst) > 0, "{got:?}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_sandbox_s_workspace_capacity_is_its_machine_s_k() {
+    // a create that named no `--workspaces` takes its machine's
+    let (endpoint, _served) = daemon(busy(), false);
+    let home = tempdir("machine-k");
+    home::open(&home).unwrap();
+    home_records(&home, true);
+    let machine = paths::machine_record(&home, layerfs_home::names::HOST_MACHINE);
+    let mut record = layerfs_home::record::file::read_record(&machine)
+        .unwrap()
+        .unwrap();
+    if let SdkValue::Map(fields) = &mut record {
+        fields.push(("workspaces".to_owned(), SdkValue::Int(32)));
+    }
+    write_record(&machine, &record).unwrap();
+    sandbox_record(&home, endpoint, Some("s-1"));
+    let got = get(&home).unwrap();
+    assert_eq!(got.get_int("workspace_capacity"), Some(32), "{got:?}");
+    // the daemon's own row keeps the K it started with
+    assert_eq!(
+        daemon_rows(&got)[0].get_int("workspaces"),
+        Some(16),
+        "{got:?}"
+    );
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

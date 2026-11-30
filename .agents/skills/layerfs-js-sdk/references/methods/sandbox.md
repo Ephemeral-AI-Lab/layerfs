@@ -118,7 +118,9 @@ and `workspaces` null. Long adds, per Workspace, `path`, `commit`,
 `base_layer`, `mounted_at`, `branch_moved`, `pending_merge`, `commands`
 (`[{ exec, started_at, program, tag }]`) and `id`, and for the Sandbox
 `message`, `sandbox`, `stores`, `machine`, `platform`, `image`, `backend`,
-`route`, `created_at`, `workspace_capacity` and `network`.
+`route`, `created_at`, `workspace_capacity` (each daemon's K), `daemons`
+(one row per Store daemon: `{ store, workspaces, started, mounted, ended,
+message }`; every daemon is asked) and `network`.
 
 ```bash
 $ layerfs sandbox get tests                                                    # seen, no Workspace mounted

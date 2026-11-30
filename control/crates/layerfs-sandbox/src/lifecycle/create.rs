@@ -51,6 +51,20 @@ pub fn workspaces_bound(k: i64) -> Result<u32, SdkRefusal> {
     }
 }
 
+/// The Workspaces a daemon of Sandbox `record` holds at most (K, D9): its
+/// create's `--workspaces`, else its machine's, else
+/// [`crate::lifecycle::serve::WORKSPACES`]. What a mount starts its daemon
+/// with, and what `sandbox.get` answers as `workspace_capacity`.
+pub fn workspaces_k(home: &Path, record: &SandboxRecord) -> Result<u32, SdkRefusal> {
+    if let Some(k) = record.workspaces() {
+        return Ok(k);
+    }
+    let machine = layerfs_machine::record::machine::MachineRecord::read(home, record.machine())?;
+    Ok((machine.and_then(|machine| machine.int("workspaces")))
+        .and_then(|k| u32::try_from(k).ok())
+        .unwrap_or(crate::lifecycle::serve::WORKSPACES))
+}
+
 /// Starts the Sandbox's environment on the machine the call names, or with
 /// none on this host's machine. Which Stores' daemons may run there is
 /// checked by each mount (`workspace mount`), not here: a Sandbox is bound

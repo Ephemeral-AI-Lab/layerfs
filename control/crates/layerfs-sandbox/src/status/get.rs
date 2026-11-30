@@ -113,10 +113,14 @@ pub struct Got {
     /// Its daemon's control-capacity read model (#540), with `stats` for a
     /// ready Sandbox that answered the bounded read (#543).
     pub daemon_capacity: Option<CapacityModel>,
-    /// How many Workspaces a Sandbox holds at once: control's own constant
-    /// ([`crate::lifecycle::serve::WORKSPACES`]), not a daemon setting, so it is
-    /// there whatever the Sandbox's state (layerfs-project#178, D10).
+    /// How many Workspaces each daemon of the Sandbox holds at once (K): what
+    /// its next daemon starts with ([`crate::lifecycle::workspaces_k`]: its
+    /// create's `--workspaces`, else its machine's, else 16), from records,
+    /// so it is there whatever the Sandbox's state (layerfs-project#178, D10).
     pub workspace_capacity: u32,
+    /// Its daemons, one per Store, as its record names them and, when they
+    /// were asked, as they answered.
+    pub daemons: Vec<DaemonShown>,
     /// Its daemon process as the side that runs it saw it
     /// (layerfs-project#164), as the fields its list answered: `daemon`
     /// (`{ pid, started_at }`), `usage` (its cgroup's `{ cpu_usec,
@@ -125,6 +129,51 @@ pub struct Got {
     /// daemon did not list its Workspaces, and from a worker of a build
     /// before them.
     pub process: Vec<(String, SdkValue)>,
+}
+
+/// One daemon of a Sandbox, as `sandbox.get` shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DaemonShown {
+    /// The Store it serves.
+    pub store: String,
+    /// The Workspaces it holds at most (K), as recorded when it started.
+    pub workspaces: Option<u32>,
+    /// Whether its start finished (`false`: a mount is starting it).
+    pub started: bool,
+    /// How many Workspaces it listed, when it was asked and answered.
+    pub mounted: Option<i64>,
+    /// A host daemon that ended itself idle, not asked.
+    pub ended: bool,
+    /// Why it did not answer, when it was asked: its refusal's message.
+    pub message: Option<String>,
+}
+
+impl DaemonShown {
+    /// The daemons of `record`, with what list answer `listed` (its
+    /// `daemons`) says of each.
+    fn of(record: &SandboxRecord, listed: Option<&SdkValue>) -> Vec<Self> {
+        let answered = match listed.and_then(|listed| listed.get("daemons")) {
+            Some(SdkValue::List(daemons)) => daemons.as_slice(),
+            _ => &[],
+        };
+        (record.daemons().iter())
+            .filter_map(|entry| {
+                let store = entry.store()?;
+                let said = (answered.iter()).find(|said| said.get_text("store") == Some(store));
+                Some(Self {
+                    store: store.to_owned(),
+                    workspaces: entry.workspaces().or_else(|| {
+                        let k = said?.get_int("workspaces")?;
+                        u32::try_from(k).ok()
+                    }),
+                    started: !entry.is_starting(),
+                    mounted: said.and_then(|said| said.get_int("mounted")),
+                    ended: said.is_some_and(|said| said.get_bool("ended")),
+                    message: (said.and_then(|said| said.get_text("message"))).map(str::to_owned),
+                })
+            })
+            .collect()
+    }
 }
 
 /// What the live read found.
@@ -152,7 +201,9 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &GetRequest) -> Result
         message: None,
         workspaces: None,
         daemon_capacity: None,
-        workspace_capacity: crate::lifecycle::serve::WORKSPACES,
+        workspace_capacity: crate::lifecycle::workspaces_k(&home, &record)
+            .unwrap_or(crate::lifecycle::serve::WORKSPACES),
+        daemons: DaemonShown::of(&record, None),
         process: Vec::new(),
         state: State::Ready,
         record,
@@ -169,6 +220,7 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &GetRequest) -> Result
                     _ => Vec::new(),
                 });
                 got.process = crate::status::run_folder::process_of(&answer);
+                got.daemons = DaemonShown::of(&got.record, Some(&answer));
             }
             Found::Broken(reason, sentence) => {
                 settle(&home, &got.record, Some((reason, &sentence)));
@@ -229,8 +281,13 @@ fn found(
         }
         // a daemon dialed from here that closed or reset the connection
         // before it was admitted, without a capacity notice, or is still
-        // starting, said nothing of the Sandbox: as an unanswered forward
-        Ok(Err(refusal)) if refusal.detail.get_bool("retryable") => {
+        // starting, said nothing of the Sandbox, and neither did one that
+        // did not answer the read in its bound (`Unavailable`; a read
+        // changes nothing, so its unknown outcome is harmless): as an
+        // unanswered forward
+        Ok(Err(refusal))
+            if refusal.detail.get_bool("retryable") || refusal.code == "Unavailable" =>
+        {
             Found::Unanswered(refusal.message)
         }
         Ok(Err(refusal)) => return Err(refusal),

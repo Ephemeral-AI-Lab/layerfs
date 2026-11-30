@@ -21,7 +21,7 @@
 pub use super::lifecycle::create::{create, create_on, CreateRequest, Created};
 pub use super::lifecycle::remove::{remove, RemoveRequest, Removed};
 use super::record::SandboxRecord;
-pub use super::status::get::{get, Down, GetRequest, Got, ListedWorkspace};
+pub use super::status::get::{get, DaemonShown, Down, GetRequest, Got, ListedWorkspace};
 pub use super::status::list::{list, ListRequest, Listed, ListedSandbox};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;

@@ -196,7 +196,9 @@ Python  layerfs.sandbox.get(sandbox, *, with_=None)
 | Answer | Keys |
 | --- | --- |
 | short | `state`; when set: `workspaces`, `op`, `blocked_by`, `reason`, `fix`, `observed_at` |
-| long | `state, workspaces, op, blocked_by, reason, fix, observed_at, message, sandbox, stores, machine, platform, image, backend, route, created_at, workspace_capacity, network` |
+| long | `state, workspaces, op, blocked_by, reason, fix, observed_at, message, sandbox, stores, machine, platform, image, backend, route, created_at, workspace_capacity, daemons, network` |
+| `daemons[]` short | `store`, `workspaces`; when set: `mounted`, `ended`, `message` |
+| `daemons[]` long | `store, workspaces, started, mounted, ended, message` |
 | `workspaces[]` short | `workspace`, `branch`; when set: `running`, `state`, `op`, `reason`, `fix` |
 | `workspaces[]` long | `workspace, branch, running, state, op, reason, fix, path, commit, base_layer, mounted_at, branch_moved, pending_merge, commands, id` |
 | `workspaces[].running[]` short | each a `exec` |
@@ -208,11 +210,17 @@ Python  layerfs.sandbox.get(sandbox, *, with_=None)
 Starts from the records and, for a Sandbox they say is ready (or `lost`, or
 `not_answering`), asks each of its daemons for its Workspaces once per
 project its Workspace records name, on the route its other calls take (a
-daemon list is per project). A daemon with no Workspace records here is not
-asked. A list is `ready`; a machine that says the Sandbox does
+daemon list is per project). A daemon with no Workspace records here is
+asked for its capacity model, which names no project, so every daemon is
+asked; a host daemon that ended itself idle is not. Reads wait at most 2 s
+for a daemon to admit them (`capacity::WAIT`), not the 60 s an operation
+waits. A list is `ready` while one daemon answers, its other daemons'
+refusals kept in their `daemons` rows; when none answers, the first
+refusal decides: a machine that says the Sandbox does
 not run is `broken` `lost`; a daemon that admits no control connection is
 `broken` `not_answering`, its `message` carrying the refusal's counts; a
-machine or forward that does not answer is `unknown`, with `observed_at`
+daemon that closes the connection before admitting it or does not answer
+in the bound, and a machine or forward that does not answer, is `unknown`, with `observed_at`
 (when its state was last known). The record is written only when that
 changes its `reason` (which moves the home's `generation`); when it was
 observed is kept in `observed.json` beside the record, which does not.
@@ -226,7 +234,13 @@ row adds `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
 `pending_merge`, `commands` (`[{exec, started_at, program, tag}]`; no
 argument or environment value is shown) and `id`. The Sandbox's long form
 adds `sandbox`, `stores` (the Stores its daemons serve), `machine, platform, image, backend, route,
-created_at`, `workspace_capacity` (16) and `network`. `platform` is `docker`, `mac` or
+created_at`, `workspace_capacity` (K: the create's `--workspaces`, else
+its machine's, else 16; what its next daemon starts with), `daemons` and
+`network`. `daemons` is one row per daemon its record names: its `store`,
+its K as recorded when it started (`workspaces`), `started` (false while a
+mount starts it), how many Workspaces it `mounted` when it answered,
+`ended` for a host daemon that ended itself idle, and the `message` of one
+that did not answer. `platform` is `docker`, `mac` or
 `linux`; `backend` `process` (a macOS host process) or `namespaces`; `route`
 `nfs` for a macOS host process, else `fuse`
 ([`select.rs`](../../../../control/crates/layerfs-sandbox/src/backend/select.rs)).

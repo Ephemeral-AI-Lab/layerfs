@@ -66,9 +66,9 @@ impl crate::lifecycle::serve::WorkspaceDrain for Unclosing {
     fn drain(&self, _host: &Host, _path: &str) {}
 }
 
-/// `sandbox.list_workspaces`: the daemon's read model without its history
-/// half, `{ kind, version, workspaces }`, which is all a daemon asked with
-/// `history: false` answers; the SDK pages and shapes them.
+/// `sandbox.list_workspaces`: the daemons' read model without its history
+/// half, `{ kind, version, workspaces, daemons }` ([`every_daemon`]); the
+/// SDK pages and shapes them.
 /// Each Workspace gains its `path` (the daemon's `directory`), and the
 /// `name` and `created` (when it was mounted) its record in Sandbox folder
 /// `directory` gives it, or null; the
@@ -114,7 +114,9 @@ fn listed(answer: SdkValue, directory: &std::path::Path) -> Outcome {
     let listed = SdkValue::Map(
         fields
             .into_iter()
-            .filter(|(name, _)| matches!(name.as_str(), "kind" | "version" | "workspaces"))
+            .filter(|(name, _)| {
+                matches!(name.as_str(), "kind" | "version" | "workspaces" | "daemons")
+            })
             .map(|(field, value)| match (field.as_str(), value) {
                 ("workspaces", SdkValue::List(items)) => (
                     field,
@@ -129,51 +131,111 @@ fn listed(answer: SdkValue, directory: &std::path::Path) -> Outcome {
 }
 
 /// The Workspace list of every daemon the Sandbox runs (records layout 4),
-/// one answer: `kind` `ok`, each daemon's Workspaces in Store order, and
-/// the lists' versions joined (`<store>/<project>=<version>,...`). A
-/// daemon lists the Workspaces of one project per request (the request
-/// names it), so each daemon is asked once for each project its Workspace
-/// records here name; one with none is not asked. A call naming a
-/// Workspace asks only its daemon, for its project. A Sandbox with no
-/// daemon yet lists none.
+/// one answer: `kind` `ok`, each daemon's Workspaces in Store order, the
+/// lists' versions joined (`<store>/<project>=<version>,...`) and
+/// `daemons`, one entry per daemon asked: `{ store, workspaces, mounted }`
+/// (`workspaces` the K its record names, `mounted` how many Workspaces it
+/// listed), for one that did not answer `{ store, workspaces, code,
+/// message }` with its refusal, and for a host daemon that ended itself
+/// idle (`built_ins::ended`) `{ store, workspaces, ended: true }`, not
+/// asked. A daemon lists the Workspaces of one
+/// project per request (the request names it), so each daemon is asked
+/// once for each project its Workspace records here name; one with none is
+/// asked for its capacity model, which names no project, so every daemon
+/// is asked. A call naming a Workspace asks only its daemon, for its
+/// project. A refusing daemon fails the list only when every daemon asked
+/// refused (its first refusal is the answer); a Sandbox with no daemon yet
+/// lists none.
 fn every_daemon(host: &Host, call: &Call, directory: &std::path::Path) -> Outcome {
     let recorded = crate::record::discovery::workspaces(directory)?;
     let named = |record: &crate::record::WorkspaceRecord| {
         Some((record.store()?.to_owned(), record.project()?.to_owned()))
     };
-    let lists: std::collections::BTreeSet<(String, String)> = match call.path() {
-        Some(path) => (crate::record::discovery::workspace_at(directory, path)?)
-            .as_ref()
-            .and_then(named)
-            .into_iter()
-            .collect(),
-        None => {
-            let stores = crate::record::discovery::daemon_stores(directory)?;
-            (recorded.iter().filter_map(|(_, record)| named(record)))
-                .filter(|(store, _)| stores.contains(store))
-                .collect()
+    let mut asked: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    match call.path() {
+        Some(path) => {
+            let at = crate::record::discovery::workspace_at(directory, path)?;
+            if let Some((store, project)) = at.as_ref().and_then(named) {
+                asked.entry(store).or_default().push(project);
+            }
         }
-    };
+        None => {
+            for store in crate::record::discovery::daemon_stores(directory)? {
+                let mut projects: Vec<String> = (recorded.iter())
+                    .filter_map(|(_, record)| named(record))
+                    .filter(|(of, _)| *of == store)
+                    .map(|(_, project)| project)
+                    .collect();
+                projects.sort();
+                projects.dedup();
+                asked.insert(store, projects);
+            }
+        }
+    }
     let mut workspaces = Vec::new();
     let mut versions = Vec::new();
-    for (store, project) in lists {
-        let host = Host {
-            project: project.clone(),
-            ..host.clone()
-        };
-        let answer = daemon_backend(&host, &store, call)?;
-        if let Some(SdkValue::List(items)) = answer.get("workspaces") {
-            workspaces.extend(items.iter().cloned());
+    let mut daemons = Vec::new();
+    let mut first_refusal = None;
+    let host_environment = crate::record::built_ins::is_host(host.sandbox().unwrap_or(""));
+    for (store, projects) in asked {
+        let k = (crate::record::discovery::daemon_record(directory, &store)?)
+            .and_then(|daemon| daemon.workspaces())
+            .map_or(SdkValue::Null, |k| SdkValue::Int(i64::from(k)));
+        let mut entry = vec![
+            ("store".to_owned(), SdkValue::text(&store)),
+            ("workspaces".to_owned(), k),
+        ];
+        if host_environment && crate::record::built_ins::ended(directory, &store) {
+            // a host daemon that ended itself idle: nothing to ask
+            entry.push(("ended".to_owned(), SdkValue::Bool(true)));
+            daemons.push(SdkValue::Map(entry));
+            continue;
         }
-        versions.push(format!(
-            "{store}/{project}={}",
-            answer.get_text("version").unwrap_or("")
-        ));
+        let mut mounted = 0;
+        let answered = match projects.is_empty() {
+            // no record names a project of it: its capacity model, which
+            // names none, says whether it answers
+            true => registry::daemon_live_within(host, &store, READ)
+                .and_then(|state| crate::status::capacity::lent(&state.controls))
+                .map(drop),
+            false => projects.into_iter().try_for_each(|project| {
+                let host = Host {
+                    project: project.clone(),
+                    ..host.clone()
+                };
+                let answer = daemon_backend(&host, &store, call)?;
+                if let Some(SdkValue::List(items)) = answer.get("workspaces") {
+                    mounted += items.len();
+                    workspaces.extend(items.iter().cloned());
+                }
+                versions.push(format!(
+                    "{store}/{project}={}",
+                    answer.get_text("version").unwrap_or("")
+                ));
+                Ok(())
+            }),
+        };
+        match answered {
+            Ok(()) => entry.push(("mounted".to_owned(), SdkValue::Int(mounted as i64))),
+            Err(refusal) => {
+                entry.push(("code".to_owned(), SdkValue::text(&refusal.code)));
+                entry.push(("message".to_owned(), SdkValue::text(&refusal.message)));
+                first_refusal.get_or_insert(refusal);
+            }
+        }
+        daemons.push(SdkValue::Map(entry));
+    }
+    let refused_all = (daemons.iter())
+        .filter(|daemon| daemon.get("ended").is_none())
+        .all(|daemon| daemon.get("code").is_some());
+    if let (true, Some(refusal)) = (refused_all, first_refusal) {
+        return Err(refusal);
     }
     Ok(SdkValue::map([
         ("kind", SdkValue::text("ok")),
         ("version", SdkValue::text(versions.join(","))),
         ("workspaces", SdkValue::List(workspaces)),
+        ("daemons", SdkValue::List(daemons)),
     ]))
 }
 
