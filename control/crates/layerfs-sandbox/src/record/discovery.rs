@@ -298,8 +298,11 @@ pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
 /// folder: its record and keys, its process observed running once, then a
 /// control connection and its Workspace records. A Sandbox with no daemon
 /// of that Store is `NoSuchDaemon`'s `NotMounted`: nothing of that Store is
-/// mounted there.
-pub fn reopen(host: &Host, store: &str) -> Result<Arc<SandboxState>> {
+/// mounted there. Its first connection waits at most `wait` to be
+/// admitted, and so do the status probes of its Workspace records together:
+/// the ordinary admission wait for an operation, a read's short bound for
+/// a read.
+pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc<SandboxState>> {
     let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
     let Some(environment) = started(&directory)? else {
@@ -342,7 +345,7 @@ pub fn reopen(host: &Host, store: &str) -> Result<Arc<SandboxState>> {
         peer: layerfs_home::secret::keys::key(&keys, "peer")?,
         instance: layerfs_home::secret::keys::key(&keys, "instance")?,
     };
-    let control = dial.open_waiting()?;
+    let control = dial.open_waiting(wait)?;
     let state = Arc::new(SandboxState {
         id: id.to_owned(),
         store: store.to_owned(),
@@ -357,7 +360,7 @@ pub fn reopen(host: &Host, store: &str) -> Result<Arc<SandboxState>> {
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
         mounts: Default::default(),
     });
-    refresh(&state)?;
+    refresh_within(&state, wait)?;
     Ok(state)
 }
 /// The command identity a Sandbox record names: a native Sandbox's is the

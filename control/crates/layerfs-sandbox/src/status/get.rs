@@ -227,6 +227,12 @@ fn found(
             };
             Found::Broken(Reason::NotAnswering, not_answering(&tagged))
         }
+        // a daemon dialed from here that closed or reset the connection
+        // before it was admitted, without a capacity notice, or is still
+        // starting, said nothing of the Sandbox: as an unanswered forward
+        Ok(Err(refusal)) if refusal.detail.get_bool("retryable") => {
+            Found::Unanswered(refusal.message)
+        }
         Ok(Err(refusal)) => return Err(refusal),
         // a forwarded daemon that refused the dial with its capacity notice
         // answered; any other unanswered dial says nothing of the Sandbox

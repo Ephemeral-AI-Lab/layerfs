@@ -10,6 +10,12 @@ use crate::route::machine::{Call, Host, Message};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 
+/// How long a read here (a Workspace list, the capacity model) waits for a
+/// daemon to admit it: a daemon that refuses every control connection is
+/// reported with its exact refusal in this time. Operations keep the
+/// ordinary admission wait, `pool::ADMISSION_WAIT`.
+const READ: std::time::Duration = crate::status::capacity::WAIT;
+
 /// Runs one Sandbox operation once; a Commit `message` is checked for every
 /// operation. A forced close unmounts each Workspace with `drain`.
 pub fn call(
@@ -175,7 +181,9 @@ fn every_daemon(host: &Host, call: &Call, directory: &std::path::Path) -> Outcom
 /// Sandbox: its Workspaces and the read model that lists them. `deploy`
 /// only selects how this process dials the daemon, so it is not sent on.
 fn daemon_backend(host: &Host, store: &str, call: &Call) -> Outcome {
-    let state = registry::daemon_live(host, store)?;
+    // a read: a daemon that refuses connections is reported within the
+    // read's bound, not after the ordinary 60 s admission wait (`READ`)
+    let state = registry::daemon_live_within(host, store, READ)?;
     if let Some(path) = call.path() {
         crate::record::unmount_guard::check(&state, path)?;
     }
@@ -195,8 +203,11 @@ fn daemon_backend(host: &Host, store: &str, call: &Call) -> Outcome {
         ),
         other => other,
     };
-    let answer =
-        crate::route::daemon::channel::operator::call(&mut *state.controls.lend()?, op, args);
+    let answer = crate::route::daemon::channel::operator::call(
+        &mut *state.controls.lend_read(READ)?,
+        op,
+        args,
+    );
     answer.map_err(crate::route::daemon::refusal::sdk_error)
 }
 
@@ -220,7 +231,7 @@ fn capacity(host: &Host) -> Outcome {
             ),
         )
     })?;
-    let state = registry::daemon_live(host, &store)?;
+    let state = registry::daemon_live_within(host, &store, READ)?;
     crate::status::capacity::lent(&state.controls)
 }
 

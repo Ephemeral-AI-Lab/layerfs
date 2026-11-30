@@ -108,6 +108,19 @@ pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
 
 /// The daemon of Store `store` in the Sandbox `host` names ([`sandbox`]).
 pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
+    daemon_within(
+        host,
+        store,
+        crate::route::daemon::channel::pool::ADMISSION_WAIT,
+    )
+}
+
+/// [`daemon`], reopening it within `wait`.
+fn daemon_within(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+) -> Result<Arc<SandboxState>, SdkRefusal> {
     let key = (
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
@@ -116,7 +129,7 @@ pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal>
     match existing {
         Some(state) => Ok(state),
         None => {
-            let state = crate::record::discovery::reopen(host, store)?;
+            let state = crate::record::discovery::reopen(host, store, wait)?;
             lock(&SANDBOXES)?.insert(key, state.clone());
             Ok(state)
         }
@@ -136,12 +149,28 @@ pub fn sandbox_live(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
 /// `reopen::gone`, and this process forgets the state; the next placement
 /// of its Store reclaims its records.
 pub fn daemon_live(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
+    daemon_live_within(
+        host,
+        store,
+        crate::route::daemon::channel::pool::ADMISSION_WAIT,
+    )
+}
+
+/// [`daemon_live`] for a read: a daemon this process has not reached yet is
+/// reopened within `wait` (its first connection and its Workspaces' status
+/// probes), so one that refuses every connection is reported in that time
+/// rather than after the ordinary admission wait.
+pub fn daemon_live_within(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+) -> Result<Arc<SandboxState>, SdkRefusal> {
     let key = (
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
     );
     let Some(state) = lock(&SANDBOXES)?.get(&key).cloned() else {
-        return daemon(host, store);
+        return daemon_within(host, store, wait);
     };
     let Some(daemon) = &state.daemon else {
         // a forwarded daemon: its forward must still run (#535 G4)

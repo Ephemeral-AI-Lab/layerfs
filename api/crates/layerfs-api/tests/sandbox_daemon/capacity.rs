@@ -16,6 +16,7 @@ use layerfs_protocol::daemon::{
     OPERATION,
 };
 use layerfs_protocol::duplex;
+use layerfs_protocol::duplex::admission::{self, AdmissionNotice, AdmissionReason};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -391,6 +392,67 @@ fn a_sandbox_with_no_id_is_never_dialed() {
     assert_eq!(got.get_text("fix"), Some("layerfs sandbox remove s1"));
     assert_eq!(served.load(Ordering::SeqCst), 0, "{got:?}");
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A stand-in daemon that refuses every connection before its handshake:
+/// with the pre-handshake capacity `notice`, or (`None`) with a bare close,
+/// as a daemon of an earlier build did. Counts the connections it refused.
+fn refusing(notice: Option<AdmissionNotice>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
+    let counted = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            if let Some(notice) = notice {
+                if admission::write(&mut stream, &notice).is_err() {
+                    continue;
+                }
+            }
+            let mut sink = [0u8; 512];
+            let _ = std::io::Read::read(&mut stream, &mut sink);
+        }
+    });
+    (endpoint, served)
+}
+
+/// `sandbox.get` of a Sandbox whose daemon refuses every connection, as
+/// `refusing(notice)` plays it, and how long it took.
+fn refused_get(tag: &str, notice: Option<AdmissionNotice>) -> (SdkValue, Duration) {
+    let (endpoint, served) = refusing(notice);
+    let home = tempdir(tag);
+    home::open(&home).unwrap();
+    home_records(&home, true);
+    sandbox_record(&home, endpoint, Some("s-1"));
+    let at = Instant::now();
+    let got = get(&home).unwrap();
+    let elapsed = at.elapsed();
+    assert!(served.load(Ordering::SeqCst) > 0, "{got:?}");
+    std::fs::remove_dir_all(home).unwrap();
+    (got, elapsed)
+}
+
+/// A full pool's notice: no pool slot, one reserved slot, 3 failures.
+fn full_pool() -> Option<AdmissionNotice> {
+    Some(AdmissionNotice::new(AdmissionReason::NoPoolSlot, 3, 0, 1))
+}
+
+#[test]
+fn a_daemon_that_refuses_every_connection_answers_a_get_within_the_read_bound() {
+    // a read waits the read's bound for admission, not the ordinary 60 s
+    // admission wait of an operation: both refusals answer in seconds
+    for (tag, notice) in [("full-pool", full_pool()), ("legacy-eof", None)] {
+        let (got, elapsed) = refused_get(tag, notice);
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "{tag}: sandbox.get waited {elapsed:?}"
+        );
+        assert!(capacity(&got).is_none(), "{tag}: {got:?}");
+    }
 }
 
 #[test]
