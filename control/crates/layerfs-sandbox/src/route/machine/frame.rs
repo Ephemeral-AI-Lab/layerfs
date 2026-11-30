@@ -90,9 +90,16 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             }
         }
         Call::ListWorkspaces { path } => fields.extend(path.as_deref().map(|p| ("path", text(p)))),
-        Call::Status { path, under } => {
+        Call::Status {
+            path,
+            under,
+            after,
+            limit,
+        } => {
             fields.extend(path.as_deref().map(|p| ("path", text(p))));
             fields.extend(under.as_deref().map(|u| ("under", text(u))));
+            fields.extend(after.as_deref().map(|a| ("after", text(a))));
+            fields.extend(limit.map(|l| ("limit", SdkValue::Int(l))));
         }
         // a bounded operator read: it sends no field of its own
         Call::Capacity => {}
@@ -366,6 +373,8 @@ fn call(op: Op, more: &SdkValue) -> Call {
         Op::Status => Call::Status {
             path: text("path"),
             under: text("under"),
+            after: text("after"),
+            limit: more.get_int("limit"),
         },
     }
 }

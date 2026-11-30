@@ -110,16 +110,19 @@ pub fn call(
         Call::Status {
             ref path,
             ref under,
+            ref after,
+            limit,
         } => {
             let path = serve::by_name(&host, path.as_deref())?;
-            serve::status_with(
-                &host,
-                (path.as_deref(), under.as_deref()),
-                &mut |id, name| {
-                    let (found, head) = branch_of(&home, events, &target, name?).ok()?;
-                    (found == id).then_some(head)
-                },
-            )
+            let listing = serve::Listing {
+                under: under.as_deref(),
+                after: after.as_deref(),
+                limit,
+            };
+            serve::status_with(&host, (path.as_deref(), listing), &mut |id, name| {
+                let (found, head) = branch_of(&home, events, &target, name?).ok()?;
+                (found == id).then_some(head)
+            })
         }
         Call::ListWorkspaces { .. } => dispatch::unclosing(host, call),
         _ => Err(refused(

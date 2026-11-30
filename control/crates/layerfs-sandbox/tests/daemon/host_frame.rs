@@ -156,6 +156,8 @@ fn a_frame_reads_back_to_its_request() {
         Call::Status {
             path: Some("w2".to_owned()),
             under: Some("src".to_owned()),
+            after: Some("e1.6162".to_owned()),
+            limit: Some(50),
         },
     ];
     // one of each operation, and a host mount at its `--path`
@@ -216,6 +218,8 @@ fn a_frame_carries_the_postgresql_selection() {
         Call::Status {
             path: None,
             under: None,
+            after: None,
+            limit: None,
         },
         Message::Absent,
     );
@@ -275,6 +279,8 @@ fn a_worker_refuses_a_scoped_call_on_another_project() {
     let status = |path: &str| Call::Status {
         path: Some(path.to_owned()),
         under: None,
+        after: None,
+        limit: None,
     };
     // the scope travels in the frame
     let mut scoped = sent(status("o"), Message::Absent);

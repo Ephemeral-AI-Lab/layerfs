@@ -642,3 +642,158 @@ fn two_first_host_mounts_at_once_both_mount() {
         assert!(until(Duration::from_secs(10), || !alive(pid)));
     }
 }
+
+/// Every page of `workspace.changes` with `limit` rows (and `path`, when
+/// given), in order: each page's items as `(path, change, type)`.
+fn pages(home: &Path, limit: i64, path: Option<&str>) -> Vec<Vec<(String, String, String)>> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![
+            ("workspace", t("host:pages")),
+            ("limit", SdkValue::Int(limit)),
+        ];
+        args.extend(path.map(|path| ("path", t(path))));
+        args.extend(cursor.as_deref().map(|cursor| ("cursor", t(cursor))));
+        let page = ok(home, "workspace.changes", &args);
+        // the short form: `partial` only when true, `type` only when not a file
+        assert_eq!(page.get("partial"), None, "{page:?}");
+        let Some(SdkValue::List(items)) = page.get("items") else {
+            panic!("{page:?}");
+        };
+        let text = |item: &SdkValue, key: &str, usual: &str| {
+            item.get_text(key).unwrap_or(usual).to_owned()
+        };
+        pages.push(
+            (items.iter())
+                .map(|item| {
+                    let path = text(item, "path", "");
+                    (path, text(item, "change", ""), text(item, "type", "file"))
+                })
+                .collect(),
+        );
+        assert!(pages.len() < 1000, "the cursor does not end");
+        match page.get_text("next_cursor") {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return pages,
+        }
+    }
+}
+
+#[test]
+fn workspace_changes_pages_every_change_once() {
+    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+        return;
+    };
+    let home = home_with_project("pages");
+    let _leftovers = Leftovers(home.clone());
+    ok(
+        &home,
+        "machine.update",
+        &[
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("daemon", t(&daemon)),
+        ],
+    );
+    ok(
+        &home,
+        "workspace.mount",
+        &mount(&[("host", SdkValue::Bool(true)), ("name", t("pages"))]),
+    );
+    // a base file changed, and new folders three deep whose files' names
+    // sort after their folders' own bindings: a small page holds a file
+    // whose folder was made on an earlier page
+    let made = "echo more >> README.md && mkdir -p a/b/c z \
+        && for i in $(seq 1 40); do echo $i > a/b/c/f$i; done \
+        && for i in $(seq 1 30); do echo $i > z/g$i; done";
+    let ran = ok(
+        &home,
+        "workspace.exec",
+        &[("workspace", t("host:pages")), ("command", t(made))],
+    );
+    assert_eq!(ran.get("exit_code"), Some(&SdkValue::Int(0)), "{ran:?}");
+    let mut expected = vec![
+        (
+            "/README.md".to_owned(),
+            "modified".to_owned(),
+            "file".to_owned(),
+        ),
+        ("/a".to_owned(), "added".to_owned(), "dir".to_owned()),
+        ("/a/b".to_owned(), "added".to_owned(), "dir".to_owned()),
+        ("/a/b/c".to_owned(), "added".to_owned(), "dir".to_owned()),
+        ("/z".to_owned(), "added".to_owned(), "dir".to_owned()),
+    ];
+    for i in 1..=40 {
+        expected.push((
+            format!("/a/b/c/f{i}"),
+            "added".to_owned(),
+            "file".to_owned(),
+        ));
+    }
+    for i in 1..=30 {
+        expected.push((format!("/z/g{i}"), "added".to_owned(), "file".to_owned()));
+    }
+    expected.sort();
+    // one page holds every row
+    let whole = pages(&home, 1000, None);
+    assert_eq!(whole.len(), 1, "{whole:?}");
+    let mut listed = whole.concat();
+    listed.sort();
+    assert_eq!(listed, expected);
+    // pages of 7 rows name the same changes, each once, every page in path
+    // order of its own
+    let small = pages(&home, 7, None);
+    assert!(small.len() > 10, "{} pages", small.len());
+    for page in &small {
+        assert!(page.len() <= 7, "{page:?}");
+    }
+    let mut listed = small.concat();
+    listed.sort();
+    assert_eq!(listed, expected, "pages of 7");
+    // under one folder: the same changes there, page by page
+    let mut under = pages(&home, 5, Some("/a/b")).concat();
+    under.sort();
+    let wanted: Vec<_> = (expected.iter())
+        .filter(|(path, _, _)| path.starts_with("/a/b/") || path == "/a/b")
+        .cloned()
+        .collect();
+    assert_eq!(under, wanted);
+    // a cursor carries its filter: another path is refused, none is its own
+    let first = ok(
+        &home,
+        "workspace.changes",
+        &[
+            ("workspace", t("host:pages")),
+            ("limit", SdkValue::Int(5)),
+            ("path", t("/a")),
+        ],
+    );
+    let cursor = first
+        .get_text("next_cursor")
+        .expect("more pages")
+        .to_owned();
+    let (code, message) = refused(
+        &home,
+        "workspace.changes",
+        &[
+            ("workspace", t("host:pages")),
+            ("path", t("/z")),
+            ("cursor", t(&cursor)),
+        ],
+    );
+    assert_eq!(code, "InvalidInput", "{message}");
+    ok(
+        &home,
+        "workspace.changes",
+        &[("workspace", t("host:pages")), ("cursor", t(&cursor))],
+    );
+    ok(
+        &home,
+        "workspace.unmount",
+        &[
+            ("workspace", t("host:pages")),
+            ("discard", SdkValue::Bool(true)),
+        ],
+    );
+}

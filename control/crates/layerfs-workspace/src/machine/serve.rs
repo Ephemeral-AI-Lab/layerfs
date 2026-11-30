@@ -320,23 +320,40 @@ fn platform_of(record: &DaemonRecord) -> SdkValue {
 /// daemon's Status, which reads no Store, its changes at or below `under`
 /// from one bounded overlay read ([`changed`]), and the Branch head from
 /// one newest-first History read in this process.
-pub fn status(host: &Host, path: Option<&str>, under: Option<&str>) -> Outcome {
+pub fn status(host: &Host, path: Option<&str>, listing: Listing<'_>) -> Outcome {
     let open = host.open_args();
-    status_with(host, (path, under), &mut |branch, _| {
+    status_with(host, (path, listing), &mut |branch, _| {
         layerfs_store::data::branch::head(&open, branch).ok()
     })
 }
 
-/// The changes of the Workspace at `path` at or below `under`, from the
+/// Which changes a status lists: those at or below folder `under`, and,
+/// given `after` (an earlier status's `next`) or `limit`, one page of them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Listing<'a> {
+    pub under: Option<&'a str>,
+    pub after: Option<&'a str>,
+    pub limit: Option<i64>,
+}
+
+/// The changes of the Workspace at `path` as `listing` asks, from the
 /// daemon's one bounded overlay read: `{ entries: [{ path, change, type
-/// }], partial }`.
+/// }], partial, next }`.
 pub fn changed(
     control: &mut layerfs_sandbox::internal::Control,
     path: &str,
-    under: Option<&str>,
+    listing: Listing<'_>,
 ) -> Outcome {
     let mut args = vec![("path".to_owned(), SdkValue::text(path))];
-    args.extend(under.map(|under| ("under".to_owned(), SdkValue::text(under))));
+    let text =
+        |name: &str, value: Option<&str>| value.map(|v| (name.to_owned(), SdkValue::text(v)));
+    args.extend(text("under", listing.under));
+    args.extend(text("after", listing.after));
+    args.extend(
+        listing
+            .limit
+            .map(|limit| ("limit".to_owned(), SdkValue::Int(limit))),
+    );
     let method = layerfs_sandbox::route::daemon::channel::operator::CHANGED;
     layerfs_sandbox::route::daemon::channel::operator::call(control, method, SdkValue::Map(args))
         .map_err(refusal::sdk_error)
@@ -349,7 +366,7 @@ pub type HeadOf<'a> = dyn FnMut(BranchId, Option<&str>) -> Option<Option<CommitI
 /// and name), or `None` when it could not be read.
 pub fn status_with(
     host: &Host,
-    (path, under): (Option<&str>, Option<&str>),
+    (path, listing): (Option<&str>, Listing<'_>),
     head_of: &mut HeadOf<'_>,
 ) -> Outcome {
     let state = sandbox(host)?;
@@ -362,7 +379,7 @@ pub fn status_with(
         .observe(&mounted)
         .map_err(refusal::failure)?;
     let status = observed.status;
-    let changes = changed(&mut control, required(path, "path")?, under)?;
+    let changes = changed(&mut control, required(path, "path")?, listing)?;
     drop(control);
     let branch = lock(&state.mounts)?
         .get(required(path, "path")?)
@@ -378,7 +395,7 @@ pub fn status_with(
     Ok(value)
 }
 
-/// A status's `changes`, `partial` and its activity's phase and start, from
+/// A status's `changes`, `partial`, `next` and its activity's phase and start, from
 /// the daemon's changed-path read (`found`). The phase and start are kept
 /// only while the activity that read observed is the Status record's.
 fn changes_of(
@@ -389,6 +406,7 @@ fn changes_of(
     let mut fields = vec![
         ("changes".to_owned(), held("entries")),
         ("partial".to_owned(), held("partial")),
+        ("next".to_owned(), held("next")),
     ];
     if found.get_text("activity") == Some(format!("{:?}", status.activity).as_str()) {
         fields.push(("activityPhase".to_owned(), held("activityPhase")));
@@ -726,7 +744,7 @@ fn dirty(
     let read = state
         .controls
         .lend()
-        .and_then(|mut control| changed(&mut control, path, None));
+        .and_then(|mut control| changed(&mut control, path, Listing::default()));
     layerfs_home::reply::outcome::with_fix(
         dirty_fields(refusal, read.ok().as_ref()),
         format!(

@@ -547,6 +547,52 @@ $ layerfs workspace status tests:agent
 {"changes":[{"path":"/out.txt","change":"added"},{"path":"/x.txt","change":"removed"}]}
 ```
 
+### workspace.changes
+
+Every uncommitted change of a Workspace, one page at a time.
+
+```text
+CLI     layerfs workspace changes <workspace> [--path P] [--limit 100] [--cursor C]
+Node    await layerfs.workspace.changes(workspace, { path, limit, cursor })
+Python  layerfs.workspace.changes(workspace, *, path=None, limit=None, cursor=None)
+```
+
+| Argument | Kind | Rule |
+| --- | --- | --- |
+| `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
+| `path` option | text | list only changes under this folder of the Workspace; it filters within each page |
+| `limit` option | whole number | the most overlay rows one page reads, 1 to 1000 (default 100) |
+| `cursor` option | text | the `next_cursor` of the page before; it carries the Workspace and `--path` |
+
+| Answer | Keys |
+| --- | --- |
+| short | `items`; when set: `next_cursor`, `partial` |
+| long | `items, next_cursor, partial` |
+| `items[]` short | `path`, `change`; when set: `type` |
+| `items[]` long | `path, change, type` |
+| call | pages by `limit` and `cursor`; writes one call-log line; MCP `admin` |
+
+The entries `workspace status` lists, read page by page instead of in one
+bounded read: the call sends the status request with the daemon position
+the cursor carries (`after`) and `limit`, and answers the page's entries
+and the daemon's `next` as `next_cursor`
+([`changes.rs`](../../../../api/crates/layerfs-api/src/families/workspace/changes.rs)).
+The daemon
+([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs))
+reads at most `limit` overlay rows from the position: changed name bindings
+first, then changed inodes, in the overlay's index order rather than path
+order. So a page can hold fewer entries than rows, or none under `--path`,
+while `next_cursor` still leads on; read until it is null. A page that
+holds only some bindings streams the rest of them (at most 262,144),
+keeping only which inode each binds, so a name whose folder was made or
+renamed on another page still has its path, and a changed inode a binding
+names is listed once, by that binding. `partial: true` when a row's path
+was not found. A base file changed and then removed can be listed twice,
+`removed` on its whiteout's page and `modified` on a later one; the first
+listed is the change. Like `status`, it is answered while a `sandbox
+create` or `remove` holds the Sandbox and starts no machine; a worker of an
+older build answers one status read with no `next_cursor`.
+
 ## Family errors
 
 | Error | When | Source |

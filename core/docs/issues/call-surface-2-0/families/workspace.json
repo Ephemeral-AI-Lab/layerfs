@@ -731,6 +731,85 @@
      "unmount"
     ]
    }
+  },
+  {
+   "call": "workspace.changes",
+   "badge": "new",
+   "note": "every change <code>workspace status</code> would list, one page at a time, where the status lists those of one bounded read. A page reads at most <code>--limit</code> overlay rows, changed names first and then changed inodes, in the overlay's order, not path order; <code>next_cursor</code> leads to the next page until every row was read. An entry is the status's: a path, its <code>change</code> and, for a folder, <code>type: \"dir\"</code>. A page can hold fewer entries than rows, and none at all under <code>--path</code>, while <code>next_cursor</code> still leads on. <code>partial:true</code> when a row's path was not found. A base file changed and then removed can be listed twice, <code>removed</code> on one page and <code>modified</code> on a later one; the first one listed is the change. On a machine that is not ready the call is refused <code>Unavailable</code> with a <code>fix</code> naming <code>machine start</code>; it starts no machine",
+   "today": [],
+   "help": "every uncommitted change of a Workspace, one page at a time",
+   "cli": "layerfs workspace changes <workspace> [--path P] [--limit 100] [--cursor C]",
+   "positionals": [
+    {
+     "name": "workspace",
+     "kind": "Text"
+    }
+   ],
+   "options": [
+    {
+     "name": "path",
+     "kind": "Text",
+     "help": "list only changes under this folder of the Workspace; it filters within each page",
+     "redact": true
+    },
+    {
+     "name": "limit",
+     "kind": "Int",
+     "help": "the most overlay rows one page reads, 1 to 1000",
+     "default": 100
+    },
+    {
+     "name": "cursor",
+     "kind": "Text",
+     "help": "the `next_cursor` of the page before; it carries the Workspace and `--path`",
+     "redact": true
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": "cursor",
+   "progress": false,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [
+     "items"
+    ],
+    "sometimes": [
+     "next_cursor",
+     "partial"
+    ]
+   },
+   "long": [
+    "items",
+    "next_cursor",
+    "partial"
+   ],
+   "item": {
+    "short": {
+     "always": [
+      "path",
+      "change"
+     ],
+     "sometimes": [
+      "type"
+     ]
+    },
+    "long": [
+     "path",
+     "change",
+     "type"
+    ]
+   },
+   "examples": {
+    "short": [
+     "{\"items\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\"},{\"path\":\"/src/legacy\",\"change\":\"removed\",\"type\":\"dir\"}]}",
+     "more pages: {\"items\":[{\"path\":\"/dist/app.js\",\"change\":\"added\"}],\"next_cursor\":\"eyJmb3IiOiJ3b3Jrc3BhY2UuY2hhbmdlcyJ9\"}"
+    ],
+    "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"next_cursor\":null,\"partial\":false}"
+   },
+   "dropped": [],
+   "new_work": "New call. The daemon's changed-path read (`backend.daemon.workspace.list_changed`) takes `after` (a position: a name binding, or a changed inode once every binding was read) and `limit`, and answers `next`; the worker frame's status carries both. A page that holds only some name bindings streams the rest (at most 262144), keeping only which inode each binds, so a name whose folder was made or renamed on another page still has its path; a changed inode a binding names is listed by that binding. The cursor is the call surface's one cursor: it carries the Workspace, `--path` and the daemon's position."
   }
  ]
 }
