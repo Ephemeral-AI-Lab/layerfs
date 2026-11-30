@@ -14,10 +14,55 @@ pub fn is_host(name: &str) -> bool {
 }
 
 /// Whether Sandbox `record` (in `home`) holds Store `store`: it records a
-/// daemon of it, which is not a host daemon that [`ended`] itself.
+/// daemon of it, which is not a host daemon that [`ended`] itself or that
+/// was [`never_recorded`].
 pub fn holds(home: &Path, record: &SandboxRecord, store: &str) -> bool {
+    let host = is_host(record.name());
+    let directory = record.dir(home);
     record.daemon_of(store).is_some()
-        && !(is_host(record.name()) && ended(&record.dir(home), store))
+        && !(host && (ended(&directory, store) || never_recorded(&directory, store)))
+}
+
+/// Whether the host daemon of Store `store` that host folder `directory`'s
+/// record names has no record of its own and no start running: no daemon
+/// record, no live process its run folder notes (a start killed between its
+/// spawn and its record writes `daemon.process` first), and no placement or
+/// mount holding the folder's discovery turn (`serve.lock`, which a start
+/// holds from its `starting` entry to its record; looked at with one
+/// non-blocking try, released at once). Such an entry holds nothing; the
+/// next start of that Store reclaims its folder.
+pub fn never_recorded(directory: &Path, store: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if !matches!(super::discovery::daemon_record(directory, store), Ok(None)) {
+            return false;
+        }
+        let run = super::discovery::started(directory).ok().flatten();
+        let run = run.as_ref().and_then(|environment| environment.directory());
+        let noted = run.and_then(|run| {
+            let folder = Path::new(run).join("daemon").join(store);
+            crate::backend::process::instance::orphan::noted(&folder)
+        });
+        if noted.is_some_and(|process| process.alive()) {
+            return false;
+        }
+        let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
+        match std::fs::File::open(turn) {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(file) => {
+                let free = layerfs_home::lock::flock::try_lock(&file, true).unwrap_or(false);
+                if free {
+                    layerfs_home::lock::flock::unlock(&file);
+                }
+                free
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (directory, store);
+        false
+    }
 }
 
 /// Whether the daemon of Store `store` recorded in host folder `directory`

@@ -90,7 +90,8 @@ impl Local {
     /// `--new-session`) with no inherited
     /// environment but the search path, and waits up to `wait` for its
     /// listener line. Once anything is made, a failure returns it. A process
-    /// daemon's start (macOS; on Linux the host environment's).
+    /// daemon's start (macOS; on Linux the host environment's). A folder of
+    /// that name no record named is reclaimed first (`orphan`).
     pub fn create(
         &self,
         executable: &Path,
@@ -119,7 +120,9 @@ impl Local {
             match fs::symlink_metadata(&paths.directory) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
-                Ok(_) => Err(RuntimeError::Protocol("local Sandbox directory exists")),
+                // no record names it (a start killed before saving one):
+                // its daemon is stopped and the folder removed
+                Ok(_) => super::orphan::reclaim(&paths),
             }
         })();
         checked.map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
@@ -170,6 +173,12 @@ impl Local {
                 return Err(fail(LocalPhase::Start, Some(sandbox), error.into()));
             }
         };
+        // named in the folder at once, so a start killed before its record
+        // is saved leaves the process identifiable (`orphan`)
+        if let Err(error) = super::orphan::note(&paths.directory, &process) {
+            sandbox.process = Some(process);
+            return Err(fail(LocalPhase::Start, Some(sandbox), error.into()));
+        }
         sandbox.process = Some(process);
         *sandbox
             .child

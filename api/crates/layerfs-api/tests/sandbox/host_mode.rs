@@ -440,3 +440,59 @@ fn a_killed_host_daemon_s_mounts_are_cleared_and_writeback_runs_on_linux() {
         .status();
     assert!(until(Duration::from_secs(10), || !alive(next)));
 }
+
+/// A host daemon folder its record no longer names (a start killed between
+/// its spawn and the save of its record): the next mount of that Store
+/// stops the daemon the folder notes and starts a new one, and once no
+/// daemon runs and no start holds the folder's turn the entry holds the
+/// Store no longer, so `store remove` is not refused `InUse` forever.
+#[test]
+fn an_unrecorded_host_daemon_is_reclaimed_and_holds_its_store_no_longer() {
+    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+        return;
+    };
+    let home = home_with_project("orphan");
+    let _leftovers = Leftovers(home.clone());
+    ok(
+        &home,
+        "machine.update",
+        &[
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("daemon", t(&daemon)),
+        ],
+    );
+    let folder = paths::sandbox_dir(&home, "host");
+    let records = folder.join("daemon/shop");
+    // the records go, and so does what this process keeps of the daemon:
+    // the next call is as a new process's
+    let forget = || {
+        std::fs::remove_dir_all(&records).unwrap();
+        layerfs_sandbox::lifecycle::registry::forget(&folder).unwrap();
+    };
+    ok(
+        &home,
+        "workspace.mount",
+        &mount(&[("host", SdkValue::Bool(true)), ("name", t("one"))]),
+    );
+    ok(&home, "workspace.unmount", &[("workspace", t("host:one"))]);
+    let first = daemon_pid(&home).expect("a host daemon record");
+    // its record gone, its run folder and process kept
+    forget();
+    ok(
+        &home,
+        "workspace.mount",
+        &mount(&[("host", SdkValue::Bool(true)), ("name", t("two"))]),
+    );
+    let second = daemon_pid(&home).expect("a new host daemon record");
+    assert_ne!(second, first);
+    assert!(!alive(first), "the unrecorded daemon {first} still runs");
+    ok(&home, "workspace.unmount", &[("workspace", t("host:two"))]);
+    // record gone again, and now its daemon too: nothing holds the Store
+    forget();
+    let _ = std::process::Command::new("kill")
+        .args(["-s", "KILL", &second.to_string()])
+        .status();
+    assert!(until(Duration::from_secs(10), || !alive(second)));
+    ok(&home, "store.remove", &[("store", t("shop"))]);
+}
