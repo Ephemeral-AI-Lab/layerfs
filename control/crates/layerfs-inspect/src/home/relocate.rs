@@ -164,6 +164,8 @@ fn current(home: &Path) -> Result<String> {
         )),
         Layout::Foreign => Err(layerfs_home::disk::layout::foreign(home)),
         Layout::Container => Err(layerfs_home::disk::layout::container(home)),
+        Layout::WorkerRoot => Err(layerfs_home::disk::layout::worker_root(home)),
+        Layout::DataWithoutMarker => Err(layerfs_home::disk::layout::data_without_marker(home)),
     }
 }
 

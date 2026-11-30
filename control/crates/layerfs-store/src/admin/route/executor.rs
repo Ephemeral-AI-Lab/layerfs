@@ -124,7 +124,7 @@ pub fn on_machine_read(home: &Path, machine: &str) -> Result<Executor> {
     // `Unavailable` with the Store's `blocked_by` ([`plan`], LF10)
     if let Some(record) = layerfs_machine::record::machine::MachineRecord::read(home, machine)? {
         if record.nameless() {
-            record.provider_name()?;
+            record.provider_name(&layerfs_home::disk::opened(home)?.id)?;
         }
         // a VM a live read found gone: likewise, nothing is dialled (area 10)
         record.vm_present()?;

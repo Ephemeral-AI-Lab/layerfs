@@ -42,7 +42,7 @@ check and proves a missing, renamed or extra call is reported.
 
 <!-- BEGIN GENERATED: api/scripts/coverage-doc.mjs -->
 
-84 calls in 10 families, counted from the Node table. Calls present: Node 84, Python 84, Python `aio` 84, CLI 84, MCP 84 (17 in `work`, 67 admin only).
+85 calls in 10 families, counted from the Node table. Calls present: Node 85, Python 85, Python `aio` 85, CLI 85, MCP 85 (17 in `work`, 68 admin only).
 
 Argument names that are Python keywords: from.
 
@@ -50,7 +50,7 @@ Front-end problems: none.
 
 | Call | Positionals (`?` optional) | Options (`()` a function) | Node | Python | Python `aio` | CLI | MCP |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `home.init` | - | - | yes | yes | yes | yes | admin |
+| `home.init` | - | adopt | yes | yes | yes | yes | admin |
 | `home.get` | - | - | yes | yes | yes | yes | admin |
 | `home.log` | - | call, project, client, tag, outcome, since, limit, cursor | yes | yes | yes | yes | admin |
 | `home.clear_log` | - | - | yes | yes | yes | yes | admin |
@@ -63,6 +63,7 @@ Front-end problems: none.
 | `project.doctor` | project | full, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `project.export` | project, destination | branch, at, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | yes | yes | admin |
+| `project.prune` | project | - | yes | yes | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | yes | yes | admin |
 | `branch.list` | project | prefix, exclude_prefix, limit, cursor | yes | yes | yes | yes | admin |
 | `branch.get` | project, branch | - | yes | yes | yes | yes | admin |

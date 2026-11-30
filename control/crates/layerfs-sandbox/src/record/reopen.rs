@@ -234,9 +234,13 @@ fn local_record_of(host: &Host, id: &str, value: &DaemonRecord) -> Result<(PathB
     // nothing is stripped from it
     let name = layerfs_home::reply::values::required(value.name(), "name")?;
     let given = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
-    let named = name == given;
+    let legacy = match layerfs_home::disk::opened(&host.home) {
+        Ok(file) => format!("{}{}", layerfs_home::names::legacy_prefix(&file.id), id),
+        Err(_) => String::new(),
+    };
+    let named = name == given || (!legacy.is_empty() && name == legacy);
     let expected =
-        crate::lifecycle::boot::directory(host.deploy(), id, &given, directory.parent())?;
+        crate::lifecycle::boot::directory(host.deploy(), id, name, directory.parent())?;
     if !named || directory != expected {
         let refusal = refused(
             "InvalidInput",

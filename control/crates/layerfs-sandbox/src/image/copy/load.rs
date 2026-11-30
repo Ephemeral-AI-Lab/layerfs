@@ -373,6 +373,8 @@ pub struct Cleanup {
 }
 
 /// Reads `home`'s 32-hex id without creating files when `home` is empty.
+/// A machine's worker root mistaken for a home is refused, never read as
+/// empty: nothing is created in a data disk (layerfs-project#752, c5).
 pub(crate) fn existing_home_id(home: &Path) -> Result<Option<String>> {
     if disk::guest::is_root(home) {
         return Ok(Some(disk::guest::file(home)?.id));
@@ -380,6 +382,10 @@ pub(crate) fn existing_home_id(home: &Path) -> Result<Option<String>> {
     match disk::detect(home)? {
         disk::Layout::Current(file) => Ok(Some(file.id)),
         disk::Layout::Empty => Ok(None),
+        disk::Layout::WorkerRoot => Err(disk::layout::worker_root(home)),
+        // a home that lost its marker keeps its data: no home is created
+        // here, and `home init --adopt` is the repair (layerfs-project#752, c6)
+        disk::Layout::DataWithoutMarker => Err(disk::layout::data_without_marker(home)),
         disk::Layout::Foreign => Err(disk::layout::foreign(home)),
         disk::Layout::Container => Err(disk::layout::container(home)),
     }

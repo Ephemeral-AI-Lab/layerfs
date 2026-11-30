@@ -98,7 +98,7 @@ pub fn list(home: &Path, request: &ProjectList, machines: Machines) -> Outcome {
                 continue;
             };
             let said = says(&live, &entry, &name);
-            let Some(state) = state::derive(home, &store, &name, &entry, block.as_ref(), said)
+            let Some(state) = state::derive(home, &record, &name, &entry, block.as_ref(), said)
             else {
                 continue;
             };

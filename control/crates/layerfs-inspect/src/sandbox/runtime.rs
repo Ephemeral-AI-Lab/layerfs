@@ -182,7 +182,7 @@ pub(super) fn local(home: &Path, record: &SandboxRecord, checks: &mut Checks) ->
         }
         Observation::Gone => {
             // removing the Sandbox discards its Workspaces' uncommitted changes
-            let recorded = crate::sandbox::workspace::recorded(&record.dir(home)).len();
+            let recorded = crate::sandbox::workspace::recorded(&record.dir(home)).map_or(0, |rows| rows.len());
             let mut message =
                 "its runtime process ended, or its pid, start time or boot changed".to_owned();
             if recorded > 0 {

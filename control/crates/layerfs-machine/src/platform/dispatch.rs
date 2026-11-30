@@ -6,7 +6,7 @@
 use crate::platform::adapter::{adapter, refused};
 use crate::platform::error::{Code, MachineError};
 use crate::setup::guest::Guest;
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec};
+use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Volume};
 use crate::setup::worker;
 use crate::table::profile::{HostOs, Platform, Route};
 use std::path::Path;
@@ -176,6 +176,39 @@ pub fn provider_state(spec: &Spec) -> Result<State, MachineError> {
 /// time (`machine.list`), so a probe past it leaves no process behind.
 pub fn status_within(spec: &Spec, deadline: Instant) -> Result<Status, MachineError> {
     crate::setup::tool::within(deadline, || status(spec))
+}
+
+/// The provider's named data volumes of machine `spec` and their labels,
+/// read-only: `docker volume ls` on a `docker` machine. A platform that
+/// keeps its data somewhere else answers `Unsupported`: only Docker volumes
+/// carry the `layerfs.home` and `layerfs.machine` labels (Apple Container's
+/// volume labeling is a documented gap). No machine is started.
+pub fn volumes(spec: &Spec) -> Result<Vec<Volume>, MachineError> {
+    spec.validate()?;
+    if spec.kind != Platform::Docker {
+        return Err(MachineError::new(
+            Code::Unsupported,
+            format!(
+                "the {} machine {} has no provider volumes to list",
+                spec.kind.name(),
+                spec.name
+            ),
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return crate::platform::docker::volumes(spec);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(MachineError::new(
+        Code::Unsupported,
+        "this build lists Docker volumes on macOS and Linux only",
+    ))
+}
+
+/// [`volumes`], with every command it runs ending by `deadline`: one still
+/// running then is killed with its process group and reaped. For callers
+/// that read it for a bounded time (`machine.capacity` in the doctor).
+pub fn volumes_within(spec: &Spec, deadline: Instant) -> Result<Vec<Volume>, MachineError> {
+    crate::setup::tool::within(deadline, || volumes(spec))
 }
 
 /// Observes provider prerequisites, version and runtime state by `deadline`.

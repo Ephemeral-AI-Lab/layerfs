@@ -1,4 +1,4 @@
-//! The `project` family: 8 calls, one file each.
+//! The `project` family: 9 calls, one file each.
 mod delete;
 mod doctor;
 mod export;
@@ -6,6 +6,7 @@ mod get;
 mod hide_path;
 mod init;
 mod list;
+mod prune;
 mod stats;
 
 use crate::dispatch::Calls;
@@ -20,6 +21,7 @@ pub(crate) fn calls() -> Calls {
         doctor::CALL,
         export::CALL,
         delete::CALL,
+        prune::CALL,
         hide_path::CALL,
     ]
 }

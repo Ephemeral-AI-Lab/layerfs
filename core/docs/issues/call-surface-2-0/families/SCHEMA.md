@@ -95,7 +95,7 @@ Rules the data must satisfy (`build.py` asserts them):
 - Every `with` section's keys are listed; a section answers under its own key
   (`"live": {...}`) unless `where` is `"item"` or `"top"` (keys added flat to each
   item, or to the top level).
-- `today` across all families covers each of today's 84 calls exactly once; every option
+- `today` across all families covers each of today's 85 calls exactly once; every option
   and positional of those calls is either in the new row or in `dropped`.
 - `cli` conventions: `--with X` appears only when `with` is non-empty, and `with` is never in
   `options`; `-m msg` stands for the option `message`; a stdin input is `< content` or

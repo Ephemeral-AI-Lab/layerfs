@@ -13,7 +13,7 @@ use super::super::doctor::report::Node;
 use super::super::doctor::runner::{CheckId, Probe};
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::outcome::{refused, Outcome as CallOutcome};
+use layerfs_home::reply::outcome::{refused, Outcome as CallOutcome, FIX};
 use layerfs_home::reply::state::BlockedBy;
 use layerfs_protocol::sdk::{hex, unhex};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -62,34 +62,36 @@ pub(crate) fn run(probe: &Probe<'_>, node: &mut Node) {
     });
     match recorded {
         Ok((record, Some(project))) => {
-            if opened_here(probe.home, &record, &project)
-                && !layerfs_store::data::project::record::restored::complete(&project)
-            {
-                checks.fail(
-                    RECORD,
-                    format!(
-                        "project {handle}'s record has no complete manifest (a Sandbox on this computer cannot open it)"
-                    ),
-                );
-                // no fix: only restoring the Store from a backup rebuilds the
-                // manifest, and that replaces the Store's current data
-                checks.evidence(
-                    RECORD,
-                    SdkValue::map([("manifest", SdkValue::text("incomplete"))]),
-                );
-            } else {
-                checks.pass(RECORD, "the project and its Store are on record");
+            match project.ready(probe.home, &record) {
+                Ok(()) => checks.pass(RECORD, "the project and its Store are on record"),
+                // a record that exists but cannot be decoded is not a folder
+                // to prune: its fix is the project delete (c7)
+                Err(refusal) => {
+                    checks.fail(RECORD, refusal.message);
+                    if let Some(fix) = refusal.detail.get_text(FIX) {
+                        checks.fix(RECORD, fix);
+                    }
+                }
             }
             // the Store's list and data are checked whatever the record holds
             let stack = listed(probe, (&record, &project), handle, &mut checks);
             if let (Some(stack), true) = (stack, probe.full) {
                 data(probe, &record, stack, &mut checks);
             }
-        }
+        },
         Ok((_, None)) => {
             checks.fail(RECORD, format!("the home has no record of {handle}"));
-            // no fix: no record exists to repair, and `project delete` has
-            // nothing to delete
+            // a real folder with no record is the one thing `project prune`
+            // removes; a link or an absent entry is left to the hand
+            let entry = paths::project_dir(probe.home, store, name);
+            let folder = std::fs::symlink_metadata(&entry)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+            if folder {
+                checks.fix(
+                    RECORD,
+                    format!("layerfs project prune {}", shell_word(handle)),
+                );
+            }
             checks.evidence(RECORD, SdkValue::map([("recorded", SdkValue::Bool(false))]));
         }
         Err(refusal) => {
@@ -106,20 +108,6 @@ pub(crate) fn run(probe: &Probe<'_>, node: &mut Node) {
     checks.fill(node, probe.checks, probe.budget.expired());
 }
 
-/// Whether a Sandbox of `project` opens its Store from this home's record:
-/// a sqlite Store whose calls run in this process, with no Init under way.
-/// A worker's Sandbox reads the entry that worker keeps, which its own Init
-/// wrote complete (#749), so a host record without one is not a fault there.
-fn opened_here(home: &Path, store: &StoreRecord, project: &ProjectRecord) -> bool {
-    matches!(store.store_ref(), Ok(StoreRef::Sqlite { .. }))
-        && project
-            .op()
-            .is_none_or(|op| op.name() != layerfs_store::data::project::record::intent::INIT)
-        && matches!(
-            executor::on_machine_read(home, &store.machine().unwrap_or_default()),
-            Ok(Executor::Local)
-        )
-}
 
 /// `project.listed`: the Store's own list holds the project its record
 /// names, by its stack id, or by its name for a record without one. The
