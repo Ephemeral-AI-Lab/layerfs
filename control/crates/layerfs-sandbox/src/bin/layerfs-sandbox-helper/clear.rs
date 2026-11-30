@@ -4,7 +4,8 @@
 //! nothing outside the Sandbox's mount namespace can reach it. The helper
 //! checks that the inner init stage `--inner` names (`<pid>:<start time>`)
 //! is still that process, enters its mount namespace and lazily detaches
-//! each point (`umount2` with `MNT_DETACH`), then removes its now empty
+//! each point (`umount2` with `MNT_DETACH | UMOUNT_NOFOLLOW`: a point that
+//! is a symbolic link is never followed), then removes its now empty
 //! folder. The commands' own mount view is a slave of that namespace, so
 //! the detach reaches it too. Only points under the Sandbox's Workspace
 //! mount home (`SANDBOX_MOUNTS`) are touched; a point that is no longer a
@@ -34,7 +35,8 @@ pub(super) fn run(arguments: &[OsString]) -> Result<i32, String> {
         .map_err(|error| format!("entering the Sandbox's mount namespace: {error}"))?;
     let mut failed = None;
     for point in &points {
-        match umount2(point, MntFlags::MNT_DETACH) {
+        // a point that is a symbolic link is not followed elsewhere
+        match umount2(point, MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW) {
             Ok(()) => {
                 let _ = std::fs::remove_dir(point);
             }
