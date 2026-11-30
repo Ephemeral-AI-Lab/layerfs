@@ -11,7 +11,11 @@
 //! whose arguments are exactly those its start gave it: `--config <this
 //! folder's setup>` as its last two (Linux: then `--new-session`, the one
 //! argument the daemon takes after them; `/proc` on Linux, `ps` on macOS).
-//! A daemon that survives KILL keeps its folder and refuses the start.
+//! Each candidate is observed first (`LocalProcess::observe`), its command
+//! line is read after that, and it counts only while that observed process
+//! still runs, so a pid reused in between is never taken, and only the
+//! observed identity is signalled. A daemon that survives KILL keeps its
+//! folder and refuses the start.
 use crate::spawn::LocalPaths;
 use crate::RuntimeError;
 use layerfs_os::process::LocalProcess;
@@ -92,7 +96,8 @@ pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
 
 /// The processes of this user whose arguments are exactly a process
 /// daemon's: `--config <config>`, then `--new-session` (its start's) or
-/// nothing.
+/// nothing. Each is observed before its command line is read and kept only
+/// while that observed process still runs.
 #[cfg(target_os = "linux")]
 fn by_command_line(config: &Path) -> Result<Vec<LocalProcess>, RuntimeError> {
     use std::os::unix::fs::MetadataExt;
@@ -100,14 +105,17 @@ fn by_command_line(config: &Path) -> Result<Vec<LocalProcess>, RuntimeError> {
     let config = config.as_os_str().as_encoded_bytes();
     let mut found = Vec::new();
     for (pid, _) in layerfs_os::process::processes()? {
+        let Ok(process) = LocalProcess::observe(pid) else {
+            continue;
+        };
         let folder = format!("/proc/{pid}");
         if fs::metadata(&folder).ok().map(|m| m.uid()) != Some(me) {
             continue;
         }
         let line = fs::read(format!("{folder}/cmdline")).unwrap_or_default();
         let args: Vec<&[u8]> = line.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
-        let named = daemon_arguments(&args, config);
-        if let (true, Ok(process)) = (named, LocalProcess::observe(pid)) {
+        // the command line read is the observed process's while it runs
+        if daemon_arguments(&args, config) && process.alive() {
             found.push(process);
         }
     }
@@ -128,30 +136,58 @@ fn daemon_arguments(args: &[&[u8]], config: &[u8]) -> bool {
 }
 
 /// The processes of this user whose command line ends `--config <config>`,
-/// from `ps` (macOS has no `/proc`). A `ps` that cannot run refuses the
-/// start: without it no daemon can be ruled out.
+/// from `ps` (macOS has no `/proc`; its process daemon takes no argument
+/// after them). A candidate of the listing is observed, then its command
+/// line is listed again and checked, and it is kept only while that
+/// observed process still runs. A `ps` that cannot run refuses the start:
+/// without it no daemon can be ruled out.
 #[cfg(target_os = "macos")]
 fn by_command_line(config: &Path) -> Result<Vec<LocalProcess>, RuntimeError> {
     let me = nix::unistd::geteuid().as_raw().to_string();
+    let suffix = format!(" --config {}", config.display());
+    let listed = ps(&["-axww", "-o", "pid=,uid=,command="])?;
+    let ours = |uid: &str, command: &str| uid == me && command.trim_end().ends_with(&suffix);
+    let candidates: Vec<u32> = (listed.lines())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid: u32 = words.next()?.parse().ok()?;
+            ours(words.next()?, line).then_some(pid)
+        })
+        .collect();
+    let mut found = Vec::new();
+    for pid in candidates {
+        let Ok(process) = LocalProcess::observe(pid) else {
+            continue;
+        };
+        let again = ps(&["-ww", "-o", "uid=,command=", "-p", &pid.to_string()])?;
+        let mut line = again
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .splitn(2, ' ');
+        let (uid, command) = (line.next().unwrap_or(""), line.next().unwrap_or(""));
+        if ours(uid, &format!(" {command}")) && process.alive() {
+            found.push(process);
+        }
+    }
+    Ok(found)
+}
+
+/// What `/bin/ps` with `args` prints; a `ps` that fails refuses, except
+/// for one that names a single process that is gone (an empty listing).
+#[cfg(target_os = "macos")]
+fn ps(args: &[&str]) -> Result<String, RuntimeError> {
     let listed = std::process::Command::new("/bin/ps")
-        .args(["-axww", "-o", "pid=,uid=,command="])
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()?;
-    if !listed.status.success() {
-        return Err(RuntimeError::Protocol(
+    let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+    match listed.status.success() || (args.contains(&"-p") && text.trim().is_empty()) {
+        true => Ok(text),
+        false => Err(RuntimeError::Protocol(
             "ps did not list the processes that may hold an unrecorded daemon folder",
-        ));
+        )),
     }
-    let suffix = format!(" --config {}", config.display());
-    let text = String::from_utf8_lossy(&listed.stdout);
-    let found = text.lines().filter_map(|line| {
-        let mut words = line.split_whitespace();
-        let pid: u32 = words.next()?.parse().ok()?;
-        let uid = words.next()?;
-        (uid == me && line.trim_end().ends_with(&suffix)).then_some(pid)
-    });
-    Ok(found
-        .filter_map(|pid| LocalProcess::observe(pid).ok())
-        .collect())
 }
