@@ -376,12 +376,14 @@ Nothing copies a home.
    not inside a moved entry                         else refused, no effect
    take layerfs.lock; same id again
    nothing runs: host worker locks free, no live Store lease,
-   no host-machine Sandbox with a runtime id or op  else InUse, no effect
+   no host-machine Sandbox with a runtime id or op (the host
+   environment only while a daemon of it runs)     else InUse, no effect
    rename each own entry into <to> (layerfs.json last)
      a rename fails -> put back what moved, Failed
    rewrite paths into moved entries:
      machine/*/record.json      daemon, image_archive
-     sandbox/*/record.json      every text in daemon
+     sandbox/*/record.json      every text in daemon and environment
+     sandbox/*/daemon/*/record.json  directory, inner, labels (layout 4)
      machine/*/run/*/owner      0600 file renamed over it
    generation moves once            -> {home, left: what stayed}
 ```

@@ -362,7 +362,10 @@ inside the old folder. Every other entry, a client's `dsh/` or `connect/`,
 stays where it is (`left`). Then it rewrites the absolute paths into moved
 entries that records hold (`rewritten`, paths relative to the new home): a
 machine record's `daemon` and `image_archive`, every text in a Sandbox
-record's `daemon`, each run folder's `owner` marker. A path into a folder
+record's `daemon` (layout 3) and `environment`, the `directory`, `inner`
+and `labels` of each of its Store daemons' records
+(`sandbox/<n>/daemon/<store>/record.json`, records layout 4), each run
+folder's `owner` marker. A path into a folder
 that stayed is left as it is. It never copies: a copy would keep the id and
 drive the same machines.
 
@@ -373,7 +376,7 @@ drive the same machines.
 | `<to>` relative, holding `..`, inside a moved entry, or its parent missing | `InvalidInput` | yes |
 | `<to>` not empty | `Exists` | yes |
 | `<to>` on another filesystem | `Unsupported` | yes |
-| an open host-machine Sandbox (its record has a runtime `id` or an `op`) | `InUse`, fix `layerfs sandbox remove <name>` | yes |
+| an open host-machine Sandbox (its record has a runtime `id` or an `op`; the built-in host environment only while a daemon of it runs, since it is never removed) | `InUse`, fix `layerfs sandbox remove <name>` | yes |
 | a live Store lease, or the host worker running | `InUse` | yes |
 | a rename fails | `Failed`; the entries already moved are put back | the move is undone |
 | a path cannot be rewritten | `Failed`, naming the new home | the home has moved |

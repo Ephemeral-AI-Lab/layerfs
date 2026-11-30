@@ -199,3 +199,64 @@ fn anything_running_or_a_bad_target_refuses_the_move_before_any_effect() {
     std::fs::remove_dir_all(folder).unwrap();
     std::fs::remove_dir_all(empty).unwrap();
 }
+
+/// Records layout 4 and host mode: the built-in host environment is never
+/// removed, so with no daemon running (each ended itself idle) it does not
+/// refuse the move, and the paths its `environment` and its daemons'
+/// records (`daemon/<store>/record.json`) hold follow the home.
+#[test]
+fn an_idle_host_environment_moves_with_the_home_and_its_paths_follow() {
+    let folder = tempdir("host");
+    let _ = legacy(&folder);
+    let f = folder.display();
+    let run = format!("{f}/machine/{HOST_MACHINE}/run/layerfs-0-host");
+    write(
+        &folder.join("sandbox/host/record.json"),
+        &format!(
+            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","id":"h1","environment":{{"directory":"{run}"}},"daemons":[{{"store":"shop","state":"started"}}]}}"#
+        ),
+    );
+    // its daemon of shop ended itself: gone, with the idle marker in its log
+    write(
+        &folder.join("sandbox/host/daemon/shop/record.json"),
+        &format!(
+            r#"{{"directory":"{run}/daemon/shop","pid":999999999,"start":"1","boot":"0000000000000000000000000000000a"}}"#
+        ),
+    );
+    write(
+        &folder.join(format!(
+            "machine/{HOST_MACHINE}/run/layerfs-0-host/daemon/shop/daemon.log"
+        )),
+        &format!(
+            "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\n{}\n",
+            layerfs_protocol::provision::daemon_setup::IDLE_EXIT_MARKER
+        ),
+    );
+    let home = folder.join("home");
+    let answer = relocate(&folder, &home).unwrap();
+    assert_eq!(answer.get_text("outcome"), Some("moved"), "{answer:?}");
+    let rewritten = texts(&answer, "rewritten");
+    for file in [
+        "sandbox/host/record.json",
+        "sandbox/host/daemon/shop/record.json",
+    ] {
+        assert!(
+            rewritten.iter().any(|r| r == file),
+            "{file} in {rewritten:?}"
+        );
+    }
+    let h = home.display();
+    let moved_run = format!("{h}/machine/{HOST_MACHINE}/run/layerfs-0-host");
+    let record = std::fs::read_to_string(home.join("sandbox/host/record.json")).unwrap();
+    assert!(
+        record.contains(&format!(r#""directory":"{moved_run}""#)),
+        "{record}"
+    );
+    let daemon =
+        std::fs::read_to_string(home.join("sandbox/host/daemon/shop/record.json")).unwrap();
+    assert!(
+        daemon.contains(&format!(r#""directory":"{moved_run}/daemon/shop""#)),
+        "{daemon}"
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}

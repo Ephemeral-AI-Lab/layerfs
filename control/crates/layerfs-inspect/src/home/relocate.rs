@@ -8,14 +8,18 @@
 //!
 //! Then it rewrites the absolute paths into the moved entries that records
 //! hold: a machine record's `daemon` and `image_archive`, every text in a
-//! Sandbox record's `daemon`, and each run folder's `owner` marker
+//! Sandbox record's `daemon` (layout 3) and `environment`, and in the
+//! `directory`, `inner` and `labels` of each of its Store daemons' records
+//! (`daemon/<store>/record.json`, records layout 4), and each run folder's
+//! `owner` marker
 //! (`machine/<m>/run/<dir>/owner`). A run folder's `config/daemon.setup`
 //! and `config/helper.spec` are read only by the start that wrote them, so
 //! they are left as they are: the move is refused while a host-machine
 //! Sandbox is open, the only one that could read them again.
 //!
 //! Refused before any effect while anything runs in the home: an open
-//! host-machine Sandbox (its record has a runtime `id` or an `op`), a live
+//! host-machine Sandbox (its record has a runtime `id` or an `op`; the
+//! host environment only while a daemon of it runs), a live
 //! Store lease, or the host worker. It holds the home lock throughout.
 use layerfs_home::disk::layout::{detect, Layout, INTEGRATION, LAYOUT_VERSION, OWN};
 use layerfs_home::disk::{paths, private_dir, read_record, write_record};
@@ -304,7 +308,11 @@ fn nothing_runs(home: &Path) -> Result<()> {
             || record
                 .get(layerfs_home::record::intent::FIELD)
                 .is_some_and(|op| *op != SdkValue::Null);
-        if on_host && running {
+        // the host environment is never removed: with no daemon running
+        // (each ended itself idle) nothing of it is open
+        let sandbox = layerfs_sandbox::record::SandboxRecord::from_record(&name, record);
+        let idle = layerfs_sandbox::record::built_ins::idle(home, &sandbox);
+        if on_host && running && !idle {
             open.push(name);
         }
     }
@@ -380,10 +388,14 @@ fn rewrite_records(moved: &Moved, home: &Path) -> Result<Vec<String>> {
         )?;
     }
     for sandbox in paths::names(&home.join("sandbox")).map_err(failed)? {
-        record(
-            paths::sandbox_dir(home, &sandbox).join("record.json"),
-            &["daemon"],
-        )?;
+        let dir = paths::sandbox_dir(home, &sandbox);
+        // `daemon` (layout 3), the environment's paths (records layout 4)
+        record(dir.join("record.json"), &["daemon", "environment"])?;
+        // each Store daemon's record: its run folder and what names paths
+        for store in paths::names(&dir.join("daemon")).map_err(failed)? {
+            let keys = ["directory", "inner", "labels"];
+            record(dir.join("daemon").join(store).join("record.json"), &keys)?;
+        }
     }
     for machine in &machines {
         let run = paths::machine_dir(home, machine).join("run");
