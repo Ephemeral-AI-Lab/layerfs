@@ -324,8 +324,17 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
         until(Duration::from_secs(20), || !alive(next)),
         "the second host daemon did not end once idle"
     );
-    // ended idle, the host daemon holds its Store no longer
+    // ended idle, the host daemon holds its Store no longer, nor its
+    // machine: the daemons' K can change
     ok(&home, "store.remove", &[("store", t("shop"))]);
+    ok(
+        &home,
+        "machine.update",
+        &[
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("workspaces", SdkValue::Int(8)),
+        ],
+    );
     std::env::remove_var("LAYERFS_TEST_HOST_IDLE_MS");
 }
 

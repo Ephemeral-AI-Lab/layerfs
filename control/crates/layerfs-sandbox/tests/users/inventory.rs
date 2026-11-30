@@ -406,3 +406,50 @@ fn a_nameless_machines_state_shows_its_refusals_chain() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&bare);
 }
+
+/// The host environment (H-5) holds its machine and its Stores only while a
+/// daemon of it runs, and is never offered for removal: an idle one is not
+/// named; a running one is named with what frees it, and the fix removes
+/// only the other Sandboxes.
+#[test]
+fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a_fix() {
+    let home = home();
+    record(
+        &paths::sandbox_record(&home, "host"),
+        &r#"{"v":1,"layout":4,"name":"host","machine":"HOST_MACHINE","daemons":[{"store":"docs","state":"started"}]}"#
+            .replace("HOST_MACHINE", HOST_MACHINE),
+    );
+    // no daemon record, no process, no start holding its turn: idle
+    let refusal = inventory::can_change_machine(&home, HOST_MACHINE).unwrap_err();
+    assert_eq!(
+        refusal.message,
+        format!("Sandbox b runs on machine {HOST_MACHINE}: remove it before changing it")
+    );
+    assert_eq!(inventory::sandboxes_of_store(&home, "docs").unwrap(), ["b"]);
+    // a start holds its turn: it runs, and holds both
+    let turn = home.join("sandbox/host/serve.lock");
+    let file = std::fs::File::create(&turn).unwrap();
+    assert!(layerfs_home::lock::flock::try_lock(&file, true).unwrap());
+    let checks = [
+        inventory::can_change_machine(&home, HOST_MACHINE).unwrap_err(),
+        inventory::can_stop_machine(&home, HOST_MACHINE).unwrap_err(),
+        inventory::store_idle(&home, "docs").unwrap_err(),
+    ];
+    layerfs_home::lock::flock::unlock(&file);
+    for refusal in checks {
+        assert!(
+            refusal.message.contains("host")
+                && refusal
+                    .message
+                    .contains("the host environment is never removed"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(
+            refusal.detail.get_text("fix"),
+            Some("layerfs sandbox remove b"),
+            "{refusal:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}

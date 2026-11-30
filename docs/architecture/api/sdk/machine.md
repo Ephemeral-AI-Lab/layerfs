@@ -768,7 +768,12 @@ next `machine start` or `sandbox create`
 Refused `InUse` while Sandboxes run on the machine: the next field
 `sandboxes` names them and the `fix` removes each
 (`layerfs sandbox remove a && layerfs sandbox remove b`;
-[`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `can_change_machine`). There is no `--disk`:
+[`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `can_change_machine`).
+The built-in host environment holds the host machine only while a daemon
+of it runs (host mode): once its daemons have ended themselves idle,
+`machine update <host machine> --workspaces K` goes through; while one
+runs, the message says to unmount its Workspaces, and it is never a step of
+the `fix` (it is never removed). There is no `--disk`:
 resizing is not in 2.0.
 
 | Option | Applies to | Rule |

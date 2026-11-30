@@ -23,6 +23,13 @@ pub fn holds(home: &Path, record: &SandboxRecord, store: &str) -> bool {
         && !(host && (ended(&directory, store) || never_recorded(&directory, store)))
 }
 
+/// Whether Sandbox `record` (in `home`) is the host environment with no
+/// daemon that [`holds`] its Store: it runs nothing, so it holds its
+/// machine no longer. The record itself stays (it is never removed).
+pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
+    is_host(record.name()) && (record.stores().iter()).all(|store| !holds(home, record, store))
+}
+
 /// Whether the host daemon of Store `store` that host folder `directory`'s
 /// record names has no record of its own and no start running: no daemon
 /// record, no live process its run folder notes (a start killed between its
