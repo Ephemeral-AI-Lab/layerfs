@@ -58,7 +58,8 @@ for this manual.
 | Creating a machine without the sealed Linux bundle | names the expected folder in `detail.missing` (`bundle:<folder>`); fetching the bundle into the cache is not built, a build places it |
 | A machine kind whose tool is missing | `detail.missing`, such as `tool:limactl` |
 | `machine` calls in a build without the `machine` feature (the guest worker's build) | names the #533 step |
-| A `linux-host` Sandbox started by a non-root user | namespaces need root for FUSE |
+| A `linux-host` Sandbox started by a non-root user | namespaces need root for FUSE; host mode (`workspace mount --host`) mounts as a non-root user through the setuid `fusermount3` instead |
+| Host mode (`workspace mount --host`) on Windows or as root, and `--host --writeback` on macOS (NFS) | `Unsupported`, before any effect |
 | A Store made without the acquisition tables projects are added through | LayerFS adds no tables to an existing Store |
 | A folder that is not a LayerFS 2.0 home (a `layerfs.json` of another layout, or files and no `layerfs.json`) | not converted or written (owner, 2026-11-19); fix `mv <home> <home>.old && layerfs home init` |
 
@@ -194,7 +195,10 @@ On macOS arm64, with the debug builds of `cs20-pkg-z` (from
   short form always names `commit` (the head; on a fresh fork the Layer it
   was forked at, as `workspace mount` and `branch get` name it). On a Branch
   with a Commit of its own it answered the head with `unchanged`. Reported
-  as a conformance failure; not changed here.
+  as a conformance failure; not changed here. Rerun at `c0df3f4046`
+  (2026-11-30, Python), the same call on a fresh fork answered
+  `{"commit": "32da2c3b…", "unchanged": true}`: the Layer it was forked
+  at.
 - A `--with` section a call does not take is a wrong command line (exit 2)
   in the shell and `InvalidInput` in Node and Python.
 

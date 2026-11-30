@@ -208,41 +208,66 @@ a refusal (`InvalidInput`), not exit 2.
 
 ## The Workspace route
 
-A Workspace needs a Sandbox, and a Sandbox on the host machine needs a daemon of
-this build. On the scratch homes it was `target/debug/layerfs-daemon`, set
-with `layerfs machine update macos-host --daemon <path>` (Node:
-`machine.update("macos-host", { daemon })`); an installed bundle puts it where
-`layerfs home get --detail` shows `daemon.path`. Node, run (paths and ids
-shortened):
+A Workspace needs a Sandbox, or host mode, and either needs a daemon of
+this build on the host machine. On the scratch homes it was
+`target/debug/layerfs-daemon`, set with `layerfs machine update macos-host
+--daemon <path>` (Node: `machine.update("macos-host", { daemon })`); an
+installed bundle puts it where `layerfs home get --detail` shows
+`daemon.path`. These runs used the debug builds of `c0df3f4046` (rerun at `2855e15c4b`, the same answers apart from ids, ports and times) (records
+layout 4: a Sandbox is an environment bound to no project, and each mount
+starts or reuses the daemon of its project's Store in it) on 2026-11-30,
+on a fresh scratch home with project `web/site` and its Branch `agent`.
+Node, run (paths and ids shortened):
 
 ```js
-await lfs.sandbox.create("web/site", "tests", { mount: "agent" });
+await lfs.sandbox.create("tests");                                 // {"ok":true}
+await lfs.workspace.mount("web/site", "agent", { sandbox: "tests" });
 // {"workspace":"tests:agent","path":"…/sandbox/tests/workspaces/agent"}
 const run = await lfs.workspace.exec("tests:agent", "ls && echo built > out.txt", {
-  on_progress: (p) => console.log(p), // {"phase":"start","done":0,"total":1,"exec":"exec-52e9eb931534ce95"}
+  on_progress: (p) => console.log(p), // {"phase":"start","done":0,"total":1,"exec":"exec-39b3203d05b72644"}
 });
-// {"exit_code":0,"stdout":"README.md\n"}
+// {"exit_code":0,"stdout":"README.md\nnotes.md\n"}
 await lfs.workspace.status("tests:agent");                         // {"changes":[{"path":"/out.txt","change":"added"}]}
-await lfs.workspace.commit("tests:agent", { message: "ls output" }); // {"commit":"12a504d8…"}
+await lfs.workspace.commit("tests:agent", { message: "ls output" }); // {"commit":"12c53bae…"}
 await lfs.workspace.unmount("tests:agent");                        // {"ok":true}
 await lfs.sandbox.remove("tests");                                 // {"ok":true}
+
+// host mode: no Sandbox; the built-in environment `host`
+await lfs.branch.fork("web/site", "local", "main");
+await lfs.workspace.mount("web/site", "local", { host: true });
+// {"workspace":"host:local","path":"…/sandbox/host/workspaces/local"}
+await lfs.workspace.exec("host:local", "cat README.md");            // {"exit_code":0,"stdout":"# site\n"}
+await lfs.workspace.unmount("host:local");                          // {"ok":true}
+await lfs.sandbox.remove("host");
+// LayerFSError InvalidInput: host is the built-in host environment and is never removed: …
 ```
 
-Python, run:
+Python, run on the same home afterwards:
 
 ```python
-lfs.sandbox.create("web/site", "tests")                # {"ok": true}
-ws = lfs.workspace.mount("tests", "py")["workspace"]   # "tests:py"
+lfs.branch.fork("web/site", "py", "main")
+lfs.sandbox.create("tests")                                                # {"ok": true}
+ws = lfs.workspace.mount("web/site", "py", sandbox="tests")["workspace"]   # "tests:py"
 lfs.workspace.exec(ws, "ls")                           # {"exit_code": 0, "stdout": "README.md\n"}
-lfs.workspace.commit(ws, message="ls")                 # {"unchanged": true}, see below
+lfs.workspace.commit(ws, message="ls")                 # {"commit": "32da2c3b…", "unchanged": true}, see below
 lfs.workspace.unmount(ws)                              # {"ok": true}
 lfs.sandbox.remove("tests")                            # {"ok": true}
+
+lfs.branch.fork("web/site", "here", "main")
+os.makedirs(root + "/here")                            # an existing empty folder
+lfs.workspace.mount("web/site", "here", host=True, path=root + "/here")
+# {"workspace": "host:here", "path": "…/here"}
+lfs.workspace.exec("host:here", "pwd")                 # {"exit_code": 0, "stdout": "…/here\n"}: exec runs there
+lfs.workspace.unmount("host:here")                     # {"ok": true}
 ```
 
 Nothing commits or unmounts for you. `workspace.commit` with nothing to
 commit, on a Branch that has no Commit of its own, answered
-`{"unchanged": true}` with `commit` null, where its row names the head (see
+`{"unchanged": true}` with `commit` the Layer it was forked at (see
 [limitations](../limitations.md#observed-in-the-runs-for-this-manual)).
+A host daemon with no mounted Workspace ends itself after 60 s (the idle
+grace period); until then `store remove` of its Store is refused `InUse`
+with the advice to unmount its Workspaces.
 
 ## Not shown, and where it is
 

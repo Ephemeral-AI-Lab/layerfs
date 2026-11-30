@@ -39,14 +39,20 @@ Commit, merge, and publish to `main`.
   anything. See [the calls](calls.md).
 - **Projects are `<store>/<project>`.** Init imports a host folder into an
   existing Store. There is no default project.
-- **Sandboxes are named.** A Sandbox is bound to one project and runs on a
-  named machine. A Workspace is written `<sandbox>:<name>`.
+- **Sandboxes are named environments.** A Sandbox runs on a named machine
+  and is bound to no project: each Workspace mount starts or reuses the
+  daemon of its project's Store in it, one daemon per Store (records
+  layout 4). A Workspace is written `<sandbox>:<name>`.
+- **Host mode.** `workspace mount <project> <branch> --host` mounts a
+  Workspace on this host with no Sandbox, as this user, in the built-in
+  environment `host` (`host:<name>`); its daemon ends itself after 60 s
+  with no mounted Workspace.
 
 ## Contents
 
 1. [Quickstart](quickstart.md): one home, a Store, Init, Branch and file
-   calls, a Sandbox and a Workspace, a Commit; in the shell, JavaScript and
-   Python.
+   calls, a Sandbox and a Workspace, host mode, a Commit; in the shell,
+   JavaScript and Python.
 2. [The home](home.md): where `LAYERFS_ROOT` keeps it, its layout, and what an older
    LayerFS's home gets (it is not converted).
 3. [The calls](calls.md): all 84 calls with their positionals and options,

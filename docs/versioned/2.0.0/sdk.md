@@ -24,8 +24,10 @@ await layerfs.store.create("shop");
 await layerfs.project.init("shop/api", "/src/api", { on_progress: console.log });
 await layerfs.branch.fork("shop/api", "agent", "main");
 await layerfs.file.write("shop/api", "agent", "/README.md", "hello\n");
-// a named Workspace: workspace is "tests:build"
-const { workspace } = await layerfs.workspace.mount("tests", "agent", { name: "build" });
+// a named Workspace in Sandbox tests: workspace is "tests:build"
+const { workspace } = await layerfs.workspace.mount("shop/api", "agent", { sandbox: "tests", name: "build" });
+// host mode, no Sandbox: workspace is "host:agent"
+await layerfs.workspace.mount("shop/api", "agent", { host: true });
 
 const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/web", folder: "/web", branch: "agent" } });
 ```
