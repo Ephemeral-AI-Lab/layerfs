@@ -85,7 +85,7 @@ pub use backend::namespaces::{
     network, rootfs, HelperSpec, SpecNetwork, RESOLVER_FILES, SANDBOX_DAEMON, SANDBOX_HOME,
     SANDBOX_MOUNTS, SANDBOX_STORE,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use backend::process::{self, ProcessProvider};
 #[cfg(unix)]
 pub use layerfs_home::json;

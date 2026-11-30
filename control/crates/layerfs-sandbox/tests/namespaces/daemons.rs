@@ -92,7 +92,9 @@ fn two_stores_daemons_share_one_sandbox_and_end_alone_or_together() {
     // there, not by the machine's PID 1
     assert_eq!(parent(a.pid), inner, "the shop daemon's parent");
     assert_eq!(parent(b.pid), inner, "the docs daemon's parent");
-    let layerfs_sandbox::Sandbox::Namespaces(handle) = &env;
+    let layerfs_sandbox::Sandbox::Namespaces(handle) = &env else {
+        unreachable!("a namespaces launch");
+    };
     // commands see both daemons' mounts
     assert_eq!(marker(handle, "a"), (0, "a\n".to_owned()));
     assert_eq!(marker(handle, "b"), (0, "b\n".to_owned()));

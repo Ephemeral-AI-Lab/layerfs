@@ -77,7 +77,7 @@ const MAPPED: usize = 8 << 20;
 /// [`MAPPED`], so a block that large (an encode region the pool no longer
 /// keeps) goes back to the machine when freed; left alone glibc raises the
 /// threshold past such a block once one is freed and keeps every later one.
-fn allocator_limits() -> String {
+pub(crate) fn allocator_limits() -> String {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     let arenas = processors.max(ARENAS);
     format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}")

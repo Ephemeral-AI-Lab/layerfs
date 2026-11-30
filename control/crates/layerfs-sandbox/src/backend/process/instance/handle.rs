@@ -7,7 +7,8 @@
 //! returns only once a daemon this process started is reaped, so it never
 //! stays a zombie of this process.
 use super::groups;
-use crate::spawn::{os, LOG};
+use crate::backend::process::host_os as os;
+use crate::spawn::LOG;
 use crate::LocalRecord;
 use crate::{ContainerId, RuntimeError, WireFailure};
 use layerfs_os::process::LocalProcess;

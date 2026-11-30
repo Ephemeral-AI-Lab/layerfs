@@ -9,7 +9,7 @@
 #[cfg(target_os = "linux")]
 use crate::backend::select::NAMESPACES;
 use crate::backend::select::NATIVE;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process;
 use crate::record::DaemonRecord;
 use crate::route::machine::Host;
@@ -99,7 +99,7 @@ pub fn container_fix(container: Option<&str>) -> String {
 /// `native`) with its directory and port, or a namespace Sandbox (`runtime`
 /// `namespaces`) with its own runtime, record and directory.
 pub enum Recorded {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Local {
         directory: PathBuf,
         id: ContainerId,
@@ -126,7 +126,9 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
     if value.runtime() == Some(NAMESPACES) {
         return namespaces_record(host, id, value);
     }
-    #[cfg(target_os = "macos")]
+    // a process environment: every macOS one, and the host environment
+    // on Linux
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if value.runtime() == Some(NATIVE) {
         return local_record(host, id, value);
     }
@@ -152,7 +154,8 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
 /// platform and image), and the worker reads its own local record (B10:
 /// checking it here sent every Sandbox remove on a machine down the
 /// records-only path). A local record is unread when it is a native
-/// record anywhere but macOS (Linux starts none, #533 O27), or a field a
+/// record on a build that runs no process Sandbox (only macOS and Linux,
+/// for the host environment, run one), or a field a
 /// 2.0 record always has that is missing or of another shape (`directory`,
 /// `name`, `container`, `pid`, `boot`, `start`, `port`, `labels`; a
 /// namespaces record's `image`). Its identity cannot be checked, so
@@ -162,8 +165,8 @@ pub fn unread(value: &DaemonRecord) -> Option<String> {
         return None;
     }
     let runtime = value.runtime()?;
-    if runtime == NATIVE && !cfg!(target_os = "macos") {
-        return Some("a native Sandbox, which this build runs on macOS only".to_owned());
+    if runtime == NATIVE && !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Some("a native Sandbox, which this build runs on macOS and Linux only".to_owned());
     }
     if runtime != NATIVE && runtime != crate::backend::select::NAMESPACES {
         return None;
@@ -200,13 +203,13 @@ pub fn unread(value: &DaemonRecord) -> Option<String> {
 /// directory exactly `<LAYERFS_LOCAL_DIR>/<that name>`, so a damaged,
 /// edited or stale record (another
 /// LAYERFS_LOCAL_DIR or prefix) never points a delete elsewhere.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_record(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded> {
     let (directory, record) = local_record_of(host, id, value)?;
     local(directory, record, value)
 }
 /// The local environment in `directory` that `record` names.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local(directory: PathBuf, record: LocalRecord, value: &DaemonRecord) -> Result<Recorded> {
     Ok(Recorded::Local {
         directory,
@@ -379,7 +382,7 @@ impl Recorded {
     /// `None`: the runtime is already stopped.
     pub fn for_stop(self) -> Result<Option<Box<Sandbox>>> {
         Ok(Some(match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
@@ -400,7 +403,7 @@ impl Recorded {
     /// The runtime, observed running once (it starts nothing).
     pub fn reopen(self) -> std::result::Result<Box<Sandbox>, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
@@ -416,7 +419,7 @@ impl Recorded {
     /// own, so its Delete needs no stop), `None` once it is gone.
     pub fn stopped(self) -> Option<Box<Sandbox>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
@@ -441,6 +444,8 @@ pub struct RecordedDaemon {
     directory: PathBuf,
     id: ContainerId,
     record: LocalRecord,
+    /// A process daemon (`runtime` `process`), not a namespaces one.
+    process: bool,
 }
 
 /// Reads the record of a daemon of Sandbox `id`: used only when its folder
@@ -485,24 +490,25 @@ pub fn recorded_daemon(host: &Host, id: &str, value: &DaemonRecord) -> Result<Re
         directory,
         id: ContainerId::parse(container(value)?).map_err(failed)?,
         record,
+        process: value.runtime() == Some(NATIVE),
     })
 }
 
 impl RecordedDaemon {
     /// The daemon, observed running once (it starts nothing).
     pub fn reopen(self) -> std::result::Result<crate::Daemon, Box<WireFailure>> {
-        crate::Daemon::reopen(self.directory, self.id, &self.record)
+        crate::Daemon::reopen(self.directory, self.id, &self.record, self.process)
     }
     /// The daemon found stopped: only its one Delete is admitted.
     pub fn stopped(self) -> crate::Daemon {
-        crate::Daemon::stopped(self.directory, self.id, &self.record)
+        crate::Daemon::stopped(self.directory, self.id, &self.record, self.process)
     }
     /// The daemon reopened for a stop that has not started: nothing is
     /// signalled here, and a recorded pid that now names another process
     /// is refused. `None` when it is already gone.
     pub fn for_stop(self) -> Result<Option<crate::Daemon>> {
         let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
-        match crate::Daemon::reopen_for_stop(directory, id, &record) {
+        match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
             Ok(daemon) => Ok(Some(daemon)),
             Err(error) if error.container_stopped() => Ok(None),
             Err(error) => Err(crate::route::daemon::refusal::wire(error)),

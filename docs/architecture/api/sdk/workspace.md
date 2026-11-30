@@ -159,8 +159,12 @@ with no `sandbox create`, in the built-in environment `host`: handles
 ([`lifecycle::ensure_host`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs))
 and never removed (`sandbox remove host` is refused `InvalidInput`;
 `sandbox create host` too). Its daemons are this user's processes (the
-`process` backend, loopback NFS on macOS), commands running as the caller;
-this build starts no host daemon on Linux yet. A host mount always runs in the caller's process
+`process` backend), commands running as the caller: loopback NFS on macOS;
+on Linux FUSE as this user through the setuid `fusermount3` (the daemon's
+`fuse-user` route; `--writeback` allowed), the daemon in a session of its
+own (`--new-session`) with the namespaces daemon's allocator limits
+(`GLIBC_TUNABLES`) on its process alone, and a dead daemon's mounts taken
+off with `fusermount3 -uz`. A host mount always runs in the caller's process
 (`Executor::Local`) on this host's machine, whose `--workspaces` (`machine
 update <host machine> --workspaces K`) sets the daemons' K. It mounts at
 `<home>/sandbox/host/workspaces/<name>`, or at `--path P`, which must be an

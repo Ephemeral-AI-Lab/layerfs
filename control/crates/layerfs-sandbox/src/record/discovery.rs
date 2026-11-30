@@ -8,7 +8,7 @@
 //! naming its project and Store). No mutation replay.
 #[cfg(target_os = "linux")]
 use crate::backend::select::NAMESPACES;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::backend::select::{LOCAL, NATIVE};
 use crate::lifecycle::registry::{Mount, SandboxState};
 use crate::record::reopen::gone;
@@ -114,7 +114,7 @@ pub fn save_environment(
     let platform = platform.to_owned();
     let run = crate::lifecycle::boot::directory(host.deploy(), id, name, None)?;
     let environment = match runtime {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Sandbox::Process(env) => DaemonRecord::local(Local {
             platform,
             name: name.to_owned(),
@@ -201,7 +201,7 @@ pub fn save_daemon(
         ]),
     )?;
     let runtime = match daemon {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Daemon::Process(_) => NATIVE,
         #[cfg(target_os = "linux")]
         Daemon::Namespaces(_) => NAMESPACES,
@@ -256,10 +256,13 @@ pub fn write_started(
 }
 
 /// The kernel route a running Sandbox's Workspaces use: loopback NFS for a
-/// native (macOS) one, FUSE for every other.
+/// process one on macOS, FUSE through `fusermount3` for the host
+/// environment on Linux (`fuse-user`), FUSE for every other.
 pub fn route(runtime: &Sandbox) -> &'static str {
     match runtime {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Sandbox::Process(_) if cfg!(target_os = "linux") => "fuse-user",
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Sandbox::Process(_) => "nfs",
         #[cfg(target_os = "linux")]
         Sandbox::Namespaces(_) => "fuse",

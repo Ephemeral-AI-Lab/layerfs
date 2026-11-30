@@ -22,13 +22,14 @@ fn stored_names_parse_back_and_do_not_follow_the_rust_names() {
 #[test]
 fn each_backend_fixes_its_capabilities() {
     let host = layerfs_sandbox::backend_capabilities(Backend::Process);
+    // Linux runs only the host environment on it, over FUSE
+    let (name, driver) = match cfg!(target_os = "linux") {
+        true => ("process-linux", MountDriver::Fuse),
+        false => ("process-macos", MountDriver::LoopbackNfs),
+    };
     assert_eq!(
         (host.name, host.isolation, host.mount_driver),
-        (
-            "process-macos",
-            IsolationModel::HostProcess,
-            MountDriver::LoopbackNfs
-        )
+        (name, IsolationModel::HostProcess, driver)
     );
     assert!(!host.requires_image);
     let namespaces = layerfs_sandbox::backend_capabilities(Backend::Namespaces);
@@ -83,4 +84,14 @@ fn a_bind_is_refused_where_the_backend_does_not_bind() {
     assert!(failure.instance.is_none());
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The flag a process daemon is started with on Linux (host mode) is the
+/// one `layerfs-daemon` reads for a session of its own.
+#[test]
+fn the_new_session_flag_is_the_daemon_s() {
+    assert_eq!(
+        layerfs_sandbox::spawn::NEW_SESSION,
+        layerfs_daemon::application::NEW_SESSION
+    );
 }

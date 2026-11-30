@@ -5,10 +5,10 @@
 //! each provider and Sandbox is a concrete type, matched here.
 #[cfg(target_os = "linux")]
 use crate::backend::namespaces::{self, NamespaceProvider};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::backend::process;
 use crate::backend::{adapter, Backend};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::process::ProcessProvider;
 use crate::{
     Bind, ExecExit, LaunchPhase, LaunchRequest, LocalRecord, ProviderCapabilities,
@@ -23,9 +23,9 @@ use std::{fmt, io::Write, net::SocketAddr, path::PathBuf};
 /// runtime is refused before any effect, never replaced by another backend.
 #[derive(Clone, Debug)]
 pub enum Runtime {
-    /// A local daemon process serving loopback NFS as this user (macOS;
-    /// Linux has no process runtime, #533 O27).
-    #[cfg(target_os = "macos")]
+    /// A local daemon process as this user: loopback NFS on macOS; on
+    /// Linux FUSE through `fusermount3`, for the host environment only.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Process(ProcessProvider),
     /// A root daemon in its own mount, PID and IPC namespaces and cgroup,
     /// commands entering them as a nonroot identity (Linux).
@@ -37,7 +37,7 @@ impl Runtime {
     /// The backend this runtime is.
     pub fn backend(&self) -> Backend {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => Backend::Process,
             #[cfg(target_os = "linux")]
             Self::Namespaces(_) => Backend::Namespaces,
@@ -52,7 +52,7 @@ impl Runtime {
     /// Nonlocal providers return None. No resource is created by this observation.
     pub fn local_directory(&self, name: &str) -> Result<Option<PathBuf>, RuntimeError> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(provider) => provider.paths(name).map(|paths| Some(paths.directory)),
             #[cfg(target_os = "linux")]
             Self::Namespaces(provider) => provider.paths(name).map(|paths| Some(paths.directory)),
@@ -63,7 +63,7 @@ impl Runtime {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn native_paths(&self, name: &str) -> Result<crate::spawn::LocalPaths, RuntimeError> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(provider) => provider.paths(name),
             #[cfg(target_os = "linux")]
             Self::Namespaces(provider) => provider.paths(name),
@@ -79,7 +79,7 @@ impl Runtime {
         request: LaunchRequest,
     ) -> Result<Daemon, Box<DaemonFailure>> {
         match (self, env) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             (Self::Process(provider), Sandbox::Process(env)) => provider
                 .start_daemon(env, request)
                 .map(Daemon::Process)
@@ -89,8 +89,12 @@ impl Runtime {
                         instance,
                         cause,
                     } = *failure;
-                    let daemon = instance.map(|instance| match *instance {
-                        Sandbox::Process(daemon) => Box::new(Daemon::Process(daemon)),
+                    // one arm on macOS, two on Linux
+                    #[cfg_attr(target_os = "macos", allow(clippy::bind_instead_of_map))]
+                    let daemon = instance.and_then(|instance| match *instance {
+                        Sandbox::Process(daemon) => Some(Box::new(Daemon::Process(daemon))),
+                        #[cfg(target_os = "linux")]
+                        Sandbox::Namespaces(_) => None,
                     });
                     Box::new(DaemonFailure {
                         phase,
@@ -110,6 +114,13 @@ impl Runtime {
                         cause: failure.cause,
                     })
                 }),
+            // a daemon starts on its environment's own runtime
+            #[cfg(target_os = "linux")]
+            _ => Err(Box::new(DaemonFailure {
+                phase: LaunchPhase::Validate,
+                daemon: None,
+                cause: RuntimeError::Protocol("a daemon starts on its environment's runtime"),
+            })),
         }
     }
 
@@ -129,7 +140,7 @@ impl Runtime {
         binds: Vec<Bind>,
     ) -> Result<Sandbox, Box<LaunchFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) if !binds.is_empty() => Err(Box::new(LaunchFailure {
                 phase: LaunchPhase::Validate,
                 instance: None,
@@ -137,7 +148,7 @@ impl Runtime {
                     "a host-process Sandbox shares the host's files and takes no bind",
                 ),
             })),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(provider) => provider.launch(request).map(Sandbox::Process),
             #[cfg(target_os = "linux")]
             Self::Namespaces(provider) => provider
@@ -153,7 +164,7 @@ impl Runtime {
         record: &SandboxRecord,
     ) -> Result<Sandbox, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(provider) => provider.reopen(id, record).map(Sandbox::Process),
             #[cfg(target_os = "linux")]
             Self::Namespaces(provider) => provider
@@ -169,7 +180,7 @@ impl Runtime {
         record: &SandboxRecord,
     ) -> Result<Sandbox, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(provider) => provider.reopen_stopped(id, record).map(Sandbox::Process),
             #[cfg(target_os = "linux")]
             Self::Namespaces(provider) => provider
@@ -182,7 +193,7 @@ impl Runtime {
 /// The launched owner of one Sandbox, on the runtime that started it.
 #[derive(Debug)]
 pub enum Sandbox {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Process(process::Sandbox),
     #[cfg(target_os = "linux")]
     Namespaces(Box<namespaces::Sandbox>),
@@ -192,7 +203,7 @@ impl Sandbox {
     /// The backend that launched it.
     pub fn backend(&self) -> Backend {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => Backend::Process,
             #[cfg(target_os = "linux")]
             Self::Namespaces(_) => Backend::Namespaces,
@@ -201,7 +212,7 @@ impl Sandbox {
 
     pub fn identity(&self) -> ContainerId {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.identity(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.identity(),
@@ -212,7 +223,7 @@ impl Sandbox {
     /// stage (Linux); one gone is the stopped observation.
     pub fn live(&self) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.live(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.live(),
@@ -227,7 +238,7 @@ impl Sandbox {
         stderr: &mut (dyn Write + Send),
     ) -> Result<ExecExit, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.run(request, stdout, stderr),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.run(request, stdout, stderr),
@@ -244,7 +255,7 @@ impl Sandbox {
         stderr: &mut (dyn Write + Send),
     ) -> Result<ExecExit, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.run_in(request, Some(slot), stdout, stderr),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.run_in(request, Some(slot), stdout, stderr),
@@ -256,7 +267,7 @@ impl Sandbox {
     /// command group); a host-process group is known only at its spawn.
     pub fn exec_stop(&self, workspace: &str, exec: &str) -> Option<Stop> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => {
                 let _ = (workspace, exec);
                 None
@@ -270,7 +281,7 @@ impl Sandbox {
     /// so it ends with the Sandbox.
     pub fn track(&self, pid: u32, start_time: u64) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.track(pid, start_time),
             // its cgroup owns every process the Sandbox started, whatever
             // session it left, so nothing needs naming
@@ -286,7 +297,7 @@ impl Sandbox {
     /// ([`Daemon::clear_mounts`]): nothing is done here.
     pub fn clear_mounts(&self, points: &[PathBuf]) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => {
                 let _ = points;
                 Ok(())
@@ -298,7 +309,7 @@ impl Sandbox {
 
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.log_tail(lines, cap),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.log_tail(lines, cap),
@@ -307,7 +318,7 @@ impl Sandbox {
 
     pub fn inspect(&self) -> Result<SandboxInspection, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => {
                 sandbox.reap();
                 Ok(SandboxInspection {
@@ -334,7 +345,7 @@ impl Sandbox {
 
     pub fn stop(&mut self, timeout_seconds: u16) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.stop(timeout_seconds),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.stop(timeout_seconds),
@@ -343,7 +354,7 @@ impl Sandbox {
 
     pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.delete(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.delete(),
@@ -355,7 +366,7 @@ impl Sandbox {
     /// [`crate::SANDBOX_HOME`], which is that directory in its root.
     pub fn home_directory(&self) -> String {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => self.scratch_directory(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(_) => crate::SANDBOX_HOME.to_owned(),
@@ -366,7 +377,7 @@ impl Sandbox {
     /// Sandbox's own directory, deleted with it.
     pub fn scratch_directory(&self) -> String {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.tmp().display().to_string(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.tmp().display().to_string(),
@@ -376,7 +387,7 @@ impl Sandbox {
     /// Physical facts for the binding's existing record format, when this is process.
     pub fn local_record(&self) -> Option<LocalRecord> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(sandbox) => sandbox.local_record(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(_) => None,
@@ -386,7 +397,7 @@ impl Sandbox {
     /// Persisted deployment facts for reopening this runtime instance.
     pub fn record(&self) -> Option<SandboxRecord> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => self.local_record().map(SandboxRecord::Local),
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.record(),
@@ -399,7 +410,7 @@ impl Sandbox {
 /// (macOS), or that process inside the environment's namespaces (Linux).
 #[derive(Debug)]
 pub enum Daemon {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Process(process::Sandbox),
     #[cfg(target_os = "linux")]
     Namespaces(Box<namespaces::Daemon>),
@@ -420,11 +431,11 @@ impl Daemon {
         let Some(home) = home else {
             return Ok(());
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            process::macos::mounts::clear(points, home)
+            process::host_os::mounts::clear(points, home)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (points, home);
             Ok(())
@@ -432,83 +443,91 @@ impl Daemon {
     }
 
     /// Reopens recorded daemon `record` in its folder `directory` while
-    /// that exact process runs; it starts nothing.
+    /// that exact process runs; it starts nothing. `process`: a process
+    /// daemon (every macOS one; on Linux the host environment's), else a
+    /// namespaces one.
     pub fn reopen(
         directory: PathBuf,
         id: ContainerId,
         record: &LocalRecord,
+        process: bool,
     ) -> Result<Self, Box<WireFailure>> {
-        #[cfg(target_os = "macos")]
-        {
+        if process || cfg!(target_os = "macos") {
             let process = layerfs_os::process::LocalProcess {
                 pid: record.pid,
                 start: record.start_time,
                 boot: record.boot,
             };
             let labels = record.labels.clone();
-            process::Sandbox::reopen(directory, id, process, record.port, labels).map(Self::Process)
+            return process::Sandbox::reopen(directory, id, process, record.port, labels)
+                .map(Self::Process);
         }
         #[cfg(target_os = "linux")]
         {
             namespaces::Daemon::reopen(directory, id, record)
                 .map(|daemon| Self::Namespaces(Box::new(daemon)))
         }
+        #[cfg(not(target_os = "linux"))]
+        unreachable!("only Linux runs a namespaces daemon")
     }
 
     /// Reopens recorded daemon `record` for an explicit crash stop only (no
     /// endpoint): on macOS a daemon already gone is admitted (its stop is
     /// then the stopped state), and a pid that now names another process is
-    /// refused before anything is signalled; on Linux it is
+    /// refused before anything is signalled; a namespaces one is
     /// [`Self::reopen`].
     pub fn reopen_for_stop(
         directory: PathBuf,
         id: ContainerId,
         record: &LocalRecord,
+        process: bool,
     ) -> Result<Self, Box<WireFailure>> {
-        #[cfg(target_os = "macos")]
-        {
+        if process || cfg!(target_os = "macos") {
             let process = layerfs_os::process::LocalProcess {
                 pid: record.pid,
                 start: record.start_time,
                 boot: record.boot,
             };
             let labels = record.labels.clone();
-            process::Sandbox::reopen_for_stop(directory, id, process, record.port, labels)
-                .map(Self::Process)
+            return process::Sandbox::reopen_for_stop(directory, id, process, record.port, labels)
+                .map(Self::Process);
         }
-        #[cfg(target_os = "linux")]
-        {
-            Self::reopen(directory, id, record)
-        }
+        Self::reopen(directory, id, record, false)
     }
 
     /// Recorded daemon `record` found gone: only its one Delete is admitted.
-    pub fn stopped(directory: PathBuf, id: ContainerId, record: &LocalRecord) -> Self {
-        #[cfg(target_os = "macos")]
-        {
+    pub fn stopped(
+        directory: PathBuf,
+        id: ContainerId,
+        record: &LocalRecord,
+        process: bool,
+    ) -> Self {
+        if process || cfg!(target_os = "macos") {
             let process = layerfs_os::process::LocalProcess {
                 pid: record.pid,
                 start: record.start_time,
                 boot: record.boot,
             };
             let labels = record.labels.clone();
-            Self::Process(process::Sandbox::stopped(
+            return Self::Process(process::Sandbox::stopped(
                 directory,
                 id,
                 process,
                 record.port,
                 labels,
-            ))
+            ));
         }
         #[cfg(target_os = "linux")]
         {
             Self::Namespaces(Box::new(namespaces::Daemon::stopped(directory, id, record)))
         }
+        #[cfg(not(target_os = "linux"))]
+        unreachable!("only Linux runs a namespaces daemon")
     }
 
     pub fn identity(&self) -> ContainerId {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.identity(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.identity(),
@@ -518,7 +537,7 @@ impl Daemon {
     /// Its folder, `daemon/<store>` in its environment's directory.
     pub fn directory(&self) -> &std::path::Path {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.directory(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.directory(),
@@ -527,7 +546,7 @@ impl Daemon {
 
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.endpoint(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.endpoint(),
@@ -537,7 +556,7 @@ impl Daemon {
     /// Its process, once started.
     pub fn process(&self) -> Option<layerfs_os::process::LocalProcess> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.process(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.process(),
@@ -547,7 +566,7 @@ impl Daemon {
     /// The facts its record keeps, for reopening this exact daemon later.
     pub fn local_record(&self) -> Option<LocalRecord> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.local_record(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.local_record(),
@@ -556,7 +575,7 @@ impl Daemon {
 
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.log_tail(lines, cap),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.log_tail(lines, cap),
@@ -565,7 +584,7 @@ impl Daemon {
 
     pub fn stop(&mut self, timeout_seconds: u16) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.stop(timeout_seconds),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.stop(timeout_seconds),
@@ -574,7 +593,7 @@ impl Daemon {
 
     pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(daemon) => daemon.delete(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(daemon) => daemon.delete(),

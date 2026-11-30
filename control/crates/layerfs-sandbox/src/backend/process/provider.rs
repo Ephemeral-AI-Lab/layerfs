@@ -1,6 +1,6 @@
-//! The macOS process runtime as a concrete backend; no alternate process engine.
-//! Linux has no process provider (#533 O27): its local Sandboxes run in
-//! namespaces.
+//! The process runtime as a concrete backend; no alternate process engine.
+//! On Linux it serves only the built-in host environment; every other
+//! local Sandbox there runs in namespaces.
 use super::instance::handle::Sandbox;
 use crate::spawn::{Local, LocalPhase};
 use crate::{ContainerId, RuntimeError, WireFailure};

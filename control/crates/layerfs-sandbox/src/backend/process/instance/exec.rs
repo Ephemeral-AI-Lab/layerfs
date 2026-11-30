@@ -8,7 +8,7 @@
 use super::handle::Sandbox;
 use crate::backend::process::instance::groups;
 use crate::runtime::stop::{ExecSlot, Stop};
-use crate::spawn::search_path::search_path;
+use crate::spawn::search_path::host_search_path;
 use crate::spawn::streams;
 use crate::{ExecExit, ExecRequest, RuntimeError, WireFailure};
 use layerfs_os::process::{self, LocalProcess};
@@ -57,7 +57,7 @@ impl Sandbox {
         command
             .args(&request.arguments[1..])
             .env_clear()
-            .env("PATH", search_path())
+            .env("PATH", host_search_path())
             .envs(user_environment())
             .current_dir(Path::new(&request.directory))
             // std drops supplementary groups (setgroups 0) when it sets a uid as root
@@ -163,7 +163,7 @@ fn check(request: &ExecRequest) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-/// The caller's Rust and Git locations on macOS, when present, so a command
+/// The caller's Rust and Git locations, when present, so a command
 /// whose `HOME` is the Sandbox's scratch directory still sees them unless the
 /// caller's environment or the request sets its own.
 fn user_environment() -> Vec<(&'static str, OsString)> {

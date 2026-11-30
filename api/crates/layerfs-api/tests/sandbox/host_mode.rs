@@ -269,3 +269,115 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
     std::env::remove_var("LAYERFS_TEST_HOST_IDLE_MS");
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// Whether `point` is a mount point in this process's mount table: Linux
+/// reads `/proc/self/mountinfo`, macOS `mount`'s listing. Neither enters
+/// the point, which a dead daemon's mount would hold.
+fn mounted(point: &Path) -> bool {
+    // the table names the real path (macOS: `/tmp` is `/private/tmp`)
+    let real = (point.parent().and_then(|parent| parent.canonicalize().ok()))
+        .zip(point.file_name())
+        .map_or(point.to_path_buf(), |(parent, name)| parent.join(name));
+    let point = real.display().to_string();
+    if cfg!(target_os = "linux") {
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        table
+            .lines()
+            .any(|line| line.split(' ').nth(4) == Some(point.as_str()))
+    } else {
+        let listing = std::process::Command::new("/sbin/mount").output().unwrap();
+        String::from_utf8_lossy(&listing.stdout).contains(&format!(" on {point} "))
+    }
+}
+
+/// A host daemon killed behind control's back (H-5) is lost, not ended: it
+/// wrote no idle marker. The next mount reclaims it, and the mounts it
+/// left in this kernel's mount table (`fusermount3 -uz` on Linux, `umount
+/// -f` on macOS) are cleared with their folders in the mount home; a new
+/// daemon serves the mount. On Linux the host mount may ask for the
+/// kernel's writeback cache (`--writeback`), which macOS refuses first.
+#[test]
+fn a_killed_host_daemon_s_mounts_are_cleared_and_writeback_runs_on_linux() {
+    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+        return;
+    };
+    let home = home_with_project("killed");
+    ok(
+        &home,
+        "machine.update",
+        &[
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("daemon", t(&daemon)),
+        ],
+    );
+    let writeback = cfg!(target_os = "linux");
+    let mounted_at = ok(
+        &home,
+        "workspace.mount",
+        &mount(&[
+            ("host", SdkValue::Bool(true)),
+            ("name", t("wb")),
+            ("writeback", SdkValue::Bool(writeback)),
+        ]),
+    );
+    let point = PathBuf::from(mounted_at.get_text("path").unwrap());
+    assert!(mounted(&point), "{} is not mounted", point.display());
+    let ran = ok(
+        &home,
+        "workspace.exec",
+        &[
+            ("workspace", t("host:wb")),
+            ("command", t("echo cached > CACHED.md && cat CACHED.md")),
+        ],
+    );
+    assert_eq!(ran.get_text("stdout"), Some("cached\n"), "{ran:?}");
+    ok(
+        &home,
+        "workspace.commit",
+        &[("workspace", t("host:wb")), ("message", t("writeback"))],
+    );
+    let read = ok(
+        &home,
+        "file.read",
+        &[
+            ("project", t("shop/api")),
+            ("branch", t("dev")),
+            ("path", t("/CACHED.md")),
+        ],
+    );
+    assert_eq!(read.get_text("text"), Some("cached\n"));
+    // the daemon killed behind control's back
+    let pid = daemon_pid(&home).expect("a host daemon record");
+    let killed = std::process::Command::new("kill")
+        .args(["-s", "KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(
+        until(Duration::from_secs(10), || !alive(pid)),
+        "the host daemon {pid} outlived KILL"
+    );
+    // its mount stays in the table until the next placement reclaims it
+    assert!(mounted(&point), "the dead daemon's mount went by itself");
+    ok(
+        &home,
+        "workspace.mount",
+        &mount(&[("host", SdkValue::Bool(true)), ("name", t("after"))]),
+    );
+    assert!(!mounted(&point), "the dead daemon's mount stays");
+    assert!(!point.exists(), "its folder in the mount home stays");
+    let next = daemon_pid(&home).expect("a new host daemon record");
+    assert_ne!(next, pid);
+    ok(
+        &home,
+        "workspace.unmount",
+        &[("workspace", t("host:after"))],
+    );
+    // stop the new daemon now instead of waiting for its idle exit
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &next.to_string()])
+        .status();
+    assert!(until(Duration::from_secs(10), || !alive(next)));
+    std::fs::remove_dir_all(&home).unwrap();
+}

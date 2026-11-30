@@ -12,6 +12,10 @@ use std::{
 /// A local Sandbox's daemon output file in its directory, stdout and
 /// stderr together.
 pub(crate) const LOG: &str = "daemon.log";
+/// The daemon's flag for a session of its own (`layerfs-daemon`'s
+/// `application::NEW_SESSION`, which a test checks this equals): a host
+/// daemon on Linux started from a terminal outlives it.
+pub const NEW_SESSION: &str = "--new-session";
 /// A Sandbox daemon's overlay template in its directory.
 pub(crate) const TEMPLATE: &str = "overlay/template.sqlite";
 
@@ -20,13 +24,11 @@ pub(crate) const TEMPLATE: &str = "overlay/template.sqlite";
 pub struct Local {
     root: PathBuf,
     name: Option<String>,
-    /// Variables the daemon starts with besides `PATH` (a process daemon's,
-    /// macOS only).
-    #[cfg(target_os = "macos")]
+    /// Variables the daemon starts with besides `PATH` (a process
+    /// daemon's).
     pub(crate) environment: Vec<(String, String)>,
     /// Where a process daemon mounts its Workspaces when not its own
-    /// `workspaces` (#846), macOS only.
-    #[cfg(target_os = "macos")]
+    /// `workspaces` (#846).
     pub(crate) mount_home: Option<PathBuf>,
 }
 
@@ -117,15 +119,12 @@ impl Local {
         Ok(Self {
             root: root.to_owned(),
             name: None,
-            #[cfg(target_os = "macos")]
             environment: Vec::new(),
-            #[cfg(target_os = "macos")]
             mount_home: None,
         })
     }
     /// Mounts the next daemon's Workspaces in `home` (#846): its create
     /// links its own `workspaces` to it. `None` keeps that folder.
-    #[cfg(target_os = "macos")]
     pub fn mount_home(mut self, home: Option<PathBuf>) -> Self {
         self.mount_home = home;
         self
@@ -133,7 +132,6 @@ impl Local {
     /// Starts the next daemon with `environment` besides its search path (the
     /// kernel route its provider chose and the NFS mount helpers). Nothing
     /// else of this process's environment reaches it.
-    #[cfg(target_os = "macos")]
     pub fn environment(mut self, environment: Vec<(String, String)>) -> Self {
         self.environment = environment;
         self

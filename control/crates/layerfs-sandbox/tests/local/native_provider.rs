@@ -53,13 +53,13 @@ fn runtime_preserves_partial_launch_owner_and_reopens_the_exact_process() {
     assert!(daemon.directory().ends_with("daemon/shop"));
     let id = daemon.identity();
     let record = daemon.local_record().unwrap();
-    let reopened = Daemon::reopen(daemon.directory().to_path_buf(), id, &record).unwrap();
+    let reopened = Daemon::reopen(daemon.directory().to_path_buf(), id, &record, true).unwrap();
     assert_eq!(reopened.identity(), id);
     assert_eq!(reopened.endpoint().unwrap(), daemon.endpoint().unwrap());
     drop(reopened);
     daemon.stop(1).unwrap();
     let directory = daemon.directory().to_path_buf();
-    assert!(Daemon::reopen(directory, id, &record)
+    assert!(Daemon::reopen(directory, id, &record, true)
         .err()
         .unwrap()
         .container_stopped());

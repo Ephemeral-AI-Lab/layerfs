@@ -4,8 +4,9 @@
 //! in it a process on this kernel ([`start_daemon`], started by the first
 //! mount from that Store, `route::place`). Native isolates nothing beyond
 //! the caller's own sandbox; namespaces adds Linux namespaces and a cgroup.
-//! Linux starts no native Sandbox (#533 O27): `native` there is refused
-//! before any effect.
+//! On Linux the process runtime runs only the built-in host environment
+//! (host mode): its daemon mounts with FUSE as this user (`fuse-user`) and
+//! gets the namespaces daemon's allocator limits.
 //!
 //! Each Sandbox gets a directory `<deploy.localDir>/<prefix><name>` (the
 //! side's run root, `paths::run_root`, beside the image cache the
@@ -34,9 +35,10 @@ use layerfs_protocol::{DaemonStore, KernelRoute};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// What a start reads from the deployment before any effect: Linux refuses
-/// `native` and requires root; the runtime over `deploy.localDir` and the
-/// daemon executable.
+/// What a start reads from the deployment before any effect: a namespaces
+/// Sandbox requires root (a process one, the host environment's on Linux,
+/// runs as this user); the runtime over `deploy.localDir` and the daemon
+/// executable.
 fn deployed(
     host: &Host,
 ) -> Result<(Runtime, crate::backend::select::Backend, PathBuf), SdkRefusal> {
@@ -44,14 +46,8 @@ fn deployed(
         .deploy()
         .ok_or_else(|| refused("InvalidInput", "missing `deploy`"))?;
     let backend = crate::backend::select::backend(deploy)?;
-    #[cfg(target_os = "linux")]
-    if backend == crate::backend::select::Backend::HostProcess {
-        return Err(refused(
-            "Unsupported",
-            crate::backend::select::NATIVE_ON_LINUX,
-        ));
-    }
-    if cfg!(target_os = "linux") && crate::record::discovery::user().0 != 0 {
+    let namespaces = backend == crate::backend::select::Backend::Namespaces;
+    if cfg!(target_os = "linux") && namespaces && crate::record::discovery::user().0 != 0 {
         return Err(refused(
             "Unsupported",
             "LAYERFS_SANDBOX=namespaces on Linux needs root for FUSE and commands as uid 501, gid 20; run inside the VM or CI box that isolates it",
@@ -208,7 +204,12 @@ pub fn start_daemon(
     let namespaces = backend == crate::backend::select::Backend::Namespaces;
     let controller = layerfs_protocol::duplex::generate_keypair().map_err(failed)?;
     let daemon = layerfs_protocol::duplex::generate_keypair().map_err(failed)?;
+    // a process daemon: loopback NFS on macOS; on Linux (the host
+    // environment) FUSE as this user through the setuid `fusermount3`
     let route = match backend {
+        crate::backend::select::Backend::HostProcess if cfg!(target_os = "linux") => {
+            KernelRoute::FuseUser
+        }
         crate::backend::select::Backend::HostProcess => KernelRoute::Nfs,
         _ => KernelRoute::Fuse,
     };
@@ -397,8 +398,9 @@ pub fn start_daemon(
 }
 
 /// The local runtime this host offers, over `root`: macOS loopback NFS as
-/// this user, or Linux namespaces with a root FUSE daemon (this module is
-/// built on those two only). Linux has no native runtime (#533 O27).
+/// this user; on Linux namespaces with a root FUSE daemon, or the process
+/// runtime for the built-in host environment (host mode), a FUSE daemon as
+/// this user.
 #[cfg(target_os = "macos")]
 fn native_runtime(
     root: &str,
@@ -413,9 +415,9 @@ fn native_runtime(
     backend: crate::backend::select::Backend,
 ) -> Result<Runtime, crate::RuntimeError> {
     match backend {
-        crate::backend::select::Backend::HostProcess => Err(crate::RuntimeError::Unsupported(
-            crate::backend::select::NATIVE_ON_LINUX,
-        )),
+        crate::backend::select::Backend::HostProcess => {
+            crate::process::ProcessProvider::new(root).map(Runtime::Process)
+        }
         crate::backend::select::Backend::Namespaces => {
             crate::namespaces::NamespaceProvider::new(root).map(Runtime::Namespaces)
         }
@@ -424,21 +426,25 @@ fn native_runtime(
 
 /// How the daemon of `backend` is launched: the same local options, and for
 /// the namespace backend the image archive its root is unpacked from. Its
-/// binds follow from the daemon's Store when it is launched.
+/// binds follow from the daemon's Store when it is launched. A process
+/// daemon on Linux (the host environment's) runs on glibc as a namespaces
+/// one does, and gets the same allocator limits, on its process alone.
 #[cfg(target_os = "linux")]
 fn launch_options(
     backend: crate::backend::select::Backend,
     identity: CommandIdentity,
     host: &Host,
-    _: Option<PathBuf>,
+    mount_home: Option<PathBuf>,
 ) -> Result<ProviderLaunchOptions, SdkRefusal> {
     Ok(match backend {
-        crate::backend::select::Backend::HostProcess => {
-            return Err(refused(
-                "Unsupported",
-                crate::backend::select::NATIVE_ON_LINUX,
-            ))
-        }
+        crate::backend::select::Backend::HostProcess => ProviderLaunchOptions::Local {
+            command_identity: identity,
+            environment: vec![(
+                "GLIBC_TUNABLES".to_owned(),
+                crate::backend::namespaces::instance::spec::allocator_limits(),
+            )],
+            mount_home,
+        },
         crate::backend::select::Backend::Namespaces => {
             let deploy = host
                 .deploy()

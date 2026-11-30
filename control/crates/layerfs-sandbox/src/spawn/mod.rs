@@ -14,13 +14,12 @@ pub(crate) mod search_path;
 pub(crate) mod streams;
 #[cfg(target_os = "linux")]
 pub(crate) use crate::backend::namespaces::linux as os;
-#[cfg(target_os = "macos")]
 pub use crate::backend::process::instance::create::LocalCreateFailure;
 #[cfg(target_os = "macos")]
 pub(crate) use crate::backend::process::macos as os;
 pub(crate) use daemon::LOG;
 pub(crate) use daemon::TEMPLATE;
-pub use daemon::{Local, LocalPaths, LocalPhase};
+pub use daemon::{Local, LocalPaths, LocalPhase, NEW_SESSION};
 
 /// The mount points at or under `directory` in this process's mount table,
 /// deepest first (`mountinfo` on Linux, `mount`'s listing on macOS). Nothing

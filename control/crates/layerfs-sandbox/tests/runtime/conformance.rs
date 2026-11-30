@@ -182,11 +182,16 @@ fn each_backends_mount_driver_serves_its_support_rows_kernel_route() {
         let backend = Backend::parse(name).unwrap_or_else(|| panic!("{at}: {name}"));
         let kernel = row.kernel.as_deref();
         assert!(kernel.is_some(), "{at}: a backend with no kernel route");
-        assert_eq!(
-            route(layerfs_sandbox::backend_capabilities(backend).mount_driver),
-            kernel,
-            "{at}"
-        );
+        // the process backend's driver is its build's: loopback NFS on
+        // macOS, which the table's rows name; on Linux FUSE for the host
+        // environment alone, which no row names
+        if backend != Backend::Process || cfg!(target_os = "macos") {
+            assert_eq!(
+                route(layerfs_sandbox::backend_capabilities(backend).mount_driver),
+                kernel,
+                "{at}"
+            );
+        }
         assert!(row.description.ends_with(backend.description()), "{at}");
     }
     for backend in Backend::ALL {
@@ -445,14 +450,16 @@ fn each_backend_runs_the_lifecycle_it_can_run_here() {
             .local_record()
             .expect("a started daemon has a record");
         let directory = started.directory().to_path_buf();
-        let reopened = Daemon::reopen(directory.clone(), id, &record).unwrap();
+        // a process daemon (macOS; the host environment's on Linux)
+        let process = backend == Backend::Process;
+        let reopened = Daemon::reopen(directory.clone(), id, &record, process).unwrap();
         assert_eq!(reopened.identity(), id);
         assert_eq!(reopened.endpoint().unwrap(), started.endpoint().unwrap());
         drop(reopened);
         started.stop(1).unwrap();
-        let stopped = Daemon::reopen(directory.clone(), id, &record).unwrap_err();
+        let stopped = Daemon::reopen(directory.clone(), id, &record, process).unwrap_err();
         assert!(stopped.container_stopped(), "{backend:?}: {stopped:?}");
-        let mut known = Daemon::stopped(directory, id, &record);
+        let mut known = Daemon::stopped(directory, id, &record, process);
         assert_eq!(known.identity(), id);
         known.delete().unwrap();
         drop(started);
