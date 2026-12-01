@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -7,12 +8,14 @@ from tempfile import TemporaryDirectory
 from check_product_boundary import (
     FUSER_GIT,
     RETIRED_NAME,
+    RETIRED_NAMES,
     RETIRED_PACKAGES,
     crate_directories,
     dependency_violations,
     fuser_source_violations,
     layer_violations,
     production_files,
+    retired_name_findings,
     retired_name_violations,
     test_path_violations,
     unsafe_violations,
@@ -30,6 +33,22 @@ class ProductBoundaryTests(unittest.TestCase):
         for path in ("docs/release-notes/0.1.6/README.md", "docs/releases/v0.1.6/CHANGELOG.md", "docs/research/a.md"):
             self.assertFalse(retired_name_violations(Path(path), source))
         self.assertFalse(retired_name_violations(Path("tools/run.py"), "LAYERFS_HOME=x\n"))
+
+    def test_retired_name_scan_reads_tracked_files_only(self):
+        name = RETIRED_NAMES[0]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = ["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True, timeout=60)
+            (root / "tools").mkdir()
+            (root / "tools/run.sh").write_text(f"export {name}=4\n")
+            (root / "docs/research").mkdir(parents=True)
+            (root / "docs/research/old.md").write_text(f"{name} was set\n")
+            (root / "untracked.sh").write_text(f"export {name}=4\n")
+            subprocess.run([*git, "add", "tools/run.sh", "docs/research/old.md"], check=True, timeout=60)
+            scanned, found = retired_name_findings(root)
+        self.assertEqual(scanned, 2)
+        self.assertEqual(found, [(Path("tools/run.sh"), 1, RETIRED_NAME)])
 
     def test_native_fuse_owns_requests_without_reverse_daemon_dependency(self):
         path = Path("engine/crates/layerfs-vfs/src/ports.rs")
