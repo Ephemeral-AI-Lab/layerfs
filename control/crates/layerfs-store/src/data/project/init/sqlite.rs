@@ -97,9 +97,9 @@ pub fn make_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
 /// A project name the caller's home already records: `NameTaken` with its
 /// `home` source, decided before the Store is asked anything. An entry
 /// with no record is not a project: its refusal carries the `project
-/// prune` line that removes the leftover. A record that cannot be read
-/// gets no prune line (the entry is on record and this call cannot say
-/// what it needs).
+/// delete` line that removes the leftover. A record that cannot be read
+/// gets no line (the entry is on record and this call cannot say what it
+/// needs).
 pub(crate) fn home_name_taken(home: &Path, store: &str, name: &str) -> SdkRefusal {
     let state = NameTakenState::new(
         NameHolder::new(HolderKind::Project, name, HolderState::Live),
@@ -117,7 +117,7 @@ pub(crate) fn home_name_taken(home: &Path, store: &str, name: &str) -> SdkRefusa
         Ok(None) if folder => with_fix(
             refusal,
             format!(
-                "layerfs project prune {}",
+                "layerfs project delete {}",
                 shell_word(&format!("{store}/{name}"))
             ),
         ),

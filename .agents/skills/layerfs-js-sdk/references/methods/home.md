@@ -32,18 +32,19 @@ which `home.move` moves into `<root>/home`). Its layout and settings are in the 
 `Unsupported` with the `fix` `mv <home> <home>.old && layerfs home init`,
 which moves it aside and makes a new home.
 
-A real home whose data (`store/`, `machine/`, `sandbox/`, `backup/`,
-`secret/`, `trace/`, `log/`, `incoming/`, `generation`) is there but whose
-`layerfs.json` is missing is not empty and not foreign: it is refused
-`Unsupported` with `fix: layerfs home init --adopt` (never `mv`). With
-`adopt: true` the call writes the marker and nothing else: the id is the
-longest prefix its records agree on plus a random tail (`id_source:
-"records"`), or fresh when no record names the home (`id_source: "fresh"`);
+A real home whose data is there (only a home's own entries, `store/`,
+`machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/`,
+`generation`, and at least one machine, Store or Sandbox record that
+decodes; folder names alone prove nothing) but whose `layerfs.json` is
+missing is not empty and not foreign: it is refused `Unsupported` with
+`fix: layerfs home init --adopt` (never `mv`). With `adopt: true` the call
+writes the marker and nothing else: the id is the whole home id its machine records keep (`id_source: "records"`); for records an earlier build made, which keep only a provider-name prefix, it is the longest prefix they agree on plus a random tail (`"prefix"`); fresh when no record names the home (`"fresh"`);
 `warnings` is a read only audit (missing/unreadable parts and records, a
 part not 0700, a leftover temporary, an `incoming/init-*` copy); records
 that disagree or cannot be read are refused. The data is never moved or
-rewritten. An older backup's full `layerfs-exported-from` will not match an
-adopted id. `mv` is only for when you do not want the data.
+rewritten. Only a `prefix` id differs from the old one, so only then will an
+older backup's `layerfs-exported-from` not match. `mv` is only for when you
+do not want the data.
 
 `get` answers the home's state and build. Short: `{ home, state, version }`,
 with `generation` when ready (a counter that moves each time a record of the

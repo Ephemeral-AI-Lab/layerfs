@@ -145,15 +145,6 @@ class AsyncProjectFamily:
         log_tag: str | None = None,
     ) -> Result:
         """retire one project in its Store and remove its home entry"""
-    async def prune(
-        self,
-        project: str,
-        *,
-        detail: bool | None = None,
-        with_: Sequence[str] | None = None,
-        log_tag: str | None = None,
-    ) -> Result:
-        """remove a project's home entry that has no record"""
     async def hide_path(
         self,
         project: str,

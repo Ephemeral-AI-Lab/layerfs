@@ -14,7 +14,7 @@ use super::super::doctor::runner::{CheckId, Probe};
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, Outcome as CallOutcome, FIX};
-use layerfs_home::reply::state::BlockedBy;
+use layerfs_home::reply::state::{BlockedBy, State};
 use layerfs_protocol::sdk::{hex, unhex};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::identity::{self, Identity};
@@ -25,6 +25,7 @@ use layerfs_store::backend::sqlite::diagnostic::{
 };
 use layerfs_store::data::project::record::project::ProjectRecord;
 use layerfs_store::data::project::status::live;
+use layerfs_store::data::project::status::state as project_state;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -62,35 +63,50 @@ pub(crate) fn run(probe: &Probe<'_>, node: &mut Node) {
     });
     match recorded {
         Ok((record, Some(project))) => {
-            match project.ready(probe.home, &record) {
-                Ok(()) => checks.pass(RECORD, "the project and its Store are on record"),
-                // a record that exists but cannot be decoded is not a folder
-                // to prune: its fix is the project delete (c7)
-                Err(refusal) => {
-                    checks.fail(RECORD, refusal.message);
-                    if let Some(fix) = refusal.detail.get_text(FIX) {
-                        checks.fix(RECORD, fix);
-                    }
+            // the record's own operation first, as `project get` reads it: a
+            // running Init has no manifest yet and is not listed, so nothing
+            // of it is judged until it ends, and its fix is never a delete
+            match project_state::held(store, name, &project) {
+                Some(State::Busy {
+                    name: op, phase, ..
+                }) => {
+                    let what = format!("a {op} of {handle} is running ({phase})");
+                    checks.busy(RECORD, &what);
+                    checks.busy(LISTED, what);
+                    checks.fill(node, probe.checks, probe.budget.expired());
+                    return;
                 }
+                Some(_) => {
+                    checks.fail(RECORD, format!("an operation on {handle} stopped part-way"));
+                    checks.fix(RECORD, delete_fix(handle));
+                }
+                None => match project.ready(probe.home, &record) {
+                    Ok(()) => checks.pass(RECORD, "the project and its Store are on record"),
+                    // a record that exists but cannot be used: its fix is
+                    // the project delete (c7)
+                    Err(refusal) => {
+                        checks.fail(RECORD, refusal.message);
+                        if let Some(fix) = refusal.detail.get_text(FIX) {
+                            checks.fix(RECORD, fix);
+                        }
+                    }
+                },
             }
             // the Store's list and data are checked whatever the record holds
             let stack = listed(probe, (&record, &project), handle, &mut checks);
             if let (Some(stack), true) = (stack, probe.full) {
                 data(probe, &record, stack, &mut checks);
             }
-        },
+        }
         Ok((_, None)) => {
             checks.fail(RECORD, format!("the home has no record of {handle}"));
-            // a real folder with no record is the one thing `project prune`
+            // a real folder with no record is an entry `project delete`
             // removes; a link or an absent entry is left to the hand
             let entry = paths::project_dir(probe.home, store, name);
             let folder = std::fs::symlink_metadata(&entry)
                 .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
             if folder {
-                checks.fix(
-                    RECORD,
-                    format!("layerfs project prune {}", shell_word(handle)),
-                );
+                checks.fix(RECORD, delete_fix(handle));
             }
             checks.evidence(RECORD, SdkValue::map([("recorded", SdkValue::Bool(false))]));
         }
@@ -108,6 +124,11 @@ pub(crate) fn run(probe: &Probe<'_>, node: &mut Node) {
     checks.fill(node, probe.checks, probe.budget.expired());
 }
 
+/// `layerfs project delete <handle>`, the fix of a project whose entry or
+/// operation this build cannot finish.
+fn delete_fix(handle: &str) -> String {
+    format!("layerfs project delete {}", shell_word(handle))
+}
 
 /// `project.listed`: the Store's own list holds the project its record
 /// names, by its stack id, or by its name for a record without one. The

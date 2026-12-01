@@ -2,7 +2,7 @@ mod doctor_sandbox;
 mod local_root_modes;
 mod project_delete;
 mod project_doctor;
-mod project_prune;
+mod project_unrecorded;
 #[path = "../support/root.rs"]
 mod root;
 mod store_compact;

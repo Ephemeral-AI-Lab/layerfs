@@ -427,21 +427,22 @@ the home doctor's `home.layout` fails with it, without a records check.
 `--adopt` takes the home lock, detects the folder again under it, writes
 `layerfs.json` (layout 3 and an id) and audits the home read only. It never
 moves the folder, rewrites a record or the data, or initializes an empty
-home there. The id is the longest prefix the home's records agree on — a
-machine's `vm_name`, a Sandbox daemon's name, `layerfs-<16 hex>-` or the
-earlier eight-hex forms — plus a random tail; with no such record it is a
-fresh random id. Records that disagree, or that cannot be read, are
+home there. The id is the whole home id the machine records keep (each
+machine record this build writes holds it as `home_id`). Records an earlier
+build made keep only a prefix — a machine's `vm_name`, a Sandbox daemon's
+name, `layerfs-<16 hex>-` or the earlier eight-hex forms — so their id is
+the longest prefix they agree on plus a random tail; with no such record it
+is a fresh random id. Records that disagree, or that cannot be read, are
 refused `Failed` and no marker is written (the home lock may be). The
 answer also says `id`,
-`id_source` (`records` or `fresh`) and read only `warnings` (a missing part,
+`id_source` (`records`, `prefix` or `fresh`) and read only `warnings` (a missing part,
 an unreadable or missing `*/record.json`, a part not `0700`, a temporary a
 killed init left, an `incoming/init-*` copy).
 
-The records keep only a prefix of the home id, so an adopted id keeps that
-prefix and gets a random tail: an older backup records the full id it was
-exported from (`layerfs-exported-from`), and a restore check that compares
-the whole id will not match the adopted one. A record that stored the full
-home id would make a later adopt exact; this build does not write one yet.
+A `prefix` id keeps the records' prefix and gets a random tail: an older
+backup records the full id it was exported from (`layerfs-exported-from`),
+and a restore check that compares the whole id will not match it. A home
+whose machine records keep `home_id` is adopted with exactly its old id.
 
 ## An older home
 

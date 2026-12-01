@@ -1,5 +1,6 @@
-//! A worker's folder copy is counted against the caller's walk before the
-//! add: a short copy is refused whole, with nothing added to the Store.
+//! A worker's folder copy is counted against what the caller sent before
+//! the add: a copy that does not match is refused whole, with nothing added
+//! to the Store.
 use layerfs_home::names::StoreName;
 use layerfs_store::data::project::frame::{CopyCounts, InitFrame};
 use layerfs_store::data::project::init::{send, staged};
@@ -29,10 +30,10 @@ impl Drop for Temp {
     }
 }
 
-/// A source with a folder, two files, a symlink and a hard link: the walk
-/// counts the hard link once per path, exactly as the copy carries it.
+/// A source with a folder, two files, a symlink and a hard link: the copy
+/// carries the hard link once per path, and its scan counts it so.
 #[test]
-fn measure_counts_the_paths_the_copy_carries() {
+fn a_copy_counts_the_paths_it_carries() {
     let temp = Temp::new("measure");
     let source = temp.path().join("source");
     std::fs::create_dir_all(source.join("dir")).unwrap();
@@ -40,18 +41,16 @@ fn measure_counts_the_paths_the_copy_carries() {
     std::fs::write(source.join("dir/b.txt"), b"12345").unwrap();
     std::os::unix::fs::symlink("a.txt", source.join("link")).unwrap();
     std::fs::hard_link(source.join("a.txt"), source.join("hard")).unwrap();
-    let counts = send::measure(&source, "p").unwrap();
-    assert_eq!(
-        counts,
-        CopyCounts {
-            // the root, dir, a.txt, dir/b.txt, link and hard
-            entries: 6,
-            // a.txt, dir/b.txt and hard: one per path
-            files: 3,
-            // 3 + 5 + 3
-            bytes: 11,
-        }
-    );
+    // the room check's total: every path's bytes, 3 + 5 + 3
+    assert_eq!(send::measure(&source, "p").unwrap(), 11);
+    let counts = CopyCounts {
+        // the root, dir, a.txt, dir/b.txt, link and hard
+        entries: 6,
+        // a.txt, dir/b.txt and hard: one per path
+        files: 3,
+        // 3 + 5 + 3
+        bytes: 11,
+    };
     // the copy keeps the paths, not the link: a second file in place of
     // the hard link, so its own scan counts the same
     let copy = temp.path().join("copy");
@@ -64,7 +63,7 @@ fn measure_counts_the_paths_the_copy_carries() {
 }
 
 #[test]
-fn a_short_copy_is_refused_and_removed_before_anything_is_added() {
+fn a_copy_that_does_not_match_is_refused_and_removed_before_anything_is_added() {
     let temp = Temp::new("short");
     let root = temp.path().join("root");
     std::fs::create_dir_all(&root).unwrap();
@@ -88,7 +87,7 @@ fn a_short_copy_is_refused_and_removed_before_anything_is_added() {
     let refusal = layerfs_store::data::project::init::worker::in_worker(&root, &frame).unwrap_err();
     assert_eq!(refusal.code, "Failed", "{refusal:?}");
     assert!(
-        refusal.message.contains("it is short"),
+        refusal.message.contains("does not match"),
         "{}",
         refusal.message
     );

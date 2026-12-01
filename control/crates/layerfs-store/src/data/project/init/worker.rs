@@ -55,8 +55,8 @@ pub fn in_worker(root: &Path, frame: &InitFrame) -> Outcome {
     };
     let add = || {
         // The caller counted what it sent; the copy must hold exactly that
-        // before the add changes the Store or an entry. A short copy (a
-        // part that did not apply) is refused and removed whole.
+        // before the add changes the Store or an entry. A copy that does not
+        // match (a part that did not apply) is refused and removed whole.
         if let Some(expected) = frame.counts {
             let found = super::staged::counts(&staged)?;
             if found != expected {
@@ -64,8 +64,8 @@ pub fn in_worker(root: &Path, frame: &InitFrame) -> Outcome {
                     "Failed",
                     format!(
                         "the folder copy at {} holds {} entries, {} files and {} bytes; \
-                         the caller sent {} entries, {} files and {} bytes: it is short, so \
-                         nothing was added",
+                         the caller sent {} entries, {} files and {} bytes: it does not \
+                         match what was sent, so nothing was added",
                         staged.display(),
                         found.entries,
                         found.files,

@@ -16,11 +16,11 @@
 //! records apply in any order on the worker; the `M` records (modes and
 //! times, which a later write or entry would undo) are gathered in parts of
 //! their own, each sent only after every part before it was answered.
-use crate::data::project::frame::CopyCounts;
 use super::parts::Parts;
 use super::tree::{header, Record};
 use crate::admin::route::executor::Worker;
 use crate::backend::sqlite::step_run::CHUNK;
+use crate::data::project::frame::CopyCounts;
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
 use layerfs_content::PathName;
 use layerfs_home::reply::events::Events;
@@ -233,28 +233,32 @@ fn walk(folder: &Path, project: &str, visit: &mut Visitor<'_>) -> Result<()> {
 }
 
 /// Walks `folder` once without sending: refuses what Init would refuse and
-/// answers the entries, regular files and bytes the copy will hold. Hard
-/// links count once per path, as the copy carries their bytes per path.
-pub fn measure(folder: &Path, project: &str) -> Result<CopyCounts> {
-    let mut counts = CopyCounts {
-        entries: 1,
-        ..CopyCounts::default()
-    };
+/// answers the bytes of its regular files, for the room check and the
+/// progress total. What the copy must hold is counted by [`send`] itself.
+pub fn measure(folder: &Path, project: &str) -> Result<u64> {
+    let mut total = 0u64;
     walk(folder, project, &mut |_, _, visit| {
-        match visit {
-            Visit::Enter | Visit::Link(..) => {
-                counts.entries = counts.entries.saturating_add(1);
-            }
-            Visit::File(meta) => {
-                counts.entries = counts.entries.saturating_add(1);
-                counts.files = counts.files.saturating_add(1);
-                counts.bytes = counts.bytes.saturating_add(meta.len());
-            }
-            Visit::Leave(_) => {}
+        if let Visit::File(meta) = visit {
+            total = total.saturating_add(meta.len());
         }
         Ok(())
     })?;
-    Ok(counts)
+    Ok(total)
+}
+
+/// Adds one visited entry to `counts` as [`CopyCounts`] counts a copy: a
+/// folder or a link is one entry, a regular file one entry, one file and
+/// its bytes (a hard link once per path, as the copy carries it per path).
+fn tally(counts: &mut CopyCounts, visit: &Visit<'_>) {
+    match visit {
+        Visit::Enter | Visit::Link(..) => counts.entries = counts.entries.saturating_add(1),
+        Visit::File(meta) => {
+            counts.entries = counts.entries.saturating_add(1);
+            counts.files = counts.files.saturating_add(1);
+            counts.bytes = counts.bytes.saturating_add(meta.len());
+        }
+        Visit::Leave(_) => {}
+    }
 }
 
 /// Refuses `Capacity` unless the machine has the copy's `total` bytes and
@@ -435,11 +439,23 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 
 /// Copies `copy.folder` (`total` file bytes, from [`measure`]) to the
 /// machine's staging folder, reporting `send` progress as parts are
-/// answered. A certain failure discards the copy (one request) and answers
-/// the first failure; a lost answer is `Unknown`, naming the copy it may
-/// leave.
-pub fn send(events: &mut Events<'_>, worker: &Worker, copy: &Copy<'_>, total: u64) -> Result<()> {
+/// answered, and answers what it sent: the counts the worker checks its
+/// copy against before the add. They come from this walk, whose files are
+/// refused if they change while read, so a folder that changed after
+/// [`measure`] is not mistaken for a short copy. A certain failure
+/// discards the copy (one request) and answers the first failure; a lost
+/// answer is `Unknown`, naming the copy it may leave.
+pub fn send(
+    events: &mut Events<'_>,
+    worker: &Worker,
+    copy: &Copy<'_>,
+    total: u64,
+) -> Result<CopyCounts> {
     crate::backend::sqlite::family::progress(events, "send", Some((0, total)));
+    let mut sent = CopyCounts {
+        entries: 1,
+        ..CopyCounts::default()
+    };
     let mut sender = Sender {
         events,
         parts: Parts::new(worker, copy, total),
@@ -450,9 +466,11 @@ pub fn send(events: &mut Events<'_>, worker: &Worker, copy: &Copy<'_>, total: u6
         buffer: Vec::new(),
     };
     let walked = walk(copy.folder, copy.name, &mut |rel, path, visit| {
+        tally(&mut sent, &visit);
         sender.visit(rel, path, visit)
     });
     let walked = walked.and_then(|()| sender.flush_meta());
     let Sender { events, parts, .. } = sender;
-    parts.end(events, walked)
+    parts.end(events, walked)?;
+    Ok(sent)
 }

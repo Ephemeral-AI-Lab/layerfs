@@ -2,8 +2,8 @@
 //! a scan reads and the home tree view.
 pub(crate) mod doctor;
 pub(crate) mod findings;
-pub(crate) mod host_identity;
 pub mod get;
+pub(crate) mod host_identity;
 pub mod init;
 pub(crate) mod records;
 pub mod relocate;

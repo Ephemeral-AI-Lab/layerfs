@@ -5,7 +5,6 @@
 //! machine's doctors, which ask a provider, are `doctor_home_machine.rs`'s.
 use layerfs_api::home::{paths, write_entity};
 use layerfs_home::json;
-use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,41 +207,6 @@ fn sqlite_store(home: &Path, name: &str, machine: &str) {
     .unwrap();
 }
 
-/// A decodable sqlite `StoreManifest`, as a project record holds it.
-fn manifest() -> SdkValue {
-    SdkValue::Bytes(
-        StoreManifest {
-            provider: ProviderKind::Sqlite,
-            locator: "/layerfs/store/shop.sqlite".into(),
-            profile: StoreProfile::Normal,
-            binding: vec![1; 16],
-            cursor_key: [7; 32],
-            stack: [3; 17],
-            branch: [4; 17],
-            root: [5; 32],
-            bytes: 1,
-            host_sqlite: "3.45.1".into(),
-            daemon_sqlite: None,
-        }
-        .encode()
-        .expect("a manifest"),
-    )
-}
-
-/// A project record `name` a local sqlite project can be `ready` from: its
-/// `manifest` and installed manifest both decode.
-fn complete_project(home: &Path, store: &str, name: &str) {
-    let manifest = manifest();
-    write_entity(
-        &paths::project_record(home, store, name),
-        &SdkValue::map([
-            ("name", t(name)),
-            ("manifest", manifest.clone()),
-            ("installed", manifest),
-        ]),
-    )
-    .unwrap();
-}
 #[test]
 fn a_project_s_record_is_checked_against_its_store() {
     let home = tempdir("project");

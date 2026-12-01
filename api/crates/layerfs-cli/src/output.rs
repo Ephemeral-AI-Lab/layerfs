@@ -49,12 +49,7 @@ pub fn refusal_text(value: &SdkValue) -> String {
 /// Prints a call's result; `form` is the call's declared answer, which
 /// the readable form reads for the columns its rows may leave out.
 pub fn result(value: &SdkValue, text: bool, form: Option<&Form>) -> ExitCode {
-    result_gated(value, text, form, false)
-}
-
-/// [`result`], exiting 1 on a successful write when `fail` asks.
-pub fn result_gated(value: &SdkValue, text: bool, form: Option<&Form>, fail: bool) -> ExitCode {
-    gated(write_result(value, text, form), fail)
+    stdout_status(write_result(value, text, form))
 }
 
 pub(crate) fn write_result(value: &SdkValue, text: bool, form: Option<&Form>) -> io::Result<()> {
@@ -71,12 +66,7 @@ pub(crate) fn write_result(value: &SdkValue, text: bool, form: Option<&Form>) ->
 /// line, then each check that could not be made and why; in `--detail` mode,
 /// also `observed_at`, `evidence` on findings, and the check `tree`.
 pub fn doctor(report: &SdkValue) -> ExitCode {
-    doctor_gated(report, false)
-}
-
-/// [`doctor`], exiting 1 on a successful write when `fail` asks.
-pub fn doctor_gated(report: &SdkValue, fail: bool) -> ExitCode {
-    gated(write_stdout(&doctor_text(report)), fail)
+    print(&doctor_text(report))
 }
 
 /// Formats a doctor's report in the readable form.
@@ -210,17 +200,16 @@ fn doctor_tree_node(node: &SdkValue, depth: usize, out: &mut String) {
 }
 
 /// Whether a doctor's report is a failure under `--fail-on error`: a
-/// finding whose severity is `error`, or a check that could not be made. A
-/// warning or a notice is not.
+/// finding whose severity is `error`. A warning, a notice and a check that
+/// could not be made (a timeout, a stopped provider) are not: the gate
+/// fails on what was found wrong, never on what was not looked at.
 pub fn doctor_failed(report: &SdkValue) -> bool {
-    let rows = |key: &str| match report.get(key) {
-        Some(SdkValue::List(rows)) => rows.as_slice(),
-        _ => &[],
-    };
-    let error = rows("findings")
-        .iter()
-        .any(|finding| finding.get_text("severity") == Some("error"));
-    error || !rows("not_checked").is_empty()
+    match report.get("findings") {
+        Some(SdkValue::List(rows)) => rows
+            .iter()
+            .any(|finding| finding.get_text("severity") == Some("error")),
+        _ => false,
+    }
 }
 
 fn name_of(value: &SdkValue) -> String {
@@ -238,14 +227,7 @@ pub fn diagnostic(line: &str) {
 
 /// Writes `printed` to stdout.
 pub fn print(printed: &str) -> ExitCode {
-    gated(write_stdout(printed), false)
-}
-
-fn gated(result: io::Result<()>, fail: bool) -> ExitCode {
-    match result {
-        Ok(()) if fail => ExitCode::from(1),
-        other => stdout_status(other),
-    }
+    stdout_status(write_stdout(printed))
 }
 
 pub(crate) fn write_stdout(printed: &str) -> io::Result<()> {

@@ -1,20 +1,25 @@
-//! `home.layout`'s cross-check of the id `layerfs.json` holds against the
-//! provider names the home's own records keep (layerfs-project#752, c4).
+//! `home.layout`'s cross-check of the id `layerfs.json` holds against what
+//! the home's own records keep (layerfs-project#752, c4): the whole home id
+//! a machine record made by this build keeps, compared exactly, and the
+//! provider names every record keeps, compared by their prefix.
 //! A record copied from another home, or a `layerfs.json` whose id was
 //! replaced, leaves the two disagreeing; this reads only what the records
 //! scan already read and touches nothing outside the home.
 use super::scan::Scanned;
 use layerfs_home::disk::paths;
 use layerfs_home::names::{matches_provider_name, provider_prefix};
+use layerfs_machine::record::machine::HOME_ID;
 use std::path::{Path, PathBuf};
 
-/// A record whose provider name this home's id does not give.
+/// A record whose home id or provider name this home's id does not give.
 pub(super) struct Mismatch {
     /// The record file.
     pub(super) path: PathBuf,
-    /// The name the record holds.
+    /// What is compared: `home id` or `provider name`.
+    pub(super) what: &'static str,
+    /// What the record holds.
     pub(super) recorded: String,
-    /// The name this home's id gives the same machine or Sandbox.
+    /// What this home's id gives in its place.
     pub(super) expected: String,
 }
 
@@ -25,12 +30,21 @@ pub(super) struct Mismatch {
 /// beyond what the scan holds.
 pub(super) fn mismatch(home: &Path, home_id: &str, scanned: &Scanned) -> Option<Mismatch> {
     for machine in &scanned.machines {
+        if let Some(recorded) = machine.text(HOME_ID).filter(|id| *id != home_id) {
+            return Some(Mismatch {
+                path: paths::machine_record(home, machine.name()),
+                what: "home id",
+                recorded: recorded.to_owned(),
+                expected: home_id.to_owned(),
+            });
+        }
         let Some(recorded) = machine.text("vm_name") else {
             continue;
         };
         if !matches_provider_name(home_id, recorded) {
             return Some(Mismatch {
                 path: paths::machine_record(home, machine.name()),
+                what: "provider name",
                 recorded: recorded.to_owned(),
                 expected: layerfs_machine::record::machine::vm_name(home_id, machine.name()),
             });
@@ -52,6 +66,7 @@ pub(super) fn mismatch(home: &Path, home_id: &str, scanned: &Scanned) -> Option<
         if !matches_provider_name(home_id, &recorded) {
             return Some(Mismatch {
                 path: paths::sandbox_record(home, sandbox.name()),
+                what: "provider name",
                 recorded,
                 expected: format!("{}{}", provider_prefix(home_id), sandbox.name()),
             });

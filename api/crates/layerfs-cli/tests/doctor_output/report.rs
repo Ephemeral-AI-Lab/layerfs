@@ -86,21 +86,26 @@ fn home_doctor_text_names_each_finding_and_its_fix() {
 }
 
 #[test]
-fn doctor_fail_on_error_gates_errors_and_unchecks() {
+fn doctor_fail_on_error_gates_error_findings() {
     let home = home_path("fail-on");
-    // an absent home has no disk of its own to measure: `home.capacity` is
-    // not checked, which `--fail-on error` gates and `never` (the default)
-    // does not
-    for (words, want) in [
-        (&["home", "doctor", "--text"][..], 0),
-        (&["home", "doctor", "--text", "--fail-on", "never"], 0),
-        (&["home", "doctor", "--text", "--fail-on", "error"], 1),
-        (&["home", "doctor", "--json", "--fail-on", "error"], 1),
+    // the gate follows the report's error findings, whatever else it holds
+    for words in [
+        &["home", "doctor", "--json"][..],
+        &["home", "doctor", "--json", "--fail-on", "never"],
+        &["home", "doctor", "--json", "--fail-on", "error"],
     ] {
         let out = layerfs(&home, words);
-        assert_eq!(out.status.code(), Some(want), "{words:?}: {out:?}");
+        let report =
+            layerfs_api::json::parse(String::from_utf8(out.stdout.clone()).unwrap().trim())
+                .unwrap();
+        let gated = words.contains(&"error") && layerfs_cli::output::doctor_failed(&report);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(gated)),
+            "{words:?}: {out:?}"
+        );
     }
-    // an error finding is reported on stdout and gates the same way
+    // an error finding is reported on stdout and gates
     home::open(&home).unwrap();
     let bad = paths::store_record(&home, "bad");
     private_dir(bad.parent().unwrap()).unwrap();
@@ -146,8 +151,8 @@ fn doctor_fail_on_error_gates_errors_and_unchecks() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `--fail-on error` reads the report's two lists: an error finding or a
-/// check that could not be made fails it; a warning or a notice does not.
+/// `--fail-on error` reads the report's findings: an error finding fails
+/// it; a warning, a notice and a check that could not be made do not.
 #[test]
 fn fail_on_error_ignores_warnings_and_notices() {
     let report = |findings: Vec<SdkValue>, not_checked: Vec<SdkValue>| {
@@ -170,7 +175,7 @@ fn fail_on_error_ignores_warnings_and_notices() {
         vec![]
     )));
     let open = SdkValue::map([("reason", SdkValue::text("timeout"))]);
-    assert!(layerfs_cli::output::doctor_failed(&report(
+    assert!(!layerfs_cli::output::doctor_failed(&report(
         vec![],
         vec![open]
     )));

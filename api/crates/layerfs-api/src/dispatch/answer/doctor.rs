@@ -6,8 +6,8 @@
 //! `not_checked` entry name their thing by its own word. A doctor exits 0
 //! once its report is made; only a thing it cannot find is a refusal. The
 //! shell's `--fail-on error` is the one exception: a report with an error
-//! finding or a `not_checked` entry then exits 1, while a warning or a
-//! notice still exits 0.
+//! finding then exits 1, while a warning, a notice or a `not_checked` entry
+//! still exits 0.
 use crate::dispatch::{Context, Form, Part, THING};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_inspect::{Kind, Options, Thing};

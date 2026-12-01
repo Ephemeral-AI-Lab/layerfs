@@ -34,6 +34,12 @@ fn plain(name: &str) -> String {
         .collect()
 }
 
+/// The field a machine record keeps its home's whole id in, written when
+/// the record is made: a home that lost its `layerfs.json` is adopted with
+/// exactly this id, and the doctor's `home.layout` compares it whole
+/// (layerfs-project#752, c4, c6). A record an earlier build made has none.
+pub const HOME_ID: &str = "home_id";
+
 /// The provider's name for a new machine's VM or worker container:
 /// `layerfs-<home id16>-<machine>`, so two homes on one host never share
 /// one (O33; `layerfs-` since layerfs-project#180, 16 hex since
@@ -133,10 +139,11 @@ impl MachineRecord {
     }
 
     /// A built-in machine's first record, in the home with id `home_id`:
-    /// its name, platform (a built-in machine's has its name) and now, and
-    /// where a provider holds it (`docker`'s worker container) its provider
-    /// name (`vm_name`), recorded like every created machine's
-    /// (layerfs-project#180). `native`'s platform has no provider.
+    /// its name, platform (a built-in machine's has its name), the whole
+    /// home id ([`HOME_ID`]) and now, and where a provider holds it
+    /// (`docker`'s worker container) its provider name (`vm_name`),
+    /// recorded like every created machine's (layerfs-project#180).
+    /// `native`'s platform has no provider.
     pub fn built_in(name: &str, home_id: &str) -> Self {
         let platform = layerfs_home::names::built_in_platform(name).unwrap_or(name);
         let record = Self::from_record(
@@ -144,6 +151,7 @@ impl MachineRecord {
             SdkValue::map([
                 ("name", SdkValue::text(name)),
                 ("platform", SdkValue::text(platform)),
+                (HOME_ID, SdkValue::text(home_id)),
                 ("created", SdkValue::Int(disk::now_ms())),
             ]),
         );

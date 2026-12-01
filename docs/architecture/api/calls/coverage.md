@@ -42,7 +42,7 @@ check and proves a missing, renamed or extra call is reported.
 
 <!-- BEGIN GENERATED: api/scripts/coverage-doc.mjs -->
 
-86 calls in 10 families, counted from the Node table. Calls present: Node 86, Python 86, Python `aio` 86, CLI 86, MCP 86 (17 in `work`, 69 admin only).
+85 calls in 10 families, counted from the Node table. Calls present: Node 85, Python 85, Python `aio` 85, CLI 85, MCP 85 (17 in `work`, 68 admin only).
 
 Argument names that are Python keywords: from.
 
@@ -63,7 +63,6 @@ Front-end problems: none.
 | `project.doctor` | project | full, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `project.export` | project, destination | branch, at, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | yes | yes | admin |
-| `project.prune` | project | - | yes | yes | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | yes | yes | admin |
 | `branch.list` | project | prefix, exclude_prefix, limit, cursor | yes | yes | yes | yes | admin |
 | `branch.get` | project, branch | - | yes | yes | yes | yes | admin |

@@ -165,14 +165,14 @@ fn store(home: &Path, name: &str, scanned: &mut Scanned, findings: &mut Findings
         } else if !path.exists() {
             // a real folder with no record is not a project: the leftover
             // of an Init that never reached the Store, or of a delete
-            // from another home; `project prune` removes exactly this
+            // from another home; `project delete` removes it
             findings.error(
                 entity,
                 format!(
-                    "project {full} has no record in {}, so no call reads it: remove the entry with `layerfs project prune {full}`, or repair it by hand",
+                    "project {full} has no record in {}, so no call reads it: remove the entry with `layerfs project delete {full}`, or repair it by hand",
                     paths::project_dir(home, name, &project).display()
                 ),
-                format!("layerfs project prune {}", shell_word(&full)),
+                format!("layerfs project delete {}", shell_word(&full)),
             );
         }
     }

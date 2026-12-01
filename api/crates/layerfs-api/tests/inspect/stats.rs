@@ -86,8 +86,10 @@ fn machine_record(home: &Path, machine: &str, platform: &str, worker: Option<(So
         ("platform", t(platform)),
         ("daemon", t(&daemon)),
     ];
-    // every 2.0 record of a machine with a provider names its VM
-    let vm_name = format!("layerfs-test-{machine}");
+    // every 2.0 record of a machine with a provider names its VM, by the
+    // name this home's id gives it (a name of another home is refused)
+    let id = layerfs_home::disk::opened(home).unwrap().id;
+    let vm_name = layerfs_machine::record::machine::vm_name(&id, machine);
     if platform != "host" {
         fields.push(("vm_name", t(&vm_name)));
     }

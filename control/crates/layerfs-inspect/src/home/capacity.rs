@@ -11,10 +11,9 @@ const ID: &str = "home.capacity";
 
 pub(super) fn check(home: &Path, budget: &Budget, checks: &mut Checks) {
     // a home that is not there has no disk of its own: its nearest
-    // ancestor's disk says nothing about where the home would live, so no
-    // ancestor is measured
+    // ancestor's disk says nothing about where the home would live, and a
+    // check that does not apply is left out, as the layout and records are
     if !home.exists() {
-        checks.unknown(ID, "the home folder does not exist; no disk was measured");
         return;
     }
     let path = home;

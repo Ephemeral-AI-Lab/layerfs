@@ -866,7 +866,7 @@ fn workspace_nodes_come_from_the_daemon_s_list_and_the_folder_s_records() {
 #[test]
 fn unreadable_workspace_records_are_not_checked_not_none() {
     let home = home();
-    sandbox(&home, "native", local_record());
+    sandbox(&home, layerfs_home::names::HOST_MACHINE, local_record());
     // the daemon lists its Workspaces; the home's folder of records cannot
     // be read, so the recorded set is unknown, not empty
     let (_, server) = daemon(&home, Mode::Mixed);

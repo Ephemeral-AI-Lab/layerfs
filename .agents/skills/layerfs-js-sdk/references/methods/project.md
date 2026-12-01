@@ -17,7 +17,6 @@ project.get(project)
 project.stats(project, { branch, at })
 project.export(project, destination, { branch, at, on_progress })
 project.delete(project)
-project.prune(project)
 project.hide_path(project, path)
 project.doctor(project, { full, on_progress })
 ```
@@ -140,24 +139,12 @@ $ layerfs project export shop/api /tmp/demo/export --branch agent --progress   #
 Retires one project in its Store and removes its home entry; its history
 stays until a later `store.compact`. Short: `{"ok":true}`, or
 `{"home_entry_kept":true}` when the entry could not be removed (run it
-again). Refused `Busy` while a Sandbox of the project is recorded or another
+again). A real folder under `store/<store>/project/` with no record (the
+leftover of an Init that stopped part-way or a delete from another home) is
+not a project: `delete` removes just that folder, under the home lock, and
+its long `outcome` is `entry_removed`; `project init` of such a name and the
+home doctor point at this line. Refused `Busy` while a Sandbox of the project is recorded or another
 call's `op` holds it.
-
-## `project.prune`
-
-Removes a real folder under `store/<store>/project/` that has no
-`record.json`: the leftover of an Init that never reached the Store, or of a
-delete from another home. It reads the home only, takes its lock and opens
-no Store. A Store the home does not record is `NotFound`; an entry on
-record (valid, broken or unreadable) is `Exists` with
-`fix: layerfs project delete <project>`; a symlink is `InvalidInput`. An
-entry that exists only because a project is on record is `delete`'s, never
-`prune`'s. `project init` of such a name answers `NameTaken` with the prune
-line. Short: `{ ok: true }`; long: `ok, outcome ("pruned"), project, store`.
-
-```js
-await layerfs.project.prune("shop/orphan");
-```
 
 ## `project.hide_path`
 

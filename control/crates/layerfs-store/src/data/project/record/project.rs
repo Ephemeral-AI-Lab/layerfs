@@ -82,8 +82,8 @@ impl ProjectRecord {
     }
 
     /// The delete that clears a record this build cannot use: the project is
-    /// on record, so its entry (not a bare folder) is what `project prune`
-    /// refuses to touch.
+    /// on record, so the delete retires it in its Store as well as removing
+    /// its entry.
     fn delete_fix(&self) -> String {
         format!(
             "layerfs project delete {store}/{name}",
@@ -101,7 +101,7 @@ impl ProjectRecord {
             return false;
         };
         matches!(kind, StoreRef::Sqlite { .. })
-            && matches!(executor::plan(home, &kind), Ok(Executor::Local))
+            && matches!(executor::plan(home, kind), Ok(Executor::Local))
     }
 
     /// The record's `field` manifest, decoded; a missing field or one that
