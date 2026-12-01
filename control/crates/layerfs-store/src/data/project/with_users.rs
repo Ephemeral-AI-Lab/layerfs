@@ -1,22 +1,18 @@
 //! The `project` calls that need this layer's reads of other entities:
 //! `project.delete`, which retires a project in its Store and removes the
 //! caller's home entry (spec §4), with the project-scope `Busy` checks of
-//! the Sandboxes that use it; `project.prune`, which removes only a home
-//! entry with no record; and the project reads, which take this layer's
-//! machine state (`project.get`, `project.list`). The other `project`
-//! calls are `layerfs-store`'s own.
-use crate::admin::record::store::StoreRecord;
+//! the Sandboxes that use it; and the project reads, which take this
+//! layer's machine state (`project.get`, `project.list`). The other
+//! `project` calls are `layerfs-store`'s own.
 use crate::data::project::record::intent::{self, DELETE, INIT};
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::status::get;
 use crate::data::project::status::list::{self, ProjectList};
 use crate::StoreUsers;
-use layerfs_home::disk::paths;
-use layerfs_home::lock::home as lock;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
+use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -42,7 +38,8 @@ pub fn list(home: &Path, request: &ProjectList, users: &dyn StoreUsers) -> Outco
 /// run again). An Init that stopped part-way and never reached the Store
 /// is cleared by removing its entry, and so is any entry whose project the
 /// Store's own list does not hold (deleted from another home; the fix
-/// `project doctor` names). An Init through a machine's worker whose
+/// `project doctor` names), and a real folder with no record at all
+/// ([`intent::remove_unrecorded_entry`], `outcome: entry_removed`). An Init through a machine's worker whose
 /// outcome is not known, recorded with no stack id, is resolved by that
 /// Store's list, read once: retired there when it is listed. Settling such
 /// an Init also removes the folder copy it sent ([`discard_copy`], spec
@@ -67,10 +64,14 @@ pub fn delete(
                 // a list that cannot be read leaves the Store's answer and
                 // the entry as they are
                 let clear = left_init || unlisted(home, store, name).unwrap_or(false);
+                let now = layerfs_home::disk::now_ms();
                 match clear {
-                    true => intent::remove_entry(home, store, name)
-                        .map(|()| removed(layerfs_home::disk::now_ms(), true)),
-                    false => Err(refusal),
+                    true => intent::remove_entry(home, store, name).map(|()| removed(now, true)),
+                    // a folder with no record is no project: only its entry goes
+                    false => match intent::remove_unrecorded_entry(home, store, name)? {
+                        true => Ok(entry_removed(now)),
+                        false => Err(refusal),
+                    },
                 }
             }
             Ok(value) => {
@@ -90,72 +91,6 @@ pub fn delete(
         discard_copy(home, (store, name), init.args());
     }
     outcome
-}
-
-/// `project.prune(project)`: removes the home's entry of a project the home
-/// has no record of, under the home's lock. It opens no Store and reads no
-/// project data: a Store not on record is `NotFound`; an entry that is on
-/// record (valid, broken or unreadable) is `Exists` with the delete's fix;
-/// a symlink or a file is refused; only a real folder with no record is
-/// removed. A whole Store folder with no record is not its business (`home
-/// doctor` names that one). Answers `{ ok, outcome: "pruned", project,
-/// store }`.
-pub fn prune(home: &Path, project: &ProjectRef) -> Outcome {
-    let (store, name) = (project.store.as_str(), project.project.as_str());
-    let handle = project.to_string();
-    let _lock = lock::take(home)?;
-    if StoreRecord::read(home, store)?.is_none() {
-        return Err(refused(
-            "NotFound",
-            format!("no Store named {store}; `layerfs store list` names the Stores"),
-        ));
-    }
-    let entry = paths::project_dir(home, store, name);
-    let meta = match std::fs::symlink_metadata(&entry) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refused(
-                "NotFound",
-                format!("no entry for project {handle}"),
-            ));
-        }
-        Err(error) => return Err(failed(error)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(refused(
-            "InvalidInput",
-            format!(
-                "{} is a symbolic link, not a project folder; remove the link by hand",
-                entry.display()
-            ),
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(refused(
-            "InvalidInput",
-            format!("{} is not a project folder", entry.display()),
-        ));
-    }
-    match ProjectRecord::read(home, store, name) {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            return Err(with_fix(
-                refused("Exists", format!("project {handle} is on record")),
-                format!("layerfs project delete {}", shell_word(&handle)),
-            ));
-        }
-        // a record that cannot be read is still on record: `prune` leaves
-        // the entry alone, and the record's own doctor names it
-        Err(refusal) => return Err(refusal),
-    }
-    std::fs::remove_dir_all(&entry).map_err(failed)?;
-    layerfs_home::record::generation::moved_above(&entry);
-    Ok(SdkValue::map([
-        ("ok", SdkValue::Bool(true)),
-        ("outcome", SdkValue::text("pruned")),
-        ("project", SdkValue::text(&handle)),
-        ("store", SdkValue::text(store)),
-    ]))
 }
 
 /// Removes the folder copy an Init whose owner is gone sent to a machine
@@ -214,12 +149,23 @@ fn unlisted(home: &Path, store: &str, name: &str) -> Result<bool, SdkRefusal> {
     Ok(crate::data::project::status::live::find(&project, name, &projects).is_none())
 }
 
+/// The delete's answer for an entry with no record: nothing was in a
+/// Store to retire, so `outcome` says only the entry went.
+fn entry_removed(deleted_ms: i64) -> SdkValue {
+    answer(deleted_ms, true, "entry_removed")
+}
+
 /// The delete's answer.
 fn removed(deleted_ms: i64, home_entry_removed: bool) -> SdkValue {
+    answer(deleted_ms, home_entry_removed, "deleted")
+}
+
+/// `{ ok, home_entry_kept, outcome, deleted_at }`.
+fn answer(deleted_ms: i64, home_entry_removed: bool, outcome: &str) -> SdkValue {
     SdkValue::map([
         ("ok", SdkValue::Bool(true)),
         ("home_entry_kept", SdkValue::Bool(!home_entry_removed)),
-        ("outcome", SdkValue::text("deleted")),
+        ("outcome", SdkValue::text(outcome)),
         (
             "deleted_at",
             SdkValue::Text(layerfs_home::reply::time::iso(deleted_ms)),

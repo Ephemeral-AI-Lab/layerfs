@@ -160,6 +160,25 @@ pub fn remove_entry(home: &Path, store: &str, name: &str) -> Result<()> {
     }
 }
 
+/// Removes project `name` of Store `store`'s home entry when it is a real
+/// folder with no record: the leftover of an Init that stopped between its
+/// folder and its record, of a record removed by hand, or of a delete made
+/// from another home. Decided under the home's lock, so an Init's claim
+/// (folder and record together, under the same lock) is never taken for
+/// one. Answers whether it removed the entry; a symlink, a file, a missing
+/// entry and an entry on record (readable or not) are left alone.
+pub fn remove_unrecorded_entry(home: &Path, store: &str, name: &str) -> Result<bool> {
+    let _lock = home::take(home)?;
+    let entry = paths::project_dir(home, store, name);
+    let folder = std::fs::symlink_metadata(&entry)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+    if !folder || !matches!(ProjectRecord::read(home, store, name), Ok(None)) {
+        return Ok(false);
+    }
+    remove_entry(home, store, name)?;
+    Ok(true)
+}
+
 /// Settles an Init's claim by its outcome. Success keeps what the Init
 /// wrote. A refusal before the Init reached the Store (its `op` still at
 /// `check` or `send`) is certain whatever its code, and removes the

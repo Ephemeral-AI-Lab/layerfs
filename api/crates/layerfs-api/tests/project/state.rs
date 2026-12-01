@@ -558,9 +558,11 @@ mod with_a_store {
     fn a_project_whose_manifests_are_gone_is_broken_and_create_names_its_delete() {
         let (home, folder, _) = shop_with_api("manifests");
         // what an intermediate build left: the entry, but no manifest pair
-        let record = layerfs_store::data::project::record::project::ProjectRecord::read(&home, "shop", "api")
-            .unwrap()
-            .expect("a record");
+        let record = layerfs_store::data::project::record::project::ProjectRecord::read(
+            &home, "shop", "api",
+        )
+        .unwrap()
+        .expect("a record");
         record
             .without("manifest")
             .without("installed")

@@ -463,7 +463,7 @@ fn project_init_name_collision_reports_holder_and_source() {
     assert_eq!(holder.get_text("name"), Some("api"));
     assert_eq!(holder.get_text("state"), Some("live"));
     assert_eq!(home_taken.detail.get_text("source"), Some("home"));
-    // the entry is on record: no prune hint
+    // the entry is on record: no leftover hint
     assert_eq!(home_taken.detail.get_text("fix"), None, "{home_taken:?}");
 
     // A home that no longer records the project meets the Store's own holder.
@@ -488,10 +488,10 @@ fn project_init_name_collision_reports_holder_and_source() {
 }
 
 /// A folder with no record is not a project: `project init` refuses the name
-/// with the `project prune` line that removes the leftover. A record that
-/// cannot be read is still on record, so it gets no prune line.
+/// with the `project delete` line that removes the leftover. A record that
+/// cannot be read is still on record, so it gets no line.
 #[test]
-fn project_init_names_project_prune_for_a_leftover_with_no_record() {
+fn project_init_names_project_delete_for_a_leftover_with_no_record() {
     let home = private_home("orphan-init");
     let folder = tempdir("orphan-init-folder");
     std::fs::write(folder.join("README"), b"left\n").unwrap();
@@ -511,12 +511,12 @@ fn project_init_names_project_prune_for_a_leftover_with_no_record() {
     assert_eq!(refusal.code, "Exists", "{}", refusal.message);
     assert_eq!(
         refusal.detail.get_text("fix"),
-        Some("layerfs project prune shop/leftover"),
+        Some("layerfs project delete shop/leftover"),
         "{refusal:?}"
     );
     assert!(leftover.exists(), "init removed the leftover");
 
-    // a record that cannot be read is on record: no prune line
+    // a record that cannot be read is on record: no line
     let broken = paths::project_dir(&home, "shop", "broken");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join("record.json"), "{not json").unwrap();
@@ -812,7 +812,8 @@ fn move_and_sandbox_repair_an_existing_incomplete_project_record() {
         )
         .err()
         .map(|r| r.code),
-        Some("NoSuchProject".to_owned())
+        // an incomplete record is `Failed` with the delete fix (c7)
+        Some("Failed".to_owned())
     );
     let doc_before = ok(
         &home,
@@ -862,7 +863,8 @@ fn move_and_sandbox_repair_an_existing_incomplete_project_record() {
         )
         .err()
         .map(|r| r.code),
-        Some("NoSuchProject".to_owned())
+        // an incomplete record is `Failed` with the delete fix (c7)
+        Some("Failed".to_owned())
     );
     ok(
         &home,

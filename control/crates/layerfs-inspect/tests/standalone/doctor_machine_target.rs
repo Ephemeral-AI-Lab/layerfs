@@ -645,7 +645,7 @@ fn worker(home: &Path, mode: &'static str) -> std::thread::JoinHandle<()> {
                 _ => 1234,
             };
             let answer = match mode {
-                "answer" | "network" | "version" => Some(SdkValue::map([(
+                "answer" | "roomy" | "network" | "version" => Some(SdkValue::map([(
                     "value",
                     SdkValue::map([
                         ("kind", SdkValue::text("worker")),

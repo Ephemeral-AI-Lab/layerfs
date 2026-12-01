@@ -221,6 +221,9 @@ pub fn create(
             SdkValue::Int(request.disk.unwrap_or(record::DEFAULT_DISK)),
         ),
         ("vm_name", SdkValue::text(record::vm_name(&id, name))),
+        // the whole home id, so a home that lost its `layerfs.json` is
+        // adopted with its own id, never a prefix and a guess (c6)
+        (crate::record::machine::HOME_ID, SdkValue::text(&id)),
         ("created", SdkValue::Int(disk::now_ms())),
         (
             "lasting",

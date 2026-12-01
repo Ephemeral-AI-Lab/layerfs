@@ -86,7 +86,7 @@ pub fn usage(call: &Call) -> String {
         line.push_str(&format!(" [--with {}]", sections.join(",")));
     }
     // the doctor's own switch, not a call option
-    if call.call == "doctor" {
+    if crate::parse::is_doctor(call) {
         line.push_str(" [--fail-on never|error]");
     }
     line
@@ -173,9 +173,7 @@ fn top() -> String {
         bold("Options on every call"),
         indented(OPTIONS)
     ));
-    text.push_str(
-        "Doctors: --fail-on never|error exits 1 when a report has an error or a check it could not make\n",
-    );
+    text.push_str("Doctors: --fail-on never|error exits 1 when a report has an error finding\n");
     text.push_str(
         "Exit 0 done · 1 a doctor --fail-on error found a problem · 2 wrong command line · \
          125 refused, with the reason on stderr\n",
@@ -251,12 +249,10 @@ pub fn call_help(call: &Call) -> String {
         let from = "read the content from this file instead of stdin".to_owned();
         options.push(("--from <file>".to_owned(), from));
     }
-    if call.call == "doctor" {
+    if crate::parse::is_doctor(call) {
         options.push((
             "--fail-on <when>".to_owned(),
-            "exit 1 when the report has an error finding or a check it could not make: \
-             never (the default) or error"
-                .to_owned(),
+            "exit 1 when the report has an error finding: never (the default) or error".to_owned(),
         ));
     }
     if !options.is_empty() {

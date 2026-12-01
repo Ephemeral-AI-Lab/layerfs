@@ -464,7 +464,8 @@ fn home_init_adopt_writes_the_marker_and_answers_its_id() {
     let id = answer.get_text("id").expect("an id");
     assert_eq!(id.len(), 32);
     assert!(id.starts_with("0123456789abcdef"), "{id}");
-    assert_eq!(answer.get_text("id_source"), Some("records"));
+    // these records keep no whole `home_id`: their prefix and a random tail
+    assert_eq!(answer.get_text("id_source"), Some("prefix"));
     assert!(
         matches!(answer.get("warnings"), Some(SdkValue::List(items)) if !items.is_empty()),
         "{answer:?}"

@@ -9,7 +9,7 @@ one file per call under its family in
 help, and the Node and Python functions are all built from that table, so
 the three front ends take the same arguments.
 
-There are 86 calls in ten families: `home` 6, `project` 9, `branch` 6,
+There are 85 calls in ten families: `home` 6, `project` 8, `branch` 6,
 `commit` 3, `file` 14, `sandbox` 7, `workspace` 8, `machine` 14, `store` 13
 and `backup` 6. `layerfs help` lists them, `layerfs help <family> [<call>]`
 prints one family or one call, and `layerfs help --json` prints the whole
@@ -332,7 +332,7 @@ $ layerfs home clear-log --detail
 (Four lines: the three above and the refused `file read` shown under
 [errors](#errors-and-exit-codes), all from the same run.)
 
-### `project` (9)
+### `project` (8)
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
@@ -408,7 +408,9 @@ An export is a read and records no `op`.
   another call's `op` holds the project. Short: `{"ok":true}`, or
   `{"home_entry_kept":true}` when the home's entry could not be removed
   (the project is retired; run `delete` again to remove the entry); long:
-  `ok, home_entry_kept, outcome ("deleted"), deleted_at`. Running it again
+  `ok, home_entry_kept, outcome ("deleted"), deleted_at`; a folder with no
+  record, which the Store does not hold, is removed alone with
+  `outcome: "entry_removed"`. Running it again
   clears a `broken` `unresolved` project, including the entry of an Init
   that never reached the Store.
 - **`prune`** removes only a real folder under
@@ -2117,8 +2119,8 @@ every check was made and nothing was found; otherwise `findings` and
   not checked`, or `ok` alone), then each finding, its `from` and its `fix`,
   then each `not_checked` entry.
 - Exit 0 once the report is made, whatever it finds; `--fail-on error`
-  exits 1 when a finding is an error or a `not_checked` entry is present
-  (a warning or a notice still exits 0), and `--fail-on never` is the
+  exits 1 when a finding is an error (a warning, a notice or a
+  `not_checked` entry still exits 0), and `--fail-on never` is the
   default. 125 with `NotFound`
   when the thing is not in the home (a machine that only a Store or Sandbox
   record names, with no record of its own, is not: that record's own
@@ -2164,7 +2166,7 @@ every check was made and nothing was found; otherwise `findings` and
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | the call succeeded; a doctor exits 0 once its report is made, whatever it found (with `--fail-on error` a report with an error finding or a check it could not make exits 1) |
+| 0 | the call succeeded; a doctor exits 0 once its report is made, whatever it found (with `--fail-on error` a report with an error finding exits 1) |
 | 2 | the command line is wrong (wrong number of positionals, unknown option, a required option missing, a `--with` section the call does not take, a value that is not a whole number or not `true`/`false`, bad JSON, an unreadable `--from` file); nothing was called |
 | 125 | LayerFS refused or failed the call; the refusal is on stderr, as JSON or readably, the form the result would take |
 
@@ -2265,7 +2267,7 @@ the request was sent and no answer settled it, and its message says so
 | `--with <a,b>` | `home get` (`platforms`, `tree`), `project list` (`stats`), `commit diff` (`patch`), `sandbox get` (`stats`), `machine list` and `machine get` (`live`), `machine images` (`docker`), `machine stats` (`space`), `store list` (`stats`, `format`), `store get` (`live`, `stats`, `format`) | adds the named sections to the answer; a name the call does not take is exit 2 |
 | `--progress` | `home doctor`, `project init`, `project export`, `project doctor`, `sandbox create`, `sandbox remove`, `sandbox doctor`, `workspace exec`, `machine load-image`, `machine start`, `machine stop`, `machine create`, `machine remove`, `machine doctor`, `store move`, `store compact`, `store upgrade`, `store doctor`, `backup create`, `backup restore` | progress as one JSON line per event on stderr, the event itself: `{"phase", "done", "total", …}` (a doctor adds `node`; `workspace exec` adds `exec` to its one `start` event). On a terminal it is one status line instead: `phase: <phase>  done/total`, in byte units (with a rate) for the byte phases `send`, `snapshot`, `hash`, `upload` and `download`, plain counts for every other phase; `LAYERFS_PROGRESS_JSON` set keeps the JSON lines on a terminal. `backup doctor` sends no progress |
 | `--stream` | `workspace exec` | passes the command's stdout and stderr through (output over 1 MiB too), prints no result and exits with the command's code |
-| `--fail-on never or error` | the six `doctor` calls | a report's exit code: `never` (the default) exits 0 whatever it found; `error` exits 1 when a finding is an error or a check could not be made. A warning or a notice stays 0, and a refusal stays 125 |
+| `--fail-on never or error` | the six `doctor` calls | a report's exit code: `never` (the default) exits 0 whatever it found; `error` exits 1 when a finding is an error. A warning, a notice or a check that could not be made stays 0, and a refusal stays 125 |
 | `--from <file>` | `file write`, `file apply` | reads the content or JSON from a file instead of stdin |
 | `--<option>-from <file>` | a text option (`--message-from`, `--old-string-from`, `--new-string-from`, `--cursor-from`, `--path-from` and the others `layerfs help --json` lists under `switches`) | reads the option's value from a file |
 | `-m <text>` | `branch merge`, the seven `file` writes, `workspace commit` | the commit message, the same as `--message`; help shows it as `[-m msg]` |

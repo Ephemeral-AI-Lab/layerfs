@@ -32,7 +32,7 @@ writes `calls.json`, `pairs.html` and `layerfs-call-surface.html` only when
 every rule passes. `python3 -I build.py "$PWD" --today <repo>` re-extracts
 `today-table.json` from a checkout.
 
-86 calls in 10 families: project 9, file 14, sandbox 7, workspace 8, branch 6,
+85 calls in 10 families: project 8, file 14, sandbox 7, workspace 8, branch 6,
 commit 3, home 6, machine 14, store 13, backup 6 (version 20 removed
-`home.leftovers` and `home.prune`; `workspace.changes` arrived on 2026-11-30; this
-branch adds `project.prune`; see DECISIONS.md).
+`home.leftovers` and `home.prune`; `workspace.changes` arrived on 2026-11-30;
+see DECISIONS.md).

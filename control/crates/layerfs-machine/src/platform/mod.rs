@@ -27,7 +27,6 @@ pub use super::setup::spec::{
     parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Forward, Lasting, NameLimit,
     Running, Spec, Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
 };
-pub use dispatch::{volumes, volumes_within};
 pub use super::setup::{
     cached_image, copy_in, copy_out, create, data_volume, forward, forward_close, load_image,
     loopback_hint, name_limit, provider_state, provider_within, reach, remove, shares_loopback,
@@ -41,6 +40,7 @@ pub use super::table::support::{
 };
 pub use crate::table::backend::Backend;
 pub use crate::table::removed as removed_platforms;
+pub use dispatch::{volumes, volumes_within};
 pub use docker::socket::{
     docker_automatic, docker_candidates, socket_state, DockerCandidate, DockerEnv, SocketState,
     DEFAULT_DOCKER_SOCKET, SOCKET_ANSWER,

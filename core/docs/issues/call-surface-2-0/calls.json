@@ -1263,47 +1263,6 @@
      "new_work": null
     },
     {
-     "call": "project.prune",
-     "badge": "new",
-     "today": [],
-     "help": "remove a project's home entry that has no record",
-     "cli": "layerfs project prune <project>",
-     "positionals": [
-      {
-       "name": "project",
-       "kind": "Project"
-      }
-     ],
-     "options": [],
-     "stdin": null,
-     "with": {},
-     "paging": null,
-     "progress": false,
-     "quiet": false,
-     "profile": "full",
-     "short": {
-      "always": [
-       "ok"
-      ],
-      "sometimes": []
-     },
-     "long": [
-      "ok",
-      "outcome",
-      "project",
-      "store"
-     ],
-     "item": null,
-     "examples": {
-      "short": [
-       "{\"ok\":true}"
-      ],
-      "long": "{\"ok\":true,\"outcome\":\"pruned\",\"project\":\"shop/orphan\",\"store\":\"shop\"}"
-     },
-     "dropped": [],
-     "new_work": "The call is new: no call removes a home entry that has no record today. <code>project prune</code> reads the home only, under its lock; it opens no Store, refuses a Store not on record, an entry on record (valid, broken or unreadable) and a symlink, and removes only a real folder with no record. <code>project init</code> on such a folder answers <code>NameTaken</code> with <code>project prune</code> as its fix, and the home doctor reports the folder as an error with the same fix."
-    },
-    {
      "call": "project.hide_path",
      "badge": "renamed",
      "today": [
@@ -5384,7 +5343,7 @@
       {
        "name": "adopt",
        "kind": "Bool",
-       "help": "write layerfs.json for a home whose data is there but whose marker is missing; take the id from its records and never move or rewrite the data"
+       "help": "write layerfs.json for a home whose records are there but whose marker is missing; take the whole id its machine records keep (or their provider names' prefix for older records) and never move or rewrite the data"
       }
      ],
      "stdin": null,
@@ -5419,9 +5378,9 @@
       "short": [
        "{\"home\":\"/Users/me/.layerfs/home\"}",
        "already a current home: {\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":true}",
-       "an adopted home: {\"home\":\"/Users/me/.layerfs/home\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"this build's records keep only an 8- or 16-hex prefix of the home id\"]}"
+       "an adopted home: {\"home\":\"/Users/me/.layerfs/home\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"/Users/me/.layerfs/home/trace: missing\"]}"
       ],
-      "long": "{\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":false,\"outcome\":\"adopted\",\"layout\":4,\"version\":\"2.0.0\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"this build's records keep only an 8- or 16-hex prefix of the home id\"]}"
+      "long": "{\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":false,\"outcome\":\"adopted\",\"layout\":4,\"version\":\"2.0.0\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"/Users/me/.layerfs/home/trace: missing\"]}"
      },
      "dropped": [],
      "new_work": "No new capability beyond `--adopt`. `outcome` is `created`, `unchanged` or `adopted`; `unchanged` is new as a key; `version` is the build's version; an adopted home also answers the `id` it wrote, `id_source` (`records` when the records' longest agreed prefix was kept, `fresh` when no record named the home) and read only `warnings`. A home whose data is there but `layerfs.json` is missing is refused without `--adopt`; with it the marker is written and the data is never moved, rewritten or initialized. No `created_at`: the home's own file (`layerfs.json`) records its layout and id and no time. An older home is refused, not converted (v20)."

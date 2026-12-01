@@ -3,8 +3,9 @@
 //! refused with the fix that moves it aside) and says which it did
 //! (`outcome`: `created`, `adopted` or `unchanged`). A home that lost its
 //! `layerfs.json` is not created again: `--adopt` writes the marker for the
-//! data already there, taking the id its records keep, and audits it read
-//! only (layerfs-project#752, c6).
+//! data already there, taking the whole id its machine records keep (or,
+//! for records an earlier build made, their provider names' prefix), and
+//! audits it read only (layerfs-project#752, c6).
 use super::get::{state, Found};
 use layerfs_home::disk::layout::{
     container, data_without_marker, foreign, worker_root, write, HomeFile, LAYOUT_VERSION,
@@ -14,7 +15,7 @@ use layerfs_home::disk::read_record;
 use layerfs_home::names::{matches_provider_name, provider_prefix_hex};
 use layerfs_home::record::token;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
-use layerfs_machine::record::machine::MachineRecord;
+use layerfs_machine::record::machine::{MachineRecord, HOME_ID};
 use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
 use layerfs_sandbox::record::SandboxRecord;
 use std::path::{Path, PathBuf};
@@ -37,8 +38,9 @@ pub fn init(home: &Path, adopt: bool) -> Outcome {
         ));
     }
     match state(home)? {
-        // a current home is left as it is, with or without `--adopt`
-        (Found::Current, layout) => unchanged(home, layout.unwrap_or(LAYOUT_VERSION)),
+        // a current home is opened as every call opens it, with or without
+        // `--adopt`: its data is left as it is
+        (Found::Current, _) => unchanged(home),
         // an empty home is created, `--adopt` or not
         (Found::Missing, _) => created(home),
         (Found::Foreign, _) => Err(foreign(home)),
@@ -51,13 +53,19 @@ pub fn init(home: &Path, adopt: bool) -> Outcome {
     }
 }
 
-/// The answer of `home.init` for a home that was there already.
-fn unchanged(home: &Path, layout: i64) -> Outcome {
+/// The answer of `home.init` for a home that was there already. It is
+/// opened as every call opens it (a compatible earlier layout is brought
+/// up to this one), and its built-in machines' records that are missing
+/// are written, as the first call of any kind writes them.
+fn unchanged(home: &Path) -> Outcome {
+    let file = layerfs_home::disk::open(home)?;
+    #[cfg(feature = "machine")]
+    layerfs_machine::ensure_built_ins(home, &file.id)?;
     Ok(SdkValue::map([
         ("home", SdkValue::text(home.display().to_string())),
         ("unchanged", SdkValue::Bool(true)),
         ("outcome", SdkValue::text("unchanged")),
-        ("layout", SdkValue::Int(layout)),
+        ("layout", SdkValue::Int(file.layout)),
         ("version", SdkValue::text(env!("CARGO_PKG_VERSION"))),
     ]))
 }
@@ -83,7 +91,7 @@ fn created(home: &Path) -> Outcome {
 fn adopted(home: &Path) -> Outcome {
     let _lock = layerfs_home::lock::home::take(home)?;
     match state(home)? {
-        (Found::Current, layout) => unchanged(home, layout.unwrap_or(LAYOUT_VERSION)),
+        (Found::Current, _) => unchanged(home),
         (Found::Missing, _) => created(home),
         (Found::Foreign, _) => Err(foreign(home)),
         (Found::Container, _) => Err(container(home)),
@@ -106,24 +114,142 @@ fn adopted(home: &Path) -> Outcome {
                 ("id_source", SdkValue::text(id_source)),
                 (
                     "warnings",
-                    SdkValue::List(warnings.into_iter().map(|w| SdkValue::text(w)).collect()),
+                    SdkValue::List(warnings.into_iter().map(SdkValue::text).collect()),
                 ),
             ]))
         }
     }
 }
 
-/// The id `--adopt` writes: the longest hex prefix the home's records agree
-/// on plus a random tail, so the machines and Sandboxes they name keep
-/// their provider names; a fresh random id only when no record names one.
-/// A record that cannot be read, or whose provider name is not one this
-/// build parses, and records that disagree are refused: this build cannot
-/// tell which home the data belongs to, so it writes nothing
+/// The id `--adopt` writes. A machine record made by this build keeps the
+/// whole home id ([`HOME_ID`]): every such record must name the same one,
+/// and every provider name must still match it; that id is written as it
+/// is (`id_source: records`). A home whose records an earlier build made
+/// keeps only provider-name prefixes: the longest prefix they agree on
+/// plus a random tail (`prefix`), so the machines and Sandboxes they name
+/// keep their provider names; a fresh random id only when no record names
+/// one (`fresh`). A record that cannot be read, a provider name this build
+/// does not parse, and records that disagree are refused: this build
+/// cannot tell which home the data belongs to, so it writes nothing
 /// (layerfs-project#752, c4, c6).
 fn adopted_id(home: &Path) -> Result<(String, &'static str, Vec<String>), SdkRefusal> {
-    let names = provider_names(home)?;
+    let recorded = recorded(home)?;
+    if let Some(id) = whole_id(home, &recorded)? {
+        return Ok((id, "records", Vec::new()));
+    }
+    let prefixes = prefixes_of(&recorded.names)?;
+    let Some(longest) = prefixes.iter().max_by_key(|hex| hex.len()) else {
+        let warning = "no machine or Sandbox record names this home, so its id is new; an older backup's `layerfs-exported-from` will not match it";
+        return Ok((fresh_id()?, "fresh", vec![warning.to_owned()]));
+    };
+    if let Some(other) = prefixes
+        .iter()
+        .find(|hex| !longest.starts_with(hex.as_str()))
+    {
+        return Err(conflicting(home, longest, other));
+    }
+    let mut id = longest.clone();
+    id.push_str(&random_hex()?[..32 - longest.len()]);
+    // c4's predicate: every recorded name must still name this id
+    for (_, name) in &recorded.names {
+        if !matches_provider_name(&id, name) {
+            let other = provider_prefix_hex(name).unwrap_or_default();
+            return Err(conflicting(home, longest, other));
+        }
+    }
+    let warning = "the records an earlier build made keep only an 8- or 16-hex prefix of the home id; the adopted id keeps that prefix and a random tail, so an older backup's full `layerfs-exported-from` will not match it";
+    Ok((id, "prefix", vec![warning.to_owned()]))
+}
+
+/// The whole home id this build's machine records keep, when one does:
+/// all of them must name the same 32-hex id, and every provider name must
+/// match it; otherwise the records disagree and nothing is written.
+fn whole_id(home: &Path, recorded: &Recorded) -> Result<Option<String>, SdkRefusal> {
+    let Some((path, id)) = recorded.ids.first() else {
+        return Ok(None);
+    };
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(refused(
+            "Failed",
+            format!(
+                "{} keeps home id {id:?}, not 32 hex digits; repair or remove that record by hand",
+                path.display()
+            ),
+        ));
+    }
+    if let Some((_, other)) = recorded.ids.iter().find(|(_, other)| other != id) {
+        return Err(conflicting(home, id, other));
+    }
+    if let Some((_, name)) = recorded
+        .names
+        .iter()
+        .find(|(_, name)| !matches_provider_name(id, name))
+    {
+        let other = provider_prefix_hex(name).unwrap_or_default();
+        return Err(conflicting(home, id, other));
+    }
+    Ok(Some(id.clone()))
+}
+
+/// What the home's records say of its id, each with the record's path.
+struct Recorded {
+    /// Each machine record's whole home id ([`HOME_ID`]), where it has one.
+    ids: Vec<(PathBuf, String)>,
+    /// Each machine record's `vm_name` and each Sandbox record's daemon
+    /// name: the fields the doctor's `home.layout` cross-check reads
+    /// (layerfs-project#752, c4). A record with no provider name (`native`,
+    /// a machine made before c2, a Sandbox that never started) names none.
+    names: Vec<(PathBuf, String)>,
+}
+
+/// Reads [`Recorded`] from every machine and Sandbox record; a record that
+/// cannot be read is refused.
+fn recorded(home: &Path) -> Result<Recorded, SdkRefusal> {
+    let mut recorded = Recorded {
+        ids: Vec::new(),
+        names: Vec::new(),
+    };
+    for name in paths::names(&home.join("machine")).map_err(failed)? {
+        let path = paths::machine_record(home, &name);
+        let Some(value) = read_record(&path)? else {
+            continue;
+        };
+        let record = MachineRecord::from_record(&name, value);
+        if let Some(id) = record.text(HOME_ID) {
+            recorded.ids.push((path.clone(), id.to_owned()));
+        }
+        if let Some(vm) = record.text("vm_name") {
+            recorded.names.push((path, vm.to_owned()));
+        }
+    }
+    for name in paths::names(&home.join("sandbox")).map_err(failed)? {
+        let Some(record) = SandboxRecord::read(home, &name)? else {
+            continue;
+        };
+        let daemon = match record.daemon() {
+            Some(daemon) => daemon.name().map(str::to_owned),
+            // an earlier record keeps the one daemon a Sandbox ran under `daemon`
+            None => record
+                .layout_3_daemon()
+                .as_ref()
+                .and_then(|daemon| daemon.name())
+                .map(str::to_owned),
+        };
+        if let Some(daemon) = daemon {
+            recorded
+                .names
+                .push((paths::sandbox_record(home, &name), daemon));
+        }
+    }
+    Ok(recorded)
+}
+
+/// The home id prefixes `names` keep, as the hex run each starts with (`16`
+/// digits since c2, `8` before), without duplicates; a name that is not a
+/// provider name this build parses is refused.
+fn prefixes_of(names: &[(PathBuf, String)]) -> Result<Vec<String>, SdkRefusal> {
     let mut prefixes: Vec<String> = Vec::new();
-    for (path, recorded) in &names {
+    for (path, recorded) in names {
         let Some(hex) = provider_prefix_hex(recorded) else {
             return Err(refused(
                 "Failed",
@@ -137,103 +263,13 @@ fn adopted_id(home: &Path) -> Result<(String, &'static str, Vec<String>), SdkRef
             prefixes.push(hex.to_owned());
         }
     }
-    let mut warnings = Vec::new();
-    let (id, id_source) = match prefixes.iter().max_by_key(|hex| hex.len()) {
-        None => {
-            warnings.push(
-                "no machine or Sandbox record names this home, so its id is new; an older backup's `layerfs-exported-from` will not match it".to_owned(),
-            );
-            (fresh_id()?, "fresh")
-        }
-        Some(longest) => {
-            if let Some(other) = prefixes
-                .iter()
-                .find(|hex| !longest.starts_with(hex.as_str()))
-            {
-                return Err(conflicting(home, longest, other));
-            }
-            let mut id = longest.clone();
-            id.push_str(&random_hex()?[..32 - longest.len()]);
-            // c4's predicate: every recorded name must still name this id
-            for (_, recorded) in &names {
-                if !matches_provider_name(&id, recorded) {
-                    return Err(conflicting(
-                        home,
-                        longest,
-                        provider_prefix_hex(recorded).unwrap_or_default(),
-                    ));
-                }
-            }
-            warnings.push(
-                "this build's records keep only an 8- or 16-hex prefix of the home id; the adopted id keeps that prefix and a random tail, so an older backup's full `layerfs-exported-from` will not match it; a record that stored the full home id would make a later adopt exact".to_owned(),
-            );
-            (id, "records")
-        }
-    };
-    Ok((id, id_source, warnings))
-}
-
-/// The provider names the home's records keep: each machine record's
-/// `vm_name` and each Sandbox record's daemon name, with the record's path.
-/// These are the fields the doctor's `home.layout` cross-check reads
-/// (layerfs-project#752, c4); a record with no provider name (`native`, a
-/// machine made before c2, a Sandbox that never started) names none.
-fn provider_names(home: &Path) -> Result<Vec<(PathBuf, String)>, SdkRefusal> {
-    let mut names = Vec::new();
-    for name in paths::names(&home.join("machine")).map_err(failed)? {
-        let path = paths::machine_record(home, &name);
-        let Some(value) = read_record(&path)? else {
-            continue;
-        };
-        let record = MachineRecord::from_record(&name, value);
-        if let Some(recorded) = record.text("vm_name") {
-            names.push((path, recorded.to_owned()));
-        }
-    }
-    for name in paths::names(&home.join("sandbox")).map_err(failed)? {
-        let Some(record) = SandboxRecord::read(home, &name)? else {
-            continue;
-        };
-        let recorded = match record.daemon() {
-            Some(daemon) => daemon.name().map(str::to_owned),
-            // an earlier record keeps the one daemon a Sandbox ran under `daemon`
-            None => record
-                .layout_3_daemon()
-                .as_ref()
-                .and_then(|daemon| daemon.name())
-                .map(str::to_owned),
-        };
-        let Some(recorded) = recorded else {
-            continue;
-        };
-        names.push((paths::sandbox_record(home, &name), recorded));
-    }
-    Ok(names)
-}
-
-/// The home id prefixes its provider names keep (layerfs-project#752, c4,
-/// c6): each machine record's `vm_name` and each Sandbox record's daemon
-/// `name`, as the hex run it starts with (`16` digits since c2, `8` before),
-/// without duplicates. `--adopt` uses them to reuse the longest agreed
-/// prefix; a record that cannot be read or whose name is not a provider name
-/// this build parses is refused.
-pub fn recorded_prefixes(home: &Path) -> Result<Vec<String>, SdkRefusal> {
-    let mut prefixes: Vec<String> = Vec::new();
-    for (path, recorded) in provider_names(home)? {
-        let Some(hex) = provider_prefix_hex(&recorded) else {
-            return Err(refused(
-                "Failed",
-                format!(
-                    "{} names provider {recorded:?}, not a `layerfs-<hex>-` or `lfs-<hex>-` name",
-                    path.display()
-                ),
-            ));
-        };
-        if !prefixes.iter().any(|known| known == hex) {
-            prefixes.push(hex.to_owned());
-        }
-    }
     Ok(prefixes)
+}
+
+/// The home id prefixes the home's provider names keep ([`prefixes_of`]
+/// over every machine and Sandbox record).
+pub fn recorded_prefixes(home: &Path) -> Result<Vec<String>, SdkRefusal> {
+    prefixes_of(&recorded(home)?.names)
 }
 
 /// The refusal of a home whose records disagree on its id: nothing is

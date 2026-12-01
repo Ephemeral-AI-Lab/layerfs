@@ -7,7 +7,8 @@
 //! machine needs it; a check that waits on an unreadable layout or record
 //! set is not made. Once the records scan gave a stable verdict,
 //! `home.layout` also cross-checks the id `layerfs.json` holds against the
-//! provider names the records keep (`super::host_identity`).
+//! whole home id and the provider names the records keep
+//! (`super::host_identity`).
 use super::super::doctor::budget::{Budget, Checks};
 use super::findings::Findings;
 use layerfs_home::disk::{detect, Layout};
@@ -163,8 +164,9 @@ fn identity(home: &Path, home_id: &str, records: &super::scan::Scanned, checks: 
     checks.fail(
         LAYOUT,
         format!(
-            "{} records the provider name {:?}, but this home's id gives {:?}: the record or layerfs.json comes from another home, so use the home it belongs to or remove the record by hand",
+            "{} records the {} {:?}, but this home's id gives {:?}: the record or layerfs.json comes from another home, so use the home it belongs to or remove the record by hand",
             conflict.path.display(),
+            conflict.what,
             conflict.recorded,
             conflict.expected
         ),

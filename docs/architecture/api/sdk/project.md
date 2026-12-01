@@ -333,6 +333,10 @@ entry. Running it again also clears a `broken` `unresolved` project,
 including the entry of an Init that never reached the Store
 ([`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs)).
 The long form is `ok, home_entry_kept, outcome ("deleted"), deleted_at`.
+A real folder under `store/<store>/project/` with no record, when the Store
+has no such project, is removed alone under the home lock: `outcome` is
+`"entry_removed"` (the leftover `project init`'s `NameTaken` and the home
+doctor point at).
 
 | Refusal | When | Source |
 | --- | --- | --- |

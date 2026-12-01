@@ -159,11 +159,17 @@ const DATA: [&str; 9] = [
     "generation",
 ];
 
+/// The entity folders whose records prove a home's data: a home's first call
+/// writes its built-in machines' records, so a home that lost its marker
+/// keeps at least one of them.
+const RECORDED: [&str; 3] = ["machine", "store", "sandbox"];
+
 /// What a folder with no `layerfs.json` holds, from one `read_dir` pass:
 /// [`Unmarked::Empty`] when every entry is one a new home may hold before
 /// its marker ([`own_name`]); [`Unmarked::Data`] when the entries are those
-/// or a [`DATA`] entry, at least one data entry is there, and every data
-/// entry is a folder (`generation` may be a file); [`Unmarked::Foreign`]
+/// or a [`DATA`] entry, every data entry is a folder (`generation` may be a
+/// file), and at least one entity record decodes ([`has_record`]): names
+/// alone such as `log/` or `backup/` prove nothing; [`Unmarked::Foreign`]
 /// otherwise. Any IO error is the caller's (a home listing the system
 /// refuses is [`unreadable`]).
 fn classify(home: &Path) -> std::io::Result<Unmarked> {
@@ -184,9 +190,23 @@ fn classify(home: &Path) -> std::io::Result<Unmarked> {
         }
         return Ok(Unmarked::Foreign);
     }
-    Ok(match data {
-        true => Unmarked::Data,
-        false => Unmarked::Empty,
+    Ok(match (data, data && has_record(home)) {
+        (_, true) => Unmarked::Data,
+        (true, false) => Unmarked::Foreign,
+        (false, _) => Unmarked::Empty,
+    })
+}
+
+/// Whether one `<kind>/<name>/record.json` of [`RECORDED`] decodes as a
+/// record. Read only; a read the system refuses proves nothing.
+fn has_record(home: &Path) -> bool {
+    RECORDED.iter().any(|kind| {
+        let Ok(entries) = std::fs::read_dir(home.join(kind)) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| matches!(read_record(&entry.path().join("record.json")), Ok(Some(_))))
     })
 }
 

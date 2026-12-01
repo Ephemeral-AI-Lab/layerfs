@@ -77,21 +77,24 @@ line, and the records it writes move the generation. Nothing is converted
 
 A home that lost its `layerfs.json` is not empty and not foreign: its own
 data (`store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`,
-`log/`, `incoming/`, `generation`) is there without a marker. Every call
+`log/`, `incoming/`, `generation`, with at least one machine, Store or
+Sandbox record that decodes) is there without a marker. Every call
 on it is refused `Unsupported` with the fix `layerfs home init --adopt`,
 writing nothing; with `--adopt` the call takes the home lock, detects the
 folder again, writes `layerfs.json` only and audits it read only. The id is
-the longest provider-name prefix the records agree on — a machine's
-`vm_name` or a Sandbox daemon's name, `layerfs-<16 hex>-` or the earlier
-eight-hex forms — plus a random tail (`id_source: "records"`); with no such
-record it is a fresh random id (`id_source: "fresh"`). Records that
+the whole home id the machine records keep (`home_id`, written by this
+build; `id_source: "records"`). Records an earlier build made keep only a
+provider-name prefix — a machine's `vm_name` or a Sandbox daemon's name,
+`layerfs-<16 hex>-` or the earlier eight-hex forms — so their id is the
+longest prefix they agree on plus a random tail (`"prefix"`); with no such
+record it is a fresh random id (`"fresh"`). Records that
 disagree or cannot be read are refused `Failed` and no marker is written
 (the home lock, `layerfs.lock`, may be).
 `warnings` reports a missing or unreadable part or `*/record.json`, a part
 not 0700, a temporary a killed init left, and an `incoming/init-*` copy. The
-data is never moved, rewritten or initialized. Records keep only a prefix
-of the home id, so an older backup's full `layerfs-exported-from` will not
-match an adopted id.
+data is never moved, rewritten or initialized. Only a `prefix` id differs
+from the home's old one, so only then will an older backup's
+`layerfs-exported-from` not match.
 
 Refused `InvalidInput` inside a machine's worker root this process serves;
 `Unsupported` for a folder that is not a LayerFS 2.0 home (a `layerfs.json`

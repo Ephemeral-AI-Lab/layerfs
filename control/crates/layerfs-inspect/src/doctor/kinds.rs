@@ -357,26 +357,7 @@ fn locate(home: &Path, thing: &Thing) -> Result<Located, SdkRefusal> {
             if !recorded.contains(&SdkValue::text(project)) {
                 return Err(missing());
             }
-            // the record's own operation first (a running Init is `busy`, a
-            // gone one `unresolved`), then its completeness (c7): an
-            // unreadable or unusable record is `broken` `failed`, never
-            // `ready` just because its name is listed
-            let state =
-                match ProjectRecord::read(home, store, project) {
-                    Err(_) => State::broken(Reason::Failed, None),
-                    Ok(None) => State::Ready,
-                    Ok(Some(record)) => project_state::held(store, project, &record)
-                        .unwrap_or_else(|| match StoreRecord::read(home, store) {
-                            Ok(Some(store_record)) => match record.ready(home, &store_record) {
-                                Ok(()) => State::Ready,
-                                Err(refusal) => State::broken(
-                                    Reason::Failed,
-                                    refusal.detail.get_text(layerfs_home::reply::outcome::FIX),
-                                ),
-                            },
-                            _ => State::Ready,
-                        }),
-                };
+            let state = project_located(home, store, project);
             Ok(Located {
                 state,
                 blocked: blocker(&state_of(node), "store", store),
@@ -404,5 +385,36 @@ fn locate(home: &Path, thing: &Thing) -> Result<Located, SdkRefusal> {
             }
         }
         Kind::Workspace => Err(missing()),
+    }
+}
+
+/// The state of project `store`/`project` the Store's node lists, as
+/// `project get` derives it: the record's own operation first (a running
+/// Init is `busy`, a gone one `unresolved`), then its completeness (c7).
+/// An entry with no record, an unreadable record or Store record, and an
+/// unusable record are `broken` `failed`, never `ready` just because the
+/// name is listed; an entry the delete clears carries its line.
+fn project_located(home: &Path, store: &str, project: &str) -> State {
+    let delete = format!(
+        "layerfs project delete {}",
+        layerfs_home::reply::outcome::shell_word(&format!("{store}/{project}"))
+    );
+    let record = match ProjectRecord::read(home, store, project) {
+        Ok(Some(record)) => record,
+        Ok(None) => return State::broken(Reason::Failed, Some(&delete)),
+        Err(_) => return State::broken(Reason::Failed, None),
+    };
+    if let Some(state) = project_state::held(store, project, &record) {
+        return state;
+    }
+    match StoreRecord::read(home, store) {
+        Ok(Some(store_record)) => match record.ready(home, &store_record) {
+            Ok(()) => State::Ready,
+            Err(refusal) => State::broken(
+                Reason::Failed,
+                refusal.detail.get_text(layerfs_home::reply::outcome::FIX),
+            ),
+        },
+        _ => State::broken(Reason::Failed, None),
     }
 }

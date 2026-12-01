@@ -1,5 +1,5 @@
 //! One command line, start to exit code.
-use crate::parse::{parse_cli, FailOn, Usage};
+use crate::parse::{is_doctor, parse_cli, FailOn, Usage};
 use crate::{help, output, view, worker};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
@@ -223,9 +223,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     let printed = match (exits, stream, text) {
         (true, true, _) => stdout_error.map_or_else(|| std::io::stdout().flush(), Err),
         (true, false, true) => view::exec(&value),
-        (false, _, true) if call.call == "doctor" => {
-            output::write_stdout(&output::doctor_text(&value))
-        }
+        (false, _, true) if is_doctor(call) => output::write_stdout(&output::doctor_text(&value)),
         (false, _, true) => view::show(call, words, &value),
         (_, _, false) => output::write_result(&value, false, call.form),
     };
@@ -236,5 +234,5 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
 
 /// Whether `--fail-on error` asks this doctor's report to exit 1.
 fn fails(value: &SdkValue, call: &layerfs_api::Call, fail_on: FailOn) -> bool {
-    call.call == "doctor" && fail_on == FailOn::Error && output::doctor_failed(value)
+    is_doctor(call) && fail_on == FailOn::Error && output::doctor_failed(value)
 }

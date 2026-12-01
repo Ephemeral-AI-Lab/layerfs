@@ -70,7 +70,7 @@ there at the second read. It dials no worker or daemon.
 | folder mode | `error` when others may list or change it or its group may use it (0701 is allowed, for a namespaces Sandbox, except on a Store's own folder; a symlink is reported as a link with `make it a real folder`, never `chmod`, which would change the target); fix `chmod g-rwx,o-rw <path>` | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `folder`, `link` |
 | Store folder mode | `error` when a Store's own folder has any group or other bit (`0701` is not allowed; fix `chmod 700 <path>`) or is a symlink (scanned under `store/`, reported without descending into `record.json` or `project/`, and without suggesting `chmod`) | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `store_folder`, `store_names` |
 | Store folder | `error` on each project in a Store folder with no Store record; fix: restore the record or delete the folder by hand | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `store` |
-| Project folder | `error` on each real project folder whose Store record exists but whose `record.json` does not; the fix is `layerfs project prune <store>/<project>`, which removes only such a folder. A symlink entry is skipped (the scan descends no link) and is never a prune fix | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `store` |
+| Project folder | `error` on each real project folder whose Store record exists but whose `record.json` does not; the fix is `layerfs project delete <store>/<project>`, which removes only that folder when the Store has no such project. A symlink entry is skipped (the scan descends no link) | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `store` |
 | Workspace folder | `warning` for `workspace/<id>/` with no `<id>.json` beside it (its Workspace was unmounted); fix `rm -r <folder>` | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `execs` |
 | command record | `warning` when its owner process is gone; fix `layerfs workspace cancel <sandbox>:<workspace> --exec <id>` (the message adds that the Workspace's unmount or the Sandbox's removal also ends it); `error` when a file under `exec/` does not read as one (no fix: repair or remove it by hand) | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `execs` |
 
@@ -131,8 +131,9 @@ The conversion and its blocker survey were removed (owner, 2026-11-19;
 A folder whose entries are a home's own data and which has no
 `layerfs.json` is not foreign and is not moved: it is `DataWithoutMarker`
 (`store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`,
-`incoming/`, `generation`, at least one and each data name a folder but
-`generation`; layerfs-project#752, c6). `home.layout` fails, "a LayerFS
+`incoming/`, `generation`, each data name a folder but `generation`, with at
+least one machine, Store or Sandbox record that decodes;
+layerfs-project#752, c6). `home.layout` fails, "a LayerFS
 home's data with no layerfs.json: this build writes nothing in it; adopt it
 and keep the data", with the fix `layerfs home init --adopt`, and
 `home.records` is not run. The adopt writes only the marker; the doctor

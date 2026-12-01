@@ -8,6 +8,7 @@ mod gc_calls;
 mod global_options;
 mod logs;
 mod progress;
+mod project_unrecorded;
 #[path = "../../../layerfs-api/tests/support/root.rs"]
 mod root;
 mod sandbox_images;

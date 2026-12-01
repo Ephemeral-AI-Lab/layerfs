@@ -28,7 +28,7 @@ pub struct Switches {
     pub scope: Option<SdkValue>,
     /// `--detail`: the long form, of the result and of a refusal.
     pub detail: bool,
-    /// `--fail-on` (`doctor` only): whether a report with something wrong
+    /// `--fail-on` (`doctor` only): whether a report with an error finding
     /// exits 1 (`error`) or 0 (`never`, the default).
     pub fail_on: FailOn,
 }
@@ -39,8 +39,14 @@ pub enum FailOn {
     /// A report is the answer, whatever it found: exit 0.
     #[default]
     Never,
-    /// Exit 1 when a finding is an error or a check could not be made.
+    /// Exit 1 when a finding is an error.
     Error,
+}
+
+/// Whether `call` is a doctor: the calls `--fail-on` belongs to, as their
+/// own switch rather than a call option. The one place the CLI decides it.
+pub fn is_doctor(call: &Call) -> bool {
+    call.call == "doctor"
 }
 
 impl FailOn {
@@ -168,7 +174,7 @@ fn parse_with(
             "--text" => switches.text = true,
             "--json" => switches.json = true,
             // `--fail-on` is the doctor's own switch, not a call option
-            "--fail-on" if call.call == "doctor" => {
+            "--fail-on" if is_doctor(call) => {
                 let word = take(&mut i)?;
                 switches.fail_on = FailOn::parse(&word).ok_or_else(|| {
                     usage(format!(

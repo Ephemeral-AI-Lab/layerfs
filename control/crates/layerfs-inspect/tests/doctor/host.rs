@@ -97,7 +97,8 @@ fn absent_home_stays_absent_and_reports_uninitialized() {
     assert_eq!(outcome(&report, "home.layout"), None, "{report:?}");
     assert_eq!(outcome(&report, "home.records"), None, "{report:?}");
     assert!(outcome(&report, "home.host_daemon").is_some());
-    assert!(outcome(&report, "home.capacity").is_some());
+    // nor a disk of its own to measure
+    assert_eq!(outcome(&report, "home.capacity"), None, "{report:?}");
     in_order(&report);
 }
 #[test]
@@ -251,7 +252,7 @@ fn stale_lease_and_dead_op_remain_while_live_op_is_not_stale() {
     std::fs::remove_dir_all(home).unwrap();
 }
 #[test]
-fn an_orphan_project_folder_is_an_error_with_the_prune_fix() {
+fn an_orphan_project_folder_is_an_error_with_the_delete_fix() {
     let home = home(4);
     write_entity(
         &paths::store_record(&home, "shop"),
@@ -266,7 +267,7 @@ fn an_orphan_project_folder_is_an_error_with_the_prune_fix() {
         "{report:?}"
     );
     assert!(
-        contains(&report, "layerfs project prune shop/orphan"),
+        contains(&report, "layerfs project delete shop/orphan"),
         "{report:?}"
     );
     // the doctor names the leftover; removing it is the call's effect
@@ -715,5 +716,25 @@ fn a_home_that_lost_its_marker_fails_the_layout_with_the_adopt_fix() {
     assert!(!fix.contains("mv "), "{fix}");
     assert_eq!(outcome(&report, "home.records"), None, "{report:?}");
     assert_eq!(before, tree(&home), "the doctor wrote in the data home");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_machine_record_keeping_another_home_s_id_fails_home_layout() {
+    let home = home(layerfs_home::disk::LAYOUT_VERSION);
+    let id = layerfs_home::disk::opened(&home).unwrap().id;
+    // the same provider-name prefix, another whole id: only the whole id
+    // tells the two homes apart
+    let other = format!("{}{}", &id[..16], "f".repeat(16));
+    assert_ne!(other, id);
+    let mut record = layerfs_machine::record::machine::MachineRecord::built_in("docker", &other);
+    record = record.with(
+        "vm_name",
+        SdkValue::text(layerfs_machine::record::machine::vm_name(&id, "docker")),
+    );
+    record.write(&home).unwrap();
+    let report = run(&home);
+    assert!(contains(&report, "records the home id"), "{report:?}");
+    assert!(contains(&report, &other), "{report:?}");
     std::fs::remove_dir_all(home).unwrap();
 }

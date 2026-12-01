@@ -246,22 +246,50 @@ fn a_workers_data_disk_is_a_worker_root_not_a_home() {
 
 #[test]
 fn one_half_of_a_worker_root_is_not_a_worker_root() {
-    // one half only: not a worker's root. A home's own data with no
-    // marker is adoptable (c6); the worker's output or an init copy alone
-    // is a home that lost its marker too, never a worker's root
+    // one half only: not a worker's root. With no entity record that
+    // decodes, a home's folder names prove nothing: the folder is foreign,
+    // never adoptable and never a worker's root
     for data in ["store/shop", "sandbox/live", "machine/native/run"] {
         let home = tempdir("worker-data-only");
         std::fs::create_dir_all(home.join(data)).unwrap();
-        assert_eq!(detect(&home).unwrap(), Layout::DataWithoutMarker, "{data}");
+        assert_eq!(detect(&home).unwrap(), Layout::Foreign, "{data}");
         std::fs::remove_dir_all(home).unwrap();
     }
     let home = tempdir("worker-log-only");
     std::fs::create_dir_all(home.join("log")).unwrap();
     std::fs::write(home.join("log/worker.log"), "worker started\n").unwrap();
-    assert_eq!(detect(&home).unwrap(), Layout::DataWithoutMarker);
+    assert_eq!(detect(&home).unwrap(), Layout::Foreign);
     std::fs::remove_dir_all(home).unwrap();
     let home = tempdir("worker-incoming-only");
     std::fs::create_dir_all(home.join("incoming/init-0123456789abcdef")).unwrap();
+    // folders only, none of a home's own names: a LayerFS root, as before c6
+    assert_eq!(detect(&home).unwrap(), Layout::Container);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_home_s_folder_names_alone_are_not_a_home_that_lost_its_marker() {
+    // a user's folder holding only common names such as `log/` or
+    // `backup/` is foreign: adopt would otherwise make it a home
+    for names in [&["log"][..], &["backup", "trace"][..], &["store/shop"][..]] {
+        let home = tempdir("names-only");
+        for name in names {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        assert_eq!(detect(&home).unwrap(), Layout::Foreign, "{names:?}");
+        let refused = layerfs_inspect::home::init::init(&home, true).unwrap_err();
+        assert_eq!(refused.code, "Unsupported", "{refused:?}");
+        assert!(!home.join("layerfs.json").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+    // one record that decodes is what proves a home's data
+    let home = tempdir("one-record");
+    std::fs::create_dir_all(home.join("machine/docker")).unwrap();
+    std::fs::write(
+        home.join("machine/docker/record.json"),
+        r#"{"name":"docker"}"#,
+    )
+    .unwrap();
     assert_eq!(detect(&home).unwrap(), Layout::DataWithoutMarker);
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -452,7 +480,8 @@ fn adopt_writes_the_marker_and_keeps_every_data_byte() {
     let id = answer.get_text("id").expect("an id");
     assert_eq!(id.len(), 32, "{id}");
     assert!(id.starts_with("0123456789abcdef"), "{id}");
-    assert_eq!(answer.get_text("id_source"), Some("records"));
+    // these records an earlier build made keep no whole id
+    assert_eq!(answer.get_text("id_source"), Some("prefix"));
     match answer.get("warnings") {
         Some(SdkValue::List(items)) => assert!(!items.is_empty(), "the audit warns"),
         other => panic!("no warnings: {other:?}"),
@@ -493,7 +522,7 @@ fn adopt_reuses_an_eight_hex_prefix_from_records_of_the_earlier_era() {
     let id = answer.get_text("id").unwrap();
     assert_eq!(id.len(), 32);
     assert!(id.starts_with("01234567"), "{id}");
-    assert_eq!(answer.get_text("id_source"), Some("records"));
+    assert_eq!(answer.get_text("id_source"), Some("prefix"));
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -501,11 +530,59 @@ fn adopt_reuses_an_eight_hex_prefix_from_records_of_the_earlier_era() {
 fn adopt_makes_a_fresh_id_when_no_record_names_the_home() {
     let home = tempdir("adopt-fresh");
     std::fs::create_dir_all(home.join("store/shop")).unwrap();
+    std::fs::write(home.join("store/shop/record.json"), r#"{"name":"shop"}"#).unwrap();
     let answer = layerfs_inspect::home::init::init(&home, true).unwrap();
     assert_eq!(answer.get_text("outcome"), Some("adopted"));
     let id = answer.get_text("id").unwrap();
     assert_eq!(id.len(), 32);
     assert_eq!(answer.get_text("id_source"), Some("fresh"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn adopt_writes_the_whole_id_a_machine_record_keeps() {
+    let home = data_home("adopt-whole");
+    let id = "0123456789abcdef00112233445566ff";
+    std::fs::write(
+        home.join("machine/docker/record.json"),
+        format!(
+            r#"{{"name":"docker","home_id":"{id}","vm_name":"layerfs-0123456789abcdef-docker"}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("machine/native/record.json"),
+        format!(r#"{{"name":"native","home_id":"{id}"}}"#),
+    )
+    .unwrap();
+    let answer = layerfs_inspect::home::init::init(&home, true).unwrap();
+    assert_eq!(answer.get_text("outcome"), Some("adopted"));
+    assert_eq!(answer.get_text("id"), Some(id));
+    assert_eq!(answer.get_text("id_source"), Some("records"));
+    match detect(&home).unwrap() {
+        Layout::Current(file) => assert_eq!(file.id, id),
+        other => panic!("not adopted: {other:?}"),
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn adopt_refuses_machine_records_that_keep_different_whole_ids() {
+    let home = data_home("adopt-whole-conflict");
+    std::fs::write(
+        home.join("machine/docker/record.json"),
+        r#"{"name":"docker","home_id":"0123456789abcdef00112233445566ff","vm_name":"layerfs-0123456789abcdef-docker"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("machine/native/record.json"),
+        r#"{"name":"native","home_id":"ffeeddccbbaa99887766554433221100"}"#,
+    )
+    .unwrap();
+    let refused = layerfs_inspect::home::init::init(&home, true).unwrap_err();
+    assert_eq!(refused.code, "Failed");
+    assert!(refused.message.contains("disagree"), "{}", refused.message);
+    assert!(!home.join("layerfs.json").exists());
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -543,12 +620,14 @@ fn adopt_refuses_a_record_it_cannot_decode() {
 fn adopt_leaves_a_current_home_as_it_was() {
     let home = tempdir("current-adopt");
     let file = open(&home).unwrap();
-    let before = snapshot(&home);
+    let marker = std::fs::read(home.join("layerfs.json")).unwrap();
     let answer = layerfs_inspect::home::init::init(&home, true).unwrap();
     assert_eq!(answer.get_text("outcome"), Some("unchanged"));
     assert_eq!(answer.get("id"), None);
     assert_eq!(detect(&home).unwrap(), Layout::Current(file));
-    assert_eq!(before, snapshot(&home), "adopt wrote in a current home");
+    // opened as every call opens it: the marker is the same, and only the
+    // built-in machines' missing records may be written
+    assert_eq!(std::fs::read(home.join("layerfs.json")).unwrap(), marker);
     std::fs::remove_dir_all(home).unwrap();
 }
 
