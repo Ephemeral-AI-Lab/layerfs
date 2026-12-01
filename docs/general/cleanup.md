@@ -79,6 +79,7 @@ net change; do not attribute an unisolated change entirely to one removal.
 | Historical sample databases, exports, and payloads | Closed run, no current consumer, records preserved, disposal authorized | Remove selected payloads and record that they are unavailable for future proof reuse |
 | Prepared fixture masters, inventories, sealed Stores, binaries, and images | Current task, harness defaults, source identities, and reuse records | Keep resources selected for ongoing work or qualifying reuse |
 | Docker sample containers and volumes | Exact mapping to closed run records, current processes, consumers, and ownership | Stop and remove the identified resources after ownership is established |
+| AppleDouble companion scratch area, `appledouble/<namespace>/` in the NFS daemon's own directory (beside its `overlay/`) | Disposable per-mount area: directories `0700`, files `0600`, no fsync and no space reserved ahead; the daemon deletes it at export release and its startup reclaim deletes its own, touching nothing in the mount home | Remove it with the daemon directory or Sandbox it belongs to; it never holds Workspace, Commit or Store state, so no proof needs it kept |
 | Inactive agent transcripts and text records | No writer; no pinned file identity or current allocation requirement | Prefer verified transparent compression where supported |
 | Live application databases, WAL files, active logs, and session state | Owning application and current use | Preserve |
 | Download, installer, browser, and package caches | Current consumers, installation activity, and supported pruning behavior | Remove unused staging files or prune through the appropriate installed tool |
@@ -113,12 +114,35 @@ changed during archival, preserve the new state before proceeding. Use Git's
 worktree removal and pruning facilities for registered worktrees; prune stale
 registrations only after confirming their working directories are gone.
 
+Then check what points at the worktree from outside the repository: a symlink
+from another project (for example one that uses the checkout as its source
+tree), a launcher registration, an editor workspace. Removing a referenced
+checkout breaks the reference silently, later and in another tool; restoring
+the checkout afterwards may not repair it when the reference also depended on
+generated content inside it, such as `node_modules` links. Resolve or record
+each reference before removal.
+
+A worktree created for one pull request is a removal candidate once that pull
+request is merged or closed; until then it is current work.
+
 ## 5. Remove identified runtime and temporary resources
 
 Use exact container, image, volume, and path identifiers from the inventory.
 Reinspect current processes and consumers before acting. Protect newly created
 resources even if they resemble an older selected run. Do not stop another
 owner's current execution or unlink an active measurement lock.
+
+Bulk pruning commands select by "unreferenced", which is not "disposable".
+`docker image prune -a` removes every image no container uses, and that set
+includes images kept on purpose that cannot be pulled back, such as the local-only
+default Sandbox image of
+[#533 O36](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md#o36-default-sandbox-image-owner-decision-2026-11-02).
+Before `docker image prune -a`, `docker volume prune -a`, a `cargo clean` across
+checkouts, or an `rm -rf` sweep, check what depends on each selected item
+(decision records, launcher registrations, sealed bundles, symlinks) and keep
+what a record holds on purpose. Bare `docker image prune` removes dangling
+images only. When a cleanup does remove something a record names, amend that
+record in the same change: what was removed, why, and how it was restored.
 
 For retired private mutable state selected for recovery, stop its owning daemon
 before copying the complete volume. Verify the stopped-state backup before
@@ -464,7 +488,11 @@ The script enforces these boundaries:
   daemon; both plan and apply require it to contain only one `layerfs-daemon`
   process, with no Exec descendants. Protected containers and binds are refused.
   The daemon is stopped before recovery capture. A changed identity or newly
-  active command blocks removal. Recovery images retain changed filesystem layers;
+  active command blocks removal. The identity is the container's id, creation
+  time, image, configuration, mounts and execution state, checked at apply and
+  again after recovery capture. Docker lists mounts in no fixed order, so they
+  are compared as a set: a reordering alone is not a change, but an added,
+  removed or altered mount is. Recovery images retain changed filesystem layers;
   removing a container alone may reclaim little space. For aggressive retirement,
   an exact action may set `discard_rootfs: true` and list `preserve_paths`, such as
   `/layerfs-local/config` and `/usr/local/bin/layerfs-daemon`. Those files are

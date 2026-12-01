@@ -43,7 +43,7 @@ registered checkout without copying scripts into it or merging branches first.
 | Linux Cargo target | Labelled private Docker volume at `/work/target` |
 | Linux Cargo home | Separate labelled private Docker volume at `/cargo-home` |
 | Toolchain/images | Pinned toolchain and shared immutable installed images |
-| E2E artifacts | Unique sealed bundle containing daemon, addon, SDK runtime/operator/test files, the `layerfs` command (`api/cli/src`, `api/cli/test`), hashes and source identity |
+| E2E artifacts | Unique sealed bundle containing daemon, addon, the `layerfs` command, the `layerfs` package (`api/node`), hashes and source identity |
 | E2E writable state | Unique per-run Store volume and SDK home, container prefix, trace, and output receipt |
 
 ## Prepare dependencies and optional target seeds
@@ -89,9 +89,13 @@ python3 tools/worktree.py build --resources /absolute/path/resources.json --plat
 ```
 
 The command prints the sealed bundle path. Select `--platform macos` for host
-artifacts. macOS Store execution remains unsupported; Store E2E runs on Linux.
+artifacts. `--features` passes Cargo features to the build and is recorded in
+the bundle's manifest: `--features layerfs-node/tls` builds the binding (and
+the macOS/Windows worker that runs it) with TLS for https:// remotes. The
+PostgreSQL Store engine (#506) is built beside SQLite in every build (#726);
+macOS Store execution remains unsupported, and Store E2E runs on Linux.
 The Linux target mount stays inside `/work`, which also satisfies the existing
-[native build script](../../api/scripts/build-native.mjs)'s path restriction.
+[native build script](../../api/scripts/native-addon.mjs)'s path restriction.
 The standalone `build:native` script remains available; the isolated launcher
 publishes the daemon and addon together rather than overwriting a live addon.
 
@@ -131,7 +135,7 @@ refuses workspace aggregates, target/config overrides and `fs-bench-pro`.
 ## Run pinned Linux E2E artifacts
 
 ```sh
-python3 tools/worktree.py run --resources /absolute/path/resources.json --bundle /absolute/path/to/sealed-linux-bundle --timeout 90 -- node api/agent/test/verify/direct_locking_real.mjs inner
+python3 tools/worktree.py run --resources /absolute/path/resources.json --bundle /absolute/path/to/sealed-linux-bundle --timeout 90 -- node api/node/test/calls/every-call.test.mjs
 ```
 
 Select the owning test's Linux entrypoint. Tests that bootstrap their own outer
@@ -144,7 +148,7 @@ build inside a test. From `api`, `npm run build:isolated -- ...` and
 
 Each run receives its own named Store volume, private SDK home, unique container
 prefix, trace and retained output directory. The SDK process opens the same local
-Linux volume its daemons use. The native SDK selects Disposable explicitly;
+Linux volume its daemons use. The native SDK selects Normal explicitly;
 Durable remains disabled. Several daemons created by one test intentionally share
 that run's Store. Other runs have different volumes. No fixed host port is chosen
 by this launcher; SDK daemon endpoint allocation keeps its existing behavior.
@@ -206,3 +210,16 @@ record, so its target path must be updated first. Never scan or migrate another
 worktree's records. Keep an active cache warm and release the old cache through
 the cleanup procedure at handoff; retain records, sealed bundles and failed-run
 evidence.
+
+## After a fuser revision change
+
+After rebasing across #686 (fuser from its Git fork), or any later fuser `rev`
+change, run `prepare` again for each platform before offline builds. A Cargo
+home prepared earlier has no checkout of that revision and fails `--offline`.
+
+## Clippy on the Linux build image
+
+A Linux build image may lack the Clippy component (the stock
+`rust:1.85.1-bookworm` image does), and `cargo` then refuses with
+`'cargo-clippy' is not installed`. Run Clippy through `--platform macos`, and
+keep Linux for the tests that need a Linux Store or mount.

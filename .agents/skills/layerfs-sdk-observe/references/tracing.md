@@ -1,295 +1,221 @@
 # Call trace
 
-> **Status:** Current general guide. Part of the `layerfs-sdk-observe` skill. Describes the
-> #333 trace, merged to `main` in `62b225766`. Its source of truth is the call trace
-> section of [`api/docs/backend.md`](../../../../api/docs/backend.md#the-call-trace).
+> **Status:** Current general guide for the LayerFS 2.0 call surface. Part of
+> the `layerfs-sdk-observe` skill. **In 2.0 the traces are the
+> worker-connection line** (#535 phase 8 item 6): with `LAYERFS_TRACE=<file>`,
+> each connection the caller opens to a machine's worker appends one line,
+> **and the step lines**: with `LAYERFS_TRACE_STEP` set too, each call
+> appends one line per step it timed. Calls that run in the caller's process
+> (`native`, any PostgreSQL Store call) write no connection line.
+> **Independently, the home's call log** (#659) records one line per public
+> call in `<home>/trace/calls.jsonl`, on by default, read with `home.log`
+> (1.x `logs.list`; `logs.reset` is now `home.clear_log`, with no alias). The
+> call-line format further down is 1.1.0's (#333), kept for reading old
+> traces. The call-log row shapes were printed by the built `layerfs`
+> command on 2026-11-18; the trace line formats are from source.
 
-## Turning it on
+## The call log
 
-| Setting | Effect |
-| --- | --- |
-| `LAYERFS_TRACE=<file>` | Append one JSON line per agent and backend call; read when the client is made (`LayerFS.open` takes no options) |
-| `LAYERFS_TRACE_STEP=<label>` | Put `step` on each line; read at every call; cut to 200 characters |
-
-Off (unset) means no file, no daemon observation, no recording cost and byte-identical
-replies. A failed trace write is dropped and never changes a result. A step label alone
-traces nothing.
-
-## One line
+Every call made through the dispatcher (the `layerfs` command, Node,
+Python, direct `layerfs_api::call`) appends one line to
+`<home>/trace/calls.jsonl` when it ends; `LAYERFS_LOGS=0` turns it off,
+and `LAYERFS_TRACE` / `LAYERFS_TRACE_STEP` do not affect it. The stored
+format is `{ v, at, ms, client, argv, outcome, kind?, commit?, … }`
+(`layerfs-home/src/logs.rs`); an illustration, not from a run:
 
 ```json
-{
-  "layerfs_trace": 1,
-  "id": "c5c6a04c-4",
-  "step": "005 A: workspace group",
-  "method": "workspace.commit",
-  "args": {
-    "sandbox": "1",
-    "path": "/workspaces/1",
-    "message": "save hello.txt",
-    "force": false
-  },
-  "start": "2026-10-15T17:28:16.091Z",
-  "scope": "b6941b1af132…",
-  "ms": 9.265,
-  "ok": true,
-  "kind": "Committed",
-  "commit": "12c20c75063c…",
-  "sizes": {
-    "logical": 124,
-    "newCanonical": 1736,
-    "newStored": 1508,
-    "newMetadata": 1073
-  },
-  "daemon": [
-    {
-      "timing": []
-    },
-    {
-      "timing": [
-        {
-          "name": "commit",
-          "ms": 3.881,
-          "children": [
-            {
-              "name": "capture",
-              "ms": 0.008,
-              "children": []
-            },
-            {
-              "name": "producer",
-              "ms": 0.063,
-              "children": []
-            },
-            {
-              "name": "begin",
-              "ms": 1.392,
-              "children": []
-            },
-            {
-              "name": "construct",
-              "ms": 1.223,
-              "children": [
-                {
-                  "name": "captured.namespace",
-                  "ms": 1.205,
-                  "children": [
-                    {
-                      "name": "construct",
-                      "ms": 1.203,
-                      "children": [
-                        {
-                          "name": "file",
-                          "ms": 0.09,
-                          "children": [
-                            {
-                              "name": "content.runs.small",
-                              "ms": 0.002,
-                              "children": [
-                                {
-                                  "name": "content.encode",
-                                  "ms": 0,
-                                  "children": []
-                                },
-                                {
-                                  "name": "content.identify",
-                                  "ms": 0,
-                                  "children": []
-                                },
-                                {
-                                  "name": "content.emit",
-                                  "ms": 0,
-                                  "children": []
-                                }
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "name": "update",
-                          "ms": 0.392,
-                          "children": []
-                        }
-                      ]
-                    }
-                  ]
-                }
-              ]
-            },
-            {
-              "name": "head",
-              "ms": 0.057,
-              "children": []
-            },
-            {
-              "name": "logical.known",
-              "ms": 0.007,
-              "children": []
-            },
-            {
-              "name": "finish",
-              "ms": 0.439,
-              "children": []
-            },
-            {
-              "name": "logical.count",
-              "ms": 0.132,
-              "children": []
-            },
-            {
-              "name": "validate",
-              "ms": 0.282,
-              "children": []
-            },
-            {
-              "name": "publish",
-              "ms": 0.16,
-              "children": []
-            },
-            {
-              "name": "install",
-              "ms": 0.098,
-              "children": []
-            }
-          ]
-        }
-      ],
-      "storage": {
-        "policy": 1,
-        "locate": 9,
-        "read_packs": 0,
-        "read_pack_selections": 8,
-        "whole_selected": 8,
-        "whole_due_density": 0,
-        "whole_due_singleton": 0,
-        "whole_due_small": 8,
-        "whole_due_reuse": 0,
-        "range_selected": 0,
-        "range_scan_bytes": 0,
-        "range_acquired_bytes": 0,
-        "range_materialized_bytes": 0,
-        "value_groups": 3,
-        "signatures": 1,
-        "reserve": 1,
-        "initial_reservations": 1,
-        "reservation_refills": 0,
-        "publish": 2,
-        "payload_reads": 2,
-        "payload_read_bytes": 545,
-        "pack_read_bytes": 5791,
-        "pack_write_bytes": 1508,
-        "pooled_packs": 0,
-        "pooled_groups": 2,
-        "reserved_directory_bytes": 0,
-        "ordinal_reservations": 1,
-        "locator_hits": 82,
-        "locator_misses": 26,
-        "locator_evictions": 0,
-        "locator_eviction_probes": 0,
-        "locator_second_chances": 0,
-        "locator_bookkeeping_live_peak_bytes": 152,
-        "pack_hits": 89,
-        "pack_misses": 8,
-        "pack_evictions": 0,
-        "pack_evicted_bytes": 0,
-        "directory_validations": 189,
-        "directory_unshared_walks": 189,
-        "directory_entry_bounds": 189,
-        "prefetch_group_decodes": 3,
-        "forced_seals": 0
-      },
-      "construction": {
-        "inode_rows": 2,
-        "entry_rows": 1,
-        "inode_pages": 1,
-        "entry_pages": 1,
-        "change_pages": 6,
-        "largest_page": 2,
-        "parent_points": 1,
-        "base_lookups": 1,
-        "headers_written": 1,
-        "headers_dropped": 0,
-        "values_written": 2,
-        "fresh_serials": 1,
-        "tombstones_skipped": 0,
-        "files_constructed": 1,
-        "files_unchanged": 0,
-        "symlinks": 0,
-        "metadata_built": 1,
-        "metadata_patched": 1,
-        "record_jobs": 43,
-        "header_opens": 8,
-        "header_rows": 8,
-        "header_points": 11,
-        "change_opens": 6,
-        "change_rows": 6,
-        "change_points": 2,
-        "value_opens": 4,
-        "value_rows": 8,
-        "value_points": 3,
-        "fresh_opens": 4,
-        "fresh_rows": 4,
-        "fresh_points": 16
-      }
-    }
-  ]
-}
+{"v":1,"at":1793000004120,"ms":212,"client":"node","argv":["file","write","demo/app","main","<8 bytes>","<5321 bytes>"],"outcome":"ok","kind":"Committed","commit":"<66 hex>","tag":"dsh:s_4d2a:a91e"}
 ```
+
+It keeps 1.1.0's redaction rule (values cut to 200 characters; contents,
+JSON, commands, messages, edit strings, passwords and URLs as byte counts;
+a path argument as the byte count of its normalized form, one leading `/`
+stripped, so `/a` and `a` are both `<1 bytes>`; a glob or grep `pattern` by
+its own bytes) and drops the daemon telemetry: no `sizes`, `scope` or
+`daemon`. A refusal is logged as its code only: its message and `detail` are
+never traced, so a `Removed` path stays out of the line. `argv` is
+the call as CLI words (`argv[0]`/`argv[1]` are the family and call),
+`outcome` is `"ok"` or the refusal code, `kind` and `commit`/`layer` come
+from the result, `client` is `cli`/`node`/`python`/`rust`, and `tag` is the
+caller's (`log_tag` argument, else `LAYERFS_LOGS_TAG`). That is the stored
+line; read it with `home.log` (shell `layerfs home log`), which answers rows
+`{ call, outcome, logged_at }` with `project` and `error` when set, newest
+first. Filters `call`, `project`, `client`, `tag`, `outcome`, `since`;
+`limit` (default 200) and `cursor` page; `detail: true` adds `duration_ms`,
+`client`, `argv`, `commit` and `tag` to each row. Clear it with
+`home.clear_log` (`layerfs home clear-log`). A row's `error` is the public
+code; the stored line keeps the code as it was raised. It rotates once to
+`calls.1.jsonl` past 16 MiB. See
+[Home: traces and the call log](../../../../docs/architecture/control/home/README.md#traces-and-the-call-log).
+
+```bash
+$ layerfs home log --limit 3                               # seen 2026-11-19
+{"items":[{"call":"home.doctor","outcome":"ok","logged_at":"2026-11-19T03:50:01Z"},{"call":"home.doctor","outcome":"ok","logged_at":"2026-11-19T03:50:01Z"},{"call":"home.doctor","outcome":"ok","logged_at":"2026-11-19T03:50:01Z"}],"next_cursor":"eyJmb3Ii…"}
+```
+
+```js
+// every call of one tagged run, with its time
+import layerfs from "@layerfs/node";
+let cursor;
+do {
+  const page = await layerfs.home.log({ tag: "run-7:", limit: 1000, cursor, detail: true });
+  for (const row of page.items) console.log(row.duration_ms, row.call, row.outcome, row.error ?? "");
+  cursor = page.next_cursor;
+} while (cursor);
+```
+
+```bash
+# slowest calls in the home's log
+layerfs home log --limit 1000 --detail | jq -c '.items[] | [.duration_ms, .call]' | sort -rn | head
+# refusals
+layerfs home log --limit 1000 --outcome refused --detail | jq -c '.items[] | [.logged_at, .argv, .error]'
+```
+
+## The worker-connection line
+
+```json
+{"at":1793000000000,"event":"worker.connection","op":"file.read","worker":"127.0.0.1:52011","sent":true,"ms":14}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `at` | milliseconds since the Unix epoch, written when the connection ended |
+| `op` | the request it carried; `hello` for a connection that only read the worker's hello |
+| `worker` | the worker's loopback address on the caller's host |
+| `sent` | whether the request went out (`false`: the worker was not reached or was of another build, and nothing was sent) |
+| `ms` | the connection's whole time: connect, secret, request, events and answer |
+
+One worker-routed call is one line (R1). Written by
+`control/crates/layerfs-home/src/log/trace.rs` `connection`; a line that
+cannot be written changes no outcome.
+
+## The step lines
+
+With `LAYERFS_TRACE=<file>` and `LAYERFS_TRACE_STEP` set (any non-empty
+value), each call appends, when it ends, one line per step it timed:
+
+```json
+{"at":1793000000000,"event":"step","op":"workspace.exec","step":"worker.exec.helper_spawn","us":1830,"ms":1}
+```
+
+`us` is the step's time in microseconds, `ms` the same in whole
+milliseconds. Steps without a prefix ran in the caller, each the time since
+the one before: `dispatch` (call start to the call's own work: argument
+checks, platform policy, home and built-in machine records), `route` (to
+the worker connection's start: the call's records and route), `connect`
+(TCP connect), `ready` (secret sent, `ready` read), `request` (request
+written) and `answer` (to the answer frame: the worker's whole run). A
+worker-routed call asks the worker for its own steps (`trace_step: true`
+in the request); the worker times them from reading the request and sends
+them back beside its answer (`steps: [{step, us}]`); the caller writes them
+as `worker.<step>`. A worker without the field sends none, and a request
+without it gets none back. `project.init` into a worker's Store sends its
+`project.stage` parts several at once: each part's `route` ... `answer` and
+`worker.*` steps are written as its part is answered, so they overlap,
+and one `send` step then holds the whole copy's wall time.
+
+Worker steps of `workspace.exec`, each the time since the one before:
+`records` (Store and project records), `host_args` (deploy settings, run
+root), `store_open`, `by_name` (message check, Workspace by name),
+`registry` (the Sandbox), `exec_record` (directory, token, Workspace list,
+exec record), `command` (the whole command run), `exec_record_end`,
+`result` (the answer's value, spooled output drained). A namespaces
+Sandbox breaks `command` down as `exec.endpoint`, `exec.cgroup_create`
+(the command's cgroup made),
+`exec.helper_spawn`, `exec.helper_wait` (helper started to helper ended,
+with output copied) and `exec.cgroup_remove`. Its helper, given
+`--trace <file>`, writes when each of its stages ended (wall clock, written
+once the command ended) and the worker adds them, each since the one
+before: `helper.start` (spawn call to the helper's own start),
+`helper.cgroup_join` (the helper joins the Sandbox's group),
+`helper.setns` (three `setns`, no-new-privs), `helper.bash_spawn` (the
+command started; with its own cgroup it moved itself there just before
+exec), `helper.ready` (the backend told it runs, so its stop handle can be
+recorded; a command with its own cgroup only), `helper.bash` (the command
+ran) and `helper.exit`
+(to the worker's wait returning). These overlap `exec.helper_spawn` and
+`exec.helper_wait`; they are a breakdown, not further time.
+
+Untraced, a step mark is one thread-local check: nothing is timed or sent,
+and the helper gets no file. A step line that cannot be written changes no
+outcome. Written by `layerfs-home/src/trace.rs` (`stepped`, `step`),
+`layerfs-sandbox/src/runtime/trace.rs` and the helper's `exec.rs`.
+
+## Where it stands
+
+| Piece | 1.1.0 | 2.0 build |
+| --- | --- | --- |
+| Settings `LAYERFS_TRACE`, `LAYERFS_TRACE_STEP`, `LAYERFS_TRACE_START` | read by `@layerfs/agent` (`api/agent/sdk/src/trace.js` at tag `v1.1.0`) | kept as the only settings besides `LAYERFS_ROOT` (S §2.5; it replaced `LAYERFS_HOME` on 2026-11-28); `LAYERFS_TRACE` is read for the worker-connection line, and with `LAYERFS_TRACE_STEP` for the step lines; `LAYERFS_TRACE_START` is not read |
+| The trace line writer | in that JavaScript file | deleted with `@layerfs/agent` (#533 step 14); the call log (#659, `layerfs-home/src/logs.rs`, read with `home.log`) is its per-call replacement, without daemon telemetry |
+| In-process collector | `host/trace.rs` in the Node binding | retired when `api/crates/layerfs-api/src/host/` was removed in 2.0 (no front end or API module collects in-process daemon telemetry) |
+| The home's `trace/` folder | `traces/` | `paths::trace_dir` (a 1.1.0 `traces/` folder is renamed to it); O26 makes trace files there the feed. Holds the call log, `calls.jsonl` and `calls.1.jsonl` (#659) |
+
+So, today: the call log records every call's outcome and time; turning
+tracing on records worker connections and, with `LAYERFS_TRACE_STEP`, each
+call's step times. For storage work use Commit
+records and messages ([storage metrics](storage-metrics.md#one-row-per-step)),
+and report daemon-side timing (1.1.0's `daemon` entries) as not collected.
+
+## The 1.1.0 settings
+
+| Setting | Effect in 1.1.0 |
+| --- | --- |
+| `LAYERFS_TRACE=<file>` | Append one JSON line per call; read when the client was made |
+| `LAYERFS_TRACE_STEP=<label>` | Put `step` on each line; read at every call; cut to 200 characters |
+| `LAYERFS_TRACE_START=1` | Add a start line (`phase: "start"`) before each traced call |
+
+Off meant no file, no daemon observation and byte-identical replies. A failed
+trace write was dropped and never changed a result. A step label alone traced
+nothing.
+
+## Reading a 1.1.0 trace line
 
 | Field | Meaning |
 | --- | --- |
 | `layerfs_trace` | Format version, `1` |
 | `id` | `<run>-<n>`: per-process run prefix and sequence number. Join by `id`; lines are in completion order |
-| `step` | Your step label, when set |
-| `method` | Binding method, for example `fs.write`, `workspace.commit`, `backend.store.project.get_storage`. Lines written before #428 use the older `operator.*` names; `RENAMED_METHODS` in `@layerfs/agent` maps them |
-| `project` | The project the call names, when it names one |
-| `args` | Summary: paths, refs, names, Sandbox number, command, message (cut to 200 characters); contents only as byte counts (`contentBytes`, `oldTextBytes`, `changes`/`changeBytes`) |
-| `start`, `ms` | Wall start and elapsed milliseconds in the calling process, including the native queue and daemon round trip |
+| `step` | The step label, when set |
+| `method` | 1.1.0 method name, such as `fs.write`, `workspace.commit`, `backend.store.project.get_storage` (2.0 names: `file.write`, `workspace.commit`; the backend calls are gone) |
+| `project`, `args` | The project, and an argument summary: paths, refs, names, Sandbox number, command, message (cut to 200 characters); contents only as byte counts |
+| `start`, `ms` | Wall start and elapsed milliseconds in the calling process |
 | `ok` | `true`, or `false` with `code` and `message` |
 | `kind` | The result's `kind` |
-| `commit`, `layer` | On every successful publishing call: the new Commit, or the head when `UpToDate`; `branch.publish` adds the new `layer` |
-| `sizes` | `logical`, `newCanonical`, `newStored`, `newMetadata`, when the reply carries the Commit record (`fs` writes and `workspace.commit` that commit) |
-| `scope` | 64-hex daemon observation scope; joins to the daemon records |
-| `daemon` | One entry per control exchange (a mount makes at least three); absent if no daemon was reached |
+| `commit`, `layer` | The new Commit (or the head when `UpToDate`); `branch.publish` adds `layer` |
+| `sizes` | `logical`, `newCanonical`, `newStored`, `newMetadata` when the reply carried a Commit record |
+| `scope` | 64-hex daemon observation scope; joins to daemon records |
+| `daemon` | One entry per control exchange; absent if no daemon was reached |
 
-Each `daemon` entry:
+Each `daemon` entry may hold `timing` (phase trees `{ name, ms, children }`, at
+most 256 nodes, `omitted` counts the rest), `sql` (Store SQL work as `writer`
+and `readers` deltas of 27 counters), `delta` (delta selection work on a Save),
+`fuse` (kernel opcode counts on status and unmount), `storage` (42 Save
+counters, on a committing exchange), `construction` (31 captured-namespace
+counters) and `diagnosticError` (`{ kind, message }` when the daemon could not
+write its records; the call was unaffected).
 
-| Field | Meaning |
-| --- | --- |
-| `timing` | Phase trees `{ name, ms, children }` (`outcome`, `incomplete` only when they apply), at most 256 nodes; `omitted` counts the rest |
-| `sql` | Every exchange: Store SQL work as `writer` and `readers` deltas of 27 `SqlWork` counters (`statements`, `vm_steps`, `fullscan_steps`, `sorts`, `autoindex_rows`, …); includes concurrent calls' work on the same sessions |
-| `delta` | On calls that finished a Save: delta selection work after minus before; `payload` (whole-file and chunk counts, `depth_capped`, `work_exceeded`, `whole_file_depths`, `chunk_depths`) and `metadata` (pooled leaves, `depths`); slot d of a histogram = objects stored at chain depth d |
-| `fuse` | On `backend.daemon.workspace.status` / `workspace.unmount` of an attached Workspace: its kernel opcode counts since attach (`lookup`, `getattr`, `read`, `write`, …, `served`, `largest_read`), plus `lookup_missing` (ENOENT lookups) and `served_ns` (request-service wall time) |
-| `storage` | On a committing exchange: 42 Save storage counters (`pack_write_bytes`, `locator_hits`, `pack_misses`, …) |
-| `construction` | On a committing exchange: 31 captured-namespace construction counters (`files_constructed`, `inode_rows`, …) |
-| `diagnosticError` | `{ kind, message }` if the daemon couldn't write its records or the telemetry didn't fit (`Oversized`); the call is unaffected |
-
-## Timing roots
+**Timing roots**
 
 | Root | Where | Children |
 | --- | --- | --- |
 | `commit` | `workspace.commit` | `capture`, `producer`, `begin`, `construct` › `captured.namespace`, `head`, `merge`, `logical.known`, `finish`, `logical.count`, `validate`, `publish`, `install` |
-| `files.bind`, `commit` | `fs` writes (private Workspace) | as above, without storage/construction counters |
+| `files.bind`, `commit` | `fs` writes | as above, without storage/construction counters |
 | `sandbox.mount.bind` › `store.bind` | `workspace.mount` | |
 | `sandbox.mount.attach` › `kernel.attach` | `workspace.mount` | |
-| `sdk.read`, `sdk.lines` | `fs.read`, line reads | `content.read` |
-| `branch.merge` | `branch.merge` | merge tree |
-| `branch.merge.publish` | `branch.merge`, a clean merge | the one history write that publishes it: the merge's writer hold |
+| `sdk.read`, `sdk.lines` | `fs.read` | `content.read` |
+| `branch.merge`, `branch.merge.publish` | `branch.merge` | merge tree; the one history write that publishes a clean merge |
 | `blame.compare` | `fs.blame` | |
-
-## Reading it
 
 ```bash
 # slowest calls
-jq -c 'select(.ms) | [.ms, .method, .step] ' trace.jsonl | sort -rn | head
-# per-method p50 / max (needs jq 1.6+)
+jq -c 'select(.ms) | [.ms, .method, .step]' trace.jsonl | sort -rn | head
+# per-method p50 / max (jq 1.6+)
 jq -s 'group_by(.method) | map({method: .[0].method, n: length, p50: (map(.ms) | sort | .[length/2|floor]), max: (map(.ms) | max)})' trace.jsonl
-# phase breakdown of one slow Commit
+# phase breakdown of one call
 jq -c 'select(.id == "9f3c21aa-12") | .daemon[].timing' trace.jsonl
 # refusals
 jq -c 'select(.ok == false) | [.id, .step, .method, .code, .message]' trace.jsonl
 ```
 
-Overhead with tracing on, from #333's one-sample diagnostic: about 1–2 ms per
-single-exchange call and 3–6 ms per multi-exchange call (mount, status, commit,
-unmount). Compare times only within one tracing setting.
+#333's one-sample diagnostic measured about 1–2 ms of tracing overhead per
+single-exchange call and 3–6 ms per multi-exchange call. Compare times only
+within one tracing setting.

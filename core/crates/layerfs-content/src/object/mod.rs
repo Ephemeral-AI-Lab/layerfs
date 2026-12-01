@@ -6,12 +6,11 @@ pub mod codec;
 pub mod inode_leaf;
 
 mod access;
-mod admission;
-mod context;
 mod id;
 mod output;
 mod predecessor;
 
+pub use super::verify::decode::decode_references;
 pub use crate::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
 pub use access::AuthenticatedObjects;
 pub use codec::{

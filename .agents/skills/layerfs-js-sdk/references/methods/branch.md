@@ -1,185 +1,154 @@
-# branch methods
+# branch calls
 
-> **Status:** Current general guide. Part of the `layerfs-js-sdk` skill. Examples were
-> captured live in issue #334 Phase A at `b30e4fb8f`. Opaque IDs are shortened;
-> the full replies and trace are in `target/issue334/phase-a/`.
+> **Status:** Current general guide for the LayerFS 2.0 call surface. Part of
+> the `layerfs-js-sdk` skill. Outputs marked "seen" were printed by the built
+> `layerfs` command on a throwaway home on 2026-11-18 (ids shortened); the
+> rest is from the table, the spec rows and the manual, not run.
+> `branch.commits`, `branch.get_commit` and `branch.diff` are gone with no
+> alias: use [`commit.list`, `commit.get` and `commit.diff`](commit.md).
 
-Examples use `layerfs` as connected in [SKILL.md](../../SKILL.md#connect-to-a-project) and work on the Branch
-`"work"`. Paging works as described
-in [fs reads](fs-read.md).
+```js
+branch.list(project, { prefix, exclude_prefix, limit, cursor })
+branch.get(project, branch)
+branch.fork(project, name, from?, { at })
+branch.merge(project, branch, from, { into, units, expected, message })
+branch.publish(project, branch, { at, expected, force })
+branch.remove(project, branch)
+```
 
-## `branch.fork(name, fromRef?)`
+`main` is the project's published line. It is listed, you can read it, fork
+from it and list its publications with `commit.list`, and it changes only
+through `branch.publish`: a write to it, a merge into it without `into` and
+a mount of it are `InvalidInput`.
 
-Creates a Branch. Metadata only: nothing is copied, so it's instant.
+Where a call takes a Commit (`at`, `expected`) it is a full id or a prefix of
+8 or more characters. Where it takes `from`, a Branch of that name comes
+first, then a Commit.
 
-| Arg | Type | Required | Meaning |
-| --- | --- | --- | --- |
-| `name` | string | yes | New Branch name |
-| `fromRef` | string | no | `main` (default), a Branch, a Commit or a Layer |
+## `branch.list` and `branch.get`
 
-**Returns:** `{ kind: "Forked", branch, base, head }`. Forking a `main` Layer gives `head: null`; forking a Branch with a Commit inherits
-that head.
+`list` pages by name (`limit` 1 to 1000, default 100). A row's short form is
+`{ branch, commit }` (`commit`: the head, or the publication a Branch with no
+Commit of its own stands on); the long form adds `forked_from`, `id`, `base`
+and `root`. `prefix` keeps only the names that start with it,
+`exclude_prefix` leaves those out (such as `dsh.`). `get` answers one row,
+short `{ commit }`.
+
+```bash
+$ layerfs branch list shop/api                                                 # seen
+{"items":[{"branch":"agent","commit":"32919f55…"},{"branch":"main","commit":"32919f55…"}]}
+$ layerfs branch get shop/api agent                                            # seen
+{"commit":"32919f55…"}
+```
+
+`NotFound` for a Branch that does not exist.
+
+## `branch.fork`
+
+Creates Branch `name` from the head of `from` (`main` when left off), or with
+`at` from one Commit of `from`'s history (`NotFound` when it is not in it).
+It copies nothing, so it is instant. Short: `{ commit }`, the Commit the new
+Branch stands on; long: `commit, outcome ("forked"), branch, base, root`.
+
+```js
+await layerfs.branch.fork("shop/api", "agent", "main");
+await layerfs.branch.fork("shop/api", "old", "agent", { at: "12c7ef81" });
+```
+
+```bash
+$ layerfs branch fork shop/api agent main                                      # seen
+{"commit":"32919f55…"}
+```
+
+A taken name is `Exists`; `main` as a new name is `InvalidInput`. One working
+Branch is enough for linear work. Fork per feature when work runs in
+parallel.
+
+## `branch.merge`
+
+Merges `from` into `branch`: a fast-forward when `branch` holds nothing
+`from` lacks, else one merge Commit on `branch` (first parent: `branch`'s
+head). When `branch` already holds `from`, nothing changes and the answer
+says `unchanged`. **`into: "NEW"` writes the result to a new Branch** and
+leaves both sides as they are (1.x's only form). `expected` refuses
+`Conflict` unless `branch`'s head is that Commit. Merging into `main` without
+`into` is `InvalidInput`; publish instead. The rules of `branch`'s
+[`/.lww`](../rules/lww.md) apply.
+
+Short: `{ commit }`, with `unchanged`, `fast_forward`, `overwritten` (the
+paths `/.lww` rules took, the first 20) and `overwritten_count` when set;
+long: `commit, unchanged, fast_forward, overwritten, overwritten_count,
+outcome ("merged", "fast_forward" or "unchanged"), branch, parent,
+second_parent, merge_base, root, units, units_count`.
+
+```bash
+$ layerfs branch merge shop/api agent main --into merged                       # seen
+{"commit":"12d12fbd…","fast_forward":true}
+```
+
+Merging into an existing Branch (no `into`) was not run in this pass.
+
+```js
+const m = await layerfs.branch.merge("shop/api", "agent", "main", { message: "merge main in" });
+```
+
+**Merge units** (`units`, a JSON list; shell `--units '["src/"]'`): each entry
+is a pattern in the `/.lww` syntax, named by itself, or `{ name, patterns }`.
+A unit covers what its patterns match and everything below; a path two units
+match belongs to the first listed. When both sides changed a unit, the whole
+unit comes from the side with the later write: no text merge, no conflict and
+no `/.lww` rule inside it, and the losing side's changes there are dropped.
+The long form's `units` reports each unit (the first 20; `units_count` past
+that). A malformed pattern or an empty or repeated unit name is
+`InvalidInput`.
 
 **Refusals**
 
-| Code | Meaning | Do |
+| `error` | When | Do |
 | --- | --- | --- |
-| `NameTaken` | A Branch with that name exists | Use it, or pick another name |
-| `ReservedName` | The name is `main` | Pick another name |
-| `NoSuchBranch`, `NoSuchCommit` | `fromRef` doesn't exist | Check it with `project.list_branches` |
+| `Conflict` | Overlapping changes (nothing changed; the conflicts are flat in `conflicts`, more under `detail: true`), or `branch`'s head is not `expected` (named as `commit`) | See [resolving conflicts](../rules/conflicts.md#branch-merge-conflicts) |
+| `InvalidInput` | The Branches share no history (`NoMergeBase`), a merge into `main`, a bad `units` | Fork from a common Branch; publish; fix `units` |
+| `Exists` | `into` names a Branch that exists | Pick a new name |
+| `NotFound` | `branch` or `from` doesn't exist | Check the names |
 
-```js
-await layerfs.branch.fork("cart");
-```
-```json
-{ "kind": "Forked", "branch": "cart", "base": "3279dac7de68…", "head": null }
-```
+## `branch.publish`
 
-**Notes:** one working Branch is enough for linear work. Fork per feature when work
-runs in parallel, and fork a throwaway Branch from `main` to verify a release.
+Makes `main`'s next head the Branch's head, or with `at` one Commit of its
+history (a Commit `main` already holds answers `unchanged`). Without
+`expected` it refuses `Conflict` when `main` gained a publication since the
+Branch forked, so another agent's work is never dropped by accident;
+`expected: <commit>` refuses `Conflict` unless `main`'s head is that Commit;
+`force: true` publishes over it on purpose. Either refusal names `main`'s
+head as `commit`. Short: `{ commit }` (the new publication), with
+`unchanged` and `previous` (`main`'s head before, when it was not the
+Branch's base); long: `commit, unchanged, previous, outcome ("published" or
+"unchanged"), branch, source_commit, base, root, size`.
 
-## `branch.list_commits(branch, pageSize?, pagePos?)`
-
-Lists a Branch's Commits, newest first, along first parents.
-
-**Returns:** a page `{ items, hasMore, nextPagePos }`. Each item is a Commit record:
-
-| Field | Meaning |
-| --- | --- |
-| `id` | Commit id |
-| `branch` | Branch name |
-| `parent`, `secondParent` | Parents (`secondParent` only for merges) |
-| `base` | `main` Layer underneath |
-| `root` | Filesystem root id |
-| `message` | Commit message |
-| `mergedFrom` | Merge source, for merge Commits |
-| `time` | Commit time |
-
-```js
-const log = await layerfs.branch.list_commits("work", 10, 0);
-console.log(log.items.map((c) => `${c.id.slice(0, 12)} ${c.message}`).join("\n"));
+```bash
+$ layerfs branch publish shop/api agent                                        # seen
+{"commit":"32220c54…"}
+$ layerfs branch publish shop/api agent --detail                               # seen, again
+{"commit":"32220c54…","unchanged":true,"previous":null,"outcome":"unchanged","branch":"agent","source_commit":null,"base":null,"root":null,"size":null}
 ```
 
-**Notes:** after an uncertain outcome (`Unknown`, `Failed`), this is how you check
-whether a Commit happened.
-
-## `branch.diff_commits(from, to, pageSize?, pagePos?)`
-
-Lists what changed between two Commits (ids, not Branch names; use `diff_branches` for
-those).
-
-**Returns:** `{ kind: "ok", from, to, items, hasMore, nextPagePos }`. Each item:
-
-| Field | Meaning |
-| --- | --- |
-| `path` | Changed path |
-| `kind` | `"Added"`, `"Removed"` or `"Modified"` |
-| `type` | `file`, `dir` or `symlink` |
-| `before`, `after` | `{ type, inode }` or `null` |
-| `content`, `metadata`, `identity` | What changed: bytes, mode/attributes, file identity |
-| `hunks`, `hunksOmitted` | Line diff for text files, as in `fs.diff_files` |
-
-**Refusals:** `InvalidInput` (not two Commits), `NoSuchCommit`.
+**Publishing replaces `main`'s view** with your Commit. If someone else
+published since you forked, merge `main` into your Branch, check the result,
+then publish:
 
 ```js
-const [newest, previous] = (await layerfs.branch.list_commits("work", 2, 0)).items;
-const d = await layerfs.branch.diff_commits(previous.id, newest.id);
-console.log(d.items.map((c) => `${c.kind} ${c.path}`).join("\n"));
+const P = "shop/api";
+await layerfs.branch.merge(P, "agent", "main", { message: "merge main before publish" });
+// mount "agent" in a Sandbox and run the tests here, then:
+await layerfs.branch.publish(P, "agent");
 ```
 
-## `branch.diff_branches(from, to, pageSize?, pagePos?)`
+## `branch.remove`
 
-Same as `diff_commits`, between the current heads of two Branches or `main`.
+Removes one Branch; its name stays taken until compaction, and its Commits
+and objects stay until a later `store.compact`. Short: `{"ok":true}`; long:
+`{ ok, outcome: "removed", branch, removed_at }`.
 
-**Refusals:** `InvalidInput` (a Commit id instead of a Branch), `NoSuchBranch`.
-
-```js
-const d = await layerfs.branch.diff_branches("main", "work");
-console.log(`${d.items.length}${d.hasMore ? "+" : ""} paths differ from main`);
-```
-
-## `branch.merge(a, b, name, message?, units?)`
-
-Merges Branches `a` and `b` into a **new** Branch `name`. `a` and `b` don't change.
-
-**Returns:** `{ kind: "Merged", fastForward, branch, head, root, sources, mergeBase,
-conflicts: [], lww }`. `fastForward: true` means one side already contained the other.
-`lww` lists files decided last-writer-wins by `a`'s
-[`/.lww` rules](../rules/lww.md), each `{ path, kept, deleted, rule }`.
-
-**Merge units** (`units`, optional, a list): each entry is a pattern in the
-`/.lww` syntax, named by itself, or `{ name, patterns }`. A unit covers what
-its patterns match and everything below; a path two units match belongs to
-the first listed. When both sides changed a unit, the whole unit comes from
-the side with the later write (ours on a tie): no text merge, conflict or
-`/.lww` rule inside it, and the losing side's changes there are dropped.
-`units` in the result lists those units, each `{ unit, kept, keptTime,
-changedOurs, changedTheirs, dropped, crossLinks }`, with `unitsTruncated`; the
-merge Commit keeps the unit list (`units` in `branch.list_commits`). A
-malformed pattern or an empty or repeated name is refused `InvalidInput`.
-
-The lists use byte windows: `lwwTruncated`, `conflictsTruncated` and `unitsTruncated` explicitly
-report omitted decisions or conflict paths, including in `Conflict.detail`.
-Each conflict's `blocks` is its original count; `hunksOmitted` says its full
-hunk text did not fit. No merge work or source change is omitted. For an
-incomplete conflict summary preserve the input Branches, page
-`branch.diff_branches(a, b)` through every candidate path and inspect both
-versions and `mergeBase` with `fs.read`/`fs.diff_files`. Resolve on working forks
-of both inputs as described in [conflicts](../rules/conflicts.md).
-
-**Refusals**
-
-| Code | Meaning | Do |
-| --- | --- | --- |
-| `Conflict` | Overlapping changes; nothing was created. `detail` has `sources`, `mergeBase`, `conflicts` (`{ path, kind, blocks, hunks }`) and `lww` | See [resolving conflicts](../rules/conflicts.md#branch-merge-conflicts) |
-| `NoMergeBase` | The Branches share no history | Fork from a common ref |
-| `NameTaken` | `name` exists | Pick a new name |
-| `NoSuchBranch` | `a` or `b` doesn't exist | Check the names |
-
-```js
-const m = await layerfs.branch.merge("work", "main", "work-on-main", "merge main in");
-console.log(m.branch, m.fastForward);
-```
-
-**On `Conflict`** nothing is created and both Branches are unchanged. There's no
-overwrite option: fix one side, rule generated files in `a`'s `/.lww`, or copy the
-chosen side's files across, then merge again. See
-[resolving conflicts](../rules/conflicts.md#branch-merge-conflicts).
-
-## `branch.publish(branch, commit?)`
-
-Makes `main` show the Branch's head, or the given Commit, by adding a Layer to `main`.
-
-| Arg | Type | Required | Meaning |
-| --- | --- | --- | --- |
-| `branch` | string | yes | The Branch to publish |
-| `commit` | string | no | A Commit on it; default its head |
-
-**Returns**
-
-| `kind` | Meaning |
-| --- | --- |
-| `"Added"` | `main` now shows that Commit. `publishedLayer` is the new Layer; `overwrote` lists `main` Layers that were skipped |
-| `"UpToDate"` | `main` already shows it |
-| `"NoChanges"` | Nothing to publish |
-
-**Refusals**
-
-| Code | Meaning | Do |
-| --- | --- | --- |
-| `NoCommit` | The Branch has no Commit yet | Commit something first |
-| `HeadMoved` | `main` moved during the call | Merge `main` in (below), then publish again |
-| `InvalidInput` | A Layer id instead of a Commit | Pass a Commit id |
-
-**Publishing replaces `main`'s view** with your Commit. Layers published to `main` after
-your Branch's base that your Commit doesn't contain are skipped: they stay in history,
-and `overwrote` lists them. If someone else may have published since you forked, merge
-`main` in first, check the result, then publish the merged Branch:
-
-```js
-const m = await layerfs.branch.merge("work", "main", "work-release", "merge main before publish");
-// mount m.branch and run the tests here, then:
-const p = await layerfs.branch.publish(m.branch);
-if (p.kind === "Added" && p.overwrote.length) console.log("warning: skipped", p.overwrote);
-console.log(p.kind, m.branch);
+```bash
+$ layerfs branch remove shop/api merged                                        # seen
+{"ok":true}
 ```

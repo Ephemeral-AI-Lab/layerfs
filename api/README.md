@@ -1,152 +1,124 @@
-# LayerFS JavaScript packages
+# LayerFS API packages
 
-> **Status:** Current implementation guide for LayerFS 1.1.0 (issues #327 and
-> #428); not a release receipt. The package split is #428's
-> ([core/docs/issues/428](../core/docs/issues/428/README.md)); the release is
-> recorded in [docs/release-notes/1.1.0](../docs/release-notes/1.1.0/README.md).
-> Historical results retain their source identities in the Phase 2–4 records.
+> **Status:** Current implementation guide for LayerFS 2.0.0. The calling
+> conventions, every call and the front ends are documented in
+> [docs/architecture/api](../docs/architecture/api/README.md).
 
-This is the wiki for `api/`, LayerFS's JavaScript packages: what each one is
-for, which one you need, and how they are built and tested. How to use each
-one is in [`docs/`](docs):
+`api/` holds the JavaScript package `@layerfs/node` (in [`node/`](node)), the
+CLI package `@layerfs/cli` (in [`cli/`](cli)), the Python package (in
+[`python/`](python/README.md)), the scripts that build and generate them, and
+the private stdio MCP server [`mcp/`](mcp) (`@layerfs/mcp`: one generated tool
+per call, `work` and `admin` profiles). The design is in
+[docs/architecture/api](../docs/architecture/api/README.md). The package is the
+library's call table as ten families of functions, 85 calls in all:
 
-| Guide | Package | What it does | Who uses it |
-| --- | --- | --- | --- |
-| [agent.md](docs/agent.md) | `@layerfs/agent` and the `layerfs` command | Works on a project: files, Branches, Sandboxes, Workspaces, Exec and Commit | Agents, through a Node script (the SDK) or Bash (the command) |
-| [backend.md](docs/backend.md) | `@layerfs/backend` | Reads history, storage, Workspace state, background processes and daemon logs; the call trace | UIs and tools that show a project |
-| [runtime.md](docs/runtime.md) | `@layerfs/runtime` | Runs LayerFS on a machine: Init, project removal, the macOS and Windows worker, Sandbox and volume cleanup | Hosts that run projects for their users |
+| Family | Calls |
+| --- | --- |
+| [`home`](../docs/architecture/api/sdk/home.md) | `init`, `get`, `log`, `clear_log`, `doctor`, `move` |
+| [`project`](../docs/architecture/api/sdk/project.md) | `init`, `list`, `get`, `stats`, `export`, `delete`, `hide_path`, `doctor` |
+| [`branch`](../docs/architecture/api/sdk/branch.md) | `list`, `get`, `fork`, `merge`, `publish`, `remove` |
+| [`commit`](../docs/architecture/api/sdk/commit.md) | `list`, `get`, `diff` |
+| [`file`](../docs/architecture/api/sdk/file.md) | `read`, `stat`, `list`, `glob`, `grep`, `history`, `blame`, `write`, `edit`, `rm`, `mkdir`, `mv`, `cp`, `apply` |
+| [`sandbox`](../docs/architecture/api/sdk/sandbox.md) | `create`, `list`, `get`, `remove`, `files`, `log`, `doctor` |
+| [`workspace`](../docs/architecture/api/sdk/workspace.md) | `list`, `mount`, `exec`, `cancel`, `commit`, `unmount`, `status` |
+| [`machine`](../docs/architecture/api/sdk/machine.md) | `list`, `get`, `images`, `load_image`, `prune`, `stats`, `files`, `log`, `start`, `stop`, `create`, `remove`, `update`, `doctor` |
+| [`store`](../docs/architecture/api/sdk/store.md) | `list`, `get`, `create`, `connect`, `disconnect`, `attach`, `detach`, `move`, `remove`, `compact`, `doctor` |
+| [`backup`](../docs/architecture/api/sdk/backup.md) | `connect`, `disconnect`, `list`, `create`, `restore`, `doctor` |
 
-## Which package do I need?
+`layerfs.table` lists every call with its arguments and options; it is the
+source for the list above, for the `layerfs` command (`layerfs help`) and for
+the Python package, which has the same families. Each call's arguments,
+answer and errors are in the [SDK reference](../docs/architecture/api/sdk/README.md).
 
-Every integration starts with [`@layerfs/agent`](docs/agent.md) and adds
-the others as it grows:
+```js
+import layerfs from "@layerfs/node";
 
-- **A tool or skill for agents**, which works on a project's files and
-  Branches: `@layerfs/agent`. Give agents that have only Bash
-  [the `layerfs` command](docs/agent.md#the-layerfs-command).
-- **Something that shows a project**, such as a history view or a dashboard:
-  add [`@layerfs/backend`](docs/backend.md), and read the
-  [call trace](docs/backend.md#the-call-trace) to follow a run as it
-  happens.
-- **A host that runs projects for its users**, which initializes and removes
-  them, and on macOS and Windows starts the worker: add
-  [`@layerfs/runtime`](docs/runtime.md).
+await layerfs.store.create("shop");
+await layerfs.project.init("shop/api", "/src/api", { on_progress: console.log });
+await layerfs.branch.fork("shop/api", "agent", "main");
+await layerfs.file.write("shop/api", "agent", "/README.md", "hello\n");
 
-Store calls run in the calling process on Linux only. On macOS and Windows they
-go through the LayerFS home's worker, which `@layerfs/runtime` starts; see
-[where calls run](docs/agent.md#where-calls-run) and
-[platforms and the worker](docs/runtime.md#platforms-and-the-worker).
+// another LayerFS root (its home is /data/lfs/home), and a folder scope
+// bound to one project: paths stay in its folder and Branches are
+// relative to its namespace
+const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/api", folder: "/web", branch: "agent" } });
+```
 
-## The folder
+Each function takes its positional arguments in the table's order and then an
+options object. Function options (`on_progress`, `stdout`, `stderr`) receive
+the call's events. A refusal throws `LayerFSError` with `error` (also read as
+`code`), `message`, `fix` and the refusal's other keys; results are plain objects with snake_case keys, and bytes are
+`Buffer`s. Whole numbers are exact: a `bigint` is sent as its digits, and a
+result is a `number` when it is a safe integer and a `bigint` when it is not;
+an unsafe `number`, `NaN`, a `Map`, a `Set` or text with a lone surrogate is
+refused (`InvalidInput`) before the call. The package needs Node 22 and ships
+TypeScript typings generated from the call table. Where a call runs (in this
+process, or in a machine's worker) is decided by the home's records, not by
+the package. A runnable flow is
+[`node/examples/file-history.mjs`](node/examples/file-history.mjs).
 
-`api/` holds the published JavaScript packages, one folder each, and no Rust:
-
-- `agent/`: `@layerfs/agent`, the agents' SDK (the client, its
-  transports and the agent methods).
-- `cli/`: `@layerfs/cli`, the `layerfs` command, one `@layerfs/agent` call per command.
-- `backend/`: `@layerfs/backend`, per-project Store and daemon reads of an
-  open client, for UIs and tools.
-- `runtime/`: `@layerfs/runtime`, installation management on a LayerFS home,
-  for integrations.
-- `docs/`: the three guides above.
-- `scripts/`: `build-native.mjs` and `recover-records.mjs`.
-
-The Rust behind them lives in the engine: the SDK method surface
-`engine/crates/layerfs-api` and the Node addon crate
-`engine/crates/layerfs-node`, which builds `engine/crates/layerfs-node/layerfs.node`.
-
-`npm install` in `api` links `agent`, `backend` and `runtime` to each
-other; it downloads nothing.
-
-`@layerfs/agent/internal` is not a public API. It exists only for
-`@layerfs/backend` and `@layerfs/runtime` at the same exact version as
-`@layerfs/agent`, and may change in any release; don't add new uses. It
-exports exactly `STATE`, `invokeBackend`, `invokeClient`,
-`invokeClientBackend`, `live`, `outcome`, `page`, `pageOf`, `projectArgs`,
-`sandboxArg`, `storeArgs`, `workspaceArgs`, `deployment` (call helpers),
-`decode`, `encode`, `frame`, `readFrames` (worker frames), `connection`,
-`endpointOf` (worker client), `addonPath` (in-process addon) and `useWorker`
-(the runtime's worker hand-over).
-
-## Builds and compatibility
+## Builds
 
 Run `npm --prefix api run build:native` on the macOS/Linux host that loads the
 addon. It uses Cargo +1.85.1, `--offline --locked --release`, and the repository
 ARM64 inputs. `-- --debug` selects dev. The artifact is atomically renamed into
-place, avoiding stale macOS executable-page signature state. `CARGO_TARGET_DIR`
-must stay inside this worktree; `LAYERFS_NATIVE_OUTPUT` can select a separate
-platform artifact. Keep Linux addons separate from the host addon.
+place at `node/layerfs.node`, beside the package's `src`. `CARGO_TARGET_DIR` must
+stay inside this worktree; `LAYERFS_NATIVE_OUTPUT` can select a separate platform
+artifact. The package loads that file, or the one `LAYERFS_NATIVE` names, and
+nothing else: it does not look in the source tree, and a missing addon is an
+error that says how to build it. `npm --prefix api run gen:types` regenerates
+`node/src/index.d.ts` after a change to the call table.
 
-At runtime, the Docker Engine server selected by `LAYERFS_DOCKER` must speak
-Engine API v1.48 (Docker 28.0) or newer. Before its first request the SDK reads
-the server's version once (`GET /version`) and uses `/v1.<minor>/...` paths at
-that version, up to v1.54; an older server is refused up front, naming both
-versions. See the [agent settings](docs/agent.md#settings).
+### Package and install
 
-New Store schema versions are 16–18 (pack layouts) and 22–24 (with acquisition),
-with history identity format 3. Old Disposable Stores are rejected without
-migration. Select a fresh project/Store for the new format.
+Each artifact is for the OS, CPU and C library it was built on (a Linux build
+needs at least the glibc of its build host). Install the files you build, here
+into `$OUT`; publishing is in
+[front ends: packaging and release](../docs/architecture/api/front-ends/README.md#packaging-and-release):
 
-Disposable/WAL/synchronous=OFF only. Durable execution is NOT_RUN — disabled by
-owner until explicit reauthorization. One attempted operation; no retry or replay.
-Zombie reaping and the existing replaced-inode FUSE policy remain owner-deferred.
+```bash
+npm --prefix api run build:native                           # node/layerfs.node
+(cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.0-rc.1.tgz
+npm install "$OUT/layerfs-node-2.0.0-rc.1.tgz"                   # in an empty project
+
+(cd api/python && maturin build --release --locked -o "$OUT")   # layerfs-2.0.0-*.whl
+pip install "$OUT"/layerfs-2.0.0-*.whl                          # in a virtualenv
+
+cargo +1.85.1 build --release --locked -p layerfs-cli       # target/release/layerfs, one file
+```
+
+`npm pack` fails when `node/layerfs.node` is missing, so a tarball never lacks
+its addon. `node/package.json` declares `os: ["linux"]`, `cpu: ["x64"]` and
+`libc: ["glibc"]`, so npm refuses another platform with `EBADPLATFORM`; npm
+cannot check the glibc version, so an older glibc installs and fails to load.
+macOS, Windows, Linux arm64 and musl need a per-platform prebuild scheme that
+is not built; [`node/README.md`](node/README.md) is the npm page. Every
+addon, wheel and command is built with both Store engines, SQLite and
+PostgreSQL; PostgreSQL links the system's TLS library through `native-tls`, so
+a Linux build needs the OpenSSL development files. TLS for `https://` remotes
+is opt-in at build time; without it such a call is refused `Unsupported`:
+
+```bash
+npm --prefix api run build:native -- --features tls
+(cd api/python && maturin build --release --locked --features tls -o "$OUT")
+cargo +1.85.1 build --release --locked -p layerfs-cli --features tls
+```
+
+
+A sqlite Store opens with WAL and synchronous=NORMAL (owner, 2026-11-17; its
+safety gate has not run). Durable execution is NOT_RUN — disabled by owner until
+explicit reauthorization. One attempted operation; no retry or replay.
 
 ## Tests
 
-The stand-in tests need no Docker, Store or daemon: they load the real
-JavaScript over one stand-in native binding,
-`agent/test/fixture/fake-native.cjs`, which the `layerfs` CLI tests
-use too.
-
-- `node api/agent/test/calls.mjs` checks every agent call for
-  correctness against the shared case table
-  `agent/test/fixture/cases.mjs`. For each call it checks the binding
-  call made, the arguments sent, and the result returned or the
-  `LayerFSError` thrown. There is a case for every call file under
-  `agent/src/`.
-- `node --test api/cli/test/cli.test.mjs` runs the same cases through the SDK and
-  through the `layerfs` command and requires them to agree (see
-  [the `layerfs` command](docs/agent.md#the-layerfs-command)).
-- `packaging.mjs`, `trace.mjs`, `exec_output.mjs` and the backend and runtime
-  tests each check one case per command (`node <file> <case>`).
-
-Against a real Store, Docker and daemon, `test/verify/scenario.mjs` makes
-every agent call once, in two parts: `store` (Projects, Branches, files and
-history) and `workspace` (a Sandbox, one Workspace, Exec, Commit and close).
-Run each part under the E2E launcher (`tools/worktree.py run`, see
-`docs/general/parallel-worktrees.md`):
-
-- `node api/agent/test/verify/calls_real.mjs inner <part>` runs the
-  part through the SDK and checks each answer.
-- `node api/cli/test/verify/cli_real.mjs inner <part>` runs it through the SDK and
-  then as `layerfs` commands, and requires the same answers. Values that differ
-  between any two runs are masked before the comparison.
-
-### The `layerfs` command's tests
-
 ```bash
-npm --prefix api/cli install
-node --test api/cli/test/cli.test.mjs
+perl -e 'alarm 120; exec @ARGV' node --test api/node/test/calls/every-call.test.mjs
 ```
 
-The tests run the real `@layerfs/agent` JavaScript over the stand-in native
-binding that the SDK's own tests use
-(`api/agent/test/fixture/fake-native.cjs`). The binding records
-every call, so the tests need no Docker, Store or daemon. The SDK's
-`calls.mjs` checks the SDK for correctness against the shared case table
-(`api/agent/test/fixture/cases.mjs`). These tests check that the
-command is consistent with the SDK. Each case runs through the SDK in the
-test's own process and through `layerfs`. The command must make the same
-binding call with the same arguments, then either print the SDK's result as
-JSON (`workspace mount` adds `ws`) and exit 0, or exit 125 with the SDK's
-refusal. The tests also check parsing, bodies, `--text`, `--stream` and exit
-codes, that every call in the table has a case, and that `api/cli/src` has a
-command file for every SDK call file.
+They run over the real addon (build it first) in a private temporary home:
+the table, every call refused with `InvalidInput` when its arguments are
+missing, and one live flow (a Store, Init, files, bytes and a folder scope).
 
-`api/cli/test/verify/cli_real.mjs inner <store|workspace>` checks the command
-against a real Store, Docker and daemon, under the E2E launcher. It runs the
-SDK's real-Store scenario (`api/agent/test/verify/scenario.mjs`,
-every call once) through the SDK and then as `layerfs` commands, one process
-per call. Each command must give the SDK's answer. The comparison masks only
-what differs between any two runs: the project name, object ids, times, inode
-numbers and a Commit's stored bytes.
+Every test command runs under a wall limit of at most 120 s (macOS has no
+`timeout`, so `perl`'s `alarm` ends it). The other test files are listed in
+[bindings](../docs/architecture/api/front-ends/bindings.md).

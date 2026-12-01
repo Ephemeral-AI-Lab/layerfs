@@ -1,9 +1,9 @@
 //! One operation's original failures over batched public Store demands.
-use super::{read_handle::ReadSession, ReadAdmissionError, Store};
+use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
 use layerfs_history::{HistoryError, ReserveRequest, WorkspaceId};
-use layerfs_storage::StorageError;
-use layerfs_workspace::{
+use layerfs_storage::{read::CapturedLocators, StorageError};
+use layerfs_vfs::{
     CanonicalClient, FileLengths, InodeSerials, Workspace, WorkspaceError, WorkspaceResult,
 };
 use std::{
@@ -28,6 +28,53 @@ impl fmt::Display for PortError {
         write!(f, "Store port: {self:?}")
     }
 }
+impl PortError {
+    /// This failure as an object demand's Content error. A missing object and
+    /// a Content failure keep their own errors; every other failure is named
+    /// by its kind, so a refusal says which one it was (#508).
+    pub fn object_demand(&self) -> ContentError {
+        use ReadAdmissionError as Admission;
+        let what = match self {
+            Self::Storage(StorageError::ObjectMissing(_)) => return ContentError::MissingObject,
+            Self::Storage(StorageError::Content(error)) => return error.clone(),
+            Self::ConcurrentDemand => "Store object demand: concurrent demand in one operation",
+            Self::Poisoned => "Store object demand: operation state poisoned",
+            Self::History(_) => "Store object demand: history failure",
+            Self::ReadAdmission(Admission::Capacity) => "Store object demand: no reader capacity",
+            Self::ReadAdmission(Admission::Stopped) => "Store object demand: Store reader stopped",
+            Self::ReadAdmission(Admission::NoReaders) => "Store object demand: no Store readers",
+            Self::ReadAdmission(Admission::Poisoned) => "Store object demand: reader poisoned",
+            Self::Storage(StorageError::Io(_)) => "Store object demand: storage I/O failure",
+            Self::Storage(StorageError::Integrity(_)) => "Store object demand: storage integrity",
+            Self::Storage(StorageError::Unpublished(_)) => {
+                "Store object demand: unpublished object"
+            }
+            Self::Storage(StorageError::VisibilityCeiling { .. }) => {
+                "Store object demand: beyond the visibility ceiling"
+            }
+            Self::Storage(StorageError::CapacityExceeded { .. }) => {
+                "Store object demand: storage capacity exceeded"
+            }
+            Self::Storage(_) => "Store object demand: storage failure",
+        };
+        ContentError::ProviderFailure { what }
+    }
+}
+impl PortError {
+    /// Whether this failure is the requested object's own (#818 H5): a
+    /// storage failure the storage reader reports per object, exactly the
+    /// complement of its whole-demand failures
+    /// ([`layerfs_storage::read::call_failure`]: the session, transport,
+    /// admission, an unknown outcome). A refused or malformed pack, a missing
+    /// dependency, a collision or a bound met by one object is that
+    /// object's; anything outside storage fails the demand.
+    pub fn object_owned(&self) -> bool {
+        match self {
+            Self::Storage(error) => !layerfs_storage::read::call_failure(error),
+            _ => false,
+        }
+    }
+}
 impl std::error::Error for PortError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -38,30 +85,51 @@ impl std::error::Error for PortError {
         }
     }
 }
+/// One object's read in a per-object demand: its bytes or its own failure.
+pub type ObjectRead = Result<Vec<u8>, Arc<PortError>>;
+/// One regular file's length in a per-object demand, or its own failure.
+pub type LengthRead = Result<u64, Arc<PortError>>;
 /// Fresh demand custody for one operation, never stored in the immutable cache.
 pub struct StorePorts {
     store: Arc<Store>,
     scope: ObjectId,
-    reader: Result<Arc<ReadSession>, ReadAdmissionError>,
+    reader: Result<Arc<ReadSession>, Arc<PortError>>,
+    captured_reads: Option<Arc<CapturedLocators>>,
     failure: Mutex<Option<Arc<PortError>>>,
     attempting: AtomicBool,
 }
 impl Store {
     pub fn ports(self: &Arc<Self>, scope: ObjectId) -> Arc<StorePorts> {
-        self.ports_in(scope, None)
+        self.ports_in(scope, None, None)
     }
     pub fn ports_for(self: &Arc<Self>, scope: ObjectId, workspace: WorkspaceId) -> Arc<StorePorts> {
-        self.ports_in(scope, Some(workspace))
+        self.ports_in(scope, Some(workspace), None)
+    }
+    pub(crate) fn captured_ports_for(
+        self: &Arc<Self>,
+        scope: ObjectId,
+        workspace: WorkspaceId,
+        captured_reads: Option<Arc<CapturedLocators>>,
+    ) -> Arc<StorePorts> {
+        self.ports_in(scope, Some(workspace), captured_reads)
     }
     fn ports_in(
         self: &Arc<Self>,
         scope: ObjectId,
         workspace: Option<WorkspaceId>,
+        captured_reads: Option<Arc<CapturedLocators>>,
     ) -> Arc<StorePorts> {
         Arc::new(StorePorts {
             store: self.clone(),
             scope,
-            reader: self.reader(workspace),
+            // the control reader may open here, at its first use (#64)
+            reader: match workspace {
+                None => self.readers.control(),
+                Some(_) => self
+                    .reader(workspace)
+                    .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
+            },
+            captured_reads,
             failure: Mutex::new(None),
             attempting: AtomicBool::new(false),
         })
@@ -82,6 +150,7 @@ impl StorePorts {
             store: self.store.clone(),
             scope: self.scope,
             reader: self.reader.clone(),
+            captured_reads: self.captured_reads.clone(),
             failure: Mutex::new(None),
             attempting: AtomicBool::new(false),
         })
@@ -104,6 +173,15 @@ impl StorePorts {
         &self,
         call: impl FnOnce() -> Result<T, Arc<PortError>>,
     ) -> Result<T, Arc<PortError>> {
+        self.attempt_keeping(call, |_| true)
+    }
+    /// [`Self::attempt`], retaining as this operation's failure only the
+    /// failures `retain` names.
+    fn attempt_keeping<T>(
+        &self,
+        call: impl FnOnce() -> Result<T, Arc<PortError>>,
+        retain: impl FnOnce(&PortError) -> bool,
+    ) -> Result<T, Arc<PortError>> {
         self.attempting
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| Arc::new(PortError::ConcurrentDemand))?;
@@ -112,6 +190,9 @@ impl StorePorts {
             return Err(error);
         }
         call().inspect_err(|error| {
+            if !retain(error) {
+                return;
+            }
             // Retain this original failure even if an earlier observer poisoned
             // the mutex. Subsequent access still reports the poison explicitly.
             let mut first = self
@@ -136,9 +217,7 @@ impl StorePorts {
             .readers
             .admit()
             .map_err(|e| Arc::new(PortError::ReadAdmission(e)))?;
-        self.reader
-            .as_ref()
-            .map_err(|e| Arc::new(PortError::ReadAdmission(*e)))
+        self.reader.as_ref().map_err(Arc::clone)
     }
     /// Bounded grouped metadata demand, with original cardinality/order.
     pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
@@ -158,20 +237,77 @@ impl StorePorts {
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
         self.attempt(|| self.reader()?.objects_with(cache, ids))
     }
+    /// Each object's own result, in request order (#818 H5), in one demand
+    /// (`Storage::read_each_with`, the batched read's calls): an object's own
+    /// failure ([`PortError::object_owned`]) is returned for it and is not
+    /// retained as this operation's failure, so the other objects and the
+    /// operation's later demands go on; a failure of the demand, or any other
+    /// failure an object meets, fails the call and is retained, as
+    /// [`Self::objects_with`] retains it.
+    pub fn objects_each_with(
+        &self,
+        cache: &mut layerfs_storage::ReadCache,
+        ids: &[ObjectId],
+    ) -> Result<Vec<ObjectRead>, Arc<PortError>> {
+        self.attempt(|| each(ids.len(), self.reader()?.objects_each_with(cache, ids)?))
+    }
+    /// Whether the Store pays a round trip per demand and reads a grouped
+    /// demand in one (PostgreSQL; `Store::batched_reads`).
+    pub fn batched_reads(&self) -> bool {
+        self.store.batched_reads()
+    }
+    /// Whether [`Self::objects_each_with`] and [`Self::lengths_each_with`]
+    /// read their objects in one demand: the storage reader does.
+    pub fn reads_each_at_once(&self) -> bool {
+        true
+    }
+    /// [`Self::file_lengths`] through the same caller-kept caches (#818 R4).
+    pub fn lengths_with(
+        &self,
+        cache: &mut layerfs_storage::ReadCache,
+        ids: &[ObjectId],
+    ) -> Result<Vec<u64>, Arc<PortError>> {
+        self.attempt(|| self.reader()?.lengths_with(cache, ids))
+    }
+    /// Each regular file's length or its own failure (#818 H6), in one
+    /// demand (`Storage::lengths_each_with`), kept as
+    /// [`Self::objects_each_with`] keeps an object's.
+    pub fn lengths_each_with(
+        &self,
+        cache: &mut layerfs_storage::ReadCache,
+        ids: &[ObjectId],
+    ) -> Result<Vec<LengthRead>, Arc<PortError>> {
+        self.attempt(|| each(ids.len(), self.reader()?.lengths_each_with(cache, ids)?))
+    }
+}
+/// A per-object demand's results for `requested` objects: each object's own
+/// failure stays its own; the first failure that is not an object's fails
+/// the demand.
+fn each<T>(
+    requested: usize,
+    results: Vec<layerfs_storage::StorageResult<T>>,
+) -> Result<Vec<Result<T, Arc<PortError>>>, Arc<PortError>> {
+    if results.len() != requested {
+        return Err(Arc::new(PortError::Storage(StorageError::Integrity(
+            "per-object demand cardinality",
+        ))));
+    }
+    results
+        .into_iter()
+        .map(|result| match result.map_err(PortError::Storage) {
+            Ok(value) => Ok(Ok(value)),
+            Err(error) if error.object_owned() => Ok(Err(Arc::new(error))),
+            Err(error) => Err(Arc::new(error)),
+        })
+        .collect()
 }
 impl AuthenticatedObjects for StorePorts {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.attempt(|| {
             let reader = self.reader()?;
-            reader.objects(ids)
+            reader.objects(ids, self.captured_reads.as_ref())
         })
-        .map_err(|error| match error.as_ref() {
-            PortError::Storage(StorageError::ObjectMissing(_)) => ContentError::MissingObject,
-            PortError::Storage(StorageError::Content(error)) => error.clone(),
-            _ => ContentError::ProviderFailure {
-                what: "Store object demand",
-            },
-        })
+        .map_err(|error| error.object_demand())
     }
 }
 impl FileLengths for StorePorts {

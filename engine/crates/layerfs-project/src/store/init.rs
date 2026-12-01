@@ -1,14 +1,18 @@
 //! Host Init and original handoff/failure custody.
 use crate as layerfs_project;
-use layerfs_bridge::provision::{check_destination, ProviderKind, StoreManifest, StoreProfile};
+use crate::init::init_unknown_state;
 use layerfs_history::{
-    BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig,
-    HistoryError, HistoryName, InitStatistics, LayerStackId,
+    error::NameTakenState, BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog,
+    HistoryCatalogConfig, HistoryError, HistoryName, InitStatistics, LayerStackId,
 };
 use layerfs_persistence::{
-    Handles, PersistenceConfig, SealedStore, SqliteAcquisitionSchema, SqlitePersistenceProfile,
+    PersistenceConfig, SealedStore, SqliteAcquisitionSchema, SqliteHandles,
+    SqlitePersistenceProfile,
 };
 use layerfs_project::{InitCounters, InitStep, Initialized, ProjectError};
+use layerfs_protocol::provision::manifest::{
+    check_destination, ProviderKind, StoreManifest, StoreProfile,
+};
 use layerfs_storage::{port::PersistenceError, Storage, StorageError, StoragePolicy};
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::{fmt, path::PathBuf, sync::Arc, time::Instant};
@@ -76,6 +80,17 @@ pub enum InitError {
     Project(ProjectError),
     /// First Branch publication.
     History(HistoryError),
+    /// Adding a project (#506): the Store still holds that project name.
+    /// It is `NameTaken` whether the holder is live, retired or deleted;
+    /// nothing was written.
+    NameTaken(Box<NameTakenState>),
+    /// Adding a project (#506): the Store was made without the acquisition
+    /// tables (schema versions 16 to 18), refused before anything was
+    /// scanned or written. LayerFS adds no tables to an existing Store.
+    NoAcquisition,
+    /// Adding a project (#506): another add is still working in this Store
+    /// (its acquisition rows remain); nothing was begun.
+    Busy,
 }
 impl fmt::Display for InitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -96,9 +111,9 @@ pub(crate) fn initialize(
     let mut initialized = None;
     let mut branch = None;
     let result = (|| {
-        if request.store.sqlite_profile != SqlitePersistenceProfile::Disposable {
+        if !request.store.sqlite_profile.permitted() {
             return Err(InitError::Manifest(
-                "explicit Disposable Store profile required",
+                "explicit Normal Store profile required",
             ));
         }
         check_destination(
@@ -111,7 +126,7 @@ pub(crate) fn initialize(
             .store
             .clone()
             .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
-        let handles = Handles::create(config, request.policy, &request.catalog)
+        let handles = SqliteHandles::create(config, request.policy, &request.catalog)
             .map_err(InitError::Persistence)?;
         let storage = Storage::new(handles.storage.clone()).map_err(InitError::Storage)?;
         let imported = layerfs_project::init_observed(
@@ -141,7 +156,11 @@ pub(crate) fn initialize(
                     name: request.branch_name.clone(),
                     source,
                 })
-                .map_err(InitError::History)?,
+                .map_err(|error| {
+                    InitError::History(
+                        error.with_unknown(init_unknown_state(request.stack_name.as_str(), None)),
+                    )
+                })?,
         );
         let totals = handles.history.statistics().map_err(InitError::History)?;
         let counts = counters.read();
@@ -168,7 +187,7 @@ pub(crate) fn initialize(
                 locator: request.locator.clone(),
                 profile: match request.store.sqlite_profile {
                     SqlitePersistenceProfile::Durable => StoreProfile::Durable,
-                    SqlitePersistenceProfile::Disposable => StoreProfile::Disposable,
+                    SqlitePersistenceProfile::Normal => StoreProfile::Normal,
                 },
                 binding: request.catalog.binding_key.clone(),
                 cursor_key: request.catalog.cursor_key,
@@ -209,7 +228,7 @@ impl ProjectApi {
         Self
     }
     /// Imports the complete supported host tree, publishes genesis/Branch and seals.
-    /// An explicit Disposable profile is required before any Store creation.
+    /// An explicit Normal profile is required before any Store creation.
     pub fn init(
         &self,
         request: InitRequest,
@@ -227,5 +246,40 @@ impl ProjectApi {
         counters: Arc<InitCounters>,
     ) -> Result<SealedProject, Box<InitFailure>> {
         initialize(request, timer, counters)
+    }
+    /// Creates and seals one Store holding no project yet, with the
+    /// acquisition tables projects are added through (#506).
+    pub fn create_store(
+        &self,
+        request: super::live::CreateRequest,
+    ) -> Result<SealedStore, InitError> {
+        super::live::create(request)
+    }
+    /// Creates the PostgreSQL schema `request.store` selects
+    /// ([`PersistenceConfig::postgresql`]), which must not exist, as an
+    /// empty Store with the acquisition tables projects are added through
+    /// (#533 step 10b), in one transaction. An existing schema is refused
+    /// `Persistence(Refused { status: "schema exists" })` with nothing
+    /// written.
+    pub fn create_postgresql_store(
+        &self,
+        request: super::live::CreateRequest,
+    ) -> Result<(), InitError> {
+        let selection: layerfs_persistence::StoreSelection = request.store.clone();
+        super::live_open::create_postgresql(&selection, request.policy, &request.catalog)
+    }
+    /// Imports a folder as a new project of the live Store (#506), through
+    /// its admission and writer lane; the Store is neither sealed nor
+    /// replaced. `request.store` is a SQLite file or a
+    /// PostgreSQL schema made by
+    /// [`ProjectApi::create_postgresql_store`] (#533 step 10b).
+    /// `counters` follow it as for [`ProjectApi::init_observed`].
+    pub fn add_project(
+        &self,
+        request: super::live::AddRequest,
+        timer: &TimingScope<'_, Active>,
+        counters: Arc<InitCounters>,
+    ) -> Result<super::live::AddedProject, Box<super::live::AddFailure>> {
+        super::live::add(request, timer, counters)
     }
 }

@@ -1,0 +1,74 @@
+//! Thin actual deployment CLI; no launcher or shell command mode.
+use super::{
+    super::{Application, ApplicationError},
+    config,
+};
+use std::{
+    io::{self, Write},
+    net::TcpListener,
+    path::Path,
+    process::ExitCode,
+};
+
+/// Runs the Linux filesystem application from one protected configuration file.
+/// Args/env carry no key and no command; ordinary runtime execution is separate.
+pub fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(cause) => {
+            eprintln!("{cause}");
+            ExitCode::FAILURE
+        }
+    }
+}
+/// The flag that puts the daemon in a session of its own, so a daemon
+/// started from a terminal (host mode) outlives that terminal and its
+/// process group. Absent, the daemon stays where its launcher put it.
+pub const NEW_SESSION: &str = "--new-session";
+fn run() -> Result<(), ApplicationError> {
+    let usage = || {
+        ApplicationError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: layerfs-daemon --config <protected-file> [--new-session]",
+        ))
+    };
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
+        return Err(usage());
+    }
+    let path = args.next().ok_or_else(|| {
+        ApplicationError::Io(io::Error::new(io::ErrorKind::InvalidInput, "config path"))
+    })?;
+    let session = match args.next() {
+        None => false,
+        Some(flag) if flag == NEW_SESSION => true,
+        Some(_) => {
+            return Err(ApplicationError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected argument",
+            )))
+        }
+    };
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    // One attempt, before anything else: a process group leader is refused
+    // `EPERM`, and the daemon then does not start.
+    if session {
+        nix::unistd::setsid().map_err(|errno| ApplicationError::Io(errno.into()))?;
+    }
+    let setup = config::read(Path::new(&path)).map_err(ApplicationError::Io)?;
+    let listener = TcpListener::bind(&setup.listen).map_err(ApplicationError::Io)?;
+    let idle = setup.idle_exit.clone();
+    let application = Application::start(setup)?;
+    println!(
+        "LAYERFS_DAEMON_LISTEN {}",
+        listener.local_addr().map_err(ApplicationError::Io)?
+    );
+    io::stdout().flush().map_err(ApplicationError::Io)?;
+    if let Some(idle) = idle {
+        super::idle::watch(&application, idle).map_err(ApplicationError::Io)?;
+    }
+    application.serve(listener)
+}

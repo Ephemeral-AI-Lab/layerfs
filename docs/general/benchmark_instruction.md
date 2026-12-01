@@ -5,8 +5,8 @@
 How an agent runs one optimization iteration against the mounted product
 (cluster two: FUSE, daemon, Workspace, overlay) and which numbers every
 iteration must report. It was written from the R7 run
-([ledger](../../core/docs/issues/307/checks/r7-optimization-20261009/LEDGER.md),
-[second handoff](../../core/docs/issues/307/HANDOFF-R7-BEAT-A2-20261009-2.md)).
+([ledger](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/checks/r7-optimization-20261009/LEDGER.md),
+[second handoff](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/HANDOFF-R7-BEAT-A2-20261009-2.md)).
 
 This document adds no rule and lifts none, with one exception stated where
 it applies: the owner's direction of 2026-10-09 to rank the opportunities and
@@ -75,7 +75,8 @@ Gates on every kept change:
   mutations; state lives in indexed rows or in fixed-capacity caches.
 - No limit, queue, buffer, cache lifetime, thread count or timeout raised as
   the fix.
-- Permission checks, kernel writeback (off), persistence profile and public
+- Permission checks, kernel writeback (off by default; state the arm when a
+  mount opts in), persistence profile and public
   contracts unchanged.
 - No retry or replay; one attempted operation.
 - No path that recognises a benchmark command or its data.
@@ -273,7 +274,7 @@ the edit, and the sample only confirms it.
 
 ```bash
 RX_ONLY=costs,compound,transactions,native_visit_fence,native_visit_cost,job_cost \
-  python3 -B target/rx-suite.py host <summary-file> layerfs-overlay layerfs-workspace layerfs-daemon
+  python3 -B target/rx-suite.py host <summary-file> layerfs-overlay layerfs-vfs layerfs-daemon
 ```
 
 Restage a count test with the true new number in the same commit; never
@@ -576,7 +577,7 @@ restricts both the build and the run to the named integration-test binaries.
 `target/r7-iterate-all.sh <first-receipt-number> [cells]` samples the
 named cells from one build. All are in the git-ignored `target`
 directory and are lost if it is cleaned. The array positions they decode are pinned to the product's
-diagnostics source (`engine/crates/layerfs-overlay/src/diagnostics/metrics.rs`
+diagnostics source (`engine/crates/layerfs-overlay/src/backing/metrics.rs`
 and the request accounting in `engine/crates/layerfs-fuse`); a changed family or
 opcode list must be updated in the helper, which warns when the lengths
 differ.

@@ -1,6 +1,6 @@
 target/
-# The Node addon that api/scripts/build-native.mjs builds beside its crate.
-/engine/crates/layerfs-node/layerfs.node
+# The Node addon that api/scripts/native-addon.mjs builds into the package.
+/api/node/layerfs.node
 /target-linux/
 /eval/runs/
 /eval/datasets/
@@ -13,3 +13,6 @@ benchmark-results/*
 !benchmark-results/fs-bench-pro/
 benchmark-results/fs-bench-pro/*
 !benchmark-results/fs-bench-pro/optimization-history.md
+/api/python/src/layerfs/_native*.so
+/api/python/src/layerfs/__pycache__/
+/api/python/test/__pycache__/

@@ -1,17 +1,29 @@
 [package]
 name = "layerfs-persistence"
-description = "Shared physical persistence and history over durable embedded SQLite."
+description = "Shared physical persistence and history over embedded SQLite or PostgreSQL."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# S8 advisory keys: blake3("layerfs/advisory/v1\0" || catalog_id || kind || id).
+blake3 = { version = "=1.8.5", default-features = false }
+sha2 = "=0.11.0"
 layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
 layerfs-history = { path = "../../../core/crates/layerfs-history", default-features = false }
 layerfs-content = { path = "../../../core/crates/layerfs-content" }
 layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 rusqlite = { version = "=0.40.2", features = ["cache", "limits", "blob"] }
+
+# PostgreSQL Store engine (#506), always built beside SQLite. Owner-authorized new
+# dependencies for this issue: the sync `postgres` client (pinned as in the
+# #420 experiments) and one TLS connector.
+postgres = "=0.19.14"
+postgres-native-tls = "=0.5.3"
+native-tls = "=0.2.18"
+tokio = { version = "=1.54.1", features = ["rt", "net", "time"] }
+tokio-postgres = "=0.7.18"
 
 [dev-dependencies]
 blake3 = { version = "=1.8.5", default-features = false }
@@ -19,8 +31,20 @@ blake3 = { version = "=1.8.5", default-features = false }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "pthread", "signal"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
+
+# The harness self-checks its host JSON block, so its regression test needs a
+# test harness: `cargo test -p layerfs-persistence --example gc_bench`.
+[[example]]
+name = "gc_bench"
+test = true
+
+# One test in its own binary: no sibling test holds advisory keys while it
+# counts them.
+[[test]]
+name = "postgresql_session_keys"
+path = "tests/standalone/postgresql_session_keys.rs"

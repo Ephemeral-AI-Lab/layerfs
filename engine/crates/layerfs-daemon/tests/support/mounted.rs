@@ -1,13 +1,13 @@
 //! One real kernel serving assembly over an installed Store, for mounted proofs.
-use layerfs_bridge::control::{
-    MountPhase, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
-};
 use layerfs_daemon::{
-    control::{Failure, KernelConfig, KernelServing, Service, Success},
     store::Store,
+    workspace::{Failure, KernelConfig, KernelServing, Service, Success},
     Owner, OwnerConfig,
 };
 use layerfs_history::{BranchId, WorkspaceId};
+use layerfs_protocol::daemon::{
+    MountPhase, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+};
 use nix::unistd::{Gid, Uid};
 use std::{
     cell::Cell,
@@ -70,10 +70,24 @@ pub struct Harness {
 }
 impl Harness {
     pub fn new(store: Arc<Store>, directory: &Path, branch: BranchId) -> Self {
+        Self::with_profile(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+        )
+    }
+    /// [`Self::new`] whose overlay files use `profile` (a page quota, say).
+    pub fn with_profile(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
+    ) -> Self {
         let serial = Serial::take();
         let owner = Owner::start(
             &directory.join("overlay.sqlite"),
-            layerfs_overlay::ProfileConfig::default(),
+            profile,
             OwnerConfig::default(),
         )
         .unwrap();
@@ -90,6 +104,7 @@ impl Harness {
                 ready_wait: Duration::from_secs(3),
                 drain_wait: Duration::from_secs(3),
                 control: layerfs_fuse::mount::CONTROL.into(),
+                mounting: layerfs_fuse::mount::Mounting::Direct,
             })
             .unwrap(),
         );
@@ -130,6 +145,48 @@ impl Harness {
     pub fn mount(&self, tag: u8) -> ReadyMount {
         self.attach(self.bind(tag))
     }
+    /// One Attach with an explicit kernel cache profile, attempted once.
+    pub fn try_attach_with(
+        &self,
+        token: WorkspaceToken,
+        writeback: bool,
+    ) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::AttachWith {
+            token,
+            writeback,
+            name: None,
+            target: None,
+        })
+    }
+    /// One Attach at an explicit mount target, attempted once.
+    pub fn try_attach_at(&self, token: WorkspaceToken, target: &Path) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::AttachWith {
+            token,
+            writeback: false,
+            name: None,
+            target: Some(target.display().to_string()),
+        })
+    }
+    /// A new Workspace mounted with the kernel writeback cache; Ready on return.
+    pub fn mount_writeback(&self, tag: u8) -> ReadyMount {
+        match self.try_attach_with(self.bind(tag), true).unwrap().reply {
+            Reply::Ready(ready) => *ready,
+            other => panic!("{other:?}"),
+        }
+    }
+    /// One Drain, attempted once.
+    pub fn try_drain(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::Drain(token))
+    }
+    /// One normal unmount that keeps uncommitted changes (refuses them).
+    pub fn try_unmount_kept(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.execute_control(&Request::Unmount(
+            layerfs_protocol::daemon::UnmountControl {
+                token,
+                discard: false,
+            },
+        ))
+    }
     pub fn status(&self, token: WorkspaceToken) -> WorkspaceStatus {
         match self
             .service
@@ -148,18 +205,20 @@ impl Harness {
     /// `execute_control`, attempted once on the caller's thread.
     pub fn try_commit(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service
-            .execute_control(&Request::Commit(layerfs_bridge::control::CommitControl {
+            .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
                 token,
                 force: false,
                 message: None,
+                expected: None,
             }))
     }
     pub fn try_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service
-            .execute_control(&Request::Unmount(layerfs_bridge::control::UnmountControl {
+        self.service.execute_control(&Request::Unmount(
+            layerfs_protocol::daemon::UnmountControl {
                 token,
                 discard: true,
-            }))
+            },
+        ))
     }
     /// One forced terminal unmount, attempted once.
     pub fn try_force(

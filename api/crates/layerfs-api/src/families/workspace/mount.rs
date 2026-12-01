@@ -1,0 +1,80 @@
+//! `workspace.mount`: mount a project's Branch in a Sandbox, or straight on
+//! this host (`--host`, H-2), records layout 4: the mount starts the
+//! project's Store daemon there when none runs.
+use crate::dispatch::guard::scope::Rule;
+use crate::dispatch::table::Kind::{Bool, Name, Project, Text};
+use crate::dispatch::table::{a, call, opt, Call};
+use crate::dispatch::{Context, Form, Policy};
+use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_protocol::sdk::SdkValue;
+use layerfs_workspace::answers::mounted;
+use layerfs_workspace::route::send::{mount, MountRequest};
+
+const FORM: Form = Form::of(
+    &["workspace", "path"],
+    &[],
+    &[
+        "workspace",
+        "path",
+        "outcome",
+        "branch",
+        "commit",
+        "base_layer",
+        "root",
+        "id",
+        "namespace",
+    ],
+);
+
+/// Its table entry.
+pub(crate) const CALL: Call = call(
+    "workspace",
+    "mount",
+    &[a("project", Project), a("branch", Name)],
+    &[
+        opt("sandbox", Name),
+        opt("host", Bool),
+        opt("path", Text).redact_path(),
+        opt("name", Name),
+        opt("writeback", Bool),
+    ],
+    "mount a project's Branch in a Sandbox, or on this host",
+    run,
+)
+.form(&FORM)
+.scoped(Rule::WorkspaceMount)
+.policy(Policy::Mount("sandbox", "project"));
+
+/// Runs `workspace.mount`: the handle `<sandbox>:<name>` (`host:<name>`
+/// on this host), the name the Branch's own made valid when none is
+/// given; `writeback` mounts it with the kernel's writeback cache.
+/// Exactly one of `sandbox` and `host` names where it mounts, and `path`
+/// goes only with `host`: each refused `InvalidInput` before any effect.
+fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
+    let text = |name: &str| args.get_text(name).map(str::to_owned);
+    let (sandbox, host) = (text("sandbox"), args.get_bool("host"));
+    let refuse = |why: &str| Err(refused("InvalidInput", why));
+    match (&sandbox, host) {
+        (Some(_), true) => return refuse("name either --sandbox <sandbox> or --host, not both"),
+        (None, false) => {
+            return refuse(
+                "name where it mounts: --sandbox <sandbox> (from `layerfs sandbox create`), or --host to mount on this host",
+            )
+        }
+        _ => {}
+    }
+    if !host && text("path").is_some() {
+        return refuse("--path names a host mount's folder: it goes with --host");
+    }
+    let request = MountRequest {
+        project: text("project").unwrap_or_default(),
+        sandbox: sandbox.unwrap_or_default(),
+        host,
+        path: text("path"),
+        branch: text("branch"),
+        name: text("name"),
+        writeback: args.get_bool("writeback"),
+    };
+    let (home, events) = context.parts();
+    Ok(mounted(&mount(home, events, &request)?))
+}

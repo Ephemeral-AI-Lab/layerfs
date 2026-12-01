@@ -4,14 +4,13 @@ use super::{
     failure::{failed, KernelInput},
     terminal, KernelFilesystem,
 };
-use crate::{
-    attributes::Identity,
-    operations::{DirectoryStep, DirectoryStream},
-    ports::{Fence, ServiceError},
-    RequestDisposition,
-};
+use crate::{attributes::Identity, RequestDisposition};
 use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyDirectory, ReplyEmpty, Request};
 use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_vfs::{
+    ports::mount::{Fence, ServiceError},
+    requests::{DirectoryStep, DirectoryStream},
+};
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt};
 
 impl KernelFilesystem {
@@ -48,7 +47,7 @@ impl KernelFilesystem {
                     let services = services.request(&fence)?;
                     Ok::<_, ServiceError>(
                         DirectoryStream::prepare(
-                            services, mount, request, serial, handle.0, offset,
+                            services, mount, request, serial, handle.0, offset, false,
                         )
                         .await,
                     )
@@ -61,6 +60,12 @@ impl KernelFilesystem {
                     Ok(Err(failure)) if failure.rewound() => {
                         reply.error(Errno::EINVAL);
                         RequestDisposition::Complete
+                    }
+                    // The open directory's serial was dropped by an install:
+                    // this request alone answers ESTALE.
+                    Ok(Err(failure)) if failure.stale() => {
+                        reply.error(Errno::ESTALE);
+                        terminal::directory(&fence, failure).await
                     }
                     // The typed failure still owns whatever was acquired.
                     Ok(Err(failure)) if failure.fenced() => {
@@ -174,7 +179,7 @@ async fn enumerate(
             }
             Ok(DirectoryStep::Batch(batch)) => batch,
             Err(error) => {
-                reply.error(terminal::errno(error.fenced()));
+                reply.error(terminal::errno(error.fenced(), error.stale()));
                 return terminal::directory(fence, error).await;
             }
         };
@@ -216,7 +221,7 @@ async fn enumerate(
             // A fenced publication published nothing: the offered entries
             // are never sent. Any other failure here is retained.
             Err(error) => {
-                reply.error(terminal::errno(error.fenced()));
+                reply.error(terminal::errno(error.fenced(), error.stale()));
                 return terminal::directory(fence, error).await;
             }
         };

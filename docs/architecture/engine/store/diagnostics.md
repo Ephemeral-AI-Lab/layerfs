@@ -1,0 +1,202 @@
+# Diagnostics
+
+> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+
+Read-only audits of a [Store](README.md): one pinned snapshot, streamed observations, and engine checks, with no migration, checkpoint, repair or lane.
+
+| | |
+| --- | --- |
+| Source | [`diagnostic/`](../../../../engine/crates/layerfs-persistence/src/diagnostic), [`diagnostic/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/schema.rs), [`diagnostic/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/schema.rs), [`live_objects.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/live_objects.sql) |
+
+## Observations
+
+```text
+ caller (control doctor)
+   Options { quick, deadline, cancelled }
+   observer: FnMut(Observation)          <- streamed, caller keeps findings
+        |
+        v
+ SqliteHandles::open_diagnostic(path)    PostgresHandles::open_diagnostic*
+   .diagnose(options, observer)            .diagnose(options, observer)
+        |  open failed?                         |
+        v                                       v
+ sqlite_structure(path, ..)               online physical checks
+```
+
+| Part | Meaning | Source |
+| --- | --- | --- |
+| `Observation { id, outcome, message }` | One stage, such as `store.snapshot`, `store.identity`, `store.schema`, `store.database.structure`, `store.history.lineage` or `store.ordinal_blocks`; messages never carry credentials | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
+| `Outcome` | `Pass`, `Fail` (a concrete inconsistency), `Skipped` (excluded on purpose), `Unknown` (coverage not established); unsupported coverage is never a pass | same |
+| `Options.quick` | Skip exhaustive pack, canonical object and namespace or content reads | same |
+| `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict | same |
+| `Resolver` | Bounded host resolution supplied by the control layer for PostgreSQL | same |
+
+Control resolves the saved Store and its placement. A SQLite audit runs only
+in the kernel that holds the file; elsewhere control sends the worker
+operation `store.diagnose`
+([`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs);
+[Control: Doctor](../../control/doctor/README.md)).
+
+## SQLite audit
+
+```text
+ diagnose: one read transaction (run(false)) on the original file
+   pin view: history_meta incarnation     --> store.snapshot (WAL included)
+   shipped schema objects vs actual       --> store.schema
+   catalog id, binding, incarnation       --> store.identity
+     == admitted authority?  else Fail; dependent checks blocked
+   declared storage classes per table     --> store.database.types
+   integrity_check(100) | quick_check(100) --> store.database.structure
+   foreign_key_check (streamed)           --> store.database.foreign_keys
+   scan::run: inventory and decoders      --> store.history.*, store.objects.*
+ watcher thread: deadline or cancel -> interrupt the connection; joined
+```
+
+| Rule | Source |
+| --- | --- |
+| The pinned transaction includes committed WAL frames; a long audit keeps them in the log. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/run.rs) |
+| `open_diagnostic` never changes journal or checkpoint settings and never migrates. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
+| Saved schema text and every actual schema object are compared with the shipped format in the same transaction, so rewriting the saved definition after dropping a trigger does not pass. | [`diagnostic/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/schema.rs) |
+| `quick_check` excludes uniqueness and index/table equivalence; engine output is capped at 100 messages, and reaching the cap is `Unknown` coverage. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/run.rs) |
+
+Beside the audit, the doctor reads two bounded admission views on the same
+diagnostic open, each in its own read transaction: `diagnostic_mounts` (the
+live mount holders, `state <> 'done'`) and `diagnostic_done_audit` (one
+page of the retained operator-audit rows, oldest first). Neither changes an
+intent; a failed read is `Unknown`, never a release.
+
+## Structural fallback
+
+When read-only admission or the logical audit fails, `sqlite_structure`
+opens the file `READ_ONLY` under the Store open rule (with no `-shm` beside
+it, it waits for the Store's lane and holds it through its first read, then
+releases it; see [SQLite: Session](sqlite.md#session)), with `query_only`,
+`busy_timeout=0`, and runs
+`integrity_check(100)` or `quick_check(100)` in one transaction. It is a
+separate observation, not the logical audit's snapshot, and it clears
+nothing. Only `SQLITE_CORRUPT`, `SQLITE_NOTADB` or non-`ok` check rows
+confirm a structural failure; busy, permission, I/O, a missing file or an
+unknown application schema do not. A clean result says nothing about schema,
+authority, objects or history
+([`structure.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/structure.rs)).
+
+## PostgreSQL audit
+
+```text
+ connection(selection, resolver, options)          preflight session
+   hosts in configured order; each resolved address; Unix/TCP fallback;
+   TLS by the configured policy and system trust     store.connection.*
+   no overall deadline? one 10 s admission budget for both sessions
+ open_diagnostic_admitted                          pinned session
+   REPEATABLE READ READ ONLY; snapshot fingerprint   store.snapshot
+   schema, catalog id, binding, incarnation again    store.schema/.identity
+   live required objects vs 210 signatures           store.schema.objects
+   inventory and decoders                            store.history.*, ...
+ full mode only, after the snapshot ends:
+   per relation: verify_heapam / bt_index_check      store.database.relations
+```
+
+| Rule | Source |
+| --- | --- |
+| Authentication, database or schema access and a wrong saved binding are access or authority failures; dependent coverage is blocked and no corruption is inferred. The second open validates the saved identity again. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+| Admission compares the saved schema source and column definition with shipped constants on the server, from permission-independent catalogs; nothing unbounded is returned to the client to compare. | [`diagnostic/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/schema.rs) |
+| Required constraints, indexes, triggers, the trigger function and the ancestor-list functions are compared on the server with 215 normalized signatures from the shipped DDL; extra indexes are allowed; a different deparse on another server major is `Unknown`, not corruption. Nothing is created to do this. | [`contract.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/contract.rs), [`expected.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/expected.rs) |
+| Heap tables, materialized views and sequences get `verify_heapam(check_toast, skip=none)`; ready, valid B-tree indexes get `bt_index_check(heapallindexed)`. Other relations are `Unknown` without a call. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+| Missing amcheck, a missing signature or denied execution is `Unknown`; SQLSTATE `XX001`/`XX002` or returned heap rows are a `Fail` for that relation. amcheck is never installed, `bt_index_parent_check` never called, offline checksums never claimed. Heap output is capped at 100 rows. | same |
+| Randomized multi-host admission is refused rather than changing the saved selection's meaning. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs) |
+| Cancellation is carried by a scoped, joined watcher; server cancel and `ROLLBACK` get up to one more second, and an unacknowledged release is reported. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+
+Reads already admitted in the pinned transaction can stay valid after access
+is revoked; a later denied read leaves coverage incomplete. Losing the backend
+during a check is a provider failure, never invented corruption. Reports omit
+passwords, credential-bearing URLs and raw driver parameters.
+
+## One project's data
+
+`SqliteHandles::diagnose_project` and `PostgresHandles::diagnose_project`
+(`project doctor --full`) check one project in one read view (a SQLite
+read transaction; a PostgreSQL REPEATABLE READ READ ONLY view after the
+same admission), writing nothing to the Store
+([`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs)).
+
+```text
+ the live layer_stack row by id (not retired)     missing -> Fail
+ heads: main's head Layer, each live Branch's head Commit (else base Layer)
+   -> scratch heads(root, label)                  missing/foreign -> Fail
+ for each distinct root (progress done/total trees):
+   qualify_root(root, stack scope, profile)       --> Fail | Unknown
+   closure over references from the root, visited set in scratch:
+     locate (absent -> Fail "missing"), Reader reconstruct, length,
+     FinalizedObject::admit, validate_stored_children
+ returns ProjectCoverage { trees, heads, objects, failed, incomplete }
+```
+
+| Rule | Source |
+| --- | --- |
+| The object checks are the whole-Store scan's; only the set differs: the closure of the project's heads instead of every `object_location` row. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs), [`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs) |
+| Heads, the visited set and the queue live in the scratch temporary database outside the Store, removed when its connection closes; resident state is one batch of 64 identities and the Reader's caches. | [`scratch.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/scratch.rs) |
+| An object two trees of the project share is read once; each project's audit has its own visited set. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs) |
+| An object whose own check failed still has its children visited; a context failure a missing child explains is left to that child's `missing` finding. | same |
+| Every observation has id `project.data`; storage outcomes are classified as in the scan (`Unknown` for an unavailable read, never a corruption verdict). | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
+
+## Inventory and coverage
+
+| Category | Validator | Quick | Source |
+| --- | --- | --- | --- |
+| `history_meta`, `store_policy`, `scope_allocator`, `store_totals` | Catalog identity and incarnation, frozen policy, allocation bounds, totals = sums of retained Layers, Commits, winning locations and pack descriptors | yes | [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/catalog.rs) |
+| `layer_stack`, `branch`, `layer`, `"commit"` | Typed rows, identity derivation, heads, bases, parents, acyclic graph; namespace qualification once per root, scope and profile context | rows and graph yes; namespace no | [`history.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/history.rs) |
+| Commit facts | LWW and merge-unit grammar streamed in bounded windows | yes | [`facts.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/facts.rs) |
+| `layer_lineage`, `commit_lineage`, `absorbed`, `reach` | Rebuilt independently from first parents; saved run labels validated, never invented; exact overwrite counts | yes | [`lineage.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs) |
+| `pack`, `pack_unit`, `object_location` | Descriptors, framing of every record, canonical identity and every pooled or delta dependency through the existing readers | shape only | [`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs), [`reader.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/reader.rs) |
+| `inode_value_block`, `binding_hint_block`, `content_signature`, `file_digest` | 4,000-byte bound before extraction, CRC and framing including unused blocks; ring arithmetic; file bytes hashed through a bounded sink | yes, except file bytes | [`auxiliary.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/auxiliary.rs) |
+| `init_*`, `merge_operation`, `merge_record` | Row shapes, charges and owner relations; owners are never expired or deleted | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
+
+Scans use actual row keys, not contiguous ids, and include retained rows
+outside current heads ([`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs)).
+Duplicate physical copies, first-wins forward locators, allocator gaps,
+removed projects and retained unreachable data are legitimate. Advisory
+blocks, signatures and digests are reported apart from authenticated content
+loss. Graph closure and indexed scratch live in a private SQLite temporary
+file outside the Store, removed when its connection closes
+([`scratch.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/scratch.rs)).
+Quick checks can still take time that grows with the Store.
+
+## Overwrite reconstruction
+
+```text
+ for each publication at height h (source Commit S):
+   n       = newest Layer height in S's ancestry (immutable edges)
+   earlier = greatest earlier publication height whose source is a local
+             Commit ancestor of S, or a Commit first absorbed at or below n
+   covered = min(max(n, earlier), h - 1)
+   expected overwrote_count = (h - 1) - covered
+```
+
+This is the graph equation behind `covered` in
+[`lineage/records.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs)
+and `add_layer` in
+[`graph/layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs),
+evaluated before the publication joins the rebuilt absorption map. It reads
+neither saved reach answers nor saved run labels, and invalid authoritative
+graphs block it explicitly
+([`lineage.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs)).
+
+## Tests
+
+| Test | Command | Shows |
+| --- | --- | --- |
+| [`store.rs`](../../../../engine/crates/layerfs-persistence/tests/diagnostic/store.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test diagnostic store` | Audits of real Normal Stores with live WAL; damage found in full mode and named as excluded in quick mode |
+| [`overwrite.rs`](../../../../engine/crates/layerfs-persistence/tests/diagnostic/overwrite.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test diagnostic overwrite` | Exact overwrite reconstruction, including late publication and retained forks |
+| [`sqlite_structure.rs`](../../../../engine/crates/layerfs-persistence/tests/diagnostic/sqlite_structure.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test diagnostic sqlite_structure` | Raw structural errors stay distinct from unsupported schemas |
+| [`doctor_physical.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_diagnostic/doctor_physical.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_diagnostic doctor_physical` | Per-relation amcheck coverage; a missing extension is `Unknown` |
+
+The `diagnostic_*.rs` tests beside them damage one table family each
+(framing, dependencies, content, namespace, history, facts, inventory) and
+check that the audit reaches it. Without `LAYERFS_TEST_POSTGRES_URL` the
+PostgreSQL tests return without checking anything.
+
+## Related
+
+- [Store](README.md): the tables and invariants being audited.
+- [SQLite](sqlite.md), [PostgreSQL](postgresql.md): the sessions the audits open.
+- [Control: Doctor](../../control/doctor/README.md): targets, worker routing and how findings are reported.

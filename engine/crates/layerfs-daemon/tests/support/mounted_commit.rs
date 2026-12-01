@@ -1,4 +1,4 @@
-//! Rig for mounted live Commit proofs: one sealed Disposable Store built from a
+//! Rig for mounted live Commit proofs: one sealed Normal Store built from a
 //! kernel base tree, opened once and kept open, one real kernel serving
 //! assembly over it, commands launched outside the daemon, the product control
 //! Commit and three independent readings of a tree (ordinary syscalls, the
@@ -20,16 +20,16 @@ use super::{
     model::{self, Flat, Model, Stamp, DIRECTORY, FILE, SYMLINK},
     mounted::{until, Harness, COMMAND},
 };
-use layerfs_bridge::control::{ReadyMount, Reply, Request, WorkspaceToken};
 use layerfs_content::ObjectId;
 use layerfs_daemon::{
     bootstrap::open_store,
-    control::{Failure, Success},
     store::{CapturedConstruction, ReleasedOwner, Store},
+    workspace::{Failure, Success},
 };
 use layerfs_history::{
     CommitHistoryRequest, CommitId, CommitOutcome, CommitRecord, PageResult, WorkspaceId,
 };
+use layerfs_protocol::daemon::{ReadyMount, Reply, Request, WorkspaceToken};
 use layerfs_storage::ReservationBlocks;
 use nix::{
     fcntl::AT_FDCWD,
@@ -81,6 +81,14 @@ impl Rig {
     /// `build` fills an empty kernel directory. It runs once for the Store's
     /// base and once more for every `replay`, so it must be deterministic.
     pub fn built(label: &str, build: impl Fn(&Path) + 'static) -> Self {
+        Self::profiled(label, layerfs_overlay::ProfileConfig::default(), build)
+    }
+    /// [`Self::built`] whose overlay files use `profile`.
+    pub fn profiled(
+        label: &str,
+        profile: layerfs_overlay::ProfileConfig,
+        build: impl Fn(&Path) + 'static,
+    ) -> Self {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -102,7 +110,8 @@ impl Rig {
             ReservationBlocks::default(),
         )
         .unwrap();
-        let harness = Harness::new(store.clone(), &fixture.directory, fixture.branch);
+        let harness =
+            Harness::with_profile(store.clone(), &fixture.directory, fixture.branch, profile);
         Self {
             fixture,
             store,
@@ -117,6 +126,10 @@ impl Rig {
     /// Binds a new Workspace of the Branch and mounts it; Ready on return.
     pub fn mount(&self, tag: u8) -> ReadyMount {
         self.harness.mount(tag)
+    }
+    /// [`Self::mount`] with the kernel writeback cache.
+    pub fn mount_writeback(&self, tag: u8) -> ReadyMount {
+        self.harness.mount_writeback(tag)
     }
     /// One product control Commit, attempted once.
     pub fn commit(&self, token: WorkspaceToken) -> Result<Success, Failure> {

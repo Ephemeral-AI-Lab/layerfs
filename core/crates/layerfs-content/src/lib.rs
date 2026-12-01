@@ -17,32 +17,33 @@
 #![deny(missing_docs)]
 
 pub mod compare;
-mod contract;
-pub use contract::error;
+pub mod error;
 pub mod file;
 pub mod filesystem;
 pub mod merge;
 pub mod object;
-pub use contract::policy;
+pub mod policy;
+pub(crate) mod verify;
 
 pub use error::{ContentError, ContentResult};
 pub use file::{
     apply_edits, apply_edits_backed, apply_indexed_edits_view_backed, construct_bytes,
     construct_bytes_with_predecessor, construct_runs, construct_runs_with_predecessor,
     construct_stream, encode_whole_file_payload, read_all, read_all_bounded, read_range,
-    whole_file_payload, ConstructedFile, Edit, EditRecordApply, EditRecordChange,
-    EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource, Extent, ExtentCursor,
-    FileContent, FileRun, FileRuns, FileView, IndexedEditBacking, IndexedEditRequest,
-    IndexedEditSource, PredecessorBase, RunConstruction,
+    whole_file_payload, CachedEditBacking, ConstructedFile, Edit, EditCacheWork, EditRecordApply,
+    EditRecordChange, EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource,
+    Extent, ExtentCursor, FileContent, FileRun, FileRuns, FileView, IndexedEditBacking,
+    IndexedEditRequest, IndexedEditSource, PredecessorBase, RunConstruction,
+    EDIT_RECORD_CACHE_BYTES,
 };
 /// Neutral names for the same opaque construction-record protocol. Existing
 /// file-edit names remain public and refer to these identical types/trait.
 pub use file::{
     EditRecordApply as ConstructionRecordApply, EditRecordChange as ConstructionRecordChange,
     EditRecordExpected as ConstructionRecordExpected, EditRecordKey as ConstructionRecordKey,
-    IndexedEditBacking as IndexedConstructionBacking,
+    IndexedEditBacking as IndexedConstructionBacking, IndexedRecordPage,
 };
-pub use filesystem::inode::InodeChange;
+pub use filesystem::tree::inode::InodeChange;
 pub use filesystem::{
     build_filesystem, build_filesystem_streamed_backed, build_filesystem_streamed_backed_timed,
     update_filesystem, update_filesystem_streamed_backed, update_filesystem_streamed_backed_timed,

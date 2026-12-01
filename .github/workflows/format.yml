@@ -4,20 +4,10 @@
 # command in ruff.toml.
 name: format
 
+# CI is off on every branch, main included (owner, 2026-12-02): this
+# workflow runs only when started by hand (Actions tab or
+# `gh workflow run`).
 on:
-  push:
-    branches: [main]
-    paths:
-      - "tools/**/*.py"
-      - "ruff.toml"
-      - ".github/workflows/format.yml"
-  pull_request:
-    # CI runs only for main: pull requests into any other branch run nothing (owner, 2026-11-16)
-    branches: [main]
-    paths:
-      - "tools/**/*.py"
-      - "ruff.toml"
-      - ".github/workflows/format.yml"
   workflow_dispatch:
 
 permissions:

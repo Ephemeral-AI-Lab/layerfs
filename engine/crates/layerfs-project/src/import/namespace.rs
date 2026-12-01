@@ -25,9 +25,9 @@ use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage};
 use crate::import::observe::InitCounters;
 use crate::scan::Scanned;
-use layerfs_content::filesystem::directory::update::{build_directory, empty_directory};
-use layerfs_content::filesystem::inode::update::build_table;
 use layerfs_content::filesystem::root::{profile_id, FilesystemRoot};
+use layerfs_content::filesystem::tree::directory::update::{build_directory, empty_directory};
+use layerfs_content::filesystem::tree::inode::update::build_table;
 use layerfs_content::filesystem::{FilesystemObjects, InodeScope, PathName};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::{AuthenticatedObjects, FinalizedObject, ObjectId, ObjectRole};
@@ -78,7 +78,7 @@ pub(crate) fn build_namespace<'a>(
         .filter(|end| *end <= i64::MAX as u64)
         .ok_or(Failure::Capacity)?;
     progress.tick()?;
-    let save = store.begin_save().map_err(storage)?;
+    let save = store.begin_save().map_err(storage)?.publishing_in_flights();
     let built = {
         let mut sink = save.sink();
         let mut objects = FilesystemObjects::new(provider, &mut sink);

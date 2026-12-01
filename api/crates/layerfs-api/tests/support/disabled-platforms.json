@@ -1,0 +1,255 @@
+{
+  "files": {
+    "machine/legacy/record.json": {
+      "name": "legacy",
+      "platform": "$platform",
+      "state": "running",
+      "vm_name": "retained",
+      "host": "parent",
+      "ssh": {
+        "host": "example.invalid"
+      }
+    },
+    "machine/legacy/worker.json": {
+      "address": "$address",
+      "secret": "retained"
+    },
+    "store/shop/record.json": {
+      "name": "shop",
+      "kind": "sqlite",
+      "profile": "disposable",
+      "machine": "legacy"
+    },
+    "store/local/record.json": {
+      "name": "local",
+      "kind": "sqlite",
+      "profile": "disposable",
+      "machine": "$host"
+    },
+    "store/pg/record.json": {
+      "name": "pg",
+      "kind": "postgresql"
+    },
+    "store/leftover/record.json": {
+      "name": "leftover",
+      "kind": "sqlite",
+      "profile": "disposable",
+      "machine": "$host",
+      "last_transfer": {
+        "call": "store.move",
+        "from": "legacy",
+        "to": "$host",
+        "retired": false
+      }
+    },
+    "sandbox/box/record.json": {
+      "layout": 4,
+      "name": "box",
+      "machine": "legacy",
+      "platform": "$platform",
+      "id": "retained",
+      "daemons": [
+        {
+          "store": "shop",
+          "state": "started",
+          "forward": {
+            "machine": "legacy",
+            "address": "$address"
+          }
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "call": "machine.create",
+      "args": {
+        "name": "new",
+        "platform": "$platform"
+      }
+    },
+    {
+      "call": "machine.start",
+      "args": {
+        "machine": "legacy"
+      }
+    },
+    {
+      "call": "machine.update",
+      "args": {
+        "machine": "legacy",
+        "image": "unused"
+      }
+    },
+    {
+      "call": "sandbox.create",
+      "args": {
+        "name": "new",
+        "machine": "legacy"
+      }
+    },
+    {
+      "call": "workspace.mount",
+      "args": {
+        "project": "shop/api",
+        "branch": "main",
+        "sandbox": "box"
+      }
+    },
+    {
+      "call": "workspace.mount",
+      "args": {
+        "project": "pg/api",
+        "branch": "main",
+        "sandbox": "box"
+      }
+    },
+    {
+      "call": "workspace.exec",
+      "args": {
+        "workspace": "box:one",
+        "command": "touch /must-not-run"
+      }
+    },
+    {
+      "call": "workspace.commit",
+      "args": {
+        "workspace": "box:one"
+      }
+    },
+    {
+      "call": "store.move",
+      "args": {
+        "store": "local",
+        "machine": "legacy"
+      }
+    },
+    {
+      "call": "store.move",
+      "args": {
+        "store": "shop",
+        "machine": "docker"
+      }
+    },
+    {
+      "call": "store.move",
+      "args": {
+        "store": "shop",
+        "machine": "$host"
+      }
+    },
+    {
+      "call": "store.move",
+      "args": {
+        "store": "leftover",
+        "machine": "docker"
+      }
+    },
+    {
+      "call": "store.move",
+      "args": {
+        "store": "leftover",
+        "machine": "$host"
+      }
+    },
+    {
+      "call": "project.init",
+      "args": {
+        "project": "shop/new",
+        "folder": "/must-not-read"
+      }
+    },
+    {
+      "call": "backup.create",
+      "args": {
+        "store": "shop",
+        "bucket": "missing"
+      }
+    },
+    {
+      "call": "branch.fork",
+      "args": {
+        "project": "shop/api",
+        "name": "new",
+        "from": "main"
+      }
+    },
+    {
+      "call": "branch.merge",
+      "args": {
+        "project": "shop/api",
+        "branch": "a",
+        "from": "b",
+        "into": "new"
+      }
+    },
+    {
+      "call": "branch.publish",
+      "args": {
+        "project": "shop/api",
+        "branch": "work"
+      }
+    },
+    {
+      "call": "file.write",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "path": "/a",
+        "content": "x"
+      }
+    },
+    {
+      "call": "file.edit",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "path": "/a",
+        "old_string": "x",
+        "new_string": "y"
+      }
+    },
+    {
+      "call": "file.apply",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "changes": []
+      }
+    },
+    {
+      "call": "file.rm",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "path": "/a"
+      }
+    },
+    {
+      "call": "file.mkdir",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "path": "/a"
+      }
+    },
+    {
+      "call": "file.mv",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "from": "/a",
+        "to": "/b"
+      }
+    },
+    {
+      "call": "file.cp",
+      "args": {
+        "project": "shop/api",
+        "branch": "work",
+        "from": "/a",
+        "to": "/b"
+      }
+    }
+  ]
+}

@@ -24,7 +24,7 @@ pub struct SourceRows<'a> {
 /// Validated name keys of one compound job, computed before its transaction.
 pub(crate) struct CheckedChanges {
     keys: Vec<(i64, Option<i64>)>,
-    moved_directory: Option<(i64, i64)>,
+    moved_directory: Option<(i64, i64, Vec<u8>)>,
 }
 impl Overlay {
     /// Checks source custody once for the bounded point reads of one job.
@@ -85,12 +85,13 @@ impl Overlay {
             return Err(OverlayError::Invalid("created inode final"));
         }
         let moved_directory = changes.moved_directory.map(|(serial, parent)| {
-            if serial == parent || !changes.directory_entries.iter().any(|entry| {
+            let binding = changes.directory_entries.iter().find(|entry| {
                 entry.parent == parent && matches!(entry.binding, crate::Binding::Bound { serial: target, .. } if target == serial)
-            }) {
+            });
+            let Some(binding) = binding.filter(|_| serial != parent) else {
                 return Err(OverlayError::Invalid("moved directory final binding"));
-            }
-            Ok((integer(serial)?, integer(parent)?))
+            };
+            Ok((integer(serial)?, integer(parent)?, binding.name.clone()))
         }).transpose()?;
         for (index, inode) in changes.inodes.iter().enumerate() {
             check(inode)?;
@@ -194,6 +195,26 @@ impl Overlay {
         }
         self.resume_digest(changes)?;
         let carried = self.carried_digests(changes)?;
+        // Whether the job's write starts at or after the length its file had
+        // before the job; a window that does meets no payload row of a layer
+        // that was never shrunk, so it needs no shape read (`write_cells`).
+        let appended = match &changes.write {
+            None => false,
+            Some(write) => {
+                let serial = integer(write.serial)?;
+                let inherited = changes
+                    .inodes
+                    .iter()
+                    .find(|inode| inode.serial == write.serial)
+                    .map_or(0, |inode| inode.inherited_cutoff);
+                match seen.and_then(|seen| seen.seen(serial)) {
+                    Some(Some(inode)) => write.offset >= inode.size,
+                    Some(None) => write.offset >= inherited,
+                    // An inode this job creates starts from its inherited length.
+                    None => changes.created == Some(write.serial) && write.offset >= inherited,
+                }
+            }
+        };
         let mut inodes = 0_i64;
         let mut layers = Vec::with_capacity(changes.inodes.len());
         for inode in &changes.inodes {
@@ -214,6 +235,31 @@ impl Overlay {
                 .map(|(_, layer)| layer)
                 .ok_or(OverlayError::Invalid("compound payload owner"))
         };
+        // The files whose recorded names a binding change may move: those
+        // this job changed (an unlink or a rename over one changes its link
+        // count) or binds. None without a mount that records names.
+        let holders: Vec<u64> =
+            if self.open.borrow().naming.rows.is_empty() {
+                Vec::new()
+            } else {
+                changes
+                    .inodes
+                    .iter()
+                    .map(|inode| inode.serial)
+                    .chain(changes.directory_entries.iter().filter_map(
+                        |change| match change.binding {
+                            Binding::Bound { serial, .. } => Some(serial),
+                            Binding::Removed { .. } => None,
+                        },
+                    ))
+                    .collect()
+            };
+        self.note_renamed_writable(changes.directory_entries.iter().filter_map(|change| {
+            match change.binding {
+                Binding::Bound { serial, .. } if changes.created != Some(serial) => Some(serial),
+                _ => None,
+            }
+        }));
         let mut directory_entries = 0_i64;
         for (change, (parent, target)) in changes.directory_entries.iter().zip(keys) {
             let inherited = match change.binding {
@@ -222,6 +268,16 @@ impl Overlay {
             // Computed once: it decides the row and is the value the row records.
             let (added, lower) =
                 self.name_inheritance(&state, *parent, &change.name, inherited, seen)?;
+            // A writeback mount's recorded file names follow the binding.
+            self.rebind_kernel_name(
+                *parent as u64,
+                &change.name,
+                match change.binding {
+                    Binding::Bound { serial, .. } => Some(serial),
+                    Binding::Removed { .. } => None,
+                },
+                &holders,
+            );
             if target.is_some() || lower {
                 self.bind_name(&state, *parent, &change.name, *target, lower)?;
                 directory_entries += i64::from(added);
@@ -235,15 +291,25 @@ impl Overlay {
                 )? as i64;
             }
         }
-        if let Some((serial, parent)) = moved_directory {
+        if let Some((serial, parent, name)) = moved_directory {
             let key = *serial as u64;
-            let held = self.open.borrow().parents.rows.get(&key).copied();
-            if let Some((mount, old)) = held {
+            let held = self
+                .open
+                .borrow()
+                .parents
+                .rows
+                .get(&key)
+                .map(|row| (row.owner, row.parent));
+            if let Some((owner, old)) = held {
                 if old != *serial as u64 {
-                    self.open
-                        .borrow_mut()
-                        .parents
-                        .put(key, (mount, *parent as u64));
+                    self.open.borrow_mut().parents.put(
+                        key,
+                        crate::open::KernelParent {
+                            owner,
+                            parent: *parent as u64,
+                            name: name.as_slice().into(),
+                        },
+                    );
                 }
             }
         }
@@ -260,8 +326,8 @@ impl Overlay {
         if let Some(write) = &changes.write {
             let (serial, layer) = (integer(write.serial)?, layer(write.serial)?);
             match &changes.claims {
-                None => self.write_cells(serial, layer, write.offset, &write.data)?,
-                Some(claims) => self.write_claimed(serial, layer, write, claims)?,
+                None => self.write_cells(serial, layer, write.offset, &write.data, appended)?,
+                Some(claims) => self.write_claimed(serial, layer, write, claims, appended)?,
             }
         }
         for inode in &changes.inodes {

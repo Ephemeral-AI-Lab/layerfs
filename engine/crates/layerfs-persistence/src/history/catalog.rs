@@ -1,9 +1,21 @@
 //! shared backend history catalog contract delegation.
 use super::{
-    allocation, ancestry, branch, commit, hints, layerstack, merge, provider::HistoryProvider,
+    counters::allocation,
+    graph::{branch, commit, layerstack, merge},
+    index::hints,
+    lineage::ancestry,
+    provider::HistoryProvider,
 };
 use layerfs_history::*;
 impl HistoryCatalog for HistoryProvider {
+    fn query_authenticator(&self, payload: &[u8]) -> HistoryResult<[u8; 32]> {
+        layerfs_history::catalog::query::authenticate_query(
+            &self.cursor_key,
+            self.catalog_id,
+            self.incarnation,
+            payload,
+        )
+    }
     fn statistics(&self) -> HistoryResult<StoreStatistics> {
         HistoryProvider::statistics(self)
     }
@@ -13,14 +25,32 @@ impl HistoryCatalog for HistoryProvider {
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
         self.write(|tx| hints::record(tx, rows))
     }
+    fn record_overflow_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
+        if let crate::backend::Engine::Postgres(session) = &self.engine {
+            if let Some(blocks) = hints::overflow_blocks(rows) {
+                if crate::backend::postgresql::history::binding_append::eligible(session)? {
+                    return crate::backend::postgresql::history::binding_append::run(
+                        session, blocks,
+                    )
+                    .map_err(Into::into);
+                }
+            }
+        }
+        self.record_bindings(rows)
+    }
     fn bindings_of(&self, child: u64) -> HistoryResult<Vec<BindingHint>> {
         self.read(|tx| hints::of(tx, child))
     }
     fn record_file_digests(&self, rows: &[layerfs_history::FileDigest]) -> HistoryResult<()> {
-        self.write(|tx| super::digests::record(tx, rows))
+        // A window of only small files records nothing: no write transaction,
+        // so no lane row and no round trips (#768).
+        if rows.iter().all(|row| row.length < self.digest_floor) {
+            return Ok(());
+        }
+        self.write(|tx| super::index::digests::record(tx, rows, self.digest_floor))
     }
     fn file_roots(&self, contents: &[([u8; 32], u64)]) -> HistoryResult<Vec<Option<[u8; 32]>>> {
-        self.read(|tx| super::digests::roots(tx, contents))
+        super::index::digests::roots(self, contents)
     }
     fn catalog_id(&self) -> CatalogId {
         self.catalog_id
@@ -46,12 +76,26 @@ impl HistoryCatalog for HistoryProvider {
         })
     }
 
+    // One statement (#96): a Sandbox create's reach check finds its project.
     fn layer_stack_named(&self, name: &HistoryName) -> HistoryResult<Option<LayerStackRecord>> {
-        self.read(|tx| layerstack::layer_stack_named(tx, name))
+        self.read_statement(|tx| layerstack::layer_stack_named(tx, name))
+    }
+
+    // The collision statement reads the retired/deleted holder on purpose.
+    fn layer_stack_name_taken(
+        &self,
+        name: &HistoryName,
+    ) -> HistoryResult<Option<layerfs_history::error::NameTakenState>> {
+        self.read(|tx| layerstack::name_taken(tx, name))
     }
 
     fn branch(&self, id: BranchId) -> HistoryResult<Option<BranchRecord>> {
         self.read(|tx| branch::branch(tx, id))
+    }
+
+    // One statement, no visibility filter: rendering keeps a retired Branch.
+    fn branch_any(&self, id: BranchId) -> HistoryResult<Option<BranchRecord>> {
+        self.read_statement(|tx| branch::branch_any(tx, id))
     }
 
     fn branch_named(
@@ -59,11 +103,44 @@ impl HistoryCatalog for HistoryProvider {
         stack: LayerStackId,
         name: &HistoryName,
     ) -> HistoryResult<Option<BranchRecord>> {
-        self.read(|tx| branch::branch_named(tx, stack, name))
+        // One statement (#818 R1): one fenced autocommit read on PostgreSQL.
+        self.read_statement(|tx| branch::branch_named(tx, stack, name))
     }
 
     fn branch_snapshot(&self, id: BranchId) -> HistoryResult<Option<BranchSnapshot>> {
-        self.read(|tx| branch::branch_snapshot(tx, id))
+        self.read_statement(|tx| branch::branch_snapshot(tx, id))
+    }
+
+    fn branch_snapshot_with_stack_name(
+        &self,
+        id: BranchId,
+    ) -> HistoryResult<Option<(BranchSnapshot, HistoryName)>> {
+        self.read_mount_statement(|tx| branch::branch_snapshot_with_stack_name(tx, id))
+    }
+
+    fn branch_snapshot_named(
+        &self,
+        stack: &HistoryName,
+        branch: &HistoryName,
+    ) -> HistoryResult<NamedSnapshot> {
+        self.read_mount_statement(|tx| branch::branch_snapshot_named(tx, stack, branch))
+    }
+
+    fn read_context(
+        &self,
+        project: &HistoryName,
+        target: &ContextTarget,
+    ) -> HistoryResult<ReadContext> {
+        match &self.engine {
+            // One fenced statement (#818 R5).
+            crate::backend::Engine::Postgres(_) => {
+                self.read_statement(|tx| branch::read_context(tx, project, target))
+            }
+            // Today's statements in today's order: the default's body.
+            crate::backend::Engine::Sqlite(_) => {
+                layerfs_history::catalog::read_context_serial(self, project, target)
+            }
+        }
     }
 
     fn branches(
@@ -83,12 +160,38 @@ impl HistoryCatalog for HistoryProvider {
         })
     }
 
+    fn branches_from(
+        &self,
+        stack: LayerStackId,
+        from: &str,
+        inclusive: bool,
+        limit: u16,
+    ) -> HistoryResult<Vec<BranchRecord>> {
+        self.read(|tx| branch::branches_from(tx, stack, from, inclusive, limit))
+    }
+
+    fn nodes_between(
+        &self,
+        stack: LayerStackId,
+        low: &[u8; 33],
+        high: &[u8; 33],
+    ) -> HistoryResult<(Option<NodeId>, u64)> {
+        self.read(|tx| super::index::identity_range::nodes_between(tx, stack, low, high))
+    }
+
+    // One statement each (#95): a Commit's `logical.known` reads one row.
     fn commit(&self, id: CommitId) -> HistoryResult<Option<CommitRecord>> {
-        self.read(|tx| commit::commit(tx, id))
+        self.read_statement(|tx| commit::commit(tx, id))
+    }
+
+    // A lost publication reply's one lookup (#776 R1): rare, so a read
+    // transaction rather than a schema-qualified one-statement read.
+    fn commit_by_attempt(&self, attempt: CommitAttempt) -> HistoryResult<Option<CommitRecord>> {
+        self.read(|tx| commit::commit_by_attempt(tx, attempt))
     }
 
     fn layer(&self, id: LayerId) -> HistoryResult<Option<LayerRecord>> {
-        self.read(|tx| layerstack::layer(tx, id))
+        self.read_statement(|tx| layerstack::layer(tx, id))
     }
 
     fn commit_history(
@@ -115,7 +218,17 @@ impl HistoryCatalog for HistoryProvider {
         if limit == 0 || limit > layerfs_history::records::MAXIMUM_PAGE_RECORDS {
             return Err(layerfs_history::HistoryError::InvalidInput("page limit"));
         }
-        self.read(|tx| super::lineage::overwritten(tx, layer, position, usize::from(limit)))
+        self.read(|tx| {
+            super::lineage::records::overwritten(tx, layer, position, usize::from(limit))
+        })
+    }
+
+    fn published_layer(
+        &self,
+        branch: BranchId,
+        commit: CommitId,
+    ) -> HistoryResult<Option<LayerId>> {
+        self.read_statement(|tx| layerstack::published_source(tx, branch, commit))
     }
 
     fn layer_history(
@@ -152,9 +265,57 @@ impl HistoryCatalog for HistoryProvider {
         self.write(|tx| branch::fork(tx, request))
     }
 
+    fn remove_layerstack(&self, stack: LayerStackId) -> HistoryResult<()> {
+        self.write(|tx| super::graph::removal::remove_layerstack(tx, stack))
+    }
+
+    fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
+        self.write(|tx| layerstack::mark_stack_deleted(tx, stack, deleted_ms))
+    }
+
+    fn stack_deleted_ms(&self, stack: LayerStackId) -> HistoryResult<Option<i64>> {
+        self.read(|tx| layerstack::stack_deleted_ms(tx, stack))
+    }
+
     fn publish_lane(&self) -> HistoryResult<PublishLane> {
-        let hold = self.session.hold_lane()?;
-        Ok(PublishLane::new(Box::new(hold)))
+        match &self.engine {
+            crate::backend::Engine::Sqlite(session) => Ok(PublishLane::new(Box::new(
+                self.sqlite_write_session(session)?.hold_lane()?,
+            ))),
+            crate::backend::Engine::Postgres(session) => {
+                Ok(PublishLane::new(Box::new(session.hold_lane()?)))
+            }
+        }
+    }
+
+    fn publish_lane_unmoved(
+        &self,
+        branch: BranchId,
+        head: Option<CommitId>,
+        base: LayerId,
+    ) -> HistoryResult<(PublishLane, bool)> {
+        match &self.engine {
+            // On PostgreSQL the check rides in the lane's BEGIN batch (#768).
+            crate::backend::Engine::Postgres(session) => {
+                let probe = (
+                    branch.as_slice(),
+                    head.as_ref().map(|id| id.as_slice()),
+                    base.as_slice(),
+                );
+                let (hold, unmoved) = session.hold_lane_unmoved(Some(probe))?;
+                Ok((PublishLane::new(Box::new(hold)), unmoved))
+            }
+            crate::backend::Engine::Sqlite(_) => Ok((self.publish_lane()?, false)),
+        }
+    }
+
+    fn pass_publication_lane(&self) -> HistoryResult<()> {
+        match &self.engine {
+            // A SQLite publication runs in this process: once its COMMIT has
+            // answered, even with an error, nothing applies it later.
+            crate::backend::Engine::Sqlite(_) => Ok(()),
+            crate::backend::Engine::Postgres(session) => Ok(session.pass_lane()?),
+        }
     }
 
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
@@ -166,10 +327,177 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn merge_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| merge::merge_branch(tx, request))
+        self.write(|tx| merge::merge_branch(tx, request, merge::Into::New))
+    }
+
+    fn merge_into_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
+        self.write(|tx| merge::merge_branch(tx, request, merge::Into::Existing))
+    }
+
+    fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
+        self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
     }
 
     fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {
+        // #818 W4: on PostgreSQL, outside a held lane, one message whose
+        // checks run on the server; a count of zero keeps the transaction
+        // and its refusal order.
+        if let crate::backend::Engine::Postgres(session) = &self.engine {
+            use crate::backend::postgresql::history::{binding_append, reserve};
+            if request.count > 0 && binding_append::eligible(session)? {
+                return reserve::run(session, self.catalog_id, request);
+            }
+        }
         self.write(|tx| allocation::reserve_inodes(tx, self.catalog_id, request))
+    }
+
+    fn mark_path_removed(
+        &self,
+        stack: LayerStackId,
+        path: &[u8],
+        frontier_serial: u64,
+        removed_ms: i64,
+    ) -> HistoryResult<()> {
+        self.write(|tx| {
+            super::index::paths::mark(
+                tx,
+                stack,
+                path,
+                &self.trace_salt,
+                frontier_serial,
+                removed_ms,
+            )
+        })
+    }
+
+    fn remove_path(&self, request: &PathRemovalRequest) -> HistoryResult<PathRemovalOutcome> {
+        self.write(|tx| super::index::paths::remove_path(tx, request, &self.trace_salt))
+    }
+
+    fn path_removals(&self, stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>> {
+        // One statement (#818 R1), as `node_path_removals` below.
+        self.read_statement(|tx| super::index::paths::markers(tx, stack))
+    }
+
+    fn node_history_serial(&self, node: NodeId) -> HistoryResult<Option<u64>> {
+        self.read_statement(|tx| super::counters::position::node_serial(tx, node))
+    }
+
+    fn first_parent_window(
+        &self,
+        head: CommitId,
+        count: usize,
+    ) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
+        match &self.engine {
+            // One fenced statement (#818 H4).
+            crate::backend::Engine::Postgres(_) => {
+                self.read_statement(|tx| super::lineage::records::chain_window(tx, head, count))
+            }
+            // Today's statements in today's order: the default's body.
+            crate::backend::Engine::Sqlite(_) => {
+                layerfs_history::catalog::first_parent_window_serial(self, head, count)
+            }
+        }
+    }
+
+    fn node_path_removals(
+        &self,
+        stack: LayerStackId,
+        node: NodeId,
+    ) -> HistoryResult<Option<(u64, Vec<PathRemovalRecord>)>> {
+        self.read_statement(|tx| super::index::paths::node_markers(tx, stack, node))
+    }
+
+    fn retained_roots(&self, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
+        self.read(|tx| super::super::gc::mark::history::retained_roots(tx, stack))
+    }
+
+    fn get_retained_roots(&self, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
+        self.read(|tx| super::super::gc::mark::history::kept_roots(tx, stack))
+    }
+
+    fn remove_unreachable(&self, stack: LayerStackId, dry_run: bool) -> HistoryResult<u64> {
+        // The mark and the prune share one write transaction and one lane:
+        // reachability can never be older than the rows it is about to delete.
+        self.write(|tx| super::super::gc::mark::history::remove_unreachable(tx, stack, dry_run))
+    }
+
+    fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {
+        super::super::gc::admission::intents::register(self, intent)
+    }
+
+    fn gc_register_mount(
+        &self,
+        intent: &GcIntent,
+        stack: LayerStackId,
+        node: NodeId,
+    ) -> HistoryResult<layerfs_history::MountMarkers> {
+        super::super::gc::admission::intents::register_mount(self, intent, Some((stack, node)))
+    }
+
+    fn gc_release(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
+        super::super::gc::admission::intents::release(self, op_id)
+    }
+
+    fn gc_release_done(&self, op_id: &[u8; 16], evidence: &str) -> HistoryResult<bool> {
+        super::super::gc::admission::intents::release_done(self, op_id, evidence)
+    }
+
+    fn gc_mark_uncertain(&self, op_id: &[u8; 16]) -> HistoryResult<bool> {
+        super::super::gc::admission::intents::mark_uncertain(self, op_id)
+    }
+
+    fn gc_liveness(&self, intents: &[GcIntent]) -> HistoryResult<Vec<layerfs_history::Liveness>> {
+        super::super::gc::admission::intents::liveness(self, intents)
+    }
+
+    fn gc_remove_branch(
+        &self,
+        branch: BranchId,
+        removed_ms: i64,
+        intent: &GcIntent,
+    ) -> HistoryResult<()> {
+        super::super::gc::admission::intents::remove_branch(self, branch, removed_ms, intent)
+    }
+
+    fn gc_delete_stack(
+        &self,
+        stack: LayerStackId,
+        deleted_ms: i64,
+        intent: &GcIntent,
+    ) -> HistoryResult<GcDeletion> {
+        super::super::gc::admission::intents::delete_stack(self, stack, deleted_ms, intent)
+    }
+
+    fn gc_remove_path(
+        &self,
+        request: &PathRemovalRequest,
+        intent: &GcIntent,
+    ) -> HistoryResult<PathRemovalOutcome> {
+        super::super::gc::admission::intents::remove_path(self, request, intent)
+    }
+
+    fn gc_intents(&self, scope_kind: GcScopeKind, scope_id: &[u8]) -> HistoryResult<Vec<GcIntent>> {
+        super::super::gc::admission::intents::intents(self, scope_kind, scope_id)
+    }
+
+    fn gc_done_intents(&self, page: u32, limit: u32) -> HistoryResult<GcAuditPage> {
+        super::super::gc::admission::intents::done_intents(self, page, limit)
+    }
+
+    fn gc_done_intents_branch(
+        &self,
+        project: &str,
+        branch: &str,
+        after: Option<GcAuditAfter>,
+        limit: u32,
+    ) -> HistoryResult<GcBranchAuditPage> {
+        super::super::gc::admission::intents::done_intents_branch(
+            self, project, branch, after, limit,
+        )
+    }
+
+    fn gc_reconcile_machine(&self, machine: &str, incarnation: &str) -> HistoryResult<GcReconcile> {
+        super::super::gc::admission::intents::reconcile_machine(self, machine, incarnation)
     }
 }

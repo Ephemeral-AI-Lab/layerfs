@@ -106,7 +106,7 @@ def launch(args):
         "store_volume": prefix + "store",
         "command": command,
         "timeout_seconds": args.timeout,
-        "store_profile": "Disposable (SDK native route)",
+        "store_profile": "Normal (SDK native route)",
         "released": False,
     }
     receipt = directory / "receipt.json"
@@ -137,7 +137,7 @@ def launch(args):
     # the Linux engine socket, as the existing SDK verification helper uses.
     socket = "/var/run/docker.sock" if os.uname().sysname == "Darwin" else endpoint[len("unix://") :]
     env = {
-        "LAYERFS_HOME": "/layerfs-store/sdk-home",
+        "LAYERFS_ROOT": "/layerfs-store/sdk-home",
         "LAYERFS_STORE_PATH": "/layerfs-store/global/store.sqlite",
         "LAYERFS_DOCKER": "/var/run/docker.sock",
         "LAYERFS_IMAGE": resources["images"]["sandbox"],
@@ -145,7 +145,6 @@ def launch(args):
         "LAYERFS_DAEMON": str(bundle / "layerfs-daemon"),
         "LAYERFS_NATIVE": str(bundle / "layerfs.node"),
         "LAYERFS_CONTAINER_PREFIX": prefix,
-        "LAYERFS_CONSTRUCTION_WORKERS": "1",
         "LAYERFS_TRACE": "/receipts/trace.jsonl",
         "LAYERFS_DAEMON_HOST": "host.docker.internal" if os.uname().sysname == "Darwin" else "127.0.0.1",
     }

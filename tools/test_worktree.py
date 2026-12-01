@@ -28,31 +28,19 @@ class WorktreeTests(unittest.TestCase):
         self.repo.mkdir()
         for folder in (
             "core/crates/example/src",
-            "engine/vendor",
             "engine/crates/example/src",
-            "engine/crates/layerfs-api/src",
+            "api/crates/layerfs-api/src",
             ".cargo",
-            "api/agent/src",
-            "api/agent/test",
-            "api/backend/src",
-            "api/runtime/src",
-            "engine/crates/layerfs-node/src",
+            "api/node/src",
+            "api/node/test",
+            "api/crates/layerfs-node/src",
         ):
             (self.repo / folder).mkdir(parents=True)
         for name in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", "api/package.json"):
             (self.repo / name).write_text("{}\n")
-        (self.repo / "api/agent/src/index.js").write_text("export const value = 1;\n")
-        (self.repo / "api/agent/package.json").write_text(
-            '{"name": "@layerfs/agent", "exports": {".": "./src/index.js", "./package.json": "./package.json"}}\n'
-        )
-        for name in ("backend", "runtime"):
-            (self.repo / f"api/{name}/src/index.js").write_text('export * from "@layerfs/agent";\n')
-            (self.repo / f"api/{name}/package.json").write_text(
-                f'{{"name": "@layerfs/{name}", "exports": {{".": "./src/index.js"}}}}\n'
-            )
-        (self.repo / "api/cli/src").mkdir(parents=True)
-        (self.repo / "api/cli/src/layerfs.js").write_text('import "@layerfs/agent";\n')
-        (self.repo / "api/cli/package.json").write_text('{"name": "@layerfs/cli"}\n')
+        (self.repo / "api/node/src/index.js").write_text("export const value = 1;\n")
+        (self.repo / "api/node/test/calls.mjs").write_text("// test\n")
+        (self.repo / "api/node/package.json").write_text('{"name": "layerfs", "exports": {".": "./src/index.js"}}\n')
         git(self.repo, "init", "-q")
         git(self.repo, "config", "user.name", "Fixture")
         git(self.repo, "config", "user.email", "fixture@example.invalid")
@@ -72,12 +60,19 @@ class WorktreeTests(unittest.TestCase):
         self.path = self.root / "state" / resources.identity(self.repo) / "resources.json"
         self.record = resources.load(self.path)
 
+    def test_build_identity_matches_the_registered_source(self):
+        env = resources.environment(self.record, "linux")
+        self.assertEqual(env["LAYERFS_BUILD_COMMIT"], git(self.repo, "rev-parse", "HEAD").decode().strip())
+        self.assertEqual(env["LAYERFS_BUILD_DIRTY"], "false")
+        (self.repo / "Cargo.toml").write_text("changed")
+        self.assertEqual(resources.environment(self.record, "linux")["LAYERFS_BUILD_DIRTY"], "true")
+
     def test_build_identity_covers_each_product_layer(self):
         before = resources.inputs(self.record)
         for relative in (
             "core/crates/example/src/lib.rs",
             "engine/crates/example/src/lib.rs",
-            "engine/crates/layerfs-api/src/lib.rs",
+            "api/crates/layerfs-api/src/lib.rs",
         ):
             path = self.repo / relative
             path.write_text("pub fn layer() {}\n")
@@ -107,6 +102,7 @@ class WorktreeTests(unittest.TestCase):
         self.assertIn(
             "type=volume,src=" + self.record["linux_target_volume"] + ",dst=/work/target,volume-nocopy", command
         )
+        self.assertIn("type=volume,dst=/tmp", command)
         self.assertIn("sha256:build", command)
 
     def test_explicit_flags_cannot_drop_repository_profile(self):
@@ -159,17 +155,18 @@ class WorktreeTests(unittest.TestCase):
         with self.assertRaises(Refused):
             resources.inputs(self.record)
 
-    def build_bundle(self, mutate=False):
+    def build_bundle(self, mutate=False, features=None):
         target = self.repo / "target/debug"
         target.mkdir(parents=True)
         (target / "layerfs-daemon").write_bytes(b"daemon")
         (target / "layerfs-daemon").chmod(0o755)
         (target / "liblayerfs_node.dylib").write_bytes(b"addon")
-        args = SimpleNamespace(resources=str(self.path), platform="macos", profile="debug", jobs=2)
+        (target / "layerfs").write_bytes(b"command")
+        args = SimpleNamespace(resources=str(self.path), platform="macos", profile="debug", jobs=2, features=features)
 
         def execute(*a, **kw):
             if mutate:
-                (self.repo / "api/agent/src/index.js").write_text("changed\n")
+                (self.repo / "api/node/src/index.js").write_text("changed\n")
 
         with patch.object(builds, "execute", side_effect=execute), patch.object(builds, "environment", return_value={}):
             with contextlib.redirect_stdout(io.StringIO()):
@@ -182,38 +179,27 @@ class WorktreeTests(unittest.TestCase):
         # the bundle mirrors the repository layout under api/
         for name in (
             "api/package.json",
-            "api/agent/src/index.js",
-            "api/backend/src/index.js",
-            "api/runtime/src/index.js",
+            "api/node/package.json",
+            "api/node/src/index.js",
+            "api/node/test/calls.mjs",
         ):
             self.assertIn(name, manifest["files"])
-        self.assertFalse(any(name.startswith("engine/crates/layerfs-node/") for name in manifest["files"]))
-        # each package resolves by name through a shim, not a symlink
-        self.assertEqual(
-            (bundle / "api/node_modules/@layerfs/agent/index.js").read_text(),
-            'export * from "../../../agent/src/index.js";\n',
-        )
-        self.assertEqual(
-            json.loads((bundle / "api/node_modules/@layerfs/agent/package.json").read_text())["exports"],
-            {".": "./index.js"},
-        )
-        self.assertEqual(
-            (bundle / "api/node_modules/@layerfs/backend/index.js").read_text(),
-            'export * from "../../../backend/src/index.js";\n',
-        )
-        # the layerfs command, which reaches the agent through its own shim
-        self.assertIn("api/cli/src/layerfs.js", manifest["files"])
-        self.assertEqual(
-            (bundle / "api/cli/node_modules/@layerfs/agent/index.js").read_text(),
-            'export * from "../../../../agent/src/index.js";\n',
-        )
-        (self.repo / "api/agent/src/index.js").write_text("later edit\n")
-        self.assertEqual((bundle / "api/agent/src/index.js").read_text(), "export const value = 1;\n")
+        self.assertFalse(any(name.startswith("api/crates/layerfs-node/") for name in manifest["files"]))
+        self.assertIn("layerfs", manifest["files"])
+        # the package finds the addon at the bundle root, three folders up from src/
+        self.assertTrue((bundle / "api/node/src/../../../layerfs.node").resolve().is_file())
+        (self.repo / "api/node/src/index.js").write_text("later edit\n")
+        self.assertEqual((bundle / "api/node/src/index.js").read_text(), "export const value = 1;\n")
         file = bundle / "layerfs.node"
         file.chmod(0o600)
         file.write_bytes(b"corrupt")
         with self.assertRaises(Refused):
             builds.verify_bundle(bundle)
+
+    def test_build_features_reach_cargo_and_the_manifest(self):
+        bundle = self.build_bundle(features="layerfs-node/tls")
+        command = builds.verify_bundle(bundle)["command"]
+        self.assertEqual(command[command.index("--features") + 1], "layerfs-node/tls")
 
     def test_changed_build_source_cannot_publish_sealed_bundle(self):
         with self.assertRaises(Refused):

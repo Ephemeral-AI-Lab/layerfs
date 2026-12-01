@@ -3,7 +3,7 @@
 > Status: Current general guide.
 
 Source organization after `32bd3bec0`, 2026-10-05: current source links use the
-owner-selected responsibility folders. [Organization receipt](../../core/docs/issues/307/SOURCE-ORGANIZATION-RECEIPT.md)
+owner-selected responsibility folders. [Organization receipt](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SOURCE-ORGANIZATION-RECEIPT.md)
 records unchanged APIs/canonical behavior and scoped checks. Earlier product and
 benchmark source pins below retain their original evidence identity.
 
@@ -23,7 +23,7 @@ API documentation correction 2026-10-05, verified at design/source checkpoint
 S5 API addition after `f5558fc22`, 2026-10-05: `construct_runs` accepts a bounded
 `FileRuns` source (`FileRun::Data`, `Zero`, `End`) and returns `RunConstruction`.
 Explicit holes preserve the fresh streamed canonical root while complete zero
-subtrees are reused logarithmically; [implementation and evidence](../../core/docs/architecture/31-payload-streams.md)
+subtrees are reused logarithmically; [implementation and evidence](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/31-payload-streams.md)
 are separately pinned from the older handbook/benchmark source. Storage/Save
 completion rules stay the same. Backed localized editing remains P3/S10.
 
@@ -112,8 +112,8 @@ backends must not be used as instructions for the current implementation.
 Sources: [workspace](../../Cargo.toml),
 [content public surface](../../core/crates/layerfs-content/src/lib.rs),
 [storage public surface](../../core/crates/layerfs-storage/src/lib.rs),
-[history contract](../../core/crates/layerfs-history/src/contract/catalog.rs),
-[SQLite implementation round](../../core/docs/issues/302/SQLITE-IMPLEMENTATION-ROUND.md).
+[history contract](../../core/crates/layerfs-history/src/catalog/contract.rs),
+[SQLite implementation round](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/302/SQLITE-IMPLEMENTATION-ROUND.md).
 
 ## 2. Data model: know which root you hold
 
@@ -160,40 +160,40 @@ prove that it represents the file, filesystem, or authority the caller intends.
 ### 3.1 Create or open the Store
 
 Use `PersistenceConfig::sqlite(path)` and choose profile/layout explicitly before
-creation/open. The default is Durable and Monolithic. `Handles::create` refuses
+creation/open. The default is Durable and Monolithic. `SqliteHandles::create` refuses
 an existing file; use `open_writable` or `open_read_only` for an existing Store.
 
 | API | Arguments / result | Important requirement |
 | --- | --- | --- |
-| `Handles::create` | `PersistenceConfig`, `StoragePolicy`, `&HistoryCatalogConfig` → `Result<Handles, PersistenceError>` | Fresh shared WAL Store; valid policy and authority config |
-| `Handles::open_writable` | config, binding bytes, cursor key `[u8;32]` → handles | Existing supported Store; matching authority and selected profile |
-| `Handles::open_read_only` | Same open arguments | Mutations explicitly refused |
+| `SqliteHandles::create` | `PersistenceConfig`, `StoragePolicy`, `&HistoryCatalogConfig` → `Result<SqliteHandles, PersistenceError>` | Fresh shared WAL Store; valid policy and authority config |
+| `SqliteHandles::open_writable` | config, binding bytes, cursor key `[u8;32]` → handles | Existing supported Store; matching authority and selected profile |
+| `SqliteHandles::open_read_only` | Same open arguments | Mutations explicitly refused |
 | `Storage::new` | `Arc<dyn PackPersistence>` → `StorageResult<Storage>` | Reads and validates persisted policy |
 | `Storage::begin_save` | `&self` → `StorageResult<Save<'_>>` | One producer owner for a Save |
 | `Storage::reader` | `&self` → `StorageResult<Reader<'_>>` | Operation-owned authenticated read caches |
-| `Handles::seal` | consumes `Handles` → `Result<SealedStore, PersistenceError>` | Sole host provisioning owner; checkpoint once, checked close, no sidecars, release unused macOS extents; retained providers refuse |
+| `SqliteHandles::seal` | consumes `SqliteHandles` → `Result<SealedStore, PersistenceError>` | Sole host provisioning owner; checkpoint once, checked close, no sidecars, release unused macOS extents; retained providers refuse |
 
 The application supplies a stable binding key, nonzero valid catalog incarnation,
 and nonzero secret cursor key through `HistoryCatalogConfig`. Retain authority
 material outside the catalog; do not log secrets or fabricate identities from
-process IDs/time. `Handles.storage` is an `Arc<StorageProvider>`;
-`Handles.history` implements `HistoryCatalog`.
+process IDs/time. `SqliteHandles.storage` is an `Arc<StorageProvider>`;
+`SqliteHandles.history` implements `HistoryCatalog`.
 
 Composition below is a recipe, not a complete executable: `config`, `policy`,
 and `authority` are checked application inputs, and caller error conversion is
 omitted.
 
 ```rust
-let handles = Handles::create(config, policy, &authority)?;
+let handles = SqliteHandles::create(config, policy, &authority)?;
 let storage = Storage::new(handles.storage.clone())?;
 let construction = storage.policy().construction();
 let capacities = construction.capacities();
 ```
 
-Source: [configuration](../../engine/crates/layerfs-persistence/src/store/config.rs),
-[open/create](../../engine/crates/layerfs-persistence/src/store/open.rs),
-[handles](../../engine/crates/layerfs-persistence/src/store/handles.rs),
-[storage](../../core/crates/layerfs-storage/src/store/handle.rs).
+Source: [configuration](../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs),
+[open/create](../../engine/crates/layerfs-persistence/src/config/sqlite.rs),
+[handles](../../engine/crates/layerfs-persistence/src/config/sqlite.rs),
+[storage](../../core/crates/layerfs-storage/src/handle.rs).
 
 ### 3.2 Construction, read, and filesystem APIs
 
@@ -248,7 +248,7 @@ those adapters are integration work, not endpoints callers can invoke today.
 Sources: [content exports](../../core/crates/layerfs-content/src/lib.rs),
 [file construction](../../core/crates/layerfs-content/src/file/construction/bytes.rs),
 [filesystem exports](../../core/crates/layerfs-content/src/filesystem/mod.rs),
-[filesystem construction](../../core/crates/layerfs-content/src/filesystem/update.rs).
+[filesystem construction](../../core/crates/layerfs-content/src/filesystem/construction/operation.rs).
 
 ## 4. Construction and publication recipes
 
@@ -360,7 +360,7 @@ Save begins with one combined pack/value id reservation. Startup
 Large operations make explicitly counted new block reservations; a refused or
 unknown attempt is never replayed. These windows impose no total Save cap.
 Each producer owns separate Storage/Save state; no unused pack tail is shared
-across Saves. See [allocation semantics](../../core/docs/architecture/63-save-reservation-blocks.md).
+across Saves. See [allocation semantics](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/63-save-reservation-blocks.md).
 
 ### 4.3 Saved candidate to logical Commit
 
@@ -409,8 +409,8 @@ do not recycle serials after an aborted construction.
 Generation capture and live overlay reconciliation are caller responsibilities;
 this section specifies the cluster one history boundary only.
 
-Source: [history requests/outcomes](../../core/crates/layerfs-history/src/contract/records.rs),
-[semantic catalog](../../core/crates/layerfs-history/src/contract/catalog.rs).
+Source: [history requests/outcomes](../../core/crates/layerfs-history/src/records.rs),
+[semantic catalog](../../core/crates/layerfs-history/src/catalog/contract.rs).
 
 ### 4.4 Native namespace Init
 
@@ -430,7 +430,7 @@ Source: [history requests/outcomes](../../core/crates/layerfs-history/src/contra
 
 `InitRequest` supplies `source`, an `acquisition` backing
 (`&dyn layerfs_storage::port::acquisition::Acquisition`, normally the Store's
-`Handles::acquisition`), explicit stack ID and name, `scope_seed`, and a fixed
+`SqliteHandles::acquisition`), explicit stack ID and name, `scope_seed`, and a fixed
 `Instant` deadline. The Store must have been created with
 `with_sqlite_acquisition(SqliteAcquisitionSchema::Tables)` (schema versions 4–6);
 on a version 1–3 Store Init is a typed `BackendUnavailable` refusal, and there is
@@ -439,7 +439,7 @@ genesis LayerStack, not just file payload storage. The deadline is shared with
 workers; it is not a rollback boundary. Seal is a separate consuming handle lifecycle
 operation, not a substitute for either Save finish.
 
-Source: [Init API](../../engine/crates/layerfs-project/src/import/init.rs).
+Source: [Init API](../../engine/crates/layerfs-project/src/import/run.rs).
 
 Directory construction uses bounded `Acquisition::bindings` windows containing
 name, position and canonical identity; inode and alias validation retain full
@@ -448,8 +448,8 @@ owner-gated implicit snapshot; two-pass path reads keep their explicit transacti
 `dispose` can remove the empty operation record in its final bounded cleanup job.
 Existing adapters derive bindings from entries and report whether explicit release
 remains. The schema, Durable guarantees and cleanup-before-publication rule remain.
-The [work reduction selection](../../core/docs/issues/307/SPACE-AND-SCALING-PLAN-20261006.md#owner-selected-work-reduction-checkpoint)
-and [lifecycle review](../../core/docs/issues/307/A1-ACQUISITION-CONTRACT.md#owner-selected-work-reduction-and-lifecycle-review)
+The [work reduction selection](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SPACE-AND-SCALING-PLAN-20261006.md#owner-selected-work-reduction-checkpoint)
+and [lifecycle review](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/A1-ACQUISITION-CONTRACT.md#owner-selected-work-reduction-and-lifecycle-review)
 distinguish implemented access changes from compact-schema/publication proposals.
 
 ## 5. Streaming workflow and large-load behavior
@@ -561,7 +561,7 @@ collections. A fully file-count-bounded importer remains additional work.
 
 Sources: [worker scan](../../engine/crates/layerfs-project/src/import/scan.rs),
 [batch/channel](../../engine/crates/layerfs-project/src/import/batch.rs),
-[storage bounds](../../core/crates/layerfs-storage/src/store/policy.rs),
+[storage bounds](../../core/crates/layerfs-storage/src/policy.rs),
 [construction](../../core/crates/layerfs-content/src/file/construction/bytes.rs).
 
 ## 6. Localized reads, authentication, and reuse
@@ -661,28 +661,29 @@ succeeds. Do not implement guessed cleanup of shared immutable objects.
 
 Source: [Save lifecycle](../../core/crates/layerfs-storage/src/save/operation.rs),
 [Core failure rules](../../core/AGENTS.md),
-[history errors](../../core/crates/layerfs-history/src/contract/error.rs).
+[history errors](../../core/crates/layerfs-history/src/error.rs).
 
 ## 8. Persistence profiles, physical layout, and integration limits
 
 | Choice | Current behavior |
 | --- | --- |
 | Durable | Retained WAL / FULL source may compile; execution disabled until explicit owner reauthorization |
-| Disposable | Sole active profile, selected explicitly: SQLite WAL / OFF; process-crash survival, no kernel/VM-crash durability |
+| Normal | Sole SQLite Store profile since 2026-11-23, selected explicitly: SQLite WAL / NORMAL; its safety gate has not run, so only process-crash survival is claimed (the former Disposable WAL / OFF profile was removed) |
 | Monolithic | Creation layout schema1; complete pack BLOBs |
 | GroupRows | Creation layout schema2; independently stored complete encoded units |
 | GroupRowsIndexed | Creation layout schema3; group rows with covering mapping index |
 
 Source update after `727476a4d`, 2026-10-07: Persistence now opens on macOS and
 Linux, using system SQLite on macOS and the existing bundled dependency on Linux.
-Normal shared creation uses WAL for both profiles. Open verifies WAL without setting/converting
-journal mode; old memory-journal Disposable Stores must be regenerated. Profile
-identities are `sqlite-wal-full-v2` and `sqlite-wal-off-v2`. Mixed profile selection
+Shared creation uses WAL for both profiles. Open verifies WAL without setting/converting
+journal mode; old memory-journal Stores must be regenerated. Profile
+identities are `sqlite-wal-full-v2` and `sqlite-wal-normal-v2` (the removed
+Disposable profile was `sqlite-wal-off-v2`). Mixed profile selection
 on a shared WAL file is a provisioning fact and cannot be detected at open.
 
 Opening supports schemas1–3 and acquisition variants4–6 without migration.
 Retired PayloadSegments schemas7/10 remain refused; the historical
-[withdrawal](../../core/docs/issues/307/MONOLITHIC-RESTORATION-20261006.md) is unchanged.
+[withdrawal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/MONOLITHIC-RESTORATION-20261006.md) is unchanged.
 All writes take one `BEGIN IMMEDIATE` with busy timeout zero. A contended begin
 returns typed `PersistenceError::Busy`, `StorageError::Busy` or
 `HistoryError::Busy`, before write effects, with no retry or quarantine. Unknown
@@ -690,7 +691,7 @@ outcomes still quarantine the session. Separate WAL reader connections can read
 while another process holds the write lock.
 
 The macOS allocation/extent-release owner and public checkpoint API are retired.
-Host `Handles::seal()` consumes sole ownership, checkpoints TRUNCATE once, checks
+Host `SqliteHandles::seal()` consumes sole ownership, checkpoints TRUNCATE once, checks
 connection close, then verifies absence of `-wal`, `-shm` and `-journal`. The
 owner-approved macOS file-control wrapper disables and verifies persistent WAL
 before checkpoint; no sidecar is manually deleted. A retained provider refuses
@@ -704,9 +705,13 @@ requires a singly linked regular file; checks closes and removes only its owned
 temporary after a known outcome. Uncertainty retains exact custody without
 retry. This common Persistence seal applies to all callers/layouts that seal a
 Store, including Project Init and the offline history construction driver.
+Since 2026-11-18 a compaction's own seal skips this release (its rename
+replaces the sealed file), and a file that was ever one side of an APFS clone,
+which refuses the transfer before moving anything, is sealed with its
+allocation kept ([macOS extent release](../architecture/engine/store/sqlite.md#lifecycle)).
 It does not run on the live Linux daemon's shared Store. Per-pack preallocation,
 the old allocation owner and public checkpoint remain retired. See the
-[source boundary](../../core/docs/architecture/60-shared-store-foundation.md) and
+[source boundary](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/60-shared-store-foundation.md) and
 [stride1-only plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/0.1.7/macos-seal-allocation-stride1-20261007.md).
 
 Owner supersession2026-10-07 selects WAL throughout Init and Commit. The
@@ -715,7 +720,7 @@ withdrawn. The198720291ns Disposable1000 host Init observation is accepted as
 the baseline for its exact measured scope, while its original1.10× comparison
 against retained155291459ns MEMORY evidence remains FAIL (+27.966%). This is
 not a new matched pair or proof that all of the difference was caused by WAL.
-[Decision, identities and limits](../../core/docs/issues/307/PRE-S8-WAL-BASELINE-DECISION-20261007.md)
+[Decision, identities and limits](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/PRE-S8-WAL-BASELINE-DECISION-20261007.md)
 retain the regression, storage delta and independent proof. No second timing
 run or claim about daemon Commit speed accompanies this choice. Overlapping
 producers own separate Storage/Save state over the same Store; Commit does not
@@ -728,9 +733,11 @@ checkpoint/reclamation. Shared Stores must be in a named VM volume or on a local
 container filesystem, never a host-share bind mount. Each daemon's overlay is a
 separate MEMORY/OFF database and receives no global-Store profile change.
 
-The [foundation checkpoint](../../core/docs/issues/307/PRE-S8-F1-F4-20261007.md) owns
+The [foundation checkpoint](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/PRE-S8-F1-F4-20261007.md) owns
 functional evidence and remaining integration work. Durable builds but new Durable
-execution is NOT_RUN — deferred by owner for Disposable-only development. All
+execution is `NOT_RUN — disabled by owner until explicit reauthorization`. The
+Disposable rows below were measured with the former WAL / OFF profile, removed
+on 2026-11-23. All
 historical timing/storage failures below retain their original mechanisms,
 profiles, identities and verdicts. Removal of allocation is not an optimization
 claim or a pass of the old strict-allocation gate.
@@ -774,7 +781,7 @@ Init uses Monolithic layout and four construction workers. Proof checks every
 path/kind/directory metadata and deterministic selected full file metadata/content;
 it is not an exhaustive reread of every payload byte. Roots match references.
 
-Evidence: [full Init report](../../core/docs/issues/302/SQLITE-SHARED-ALLOCATION-20261005.md),
+Evidence: [full Init report](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/302/SQLITE-SHARED-ALLOCATION-20261005.md),
 [compact receipts](https://github.com/Ephemeral-AI-Lab/layerfs/tree/792715f00a2dbfcf0cb8435ae84862cce972dc90/core/docs/issues/302/checks/shared-allocation1).
 
 ### 9.2 History stride 10 → 3 → 1
@@ -826,8 +833,8 @@ cursor/cache improvements. Native Init writes a fresh namespace and exercises a
 different write-heavy Monolithic path. Durable history competitiveness therefore
 does not imply Durable Init has passed its speed gate.
 
-Evidence: [opportunity-loop results](../../core/docs/issues/302/SQLITE-OPPORTUNITY-LOOP-20261005.md),
-[owner closure results](../../core/docs/issues/302/SQLITE-OWNER-CLOSURE-RESULTS-20261005.md).
+Evidence: [opportunity-loop results](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/302/SQLITE-OPPORTUNITY-LOOP-20261005.md),
+[owner closure results](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/302/SQLITE-OWNER-CLOSURE-RESULTS-20261005.md).
 
 ### 9.3 Rejected follow-up and remaining qualification
 
@@ -839,7 +846,7 @@ at `8cbeadef0`; the other seven experimental Init cells are NOT_RUN. This failed
 experiment must not replace the retained family or be hidden as a successful
 optimization.
 
-[Durable write-cause report](../../core/docs/issues/302/SQLITE-DURABLE-WRITE-CAUSE-20261005.md)
+[Durable write-cause report](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/302/SQLITE-DURABLE-WRITE-CAUSE-20261005.md)
 contains the evidence and withdrawal. Issue #302 is closed / NOT_PLANNED; closure
 is not a claim that Durable Init satisfies its retained speed ceiling or that
 PostgreSQL/MinIO integration is complete.
@@ -867,7 +874,7 @@ with its actual identity/status rather than editing historical receipts. Follow
 ### Restored Monolithic regression checkpoint, 2026-10-06
 
 The live S7/S9 product is restored to9b74ac035 behavior at7878bbbb4; the
-payload experiment is withdrawn. The [full eight-case same-profile comparison](../../core/docs/issues/307/CLUSTER-ONE-END-REGRESSION-RESULTS-20261006.md)
+payload experiment is withdrawn. The [full eight-case same-profile comparison](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/CLUSTER-ONE-END-REGRESSION-RESULTS-20261006.md)
 uses original197d2fb7d public Project observations as cluster-one-end controls,
 not the earlier Service rows in the historical table above. Five latency screens
 pass; all eight strict allocation comparisons and joint gates fail. Correctness,
@@ -884,7 +891,7 @@ is retained, including all gate failures. The prospective final source uses
 space-scaling-v2 cases with identical inputs, cold state,30/19s caps and gates.
 
 
-The final measured [space/scaling checkpoint](../../core/docs/issues/307/SPACE-AND-SCALING-RESULTS-20261006.md) retains zero free-page
+The final measured [space/scaling checkpoint](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SPACE-AND-SCALING-RESULTS-20261006.md) retains zero free-page
 debt and empty acquisition tables in all final Stores. Three of eight latency
 screens pass; zero strict allocation/joint screens pass. Matched public-reference
 counts attribute essentially all extra VM work to acquisition, with immutable

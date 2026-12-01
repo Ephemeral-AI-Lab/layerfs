@@ -1,0 +1,66 @@
+//! Bounded original Workspace observations, never a hidden Store refresh.
+use super::{MountedWorkspace, WorkspaceApi};
+use crate::{OperationCause, OperationFailure};
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceStatus, WorkspaceToken};
+use layerfs_protocol::sdk::SdkRefusal;
+
+/// A Workspace's status as `workspace.status` reads it ([`WorkspaceApi::observe`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observed {
+    /// The daemon's Status record.
+    pub status: WorkspaceStatus,
+    /// The daemon's refusal of the Drain before it, when it refused: the
+    /// status is then read without the kernel's cached writes written out.
+    pub drain: Option<SdkRefusal>,
+}
+
+impl WorkspaceApi<'_> {
+    /// Observes existing maintained state once. No unknown outcome is settled.
+    pub fn status(
+        &mut self,
+        token: WorkspaceToken,
+    ) -> Result<WorkspaceStatus, Box<OperationFailure>> {
+        let request = Request::Status(token);
+        match self.exchange(request.clone())? {
+            Reply::Status(status) => Ok(*status),
+            reply => Err(OperationFailure::unexpected(request, reply)),
+        }
+    }
+
+    /// Writes out, once, the pages the kernel holds dirty for a writeback
+    /// Workspace's files open for writing, so a following [`Self::status`]
+    /// sees them; a no-op for a Workspace mounted without writeback. A
+    /// refusal is the daemon's answer, kept as it came.
+    pub fn drain(&mut self, token: WorkspaceToken) -> Result<(), Box<OperationFailure>> {
+        let request = Request::Drain(token);
+        match self.exchange(request.clone())? {
+            Reply::Drained(drained) if drained == token => Ok(()),
+            reply => Err(OperationFailure::unexpected(request, reply)),
+        }
+    }
+
+    /// A status as `workspace.status` reads it: for a Workspace whose Ready
+    /// receipt has the kernel's writeback cache, one [`Self::drain`] first,
+    /// so its changes are what a Commit would take; then one
+    /// [`Self::status`]. A Drain the daemon refused does not fail the read:
+    /// its refusal is [`Observed::drain`]. Any other Drain failure (a lost
+    /// or unreadable answer) is the read's failure, and no Status is sent.
+    pub fn observe(&mut self, mount: &MountedWorkspace) -> Result<Observed, Box<OperationFailure>> {
+        let token = mount.bound.token;
+        let mut drain = None;
+        if mount.writeback() {
+            match self.drain(token) {
+                Ok(()) => {}
+                Err(failure) => match &failure.cause {
+                    OperationCause::Remote(_)
+                    | OperationCause::Unexpected(Reply::SdkRefused(_)) => {
+                        drain = crate::route::daemon::refusal::refusal(&failure);
+                    }
+                    _ => return Err(failure),
+                },
+            }
+        }
+        let status = self.status(token)?;
+        Ok(Observed { status, drain })
+    }
+}
