@@ -130,15 +130,20 @@ pub fn live(rig: &Rig2) -> Vec<i32> {
         .collect()
 }
 
-/// The writer's backend: the one live proxied backend (waiting up to 10 s
-/// for closed connections' backends to exit).
+/// The mount admission backend: the live proxied backend other than the
+/// initial publication writer (index 0), waiting up to 10 s for closed
+/// connections' backends to exit (#862 Option C).
 pub fn writer(rig: &Rig2) -> i32 {
+    let pub_writer = rig.proxy.pids().first().copied().flatten();
     let mut last = Vec::new();
     super::adversary::wait_until(Duration::from_secs(10), || {
-        last = live(rig);
+        last = live(rig)
+            .into_iter()
+            .filter(|pid| Some(*pid) != pub_writer)
+            .collect();
         last.len() == 1
     });
-    assert_eq!(last.len(), 1, "one live writer backend: {last:?}");
+    assert_eq!(last.len(), 1, "one live mount admission backend: {last:?}");
     last[0]
 }
 
@@ -162,11 +167,11 @@ pub fn op_rows(store: &TestStore, op: &[u8; 16]) -> Vec<String> {
         .collect()
 }
 
-/// One read on the writer session: a call that takes the writer's turn
-/// (and reopens a quarantined writer).
+/// One mount-path read on the admission session: a call that takes the
+/// mount admission session's turn (and reopens it if quarantined).
 pub fn read(rig: &Rig2, branch: BranchId) -> Result<bool, String> {
     rig.history()
-        .branch(branch)
+        .branch_snapshot_with_stack_name(branch)
         .map(|found| found.is_some())
         .map_err(|error| format!("{error:?}"))
 }

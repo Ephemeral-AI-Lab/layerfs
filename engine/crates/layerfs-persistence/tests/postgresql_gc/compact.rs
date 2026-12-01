@@ -2940,3 +2940,68 @@ fn a_duplicate_retained_location_row_refuses_the_build() {
     assert_eq!(schema.count("pack"), packs);
     assert!(located(&handles, dead), "the dead object is still stored");
 }
+/// #862 regression: after compaction advances `catalog_incarnation` on the
+/// main writer session, an already-open `admission_peer` on the same
+/// `PostgresHandles` must observe the new generation instead of failing with
+/// `HistoryError::StaleStore`.
+#[test]
+fn admission_peer_follows_incarnation_after_compaction() {
+    let Some(url) = url() else {
+        return;
+    };
+    let schema = Schema::new(&url, "gc_compact_peer_inc");
+    let handles = PostgresHandles::create(
+        &schema.selection,
+        StoragePolicy::frozen_default(),
+        &catalog(b"store-compact-peer-inc"),
+    )
+    .unwrap();
+    let genesis = filesystem_root(&handles, 1);
+    let record = initialize(&handles, 1, genesis);
+    let br = BranchId::from_authority([1; 16]);
+    fork(&handles, record.id, br, 1);
+    // Write an unreachable object so compaction performs a full swap and
+    // increments `catalog_incarnation`.
+    let _dead = whole_file(&handles, b"unreachable-before-compaction");
+
+    let make_mount = |tag: u8| GcIntent {
+        op_id: [tag; 16],
+        kind: GcIntentKind::Mount,
+        scope_kind: GcScopeKind::Branch,
+        scope_id: br.to_bytes().to_vec(),
+        project_id: Some(record.id.to_bytes().to_vec()),
+        workspace: None,
+        sandbox: None,
+        machine: None,
+        project: Some("project-1".to_owned()),
+        branch: Some("branch-1".to_owned()),
+        owner_runtime: None,
+        owner_boot: None,
+        sandbox_generation: None,
+        machine_incarnation: None,
+        uncertain: false,
+        phase: None,
+    };
+
+    // Open and warm the dedicated mount admission peer at generation 1.
+    handles.storage.prepare_mount_writes().unwrap();
+    handles.history.gc_register(&make_mount(1)).unwrap();
+    handles.history.gc_release(&[1; 16]).unwrap();
+
+    // Compaction on the same handles advances `catalog_incarnation`.
+    let receipt = handles.compact(&request(99)).unwrap();
+    assert!(
+        receipt.generation_after > receipt.generation_before,
+        "expected compaction to advance generation: {receipt:?}"
+    );
+
+    // Subsequent mount snapshot, register, and release on the same handles
+    // must succeed at the new generation (never `StaleStore`).
+    assert!(handles
+        .history
+        .branch_snapshot_with_stack_name(br)
+        .unwrap()
+        .is_some());
+    handles.history.gc_register(&make_mount(2)).unwrap();
+    handles.history.gc_release(&[2; 16]).unwrap();
+}

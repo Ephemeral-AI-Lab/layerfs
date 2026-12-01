@@ -177,6 +177,9 @@ impl Session {
     /// Makes this session reopen after a quarantine (module docs).
     pub(crate) fn enable_reopen(&self) {
         self.reopens.store(true, Ordering::SeqCst);
+        if let Some(peer) = self.mount_session_if_open() {
+            peer.enable_reopen();
+        }
     }
 
     /// The bound a lost backend's termination waits: `lock_timeout`, 30 s
@@ -230,6 +233,10 @@ impl Session {
     /// serves (module docs). On failure the new connection is closed again
     /// and the session stays quarantined.
     fn reopen(&self, state: &mut State) -> Result<(), BackendError> {
+        self.reopen_inner(state, true)
+    }
+
+    fn reopen_inner(&self, state: &mut State, count: bool) -> Result<(), BackendError> {
         let noted = self.backend_pid.load(Ordering::SeqCst);
         for lost in state.lost.iter_mut().filter(|lost| lost.noted.is_none()) {
             lost.noted = Some(noted);
@@ -240,11 +247,17 @@ impl Session {
         self.backend_pid.store(0, Ordering::SeqCst);
         match self.settle(state) {
             Ok(()) => {
+                if let Err(error) = self.heal_mount_peer() {
+                    state.quarantine();
+                    return Err(error);
+                }
                 state.quarantined = false;
-                state.work.reopens += 1;
-                state.work.last_reopen_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |since| since.as_millis() as u64);
+                if count {
+                    state.work.reopens += 1;
+                    state.work.last_reopen_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_millis() as u64);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -252,6 +265,30 @@ impl Session {
                 Err(error)
             }
         }
+    }
+
+    /// Heals a dead or quarantined mount admission peer during the main
+    /// writer's reopen (#862 Option C) so live mounts' advisory keys and any
+    /// orphaned intent rows recover immediately on a Commit after a server
+    /// restart. Lock order is strictly one-way (`self` -> `admission_peer`).
+    fn heal_mount_peer(&self) -> Result<(), BackendError> {
+        let Some(peer) = self.mount_session_if_open() else {
+            return Ok(());
+        };
+        if !peer.reopens.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let _turn = peer
+            .admission
+            .enter(layerfs_telemetry::timer::waits::Wait::Writer)?;
+        let mut peer_state = peer.state.lock().map_err(|_| BackendError::Unknown)?;
+        if !peer_state.quarantined && !peer_state.client.alive() {
+            peer_state.quarantine();
+        }
+        if !peer_state.quarantined {
+            return Ok(());
+        }
+        peer.reopen_inner(&mut peer_state, false)
     }
 
     fn settle(&self, state: &mut State) -> Result<(), BackendError> {
@@ -297,7 +334,7 @@ impl Session {
     }
 
     /// Step 2: the new backend and the Store's generation, in one statement.
-    fn read_backend(&self, state: &mut State) -> Result<(), BackendError> {
+    pub(crate) fn read_backend(&self, state: &mut State) -> Result<(), BackendError> {
         let sql = format!(
             "SELECT h.catalog_incarnation, pg_backend_pid(), \
              (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint \
@@ -386,34 +423,31 @@ impl Session {
         Ok(())
     }
 
-    /// Step 4: each orphaned intent's row, deleted by op id. Only an
-    /// orphan whose delete was answered is forgotten.
+    /// Step 4: each orphaned intent's row, deleted by op id, bounded by
+    /// `lock_timeout` (#862). Only an orphan whose delete was answered is
+    /// forgotten; a lost reply or a lock timeout (`Busy`) keeps it for a
+    /// later reopen.
     fn release_orphans(&self, state: &mut State) -> Result<(), BackendError> {
         let orphans = std::mem::take(&mut *self.orphans.lock().map_err(|_| BackendError::Unknown)?);
         let expected = i64::try_from(self.incarnation.load(Ordering::SeqCst))
             .map_err(|_| BackendError::Integrity)?;
-        let schema = self.settings.schema.as_str();
-        let sql = statements::bare("gc_intent_release_owner")
-            .ok_or(BackendError::Integrity)?
-            .replace("{s}", schema);
         for (index, op) in orphans.iter().enumerate() {
-            let op_id = op.as_slice();
-            let released = super::transaction::immutable(
-                state,
-                schema,
-                Some(Cell::new(false)),
-                None,
-                |tx| -> Result<Vec<postgres::Row>, BackendError> {
-                    tx.typed(&sql, &[&op_id, &expected, &ORPHAN_TOKEN], 30)
-                },
-            );
-            if let Err(BackendError::Unknown) = released {
-                // This delete may not have run (its prepare's reply lost,
-                // among others): it stays, with those not yet attempted.
+            let released =
+                crate::backend::postgresql::history::release::release_orphan(
+                    self,
+                    state,
+                    op,
+                    expected,
+                    ORPHAN_TOKEN,
+                );
+            if let Err(err @ (BackendError::Unknown | BackendError::Busy)) = released {
+                // This delete may not have run (a lost prepare reply, or an
+                // operator lock timed out): it stays, with those not yet
+                // attempted.
                 if let Ok(mut kept) = self.orphans.lock() {
                     kept.extend_from_slice(&orphans[index..]);
                 }
-                return Err(BackendError::Unknown);
+                return Err(err);
             }
         }
         Ok(())

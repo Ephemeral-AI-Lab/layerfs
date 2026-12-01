@@ -72,19 +72,19 @@ struct Pin {
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "mount.by_id.first",
-        writer: [0, 0, 5, 1],
+        writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 47, 4],
     },
     Pin {
         scenario: "mount.by_id.again",
-        writer: [0, 0, 5, 1],
+        writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 42, 4],
     },
     Pin {
         scenario: "mount.by_name.first",
-        writer: [0, 0, 5, 1],
+        writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 47, 4],
     },
@@ -311,7 +311,7 @@ const POSTGRESQL_COMMIT: &[Pin] = &[
     },
     Pin {
         scenario: "unmount",
-        writer: [0, 1, 2, 0],
+        writer: [0, 1, 4, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -357,7 +357,7 @@ const SQLITE_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "mount.prefilled",
-        writer: [0, 0, 5, 1],
+        writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 47, 4],
     },
@@ -375,7 +375,7 @@ const SQLITE_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "mount.after_commit",
-        writer: [0, 0, 5, 1],
+        writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 42, 4],
     },
@@ -434,7 +434,7 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "store.prepare",
-        writer: [0, 1, 0, 1],
+        writer: [1, 2, 1, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -458,7 +458,7 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "cycle.unmount",
-        writer: [0, 1, 2, 0],
+        writer: [0, 1, 4, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -1004,5 +1004,104 @@ fn check(backend: &str, measured: &[Measured], pins: &[Pin]) {
             "{backend} {}: [writer, control, workspace] x [connects, round_trips, statements, transactions]",
             m.scenario
         );
+    }
+}
+
+/// #862 item 1 (StoreService end-to-end): while another process holds the
+/// PostgreSQL `store_lane` row AND a Commit on this daemon's `Store` is
+/// blocked waiting for that lane inside the writer FIFO, a full `Store::bind`
+/// (snapshot + `gc_register_mount` + root + whiteout) and unmount on the SAME
+/// `Store` must complete promptly via the dedicated admission peer.
+#[test]
+fn postgresql_bind_and_unmount_do_not_wait_for_same_store_blocked_commit() {
+    let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let dir = scratch("pg-862-fifo");
+    let schema = format!("lfs862_fifo_{}", std::process::id());
+    let mut selection = PostgresSelection::new(&url, &schema);
+    selection.lock_timeout_ms = 4_000;
+
+    let result = std::panic::catch_unwind(|| {
+        let handles = PostgresHandles::create(
+            &selection,
+            StoragePolicy::frozen_default(),
+            &catalog(),
+        )
+        .unwrap();
+        let storage = Storage::new(handles.storage.clone()).unwrap();
+        let branch_a = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        drop(storage);
+        let snap_a = handles
+            .history
+            .branch_snapshot(branch_a)
+            .unwrap()
+            .unwrap();
+        let branch_b = BranchId::from_authority([78; 16]);
+        handles
+            .history
+            .fork(&ForkRequest {
+                stack: snap_a.branch.stack,
+                branch: branch_b,
+                name: HistoryName::new("second").unwrap(),
+                source: ForkSource::Layer(snap_a.branch.base_layer),
+            })
+            .unwrap();
+
+        let opened = Opened::open(&dir, StoreSelection::Postgres(selection.clone()), "daemon");
+        let ws_a = opened.by_id(1, branch_a);
+        let mut change = Mutation::new(&ws_a).unwrap();
+        change.write("/blocked.txt", b"blocked\n", None).unwrap();
+        change.finish().unwrap();
+
+        // External handle `handles` holds PostgreSQL's `store_lane` row.
+        let lane = handles.history.publish_lane().expect("hold store_lane");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let elapsed = std::thread::scope(|scope| {
+            let committing = scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                let outcome = opened.commit(&ws_a);
+                let _ = done_tx.send(());
+                outcome
+            });
+            started_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                done_rx.try_recv().is_err(),
+                "Commit on ws_a must still be waiting on the held store_lane"
+            );
+
+            let started = Instant::now();
+            let ws_b = opened.by_id(2, branch_b);
+            opened.unmount(ws_b);
+            let took = started.elapsed();
+
+            drop(lane);
+            let outcome = committing.join().unwrap();
+            assert!(
+                matches!(outcome, CommitOutcome::Committed { .. }),
+                "Commit completed once lane released: {outcome:?}"
+            );
+            took
+        });
+
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "Store::bind + unmount queued behind same-Store Commit writer FIFO: {elapsed:?}"
+        );
+        opened.unmount(ws_a);
+        opened.stop();
+        drop(handles);
+    });
+
+    if let Ok(mut client) = postgres::Client::connect(&url, postgres::NoTls) {
+        let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
     }
 }

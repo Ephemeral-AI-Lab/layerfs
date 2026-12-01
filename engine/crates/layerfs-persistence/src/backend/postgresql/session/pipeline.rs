@@ -270,7 +270,7 @@ impl Session {
     }
 
     /// One flight on `state`, whose turn and lock the caller holds.
-    fn flight<T>(
+    pub(crate) fn flight<T>(
         &self,
         state: &mut State,
         requests: &[Request<'_>],

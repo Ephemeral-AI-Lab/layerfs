@@ -12,7 +12,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -433,8 +433,9 @@ pub(crate) struct Session {
     /// The `catalog_incarnation` this session opened at (spec §5.2, §10); the
     /// generation fence in [`super::transaction::Session::run_as`] compares
     /// every write transaction against it. `0` until an open's check set it,
-    /// which keeps the check's own pre-open reads unfenced.
-    pub(crate) incarnation: AtomicU64,
+    /// which keeps the check's own pre-open reads unfenced. Shared with
+    /// `admission_peer` so compaction advances both sessions' fence atomically.
+    pub(crate) incarnation: Arc<AtomicU64>,
     /// Pack rows chain locates returned (#758, `metadata::chains`).
     pub(crate) chain_packs: Mutex<super::super::metadata::chains::ChainPacks>,
     /// The intents this session registered and still holds advisory keys
@@ -463,6 +464,13 @@ pub(crate) struct Session {
     /// This session's identity in a call's reopen budget (`reopen::one_call`):
     /// unique in the process, never reused, unlike its address.
     pub(crate) identity: u64,
+    /// Separate writable session dedicated to Workspace mount snapshots,
+    /// registration and release (#862 Option C), opened lazily on
+    /// `prepare_mount_writes` or first mount admission so mounts never queue
+    /// behind an unrelated publication write in the writer's in-process FIFO.
+    pub(crate) admission_peer: Mutex<Option<Arc<Session>>>,
+    /// Whether `Session::close` has been called, refusing lazy peer creation.
+    pub(crate) closed: AtomicBool,
 }
 
 /// One session advisory key a registered intent holds: the key, and whether
@@ -520,7 +528,7 @@ impl Session {
             connector,
             lane_work: LaneWork::default(),
             backend_pid: AtomicI64::new(0),
-            incarnation: AtomicU64::new(0),
+            incarnation: Arc::new(AtomicU64::new(0)),
             chain_packs: Mutex::default(),
             held_ops: Mutex::default(),
             reopens: AtomicBool::new(false),
@@ -528,6 +536,8 @@ impl Session {
             sdk_writes: AtomicBool::new(false),
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
+            admission_peer: Mutex::new(None),
+            closed: AtomicBool::new(false),
         })
     }
     pub(crate) fn connect(
@@ -561,7 +571,7 @@ impl Session {
             connector,
             lane_work: LaneWork::default(),
             backend_pid: AtomicI64::new(0),
-            incarnation: AtomicU64::new(0),
+            incarnation: Arc::new(AtomicU64::new(0)),
             chain_packs: Mutex::default(),
             held_ops: Mutex::default(),
             reopens: AtomicBool::new(false),
@@ -569,6 +579,8 @@ impl Session {
             sdk_writes: AtomicBool::new(false),
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
+            admission_peer: Mutex::new(None),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -697,11 +709,106 @@ impl Session {
         Ok(())
     }
 
+    /// Whether this session currently holds advisory keys for `op`.
+    pub(crate) fn holds_op(&self, op: &[u8; 16]) -> bool {
+        self.held_ops
+            .lock()
+            .ok()
+            .is_some_and(|ops| ops.contains_key(op))
+    }
+
+    /// Closes this session's admission queue and any lazy mount admission peer.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.admission.close();
+        if let Some(peer) = self.mount_session_if_open() {
+            peer.close();
+        }
+    }
+
+    /// Returns the dedicated mount admission peer if already opened.
+    pub(crate) fn mount_session_if_open(&self) -> Option<Arc<Session>> {
+        self.admission_peer
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Returns (opening lazily on first use) the dedicated writable session for
+    /// Workspace mount snapshots, registration and release (#862 Option C).
+    /// Never locks `self.admission` or `self.state`, so mounts cannot queue
+    /// behind an active publication write on the main writer session.
+    pub(crate) fn mount_session(&self) -> Result<Arc<Session>, BackendError> {
+        if !self.writable {
+            return Err(BackendError::ReadOnly);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(BackendError::Closed);
+        }
+        let mut guard = self
+            .admission_peer
+            .lock()
+            .map_err(|_| BackendError::Unknown)?;
+        if let Some(peer) = guard.as_ref() {
+            return Ok(peer.clone());
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(BackendError::Closed);
+        }
+        let client = self.connector.connect_ordinary()?;
+        let peer = Arc::new(Session {
+            admission: Admission::default(),
+            state: Mutex::new(State {
+                client: super::driver::Driver::Ordinary(client),
+                statements: HashMap::new(),
+                quarantined: false,
+                work: SqlWork {
+                    connects: 1,
+                    ..SqlWork::default()
+                },
+                backend: None,
+                lost: Vec::new(),
+                closed: 0,
+            }),
+            lane: Mutex::new(None),
+            writable: true,
+            paired_immutable_reads: true,
+            settings: self.settings.clone(),
+            server_version: OnceLock::new(),
+            policy: OnceLock::new(),
+            connector: self.connector.clone(),
+            lane_work: LaneWork::default(),
+            backend_pid: AtomicI64::new(0),
+            incarnation: Arc::clone(&self.incarnation),
+            chain_packs: Mutex::default(),
+            held_ops: Mutex::default(),
+            reopens: AtomicBool::new(self.reopens.load(Ordering::SeqCst)),
+            mount_writes: AtomicBool::new(false),
+            sdk_writes: AtomicBool::new(false),
+            orphans: Mutex::default(),
+            identity: super::reopen::identity(),
+            admission_peer: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        });
+        {
+            let mut state = peer.state.lock().map_err(|_| BackendError::Unknown)?;
+            peer.read_backend(&mut state)?;
+        }
+        *guard = Some(peer.clone());
+        Ok(peer)
+    }
+
     pub(crate) fn diagnostics(&self) -> Result<SqlWork, BackendError> {
-        let state = self.state.lock().map_err(|_| BackendError::Unknown)?;
-        let mut work = state.work;
-        work.connects += self.lane_work.connects.load(Ordering::Relaxed);
-        work.round_trips += self.lane_work.round_trips.load(Ordering::Relaxed);
+        let mut work = {
+            let state = self.state.lock().map_err(|_| BackendError::Unknown)?;
+            let mut work = state.work;
+            work.connects += self.lane_work.connects.load(Ordering::Relaxed);
+            work.round_trips += self.lane_work.round_trips.load(Ordering::Relaxed);
+            work
+        };
+        if let Some(peer) = self.mount_session_if_open() {
+            work.accumulate(&peer.diagnostics()?);
+        }
         Ok(work)
     }
 }

@@ -33,8 +33,17 @@ pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryRe
     match &provider.engine {
         Engine::Sqlite(_) => provider.write(|tx| release_in(tx, op_id)),
         // The op's keys are taken, and kept or dropped, inside the
-        // release's own writer turn (`release.rs`).
-        Engine::Postgres(session) => released(session, op_id)?.answer,
+        // release's own turn (`release.rs`). Mount ops live on the dedicated
+        // admission peer (#862 Option C); non-mount ops live on `session`.
+        Engine::Postgres(session) => {
+            if session.holds_op(op_id) {
+                released(session, op_id)?.answer
+            } else if let Some(peer) = session.mount_session_if_open() {
+                released(&peer, op_id)?.answer
+            } else {
+                released(session, op_id)?.answer
+            }
+        }
     }
 }
 
@@ -106,6 +115,9 @@ pub(crate) fn release_done(
             let retained = provider.write(|tx| retain_done_in(tx, op_id, evidence))?;
             if retained {
                 let _ = session_unlock_op(session, op_id);
+                if let Some(peer) = session.mount_session_if_open() {
+                    let _ = session_unlock_op(&peer, op_id);
+                }
             }
             Ok(retained)
         }

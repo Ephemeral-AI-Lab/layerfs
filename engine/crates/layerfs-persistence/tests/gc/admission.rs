@@ -957,3 +957,90 @@ fn hex16(bytes: &[u8; 16]) -> String {
     }
     out
 }
+
+
+/// #862 item 3: SQLite clean Branch mount registration takes 3 statements / 1 tx
+/// (`BEGIN IMMEDIATE`, conditional `mount_insert`, `COMMIT`), release takes
+/// 3 statements / 1 tx, and all non-clean cases (missing Branch, conflicting
+/// live op, dead-row settlement, retained `done` op) fall through cleanly
+/// inside the same transaction.
+#[test]
+fn sqlite_mount_register_fast_path_counts_and_fallbacks() {
+    let temp = Temp::new("sqlite-mount-fast-path");
+    let handles = SqliteHandles::create(
+        config(&temp.join("store.sqlite")),
+        layerfs_storage::StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            cursor_key: CURSOR,
+            binding_key: BINDING.to_vec(),
+            incarnation: 3,
+        },
+    )
+    .unwrap();
+    let (project_id, branch) = project(&handles.history);
+
+    // Warm statement cache with one mount/release cycle.
+    handles
+        .history
+        .gc_register(&mount(project_id, branch, 1))
+        .unwrap();
+    handles.history.gc_release(&op(1)).unwrap();
+
+    let before = handles.diagnostics().unwrap();
+    handles
+        .history
+        .gc_register(&mount(project_id, branch, 2))
+        .unwrap();
+    let after_reg = handles.diagnostics().unwrap();
+    handles.history.gc_release(&op(2)).unwrap();
+    let after_rel = handles.diagnostics().unwrap();
+
+    assert_eq!(
+        (
+            after_reg.statements - before.statements,
+            after_reg.transactions - before.transactions,
+            after_reg.commits - before.commits,
+        ),
+        (3, 1, 1),
+        "SQLite clean mount register must be 3 statements / 1 tx"
+    );
+    assert_eq!(
+        (
+            after_rel.statements - after_reg.statements,
+            after_rel.transactions - after_reg.transactions,
+            after_rel.commits - after_reg.commits,
+        ),
+        (3, 1, 1),
+        "SQLite owner release stays at 3 statements / 1 tx"
+    );
+
+    // Fallback 1: missing Branch returns Missing::Branch.
+    let missing = BranchId::from_authority([0xEE; 16]);
+    let err = handles
+        .history
+        .gc_register(&mount(project_id, missing, 3))
+        .unwrap_err();
+    assert!(matches!(err, HistoryError::Missing(_)), "{err:?}");
+
+    // Fallback 2: live conflicting operation returns BusyOp.
+    let live_op = removal(project_id, 4);
+    handles.history.gc_register(&live_op).unwrap();
+    let err = handles
+        .history
+        .gc_register(&mount(project_id, branch, 5))
+        .unwrap_err();
+    assert!(matches!(err, HistoryError::BusyOp(_)), "{err:?}");
+    handles.history.gc_release(&op(4)).unwrap();
+
+    // Fallback 3: retained `done` op id is still refused.
+    handles
+        .history
+        .gc_register(&mount(project_id, branch, 6))
+        .unwrap();
+    assert!(handles.history.gc_release_done(&op(6), "repaired").unwrap());
+    let err = handles
+        .history
+        .gc_register(&mount(project_id, branch, 6))
+        .unwrap_err();
+    assert!(matches!(err, HistoryError::Conflict(_)), "{err:?}");
+}

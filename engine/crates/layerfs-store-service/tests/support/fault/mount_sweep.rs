@@ -149,13 +149,26 @@ fn run(
         &store.selection_via(&proxied(store, proxy)),
         LOCK_TIMEOUT_MS,
     );
-    let writer_index = proxy.pids().len();
     let service = Service::open(store, selection);
-    let writer = proxy.pids()[writer_index].expect("the writer's backend");
     if let Some(prefilled) = service.service.store.prefill_reader() {
         prefilled.unwrap();
     }
     let warm = service.bind(branch);
+    // Under #862 Option C, mount/unmount and session advisory keys live on
+    // the dedicated admission peer opened during the first bind.
+    let pids: Vec<i32> = proxy.pids().into_iter().flatten().collect();
+    let writer: i32 = store
+        .admin()
+        .query_one(
+            concat!(
+                "SELECT pid FROM pg_locks ",
+                "WHERE locktype = 'advisory' AND objsubid = 1 ",
+                "AND granted AND pid = ANY($1) LIMIT 1",
+            ),
+            &[&pids],
+        )
+        .unwrap()
+        .get(0);
     service.unmount(warm);
     let (window, ok, error) = match flight {
         Flight::Mount => {

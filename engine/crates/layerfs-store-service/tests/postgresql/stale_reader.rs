@@ -119,6 +119,7 @@ struct Proxied {
     proxy: FaultProxy,
     service: Service,
     writer: i32,
+    admission: i32,
 }
 
 fn open_proxied(store: &TestStore) -> Proxied {
@@ -140,6 +141,9 @@ fn open_proxied_with(store: &TestStore, idle_check_ms: u32) -> Proxied {
         layerfs_persistence::StoreSelection::Postgres(selection),
     );
     let writer = proxy.pids()[0].expect("the writer's pid");
+    let before_prepare = proxy.pids().len();
+    service.service.opened.prepare_mounts().unwrap();
+    let admission = proxy.pids()[before_prepare].expect("the mount admission peer's pid");
     if let Some(prefilled) = service.service.store.prefill_reader() {
         prefilled.unwrap();
     }
@@ -147,17 +151,19 @@ fn open_proxied_with(store: &TestStore, idle_check_ms: u32) -> Proxied {
         proxy,
         service,
         writer,
+        admission,
     }
 }
 
 impl Proxied {
-    /// Backends of this service still running, except the writer.
+    /// Backends of this service still running, except the writer and its mount
+    /// admission peer (#862 Option C).
     fn readers(&self, admin: &mut postgres::Client) -> Vec<i32> {
         self.proxy
             .pids()
             .into_iter()
             .flatten()
-            .filter(|pid| *pid != self.writer && alive(admin, *pid))
+            .filter(|pid| *pid != self.writer && *pid != self.admission && alive(admin, *pid))
             .collect()
     }
 }
@@ -313,6 +319,7 @@ fn an_idle_writer_terminated_between_mounts() {
     let p = open_proxied(&store);
     let warm = p.service.bind(branch);
     p.service.unmount(warm);
+    assert!(terminate(&mut admin, p.admission));
     assert!(terminate(&mut admin, p.writer));
     std::thread::sleep(Duration::from_millis(200));
     let first = p.service.try_bind(branch);
