@@ -71,21 +71,20 @@ pub struct StoreConnect {
 /// fix, which names the address `<url>` and the user `<user>`, never text
 /// of the URL: the address alone, the login given apart (`new`: the
 /// Store's first connect, which needs it; on a connected Store only when
-/// the URL may hold one).
+/// the URL may hold one). [`refuse_multihost`]'s refusal gets the same line
+/// with `<one-server-url>` for the address (#812).
 pub fn refuse_url(store: &str, url: &str, new: bool) -> Result<()> {
     // a URL that is not a PostgreSQL one is refused without a fix: its login
     // cannot be told apart, so no line may repeat it
     address::scheme(url)?;
-    refuse_login(url)
-        .and_then(|()| refuse_multihost(url))
-        .map_err(|refusal| {
-            let login = match new || holds_login(url) {
-                true => " --user <user> --password-stdin",
-                false => "",
-            };
-            let fix = format!("layerfs store connect {} <url>{login}", shell_word(store));
-            with_fix(refusal, fix)
-        })
+    let login = match new || holds_login(url) {
+        true => " --user <user> --password-stdin",
+        false => "",
+    };
+    let store = shell_word(store);
+    let fix = |address: &str| format!("layerfs store connect {store} {address}{login}");
+    refuse_login(url).map_err(|refusal| with_fix(refusal, fix("<url>")))?;
+    refuse_multihost(url).map_err(|refusal| with_fix(refusal, fix("<one-server-url>")))
 }
 
 /// Refuses a `synchronous_commit` that is not one of PostgreSQL's five.

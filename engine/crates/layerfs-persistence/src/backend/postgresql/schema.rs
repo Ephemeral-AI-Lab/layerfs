@@ -304,7 +304,8 @@ pub(crate) fn light_within(
     binding: &[u8],
     timeout: std::time::Duration,
 ) -> Option<Checked> {
-    let (row, acquisition) = light_row(client.first_row(&light_sql(schema, None), timeout)?).ok()?;
+    let (row, acquisition) =
+        light_row(client.first_row(&light_sql(schema, None), timeout)?).ok()?;
     checked(row, acquisition, Some(binding), None).ok()
 }
 

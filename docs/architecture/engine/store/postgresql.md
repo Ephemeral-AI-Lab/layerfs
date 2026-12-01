@@ -116,8 +116,11 @@ either IPv4 or IPv6 loopback without DNS. Before that expansion, writable
 sessions (`Connector::new(..., true)`) and `store.connect`
 ([`address.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/address.rs)
 `refuse_multihost`) refuse any URL that lists more than one `host`,
-`hostaddr` or `port`, or enables `load_balance_hosts` (`Malformed` in
-persistence, `InvalidInput` at `store.connect`, #812): a writer and its
+`hostaddr` or `port`, or enables `load_balance_hosts` (#812): in
+persistence `BackendError::MultiHost`, a `Refused` status that names the
+cause and the reconnect, so a Store saved with such a URL before #812 says
+why its writer no longer opens; `InvalidInput` with a `<one-server-url>`
+fix at `store.connect`. A writer and its
 lane connection dial independently, so a client-side host list could put
 them on different servers during split brain. A single host name resolving
 to multiple DNS addresses is not covered at URL parse time; HA deployments
@@ -295,17 +298,23 @@ for writers while session pooling works (#776 C1, #813): at writable open
 `PostgresHandles::create` (`probe_before_create`), the primary connection
 writes a random token to the session-scoped setting `layerfs.session_probe`,
 seeds `backend_pid` from the opened backend, and opens a short-lived probe
-connection while the primary connection is idle; if the probe sees the same
-`pg_backend_pid()` or the probe token, the call is refused outright as
+connection while the primary connection is idle (`Connector::one_row`: its
+dial, login and statement all within the connect limit, so a paused or
+full pooler is `Closed` rather than a wait); if the probe sees the same
+`pg_backend_pid()` or the probe token, the call is refused as
 `Unsupported("transaction-pooled PostgreSQL connection")` before writing
-anything. In addition,
-every session lock and unlock statement (`mount/lock.sql`,
-`gc/lock_session.sql`, `mount/unlock.sql`, `gc/unlock_session.sql`) guards
-on the session's expected backend pid so a foreign backend never acquires
-or releases another service's keys; any backend mismatch, unlock returning
-`released = false`, or missing `layerfs.released` token after a successful
-owner release `DELETE` quarantines the session and answers
-`Unsupported("transaction-pooled PostgreSQL connection")`. Mount, merge,
+anything. The probe is best effort: a pooler that hands it another idle
+backend passes. The guards are what hold: every session lock and unlock
+statement (`mount/lock.sql`, `gc/lock_session.sql`, `mount/unlock.sql`,
+`gc/unlock_session.sql`) guards on the session's expected backend pid so a
+foreign backend never acquires or releases another service's keys; a
+backend mismatch, or a missing `layerfs.released` token after a successful
+owner release `DELETE`, quarantines the session and answers
+`Unsupported("transaction-pooled PostgreSQL connection")`. An unlock on
+the session's own backend that answers `released = false` gave back a key
+that was not held, which is neither. Behind such a pooler the quarantine
+does not end the server backend, so keys it took there stay held until the
+pooler recycles it. Mount, merge,
 Init and the removals refuse it rather than run unadmitted.
 Only a catalog with no GC admission at all (`HistoryError::no_admission`)
 lets them proceed. A refused shared key reports its exclusive holder (a
@@ -1800,7 +1809,7 @@ everything here is verification evidence and not a CI gate.
 | V2: Multi-host chaos (3 containers vs `postgres:17`) | 20 seeded runs (seeds 2 and 4–22, 47.7–67.3 s each) pass all 7 invariant checks; 569 uncertain Commits resolved to 567 absent + 2 installed | Found #814 (refused GC registration rolls back dead-row adoption; open design decision). V2 ran before #817 merged |
 | V3: Failover (`synchronous_commit = local`) | Measured acknowledged Commit loss after promoting an async standby; `on` / `remote_apply` with a synchronous standby prevents loss | Default in `SynchronousCommit` table corrected from `Off` to `Local` and HA synchronous-standby configuration documented above |
 | V3: Multi-host URLs | Safe with `target_session_attrs=read-write` and one writable server; broken with two writable servers (split brain + aligned xids let a forced Commit publish on A while its lane lock sat on B) | Fixed (#812): `Connector::new(..., true)` and `store.connect` (`address::refuse_multihost`) refuse multi-host / multi-`hostaddr` / multi-`port` URLs and `load_balance_hosts` |
-| V3: Transaction poolers (PgBouncer 1.26.1) | Reused single backend bypassed heuristic (`tx-plain`); cross-backend unlock released another service's live mount keys (`tx-steal`) while leaking its own (`tx-pin-after-mount`); `gc_intent` rows still prevented unsafe compaction/removal; session mode passed | Fixed (#813): writable open runs a two-connection session-affinity probe (`layerfs.session_probe` + `pg_backend_pid()`) and seeds `backend_pid`; lock/unlock SQL guards on expected pid so foreign backends never release another service's keys; `release.rs`/`advisory.rs`/`reopen.rs` verify `released = true` and pid, quarantining with `Unsupported("transaction-pooled PostgreSQL connection")` |
+| V3: Transaction poolers (PgBouncer 1.26.1) | Reused single backend bypassed heuristic (`tx-plain`); cross-backend unlock released another service's live mount keys (`tx-steal`) while leaking its own (`tx-pin-after-mount`); `gc_intent` rows still prevented unsafe compaction/removal; session mode passed | Fixed (#813): writable open runs a two-connection session-affinity probe (`layerfs.session_probe` + `pg_backend_pid()`) and seeds `backend_pid`; lock/unlock SQL guards on expected pid so foreign backends never release another service's keys; `release.rs`/`advisory.rs`/`reopen.rs` verify the pid (and the release token), quarantining with `Unsupported("transaction-pooled PostgreSQL connection")` |
 | V3: Lane contention | 8 writers for 60 s: 11,336 Commits, 0 `Busy`, p50/p99 40.7/83.4 ms, lock waits p99 44.6 ms; 16 writers with 50 ms `lock_timeout`: `Busy` only after timeout, no starvation or deadlock | Holds as designed |
 | V3: Lost unmount reply | Dropped reply ends writer backend, leaves 0 advisory keys; kept row blocks compaction/removal until operator release | Holds as documented, no worse |
 

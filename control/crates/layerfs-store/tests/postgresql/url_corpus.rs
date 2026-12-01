@@ -1221,7 +1221,10 @@ fn multihost_urls_are_refused_for_store_connect() {
         assert_eq!(refusal.code, "InvalidInput", "{rejected}");
         let connect_refusal = refuse_url("pg", rejected, true).expect_err(rejected);
         assert_eq!(connect_refusal.code, "InvalidInput", "{rejected}");
-        assert!(connect_refusal.detail.get_text("fix").is_some(), "{rejected}");
+        assert!(
+            connect_refusal.detail.get_text("fix").is_some(),
+            "{rejected}"
+        );
     }
     for accepted in [
         "postgres://localhost/db",

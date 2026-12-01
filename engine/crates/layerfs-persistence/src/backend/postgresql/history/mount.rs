@@ -422,7 +422,9 @@ fn decide(
                 Admission::Refused(BackendError::Busy.into())
             }
             Step::Lock if division => Admission::Released,
-            Step::Lock if range => Admission::Refused(HistoryError::Unsupported(TRANSACTION_POOLED)),
+            Step::Lock if range => {
+                Admission::Refused(HistoryError::Unsupported(TRANSACTION_POOLED))
+            }
             Step::Lock => Admission::Unknown,
             _ if !definite => Admission::Unknown,
             Step::Begin => Admission::Released,

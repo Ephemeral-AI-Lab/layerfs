@@ -39,11 +39,20 @@ pub enum BackendError {
     /// A transaction- or statement-pooling PostgreSQL proxy cannot hold
     /// session-scoped state or advisory locks (#776 C1, #813).
     TransactionPooled,
+    /// A writable session's URL names more than one server or enables
+    /// `load_balance_hosts` (#812): refused before any dial.
+    MultiHost,
     /// The outcome is not proven: the failure may have committed.
     Unknown,
 }
 /// The refusal a transaction-pooled PostgreSQL connection gets (#776 C1, #813).
 pub(crate) const TRANSACTION_POOLED: &str = "transaction-pooled PostgreSQL connection";
+/// The refusal a writable session's multi-server URL gets (#812).
+pub(crate) const MULTI_HOST: &str =
+    "a writable PostgreSQL Store URL must name one server: it lists more than one host, \
+hostaddr or port, or sets load_balance_hosts (#812); reconnect with \
+`layerfs store connect <store> <url>` giving one address, and put failover behind one VIP \
+or session-mode proxy";
 /// The refusal a schema version 1 SQLite Store gets at open.
 pub(crate) const SCHEMA_VERSION_1: &str =
     "schema version 1 Store (one row per inode value and binding hint, before #91): \
@@ -101,6 +110,9 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::TransactionPooled => Self::Refused {
                 status: format!("unsupported: {TRANSACTION_POOLED}"),
             },
+            BackendError::MultiHost => Self::Refused {
+                status: MULTI_HOST.to_owned(),
+            },
             // §10: the definite out-of-space refusal, named explicitly so a
             // new variant cannot silently inherit a capacity verdict.
             BackendError::Capacity => Self::Refused {
@@ -133,6 +145,7 @@ impl From<BackendError> for layerfs_history::HistoryError {
                 Self::Unsupported("SQLite Store schema version")
             }
             BackendError::TransactionPooled => Self::Unsupported(TRANSACTION_POOLED),
+            BackendError::MultiHost => Self::Unsupported(MULTI_HOST),
             BackendError::Unknown => Self::UnknownOutcome,
         }
     }
