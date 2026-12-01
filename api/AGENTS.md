@@ -20,11 +20,9 @@ public surface:
 - `crates/layerfs-node`: the Node binding, built as the package's addon at
   `node/layerfs.node` by `scripts/native-addon.mjs`; the package loads that
   file or the one `LAYERFS_NATIVE` names, nothing else.
-- `crates/layerfs-python`: the PyO3 module `layerfs._native`.
 - `node/`: the SDK for Node, `@layerfs/node`.
 - `cli/`: the `layerfs` command's package, `@layerfs/cli`.
 - `mcp/`: the MCP server over stdio, `@layerfs/mcp` (private).
-- `python/`: the Python package `layerfs`.
 
 The packages are thin shells over the table: each function is one library
 call, made once. API crates may depend on control, engine and core crates,

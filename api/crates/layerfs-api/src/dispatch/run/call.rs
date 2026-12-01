@@ -1,5 +1,5 @@
 //! The one entry of the library: `call(root, name, args, events)`. Every
-//! front end (the `layerfs` binary, Node and Python) makes exactly this
+//! front end (the `layerfs` binary and Node) makes exactly this
 //! call, so results and errors are the same by construction. A machine's
 //! worker serves its requests through `worker_server` (`ops::run`), not here, so
 //! one call is dispatched, and logged, once.
@@ -37,19 +37,16 @@ pub enum Client {
     Cli,
     /// The Node binding.
     Node,
-    /// The Python binding.
-    Python,
     /// A direct library call (`layerfs_api::call`, tests, embedders).
     Rust,
 }
 
 impl Client {
-    /// Its name in a log line: `cli`, `node`, `python` or `rust`.
+    /// Its name in a log line: `cli`, `node` or `rust`.
     pub fn name(self) -> &'static str {
         match self {
             Client::Cli => "cli",
             Client::Node => "node",
-            Client::Python => "python",
             Client::Rust => "rust",
         }
     }
@@ -60,8 +57,7 @@ const LOG_TAG: &str = "log_tag";
 /// The global option that asks for the long form; no table entry declares it.
 pub const DETAIL: &str = "detail";
 /// The global option that names the sections to add; no table entry
-/// declares it. The shell takes `--with a,b`, Node `with: ["a", "b"]`,
-/// Python `with_=["a", "b"]`.
+/// declares it. The shell takes `--with a,b`, Node `with: ["a", "b"]`.
 pub const WITH: &str = "with";
 
 /// The home a call uses, found in its LayerFS root: `root` when given,

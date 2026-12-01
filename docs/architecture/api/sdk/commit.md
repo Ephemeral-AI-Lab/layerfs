@@ -54,7 +54,6 @@ A Branch's Commits, newest first.
 ```text
 CLI     layerfs commit list <project> <branch> [--at C] [--limit 100] [--cursor C]
 Node    await layerfs.commit.list(project, branch, { at, limit, cursor })
-Python  layerfs.commit.list(project, branch, *, at=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -100,7 +99,6 @@ One Commit, by its id or a prefix of 8 or more characters.
 ```text
 CLI     layerfs commit get <project> <commit> [--branch B]
 Node    await layerfs.commit.get(project, commit, { branch })
-Python  layerfs.commit.get(project, commit, *, branch=None)
 ```
 
 | Argument | Kind | Rule |
@@ -132,7 +130,6 @@ The paths that differ between two Commits or Branches.
 ```text
 CLI     layerfs commit diff <project> <ref> [--from R] [--path P] [--limit 100] [--cursor C] [--with patch]
 Node    await layerfs.commit.diff(project, ref, { from, path, limit, cursor, with })
-Python  layerfs.commit.diff(project, ref, *, from_=None, path=None, limit=None, cursor=None, with_=None)
 ```
 
 | Argument | Kind | Rule |

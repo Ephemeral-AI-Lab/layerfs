@@ -228,7 +228,6 @@ ALLOWED_DEPENDENCIES = {
         "layerfs-store",
         "layerfs-sandbox",
     },
-    "layerfs-python": {"layerfs-api", "layerfs-protocol"},
 }
 DOMAIN_CRATES = {"layerfs-content", "layerfs-storage", "layerfs-history"}
 LAYER_ORDER = ("core", "engine", "control", "api")
@@ -258,11 +257,10 @@ LAYER = {
     "layerfs-workspace": CONTROL,
     "layerfs-inspect": CONTROL,
     # The public surface under api/crates: the call surface and the 2.0 front
-    # ends (#533), the `layerfs` binary, the Node binding and the PyO3 module.
+    # ends (#533), the `layerfs` binary and the Node binding.
     "layerfs-api": API,
     "layerfs-cli": API,
     "layerfs-node": API,
-    "layerfs-python": API,
 }
 
 

@@ -67,7 +67,6 @@ Read a text file, or a window of its lines.
 ```text
 CLI     layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit 2000]
 Node    await layerfs.file.read(project, branch, path, { at, line, limit })
-Python  layerfs.file.read(project, branch, path, *, at=None, line=None, limit=None)
 ```
 
 | Argument | Kind | Rule |
@@ -107,7 +106,6 @@ A path's type, size and mode.
 ```text
 CLI     layerfs file stat <project> <branch> <path> [--at C]
 Node    await layerfs.file.stat(project, branch, path, { at })
-Python  layerfs.file.stat(project, branch, path, *, at=None)
 ```
 
 | Argument | Kind | Rule |
@@ -138,7 +136,6 @@ A folder's entries.
 ```text
 CLI     layerfs file list <project> <branch> <path> [--at C] [--limit 100] [--cursor C]
 Node    await layerfs.file.list(project, branch, path, { at, limit, cursor })
-Python  layerfs.file.list(project, branch, path, *, at=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -174,7 +171,6 @@ Paths under a folder that match a glob.
 ```text
 CLI     layerfs file glob <project> <branch> <pattern> [path] [--exclude G] [--at C] [--limit 100] [--cursor C]
 Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, limit, cursor })
-Python  layerfs.file.glob(project, branch, pattern, path=None, *, exclude=None, at=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -211,7 +207,6 @@ Lines under a folder that contain a literal text.
 ```text
 CLI     layerfs file grep <project> <branch> <pattern> [path] [--include G] [--exclude G] [--ignore-case] [--at C] [--limit 100] [--cursor C]
 Node    await layerfs.file.grep(project, branch, pattern, path?, { include, exclude, ignore_case, at, limit, cursor })
-Python  layerfs.file.grep(project, branch, pattern, path=None, *, include=None, exclude=None, ignore_case=None, at=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -253,7 +248,6 @@ The Commits that changed one path, newest first.
 ```text
 CLI     layerfs file history <project> <branch> <path> [--at C] [--traversal provenance] [--limit 100] [--cursor C]
 Node    await layerfs.file.history(project, branch, path, { at, traversal, limit, cursor })
-Python  layerfs.file.history(project, branch, path, *, at=None, traversal=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -296,7 +290,6 @@ The Commit that last changed each line of a text file.
 ```text
 CLI     layerfs file blame <project> <branch> <path> [--at C] [--line 1] [--limit 2000]
 Node    await layerfs.file.blame(project, branch, path, { at, line, limit })
-Python  layerfs.file.blame(project, branch, path, *, at=None, line=None, limit=None)
 ```
 
 | Argument | Kind | Rule |
@@ -337,7 +330,6 @@ Write a file; one Commit.
 ```text
 CLI     layerfs file write <project> <branch> <path> [--mode M] [--expected C] [-m msg] [--from <file>] (content from stdin)
 Node    await layerfs.file.write(project, branch, path, content, { mode, expected, message })
-Python  layerfs.file.write(project, branch, path, content, *, mode=None, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -378,7 +370,6 @@ Replace a text in a file; one Commit.
 ```text
 CLI     layerfs file edit <project> <branch> <path> --old-string S --new-string S [--replace-all] [--expected C] [-m msg]
 Node    await layerfs.file.edit(project, branch, path, { old_string, new_string, replace_all, expected, message })
-Python  layerfs.file.edit(project, branch, path, *, old_string, new_string, replace_all=None, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -423,7 +414,6 @@ Remove a path; one Commit.
 ```text
 CLI     layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [-m msg]
 Node    await layerfs.file.rm(project, branch, path, { recursive, expected, message })
-Python  layerfs.file.rm(project, branch, path, *, recursive=None, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -458,7 +448,6 @@ Make a folder and its missing parents; one Commit.
 ```text
 CLI     layerfs file mkdir <project> <branch> <path> [--mode M] [--expected C] [-m msg]
 Node    await layerfs.file.mkdir(project, branch, path, { mode, expected, message })
-Python  layerfs.file.mkdir(project, branch, path, *, mode=None, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -492,7 +481,6 @@ Move a path; one Commit.
 ```text
 CLI     layerfs file mv <project> <branch> <from> <to> [--expected C] [-m msg]
 Node    await layerfs.file.mv(project, branch, from, to, { expected, message })
-Python  layerfs.file.mv(project, branch, from_, to, *, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -525,7 +513,6 @@ Copy a path, a folder with everything in it; one Commit.
 ```text
 CLI     layerfs file cp <project> <branch> <from> <to> [--expected C] [-m msg]
 Node    await layerfs.file.cp(project, branch, from, to, { expected, message })
-Python  layerfs.file.cp(project, branch, from_, to, *, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -560,7 +547,6 @@ Apply a list of changes; one Commit, all or none.
 ```text
 CLI     layerfs file apply <project> <branch> [--expected C] [-m msg] [--from <file>] (content from stdin)
 Node    await layerfs.file.apply(project, branch, changes, { expected, message })
-Python  layerfs.file.apply(project, branch, changes, *, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |

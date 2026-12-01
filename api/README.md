@@ -5,8 +5,8 @@
 > [docs/architecture/api](../docs/architecture/api/README.md).
 
 `api/` holds the JavaScript package `@layerfs/node` (in [`node/`](node)), the
-CLI package `@layerfs/cli` (in [`cli/`](cli)), the Python package (in
-[`python/`](python/README.md)), the scripts that build and generate them, and
+CLI package `@layerfs/cli` (in [`cli/`](cli)), the scripts that build and
+generate them, and
 the private stdio MCP server [`mcp/`](mcp) (`@layerfs/mcp`: one generated tool
 per call, `work` and `admin` profiles). The design is in
 [docs/architecture/api](../docs/architecture/api/README.md). The package is the
@@ -27,7 +27,7 @@ library's call table as ten families of functions, 85 calls in all:
 
 `layerfs.table` lists every call with its arguments and options; it is the
 source for the list above, for the `layerfs` command (`layerfs help`) and for
-the Python package, which has the same families. Each call's arguments,
+the MCP server's tools. Each call's arguments,
 answer and errors are in the [SDK reference](../docs/architecture/api/sdk/README.md).
 
 ```js
@@ -81,9 +81,6 @@ npm --prefix api run build:native                           # node/layerfs.node
 (cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.0-rc.1.tgz
 npm install "$OUT/layerfs-node-2.0.0-rc.1.tgz"                   # in an empty project
 
-(cd api/python && maturin build --release --locked -o "$OUT")   # layerfs-2.0.0-*.whl
-pip install "$OUT"/layerfs-2.0.0-*.whl                          # in a virtualenv
-
 cargo +1.85.1 build --release --locked -p layerfs-cli       # target/release/layerfs, one file
 ```
 
@@ -93,14 +90,13 @@ its addon. `node/package.json` declares `os: ["linux"]`, `cpu: ["x64"]` and
 cannot check the glibc version, so an older glibc installs and fails to load.
 macOS, Windows, Linux arm64 and musl need a per-platform prebuild scheme that
 is not built; [`node/README.md`](node/README.md) is the npm page. Every
-addon, wheel and command is built with both Store engines, SQLite and
+addon and command is built with both Store engines, SQLite and
 PostgreSQL; PostgreSQL links the system's TLS library through `native-tls`, so
 a Linux build needs the OpenSSL development files. TLS for `https://` remotes
 is opt-in at build time; without it such a call is refused `Unsupported`:
 
 ```bash
 npm --prefix api run build:native -- --features tls
-(cd api/python && maturin build --release --locked --features tls -o "$OUT")
 cargo +1.85.1 build --release --locked -p layerfs-cli --features tls
 ```
 

@@ -1,5 +1,5 @@
 //! JSON in the home's own forms: call values (`value`: the shell's stdout and
-//! stderr, the worker's frames, the Python and Node front ends' arguments),
+//! stderr, the worker's frames, the Node front end's arguments),
 //! the bounded value stream (`stream`), and the shallow streamed reader
 //! (`read`) and string quoting (`strings`) machine setup and the platform
 //! adapters use. Every reader fails with [`JsonError`].

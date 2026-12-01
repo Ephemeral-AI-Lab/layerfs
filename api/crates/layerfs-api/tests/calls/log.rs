@@ -523,14 +523,14 @@ fn the_tag_comes_from_the_environment_or_the_call() {
         Some(crate::root::root_of(&home)),
         None,
         "store.list",
-        r#"{"log_tag":"py:1"}"#,
+        r#"{"log_tag":"node:1"}"#,
         &mut |_| {},
-        layerfs_api::Client::Python,
+        layerfs_api::Client::Node,
     );
     assert!(answer.starts_with(r#"{"value""#), "{answer}");
     let line = last(&home);
-    assert_eq!(line.get_text("tag"), Some("py:1"));
-    assert_eq!(line.get_text("client"), Some("python"));
+    assert_eq!(line.get_text("tag"), Some("node:1"));
+    assert_eq!(line.get_text("client"), Some("node"));
     // bad JSON is refused before any check and still logged
     layerfs_api::call_json(
         Some(crate::root::root_of(&home)),

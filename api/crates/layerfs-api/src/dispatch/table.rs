@@ -3,7 +3,7 @@
 //! themselves live in `layerfs-api`, one file per call under its family,
 //! each with the function that runs it; every function here takes that
 //! list of families. The shell parser, the
-//! help, the Node and Python front ends' functions and argument checking
+//! help, the Node front end's functions and argument checking
 //! all come from it.
 //!
 //! Positionals go from the outside in: owner, Branch, path or new name,
@@ -70,7 +70,7 @@ pub struct Arg {
     pub redact: Redact,
     /// The shell flag that reads its value from stdin (`--password-stdin`),
     /// for a secret: the shell then takes the value no other way, and Node
-    /// and Python pass it as the option.
+    /// passes it as the option.
     pub shell: Option<&'static str>,
     /// Whether the shell takes the option more than once: a JSON option
     /// given as `--env K=V` repeatedly is one object of names to text
@@ -78,7 +78,7 @@ pub struct Arg {
     pub repeat: bool,
     /// Whether an option must be given (call surface 2.0 `required`): the
     /// shell refuses a line without it (exit 2), the library refuses the
-    /// call before any effect, and Node, Python and MCP mark it required.
+    /// call before any effect, and Node and MCP mark it required.
     /// Positionals say this with `optional` instead.
     pub required: bool,
 }

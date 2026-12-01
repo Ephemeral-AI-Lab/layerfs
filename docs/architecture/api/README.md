@@ -2,13 +2,13 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node, Python and a local MCP server) that expose its 85 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 85 in `admin`).
+The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node and a local MCP server) that expose its 85 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 85 in `admin`).
 
 | | |
 | --- | --- |
 | Layer | API (above [Control](../control/README.md), [Engine](../engine/README.md) and [Core](../core/README.md)) |
-| Crates | `layerfs-api`, `layerfs-cli`, `layerfs-node`, `layerfs-python`; JavaScript packages under `api/` |
-| Source | [`api/crates`](../../../api/crates), [`api/node`](../../../api/node), [`api/python`](../../../api/python), [`api/cli`](../../../api/cli), [`api/mcp`](../../../api/mcp), [`api/scripts`](../../../api/scripts) |
+| Crates | `layerfs-api`, `layerfs-cli`, `layerfs-node`; JavaScript packages under `api/` |
+| Source | [`api/crates`](../../../api/crates), [`api/node`](../../../api/node), [`api/cli`](../../../api/cli), [`api/mcp`](../../../api/mcp), [`api/scripts`](../../../api/scripts) |
 | Uses | [Control](../control/README.md) (home, machines, Stores, Sandboxes, backups), [Store calls](../engine/store-calls/README.md) |
 | Used by | programs, shells and agents |
 | Flows | [A call, end to end](../flows/call.md) |
@@ -16,14 +16,14 @@ The public surface: the `layerfs-api` call table with its one dispatcher, and th
 ## Picture
 
 ```text
- import layerfs from "@layerfs/node"  import layerfs     layerfs <family> <call>
- await layerfs.<family>.<call>(       layerfs.<family>.  <positionals> --options
-   positionals..., { options })         <call>(..., k=v)
-          |                                  |                   |
-   layerfs-node (napi)              layerfs-python (pyo3)    layerfs-cli
-          \___________ call_json (text) ____/                    |
-                             |                       call_scoped (SdkValue)
-                             v                                   v
+ import layerfs from "@layerfs/node"        layerfs <family> <call>
+ await layerfs.<family>.<call>(             <positionals> --options
+   positionals..., { options })
+          |                                         |
+   layerfs-node (napi)                          layerfs-cli
+          |                                         |
+   call_json (text)                     call_scoped (SdkValue)
+          v                                         v
            layerfs-api: table -> check -> scope -> home -> run once -> log
                              |
                              v
@@ -48,12 +48,12 @@ give each call's own arguments, answer and errors.
 
 | Convention | Rule | Source |
 | --- | --- | --- |
-| Names | `family.call`, snake_case in every front end (`machine.load_image`, `project.hide_path`); the CLI writes `layerfs machine load-image` and options as `--synchronous-commit`. Python spells the options `with` and `from` as `with_` and `from_` | [`dispatch/table.rs`](../../../api/crates/layerfs-api/src/dispatch/table.rs), [`layerfs-cli/src/parse.rs`](../../../api/crates/layerfs-cli/src/parse.rs) |
+| Names | `family.call`, snake_case in every front end (`machine.load_image`, `project.hide_path`); the CLI writes `layerfs machine load-image` and options as `--synchronous-commit` | [`dispatch/table.rs`](../../../api/crates/layerfs-api/src/dispatch/table.rs), [`layerfs-cli/src/parse.rs`](../../../api/crates/layerfs-cli/src/parse.rs) |
 | Positionals | required, in table order, from the outside in: owner, Branch, path or new name, other inputs, an optional Commit last | [`dispatch/table.rs`](../../../api/crates/layerfs-api/src/dispatch/table.rs) |
-| Options | named and optional: a trailing object (JS), keywords (Python), `--flags` (CLI); an unknown or misspelled one is `InvalidInput` before any effect | [`guard/arguments.rs`](../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
+| Options | named and optional: a trailing object (JS), `--flags` (CLI); an unknown or misspelled one is `InvalidInput` before any effect | [`guard/arguments.rs`](../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
 | Kinds | `Name`, `Project` (`<store>/<project>`), `Text`, `Int`, `Bool`, `Json`, `Content` (text or bytes), `Size` (bytes, or `64K`, `512M`, `8G` in powers of 1024), `Function` (stays in the front end) | [Calls](calls/README.md) |
-| Answers | a map with snake_case keys. The short form has the call's `always` keys and, when set, its `sometimes` keys; `--detail` (`detail: true`) answers the long form, every key with nulls. `--with <section>` (`with: [...]`) adds a named section the call lists. Bytes that are not UTF-8 are `{ base64 }` (Node `Buffer`, Python `bytes`) | [`answer/form.rs`](../../../api/crates/layerfs-api/src/dispatch/answer/form.rs), [`answer/shape.rs`](../../../api/crates/layerfs-api/src/dispatch/answer/shape.rs), [`answer/keys.rs`](../../../api/crates/layerfs-api/src/dispatch/answer/keys.rs), [`run/call_json.rs`](../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs) |
-| Refusals | `{ error, message, fix }` plus the fields the next call needs, `error` one of thirteen public codes; `detail` (the library's own code and structured detail) only in the long form. Node throws `LayerFSError`, Python raises `layerfs.LayerFSError`, the CLI prints it on stderr and exits 125 (2 for a wrong command line) | [Errors and events](calls/errors-and-events.md) |
+| Answers | a map with snake_case keys. The short form has the call's `always` keys and, when set, its `sometimes` keys; `--detail` (`detail: true`) answers the long form, every key with nulls. `--with <section>` (`with: [...]`) adds a named section the call lists. Bytes that are not UTF-8 are `{ base64 }` (Node `Buffer`) | [`answer/form.rs`](../../../api/crates/layerfs-api/src/dispatch/answer/form.rs), [`answer/shape.rs`](../../../api/crates/layerfs-api/src/dispatch/answer/shape.rs), [`answer/keys.rs`](../../../api/crates/layerfs-api/src/dispatch/answer/keys.rs), [`run/call_json.rs`](../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs) |
+| Refusals | `{ error, message, fix }` plus the fields the next call needs, `error` one of thirteen public codes; `detail` (the library's own code and structured detail) only in the long form. Node throws `LayerFSError`, the CLI prints it on stderr and exits 125 (2 for a wrong command line) | [Errors and events](calls/errors-and-events.md) |
 | Uncertainty | `Unknown`, and a refusal with `attempted: true` (a field beside `error`, also in the long form's `detail`), mean the outcome is not known; `Unresolved` blocks later calls on that entity. Read state with `get`, `list` or `status` before acting again | [Uncertain outcomes](calls/errors-and-events.md#uncertain-outcomes) |
 | One attempt | a call runs once; nothing retries, refreshes or replays it | [`run/call.rs`](../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |
 | Paging | every list (15 calls) takes `--limit N --cursor C` and answers `{ items, next_cursor }`; pass `next_cursor` back as `cursor`, and a null `next_cursor` is the last page. `limit` is at most 1000 (default 100, 200 for a log). `file.read` and `file.blame` page by a line window (`line`, `limit`) | [`dispatch/table.rs`](../../../api/crates/layerfs-api/src/dispatch/table.rs) `CURSOR`, [`cursor.rs`](../../../control/crates/layerfs-home/src/reply/cursor.rs) |
@@ -67,7 +67,7 @@ give each call's own arguments, answer and errors.
 | Rule | Enforced by |
 | --- | --- |
 | Every front end exposes exactly the table's calls and arguments | [`coverage.test.mjs`](../../../api/node/test/drift/coverage.test.mjs) over the generated [coverage matrix](calls/coverage.md) |
-| A call is changed in one place, `layerfs-api/src/<family>/<call>.rs`; front-end functions, types and stubs follow the table | [`table.rs`](../../../api/crates/layerfs-api/tests/calls/table.rs), [`node-types.mjs`](../../../api/scripts/node-types.mjs), [`python_stubs.py`](../../../api/scripts/python_stubs.py) |
+| A call is changed in one place, `layerfs-api/src/<family>/<call>.rs`; front-end functions and types follow the table | [`table.rs`](../../../api/crates/layerfs-api/tests/calls/table.rs), [`node-types.mjs`](../../../api/scripts/node-types.mjs) |
 | Arguments are checked, scoped and platform-checked before the home is opened or anything happens | [`run/call.rs`](../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |
 | Dependencies point down: `core < engine < control < api`, test code included | [api guide](../../../api/AGENTS.md) |
 
@@ -85,7 +85,7 @@ give each call's own arguments, answer and errors.
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`table.rs`](../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host | 85 calls in ten families; one source file per call; refusals before any effect |
-| [`coverage.test.mjs`](../../../api/node/test/drift/coverage.test.mjs) | `node --test api/node/test/drift/coverage.test.mjs` | macOS or Linux, with the built addon, Python module and CLI | every front end matches the table |
+| [`coverage.test.mjs`](../../../api/node/test/drift/coverage.test.mjs) | `node --test api/node/test/drift/coverage.test.mjs` | macOS or Linux, with the built addon and CLI | every front end matches the table |
 | [`file-history.mjs`](../../../api/node/examples/file-history.mjs) | `node api/node/examples/file-history.mjs` | macOS or Linux, with the built addon | a Store, Init, file writes and history reads |
 
 ## Topics
@@ -93,8 +93,8 @@ give each call's own arguments, answer and errors.
 | Topic | What it covers |
 | --- | --- |
 | [Calls](calls/README.md) | the table, checks, folder scope, dispatcher and call log; [errors and events](calls/errors-and-events.md); the [coverage matrix](calls/coverage.md) |
-| [SDK](sdk/README.md) | every call, one page per family, with JavaScript, Python and CLI forms |
-| [Front ends](front-ends/README.md) | the `layerfs` command and packaging; the Node and Python [bindings](front-ends/bindings.md); the [MCP server](front-ends/mcp.md) |
+| [SDK](sdk/README.md) | every call, one page per family, with JavaScript and CLI forms |
+| [Front ends](front-ends/README.md) | the `layerfs` command and packaging; the Node [binding](front-ends/bindings.md); the [MCP server](front-ends/mcp.md) |
 
 The [api guide](../../../api/AGENTS.md) holds the binding rules for code in
 this layer; these pages explain the design.

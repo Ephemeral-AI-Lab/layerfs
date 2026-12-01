@@ -73,7 +73,6 @@ Every machine, from the home's records.
 ```text
 CLI     layerfs machine list [--with live]
 Node    await layerfs.machine.list({ with })
-Python  layerfs.machine.list(*, with_=None)
 ```
 
 | Answer | Keys |
@@ -128,7 +127,6 @@ A machine's record and state.
 ```text
 CLI     layerfs machine get <machine> [--with live]
 Node    await layerfs.machine.get(machine, { with })
-Python  layerfs.machine.get(machine, *, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -167,7 +165,6 @@ The Sandbox images a machine holds.
 ```text
 CLI     layerfs machine images <machine> [--with docker]
 Node    await layerfs.machine.images(machine, { with })
-Python  layerfs.machine.images(machine, *, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -224,7 +221,6 @@ Copy an image from the host's Docker to a machine without creating a Sandbox.
 ```text
 CLI     layerfs machine load-image <machine> <image> [--progress]
 Node    await layerfs.machine.load_image(machine, image, { on_progress })
-Python  layerfs.machine.load_image(machine, image, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -291,7 +287,6 @@ Remove a Sandbox image from a machine, or every unused one.
 ```text
 CLI     layerfs machine prune <machine> [image] [--unused]
 Node    await layerfs.machine.prune(machine, image?, { unused })
-Python  layerfs.machine.prune(machine, image=None, *, unused=None)
 ```
 
 | Argument | Kind | Rule |
@@ -340,7 +335,6 @@ A machine's observed processors, memory and data disk, its Stores' sizes and liv
 ```text
 CLI     layerfs machine stats <machine> [--with space]
 Node    await layerfs.machine.stats(machine, { with })
-Python  layerfs.machine.stats(machine, *, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -412,7 +406,6 @@ A machine's files: its LayerFS folders by role, or a folder or file of the machi
 ```text
 CLI     layerfs machine files <machine> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]
 Node    await layerfs.machine.files(machine, path?, { depth, limit, cursor, byte_offset, byte_length })
-Python  layerfs.machine.files(machine, path=None, *, depth=None, limit=None, cursor=None, byte_offset=None, byte_length=None)
 ```
 
 | Argument | Kind | Rule |
@@ -486,7 +479,6 @@ A machine's worker log: its last lines, then the lines before a cursor.
 ```text
 CLI     layerfs machine log <machine> [--limit 200] [--cursor C]
 Node    await layerfs.machine.log(machine, { limit, cursor })
-Python  layerfs.machine.log(machine, *, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -539,7 +531,6 @@ Start a stopped machine and its worker; a running one answers at once.
 ```text
 CLI     layerfs machine start <machine> [--progress]
 Node    await layerfs.machine.start(machine, { on_progress })
-Python  layerfs.machine.start(machine, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -597,7 +588,6 @@ Stop a machine's worker and VM; its disks stay.
 ```text
 CLI     layerfs machine stop <machine> [--force] [--progress]
 Node    await layerfs.machine.stop(machine, { force, on_progress })
-Python  layerfs.machine.stop(machine, *, force=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -652,7 +642,6 @@ Create a VM machine (lima, apple-container) and start it.
 ```text
 CLI     layerfs machine create <name> <platform> [--cpus 2] [--memory 4G] [--disk 20G] [--image I] [--os-image I] [--progress]
 Node    await layerfs.machine.create(name, platform, { cpus, memory, disk, image, os_image, on_progress })
-Python  layerfs.machine.create(name, platform, *, cpus=None, memory=None, disk=None, image=None, os_image=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -704,7 +693,6 @@ Delete a VM machine and its disk.
 ```text
 CLI     layerfs machine remove <machine> [--progress]
 Node    await layerfs.machine.remove(machine, { on_progress })
-Python  layerfs.machine.remove(machine, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -743,7 +731,6 @@ Set a machine's image, or a built-in machine's Docker socket, WSL distribution a
 ```text
 CLI     layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P]
 Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl, daemon })
-Python  layerfs.machine.update(machine, *, cpus=None, memory=None, image=None, docker=None, wsl=None, daemon=None)
 ```
 
 | Argument | Kind | Rule |
@@ -796,7 +783,6 @@ Check a machine, then each Store and Sandbox on it.
 ```text
 CLI     layerfs machine doctor <machine> [--progress]
 Node    await layerfs.machine.doctor(machine, { on_progress })
-Python  layerfs.machine.doctor(machine, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |

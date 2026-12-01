@@ -1,5 +1,5 @@
-// The case list that api/node/test/contract/front-ends.test.mjs runs, in order, through Node, Python (sync and
-// aio) and the command, each against its own fresh Disposable home. Only calls that need no
+// The case list that api/node/test/contract/front-ends.test.mjs runs, in order, through Node and
+// the command, each against its own fresh Disposable home. Only calls that need no
 // daemon, mount, bucket or other machine: store.create on native, project.init, file.*,
 // branch.*, commit.*.
 //
@@ -11,11 +11,9 @@
 //   cli       "usage": the command refuses it as a wrong command line (exit 2, no JSON) where the
 //             packages refuse it with `InvalidInput`; "skip": the command cannot say it
 //   loose     compare only the refusal's `error`: the wording is the front end's own
-//   differs   `{ node, python, cli }`: each front end's own expectation, no cross comparison
+//   differs   `{ node, cli }`: each front end's own expectation, no cross comparison
 //   sameAs    this answer equals the answer of the step with this id, in the same front end
 //   check     asserts on the normalized value (or refusal) of every front end
-//   pythonOpts  the options as Python takes them, where a JavaScript value cannot say it
-//             (`{ $float: "2.0" }` is a Python float)
 import assert from "node:assert/strict";
 
 export const P = "shop/api";
@@ -135,11 +133,7 @@ export const steps = [
   ok("grep unicode", "values", "file.grep", [P, B, "☃", "/"], {}),
   ok("glob unicode", "values", "file.glob", [P, B, "**/*.json", "/"], {}),
   bad("whole numbers only", "values", "file.read", [P, B, "/README.md"], "InvalidInput", { line: 1.5 }, { cli: "usage", loose: true }),
-  ok("whole float", "values", "file.read", [P, B, "/README.md"], { line: 2.0 }, {
-    // JavaScript has no 2.0 apart from 2; a Python float is not a whole number, even 2.0
-    pythonOpts: { line: { $float: "2.0" } },
-    differs: { node: "ok", python: "InvalidInput", aio: "InvalidInput", cli: "ok" },
-  }),
+  ok("whole float", "values", "file.read", [P, B, "/README.md"], { line: 2.0 }),
 
   // --- large integers: exact where an argument takes them, else refused outright
   ok("lines", "ints", "file.write", [P, B, "/lines.txt", "l1\nl2\nl3\n"]),

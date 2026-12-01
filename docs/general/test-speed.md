@@ -48,7 +48,7 @@ By change kind:
 | PostgreSQL targets | PostgreSQL Store code or the PostgreSQL calls |
 | Live tests (`LAYERFS_DAEMON`) | daemon, Sandbox, mount, remove or intent paths |
 | Privileged FUSE mount targets | daemon or control mount code |
-| Node, MCP and Python suites | the bindings, `calls.json` or their generators (the `--check`s are the cheap gate) |
+| Node and MCP suites | the bindings, `calls.json` or their generators (the `--check`s are the cheap gate) |
 | Clippy | each changed package, with the features it has |
 
 ## 4. Run the selection cheaply

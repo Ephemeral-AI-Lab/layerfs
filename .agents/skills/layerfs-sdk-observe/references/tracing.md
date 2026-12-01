@@ -17,7 +17,7 @@
 ## The call log
 
 Every call made through the dispatcher (the `layerfs` command, Node,
-Python, direct `layerfs_api::call`) appends one line to
+direct `layerfs_api::call`) appends one line to
 `<home>/trace/calls.jsonl` when it ends; `LAYERFS_LOGS=0` turns it off,
 and `LAYERFS_TRACE` / `LAYERFS_TRACE_STEP` do not affect it. The stored
 format is `{ v, at, ms, client, argv, outcome, kind?, commit?, … }`
@@ -36,7 +36,7 @@ its own bytes) and drops the daemon telemetry: no `sizes`, `scope` or
 never traced, so a `Removed` path stays out of the line. `argv` is
 the call as CLI words (`argv[0]`/`argv[1]` are the family and call),
 `outcome` is `"ok"` or the refusal code, `kind` and `commit`/`layer` come
-from the result, `client` is `cli`/`node`/`python`/`rust`, and `tag` is the
+from the result, `client` is `cli`/`node`/`rust` (older lines may say `python`), and `tag` is the
 caller's (`log_tag` argument, else `LAYERFS_LOGS_TAG`). That is the stored
 line; read it with `home.log` (shell `layerfs home log`), which answers rows
 `{ call, outcome, logged_at }` with `project` and `error` when set, newest

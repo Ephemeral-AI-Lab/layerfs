@@ -1,9 +1,9 @@
-// docs/architecture/api/calls/coverage.md holds a matrix generated from the four front ends'
+// docs/architecture/api/calls/coverage.md holds a matrix generated from the three front ends'
 // own call lists (api/scripts/coverage-doc.mjs): this fails when the committed block is not what
 // they give now, or when a front end lacks a call or disagrees with the Node table (#32). MCP's
 // column is derived from the generated tool list and the profile buckets of api/mcp.
-// Needs the built addon, LAYERFS_PYTHON (default python3) able to import layerfs, and the built
-// command; without them the tests are skipped with the reason, never passed.
+// Needs the built addon and the built command; without them the tests are skipped with the
+// reason, never passed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -26,7 +26,7 @@ test("coverage.md is what the front ends' own call lists give", { skip }, () => 
 
 test("a call missing from a front end, or one that differs, is a problem and changes the block", { skip }, () => {
   const { block } = render(view);
-  // A call with an argument to rename: the table's first entry, `home.init`,
+  // A call that takes an argument: the table's first entry, `home.init`,
   // takes none.
   const nodeSpec = view.node.table.find((spec) => spec.args.length > 0);
   const name = `${nodeSpec.family}.${nodeSpec.call}`;
@@ -35,15 +35,6 @@ test("a call missing from a front end, or one that differs, is a problem and cha
   delete noCli.cli[name];
   assert.match(render(noCli).problems.join("\n"), new RegExp(`${name}: no command`));
   assert.notEqual(render(noCli).block, block);
-
-  const noAio = structuredClone(view);
-  noAio.python.aio = noAio.python.aio.filter((entry) => entry !== name);
-  assert.match(render(noAio).problems.join("\n"), new RegExp(`${name}: no aio coroutine`));
-
-  const otherArgument = structuredClone(view);
-  otherArgument.python.table.find((spec) => `${spec.family}.${spec.call}` === name).args[0].name =
-    "renamed";
-  assert.match(render(otherArgument).problems.join("\n"), new RegExp(`${name}: the Python table differs`));
 
   const otherFlag = structuredClone(view);
   otherFlag.cli[name].options.push("bogus");

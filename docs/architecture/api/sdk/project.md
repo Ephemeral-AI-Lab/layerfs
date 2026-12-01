@@ -64,7 +64,6 @@ Import a folder on this computer as a new project into an existing Store.
 ```text
 CLI     layerfs project init <project> <folder> [--timeout 3600000] [--progress]
 Node    await layerfs.project.init(project, folder, { timeout, on_progress })
-Python  layerfs.project.init(project, folder, *, timeout=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -126,7 +125,6 @@ Every project in the home, or one Store's.
 ```text
 CLI     layerfs project list [--store S] [--limit 100] [--cursor C] [--with stats]
 Node    await layerfs.project.list({ store, limit, cursor, with })
-Python  layerfs.project.list(*, store=None, limit=None, cursor=None, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -169,7 +167,6 @@ One project: its Store, state and main's head.
 ```text
 CLI     layerfs project get <project>
 Node    await layerfs.project.get(project)
-Python  layerfs.project.get(project)
 ```
 
 | Argument | Kind | Rule |
@@ -198,7 +195,6 @@ Entry counts and size of the tree at a Branch's head or a Commit.
 ```text
 CLI     layerfs project stats <project> [--branch B] [--at C]
 Node    await layerfs.project.stats(project, { branch, at })
-Python  layerfs.project.stats(project, *, branch=None, at=None)
 ```
 
 | Argument | Kind | Rule |
@@ -235,7 +231,6 @@ Export a Branch's committed tree to a folder on this computer.
 ```text
 CLI     layerfs project export <project> <destination> [--branch B] [--at C] [--progress]
 Node    await layerfs.project.export(project, destination, { branch, at, on_progress })
-Python  layerfs.project.export(project, destination, *, branch=None, at=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -309,7 +304,6 @@ Retire one project in its Store and remove its home entry.
 ```text
 CLI     layerfs project delete <project>
 Node    await layerfs.project.delete(project)
-Python  layerfs.project.delete(project)
 ```
 
 | Argument | Kind | Rule |
@@ -352,7 +346,6 @@ Hide one absolute path from the project's whole history; frees no bytes.
 ```text
 CLI     layerfs project hide-path <project> <path>
 Node    await layerfs.project.hide_path(project, path)
-Python  layerfs.project.hide_path(project, path)
 ```
 
 | Argument | Kind | Rule |
@@ -388,7 +381,6 @@ Check one project's record; with --full, also read and check its data.
 ```text
 CLI     layerfs project doctor <project> [--full] [--progress]
 Node    await layerfs.project.doctor(project, { full, on_progress })
-Python  layerfs.project.doctor(project, *, full=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |

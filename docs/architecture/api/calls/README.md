@@ -16,10 +16,10 @@ The call table and the one dispatcher every front end goes through: what a call 
 ## Picture
 
 ```text
- layerfs CLI         Node addon            Python module
- (parse.rs)          (layerfs-node)        (layerfs-python)
-     |                   | JSON text           | JSON text
-     | SdkValue          v                     v
+ layerfs CLI         Node addon
+ (parse.rs)          (layerfs-node)
+     |                   | JSON text
+     | SdkValue          v
      |               call_json(home, scope, name, args, client)
      |                   |  text.rs: parse; answer {value} | {refused}
      v                   v
@@ -45,7 +45,7 @@ The call table and the one dispatcher every front end goes through: what a call 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | Table | ten `Family { name, list }`; a `Call` is `{ family, call, args, options, help, run, quiet, opens, form, with, paging, profile, scope, policy, saves }`, an `Arg` `{ name, kind, optional, redact, shell, repeat, required }`; 85 calls, help order. Everything the machinery needs to know about one call is on its entry: no file under `calls/` lists call names | [`table.rs`](../../../../api/crates/layerfs-api/src/dispatch/table.rs), [`lib.rs`](../../../../api/crates/layerfs-api/src/lib.rs) `families` |
-| JSON form | `table_json()`: `[{ family, call, args: [{ name, kind, optional, shell?, repeat?, required? }], options, help, form }]` (an option that must be given is `required: true` and `optional: false`); every call's `form` is `{ short: { always, sometimes }, long, parts?, with: { <section>: { where, keys, form? } }, paging, progress, quiet, profile }`; Node's `table`, Python's `TABLE`; the CLI parser and help read the same `Call` values | `table.rs` `table_json` |
+| JSON form | `table_json()`: `[{ family, call, args: [{ name, kind, optional, shell?, repeat?, required? }], options, help, form }]` (an option that must be given is `required: true` and `optional: false`); every call's `form` is `{ short: { always, sometimes }, long, parts?, with: { <section>: { where, keys, form? } }, paging, progress, quiet, profile }`; Node's `table`; the CLI parser and help read the same `Call` values | `table.rs` `table_json` |
 | Forms | every entry declares its answer ([forms](#forms)); the dispatcher shapes the one full map its run function returns into the short or the long form | [`form.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/form.rs), [`shape.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/shape.rs) |
 | Global options | `log_tag`, `detail` (Bool) and `with` (a list of section names, or one comma-separated text) are taken out of the arguments before the check, on every call; no entry declares them. A `with` name the entry does not list is `InvalidInput`, naming the ones it takes | `dispatch.rs` `take_tag`, `take_asked` |
 | Refusals | a refusal leaves the dispatcher with one of thirteen public codes; the raised code stays in `detail.code` and in the call log ([errors](errors-and-events.md#refusals)) | [`refusal.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/refusal.rs), [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS` |
@@ -129,7 +129,7 @@ polls them, and a line per poll would bury the calls that changed something) and
 | Field | Meaning |
 | --- | --- |
 | `v`, `at`, `ms` | version 1; start time (ms since the epoch); duration in ms |
-| `client` | `cli`, `node`, `python` or `rust` (`layerfs_api::call`) |
+| `client` | `cli`, `node` or `rust` (`layerfs_api::call`); a line from before the Python binding was removed may say `python` |
 | `argv` | the CLI words that make the same call, from its entry and checked arguments before the scope rewrites them: positionals while present, then `--name value` (a true Bool as a bare flag), then `--detail` and `--with a,b` when given, then `--scope`, `--scope-project`, `--scope-branch`; a call refused before its arguments were checked logs `[family, call]` |
 | `outcome` | `ok`, or the refusal code as it was raised (before it is folded to its public code) |
 | `kind`, `commit`, `layer` | the result's word and the version it names: the answer's `outcome` and `commit`, and, where the entry's `saves` says the call saves (`file` writes, `workspace.commit`, `branch.fork`, `branch.merge`, `branch.publish`), its version |
@@ -221,7 +221,7 @@ is empty (`calls`, `old_names`, `not_built` and `spec_sync`); the test's
 
 | Rule | Enforced by |
 | --- | --- |
-| Every front end goes through the same table and dispatcher | the CLI calls `call_scoped` ([`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs)); Node and Python call `call_json`, which calls `call_scoped` ([`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs)) |
+| Every front end goes through the same table and dispatcher | the CLI calls `call_scoped` ([`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs)); Node calls `call_json`, which calls `call_scoped` ([`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs)) |
 | One call, one log line, from its caller; a machine's worker serves host operations, not table calls | [`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |
 | A call runs once; nothing retries | `dispatch.rs` |
 | No effect before every argument and the scope are checked | `check.rs`, `scope.rs` (applied before `home`) |

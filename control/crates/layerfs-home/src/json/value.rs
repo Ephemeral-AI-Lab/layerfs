@@ -1,5 +1,5 @@
 //! JSON text for call values: the shell's stdout and stderr, the worker's
-//! frames and the Python and Node front ends' arguments all use it.
+//! frames and the Node front end's arguments all use it.
 //!
 //! Numbers are whole (`SdkValue::Int`); a fraction or exponent is refused.
 //! Bytes print as a string when they are UTF-8, else as

@@ -72,13 +72,13 @@ enforces it.
 |  | [Doctor](control/doctor/README.md) | `layerfs-inspect` (doctor) | Checking a home, its machines, Sandboxes and backups, and reporting what is wrong. |
 | [API](api/README.md) | [Calls](api/calls/README.md) | `layerfs-api` | The call table, its checks and the one dispatcher every front end goes through. |
 |  | [SDK](api/sdk/README.md) | `layerfs-api` | Every call a program can make, one page per call family. |
-|  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node`, `layerfs-python` | The `layerfs` command, the Node addon, the Python module and the MCP server, over the call table. |
+|  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node` | The `layerfs` command, the Node addon and the MCP server, over the call table. |
 
 ## Flows across layers
 
 | Flow | What it follows |
 | --- | --- |
-| [A call, end to end](flows/call.md) | From a JS, Python or CLI call to its result: the call table, control, and the process the call runs in. |
+| [A call, end to end](flows/call.md) | From a JS or CLI call to its result: the call table, control, and the process the call runs in. |
 | [Project Init](flows/init.md) | `project.init`: reading a native directory and publishing the project's first Commit. |
 | [A Workspace session](flows/workspace.md) | `sandbox.create`, `workspace.mount`, ordinary file access, `exec` and `unmount`. |
 | [A Commit](flows/commit.md) | `workspace.commit`: capture, construction, publish, and install of the new base. |

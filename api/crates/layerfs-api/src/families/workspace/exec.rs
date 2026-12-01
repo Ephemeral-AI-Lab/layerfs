@@ -54,8 +54,8 @@ pub(crate) const CALL: Call = call(
 .scoped(Rule::WorkspaceExec)
 .policy(Policy::Workspace("workspace"));
 
-/// `env` as `K=V` entries: one object of names to text (Node, Python and
-/// the shell's repeated `--env K=V`).
+/// `env` as `K=V` entries: one object of names to text (Node and the
+/// shell's repeated `--env K=V`).
 fn env(value: Option<&SdkValue>) -> Result<Vec<String>, SdkRefusal> {
     let wrong = || refused("InvalidInput", "env is an object of names to text");
     match value {

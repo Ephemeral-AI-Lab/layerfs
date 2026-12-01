@@ -33,7 +33,6 @@ call log keeps the raised code.
    short:       {"error", "message", "fix"?, ...next fields}
    long:        {"error", "message", "fix", ...next fields, "detail"}
    Node:    throws LayerFSError (error = code, message, fix, fields, detail)
-   Python:  raises layerfs.LayerFSError (.error = .code, .message, .fix, .fields, .detail)
    CLI:     one JSON line on stderr, exit 125 (2 for a wrong command line)
    MCP:     isError, the same map as text
    text:    {"refused": <the map>}   (call_json)
@@ -214,7 +213,6 @@ family page lists its calls' phases; the doctors' report is in
 | Front end | Progress reaches | A handler that fails | Source |
 | --- | --- | --- | --- |
 | Node | `on_progress(event.progress)`, the payload only. The addon counts queued events and the call settles only after all are delivered | a synchronous throw becomes `LayerFSHandlerWarning` and later events still arrive; an `async` handler's rejected promise is not awaited, so Node's unhandled-rejection rule applies | [`index.js`](../../../../api/node/src/index.js), [`layerfs-node/src/call.rs`](../../../../api/crates/layerfs-node/src/call.rs) |
-| Python | `on_progress(event["progress"])` on the calling thread; aio queues on the loop and awaits a barrier behind the events before returning | `sys.unraisablehook`; aio: the loop's exception handler; later events still arrive | [`_client.py`](../../../../api/python/src/layerfs/_client.py), [`aio.py`](../../../../api/python/src/layerfs/aio.py), [`layerfs-python/src/call.rs`](../../../../api/crates/layerfs-python/src/call.rs) |
 | CLI | with `--progress`: a status line on a terminal stderr, else (or with `LAYERFS_PROGRESS_JSON` set) the event itself as one JSON line on stderr (`{"phase","done","total",…}`, without the `progress` wrapper); written before the result | a write that fails is ignored; the exit code is the outcome's | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
 
 Without a function (SDK) or `--progress` (CLI), progress events are dropped.
@@ -225,9 +223,8 @@ per 250 ms ([`bucket/progress.rs`](../../../../control/crates/layerfs-store/src/
 `INTERVAL`); the other calls send every event, bounded by structure (phases,
 8 MiB chunks, checked things), never per file. The Node addon queues events in an
 unbounded thread-safe function (`create_threadsafe_function(0, …)`,
-`Blocking`), so a slow Node handler does not slow the call; a slow Python
-function or a full CLI stderr pipe does. Cancelling a Python coroutine stops
-its functions, not the call; Node has no cancellation.
+`Blocking`), so a slow Node handler does not slow the call; a full CLI stderr pipe does.
+Node has no cancellation.
 
 ### What completion means
 
@@ -269,7 +266,7 @@ Output is answered after the command ends; it is never live.
 | A non-empty inline stream is sent as one event after the answer is built; an empty one sends none. There is no chronological interleaving | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
 | Without a function or `--stream`, events are dropped; a spilled stream's file stays until the unmount | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
 | No total is capped (a spilled stream is bounded by free space); the Sandbox backend reads the command's output only as fast as this side takes it; there is no timeout | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs) |
-| An event's `bytes` is text when valid UTF-8, else `{ base64 }` (Node `Buffer`, Python `bytes`); pages cut at byte counts, so one stream may mix both | [`value.rs`](../../../../control/crates/layerfs-home/src/json/value.rs) |
+| An event's `bytes` is text when valid UTF-8, else `{ base64 }` (Node `Buffer`); pages cut at byte counts, so one stream may mix both | [`value.rs`](../../../../control/crates/layerfs-home/src/json/value.rs) |
 | A spill or drain failure makes the call `Failed` after the command ran, with no exit code in the error | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
 
 `layerfs workspace exec` exits with the command's own code (0 when it has

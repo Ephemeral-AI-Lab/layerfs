@@ -1194,7 +1194,7 @@ fn home_log_and_clear_log_answer_in_their_rows_shapes() {
 
 #[test]
 fn the_table_s_json_carries_each_migrated_entry_s_forms() {
-    // what the Node, Python and MCP front ends and the generators read
+    // what the Node and MCP front ends and the generators read
     let table = json::parse(&layerfs_api::table_json()).unwrap();
     let mut migrated = 0;
     for call in list(&table) {

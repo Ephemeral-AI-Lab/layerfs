@@ -135,13 +135,13 @@ $ layerfs workspace exec tests:agent 'exit 3'                                  #
   answers its last 1 MiB and names, as `stdout_file`/`stderr_file`, the file
   in the Sandbox's run folder that holds all of it (`sandbox.files` reads it,
   `unmount` deletes it). Output that is not UTF-8 is bytes.
-- **Node and Python** also take `stdout` and `stderr` functions, called with
+- **Node** also takes `stdout` and `stderr` functions, called with
   the output's pieces, and `stream: true`, which writes it to your process's
   own stdout and stderr. Output is delivered after the command ends, never live.
 - **Shell:** the command exits with the command's own code and prints the
   answer on stdout; `--stream` writes the output to stdout and stderr and
   prints no answer; a refusal exits 125.
-- `env` is one object in Node and Python (shell: `--env K=V`, repeated).
+- `env` is one object in Node (shell: `--env K=V`, repeated).
   `stdin` gives the command text or bytes (shell: `--stdin` passes this
   process's stdin, read whole); without it the command reads `/dev/null`.
 - LayerFS makes every exec id (`exec-` and 16 hex digits); `on_progress`

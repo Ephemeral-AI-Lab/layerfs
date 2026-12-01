@@ -169,7 +169,8 @@ pub struct Filter {
     pub call: Option<String>,
     /// A project the line's `argv` names.
     pub project: Option<String>,
-    /// `cli`, `node`, `python` or `rust`.
+    /// `cli`, `node` or `rust` (a line written before the Python binding was
+    /// removed may say `python`).
     pub client: Option<String>,
     /// An exact tag, or a prefix ending in `:`.
     pub tag: Option<String>,
