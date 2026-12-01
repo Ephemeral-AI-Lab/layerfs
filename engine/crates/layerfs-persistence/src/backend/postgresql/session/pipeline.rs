@@ -627,7 +627,7 @@ impl Session {
 }
 
 /// One write transaction, committed or rolled back.
-fn count_transaction(state: &mut State, committed: bool) {
+pub(crate) fn count_transaction(state: &mut State, committed: bool) {
     let work = &mut state.work;
     work.transactions += 1;
     work.write_transactions += 1;

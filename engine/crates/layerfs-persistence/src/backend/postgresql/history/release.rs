@@ -31,7 +31,7 @@ use super::statements;
 use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::session::{
     connection::{Session, SessionKey, State},
-    pipeline::{Refusal, Reply, Request},
+    pipeline::{count_transaction, Refusal, Reply, Request},
     rows,
 };
 use layerfs_history::error::HistoryError;
@@ -94,6 +94,7 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
     let attempt = nonce();
     let token = nonce();
     let begin = begin_sql(session, &attempt);
+    let mut transaction = None;
     let released = session.decided_turn(|turn| {
         if let Err(error) = turn.ready() {
             orphaned(session, op_id);
@@ -121,6 +122,7 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
             });
         }
         let released = turn.send(&requests, |replies, trusted| {
+            transaction = ended(&replies);
             decide(session, keys.len(), expected, replies, trusted)
         });
         let kept = match &released {
@@ -139,8 +141,23 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
         }
         released
     })?;
-    session.count_fused(released.answer.is_ok());
+    if let Some(committed) = transaction {
+        session.count_fused(committed);
+    }
     Ok(released)
+}
+
+/// The release transaction's end, from its replies: `None` when its `BEGIN`
+/// batch was refused (no transaction began), else whether both its delete and
+/// its `COMMIT` answered (a failed delete's `COMMIT` rolls it back).
+fn ended(replies: &[Result<Reply, Refusal>]) -> Option<bool> {
+    match replies.first()? {
+        Ok(_) => Some(matches!(
+            (replies.get(1), replies.get(2)),
+            (Some(Ok(_)), Some(Ok(_)))
+        )),
+        Err(_) => None,
+    }
 }
 
 /// Deletes one orphaned intent row on an already-locked connection state
@@ -157,6 +174,14 @@ pub(crate) fn release_orphan(
     token: &str,
 ) -> Result<(), BackendError> {
     let delete = delete_sql(session.settings.schema.as_str())?;
+    // A new connection has not prepared the delete yet, and parsing it locks
+    // `gc_intent` before the flight's `lock_timeout` is set: prepare it under
+    // the same bound, so an operator lock refuses it `Busy` instead of
+    // holding the reopen. A lost reply is `Unknown`; the reopen then fails.
+    let bounded = session.settings.bounded_read_begin();
+    if let Err(error) = state.statements_in(&[delete.as_str()], Some(&bounded)) {
+        return Err(error.backend());
+    }
     let attempt = nonce();
     let begin = begin_sql(session, &attempt);
     let op = op_id.as_slice();
@@ -170,7 +195,9 @@ pub(crate) fn release_orphan(
         },
         Request::Simple("COMMIT"),
     ];
-    session.flight(state, &requests, false, None, |replies, trusted| {
+    let mut transaction = None;
+    let outcome = session.flight(state, &requests, false, None, |replies, trusted| {
+        transaction = ended(&replies);
         let (released, unknown) = decide(session, 0, expected, replies, trusted);
         let outcome = if unknown {
             Err(BackendError::Unknown)
@@ -184,7 +211,11 @@ pub(crate) fn release_orphan(
             }
         };
         (outcome, unknown)
-    })?
+    });
+    if let Some(committed) = transaction {
+        count_transaction(state, committed);
+    }
+    outcome?
 }
 
 /// An op whose release could not be sent on a quarantined writer: its keys

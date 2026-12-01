@@ -38,7 +38,9 @@
 //!    delete; otherwise every orphan waits for a later reopen. An orphan is
 //!    forgotten once its delete was answered (a definite refusal leaves the
 //!    row, as before reopening existed); one whose delete may not have run
-//!    (a lost reply, its prepare's included) stays for the next reopen. The
+//!    (a lost reply, its prepare's included) stays for the next reopen. A
+//!    delete refused by `lock_timeout` keeps its orphan, and those after
+//!    it, for a later reopen without failing this one (#862). The
 //!    delete names one op and is a no-op once the row is gone, so sending
 //!    it at a later reopen never touches another op's row.
 //! 5. The mount statements prepared at open are prepared again.
@@ -60,7 +62,7 @@
 use super::connection::{LostBackend, Session, SessionKey, State};
 use super::driver::Driver;
 use crate::backend::error::BackendError;
-use crate::backend::postgresql::history::{mount, statements};
+use crate::backend::postgresql::history::{mount, release, statements};
 use postgres::SimpleQueryMessage;
 use std::{
     cell::{Cell, RefCell},
@@ -232,11 +234,12 @@ impl Session {
     /// One new connection for this quarantined session, settled before it
     /// serves (module docs). On failure the new connection is closed again
     /// and the session stays quarantined.
+    ///
+    /// A writer reopens only itself. Its mount admission peer (#862) is a
+    /// session of its own: it reopens in its own next turn (a mount, an
+    /// unmount or a mount snapshot), within its own one-call budget, so a
+    /// peer that cannot reopen never fails or delays the writer's calls.
     fn reopen(&self, state: &mut State) -> Result<(), BackendError> {
-        self.reopen_inner(state, true)
-    }
-
-    fn reopen_inner(&self, state: &mut State, count: bool) -> Result<(), BackendError> {
         let noted = self.backend_pid.load(Ordering::SeqCst);
         for lost in state.lost.iter_mut().filter(|lost| lost.noted.is_none()) {
             lost.noted = Some(noted);
@@ -247,17 +250,11 @@ impl Session {
         self.backend_pid.store(0, Ordering::SeqCst);
         match self.settle(state) {
             Ok(()) => {
-                if let Err(error) = self.heal_mount_peer() {
-                    state.quarantine();
-                    return Err(error);
-                }
                 state.quarantined = false;
-                if count {
-                    state.work.reopens += 1;
-                    state.work.last_reopen_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |since| since.as_millis() as u64);
-                }
+                state.work.reopens += 1;
+                state.work.last_reopen_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as u64);
                 Ok(())
             }
             Err(error) => {
@@ -265,30 +262,6 @@ impl Session {
                 Err(error)
             }
         }
-    }
-
-    /// Heals a dead or quarantined mount admission peer during the main
-    /// writer's reopen (#862 Option C) so live mounts' advisory keys and any
-    /// orphaned intent rows recover immediately on a Commit after a server
-    /// restart. Lock order is strictly one-way (`self` -> `admission_peer`).
-    fn heal_mount_peer(&self) -> Result<(), BackendError> {
-        let Some(peer) = self.mount_session_if_open() else {
-            return Ok(());
-        };
-        if !peer.reopens.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let _turn = peer
-            .admission
-            .enter(layerfs_telemetry::timer::waits::Wait::Writer)?;
-        let mut peer_state = peer.state.lock().map_err(|_| BackendError::Unknown)?;
-        if !peer_state.quarantined && !peer_state.client.alive() {
-            peer_state.quarantine();
-        }
-        if !peer_state.quarantined {
-            return Ok(());
-        }
-        peer.reopen_inner(&mut peer_state, false)
     }
 
     fn settle(&self, state: &mut State) -> Result<(), BackendError> {
@@ -425,38 +398,41 @@ impl Session {
 
     /// Step 4: each orphaned intent's row, deleted by op id, bounded by
     /// `lock_timeout` (#862). Only an orphan whose delete was answered is
-    /// forgotten; a lost reply or a lock timeout (`Busy`) keeps it for a
-    /// later reopen.
+    /// forgotten. One whose delete may not have run (a lost reply) stays, and
+    /// the reopen fails. A lock timeout (`Busy`, an operator lock on
+    /// `gc_intent` or `history_meta`) rolled its delete back on a connection
+    /// that still answers: that orphan and those not yet attempted stay for
+    /// a later reopen, and this reopen goes on, so the lock does not hold the
+    /// writer quarantined. Their rows keep refusing removals and compaction.
     fn release_orphans(&self, state: &mut State) -> Result<(), BackendError> {
         let orphans = std::mem::take(&mut *self.orphans.lock().map_err(|_| BackendError::Unknown)?);
         let expected = i64::try_from(self.incarnation.load(Ordering::SeqCst))
             .map_err(|_| BackendError::Integrity)?;
         for (index, op) in orphans.iter().enumerate() {
-            let released =
-                crate::backend::postgresql::history::release::release_orphan(
-                    self,
-                    state,
-                    op,
-                    expected,
-                    ORPHAN_TOKEN,
-                );
-            if let Err(err @ (BackendError::Unknown | BackendError::Busy)) = released {
-                // This delete may not have run (a lost prepare reply, or an
-                // operator lock timed out): it stays, with those not yet
-                // attempted.
+            let released = release::release_orphan(self, state, op, expected, ORPHAN_TOKEN);
+            if let Err(error @ (BackendError::Unknown | BackendError::Busy)) = released {
                 if let Ok(mut kept) = self.orphans.lock() {
                     kept.extend_from_slice(&orphans[index..]);
                 }
-                return Err(err);
+                return match error {
+                    BackendError::Busy => Ok(()),
+                    error => Err(error),
+                };
             }
         }
         Ok(())
     }
 
     /// Step 5: the mount and create statements the open prepared, prepared
-    /// again, in one flight.
+    /// again, in one flight. Parsing a statement locks the tables it names,
+    /// so the flight is bounded by `lock_timeout` (#862): under an operator
+    /// lock (on `gc_intent`, say) it is refused like any other refused
+    /// prepare instead of holding the reopen until the lock goes.
     fn prepare_again(&self, state: &mut State) -> Result<(), BackendError> {
         let mut texts = Vec::new();
+        if self.commit_reads.load(Ordering::SeqCst) {
+            texts.extend(mount::commit_texts(&self.settings.schema)?);
+        }
         if self.mount_writes.load(Ordering::SeqCst) {
             texts.extend(mount::writer_texts(&self.settings.schema)?);
         }
@@ -467,7 +443,7 @@ impl Session {
             return Ok(());
         }
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let begin = self.settings.read_begin();
+        let begin = self.settings.bounded_read_begin();
         match state.statements_in(&texts, Some(&begin)) {
             Err(error) if error.backend() == BackendError::Unknown => Err(BackendError::Unknown),
             // A refused prepare is prepared again at its first use.

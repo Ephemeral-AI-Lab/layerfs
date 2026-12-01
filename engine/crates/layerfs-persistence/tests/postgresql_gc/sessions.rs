@@ -742,7 +742,6 @@ fn a_lost_unlock_reply_quarantines_the_session_and_rows_still_exclude() {
     failed_unlock_quarantines_the_session(Failure::LostReply);
 }
 
-
 /// #862 item 1 (Option C): inside a single daemon (`PostgresHandles`), a
 /// publication write waiting on another process's held `store_lane` row holds
 /// the writer's in-process FIFO. A mount's snapshot, registration and release
@@ -798,7 +797,11 @@ fn same_handle_mount_and_release_do_not_wait_for_blocked_writer() {
         "mount snapshot + register + release queued behind same-handle writer FIFO: {:?}",
         result.0
     );
-    assert!(result.1.is_ok(), "writer lane completed after b released: {:?}", result.1.err());
+    assert!(
+        result.1.is_ok(),
+        "writer lane completed after b released: {:?}",
+        result.1.err()
+    );
 }
 
 /// #862 item 2: owner release bounds lock waits with `SET LOCAL lock_timeout`
@@ -822,7 +825,10 @@ fn owner_release_respects_lock_timeout_under_operator_lock() {
     let (stack, branch, _) = project(&handles.history, 1);
 
     // Warm release statements.
-    handles.history.gc_register(&mount(stack, branch, 1)).unwrap();
+    handles
+        .history
+        .gc_register(&mount(stack, branch, 1))
+        .unwrap();
     handles.history.gc_release(&op(1)).unwrap();
 
     for (tag, table) in [(2u8, "gc_intent"), (3u8, "history_meta")] {
@@ -834,7 +840,9 @@ fn owner_release_respects_lock_timeout_under_operator_lock() {
         let mut locker = schema.admin();
         let mut admin = schema.admin();
         locker
-            .batch_execute(&format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+            ))
             .unwrap();
         let started = Instant::now();
         let refusal = handles.history.gc_release(&op(tag)).unwrap_err();

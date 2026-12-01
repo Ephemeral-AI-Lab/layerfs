@@ -452,9 +452,13 @@ pub(crate) struct Session {
     /// top-level call (`Session::reopen`); the Store service enables it on
     /// its writer and readers.
     pub(crate) reopens: AtomicBool,
-    /// Whether the writer's mount statements were prepared
+    /// Whether the mount admission peer's mount statements were prepared
     /// (`prepare_mount_writes`), so a reopen prepares them again.
     pub(crate) mount_writes: AtomicBool,
+    /// Whether the writer's Commit head read was prepared
+    /// (`prepare_mount_writes`, `mount::commit_texts`), so a reopen prepares
+    /// it again.
+    pub(crate) commit_reads: AtomicBool,
     /// Whether the writer's create statements were prepared
     /// (`prepare_sdk_writes`, #818 W4), so a reopen prepares them again.
     pub(crate) sdk_writes: AtomicBool,
@@ -533,6 +537,7 @@ impl Session {
             held_ops: Mutex::default(),
             reopens: AtomicBool::new(false),
             mount_writes: AtomicBool::new(false),
+            commit_reads: AtomicBool::new(false),
             sdk_writes: AtomicBool::new(false),
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
@@ -576,6 +581,7 @@ impl Session {
             held_ops: Mutex::default(),
             reopens: AtomicBool::new(false),
             mount_writes: AtomicBool::new(false),
+            commit_reads: AtomicBool::new(false),
             sdk_writes: AtomicBool::new(false),
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
@@ -738,6 +744,11 @@ impl Session {
     /// Workspace mount snapshots, registration and release (#862 Option C).
     /// Never locks `self.admission` or `self.state`, so mounts cannot queue
     /// behind an active publication write on the main writer session.
+    ///
+    /// The connection is opened and checked with no lock held, so a slow
+    /// connect never stalls the writer's calls that look for the peer
+    /// (`mount_session_if_open`). Two first callers may both connect; the
+    /// one that installs second drops its connection and uses the first.
     pub(crate) fn mount_session(&self) -> Result<Arc<Session>, BackendError> {
         if !self.writable {
             return Err(BackendError::ReadOnly);
@@ -745,16 +756,32 @@ impl Session {
         if self.closed.load(Ordering::SeqCst) {
             return Err(BackendError::Closed);
         }
+        if let Some(peer) = self.mount_session_if_open() {
+            return Ok(peer);
+        }
+        let opened = self.open_mount_peer()?;
         let mut guard = self
             .admission_peer
             .lock()
             .map_err(|_| BackendError::Unknown)?;
-        if let Some(peer) = guard.as_ref() {
-            return Ok(peer.clone());
-        }
+        // Checked under the lock `close` takes after setting it, so a peer
+        // is never installed after `close` looked for one.
         if self.closed.load(Ordering::SeqCst) {
             return Err(BackendError::Closed);
         }
+        if let Some(peer) = guard.as_ref() {
+            return Ok(peer.clone());
+        }
+        // `enable_reopen` may have run while the connection was opening.
+        if self.reopens.load(Ordering::SeqCst) {
+            opened.reopens.store(true, Ordering::SeqCst);
+        }
+        *guard = Some(opened.clone());
+        Ok(opened)
+    }
+
+    /// One new mount admission peer: its connection and its backend read.
+    fn open_mount_peer(&self) -> Result<Arc<Session>, BackendError> {
         let client = self.connector.connect_ordinary()?;
         let peer = Arc::new(Session {
             admission: Admission::default(),
@@ -784,6 +811,7 @@ impl Session {
             held_ops: Mutex::default(),
             reopens: AtomicBool::new(self.reopens.load(Ordering::SeqCst)),
             mount_writes: AtomicBool::new(false),
+            commit_reads: AtomicBool::new(false),
             sdk_writes: AtomicBool::new(false),
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
@@ -794,7 +822,6 @@ impl Session {
             let mut state = peer.state.lock().map_err(|_| BackendError::Unknown)?;
             peer.read_backend(&mut state)?;
         }
-        *guard = Some(peer.clone());
         Ok(peer)
     }
 

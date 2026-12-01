@@ -12,8 +12,9 @@
 //! * a Workspace mounted across the reopen keeps refusing `branch.remove`
 //!   and compaction, its keys are held again on the new backend, and its
 //!   unmount releases its row and keys;
-//! * a key the reopen cannot take again refuses the reopen (the writer stays
-//!   quarantined) until it is free;
+//! * a key the reopen cannot take again refuses the admission session's
+//!   reopen (it stays quarantined; the writer, which holds no mount key,
+//!   commits meanwhile, #862) until it is free;
 //! * a mount whose reply was lost after its `COMMIT` leaves a row the next
 //!   call's reopen deletes, so compaction is admitted again;
 //! * a reopen against a server that is down fails and stays quarantined;
@@ -63,7 +64,20 @@ fn rig(label: &str) -> Option<Rig> {
     })
 }
 
-/// The service writer's reopens so far.
+/// One mount snapshot on the service's mount admission session, which
+/// reopens it when quarantined (#862: the writer's reopen does not).
+fn admission_call(rig: &Rig, branch: BranchId) -> Result<bool, String> {
+    rig.service
+        .service
+        .store
+        .history()
+        .branch_snapshot_with_stack_name(branch)
+        .map(|found| found.is_some())
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// The service's reopens so far: its writer's and its mount admission
+/// session's.
 fn reopens(service: &Service) -> u64 {
     service
         .service
@@ -371,7 +385,11 @@ fn a_mount_kept_across_the_reopen_keeps_its_row_and_keys() {
     let held = rig.service.bind(a);
     let committer = rig.service.bind(b);
     let initial = keys_by_backend(&rig);
-    assert_eq!(initial.len(), 1, "one admission backend holds keys: {initial:?}");
+    assert_eq!(
+        initial.len(),
+        1,
+        "one admission backend holds keys: {initial:?}"
+    );
     assert_eq!(initial[0].1, 4, "Store, project, a, b");
     let old_admission = initial[0].0;
     kill(&rig.store, old_admission);
@@ -379,6 +397,13 @@ fn a_mount_kept_across_the_reopen_keeps_its_row_and_keys() {
     write(&committer, "/b", b"b\n");
     committed(&committer, "b's Commit reopens");
     assert_eq!(reopens(&rig.service), 1, "one reopen");
+    assert_eq!(
+        keys_by_backend(&rig),
+        vec![],
+        "the writer takes no mount key"
+    );
+    assert_eq!(admission_call(&rig, b), Ok(true));
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
     let keys = keys_by_backend(&rig);
     assert_eq!(keys.len(), 1, "one backend holds keys: {keys:?}");
     assert_ne!(keys[0].0, old_admission, "the new backend");
@@ -418,18 +443,20 @@ fn a_key_that_cannot_be_taken_again_refuses_the_reopen() {
     admin
         .query_one("SELECT pg_advisory_lock($1)", &[&exclusive])
         .unwrap();
-    let refused = verdict(&commit(&workspace));
-    assert!(
-        matches!(refused, Verdict::Refused(_)),
-        "the reopen is refused: {refused:?}"
-    );
-    assert_eq!(reopens(&rig.service), 0, "no reopen");
+    // The writer holds no mount key (#862): its reopen and Commit go on.
+    committed(&workspace, "the writer's Commit");
+    assert_eq!(reopens(&rig.service), 1, "the writer reopened");
+    // The admission session's reopen must take a's keys again: refused.
+    let refused = admission_call(&rig, a);
+    assert!(refused.is_err(), "the reopen is refused: {refused:?}");
+    assert_eq!(reopens(&rig.service), 1, "no admission reopen");
     assert_eq!(intent_rows(&rig.store, a), 1, "a's row stays");
     admin
         .query_one("SELECT pg_advisory_unlock($1)", &[&exclusive])
         .unwrap();
-    committed(&workspace, "the next Commit reopens");
-    assert_eq!(reopens(&rig.service), 1, "one reopen");
+    assert_eq!(admission_call(&rig, a), Ok(true), "the next call reopens");
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
+    // Read through a fresh service's mount, which needs a's key free.
     assert!(landed(&rig.store, a, "/a", b"a\n"));
     rig.service.unmount(workspace);
     assert_eq!(intent_rows(&rig.store, a), 0, "a's row released");
