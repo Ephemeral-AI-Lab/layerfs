@@ -142,7 +142,7 @@ Any other cell must meet PG round trips ≤ 25 + 0.1 × changed files + 0.1 × c
 ### Rules
 
 - One sample per arm, base and head in ABBA order. Statement logging off for timing; counts may come from logged runs.
-- Normal SQLite profile, `LAYERFS_CONSTRUCTION_WORKERS=1`, host load recorded, no waiting for load to drop.
+- Normal SQLite profile, host load recorded, no waiting for load to drop.
 - Every command and test under 120 s. No retry, replay or busy handler in product code.
 - A production LOC line in every commit, and docs updated: `docs/architecture/engine/store/postgresql.md`, `sqlite.md`, `engine/commit/`.
 

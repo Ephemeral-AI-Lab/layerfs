@@ -1,6 +1,7 @@
 """Small source-text guard for the product layer guides; semantic review is still required."""
 
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -28,6 +29,13 @@ WORKER_FAULT_FILES = {
 }
 WORKER_FAULT_FORWARD = ("layerfs-api", "layerfs-store/worker-fault")
 UNSAFE = re.compile(r"\bunsafe\b")
+# Names the owner removed for good (2026-12-02): the Commit producer-count
+# variable selected nothing (one producer holds by construction) and must not
+# reappear in source, tests, tools or current docs. Spelled in parts so this
+# file does not name it. Frozen history keeps what it recorded.
+RETIRED_NAMES = ("LAYERFS_CONSTRUCTION" + "_WORKERS",)
+RETIRED_NAME = "retired name: removed by the owner (2026-12-02); it must not reappear"
+FROZEN_HISTORY = ("docs/release-notes/", "docs/releases/", "docs/research/")
 
 # Crates whose `unsafe` surface is bounded. layerfs-storage keeps one audited
 # FFI module (encoding/codec.rs); Persistence has the owner-authorized macOS
@@ -656,6 +664,22 @@ def overlay_terminology_violations(path, source):
     return found
 
 
+def retired_name_violations(path, source):
+    """A retired name anywhere in a tracked file outside frozen history."""
+    if path.as_posix().startswith(FROZEN_HISTORY):
+        return []
+    return [
+        (number, RETIRED_NAME)
+        for number, line in enumerate(source.splitlines(), 1)
+        if any(name in line for name in RETIRED_NAMES)
+    ]
+
+
+def tracked_files(root):
+    listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True, capture_output=True).stdout
+    return [Path(name) for name in listed.decode().split("\0") if name]
+
+
 def production_files(root, include_sdk=True):
     """Known product inputs; tests/examples/tools are deliberately outside this scope."""
     files = set()
@@ -711,6 +735,17 @@ def main():
             for line, reason in test_path_violations(path, path.read_text(), packages):
                 print(f"{path.relative_to(root)}:{line}: {reason}")
                 failures += 1
+    for relative in tracked_files(root):
+        path = root / relative
+        if not path.is_file():
+            continue
+        try:
+            source = path.read_text()
+        except UnicodeDecodeError:
+            continue
+        for line, reason in retired_name_violations(relative, source):
+            print(f"{relative}:{line}: {reason}")
+            failures += 1
     if failures:
         print(f"FAIL: {failures} product-source boundary violations")
         return 1

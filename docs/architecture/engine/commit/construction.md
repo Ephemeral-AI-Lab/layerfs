@@ -322,8 +322,8 @@ shortcut runs before any thread is spawned. Traced, the producer's own
 `construct` tree is attached below `captured.namespace`, beside `save.accept`
 (the Commit thread's time accepting objects and answering reads).
 
-`LAYERFS_CONSTRUCTION_WORKERS` selects nothing in engine source: one producer
-holds by construction, as
+One producer per Commit holds by construction, and no setting or environment
+variable changes it, as
 [`producer_profile.rs`](../../../../engine/crates/layerfs-daemon/tests/store/producer_profile.rs)
 checks. Project Init keeps its own parallel profile
 ([Project Init](../project-init/README.md)).

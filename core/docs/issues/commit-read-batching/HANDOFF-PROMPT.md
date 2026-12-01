@@ -17,7 +17,7 @@ READ FIRST
   - ~/.cache/layerfs-measure/2026-11-25-commit-rt/ (statement log, lldb backtraces, harness/zzrt_commit.rs)
   - ~/.cache/layerfs-measure/2026-11-25-commit-scaling/
 
-SCOPE (owner, 2026-11-26): conservative only. That means F1-F5, with F6 optional. Excluded: a Store format change, a server-side SQL tree walk, parallel construction or a second connection, a cache sized to a whole Commit, and stretch targets. Keep LAYERFS_CONSTRUCTION_WORKERS=1, windowed read-ahead, and POOLED_VALUE_CACHE_BYTES unchanged.
+SCOPE (owner, 2026-11-26): conservative only. That means F1-F5, with F6 optional. Excluded: a Store format change, a server-side SQL tree walk, parallel construction or a second connection, a cache sized to a whole Commit, and stretch targets. Keep windowed read-ahead and POOLED_VALUE_CACHE_BYTES unchanged.
 
 PHASE 0: BASELINE (you, or one subagent)
 1. Start from the current tip of origin/layerfs_v2_0_0. Create the integration branch claude/commit-batching and its worktree with tools/worktree.py.
