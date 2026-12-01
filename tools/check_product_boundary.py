@@ -674,8 +674,37 @@ def retired_name_violations(path, source):
 
 
 def tracked_files(root):
-    listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True, capture_output=True).stdout
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"], check=True, capture_output=True, timeout=60
+    ).stdout
     return [Path(name) for name in listed.decode().split("\0") if name]
+
+
+def retired_name_findings(root):
+    """`(count, [(path, line, reason)])`: every retired name in the tracked text files under `root`."""
+    files, found = tracked_files(root), []
+    for relative in files:
+        path = root / relative
+        if not path.is_file():
+            continue
+        try:
+            source = path.read_text()
+        except UnicodeDecodeError:
+            continue
+        found += [(relative, line, reason) for line, reason in retired_name_violations(relative, source)]
+    return len(files), found
+
+
+def retired_names_main(root):
+    """`--retired-names`: only the retired-name scan, so a reappearance is the whole verdict."""
+    scanned, found = retired_name_findings(root)
+    for relative, line, reason in found:
+        print(f"{relative}:{line}: {reason}")
+    if found:
+        print(f"FAIL: {len(found)} line(s) name a retired name")
+        return 1
+    print(f"PASS: no retired names in {scanned} tracked files (frozen history excepted)")
+    return 0
 
 
 def production_files(root, include_sdk=True):
@@ -703,7 +732,10 @@ def production_files(root, include_sdk=True):
 
 def main():
     # --skip-sdk leaves the Node binding and api/'s JS packages out of the scan; CI uses it (owner, 2026-10-23).
+    # --retired-names runs only the retired-name scan.
     root = Path(__file__).resolve().parents[1]
+    if "--retired-names" in sys.argv[1:]:
+        return retired_names_main(root)
     files = production_files(root, include_sdk="--skip-sdk" not in sys.argv[1:])
     failures = 0
     for path in files:
@@ -733,17 +765,9 @@ def main():
             for line, reason in test_path_violations(path, path.read_text(), packages):
                 print(f"{path.relative_to(root)}:{line}: {reason}")
                 failures += 1
-    for relative in tracked_files(root):
-        path = root / relative
-        if not path.is_file():
-            continue
-        try:
-            source = path.read_text()
-        except UnicodeDecodeError:
-            continue
-        for line, reason in retired_name_violations(relative, source):
-            print(f"{relative}:{line}: {reason}")
-            failures += 1
+    for relative, line, reason in retired_name_findings(root)[1]:
+        print(f"{relative}:{line}: {reason}")
+        failures += 1
     if failures:
         print(f"FAIL: {failures} product-source boundary violations")
         return 1

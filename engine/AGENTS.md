@@ -287,6 +287,7 @@ cargo +1.85.1 test --locked --all-targets --no-run
 cargo +1.85.1 clippy --locked --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
 python3 -B tools/check_product_boundary.py
+python3 -B tools/check_product_boundary.py --retired-names  # must PASS
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 

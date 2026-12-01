@@ -97,6 +97,9 @@ assignment. Earlier wording of these guides is in the
   setting selects it: never set, read, export or document it again.
   `tools/check_product_boundary.py` refuses its name in every tracked file
   except frozen release notes and research.
+  `python3 -B tools/check_product_boundary.py --retired-names` runs only that
+  scan; it passes on `main`, so run it before every commit and treat any
+  finding as a blocker.
 - **Old prompts and research.** Completed Stage 0–6 prompts are historical.
   The former #303 contracts and the
   [optimization investigation](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/fuse-optimization-investigation.md)
