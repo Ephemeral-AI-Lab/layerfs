@@ -6,12 +6,14 @@ from tempfile import TemporaryDirectory
 
 from check_product_boundary import (
     FUSER_GIT,
+    RETIRED_NAME,
     RETIRED_PACKAGES,
     crate_directories,
     dependency_violations,
     fuser_source_violations,
     layer_violations,
     production_files,
+    retired_name_violations,
     test_path_violations,
     unsafe_violations,
     violations,
@@ -20,6 +22,15 @@ from check_product_boundary import (
 
 
 class ProductBoundaryTests(unittest.TestCase):
+    def test_retired_names_stay_out_except_frozen_history(self):
+        name = "LAYERFS_CONSTRUCTION" + "_WORKERS"
+        source = f"ok\nexport {name}=1\n"
+        for path in ("tools/run.py", "docs/lesson/x.md", "engine/crates/a/tests/b.rs", "AGENTS.md"):
+            self.assertEqual(retired_name_violations(Path(path), source), [(2, RETIRED_NAME)])
+        for path in ("docs/release-notes/0.1.6/README.md", "docs/releases/v0.1.6/CHANGELOG.md", "docs/research/a.md"):
+            self.assertFalse(retired_name_violations(Path(path), source))
+        self.assertFalse(retired_name_violations(Path("tools/run.py"), "LAYERFS_HOME=x\n"))
+
     def test_native_fuse_owns_requests_without_reverse_daemon_dependency(self):
         path = Path("engine/crates/layerfs-vfs/src/ports.rs")
         for source in [
@@ -160,7 +171,10 @@ class ProductBoundaryTests(unittest.TestCase):
             findings = violations(Path(relative), "pub use std::io::Read;")
             self.assertTrue(any("retired by #536" in message for _, message in findings), relative)
         # layerfs-project#107: the call machinery lives in layerfs-api again
-        for relative in ("api/crates/layerfs-api/src/families/store/push.rs", "api/crates/layerfs-api/src/dispatch/table.rs"):
+        for relative in (
+            "api/crates/layerfs-api/src/families/store/push.rs",
+            "api/crates/layerfs-api/src/dispatch/table.rs",
+        ):
             clean = violations(Path(relative), "pub use std::io::Read;")
             self.assertFalse(any("retired by #536" in message for _, message in clean), relative)
 
@@ -368,8 +382,12 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertFalse(dependency_violations(prefix + 'layerfs-protocol={path="../../layerfs-protocol"}'))
         self.assertTrue(dependency_violations(prefix + 'layerfs-persistence={path="../../layerfs-persistence"}'))
         self.assertTrue(dependency_violations(prefix + 'layerfs-project={path="../../layerfs-project"}'))
-        self.assertTrue(violations(Path("api/crates/layerfs-api/src/families/store/push.rs"), "use layerfs_project::Init;"))
-        self.assertFalse(violations(Path("api/crates/layerfs-api/src/families/store/push.rs"), "use layerfs_inspect::family;"))
+        self.assertTrue(
+            violations(Path("api/crates/layerfs-api/src/families/store/push.rs"), "use layerfs_project::Init;")
+        )
+        self.assertFalse(
+            violations(Path("api/crates/layerfs-api/src/families/store/push.rs"), "use layerfs_inspect::family;")
+        )
         control = '[package]\nname="layerfs-inspect"\n[dependencies]\n'
         self.assertTrue(dependency_violations(control + 'layerfs-persistence={path="../../layerfs-persistence"}'))
         store = '[package]\nname="layerfs-store"\n[dependencies]\n'
@@ -418,7 +436,9 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertTrue(violations(path, "use layerfs_api::Runtime;"))
         sdk = '[package]\nname="layerfs-api"\n[dependencies]\n'
         self.assertTrue(dependency_violations(sdk + 'layerfs-daemon={path="../../layerfs-daemon"}'))
-        self.assertTrue(violations(Path("api/crates/layerfs-api/src/families/project/init.rs"), "use layerfs_daemon::Owner;"))
+        self.assertTrue(
+            violations(Path("api/crates/layerfs-api/src/families/project/init.rs"), "use layerfs_daemon::Owner;")
+        )
 
     def test_store_service_engine_edges(self):
         prefix = '[package]\nname="layerfs-store-service"\n[dependencies]\n'

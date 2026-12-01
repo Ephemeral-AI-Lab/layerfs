@@ -158,10 +158,9 @@ Owner: [AGENTS.md Measurements](../../../AGENTS.md#measurements) and the
 and [§3](../../general/agent-measurement-policy.md#3-running-a-measurement).
 
 - One sample per arm (ABBA order in #816), cold state declared and enforced,
-  `LAYERFS_CONSTRUCTION_WORKERS=1`, every test command under 120 s. The variable
-  selects nothing in engine source (one producer holds by
-  [construction](../../architecture/engine/commit/construction.md)); export it
-  so the receipt states it.
+  every test command under 120 s. One producer per Commit holds by
+  [construction](../../architecture/engine/commit/construction.md); no setting
+  selects it, so a receipt states no producer setting.
 - Compare counts only under the same cache state
   ([State the cache behind a cap](../measurement/state-the-cache-behind-a-cap.md)),
   by role (writer, readers) and phase.
@@ -184,7 +183,7 @@ and [§3](../../general/agent-measurement-policy.md#3-running-a-measurement).
 5. Drop and kill sweeps at every server message of each new or changed message; failed reads publish no history.
 6. Every window and statement has a named row or byte bound; peak RSS ≤ +10% per cell.
 7. Small-Commit, mount and unmount pins unchanged, or moved with the measured cause in the commit message.
-8. One sample per arm, cold state declared, `LAYERFS_CONSTRUCTION_WORKERS=1`, commands under 120 s.
+8. One sample per arm, cold state declared, commands under 120 s.
 
 ## Evidence
 

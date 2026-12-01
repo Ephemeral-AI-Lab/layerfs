@@ -22,8 +22,7 @@
 //!   (`SqliteHandles::profile()`), not from a separate observer session. It is the
 //!   read-back that session made when it opened.
 //!
-//! `LAYERFS_CONSTRUCTION_WORKERS` is not read by any file under
-//! `engine/crates/*/src`; nothing here can make it select anything. The bound
+//! No setting or environment variable selects the producer count. The bound
 //! shown is the one the product has by construction.
 //!
 //! The Commit's one producer runs on one construction thread beside the
@@ -488,7 +487,7 @@ fn r5_10_each_mounted_commit_has_one_producer_on_the_one_open_disposable_writer_
     quiet(&harness, ready.token);
     harness.unmount(&ready);
     println!(
-        "{name} RESULT commits={} mounts=2 producers_per_commit=1 store=one_arc_never_dropped session=one_writable_never_sealed_or_reopened profile=Normal/wal/synchronous=0 durable=NOT_RUN composing_calls={:?} LAYERFS_CONSTRUCTION_WORKERS=not_read_by_engine/crates/*/src",
+        "{name} RESULT commits={} mounts=2 producers_per_commit=1 store=one_arc_never_dropped session=one_writable_never_sealed_or_reopened profile=Normal/wal/synchronous=0 durable=NOT_RUN composing_calls={:?}",
         records.len(),
         composing.iter().map(|seen| seen.port).collect::<Vec<_>>()
     );
