@@ -51,11 +51,13 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
             .iter()
             .position(|kind| *kind == '1')
             .unwrap();
-    // The prepare's reply (1 t T Z), then the bounded release transaction:
-    // BEGIN + SET LOCAL + attempt (C C C T D C Z), the delete (2 D C Z), COMMIT (C Z).
+    // The prepare's reply (1 t T Z) and the `COMMIT` of its bounded read
+    // transaction (C Z; its BEGIN batch came before the `1`), then the
+    // bounded release transaction: BEGIN + SET LOCAL + attempt
+    // (C C C T D C Z), the delete (2 D C Z), COMMIT (C Z).
     assert_eq!(
-        kinds[prepare..prepare + 17].iter().collect::<String>(),
-        "1tTZCCCTDCZ2DCZCZ",
+        kinds[prepare..prepare + 19].iter().collect::<String>(),
+        "1tTZCZCCCTDCZ2DCZCZ",
         "the flight: {kinds:?}"
     );
 
@@ -89,6 +91,59 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
         left,
         (0, 0),
         "the orphaned row outlived the reopen (remove: {removal}, compaction: {compaction})"
+    );
+    rig.service.stop();
+}
+
+/// #862 follow-up: an orphan whose delete is refused by `lock_timeout` (an
+/// operator lock on `gc_intent`) stays for a later reopen, and the reopen
+/// itself goes on. The mount admission session's next call (a mount
+/// snapshot, which reads no `gc_intent`) is answered instead of refused
+/// `Busy`, so the lock never holds the session quarantined.
+#[test]
+fn an_orphan_delete_refused_by_lock_timeout_does_not_fail_the_reopen() {
+    let Some(rig) = rig("wr_orphan_busy") else {
+        return;
+    };
+    let twin = rig.store.fork("twin");
+    let k = mount_flight(&rig, twin);
+    let orphan = rig.store.fork("orphan");
+    lose_mount(&rig, twin, orphan, k);
+    assert_eq!(
+        rows(&rig.store, orphan),
+        (1, 0),
+        "the orphan's row committed"
+    );
+    // The operator's lock, held on a thread of its own until the read
+    // returns, and never longer than `HOLD`, so the test cannot wait forever.
+    const HOLD: std::time::Duration = std::time::Duration::from_secs(20);
+    let mut locker = rig.store.admin();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE gc_intent IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let held = wait.recv_timeout(HOLD).is_ok();
+        locker.batch_execute("ROLLBACK").unwrap();
+        held
+    });
+    let started = std::time::Instant::now();
+    let read = rig
+        .service
+        .service
+        .store
+        .history()
+        .branch_snapshot_with_stack_name(twin);
+    let took = started.elapsed();
+    let _ = done.send(());
+    let held = holder.join().unwrap();
+    assert!(held, "the read waited for the lock to go ({took:?})");
+    assert!(matches!(read, Ok(Some(_))), "the reopen went on: {read:?}");
+    assert_eq!(reopens(&rig.service), 1, "one reopen");
+    assert_eq!(
+        rows(&rig.store, orphan),
+        (1, 0),
+        "the orphan's row stays for a later reopen"
     );
     rig.service.stop();
 }

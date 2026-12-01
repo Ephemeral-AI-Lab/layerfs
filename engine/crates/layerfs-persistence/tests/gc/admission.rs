@@ -958,7 +958,6 @@ fn hex16(bytes: &[u8; 16]) -> String {
     out
 }
 
-
 /// #862 item 3: SQLite clean Branch mount registration takes 3 statements / 1 tx
 /// (`BEGIN IMMEDIATE`, conditional `mount_insert`, `COMMIT`), release takes
 /// 3 statements / 1 tx, and all non-clean cases (missing Branch, conflicting

@@ -4,6 +4,7 @@
 use crate::support;
 
 use layerfs_content::ObjectId;
+use layerfs_content::ObjectRole;
 use layerfs_history::records::{
     CommitMeta, CommitOutcome, CommitRequest, CommitVia, GcIntent, GcIntentKind, GcScopeKind,
 };
@@ -11,7 +12,6 @@ use layerfs_history::{BranchId, HistoryCatalog};
 use layerfs_persistence::{
     PersistenceConfig, PostgresHandles, SqliteHandles, SqlitePersistenceProfile,
 };
-use layerfs_content::ObjectRole;
 use layerfs_storage::location::{ObjectLocation, PackDomain};
 use layerfs_storage::pack::{assemble, build_group, layout::PackLane};
 use layerfs_storage::port::{PackPersistence, Publication, PublishedPack, Reserve};
@@ -104,7 +104,11 @@ fn dummy_publication(pack_id: i64, object_tag: u8) -> (Publication, ObjectId) {
     (publication, id)
 }
 
-fn commit_request(history: &dyn HistoryCatalog, branch: BranchId, candidate: ObjectId) -> CommitRequest {
+fn commit_request(
+    history: &dyn HistoryCatalog,
+    branch: BranchId,
+    candidate: ObjectId,
+) -> CommitRequest {
     let snap = history.branch_snapshot(branch).unwrap().unwrap();
     CommitRequest {
         branch,

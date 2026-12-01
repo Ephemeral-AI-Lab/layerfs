@@ -41,6 +41,10 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
     write(&wb, "/b", b"b\n");
     committed(&wb, "the reopening Commit");
     assert_eq!(reopens(&rig.service), 1);
+    assert_eq!(key_holders(&rig), vec![], "the writer takes no mount key");
+    assert_eq!(remove(&rig.store, "a"), "MountsActive", "rows refuse");
+    assert_eq!(admission_call(&rig, b), Ok(true));
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
     let holders = key_holders(&rig);
     assert_eq!(holders.len(), 1, "{holders:?}");
     assert_eq!(holders[0].1, 4, "Store, project, a, b");
@@ -54,12 +58,13 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
     rig.service.unmount(wb);
     assert_eq!(key_holders(&rig), vec![]);
     assert_eq!(compact(&rig.store), "Ok");
-    assert_eq!(reopens(&rig.service), 1);
+    assert_eq!(reopens(&rig.service), 2);
     rig.service.stop();
 }
 
-/// The reopen paused at every server message of its own settle steps
-/// (and the first messages of the Commit after them): meanwhile a removal
+/// The mount admission session's reopen (it holds the mount keys, #862)
+/// paused at every server message of its own settle steps (and the first
+/// messages of the mount snapshot after them): meanwhile a removal
 /// and a compaction from other sessions are refused, and the keys are
 /// either none or all of them, never a partial set.
 #[test]
@@ -111,20 +116,20 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
                 .query_one("SELECT pg_terminate_backend($1, 10000)", &[&pid]);
         }
     };
-    // Calibration: the reopen's flight and the Commit's.
+    // Calibration: the admission session's reopen flight and its mount
+    // snapshot (#862: it holds the mount keys; the writer's reopen does not
+    // reopen it).
     kill_all("calibration");
-    write(&workspace, "/cal", b"cal\n");
     rig.proxy.arm(None);
-    committed(&workspace, "calibration");
+    assert_eq!(admission_call(&rig, b), Ok(true), "calibration");
     let n = rig.proxy.disarm().seen.min(56);
     let mut answers = std::collections::BTreeMap::<String, u64>::new();
     for step in 0..n {
         let label = format!("pause {step}");
         kill_all(&label);
-        write(&workspace, &format!("/p{step}"), b"p\n");
         rig.proxy.arm(Some((step, Fault::Pause)));
         let first = std::thread::scope(|scope| {
-            let committer = scope.spawn(|| verdict(&commit(&workspace)));
+            let committer = scope.spawn(|| admission_call(&rig, b));
             assert!(rig.proxy.wait_fired(Duration::from_secs(10)), "{label}");
             let holders = holders_of(&rig.store, &keys);
             let partial = holders.iter().any(|(_, held)| *held != 4) || holders.len() > 1;
@@ -140,7 +145,7 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
             committer.join().unwrap()
         });
         rig.proxy.disarm();
-        assert!(matches!(first, Verdict::Committed(_)), "{label}: {first:?}");
+        assert_eq!(first, Ok(true), "{label}");
     }
     println!("TESTERWR_PAUSE N={n} {answers:?}");
     assert_eq!(reopens(&rig.service), n + 1);
@@ -325,6 +330,8 @@ fn queued_calls_against_a_refusing_server_fail_cleanly() {
         committed(workspace, "after the server is back");
     }
     assert_eq!(reopens(&rig.service), 1);
+    assert_eq!(admission_call(&rig, branches[0]), Ok(true));
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
     let holders = key_holders(&rig);
     assert_eq!(holders.len(), 1);
     assert_eq!(holders[0].1, 2 + 3);
@@ -476,8 +483,8 @@ fn a_cut_commit_overtaken_on_the_same_branch_folds_back_and_lands_once() {
 
 /// Every backend of the service (writer and readers) ends and the server
 /// refuses connections: calls fail definitely, rows still refuse removals;
-/// once the server is back, the next Commit reopens once and the keys are
-/// taken again.
+/// once the server is back, the next Commit reopens the writer and the next
+/// mount-path call the admission session, which takes the keys again.
 #[test]
 fn the_server_going_away_entirely_and_coming_back() {
     let Some(rig) = rig("wr_down") else {
@@ -516,6 +523,8 @@ fn the_server_going_away_entirely_and_coming_back() {
     assert_eq!(reopens(&rig.service), 1);
     let chain = rig.store.chain(b);
     assert_eq!((chain[0].id, chain[0].parent), (id, Some(warm)));
+    assert_eq!(admission_call(&rig, b), Ok(true));
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
     let holders = key_holders(&rig);
     assert_eq!(holders.len(), 1);
     assert_eq!(holders[0].1, 4, "Store, project, a, b again");
@@ -527,7 +536,8 @@ fn the_server_going_away_entirely_and_coming_back() {
 
 /// An unmount whose release cannot reach the server (the reopen it needs
 /// is refused): the Workspace's overlay is closed and the call fails. Once
-/// the server is back and another call reopens the writer, the closed
+/// the server is back and later calls reopen the writer and the admission
+/// session (#862), the closed
 /// Workspace must not be resurrected: its keys must not be taken again for
 /// the service's lifetime, and its row must not stay a live mount that
 /// refuses removals and compaction with nothing mounted.
@@ -553,6 +563,8 @@ fn an_unmount_whose_reopen_is_refused_leaves_no_live_mount_behind() {
     write(&workspace, "/b", b"b\n");
     committed(&workspace, "a Commit reopens the writer");
     assert_eq!(reopens(&rig.service), 1);
+    assert_eq!(admission_call(&rig, b), Ok(true));
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
     let holders = key_holders(&rig);
     let a_rows = rows(&rig.store, a);
     let removal = remove(&rig.store, "a");

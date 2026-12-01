@@ -432,9 +432,11 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
+    // The writer's Commit head read (one prepare flight, #862 follow-up),
+    // then the admission peer's connect, backend read and mount prepares.
     Pin {
         scenario: "store.prepare",
-        writer: [1, 2, 1, 1],
+        writer: [1, 3, 1, 2],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -1024,20 +1026,13 @@ fn postgresql_bind_and_unmount_do_not_wait_for_same_store_blocked_commit() {
     selection.lock_timeout_ms = 4_000;
 
     let result = std::panic::catch_unwind(|| {
-        let handles = PostgresHandles::create(
-            &selection,
-            StoragePolicy::frozen_default(),
-            &catalog(),
-        )
-        .unwrap();
+        let handles =
+            PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
+                .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
         let branch_a = initialize(&dir, &storage, &handles.history, &handles.acquisition);
         drop(storage);
-        let snap_a = handles
-            .history
-            .branch_snapshot(branch_a)
-            .unwrap()
-            .unwrap();
+        let snap_a = handles.history.branch_snapshot(branch_a).unwrap().unwrap();
         let branch_b = BranchId::from_authority([78; 16]);
         handles
             .history

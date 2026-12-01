@@ -139,6 +139,14 @@ pub(crate) fn writer_texts(schema: &str) -> Result<Vec<String>, BackendError> {
     Ok(texts)
 }
 
+/// The writer's own read a daemon's Commit sends outside the lane: the
+/// Branch head (`branch_snapshot`). It stays on the writer, not the mount
+/// admission peer (#862), so it never queues behind a mount, and a
+/// quarantined writer reopens (ending its lost backends) before it reads.
+pub(crate) fn commit_texts(schema: &str) -> Result<Vec<String>, BackendError> {
+    Ok(vec![qualified("branch_snapshot", schema)?])
+}
+
 /// A Workspace reader's statements at mount, each a fenced autocommit read:
 /// the first demand of the root (the chain locate, the pack ranges and the
 /// inode value blocks). The snapshot and the markers are the writer's.
@@ -198,8 +206,12 @@ impl Session {
 
     /// Prepares the mount admission peer's mount and unmount statements in one
     /// flight (#768, #862 Option C): opens the dedicated admission connection
-    /// lazily here so mounts pay zero connects and zero prepares.
+    /// here so mounts pay zero connects and zero prepares. The writer keeps
+    /// the Commit's head read ([`commit_texts`]), prepared on it first.
     pub(crate) fn prepare_mount_writes(&self) -> Result<(), BackendError> {
+        self.prepare(&commit_texts(&self.settings.schema)?)?;
+        // A reopened writer prepares it again (`Session::reopen`).
+        self.commit_reads.store(true, Ordering::SeqCst);
         let peer = self.mount_session()?;
         peer.prepare(&writer_texts(&peer.settings.schema)?)?;
         // A reopened admission session prepares them again (`Session::reopen`).

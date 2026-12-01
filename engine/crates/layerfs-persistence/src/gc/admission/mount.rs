@@ -166,9 +166,8 @@ const MOUNT_INSERT: &str = "gc_intent_mount_insert";
 pub(super) fn mount_peer_for(
     session: &crate::backend::postgresql::session::connection::Session,
     intent: &GcIntent,
-) -> HistoryResult<
-    Option<std::sync::Arc<crate::backend::postgresql::session::connection::Session>>,
-> {
+) -> HistoryResult<Option<std::sync::Arc<crate::backend::postgresql::session::connection::Session>>>
+{
     if intent.kind == GcIntentKind::Mount {
         Ok(Some(session.mount_session()?))
     } else {

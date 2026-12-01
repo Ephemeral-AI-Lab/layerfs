@@ -44,6 +44,17 @@ impl Settings {
         )
     }
 
+    /// [`Self::read_begin`] bounded by `lock_timeout`, for a reopen's
+    /// prepares (#862): parsing a statement locks the tables it names, so an
+    /// operator lock refuses the prepare `Busy` instead of holding the reopen.
+    pub(crate) fn bounded_read_begin(&self) -> String {
+        format!(
+            "{}; SET LOCAL lock_timeout TO {}",
+            self.read_begin(),
+            self.lock_timeout_ms
+        )
+    }
+
     /// A write: READ COMMITTED, never SERIALIZABLE. With `lane`, it first
     /// waits for the Store's lane row, so writes of every process run one at
     /// a time; a write nested in this thread's held lane already owns it.

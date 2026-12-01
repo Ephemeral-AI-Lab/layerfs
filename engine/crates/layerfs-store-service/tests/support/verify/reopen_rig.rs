@@ -145,7 +145,22 @@ fn rig_writer(proxy: &FaultProxy) -> i32 {
     proxy.pids()[0].expect("the writer's backend")
 }
 
-/// The service writer's reopens so far.
+/// One call on the service's mount admission session: a mount snapshot of
+/// `branch`, which takes that session's turn and so reopens it when it is
+/// quarantined. The writer's reopen never reopens it (#862 follow-up); the
+/// mount keys and orphans it holds come back at a call like this one.
+pub fn admission_call(rig: &Rig, branch: BranchId) -> Result<bool, String> {
+    rig.service
+        .service
+        .store
+        .history()
+        .branch_snapshot_with_stack_name(branch)
+        .map(|found| found.is_some())
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// The service's reopens so far: its writer's and its mount admission
+/// session's (`diagnostics` adds the latter's).
 pub fn reopens(service: &Service) -> u64 {
     service
         .service
