@@ -1,11 +1,11 @@
-# LayerFS 2.0.0 (pre-release)
+# LayerFS 2.0.0 pre-release (v2.0.0-rc.2)
 
-> **Status:** Release candidate for LayerFS 2.0.0, pre-release. Draft: not
-> tagged, and the candidate is not merged into `main` yet. The candidate is
-> branch `layerfs_v2_0_0` at `f766f5eb1a` (merge of #868, 2026-12-01). The tag
-> name is an [open decision](#open-decisions-before-the-tag); this record says
-> "the pre-release" until it is chosen. Every check below that says TO RUN has
-> not been run for this candidate.
+> **Status:** Release candidate for LayerFS 2.0.0, published as the GitHub
+> pre-release [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)
+> (2026-12-01 16:47 UTC). The tag points at `ae1fa30241`, the merge of #869
+> into `main`, which promoted `layerfs_v2_0_0` (at `f766f5eb1a`, merge of
+> #868) to `main`. It is source-only. Every requirement below that says TO
+> RUN was not run for this tag and stays open for 2.0.0.
 
 ## What this pre-release is
 
@@ -13,7 +13,7 @@ LayerFS 2.0 is the work of
 [#533](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md)
 and the call-surface-2-0 specification, plus everything merged into
 `layerfs_v2_0_0` after v1.1.0: 2,465 commits from `v1.1.0` (`9f97a7ec95`,
-2026-10-24) to the candidate. It is a new major version: it breaks 1.1.0 code,
+2026-10-24) to `f766f5eb1a`, then promoted to `main` by #869. It is a new major version: it breaks 1.1.0 code,
 homes and Stores on purpose, with no conversion (owner, 2026-11-19; no backward
 compatibility in 2.0).
 
@@ -189,12 +189,12 @@ a pass.
 | --- | --- | --- |
 | The workspace builds and all tests pass | TO RUN | Build with `--no-run`, then each package within the 120 s ceiling, on Linux and macOS; the Linux FUSE mount binaries; the Node, Python and MCP suites under `api/` (CI runs none of them) |
 | Formatting, warning-denying Clippy and `git diff --check` | TO RUN | `cargo +1.85.1 fmt --all -- --check`, `clippy --locked --all-targets -- -D warnings`, Ruff for `tools/` |
-| The public SDK and CLI reference match the exported surface | TO RUN | `node api/scripts/coverage-doc.mjs --check`; `api/README.md` lists fewer calls than the table (it lacks at least `store.upgrade`, `store.repair_mount_holders` and `workspace.changes`) |
+| The public SDK and CLI reference match the exported surface | TO RUN | `node api/scripts/coverage-doc.mjs --check`. The family table in `api/README.md` was brought up to the 85 calls of the source after the tag |
 | The SQLite schema and static SQL manifest pass their structural tests | TO RUN | `layerfs-persistence` tests; `tools/store_format.py verify-hashes` |
 | Supported FUSE and container-runtime gates pass on a capable host | TO RUN | The twelve cells on every remaining machine kind (`macos-host`, `linux-host`, `docker`, `apple-container`, `lima`) at the candidate |
-| The versioned manual and limitations are complete | PARTIAL | [docs/versioned/2.0.0](../../versioned/2.0.0/README.md) exists. Its pages say "Proposal", say nothing is published (npm holds `@layerfs/node@2.0.0-rc.1`), and the limitations page describes the step-19 pass of 2026-11-02 |
+| The versioned manual and limitations are complete | PARTIAL | [docs/versioned/2.0.0](../../versioned/2.0.0/README.md) exists. At the tag its pages still said "Proposal" and "nothing published", and the limitations page described the step-19 pass of 2026-11-02 as the release state; corrected on `main` after the tag. Its pages were not re-run against the tag |
 | Every published benchmark links raw evidence and the exact source | Not applicable | This pre-release publishes no benchmark. The README results are 1.0.0's, measured at `e5c7aaae05` with the Disposable profile |
-| The release tag resolves to the reviewed source tree | After tagging | The GitHub release body records `git rev-parse <tag>^{tree}` against the merge into `main` |
+| The release tag resolves to the reviewed source tree | PASS | `git rev-parse v2.0.0-rc.2^{tree}` is `a59d47e61c81`, the tree of #869's reviewed head `88f2ad3b05` |
 | No S1 issue open against the release | TO CHECK | On 2026-12-01 no open issue in this repository carries the `P0` label; 56 issues are open and were not triaged for this record |
 
 ## Known limits
@@ -229,32 +229,30 @@ Production LOC: 102,160 -> 250,668 (delta +148,508)
   Method: tools/production_loc.py --detail on git archive of v1.1.0 (9f97a7ec95) and f766f5eb1a
 ```
 
+The tag adds only documentation and workflow triggers on top of `f766f5eb1a`,
+so its production total is the same 250,668.
+
 The largest growth is PostgreSQL Store support in `layerfs-persistence`
 (about 43,700 lines at the candidate) and the new control layer.
 
-## Open decisions before the tag
+## Decisions at the tag
 
-1. **The tag name.** npm already holds `@layerfs/node@2.0.0-rc.1`, published
-   2026-11-08 from older source, so a tag `v2.0.0-rc.1` would not match it.
-   The next prerelease that publishes packages needs a new identifier (for
-   example `v2.0.0-rc.2`), with the Cargo, Python and npm versions set to it.
-2. **What is published.** `@layerfs/node` and `@layerfs/cli` on npm (Linux
-   x64, glibc 2.39), the Python wheel on PyPI (not published yet), the native
-   binary on the GitHub release, or a source-only pre-release as 1.1.0 was.
-3. **Waivers** for each requirement above that is not PASS at the tag.
+1. **Tag `v2.0.0-rc.2`, a GitHub pre-release** (owner, 2026-12-02). It does
+   not take "Latest": that stays v1.1.0. `rc.1` was skipped because npm already
+   holds `@layerfs/node@2.0.0-rc.1`, published 2026-11-08 from older source.
+2. **Source-only.** No package, binary or image is published with the tag;
+   the workspace's own version strings read `2.0.0`.
+3. **No waivers.** The requirements above that are TO RUN, TO CHECK or
+   PARTIAL were not met and are not waived: the pre-release was published
+   with them open, and its release body says so. They stay open for 2.0.0.
 
-## Before the tag
+## Still open
 
-- Merge `layerfs_v2_0_0` into `main`: #869 carries it, with a merge of
-  `main` that keeps this tree (`git merge -s ours`), because `main`'s five
-  extra commits (the README note pointing at `layerfs_v2_0_0`, CI for `main`
-  only, the lessons pointer) are covered or replaced here. CI is off on every
-  branch (owner, 2026-12-02).
-- The root README is updated for the pre-release (badges, status, what's new,
-  a 2.0 quickstart, the 1.0.0 results labelled as such). Point its badge at the
-  GitHub release once the tag exists. The [documentation index](../../README.md)
-  links this record.
-- Bring the manual's banners and its "nothing published" and step-19 lines up
-  to date, and the family table in `api/README.md`.
-- Run the requirements above at the merge commit and fill in their status.
-- Write the GitHub release body from [github-release.md](github-release.md).
+- Run the release requirements above, on Linux and macOS, at the commit
+  meant for 2.0.0 (CI is off on every branch, owner 2026-12-02, so nothing
+  runs them automatically).
+- Decide what 2.0.0 publishes (npm `@layerfs/node` and `@layerfs/cli` for
+  Linux x64 with glibc 2.39, a PyPI wheel, binaries on the release), and set
+  the version strings to match.
+- The plugin listings in `plugins/` still describe the 1.1.0 packages; they
+  belong to their authors.

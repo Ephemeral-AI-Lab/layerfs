@@ -1,14 +1,16 @@
 # LayerFS 2.0.0 manual
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
-This manual describes what is implemented on `layerfs_v2_0_0` with the 2.0
-call surface (branch `call-surface-2-0`; the frozen specification is
+This manual describes what is implemented on `main` (LayerFS 2.0, promoted
+from `layerfs_v2_0_0` on 2026-12-02 by #869) with the 2.0 call surface (branch `call-surface-2-0`; the frozen specification is
 [`core/docs/issues/call-surface-2-0/`](../../../core/docs/issues/call-surface-2-0/README.md),
 version 19), which grew out of
 [#533](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md). It is not a release
-receipt: nothing here is tagged, published to npm, PyPI or crates.io, or
-covered by a terminal pass. Each page says what was run, what was not run
+receipt: 2.0 is out only as the source-only pre-release `v2.0.0-rc.2`
+([release record](../../release-notes/2.0.0/README.md)), nothing is published
+from it to npm, PyPI or crates.io, and no terminal pass covers it. Each page says what was run, what was not run
 and what is not built.
 
 ## What 2.0 is

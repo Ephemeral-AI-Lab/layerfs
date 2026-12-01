@@ -1,6 +1,7 @@
 # Machines, Stores and backups
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](README.md). Sources: [the calls](calls.md), the
 control crates `layerfs-machine`, `layerfs-store`, `layerfs-bucket` and
@@ -443,7 +444,7 @@ records close and checkpoint outcomes in
   `--with live` reads the Store where it lives (its file through its
   machine) and settles an uncertain backup or restore whose owner is gone;
   `--with stats` opens it for its counters. See
-  [`store`](calls.md#store-11) for every key and the compaction phases.
+  [`store`](calls.md#store-13) for every key and the compaction phases.
 - A lease or `op` records its process's start time and boot, so one whose
   process id was reused by another process is stale. A process that ends
   with Stores open leaves their leases; taking a lease removes the Store's
@@ -461,7 +462,7 @@ records close and checkpoint outcomes in
   and in a line of `log/uncertain.jsonl`, with the Init's deadline), and
   keeps the project `broken` `unresolved` (`project delete` clears it).
   `project delete` sends the worker a discard of that copy, which removes
-  it unless an Init still holds it ([`home`](calls.md#home-5)). Not run on
+  it unless an Init still holds it ([`home`](calls.md#home-6)). Not run on
   a real VM.
 - A Sandbox of a sqlite project runs only on the Store's machine.
 
@@ -470,7 +471,7 @@ records close and checkpoint outcomes in
 This computer is the one place a PostgreSQL Store's address and login are
 saved (owner, 2026-11-24). Machines are attached to the Store and dial with
 both; no machine has an address or a login of its own. The calls were run
-for this manual's [`store`](calls.md#store-11) section against a local
+for this manual's [`store`](calls.md#store-13) section against a local
 `postgres:17` on macOS (`connect`, `list`, `get`, `attach`, `doctor`,
 `detach`, `disconnect`). In short:
 

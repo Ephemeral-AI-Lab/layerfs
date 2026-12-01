@@ -259,9 +259,8 @@ tests need only `LAYERFS_TEST_POSTGRES_URL`, `amcheck` and the supported
 runs this harness in the repository's report-only CI. It adds no test
 selection: every target it runs is already in the push or nightly lane that
 [`tools/ci_tests.py`](../../../../tools/ci_tests.py) chooses; it runs them where
-their guard admits a Store. Like every other lane it runs only for `main`:
-pushes to it and pull requests into it (owner, 2026-11-16 and 2026-11-24). A
-pull request into `layerfs_v2_0_0` runs no lane.
+their guard admits a Store. Like every other lane it runs only when started by
+hand: CI is off on every branch, `main` included (owner, 2026-12-02).
 Like the other lanes it is not a required check, an
 agent does not wait for it, and a green run is not verification of a change
 ([AGENTS.md](../../../../AGENTS.md) §4).

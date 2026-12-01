@@ -1,6 +1,7 @@
 # Examples: the mountless flow and a Workspace
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](../README.md). Four runnable files, one per front
 end, that do the same mountless work with the 2.0 call table: a Store, a
@@ -8,7 +9,7 @@ project, files, Branches, a diff, a merge into a new Branch, a publication,
 history and refusals. Each was **run for this manual** and the output below
 is what it printed. The [Workspace route](#the-workspace-route) at the end
 was run too, in Node and Python (the shell run is in
-[the calls](../calls.md#workspace-7)).
+[the calls](../calls.md#workspace-8)).
 
 | File | Front end |
 | --- | --- |

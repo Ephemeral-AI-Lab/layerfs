@@ -22,7 +22,8 @@ repeat them:
 | Release waivers | [release policy](../general/release-policy.md) |
 | CI is off and never gates | root `AGENTS.md` §4 |
 
-The policy applies to PRs into a release branch (`main`, `layerfs_v2_0_0`).
+The policy applies to PRs into the release branch, `main` (LayerFS 2.0 moved
+there from `layerfs_v2_0_0` on 2026-12-02).
 A PR into a feature branch can be reviewed the same way. The PR that merges a
 feature branch links the reviewed PRs and is reviewed only for what they did
 not cover.
@@ -136,7 +137,7 @@ applies.
 R = required, C = required when the condition holds, — = not needed.
 "Report" means the exact command, its timeout and its outcome. List failures
 one by one, and list tests that already fail on the base against the base.
-No CI lane runs on a PR into `layerfs_v2_0_0` ([AGENTS.md](../../AGENTS.md)
+No CI lane runs on a PR: CI is off on every branch ([AGENTS.md](../../AGENTS.md)
 §4), so this evidence is the author's word plus whatever the reviewer runs
 again.
 
@@ -217,7 +218,8 @@ worktree; each owner removes their own.
 
 ### Removing branches
 
-The release branches `main` and `layerfs_v2_0_0` are never deleted. Any
+The release branch `main` and the former 2.0 branch `layerfs_v2_0_0` are
+never deleted. Any
 other branch on GitHub counts as **merged** when one of these holds:
 
 - its tip is an ancestor of a release branch;
@@ -284,8 +286,7 @@ never a public issue.
 
 Each PR and issue carries one priority, one or more topics and one type. The
 author sets them and the reviewer or triager corrects them. They are set by
-hand until a report-only workflow is approved (no workflow runs on PRs into
-`layerfs_v2_0_0`).
+hand until a report-only workflow is approved (CI is off on every branch).
 
 **Priority: exactly one.** On a PR it is the tier; on an issue it is the
 priority from the severity and urgency table. Search separates the two:

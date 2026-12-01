@@ -1,6 +1,7 @@
 # The home
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](README.md). Source:
 `control/crates/layerfs-home/src/home/`.
@@ -264,7 +265,7 @@ worker's root:
   never rotated.
 - **`log/sweep.jsonl`** lists each leftover LayerFS removed itself, and
   each removal that failed and waits for the next sweep: `{ at, kind, path,
-  outcome, bytes, message }` ([`home`](calls.md#home-5)).
+  outcome, bytes, message }` ([`home`](calls.md#home-6)).
 - **Log sizes.** Every other `log/*.jsonl` file rotates once past 16 MiB
   to `log/<name>.1.jsonl`, replacing the one before, as the call log
   does. A machine's `forward.log` is copied to `forward.1.log` and
@@ -318,7 +319,7 @@ worker's root:
   folder with no record, a staged snapshot, a folder copy, an image
   temporary) is in no [doctor](calls.md#the-doctors)'s report: LayerFS
   removes it itself at fixed points in later calls, only where it can prove
-  nothing owns it ([`home`](calls.md#home-5)).
+  nothing owns it ([`home`](calls.md#home-6)).
 
 ### Where each record lives
 
