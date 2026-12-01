@@ -1,6 +1,7 @@
 //! How a backup or a restore recorded as its Store's `op` ends, through the
 //! Store's one operation helper ([`crate::admin::record::intent`]): a transfer that worked
-//! drops `op` and sets its link in one record write; a certain failure
+//! drops `op` and sets its link in one record write (a create first names
+//! the copy it is about to send in the link); a certain failure
 //! drops `op` and writes what was tried to the link's `attempt`
 //! ([`crate::admin::status::get::ATTEMPT`]), which `store.get`'s `backups` section reads;
 //! an `Unknown` one leaves `op` unresolved for `store get --with live` to
@@ -28,6 +29,27 @@ fn without_op(
         return Ok(());
     }
     change(found.without(op::FIELD)).write(home)
+}
+
+/// The create `op` is about to send the copy of `file` (`bytes`, `sha256`)
+/// through `bucket`: the link names it as `sending`
+/// ([`crate::backup::copy::link::SENDING`]) before the first upload request,
+/// while the record still holds `op`.
+pub fn sending(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    (bucket, file): (&str, &str),
+    bytes: u64,
+    sha256: &[u8; 32],
+) -> Result<()> {
+    let _store = store::lock(home, store)?;
+    let found = StoreRecord::of(home, store)?;
+    if found.op().is_none_or(|held| held.id() != op.id()) {
+        return Ok(());
+    }
+    let link = StoreLink::with_sending(found.link(bucket), file, bytes, sha256);
+    found.with_link(bucket, &link).write(home)
 }
 
 /// The transfer `op` worked: `op` dropped and the link to `bucket` set to

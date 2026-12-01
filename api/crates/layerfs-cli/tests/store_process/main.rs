@@ -1,3 +1,4 @@
+mod backup_kill;
 mod closed;
 #[path = "../support/mod.rs"]
 mod common;

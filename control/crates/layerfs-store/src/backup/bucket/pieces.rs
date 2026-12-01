@@ -147,6 +147,22 @@ pub fn upload(
     path: &Path,
     metadata: &Metadata,
 ) -> Result<Moved, RemoteError> {
+    upload_announced(driver, name, path, metadata, &mut |_, _| Ok(()))
+}
+
+/// What [`upload_announced`] tells the file's size and sha256 to.
+pub type Announce<'a> = dyn FnMut(u64, &[u8; 32]) -> Result<(), RemoteError> + 'a;
+
+/// [`upload`], telling `announce` the file's size and sha256 once it is
+/// hashed and before any request is sent; an error it answers ends the
+/// upload with nothing sent.
+pub fn upload_announced(
+    driver: &dyn Driver,
+    name: &str,
+    path: &Path,
+    metadata: &Metadata,
+    announce: &mut Announce<'_>,
+) -> Result<Moved, RemoteError> {
     let limits = driver.limits();
     limits.validate()?;
     if [SHA256, LAYOUT, BYTES]
@@ -160,6 +176,7 @@ pub fn upload(
         .len();
     progress::begin("hash", Some(size));
     let (bytes, sha256) = hash_file(path, None, true)?;
+    announce(bytes, &sha256)?;
     let mut tagged = metadata.clone();
     tagged.insert(SHA256.to_owned(), hex(&sha256));
     tagged.insert(BYTES.to_owned(), bytes.to_string());
