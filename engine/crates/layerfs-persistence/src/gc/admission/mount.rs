@@ -69,10 +69,11 @@ pub(crate) fn one_message(
                     .load(std::sync::atomic::Ordering::SeqCst)
                     != 0 =>
         {
-            session
+            session.mount_session()?
         }
         _ => return Ok(None),
     };
+    let session = &session;
     let catalog = provider.catalog_id;
     let keys: Vec<SessionKey> = (advisory_keys(catalog, intent).iter())
         .map(|(kind, id, shared)| (advisory_key(catalog, *kind, id), *shared))
@@ -156,4 +157,141 @@ pub(crate) fn separately_refuses(
         }
         Ok(!conflicts_for(tx, intent)?.is_empty())
     })
+}
+
+const MOUNT_INSERT: &str = "gc_intent_mount_insert";
+
+/// Returns the dedicated mount admission peer for a PostgreSQL `Mount` intent
+/// (`None` for non-mount intents that stay on the publication lane writer).
+pub(super) fn mount_peer_for(
+    session: &crate::backend::postgresql::session::connection::Session,
+    intent: &GcIntent,
+) -> HistoryResult<
+    Option<std::sync::Arc<crate::backend::postgresql::session::connection::Session>>,
+> {
+    if intent.kind == GcIntentKind::Mount {
+        Ok(Some(session.mount_session()?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// SQLite clean-mount fast path (#862): combines the Branch check, the
+/// scope-conflict scan and the insert into one statement (3 statements / 1 tx
+/// instead of 5 / 1). Returns `Ok(false)` whenever the Branch is missing or
+/// retired, any live operation conflicts, or `op_id` already exists, so
+/// `register_in` falls through inside the same `BEGIN IMMEDIATE` transaction.
+pub(super) fn try_sqlite_mount_insert(
+    tx: &Transaction<'_>,
+    intent: &GcIntent,
+) -> HistoryResult<bool> {
+    if intent.kind != GcIntentKind::Mount
+        || intent.scope_kind != GcScopeKind::Branch
+        || BranchId::from_slice(&intent.scope_id).is_err()
+    {
+        return Ok(false);
+    }
+    let Some(project_id) = &intent.project_id else {
+        return Ok(false);
+    };
+    let state = if intent.uncertain {
+        "uncertain"
+    } else {
+        "live"
+    };
+    let written = tx.execute(
+        MOUNT_INSERT,
+        params![
+            intent.op_id.to_vec(),
+            intent.kind.as_str(),
+            intent.scope_kind.as_str(),
+            intent.scope_id.clone(),
+            intent.workspace.map(|bytes| hex(&bytes)),
+            intent.sandbox.clone(),
+            intent.machine.clone(),
+            intent.project.clone(),
+            intent.branch.clone(),
+            intent.owner_runtime.clone(),
+            intent.owner_boot.clone(),
+            state,
+            i64::from(intent.uncertain),
+            intent.phase.clone(),
+            place_evidence(intent),
+            now_ms(),
+            project_id.clone(),
+        ],
+    )?;
+    Ok(written > 0)
+}
+
+/// Registers one shared (`mount`, `init`, `merge`) or exclusive
+/// (`compaction`) intent. A PostgreSQL Branch mount is one message
+/// ([`register_mount`]); everything else, and every refusal that message
+/// cannot report exactly, registers as [`register_separately`] does.
+pub(crate) fn register(provider: &HistoryProvider, intent: &GcIntent) -> HistoryResult<()> {
+    register_mount(provider, intent, None).map(drop)
+}
+
+/// Registers one intent statement by statement.
+///
+/// On PostgreSQL the intent's advisory keys are taken first, in one
+/// statement, and kept with the op so its release needs no read. A mount's
+/// registration then writes outside the publication lane (#768,
+/// `Mode::Admit`): it writes only its `gc_intent` row, which no publication
+/// reads, and every registration it must see (a removal, a compaction, a
+/// path-removal marker) takes a key that conflicts with the mount's before
+/// it scans, so under READ COMMITTED the mount's scan, which follows its own
+/// key grant, sees every such row that committed; mounts never refuse each
+/// other. Init and merge take only shared keys and refuse each other by their
+/// rows alone, so off the lane two of them could both register: they stay on
+/// the lane, and so do the rare compaction and removal registrations.
+pub(crate) fn register_separately(
+    provider: &HistoryProvider,
+    intent: &GcIntent,
+) -> HistoryResult<()> {
+    match &provider.engine {
+        Engine::Sqlite(_) => provider.write(|tx| register_in(tx, intent, false)),
+        Engine::Postgres(session) => {
+            let owned = mount_peer_for(session, intent)?;
+            let session = owned.as_ref().unwrap_or(session);
+            let (keys, epoch) = session_lock(
+                session,
+                provider.catalog_id,
+                &advisory_keys(provider.catalog_id, intent),
+            )?;
+            let mode = match intent.kind {
+                GcIntentKind::Mount => Mode::Admit,
+                _ => Mode::Write,
+            };
+            // Pinned to the connection that holds the keys: after a reopen
+            // they are gone, and the row is not written keyless. The op is
+            // held, or a mount whose outcome is unknown recorded as an
+            // orphan, before the turn ends, so no reopen comes in between.
+            let mut earlier = None;
+            let result = session.run_turn(
+                mode,
+                Some(epoch),
+                |statements| register_in(&Transaction::new(statements), intent, true),
+                |state, result| match result {
+                    Ok(()) => earlier = session.hold_op(intent.op_id, keys.clone()),
+                    Err(_) if state.quarantined && intent.kind == GcIntentKind::Mount => {
+                        session.note_orphan(intent.op_id)
+                    }
+                    Err(_) => {}
+                },
+            );
+            match &result {
+                // A second registration of a held op keeps one level per key.
+                Ok(()) => {
+                    if let Some(earlier) = earlier {
+                        let _ = session_unlock(session, &earlier, Some(epoch));
+                    }
+                }
+                Err(_) => {
+                    let _ = session_unlock(session, &keys, Some(epoch));
+                }
+            }
+            result
+        }
+    }
 }

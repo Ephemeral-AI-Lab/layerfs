@@ -31,6 +31,9 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
         rig.service.bind(b),
     );
     assert_eq!(rows(&rig.store, a), (2, 0));
+    for (pid, _) in key_holders(&rig) {
+        kill(&rig.store, pid);
+    }
     kill(&rig.store, rig.writer);
     assert_eq!(key_holders(&rig), vec![], "the keys went with the backend");
     assert_eq!(remove(&rig.store, "a"), "MountsActive", "rows refuse");
@@ -83,8 +86,33 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
         assert_eq!(holders[0].1, 4, "{label}: all four keys {holders:?}");
         holders[0].0
     };
+    let kill_all = |label: &str| {
+        let _ = writer(label);
+        let pids: Vec<i32> = rig
+            .store
+            .admin()
+            .query(
+                concat!(
+                    "SELECT pid FROM pg_stat_activity ",
+                    "WHERE datname = current_database() ",
+                    "AND backend_type = 'client backend' ",
+                    "AND pid <> pg_backend_pid()",
+                ),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for pid in pids {
+            let _ = rig
+                .store
+                .admin()
+                .query_one("SELECT pg_terminate_backend($1, 10000)", &[&pid]);
+        }
+    };
     // Calibration: the reopen's flight and the Commit's.
-    kill(&rig.store, writer("calibration"));
+    kill_all("calibration");
     write(&workspace, "/cal", b"cal\n");
     rig.proxy.arm(None);
     committed(&workspace, "calibration");
@@ -92,7 +120,7 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     let mut answers = std::collections::BTreeMap::<String, u64>::new();
     for step in 0..n {
         let label = format!("pause {step}");
-        kill(&rig.store, writer(&label));
+        kill_all(&label);
         write(&workspace, &format!("/p{step}"), b"p\n");
         rig.proxy.arm(Some((step, Fault::Pause)));
         let first = std::thread::scope(|scope| {
@@ -241,6 +269,9 @@ fn queued_calls_against_a_refusing_server_fail_cleanly() {
         .map(|b| rig.store.chain(*b).first().map(|c| c.id))
         .collect();
     rig.gate.refuse(true);
+    for (pid, _) in key_holders(&rig) {
+        kill(&rig.store, pid);
+    }
     kill(&rig.store, rig.writer);
     let attempts = rig.gate.attempts();
     let gate = Gate::new(4);
@@ -376,7 +407,7 @@ fn a_cut_commit_overtaken_on_the_same_branch_folds_back_and_lands_once() {
     let y = rig.service.bind(branch);
     write(&x, "/warm", b"warm\n");
     let warm = committed(&x, "warm-up");
-    let old = writer_pid(&rig);
+    let old = rig.writer;
     let payload = adversary::random_bytes(17, 64 * 1024);
     write(&x, "/x", &payload);
     let mut holder = rig.store.admin();
@@ -509,6 +540,9 @@ fn an_unmount_whose_reopen_is_refused_leaves_no_live_mount_behind() {
     let leaving = rig.service.bind(a);
     let workspace = rig.service.bind(b);
     rig.gate.refuse(true);
+    for (pid, _) in key_holders(&rig) {
+        kill(&rig.store, pid);
+    }
     kill(&rig.store, rig.writer);
     let attempts = rig.gate.attempts();
     let failed = rig.service.try_unmount(leaving);

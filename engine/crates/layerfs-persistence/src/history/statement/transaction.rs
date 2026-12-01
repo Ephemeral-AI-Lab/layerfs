@@ -60,6 +60,45 @@ impl HistoryProvider {
             Engine::Postgres(session) => session.read_statement(|b| f(&Transaction { backend: b })),
         }
     }
+    /// One mount-path read statement: on a writable PostgreSQL session runs on
+    /// the dedicated admission peer (#862 Option C) so `Store::bind`'s
+    /// snapshot never waits behind a publication write in the writer's FIFO.
+    pub(crate) fn read_mount_statement<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+    ) -> HistoryResult<T> {
+        match &self.engine {
+            Engine::Sqlite(session) => self
+                .sqlite_read_session(session)
+                .run(false, |b| f(&Transaction { backend: b })),
+            Engine::Postgres(session) if session.writable => session
+                .mount_session()?
+                .read_statement(|b| f(&Transaction { backend: b })),
+            Engine::Postgres(session) => session.read_statement(|b| f(&Transaction { backend: b })),
+        }
+    }
+    /// Uses the admission peer's prepared `branch_snapshot` when already open
+    /// and outside a held lane, keeping `commit.up_to_date` prepare-free.
+    pub(crate) fn read_snapshot_statement<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+    ) -> HistoryResult<T> {
+        match &self.engine {
+            Engine::Sqlite(session) => self
+                .sqlite_read_session(session)
+                .run(false, |b| f(&Transaction { backend: b })),
+            Engine::Postgres(session)
+                if session.writable && !session.admission.held_by_caller()? =>
+            {
+                if let Some(peer) = session.mount_session_if_open() {
+                    peer.read_statement(|b| f(&Transaction { backend: b }))
+                } else {
+                    session.read_statement(|b| f(&Transaction { backend: b }))
+                }
+            }
+            Engine::Postgres(session) => session.read_statement(|b| f(&Transaction { backend: b })),
+        }
+    }
     pub(crate) fn write<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,

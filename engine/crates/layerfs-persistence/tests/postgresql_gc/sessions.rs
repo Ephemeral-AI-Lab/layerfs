@@ -221,10 +221,12 @@ fn a_mount_register_and_release_are_pinned_on_both_engines() {
     )
     .unwrap();
     let (register, release) = measure(&sqlite.history, &|| sqlite.diagnostics().unwrap(), "sqlite");
-    // SQLite is unchanged: one BEGIN IMMEDIATE write each.
+    // SQLite (#862): clean Branch mount fast path combines branch check,
+    // conflict scan and insert into one statement (3 statements / 1 tx);
+    // release stays at its 3-statement / 1-tx floor.
     assert_eq!(
         (register.statements, register.transactions, register.commits),
-        (5, 1, 1),
+        (3, 1, 1),
         "{register:?}"
     );
     assert_eq!(
@@ -258,17 +260,16 @@ fn a_mount_register_and_release_are_pinned_on_both_engines() {
         (1, 4, 1),
         "{register:?}"
     );
-    // #768 step C: one pipelined message, one round trip: the fenced
-    // DELETE … RETURNING and the unlock of all keys, which gives them back
-    // only when no live row of the op remains at the session's generation.
-    // It was 2 round trips before: the DELETE, then the unlock statement.
+    // #768 step C + #862: one pipelined message, one round trip: BEGIN batch
+    // (synchronous_commit, lock_timeout, attempt token), the fenced
+    // DELETE … RETURNING, COMMIT, and the unlock of all keys (4 requests, 1 tx).
     assert_eq!(
         (
             release.round_trips,
             release.statements,
             release.transactions
         ),
-        (1, 2, 0),
+        (1, 4, 1),
         "{release:?}"
     );
 }
@@ -739,4 +740,139 @@ fn a_failed_unlock_quarantines_the_session_and_rows_still_exclude() {
 #[test]
 fn a_lost_unlock_reply_quarantines_the_session_and_rows_still_exclude() {
     failed_unlock_quarantines_the_session(Failure::LostReply);
+}
+
+
+/// #862 item 1 (Option C): inside a single daemon (`PostgresHandles`), a
+/// publication write waiting on another process's held `store_lane` row holds
+/// the writer's in-process FIFO. A mount's snapshot, registration and release
+/// on the SAME handles must use the dedicated admission peer and complete
+/// well within `ANSWER`, never queueing behind that blocked publication write.
+#[test]
+fn same_handle_mount_and_release_do_not_wait_for_blocked_writer() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "same_handle_fifo");
+    let binding = binding("same_handle_fifo");
+    let (a, b) = sessions(&schema, &binding);
+    let (stack, branch, _) = project(&a.history, 1);
+
+    // Warm the admission peer before blocking the writer.
+    a.history.gc_register(&mount(stack, branch, 1)).unwrap();
+    a.history.gc_release(&op(1)).unwrap();
+
+    // Session `b` holds the database `store_lane` row.
+    let held = b.history.publish_lane().unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        // Thread 1 on `a` enters `a`'s writer FIFO and waits on `b`'s lane row.
+        let blocked_writer = scope.spawn(|| {
+            started_tx.send(()).unwrap();
+            let res = a.history.publish_lane().map(drop);
+            let _ = done_tx.send(());
+            res
+        });
+        started_rx.recv().unwrap();
+        // Give Thread 1 time to enter `a`'s writer FIFO and wait in PG.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "Thread 1 must still be blocked on b's held store_lane"
+        );
+
+        let start = Instant::now();
+        let snap = a.history.branch_snapshot_with_stack_name(branch).unwrap();
+        assert!(snap.is_some(), "mount snapshot answered on admission peer");
+        a.history.gc_register(&mount(stack, branch, 2)).unwrap();
+        a.history.gc_release(&op(2)).unwrap();
+        let elapsed = start.elapsed();
+
+        drop(held);
+        let lane_res = blocked_writer.join().unwrap();
+        (elapsed, lane_res)
+    });
+
+    assert!(
+        result.0 < ANSWER,
+        "mount snapshot + register + release queued behind same-handle writer FIFO: {:?}",
+        result.0
+    );
+    assert!(result.1.is_ok(), "writer lane completed after b released: {:?}", result.1.err());
+}
+
+/// #862 item 2: owner release bounds lock waits with `SET LOCAL lock_timeout`
+/// in one pipelined flight. An operator holding `ACCESS EXCLUSIVE` on
+/// `gc_intent` or `history_meta` produces a typed `Busy` refusal within the
+/// timeout (never stalling >= 2 s), does not quarantine the session, and keeps
+/// the mount's advisory keys held until a later release succeeds.
+#[test]
+fn owner_release_respects_lock_timeout_under_operator_lock() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "release_lock_timeout");
+    let binding = binding("release_lock_timeout");
+    let mut selection = schema.selection();
+    selection.lock_timeout_ms = 500;
+    let handles = PostgresHandles::create(
+        &selection,
+        StoragePolicy::frozen_default(),
+        &catalog(&binding, CURSOR, 3),
+    )
+    .unwrap();
+    let (stack, branch, _) = project(&handles.history, 1);
+
+    // Warm release statements.
+    handles.history.gc_register(&mount(stack, branch, 1)).unwrap();
+    handles.history.gc_release(&op(1)).unwrap();
+
+    for (tag, table) in [(2u8, "gc_intent"), (3u8, "history_meta")] {
+        handles
+            .history
+            .gc_register(&mount(stack, branch, tag))
+            .unwrap();
+        let keys = mount_keys(&binding, stack, branch);
+        let mut locker = schema.admin();
+        let mut admin = schema.admin();
+        locker
+            .batch_execute(&format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+            .unwrap();
+        let started = Instant::now();
+        let refusal = handles.history.gc_release(&op(tag)).unwrap_err();
+        let elapsed = started.elapsed();
+        locker.batch_execute("ROLLBACK").unwrap();
+
+        assert!(
+            matches!(refusal, HistoryError::Busy),
+            "{table}: expected Busy on lock_timeout, got {refusal:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1_800),
+            "{table}: release must be bounded by 500 ms lock_timeout, took {elapsed:?}"
+        );
+        // Row and advisory keys must still be held; session not quarantined.
+        let count: i64 = admin
+            .query_one("SELECT count(*) FROM gc_intent", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1, "{table}: row survived timed-out release");
+        for key in &keys {
+            assert!(
+                !key_free(&mut admin, *key),
+                "{table}: advisory key {key} stayed held after timed-out release"
+            );
+        }
+        // Once operator releases the lock, retry succeeds on the same session.
+        handles.history.gc_release(&op(tag)).unwrap();
+        let count: i64 = admin
+            .query_one("SELECT count(*) FROM gc_intent", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 0, "{table}: row deleted on subsequent release");
+        for key in &keys {
+            assert!(
+                key_free(&mut admin, *key),
+                "{table}: advisory key {key} freed after release"
+            );
+        }
+    }
 }

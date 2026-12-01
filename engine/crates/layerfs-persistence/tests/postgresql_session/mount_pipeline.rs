@@ -691,8 +691,8 @@ fn a_refused_release_keeps_its_row_and_its_keys() {
             after.round_trips - before.round_trips,
             after.statements - before.statements
         ),
-        (1, 2),
-        "one message: the delete and the unlock"
+        (1, 4),
+        "one message: BEGIN, the delete, COMMIT and the unlock"
     );
     assert_eq!(rows(&mut admin), 0);
     assert!(

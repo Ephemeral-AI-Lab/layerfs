@@ -196,11 +196,14 @@ impl Session {
         Ok(())
     }
 
-    /// Prepares the writer's mount and unmount statements in one flight.
+    /// Prepares the mount admission peer's mount and unmount statements in one
+    /// flight (#768, #862 Option C): opens the dedicated admission connection
+    /// lazily here so mounts pay zero connects and zero prepares.
     pub(crate) fn prepare_mount_writes(&self) -> Result<(), BackendError> {
-        self.prepare(&writer_texts(&self.settings.schema)?)?;
-        // A reopened writer prepares them again (`Session::reopen`).
-        self.mount_writes.store(true, Ordering::SeqCst);
+        let peer = self.mount_session()?;
+        peer.prepare(&writer_texts(&peer.settings.schema)?)?;
+        // A reopened admission session prepares them again (`Session::reopen`).
+        peer.mount_writes.store(true, Ordering::SeqCst);
         Ok(())
     }
 

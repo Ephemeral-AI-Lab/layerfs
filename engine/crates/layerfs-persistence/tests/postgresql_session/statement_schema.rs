@@ -325,7 +325,12 @@ fn call_sites(sources: &[(PathBuf, String)]) -> BTreeMap<String, BTreeSet<String
     // A session lock runs through `session_statement`, the unfenced form of
     // `read_statement` (#776 P2); both are one-statement reads.
     for (path, source) in sources {
-        for caller in ["read_statement(", "session_statement("] {
+        for caller in [
+            "read_statement(",
+            "read_mount_statement(",
+            "read_snapshot_statement(",
+            "session_statement(",
+        ] {
             let mut from = 0;
             while let Some(at) = source[from..].find(caller) {
                 let at = from + at;

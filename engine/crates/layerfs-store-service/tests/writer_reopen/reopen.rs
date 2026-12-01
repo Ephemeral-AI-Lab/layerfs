@@ -370,18 +370,18 @@ fn a_mount_kept_across_the_reopen_keeps_its_row_and_keys() {
     let (a, b) = (rig.store.fork("a"), rig.store.fork("b"));
     let held = rig.service.bind(a);
     let committer = rig.service.bind(b);
-    assert_eq!(
-        keys_by_backend(&rig),
-        vec![(rig.writer, 4)],
-        "Store, project, a, b"
-    );
+    let initial = keys_by_backend(&rig);
+    assert_eq!(initial.len(), 1, "one admission backend holds keys: {initial:?}");
+    assert_eq!(initial[0].1, 4, "Store, project, a, b");
+    let old_admission = initial[0].0;
+    kill(&rig.store, old_admission);
     kill(&rig.store, rig.writer);
     write(&committer, "/b", b"b\n");
     committed(&committer, "b's Commit reopens");
     assert_eq!(reopens(&rig.service), 1, "one reopen");
     let keys = keys_by_backend(&rig);
     assert_eq!(keys.len(), 1, "one backend holds keys: {keys:?}");
-    assert_ne!(keys[0].0, rig.writer, "the new backend");
+    assert_ne!(keys[0].0, old_admission, "the new backend");
     assert_eq!(keys[0].1, 4, "a's and b's keys are held again");
     assert_eq!(intent_rows(&rig.store, a), 1, "a's row stays");
     assert_eq!(remove(&rig.store, "a"), "MountsActive");
@@ -402,14 +402,16 @@ fn a_key_that_cannot_be_taken_again_refuses_the_reopen() {
     };
     let a = rig.store.fork("a");
     let workspace = rig.service.bind(a);
-    let keys = keys_of(&rig, rig.writer);
+    let admission = keys_by_backend(&rig)[0].0;
+    let keys = keys_of(&rig, admission);
     assert_eq!(keys.len(), 3, "a's Store, project and Branch keys");
     write(&workspace, "/a", b"a\n");
+    kill(&rig.store, admission);
     kill(&rig.store, rig.writer);
     // An admin session takes one of a's keys exclusively.
     let mut admin = rig.store.admin();
     assert!(
-        keys_of(&rig, rig.writer).is_empty(),
+        keys_of(&rig, admission).is_empty(),
         "the old backend holds nothing"
     );
     let exclusive = keys[2];

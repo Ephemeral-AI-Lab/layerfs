@@ -51,10 +51,11 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
             .iter()
             .position(|kind| *kind == '1')
             .unwrap();
-    // The prepare's reply (1 t T Z) and then the delete's execution (2 D C Z).
+    // The prepare's reply (1 t T Z), then the bounded release transaction:
+    // BEGIN + SET LOCAL + attempt (C C C T D C Z), the delete (2 D C Z), COMMIT (C Z).
     assert_eq!(
-        kinds[prepare..prepare + 8].iter().collect::<String>(),
-        "1tTZ2DCZ",
+        kinds[prepare..prepare + 17].iter().collect::<String>(),
+        "1tTZCCCTDCZ2DCZCZ",
         "the flight: {kinds:?}"
     );
 

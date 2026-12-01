@@ -57,7 +57,9 @@ pub(super) use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) use super::advisory::{session_lock, session_unlock, session_unlock_op};
 pub(crate) use super::authority::{liveness, reconcile_machine, release, release_done};
-pub(crate) use super::mount::{one_message, register_mount, separately_refuses};
+pub(crate) use super::mount::{
+    one_message, register, register_mount, register_separately, separately_refuses,
+};
 pub(crate) use super::place::PlaceView;
 pub use super::place::{has_place_view, with_place_view};
 pub(crate) use super::removal::{delete_stack, intents, remove_branch, remove_path};
@@ -524,6 +526,9 @@ pub(crate) fn register_in(
     intent: &GcIntent,
     postgres: bool,
 ) -> HistoryResult<()> {
+    if !postgres && super::mount::try_sqlite_mount_insert(tx, intent)? {
+        return Ok(());
+    }
     validate_mount(tx, intent)?;
     let owners = OwnerView::now();
     // The admitted call carries the current records it read, so admission
@@ -925,74 +930,4 @@ pub(crate) fn done_intents_branch(
         });
         Ok(GcBranchAuditPage { items, limit, next })
     })
-}
-
-/// Registers one shared (`mount`, `init`, `merge`) or exclusive
-/// (`compaction`) intent. A PostgreSQL Branch mount is one message
-/// ([`register_mount`]); everything else, and every refusal that message
-/// cannot report exactly, registers as [`register_separately`] does.
-pub(crate) fn register(provider: &HistoryProvider, intent: &GcIntent) -> HistoryResult<()> {
-    register_mount(provider, intent, None).map(drop)
-}
-
-/// Registers one intent statement by statement.
-///
-/// On PostgreSQL the intent's advisory keys are taken first, in one
-/// statement, and kept with the op so its release needs no read. A mount's
-/// registration then writes outside the publication lane (#768,
-/// `Mode::Admit`): it writes only its `gc_intent` row, which no publication
-/// reads, and every registration it must see (a removal, a compaction, a
-/// path-removal marker) takes a key that conflicts with the mount's before
-/// it scans, so under READ COMMITTED the mount's scan, which follows its own
-/// key grant, sees every such row that committed; mounts never refuse each
-/// other. Init and merge take only shared keys and refuse each other by their
-/// rows alone, so off the lane two of them could both register: they stay on
-/// the lane, and so do the rare compaction and removal registrations.
-pub(crate) fn register_separately(
-    provider: &HistoryProvider,
-    intent: &GcIntent,
-) -> HistoryResult<()> {
-    match &provider.engine {
-        Engine::Sqlite(_) => provider.write(|tx| register_in(tx, intent, false)),
-        Engine::Postgres(session) => {
-            let (keys, epoch) = session_lock(
-                session,
-                provider.catalog_id,
-                &advisory_keys(provider.catalog_id, intent),
-            )?;
-            let mode = match intent.kind {
-                GcIntentKind::Mount => Mode::Admit,
-                _ => Mode::Write,
-            };
-            // Pinned to the connection that holds the keys: after a reopen
-            // they are gone, and the row is not written keyless. The op is
-            // held, or a mount whose outcome is unknown recorded as an
-            // orphan, before the turn ends, so no reopen comes in between.
-            let mut earlier = None;
-            let result = session.run_turn(
-                mode,
-                Some(epoch),
-                |statements| register_in(&Transaction::new(statements), intent, true),
-                |state, result| match result {
-                    Ok(()) => earlier = session.hold_op(intent.op_id, keys.clone()),
-                    Err(_) if state.quarantined && intent.kind == GcIntentKind::Mount => {
-                        session.note_orphan(intent.op_id)
-                    }
-                    Err(_) => {}
-                },
-            );
-            match &result {
-                // A second registration of a held op keeps one level per key.
-                Ok(()) => {
-                    if let Some(earlier) = earlier {
-                        let _ = session_unlock(session, &earlier, Some(epoch));
-                    }
-                }
-                Err(_) => {
-                    let _ = session_unlock(session, &keys, Some(epoch));
-                }
-            }
-            result
-        }
-    }
 }

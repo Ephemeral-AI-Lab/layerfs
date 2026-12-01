@@ -263,7 +263,7 @@ impl PostgresHandles {
 
     /// Refuses every queued and later call with `Closed`; see [`SqliteHandles::close`].
     pub fn close(&self) {
-        self.storage.session.admission.close();
+        self.storage.session.close();
     }
 
     /// Counters of this session's attempted work.

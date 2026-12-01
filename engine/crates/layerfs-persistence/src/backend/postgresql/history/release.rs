@@ -1,28 +1,28 @@
 //! A mounted Workspace's owner release on PostgreSQL as one pipelined
-//! message (#768 step C): the fenced `DELETE … RETURNING`
-//! (`gc_intent_release_owner`) and, when this session holds the op's keys,
-//! the unlock (`sql/postgresql/mount/unlock.sql`), each request in its own
-//! `Sync`, one round trip.
+//! message (#768 step C, #862): a short `READ COMMITTED` transaction with
+//! `synchronous_commit`, `lock_timeout` and `layerfs.attempt` (`BEGIN` batch),
+//! the fenced `DELETE … RETURNING` (`gc_intent_release_owner`), `COMMIT`, and,
+//! when this session holds the op's keys, the unlock (`sql/postgresql/mount/unlock.sql`),
+//! each request in its own `Sync`, one round trip.
 //!
-//! The delete, when it completes at the session's generation, records this
-//! attempt's token in the session setting `layerfs.released`; the unlock
-//! gives the keys back only when it finds that token. So it gives them back
-//! exactly when the statement-by-statement release answered success and
-//! then unlocked: after a delete that ran, or one that found the row
-//! already gone, even if the generation moves before the unlock runs. A
-//! refused or stale delete records nothing, and the unlock gives nothing
-//! back, so the caller keeps the keys with the op as before.
+//! Bounding the `DELETE` with `SET LOCAL lock_timeout` prevents an operator
+//! lock on `gc_intent` or `history_meta` from stalling unmount indefinitely:
+//! SQLSTATE `55P03` maps to `HistoryError::Busy` without quarantining the
+//! session. Because `set_config('layerfs.released', ..., false)` is
+//! transactional in PostgreSQL, an aborted or rolled-back transaction undoes
+//! the token, so the pipelined `unlock` sees no match and returns zero rows;
+//! the session keeps its keys held with the op.
 //!
-//! | Delete | Unlock | Answer | Keys |
-//! | --- | --- | --- | --- |
-//! | ran (generation matches) | one row per key | `Ok` | given back |
-//! | ran, row already gone | one row per key | `Ok` | given back |
-//! | ran, then the generation moved | one row per key | `Ok` | given back |
-//! | stale (generation moved) | no row | `StaleStore` | kept with the op |
-//! | a definite SQLSTATE | no row | that refusal | kept with the op |
-//! | answered | refused, or a reply lost | the delete's answer | unknown: the session is quarantined, its connection closes with every key |
-//! | no reply, or a SQLSTATE without a definite rule | — | `UnknownOutcome` | unknown: quarantined |
-//! | not sent: the turn found the writer quarantined, or a prepare in the flight lost its reply | — | that refusal | gone with the connection; the row is an orphan for the next reopen |
+//! | Begin | Delete | Commit | Unlock | Answer | Keys |
+//! | --- | --- | --- | --- | --- | --- |
+//! | ok | ran (generation matches) | ok | one row per key | `Ok` | given back |
+//! | ok | ran, row already gone | ok | one row per key | `Ok` | given back |
+//! | ok | stale (generation moved) | ok | no row | `StaleStore` | kept with the op |
+//! | ok | `55P03` / definite SQLSTATE | rolled back | no row | `Busy` / that refusal | kept with the op |
+//! | definite SQLSTATE | no-op (attempt false) | ok | no row | that refusal | kept with the op |
+//! | ok | ran | definite SQLSTATE | no row | that refusal | kept with the op |
+//! | ok | ran | ok | refused, 0 rows, or reply lost | `Ok` | unknown: quarantined |
+//! | any lost reply / unknown SQLSTATE | — | — | — | `UnknownOutcome` | unknown: quarantined |
 //!
 //! Nothing is resent: an unknown outcome quarantines the session while its
 //! lock is still held (`Session::decided_turn`).
@@ -30,7 +30,7 @@ use super::super::session::attempt::nonce;
 use super::statements;
 use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::session::{
-    connection::{Session, SessionKey},
+    connection::{Session, SessionKey, State},
     pipeline::{Refusal, Reply, Request},
     rows,
 };
@@ -49,6 +49,20 @@ fn delete_sql(schema: &str) -> Result<String, BackendError> {
     statements::bare("gc_intent_release_owner")
         .map(|sql| sql.replace("{s}", schema))
         .ok_or(BackendError::Integrity)
+}
+
+fn begin_sql(session: &Session, attempt: &str) -> String {
+    format!(
+        concat!(
+            "BEGIN ISOLATION LEVEL READ COMMITTED; ",
+            "SET LOCAL synchronous_commit TO {}; ",
+            "SET LOCAL lock_timeout TO {}; ",
+            "SELECT set_config('layerfs.attempt','{}',true)",
+        ),
+        session.settings.synchronous_commit.setting(),
+        session.settings.lock_timeout_ms,
+        attempt,
+    )
 }
 
 /// How one owner release ended.
@@ -77,8 +91,10 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
     let delete = delete_sql(schema)?;
     let unlock = unlock_sql(schema);
     let op = op_id.as_slice();
+    let attempt = nonce();
     let token = nonce();
-    session.decided_turn(|turn| {
+    let begin = begin_sql(session, &attempt);
+    let released = session.decided_turn(|turn| {
         if let Err(error) = turn.ready() {
             orphaned(session, op_id);
             return Err(error);
@@ -86,13 +102,17 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
         let keys: Vec<SessionKey> = session.take_op(op_id).unwrap_or_default();
         let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
         let expected_pid = session.backend_pid.load(Ordering::SeqCst);
-        let delete_params: [&(dyn ToSql + Sync); 3] = [&op, &expected, &token];
+        let delete_params: [&(dyn ToSql + Sync); 4] = [&op, &expected, &token, &attempt];
         let unlock_params: [&(dyn ToSql + Sync); 4] = [&ids, &modes, &token, &expected_pid];
-        let mut requests = vec![Request::Statement {
-            sql: &delete,
-            params: &delete_params,
-            bytes: 24 + token.len() as u64,
-        }];
+        let mut requests = vec![
+            Request::Simple(&begin),
+            Request::Statement {
+                sql: &delete,
+                params: &delete_params,
+                bytes: 24 + token.len() as u64 + attempt.len() as u64,
+            },
+            Request::Simple("COMMIT"),
+        ];
         if !keys.is_empty() {
             requests.push(Request::Statement {
                 sql: &unlock,
@@ -118,7 +138,53 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
             session.hold_op(*op_id, keys);
         }
         released
-    })
+    })?;
+    session.count_fused(released.answer.is_ok());
+    Ok(released)
+}
+
+/// Deletes one orphaned intent row on an already-locked connection state
+/// during reopen (`session/reopen.rs` step 4), bounded by `lock_timeout`.
+/// Returns `Ok(())` when the server answered definitely (even a non-Busy
+/// refusal, matching prior orphan-release semantics), `Err(BackendError::Busy)`
+/// on lock timeout so the orphan stays for a later reopen, and
+/// `Err(BackendError::Unknown)` when a reply was lost.
+pub(crate) fn release_orphan(
+    session: &Session,
+    state: &mut State,
+    op_id: &[u8; 16],
+    expected: i64,
+    token: &str,
+) -> Result<(), BackendError> {
+    let delete = delete_sql(session.settings.schema.as_str())?;
+    let attempt = nonce();
+    let begin = begin_sql(session, &attempt);
+    let op = op_id.as_slice();
+    let params: [&(dyn ToSql + Sync); 4] = [&op, &expected, &token, &attempt];
+    let requests = [
+        Request::Simple(&begin),
+        Request::Statement {
+            sql: &delete,
+            params: &params,
+            bytes: 30 + attempt.len() as u64,
+        },
+        Request::Simple("COMMIT"),
+    ];
+    session.flight(state, &requests, false, None, |replies, trusted| {
+        let (released, unknown) = decide(session, 0, expected, replies, trusted);
+        let outcome = if unknown {
+            Err(BackendError::Unknown)
+        } else {
+            match released.answer {
+                Ok(()) => Ok(()),
+                Err(HistoryError::Busy) => Err(BackendError::Busy),
+                Err(HistoryError::UnknownOutcome) => Err(BackendError::Unknown),
+                // Any other definite refusal (stale, missing, etc.): answered.
+                Err(_) => Ok(()),
+            }
+        };
+        (outcome, unknown)
+    })?
 }
 
 /// An op whose release could not be sent on a quarantined writer: its keys
@@ -149,32 +215,77 @@ fn decide(
     trusted: bool,
 ) -> (Released, bool) {
     let mut replies = replies.into_iter();
-    let answer = match replies.next() {
-        Some(Ok(Reply::Rows(found))) => match found.first().map(|row| row.try_get::<_, i64>(0)) {
-            Some(Ok(generation)) if expected != 0 && generation != expected => {
-                Some(Err(HistoryError::StaleStore))
-            }
-            Some(Ok(_)) => Some(Ok(())),
-            // The delete may have run: a reply that cannot be read is an
-            // unknown outcome.
-            _ => None,
+    let begin_reply = replies.next();
+    let delete_reply = replies.next();
+    let commit_reply = replies.next();
+    let unlock_reply = if keys > 0 { replies.next() } else { None };
+
+    let unknown = || {
+        (
+            Released {
+                answer: Err(BackendError::Unknown.into()),
+                kept: false,
+            },
+            true,
+        )
+    };
+
+    // 1. BEGIN batch (settings + lock_timeout + attempt token).
+    let begin_refusal = match begin_reply {
+        Some(Ok(_)) => None,
+        Some(Err(refusal)) => match definite(&refusal, trusted) {
+            Some(error) if trusted => Some(error),
+            _ => return unknown(),
         },
-        Some(Err(refusal)) => definite(&refusal, trusted).map(|error| Err(error.into())),
-        _ => None,
+        None => return unknown(),
     };
-    let Some(answer) = answer else {
-        let unknown = Released {
-            answer: Err(BackendError::Unknown.into()),
-            kept: false,
+
+    // 2. Determine delete + commit answer.
+    let answer = if let Some(error) = begin_refusal {
+        // BEGIN failed before attempt was set: delete was a no-op and commit
+        // saw no open transaction. Only stay unquarantined if trusted.
+        if !trusted {
+            return unknown();
+        }
+        Err(HistoryError::from(error))
+    } else {
+        let delete_answer = match delete_reply {
+            Some(Ok(Reply::Rows(found))) => match found.first().and_then(|row| {
+                let generation = row.try_get::<_, i64>(0).ok()?;
+                let attempted = row.try_get::<_, bool>(3).ok()?;
+                Some((generation, attempted))
+            }) {
+                Some((_, false)) => return unknown(),
+                Some((generation, true)) if expected != 0 && generation != expected => {
+                    Err(HistoryError::StaleStore)
+                }
+                Some((_, true)) => Ok(()),
+                None => return unknown(),
+            },
+            Some(Err(refusal)) => match definite(&refusal, trusted) {
+                Some(error) => Err(error.into()),
+                None => return unknown(),
+            },
+            _ => return unknown(),
         };
-        return (unknown, true);
+        match (delete_answer, commit_reply) {
+            (Ok(()), Some(Ok(_))) => Ok(()),
+            (Ok(()), Some(Err(refusal))) => match definite(&refusal, trusted) {
+                Some(error) => Err(error.into()),
+                None => return unknown(),
+            },
+            (Ok(()), None) => return unknown(),
+            (Err(err), Some(Ok(_))) => Err(err),
+            (Err(err), Some(Err(refusal))) if !refusal.sent && trusted => Err(err),
+            (Err(_), _) => return unknown(),
+        }
     };
-    // Some(kept), or None when what the session holds is unknown; `pooled`
+    // 3. Some(kept), or None when what the session holds is unknown; `pooled`
     // flags an unlock on another backend, or a successful DELETE whose
     // `layerfs.released` token the unlock did not find (#813). On the
     // session's own backend a `released = false` key was not held, so
     // nothing of it is held either way: only the backend decides.
-    let (kept, pooled) = match (keys, replies.next()) {
+    let (kept, pooled) = match (keys, unlock_reply) {
         (0, _) => (Some(false), false),
         (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() && answer.is_err() => {
             (Some(true), false)
