@@ -28,7 +28,7 @@
 //! lock is still held (`Session::decided_turn`).
 use super::super::session::attempt::nonce;
 use super::statements;
-use crate::backend::error::BackendError;
+use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::session::{
     connection::{Session, SessionKey},
     pipeline::{Refusal, Reply, Request},
@@ -85,8 +85,9 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
         }
         let keys: Vec<SessionKey> = session.take_op(op_id).unwrap_or_default();
         let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
+        let expected_pid = session.backend_pid.load(Ordering::SeqCst);
         let delete_params: [&(dyn ToSql + Sync); 3] = [&op, &expected, &token];
-        let unlock_params: [&(dyn ToSql + Sync); 3] = [&ids, &modes, &token];
+        let unlock_params: [&(dyn ToSql + Sync); 4] = [&ids, &modes, &token, &expected_pid];
         let mut requests = vec![Request::Statement {
             sql: &delete,
             params: &delete_params,
@@ -96,7 +97,7 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
             requests.push(Request::Statement {
                 sql: &unlock,
                 params: &unlock_params,
-                bytes: 9 * ids.len() as u64 + token.len() as u64,
+                bytes: 9 * ids.len() as u64 + token.len() as u64 + 8,
             });
         }
         let released = turn.send(&requests, |replies, trusted| {
@@ -168,24 +169,38 @@ fn decide(
         };
         return (unknown, true);
     };
-    // Some(kept), or None when what the session holds is unknown.
-    let kept = match (keys, replies.next()) {
-        (0, _) => Some(false),
-        (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() => Some(true),
-        (_, Some(Ok(Reply::Rows(found)))) if found.len() == keys => {
-            // Given back. A pid other than the session's (a pooled
-            // connection) gave them back on another backend; as before, the
-            // release still answers its delete.
-            for row in &found {
-                if let Ok(pid) = row.try_get::<_, i64>(1) {
-                    let _ = session.note_backend(pid);
-                }
-            }
-            Some(false)
+    // Some(kept), or None when what the session holds is unknown; `pooled`
+    // flags a transaction-pooled backend mismatch, unheld unlock, or missing
+    // `layerfs.released` token after a successful DELETE (#813).
+    let (kept, pooled) = match (keys, replies.next()) {
+        (0, _) => (Some(false), false),
+        (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() && answer.is_err() => {
+            (Some(true), false)
         }
-        (_, Some(Err(refusal))) if !refusal.sent && trusted => Some(true),
-        _ => None,
+        (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() => (None, true),
+        (_, Some(Ok(Reply::Rows(found)))) if found.len() == keys => {
+            let all_released = found.iter().all(|row| {
+                let released = row.try_get::<_, bool>(0).ok();
+                let pid = row.try_get::<_, i64>(1).ok();
+                released == Some(true) && pid.is_some_and(|pid| session.note_backend(pid))
+            });
+            match all_released {
+                true => (Some(false), false),
+                false => (None, true),
+            }
+        }
+        (_, Some(Err(refusal))) if !refusal.sent && trusted => (Some(true), false),
+        _ => (None, false),
     };
+    if pooled {
+        return (
+            Released {
+                answer: Err(HistoryError::Unsupported(TRANSACTION_POOLED)),
+                kept: false,
+            },
+            true,
+        );
+    }
     match kept {
         Some(kept) => (Released { answer, kept }, false),
         // The delete's answer stands; the closed connection gives back

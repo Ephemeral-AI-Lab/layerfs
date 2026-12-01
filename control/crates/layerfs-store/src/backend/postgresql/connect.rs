@@ -8,7 +8,7 @@
 //! never written down, and no recorded URL is ever rewritten. Machines
 //! attach to a Store (`layerfs-api`'s `store.attach`) and dial both.
 use super::address::{self, with_login};
-pub use super::address::{holds_login, refuse_login, shown, target, HIDDEN};
+pub use super::address::{holds_login, refuse_login, refuse_multihost, shown, target, HIDDEN};
 use super::check;
 use super::login;
 use crate::admin::open::args::{OpenArgs, PgSelection};
@@ -76,14 +76,16 @@ pub fn refuse_url(store: &str, url: &str, new: bool) -> Result<()> {
     // a URL that is not a PostgreSQL one is refused without a fix: its login
     // cannot be told apart, so no line may repeat it
     address::scheme(url)?;
-    refuse_login(url).map_err(|refusal| {
-        let login = match new || holds_login(url) {
-            true => " --user <user> --password-stdin",
-            false => "",
-        };
-        let fix = format!("layerfs store connect {} <url>{login}", shell_word(store));
-        with_fix(refusal, fix)
-    })
+    refuse_login(url)
+        .and_then(|()| refuse_multihost(url))
+        .map_err(|refusal| {
+            let login = match new || holds_login(url) {
+                true => " --user <user> --password-stdin",
+                false => "",
+            };
+            let fix = format!("layerfs store connect {} <url>{login}", shell_word(store));
+            with_fix(refusal, fix)
+        })
 }
 
 /// Refuses a `synchronous_commit` that is not one of PostgreSQL's five.

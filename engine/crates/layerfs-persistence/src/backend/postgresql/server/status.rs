@@ -77,7 +77,7 @@ const SIZES: &str = "SELECT s.name, CASE WHEN n.oid IS NULL THEN NULL ELSE \
 /// Reads the status of the server at `url` and the sizes of `schemas`.
 pub fn status(url: &str, schemas: &[String]) -> Result<PostgresStatus, PostgresStatusError> {
     let connector =
-        Connector::new(&PostgresSelection::new(url, "public")).map_err(|_| unparsed())?;
+        Connector::new(&PostgresSelection::new(url, "public"), false).map_err(|_| unparsed())?;
     let mut client = connector.connect_status()?;
     let failed = |error: postgres::Error| PostgresStatusError::Failed(error.to_string());
     let started = Instant::now();
@@ -208,7 +208,8 @@ pub fn compact_status(
     url: &str,
     schema: &str,
 ) -> Result<Option<PostgresCompactOpStatus>, PostgresStatusError> {
-    let connector = Connector::new(&PostgresSelection::new(url, schema)).map_err(|_| unparsed())?;
+    let connector =
+        Connector::new(&PostgresSelection::new(url, schema), false).map_err(|_| unparsed())?;
     let mut client = connector.connect_status()?;
     let table = quote_ident(schema);
     let sql = format!(

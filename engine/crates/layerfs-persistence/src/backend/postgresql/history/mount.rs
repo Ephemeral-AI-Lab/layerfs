@@ -57,7 +57,7 @@
 //! (`Session::decided_turn`).
 use super::super::session::attempt::nonce;
 use super::statements;
-use crate::backend::error::BackendError;
+use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::{
     metadata::{chains, values},
     objects::read,
@@ -76,9 +76,6 @@ use std::sync::atomic::Ordering;
 
 const LOCK: &str = include_str!("../../../../sql/postgresql/mount/lock.sql");
 const INSERT: &str = include_str!("../../../../sql/postgresql/mount/insert.sql");
-
-/// The refusal a transaction-pooled connection gets for a session lock.
-const POOLED: &str = "transaction-pooled PostgreSQL connection";
 
 /// One shipped statement as a subquery: without its closing `;`.
 fn subquery(sql: &str) -> &str {
@@ -349,8 +346,11 @@ pub(crate) fn admit(
         }
         let admission = turn.send(&requests, |replies, trusted| {
             let admission = decide(session, &steps, replies, trusted, generation);
-            let unknown = matches!(admission, Admission::Unknown);
-            (admission, unknown)
+            let quarantine = matches!(
+                admission,
+                Admission::Unknown | Admission::Refused(HistoryError::Unsupported(_))
+            );
+            (admission, quarantine)
         })?;
         settle(&admission);
         Ok((admission, turn.epoch()))
@@ -422,7 +422,7 @@ fn decide(
                 Admission::Refused(BackendError::Busy.into())
             }
             Step::Lock if division => Admission::Released,
-            Step::Lock if range => Admission::Refused(HistoryError::Unsupported(POOLED)),
+            Step::Lock if range => Admission::Refused(HistoryError::Unsupported(TRANSACTION_POOLED)),
             Step::Lock => Admission::Unknown,
             _ if !definite => Admission::Unknown,
             Step::Begin => Admission::Released,

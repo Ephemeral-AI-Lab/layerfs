@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_postgres::{
-    config::{Host, SslMode},
+    config::{Host, LoadBalanceHosts, SslMode},
     Config,
 };
 
@@ -217,9 +217,22 @@ pub(crate) struct Connector {
     tls: Option<MakeTlsConnector>,
 }
 
+/// Whether `config` names more than one server or enables host load balancing:
+/// a writer's session and its lane connection dial independently, so a host
+/// list can put them on different servers (#812).
+fn is_multihost(config: &Config) -> bool {
+    config.get_hosts().len() > 1
+        || config.get_hostaddrs().len() > 1
+        || config.get_ports().len() > 1
+        || config.get_load_balance_hosts() != LoadBalanceHosts::Disable
+}
+
 impl Connector {
-    pub(crate) fn new(selection: &PostgresSelection) -> Result<Self, BackendError> {
+    pub(crate) fn new(selection: &PostgresSelection, writable: bool) -> Result<Self, BackendError> {
         let mut config = Config::from_str(&selection.url).map_err(|_| BackendError::Integrity)?;
+        if writable && is_multihost(&config) {
+            return Err(BackendError::Integrity);
+        }
         if config.get_hostaddrs().is_empty() {
             if let [Host::Tcp(host)] = config.get_hosts() {
                 if host.eq_ignore_ascii_case("localhost") {
@@ -447,7 +460,7 @@ impl Session {
         cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self, BackendError> {
         let settings = Settings::new(selection)?;
-        let connector = Connector::new(selection)?;
+        let connector = Connector::new(selection, false)?;
         let client = super::driver::Driver::diagnostic_admitted(
             selection, deadline, admission, resolver, cancelled,
         )
@@ -490,7 +503,7 @@ impl Session {
         writable: bool,
     ) -> Result<Self, BackendError> {
         let settings = Settings::new(selection)?;
-        let connector = Connector::new(selection)?;
+        let connector = Connector::new(selection, writable)?;
         let client = connector.connect_ordinary()?;
         Ok(Self {
             admission: Admission::default(),
@@ -586,10 +599,11 @@ impl Session {
         self.held_ops.lock().ok().and_then(|mut ops| ops.remove(op))
     }
 
-    /// Records the backend that took a session advisory lock. The first lock
-    /// statement sets it; every later statement must run on the same backend.
-    /// `false` means the connection is transaction-pooled and cannot hold the
-    /// lock across transactions (spec §5.2 item 34).
+    /// Records the backend that took a session advisory lock (seeded from the
+    /// open check's backend for writable sessions). Every later lock/unlock
+    /// statement must run on the same backend. `false` means the connection is
+    /// transaction-pooled and cannot hold the lock across transactions (spec
+    /// §5.2 item 34, #813).
     pub(crate) fn note_backend(&self, pid: i64) -> bool {
         if pid <= 0 {
             return false;
@@ -601,6 +615,55 @@ impl Session {
             Ok(_) => true,
             Err(current) => current == pid,
         }
+    }
+
+    /// Sets a session-scoped probe token on this primary connection and runs
+    /// [`Self::probe_transaction_pooler`] before any schema DDL runs (used by
+    /// `PostgresHandles::create` so a transaction pooler is refused before
+    /// anything is written, #813).
+    pub(crate) fn probe_before_create(&self) -> Result<(), BackendError> {
+        let nonce = super::attempt::nonce();
+        let sql = format!(
+            "SELECT pg_backend_pid()::bigint, set_config('layerfs.session_probe','{nonce}',false)"
+        );
+        let groups = self.simple(&sql, false)?;
+        let opened_pid: i64 = groups
+            .first()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get(0))
+            .and_then(|value| value.parse().ok())
+            .ok_or(BackendError::Integrity)?;
+        self.probe_transaction_pooler(opened_pid, &nonce)
+    }
+
+    /// Verifies that a writable session is not behind a transaction- or
+    /// statement-pooling proxy (#813). The open check wrote `nonce` into the
+    /// session-scoped setting `layerfs.session_probe` on the primary
+    /// connection, which is now open and idle. A second short-lived connection
+    /// reads `pg_backend_pid()` and that setting: direct PostgreSQL and
+    /// session-mode poolers always bind two simultaneously open connections to
+    /// distinct server backends, whereas a transaction pooler hands the idle
+    /// primary backend to the probe (`pid == opened_pid` or the setting equals
+    /// `nonce`), which is refused as [`BackendError::TransactionPooled`].
+    pub(crate) fn probe_transaction_pooler(
+        &self,
+        opened_pid: i64,
+        nonce: &str,
+    ) -> Result<(), BackendError> {
+        let mut probe = self.connector.connect()?;
+        let row = probe
+            .query_one(
+                "SELECT pg_backend_pid()::bigint, current_setting('layerfs.session_probe', true)",
+                &[],
+            )
+            .map_err(|error| rows::error(&error))?;
+        let probe_pid: i64 = row.try_get(0).map_err(|_| BackendError::Integrity)?;
+        let probe_value: Option<String> = row.try_get(1).map_err(|_| BackendError::Integrity)?;
+        drop(probe);
+        if probe_pid == opened_pid || probe_value.as_deref() == Some(nonce) {
+            return Err(BackendError::TransactionPooled);
+        }
+        Ok(())
     }
 
     pub(crate) fn diagnostics(&self) -> Result<SqlWork, BackendError> {

@@ -55,6 +55,9 @@ impl PostgresHandles {
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
         let session = Arc::new(Session::connect(selection, true)?);
+        // Refuse transaction-pooled connections before creating the schema so
+        // a definite refusal writes nothing (#813).
+        session.probe_before_create()?;
         // The lane row does not exist until the schema does.
         session.run_as(Mode::Stage, |tx| {
             schema::create(tx, policy, history, catalog_id)
@@ -65,6 +68,7 @@ impl PostgresHandles {
             PostgresCheck::Full,
             Some(&history.binding_key),
             history.cursor_key,
+            false,
         )
         .map(|(_, handles)| handles)
     }
@@ -138,6 +142,7 @@ impl PostgresHandles {
                 PostgresCheck::Full,
                 Some(binding),
                 cursor_key,
+                false,
             )
         })??;
         session
@@ -158,7 +163,7 @@ impl PostgresHandles {
         cursor_key: [u8; 32],
     ) -> Result<(Vec<u8>, Self), PersistenceError> {
         let session = Arc::new(Session::connect(selection, false)?);
-        Self::validated(session, selection.check, None, cursor_key)
+        Self::validated(session, selection.check, None, cursor_key, false)
     }
 
     /// The binding key recorded in the schema `selection.schema`, read in one
@@ -180,7 +185,7 @@ impl PostgresHandles {
         }
         CatalogId::derive(binding).map_err(|_| PersistenceError::Malformed)?;
         let session = Arc::new(Session::connect(selection, writable)?);
-        Self::validated(session, selection.check, Some(binding), cursor_key)
+        Self::validated(session, selection.check, Some(binding), cursor_key, writable)
             .map(|(_, handles)| handles)
     }
 
@@ -192,6 +197,7 @@ impl PostgresHandles {
         check: PostgresCheck,
         binding: Option<&[u8]>,
         cursor_key: [u8; 32],
+        probe_pooler: bool,
     ) -> Result<(Vec<u8>, Self), PersistenceError> {
         if cursor_key == [0; 32] {
             return Err(PersistenceError::Malformed);
@@ -208,6 +214,16 @@ impl PostgresHandles {
             .lock()
             .map_err(|_| PersistenceError::Uncertain)?
             .backend = Some(checked.backend);
+        if session.writable {
+            session
+                .backend_pid
+                .store(checked.backend.0, std::sync::atomic::Ordering::SeqCst);
+            if probe_pooler {
+                if let Some(nonce) = checked.probe.as_deref() {
+                    session.probe_transaction_pooler(checked.backend.0, nonce)?;
+                }
+            }
+        }
         let (incarnation, tables) = (checked.incarnation, checked.acquisition);
         let binding = checked.binding.clone();
         // Spec §5.2/§10: every write transaction this session runs compares

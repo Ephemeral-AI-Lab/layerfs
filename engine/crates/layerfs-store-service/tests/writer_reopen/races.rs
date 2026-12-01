@@ -726,7 +726,9 @@ fn a_persistence_handle_still_refuses_and_never_reconnects() {
         .iter()
         .flatten()
         .copied()
+        .filter(|pid| alive(&rig.store, *pid))
         .collect();
+    assert!(!pids.is_empty(), "open_writable holds a live backend");
     for pid in &pids {
         kill(&rig.store, *pid);
     }

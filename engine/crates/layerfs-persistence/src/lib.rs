@@ -58,7 +58,9 @@ pub use history::{
 /// The PostgreSQL client's own reading of a connection URL (its `FromStr`
 /// is tokio-postgres's `UrlParser`), the one every Store session dials
 /// with: control reads a Store's URL with it, never with a parser of its own.
-pub use postgres::config::{Config as PostgresConfig, Host as PostgresHost};
+pub use postgres::config::{
+    Config as PostgresConfig, Host as PostgresHost, LoadBalanceHosts as PostgresLoadBalanceHosts,
+};
 pub use storage::merge_records::{
     MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
 };

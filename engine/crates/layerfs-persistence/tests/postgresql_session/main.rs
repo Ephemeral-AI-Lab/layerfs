@@ -1,6 +1,7 @@
 mod lane_liveness;
 mod localhost;
 mod mount_pipeline;
+mod multihost_and_pooler;
 mod open_check;
 mod pipeline;
 mod sqlstate;
