@@ -170,8 +170,10 @@ fn decide(
         return (unknown, true);
     };
     // Some(kept), or None when what the session holds is unknown; `pooled`
-    // flags a transaction-pooled backend mismatch, unheld unlock, or missing
-    // `layerfs.released` token after a successful DELETE (#813).
+    // flags an unlock on another backend, or a successful DELETE whose
+    // `layerfs.released` token the unlock did not find (#813). On the
+    // session's own backend a `released = false` key was not held, so
+    // nothing of it is held either way: only the backend decides.
     let (kept, pooled) = match (keys, replies.next()) {
         (0, _) => (Some(false), false),
         (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() && answer.is_err() => {
@@ -179,19 +181,24 @@ fn decide(
         }
         (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() => (None, true),
         (_, Some(Ok(Reply::Rows(found)))) if found.len() == keys => {
-            let all_released = found.iter().all(|row| {
-                let released = row.try_get::<_, bool>(0).ok();
-                let pid = row.try_get::<_, i64>(1).ok();
-                released == Some(true) && pid.is_some_and(|pid| session.note_backend(pid))
-            });
-            match all_released {
-                true => (Some(false), false),
-                false => (None, true),
+            let pids: Option<Vec<i64>> = (found.iter())
+                .map(|row| row.try_get::<_, i64>(1).ok())
+                .collect();
+            match pids {
+                Some(pids) if pids.iter().all(|pid| session.note_backend(*pid)) => {
+                    (Some(false), false)
+                }
+                Some(_) => (None, true),
+                None => (None, false),
             }
         }
         (_, Some(Err(refusal))) if !refusal.sent && trusted => (Some(true), false),
         _ => (None, false),
     };
+    // A pooled route is refused whatever the delete answered. The quarantine
+    // closes this client's connection, but behind a transaction pooler that
+    // does not end the server backend: keys this session took there stay
+    // held until the pooler recycles that backend.
     if pooled {
         return (
             Released {

@@ -231,7 +231,7 @@ impl Connector {
     pub(crate) fn new(selection: &PostgresSelection, writable: bool) -> Result<Self, BackendError> {
         let mut config = Config::from_str(&selection.url).map_err(|_| BackendError::Integrity)?;
         if writable && is_multihost(&config) {
-            return Err(BackendError::Integrity);
+            return Err(BackendError::MultiHost);
         }
         if config.get_hostaddrs().is_empty() {
             if let [Host::Tcp(host)] = config.get_hosts() {
@@ -290,6 +290,38 @@ impl Connector {
             Some(tls) => token.cancel_query(tls.clone()),
             None => token.cancel_query(NoTls),
         }
+    }
+    /// One new client that runs `sql` and answers its one row, all of it
+    /// (dial, login and statement) within [`Self::limit`]: a proxy that
+    /// accepts the login and then queues the statement (a paused PgBouncer,
+    /// or a session pool with no free server) is `Closed` at the limit
+    /// instead of holding the call. It runs on its own thread as
+    /// [`Self::connect_raw`] does, and the client closes before it answers.
+    /// One attempt, no retry.
+    pub(crate) fn one_row(&self, sql: &'static str) -> Result<postgres::Row, BackendError> {
+        let limit = self.limit();
+        let config = postgres::Config::from(self.config.clone());
+        let tls = self.tls.clone();
+        let (answer, answered) = std::sync::mpsc::sync_channel(1);
+        let run = move || {
+            let dialled = match tls {
+                Some(tls) => config.connect(tls),
+                None => config.connect(NoTls),
+            };
+            let row = dialled
+                .map_err(|error| Dial::Driver(error).refused())
+                .and_then(|mut client| {
+                    client
+                        .query_one(sql, &[])
+                        .map_err(|error| rows::error(&error))
+                });
+            let _ = answer.send(row);
+        };
+        let thread = std::thread::Builder::new().name("layerfs-pg-probe".to_owned());
+        thread.spawn(run).map_err(|_| BackendError::Closed)?;
+        answered
+            .recv_timeout(limit)
+            .map_err(|_| BackendError::Closed)?
     }
     /// One new synchronous client (the lane, recovery and status reads).
     pub(crate) fn connect(&self) -> Result<Client, BackendError> {
@@ -640,26 +672,25 @@ impl Session {
     /// statement-pooling proxy (#813). The open check wrote `nonce` into the
     /// session-scoped setting `layerfs.session_probe` on the primary
     /// connection, which is now open and idle. A second short-lived connection
-    /// reads `pg_backend_pid()` and that setting: direct PostgreSQL and
-    /// session-mode poolers always bind two simultaneously open connections to
-    /// distinct server backends, whereas a transaction pooler hands the idle
-    /// primary backend to the probe (`pid == opened_pid` or the setting equals
-    /// `nonce`), which is refused as [`BackendError::TransactionPooled`].
+    /// ([`Connector::one_row`], bounded) reads `pg_backend_pid()` and that
+    /// setting: direct PostgreSQL and session-mode poolers always bind two
+    /// simultaneously open connections to distinct server backends, so a
+    /// probe that lands on the primary's backend (`pid == opened_pid` or the
+    /// setting equals `nonce`) is a transaction pooler, refused as
+    /// [`BackendError::TransactionPooled`]. Best effort: a pooler that hands
+    /// the probe another idle backend (round robin, or a busy primary
+    /// backend) passes here; the expected-pid guards on every session lock
+    /// and unlock statement then refuse it at the first mount or admission.
     pub(crate) fn probe_transaction_pooler(
         &self,
         opened_pid: i64,
         nonce: &str,
     ) -> Result<(), BackendError> {
-        let mut probe = self.connector.connect()?;
-        let row = probe
-            .query_one(
-                "SELECT pg_backend_pid()::bigint, current_setting('layerfs.session_probe', true)",
-                &[],
-            )
-            .map_err(|error| rows::error(&error))?;
+        let row = self.connector.one_row(
+            "SELECT pg_backend_pid()::bigint, current_setting('layerfs.session_probe', true)",
+        )?;
         let probe_pid: i64 = row.try_get(0).map_err(|_| BackendError::Integrity)?;
         let probe_value: Option<String> = row.try_get(1).map_err(|_| BackendError::Integrity)?;
-        drop(probe);
         if probe_pid == opened_pid || probe_value.as_deref() == Some(nonce) {
             return Err(BackendError::TransactionPooled);
         }

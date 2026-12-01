@@ -227,7 +227,9 @@ pub(super) fn session_unlock(
             if matches!(result, Err(BackendError::TransactionPooled)) {
                 state.quarantine();
             }
-            gone.set(!sent.get() && pin.is_some_and(|pin| state.quarantined || state.closed != pin));
+            gone.set(
+                !sent.get() && pin.is_some_and(|pin| state.quarantined || state.closed != pin),
+            );
         },
     );
     match unlocked {
@@ -261,9 +263,11 @@ pub(super) fn session_unlock_op(session: &Arc<Session>, op: &[u8; 16]) -> Histor
     Ok(())
 }
 
-/// The unlock statement for `keys` on this turn: verifies every key was
-/// released on this session's own backend (`released = true` and matching pid),
-/// else returns [`BackendError::TransactionPooled`] (#813).
+/// The unlock statement for `keys` on this turn: every key must have run on
+/// this session's own backend, else [`BackendError::TransactionPooled`]
+/// (#813; the statement's guard then gave nothing back). On the session's own
+/// backend a `released = false` key was not held, so nothing of it is held
+/// either way: that is not a pooler and not an error.
 fn unlock_rows(
     session: &Session,
     tx: &Statements<'_>,
@@ -279,9 +283,9 @@ fn unlock_rows(
         return Err(BackendError::Unknown);
     }
     for row in &found {
-        let released: bool = row.try_get(0).map_err(|_| BackendError::Integrity)?;
+        let _released: bool = row.try_get(0).map_err(|_| BackendError::Integrity)?;
         let pid: i64 = row.try_get(1).map_err(|_| BackendError::Integrity)?;
-        if !released || !session.note_backend(pid) {
+        if !session.note_backend(pid) {
             return Err(BackendError::TransactionPooled);
         }
     }

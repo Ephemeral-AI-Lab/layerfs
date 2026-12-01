@@ -1,25 +1,32 @@
 //! #812 and #813 regressions:
 //! - Writable sessions refuse multi-host / multi-`hostaddr` / multi-`port` URLs
-//!   and `load_balance_hosts=random` as `Malformed` before dialing, while
+//!   and `load_balance_hosts=random` by name before dialing, while
 //!   read-only opens and single `localhost` remain accepted.
 //! - Behind a transaction pooler (`LAYERFS_TEST_PGBOUNCER_TX_URL`), writable
 //!   open is refused outright as `transaction-pooled PostgreSQL connection`;
 //!   behind a session pooler (`LAYERFS_TEST_PGBOUNCER_SESSION_URL`), writable
-//!   open, mount registration and release work cleanly with zero leaked keys.
+//!   open, mount registration and release work, and the release gives back
+//!   the mount's own keys.
 //! - The unlock SQL guards (`mount/unlock.sql`, `gc/unlock_session.sql`) never
 //!   release another backend's live advisory keys when executed on a foreign
 //!   backend.
 use crate::support::pg::{project, url, Schema};
 use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind};
-use layerfs_history::{HistoryCatalog, HistoryCatalogConfig};
+use layerfs_history::{BranchId, CatalogId, HistoryCatalog, HistoryCatalogConfig, LayerStackId};
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use layerfs_storage::{port::PersistenceError, StoragePolicy};
 
 const BINDING: &[u8] = b"postgresql-812-813";
 const CURSOR: [u8; 32] = [81; 32];
 
+/// Whether `result` is the writable multi-server refusal (#812).
+fn multihost_refusal<T>(result: &Result<T, PersistenceError>) -> bool {
+    matches!(result, Err(PersistenceError::Refused { status })
+        if status.starts_with("a writable PostgreSQL Store URL must name one server"))
+}
+
 #[test]
-fn writable_open_and_create_refuse_multihost_urls_as_malformed() {
+fn writable_open_and_create_refuse_multihost_urls_by_name() {
     let multihost_urls = [
         "postgres://127.0.0.1:1,127.0.0.1:2/db?sslmode=disable",
         "host=127.0.0.1,127.0.0.1 port=1,2 dbname=db sslmode=disable",
@@ -31,8 +38,8 @@ fn writable_open_and_create_refuse_multihost_urls_as_malformed() {
         let selection = PostgresSelection::new(candidate, "lfs_812_test");
         let open = PostgresHandles::open_writable(&selection, BINDING, CURSOR);
         assert!(
-            matches!(open, Err(PersistenceError::Malformed)),
-            "open_writable must refuse {candidate} as Malformed"
+            multihost_refusal(&open),
+            "open_writable must refuse {candidate} by name"
         );
         let created = PostgresHandles::create(
             &selection,
@@ -44,20 +51,20 @@ fn writable_open_and_create_refuse_multihost_urls_as_malformed() {
             },
         );
         assert!(
-            matches!(created, Err(PersistenceError::Malformed)),
-            "create must refuse {candidate} as Malformed"
+            multihost_refusal(&created),
+            "create must refuse {candidate} by name"
         );
     }
-    // Read-only open does not refuse a multi-host URL as Malformed (it fails
-    // dialing unreachable port 1 instead).
+    // Read-only open does not refuse a multi-host URL (it fails dialing
+    // unreachable port 1 instead).
     let ro_selection = PostgresSelection::new(
         "postgres://127.0.0.1:1,127.0.0.1:2/db?sslmode=disable&connect_timeout=1",
         "lfs_812_test",
     );
     let ro = PostgresHandles::open_read_only(&ro_selection, BINDING, CURSOR);
     assert!(
-        !matches!(ro, Err(PersistenceError::Malformed)),
-        "open_read_only must not refuse multi-host URL as Malformed"
+        !multihost_refusal(&ro),
+        "open_read_only must not refuse a multi-host URL"
     );
 }
 
@@ -224,19 +231,57 @@ fn transaction_pooler_refuses_writable_open_and_session_pooler_succeeds() {
         .in_project(stack.as_slice())
         .named(Some("proj"), Some("work"))
         .owned(Some("runtime-813"), Some("boot-813"));
-        handles.history.gc_register(&mount).unwrap();
-        handles.history.gc_release(&mount.op_id).unwrap();
-        drop(handles);
-
+        // Only this mount's own keys are checked, so other tests' keys on
+        // the same server never count.
+        let keys = mount_keys(&binding, stack, branch);
         let mut admin = schema.admin();
-        let leaked: i64 = admin
-            .query_one(
-                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted \
-                 AND pid <> pg_backend_pid()",
-                &[],
-            )
-            .unwrap()
-            .get(0);
-        assert_eq!(leaked, 0, "session pooler must leave zero leaked keys");
+        handles.history.gc_register(&mount).unwrap();
+        for key in keys {
+            assert!(!key_free(&mut admin, key), "mount holds key {key}");
+        }
+        handles.history.gc_release(&mount.op_id).unwrap();
+        for key in keys {
+            assert!(key_free(&mut admin, key), "release gave back key {key}");
+        }
+        drop(handles);
     }
+}
+
+/// The session advisory key of `kind` and `id` in the catalog `binding`
+/// derives (spec 5.2).
+fn advisory_key(binding: &[u8], kind: u8, id: &[u8]) -> i64 {
+    let catalog = CatalogId::derive(binding).unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"layerfs/advisory/v1\0");
+    hasher.update(catalog.as_slice());
+    hasher.update(&[kind]);
+    hasher.update(id);
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+    i64::from_be_bytes(head)
+}
+
+/// The three keys a Branch mount takes: Store, project, Branch.
+fn mount_keys(binding: &[u8], stack: LayerStackId, branch: BranchId) -> [i64; 3] {
+    let catalog = CatalogId::derive(binding).unwrap();
+    [
+        advisory_key(binding, 1, catalog.as_slice()),
+        advisory_key(binding, 2, stack.as_slice()),
+        advisory_key(binding, 3, branch.as_slice()),
+    ]
+}
+
+/// Whether another session could take `key` exclusively now (taken and
+/// given back at once).
+fn key_free(admin: &mut postgres::Client, key: i64) -> bool {
+    let free: bool = admin
+        .query_one("SELECT pg_try_advisory_lock($1::bigint)", &[&key])
+        .unwrap()
+        .get(0);
+    if free {
+        admin
+            .query_one("SELECT pg_advisory_unlock($1::bigint)", &[&key])
+            .unwrap();
+    }
+    free
 }

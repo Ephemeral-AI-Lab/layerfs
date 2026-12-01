@@ -6,6 +6,7 @@
 use super::check::{self, Check, LIVE_COLUMNS};
 use super::frozen::{self, VERSION_CHECKS};
 use super::step::{self, literal, Context, FLOOR};
+use crate::backend::error::{BackendError, MULTI_HOST};
 use crate::backend::postgresql::session::connection::{Connector, Dial};
 use crate::upgrade::{
     run as run_chain, Format, FormatEvidence, FormatStatus, UpgradeError, UpgradeOutcome,
@@ -31,12 +32,13 @@ fn connect(url: &str, schema: &str) -> Result<(Connector, postgres::Client), Upg
             "schema name {schema:?} is not a Store schema name"
         )));
     }
-    let connector = Connector::new(&PostgresSelection::new(url, schema), true).map_err(|_| {
-        UpgradeError::Failed(
-            "the PostgreSQL URL does not parse, or names more than one host (or load_balance_hosts)"
-                .to_owned(),
-        )
-    })?;
+    let connector =
+        Connector::new(&PostgresSelection::new(url, schema), true).map_err(|error| {
+            UpgradeError::Failed(match error {
+                BackendError::MultiHost => MULTI_HOST.to_owned(),
+                _ => "the PostgreSQL URL does not parse".to_owned(),
+            })
+        })?;
     let client = connector.connect_raw().map_err(|dial| match dial {
         Dial::Driver(e) => UpgradeError::Failed(format!("connecting to PostgreSQL: {e}")),
         Dial::Silent(limit) => UpgradeError::Failed(format!(

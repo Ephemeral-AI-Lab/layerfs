@@ -185,8 +185,14 @@ impl PostgresHandles {
         }
         CatalogId::derive(binding).map_err(|_| PersistenceError::Malformed)?;
         let session = Arc::new(Session::connect(selection, writable)?);
-        Self::validated(session, selection.check, Some(binding), cursor_key, writable)
-            .map(|(_, handles)| handles)
+        Self::validated(
+            session,
+            selection.check,
+            Some(binding),
+            cursor_key,
+            writable,
+        )
+        .map(|(_, handles)| handles)
     }
 
     /// Handles over `session` once `check` passed; the session keeps the
