@@ -1202,3 +1202,35 @@ fn the_771_rows_are_hidden_refused_and_kept() {
     }
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// #812: `store.connect` refuses multi-host / multi-hostaddr / multi-port URLs
+/// and `load_balance_hosts=random` as `InvalidInput`, while keeping single-host
+/// addresses (including `localhost` and paired `host` + `hostaddr`) accepted.
+#[test]
+fn multihost_urls_are_refused_for_store_connect() {
+    use layerfs_store::backend::postgresql::connect::refuse_multihost;
+    for rejected in [
+        "postgres://h1,h2/db",
+        "postgres://h1:5432,h2:5433/db",
+        "postgres://h/db?host=other",
+        "postgres://h/db?hostaddr=10.0.0.1,10.0.0.2",
+        "postgres://h/db?port=5432,5433",
+        "postgres://h/db?load_balance_hosts=random",
+    ] {
+        let refusal = refuse_multihost(rejected).expect_err(rejected);
+        assert_eq!(refusal.code, "InvalidInput", "{rejected}");
+        let connect_refusal = refuse_url("pg", rejected, true).expect_err(rejected);
+        assert_eq!(connect_refusal.code, "InvalidInput", "{rejected}");
+        assert!(connect_refusal.detail.get_text("fix").is_some(), "{rejected}");
+    }
+    for accepted in [
+        "postgres://localhost/db",
+        "postgres://localhost:5432/db?sslmode=disable",
+        "postgres://h:5432/db",
+        "postgres://h/db?hostaddr=10.0.0.1",
+        "postgres://h/db?load_balance_hosts=disable",
+    ] {
+        assert!(refuse_multihost(accepted).is_ok(), "{accepted}");
+        assert!(refuse_url("pg", accepted, true).is_ok(), "{accepted}");
+    }
+}

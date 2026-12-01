@@ -31,8 +31,12 @@ fn connect(url: &str, schema: &str) -> Result<(Connector, postgres::Client), Upg
             "schema name {schema:?} is not a Store schema name"
         )));
     }
-    let connector = Connector::new(&PostgresSelection::new(url, schema))
-        .map_err(|_| UpgradeError::Failed("the PostgreSQL URL does not parse".to_owned()))?;
+    let connector = Connector::new(&PostgresSelection::new(url, schema), true).map_err(|_| {
+        UpgradeError::Failed(
+            "the PostgreSQL URL does not parse, or names more than one host (or load_balance_hosts)"
+                .to_owned(),
+        )
+    })?;
     let client = connector.connect_raw().map_err(|dial| match dial {
         Dial::Driver(e) => UpgradeError::Failed(format!("connecting to PostgreSQL: {e}")),
         Dial::Silent(limit) => UpgradeError::Failed(format!(

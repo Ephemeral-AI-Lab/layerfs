@@ -171,6 +171,13 @@ pub(crate) struct Checked {
     pub(crate) trace_salt: [u8; 32],
     /// The backend the check ran on: its pid and start, when visible.
     pub(crate) backend: (i64, Option<i64>),
+    /// Session-affinity probe token written to `layerfs.session_probe` during a
+    /// writable open check (#813); `None` for read-only and diagnostic opens.
+    pub(crate) probe: Option<String>,
+}
+
+fn meta_columns(s: &str) -> String {
+    meta_columns_probed(s, None)
 }
 
 /// The `history_meta` columns both checks read, then the policy row, the
@@ -180,7 +187,14 @@ pub(crate) struct Checked {
 /// outside the search path. `trace_salt` is read through the row's JSON form, so a Store
 /// written before the column existed yields NULL instead of failing the
 /// statement, and [`refuse_pre_2_0`] still names its version (#776).
-fn meta_columns(s: &str) -> String {
+/// When `probe` is given (a writable open), appends a session-scoped
+/// `set_config('layerfs.session_probe', ..., false)` so a second short-lived
+/// probe connection can detect a transaction pooler (#813).
+fn meta_columns_probed(s: &str, probe: Option<&str>) -> String {
+    let probe_col = match probe {
+        Some(nonce) => format!(",set_config('layerfs.session_probe','{nonce}',false)"),
+        None => String::new(),
+    };
     format!(
         "encode(h.catalog_id,'hex'),h.catalog_incarnation,encode(h.binding_key,'hex'),\
          h.identity_format,h.schema_version,p.format_profile,p.small_file_threshold_bytes,\
@@ -188,7 +202,7 @@ fn meta_columns(s: &str) -> String {
          p.schema_version,current_setting('server_version'),\
          substr(to_jsonb(p)->>'trace_salt',3),pg_backend_pid(),\
          (SELECT (extract(epoch FROM a.backend_start)*1000000)::bigint \
-            FROM pg_catalog.pg_stat_activity a WHERE a.pid=pg_backend_pid()) \
+            FROM pg_catalog.pg_stat_activity a WHERE a.pid=pg_backend_pid()){probe_col} \
          FROM {s}history_meta h, {s}store_policy p WHERE h.id=1 AND p.id=1"
     )
 }
@@ -209,6 +223,7 @@ pub(crate) fn check(
         .lock()
         .map_err(|_| BackendError::Unknown)
         .map(|state| matches!(state.client, super::session::driver::Driver::Diagnostic(_)))?;
+    let probe = (session.writable && !observational).then(super::session::attempt::nonce);
     let (row, acquisition) = match check {
         PostgresCheck::Full if observational => diagnostic::row(session)?,
         PostgresCheck::Full => {
@@ -216,7 +231,7 @@ pub(crate) fn check(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path TO {s}; \
                  {TABLE_NAMES}; {COLUMNS}; \
                  SELECT h.schema_source,h.schema_definition,{} ; COMMIT",
-                meta_columns("")
+                meta_columns_probed("", probe.as_deref())
             );
             let mut groups = session.simple(&sql, true)?;
             if groups.len() != 6 {
@@ -244,15 +259,15 @@ pub(crate) fn check(
             (row, acquisition)
         }
         PostgresCheck::Light => {
-            let groups = session.simple(&light_sql(s), false)?;
+            let groups = session.simple(&light_sql(s, probe.as_deref()), false)?;
             light_row(single(groups.into_iter().next().unwrap_or_default())?)?
         }
     };
-    checked(row, acquisition, binding)
+    checked(row, acquisition, binding, probe)
 }
 
 /// The Light check's one statement over schema `s`.
-fn light_sql(s: &str) -> String {
+fn light_sql(s: &str, probe: Option<&str>) -> String {
     let present = ACQUISITION_TABLES
         .iter()
         .map(|t| format!("(to_regclass('{s}.{t}') IS NOT NULL)::int"))
@@ -260,7 +275,7 @@ fn light_sql(s: &str) -> String {
         .join("+");
     format!(
         "SELECT octet_length(h.schema_source),{present},{}",
-        meta_columns(&format!("{s}."))
+        meta_columns_probed(&format!("{s}."), probe)
     )
 }
 
@@ -289,8 +304,8 @@ pub(crate) fn light_within(
     binding: &[u8],
     timeout: std::time::Duration,
 ) -> Option<Checked> {
-    let (row, acquisition) = light_row(client.first_row(&light_sql(schema), timeout)?).ok()?;
-    checked(row, acquisition, Some(binding)).ok()
+    let (row, acquisition) = light_row(client.first_row(&light_sql(schema, None), timeout)?).ok()?;
+    checked(row, acquisition, Some(binding), None).ok()
 }
 
 /// What the check columns of `row` hold, after the two check columns,
@@ -299,6 +314,7 @@ fn checked(
     row: SimpleQueryRow,
     acquisition: bool,
     binding: Option<&[u8]>,
+    probe: Option<String>,
 ) -> Result<Checked, PersistenceError> {
     let at = 2; // the meta columns follow the two check columns
     let recorded = unhex(text(&row, at + 2)?)?;
@@ -337,6 +353,7 @@ fn checked(
         // reply's resolution never terminates the backend
         // (`Session::end_lost_backend`), so no decode error can widen it.
         backend: (int(&row, at + 13)?, int(&row, at + 14).ok()),
+        probe,
     })
 }
 

@@ -16,9 +16,6 @@ use std::{
 const LOCK_SESSION: &str = "gc_lock_session";
 const UNLOCK_SESSION: &str = "gc_unlock_session";
 
-/// The refusal a transaction-pooled connection gets for a session lock.
-const POOLED: &str = "transaction-pooled PostgreSQL connection";
-
 /// One `Mode::Bare` statement's text, with the Store's schema named.
 fn bare(tx: &Statements<'_>, key: &str) -> Result<String, BackendError> {
     statements::bare(key)
@@ -66,37 +63,56 @@ pub(super) fn session_lock(
     let (ids, modes): (Vec<i64>, Vec<bool>) = held.iter().copied().unzip();
     let expected = expected(session)?;
     let epoch = Cell::new(0);
-    let rows = session.run_bare(|tx| -> Result<Vec<Granted>, BackendError> {
-        epoch.set(tx.epoch());
-        let sql = bare(tx, LOCK_SESSION)?;
-        let bytes = 9 * ids.len() as u64 + 8;
-        let found = (tx.typed(&sql, &[&ids, &modes, &expected], bytes))
-            .map_err(|_| BackendError::Unknown)?;
-        if found.is_empty() {
-            // No generation row: the statement tried no key.
-            return Err(BackendError::Integrity);
-        }
-        let mut rows: Vec<Option<Granted>> = (0..ids.len()).map(|_| None).collect();
-        for row in &found {
-            let read = || -> Result<(usize, Granted), postgres::Error> {
-                let ord: i64 = row.try_get(0)?;
-                let granted = Granted {
-                    granted: row.try_get(1)?,
-                    pid: row.try_get(2)?,
-                    generation: row.try_get(3)?,
+    let rows = session.run_turn(
+        Mode::Bare,
+        None,
+        |tx| -> Result<Vec<Granted>, BackendError> {
+            epoch.set(tx.epoch());
+            let expected_pid = session.backend_pid.load(Ordering::SeqCst);
+            let sql = bare(tx, LOCK_SESSION)?;
+            let bytes = 9 * ids.len() as u64 + 16;
+            let found = (tx.typed(&sql, &[&ids, &modes, &expected, &expected_pid], bytes))
+                .map_err(|_| BackendError::Unknown)?;
+            if found.is_empty() {
+                // No generation row: the statement tried no key.
+                return Err(BackendError::Integrity);
+            }
+            let mut rows: Vec<Option<Granted>> = (0..ids.len()).map(|_| None).collect();
+            for row in &found {
+                let read = || -> Result<(usize, Granted), postgres::Error> {
+                    let ord: i64 = row.try_get(0)?;
+                    let granted = Granted {
+                        granted: row.try_get(1)?,
+                        pid: row.try_get(2)?,
+                        generation: row.try_get(3)?,
+                    };
+                    Ok((usize::try_from(ord).unwrap_or(0), granted))
                 };
-                Ok((usize::try_from(ord).unwrap_or(0), granted))
-            };
-            let (ord, granted) = read().map_err(|_| BackendError::Unknown)?;
-            let slot = (ord.checked_sub(1))
-                .and_then(|index| rows.get_mut(index))
+                let (ord, granted) = read().map_err(|_| BackendError::Unknown)?;
+                let slot = (ord.checked_sub(1))
+                    .and_then(|index| rows.get_mut(index))
+                    .ok_or(BackendError::Unknown)?;
+                *slot = Some(granted);
+            }
+            let rows = rows
+                .into_iter()
+                .collect::<Option<Vec<Granted>>>()
                 .ok_or(BackendError::Unknown)?;
-            *slot = Some(granted);
-        }
-        rows.into_iter()
-            .collect::<Option<Vec<Granted>>>()
-            .ok_or(BackendError::Unknown)
-    })?;
+            // Spec §5.2 item 34 (#776 C1, #813): a session advisory lock only
+            // means presence if the same backend keeps it. The SQL guards on
+            // `expected_pid` so no key was acquired on a foreign backend; any
+            // mismatch quarantines the session and refuses `Unsupported`.
+            if rows.iter().any(|row| !session.note_backend(row.pid)) {
+                return Err(BackendError::TransactionPooled);
+            }
+            Ok(rows)
+        },
+        |state, result| {
+            if matches!(result, Err(BackendError::TransactionPooled)) {
+                state.quarantine();
+            }
+        },
+    )?;
     let granted: Vec<SessionKey> = (held.iter().zip(&rows))
         .filter(|(_, row)| row.granted == Some(true))
         .map(|(key, _)| *key)
@@ -110,17 +126,6 @@ pub(super) fn session_lock(
         // is given back.
         let _ = session_unlock(session, &granted, Some(epoch.get()));
         return Err(HistoryError::StaleStore);
-    }
-    // Spec §5.2 item 34: a session advisory lock only means presence if the
-    // same backend keeps it. The lock statement returns the backend that
-    // took it; a transaction-pooling proxy hands the next statement to a
-    // different one, so mounts and compaction are `Unsupported` there and
-    // every caller refuses (#776 C1). The unlock is best effort: behind such
-    // a proxy it may reach another backend, which then keeps the key until
-    // the proxy recycles it.
-    if rows.iter().any(|row| !session.note_backend(row.pid)) {
-        let _ = session_unlock(session, &granted, Some(epoch.get()));
-        return Err(HistoryError::Unsupported(POOLED));
     }
     if let Some(index) = rows.iter().position(|row| row.granted != Some(true)) {
         let _ = session_unlock(session, &granted, Some(epoch.get()));
@@ -207,26 +212,28 @@ pub(super) fn session_unlock(
     }
     let sent = Cell::new(false);
     let gone = Cell::new(false);
-    let pids = session.run_turn(
+    let unlocked = session.run_turn(
         Mode::Bare,
         pin,
         |tx| {
             sent.set(true);
-            unlock_rows(tx, keys)
+            unlock_rows(session, tx, keys)
         },
         // Only the pin's own refusal counts as unlocked: the connection the
         // keys were taken on has closed, and the server gave them back with
         // it. Any other refusal before the body (a closed session, same
         // thread re-entry, a poisoned lock) is answered as it is.
-        |state, _| {
-            gone.set(!sent.get() && pin.is_some_and(|pin| state.quarantined || state.closed != pin))
+        |state, result| {
+            if matches!(result, Err(BackendError::TransactionPooled)) {
+                state.quarantine();
+            }
+            gone.set(!sent.get() && pin.is_some_and(|pin| state.quarantined || state.closed != pin));
         },
     );
-    let pids = match pids {
-        Err(_) if gone.get() => return Ok(()),
-        pids => pids?,
-    };
-    pooled_unlock(session, &pids)
+    match unlocked {
+        Err(_) if gone.get() => Ok(()),
+        other => Ok(other?),
+    }
 }
 
 /// Takes `op` from the ops this session holds and gives back its keys, in
@@ -235,37 +242,48 @@ pub(super) fn session_unlock(
 /// on a quarantined session takes the op too: its keys went with the
 /// connection and must not be taken again.
 pub(super) fn session_unlock_op(session: &Arc<Session>, op: &[u8; 16]) -> HistoryResult<()> {
-    let pids = session.run_turn(
+    session.run_turn(
         Mode::Bare,
         None,
         |tx| match session.take_op(op) {
-            Some(keys) if !keys.is_empty() => unlock_rows(tx, &keys),
-            _ => Ok(Vec::new()),
+            Some(keys) if !keys.is_empty() => unlock_rows(session, tx, &keys),
+            _ => Ok(()),
         },
         |state, result| {
+            if matches!(result, Err(BackendError::TransactionPooled)) {
+                state.quarantine();
+            }
             if result.is_err() && state.quarantined {
                 let _ = session.take_op(op);
             }
         },
     )?;
-    pooled_unlock(session, &pids)
+    Ok(())
 }
 
-/// The unlock statement for `keys` on this turn: the backend of each key.
-fn unlock_rows(tx: &Statements<'_>, keys: &[SessionKey]) -> Result<Vec<i64>, BackendError> {
+/// The unlock statement for `keys` on this turn: verifies every key was
+/// released on this session's own backend (`released = true` and matching pid),
+/// else returns [`BackendError::TransactionPooled`] (#813).
+fn unlock_rows(
+    session: &Session,
+    tx: &Statements<'_>,
+    keys: &[SessionKey],
+) -> Result<(), BackendError> {
     let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
+    let expected_pid = session.backend_pid.load(Ordering::SeqCst);
     let sql = bare(tx, UNLOCK_SESSION)?;
-    let bytes = 9 * ids.len() as u64;
-    let found = (tx.typed(&sql, &[&ids, &modes], bytes)).map_err(|_| BackendError::Unknown)?;
-    (found.iter())
-        .map(|row| row.try_get(1).map_err(|_| BackendError::Integrity))
-        .collect()
-}
-
-/// `Unsupported` when an unlock ran on a backend other than the session's.
-fn pooled_unlock(session: &Session, pids: &[i64]) -> HistoryResult<()> {
-    if pids.iter().any(|pid| !session.note_backend(*pid)) {
-        return Err(HistoryError::Unsupported(POOLED));
+    let bytes = 9 * ids.len() as u64 + 8;
+    let found = (tx.typed(&sql, &[&ids, &modes, &expected_pid], bytes))
+        .map_err(|_| BackendError::Unknown)?;
+    if found.len() != keys.len() {
+        return Err(BackendError::Unknown);
+    }
+    for row in &found {
+        let released: bool = row.try_get(0).map_err(|_| BackendError::Integrity)?;
+        let pid: i64 = row.try_get(1).map_err(|_| BackendError::Integrity)?;
+        if !released || !session.note_backend(pid) {
+            return Err(BackendError::TransactionPooled);
+        }
     }
     Ok(())
 }

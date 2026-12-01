@@ -9,7 +9,9 @@
 //! tokio-postgres 0.7, [`layerfs_persistence::PostgresConfig`], the reading
 //! every Store session dials with.
 use layerfs_home::reply::outcome::refused;
-use layerfs_persistence::{PostgresConfig as Config, PostgresHost as Host};
+use layerfs_persistence::{
+    PostgresConfig as Config, PostgresHost as Host, PostgresLoadBalanceHosts as LoadBalanceHosts,
+};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::net::IpAddr;
 
@@ -303,6 +305,28 @@ pub fn refuse_login(url: &str) -> Result<()> {
         false => message,
     };
     Err(refused("InvalidInput", message))
+}
+
+/// Refuses a URL that names more than one server (`host`, `hostaddr` or `port`
+/// list) or enables `load_balance_hosts`: a writer session and its lane
+/// connection dial independently, so a client-side host list can put them on
+/// different servers (#812). Put HA failover behind one address (a VIP or a
+/// session-mode proxy) with a single writable primary.
+pub fn refuse_multihost(url: &str) -> Result<()> {
+    let Some(read) = reading(url) else {
+        return Ok(());
+    };
+    let multi = read.get_hosts().len() > 1
+        || read.get_hostaddrs().len() > 1
+        || read.get_ports().len() > 1
+        || read.get_load_balance_hosts() != LoadBalanceHosts::Disable;
+    if multi {
+        return Err(refused(
+            "InvalidInput",
+            "a PostgreSQL Store URL cannot list more than one host, hostaddr or port, or set load_balance_hosts: give a single server address (put HA failover behind one VIP or session-mode proxy)",
+        ));
+    }
+    Ok(())
 }
 
 /// `url` as a row, a refusal or an answer shows it: exactly as written, or

@@ -326,6 +326,9 @@ impl Session {
             return Err(BackendError::Stale);
         }
         state.backend = Some((pid, int(2)));
+        if self.writable {
+            self.backend_pid.store(pid, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -343,6 +346,7 @@ impl Session {
         let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
         let expected = i64::try_from(self.incarnation.load(Ordering::SeqCst))
             .map_err(|_| BackendError::Integrity)?;
+        let expected_pid = self.backend_pid.load(Ordering::SeqCst);
         let schema = self.settings.schema.as_str();
         let sql = statements::bare("gc_lock_session")
             .ok_or(BackendError::Integrity)?
@@ -353,7 +357,11 @@ impl Session {
             Some(Cell::new(false)),
             None,
             |tx| -> Result<Vec<postgres::Row>, BackendError> {
-                tx.typed(&sql, &[&ids, &modes, &expected], 9 * ids.len() as u64 + 8)
+                tx.typed(
+                    &sql,
+                    &[&ids, &modes, &expected, &expected_pid],
+                    9 * ids.len() as u64 + 16,
+                )
             },
         )?;
         if rows.len() != keys.len() {
@@ -368,7 +376,7 @@ impl Session {
                 return Err(BackendError::Stale);
             }
             if !self.note_backend(pid) {
-                return Err(BackendError::Integrity);
+                return Err(BackendError::TransactionPooled);
             }
             if granted != Some(true) {
                 // Closing the new connection gives back what it was granted.

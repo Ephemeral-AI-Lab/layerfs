@@ -36,9 +36,14 @@ pub enum BackendError {
     PostgresSchema3,
     /// Stored SQLite layout is not implemented; this is not a corruption verdict.
     UnsupportedSchemaVersion(i64),
+    /// A transaction- or statement-pooling PostgreSQL proxy cannot hold
+    /// session-scoped state or advisory locks (#776 C1, #813).
+    TransactionPooled,
     /// The outcome is not proven: the failure may have committed.
     Unknown,
 }
+/// The refusal a transaction-pooled PostgreSQL connection gets (#776 C1, #813).
+pub(crate) const TRANSACTION_POOLED: &str = "transaction-pooled PostgreSQL connection";
 /// The refusal a schema version 1 SQLite Store gets at open.
 pub(crate) const SCHEMA_VERSION_1: &str =
     "schema version 1 Store (one row per inode value and binding hint, before #91): \
@@ -93,6 +98,9 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::UnsupportedSchemaVersion(version) => Self::Refused {
                 status: format!("unsupported SQLite Store schema version {version}; supported versions are 56/57/58 and 62/63/64; no migration performed"),
             },
+            BackendError::TransactionPooled => Self::Refused {
+                status: format!("unsupported: {TRANSACTION_POOLED}"),
+            },
             // §10: the definite out-of-space refusal, named explicitly so a
             // new variant cannot silently inherit a capacity verdict.
             BackendError::Capacity => Self::Refused {
@@ -124,6 +132,7 @@ impl From<BackendError> for layerfs_history::HistoryError {
             BackendError::UnsupportedSchemaVersion(_) => {
                 Self::Unsupported("SQLite Store schema version")
             }
+            BackendError::TransactionPooled => Self::Unsupported(TRANSACTION_POOLED),
             BackendError::Unknown => Self::UnknownOutcome,
         }
     }

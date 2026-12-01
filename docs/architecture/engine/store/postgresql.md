@@ -112,7 +112,17 @@ diagnostic driver gives its connect and login the same limit under a longer
 deadline. `Connector::new` pairs a single `localhost` host (with no
 `hostaddr`) with `127.0.0.1` and `::1` via `hostaddr` while keeping
 `localhost` for TLS verification, so roots without `/etc/hosts` reach
-either IPv4 or IPv6 loopback without DNS. The
+either IPv4 or IPv6 loopback without DNS. Before that expansion, writable
+sessions (`Connector::new(..., true)`) and `store.connect`
+([`address.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/address.rs)
+`refuse_multihost`) refuse any URL that lists more than one `host`,
+`hostaddr` or `port`, or enables `load_balance_hosts` (`Malformed` in
+persistence, `InvalidInput` at `store.connect`, #812): a writer and its
+lane connection dial independently, so a client-side host list could put
+them on different servers during split brain. A single host name resolving
+to multiple DNS addresses is not covered at URL parse time; HA deployments
+must put failover behind one address (a VIP or a proxy in session mode)
+with a single writable primary. The
 session keeps the frozen policy and server version the open check read, so
 `PackPersistence::policy` costs no round trip afterwards.
 `compaction_missing(session)` checks what a compaction needs Store-wide on
@@ -278,10 +288,25 @@ refused or pooled lock gives back exactly the keys it was granted, and a
 lock statement that fails, or whose reply cannot be read, quarantines the
 session, whose closed connection gives back every key. An unlock attempts
 every key it is given in its one statement; one that fails is handled the
-same way ([GC admission](#gc-admission)). A key granted on a
-backend other than the session's own is a transaction-pooling proxy:
-the call is `Unsupported("transaction-pooled PostgreSQL connection")`, and
-mount, merge, Init and the removals refuse it rather than run unadmitted.
+same way ([GC admission](#gc-admission)). Transaction-pooling proxies
+(such as PgBouncer in `transaction` or `statement` mode) are unsupported
+for writers while session pooling works (#776 C1, #813): at writable open
+(`PostgresHandles::validated`) and before schema DDL in
+`PostgresHandles::create` (`probe_before_create`), the primary connection
+writes a random token to the session-scoped setting `layerfs.session_probe`,
+seeds `backend_pid` from the opened backend, and opens a short-lived probe
+connection while the primary connection is idle; if the probe sees the same
+`pg_backend_pid()` or the probe token, the call is refused outright as
+`Unsupported("transaction-pooled PostgreSQL connection")` before writing
+anything. In addition,
+every session lock and unlock statement (`mount/lock.sql`,
+`gc/lock_session.sql`, `mount/unlock.sql`, `gc/unlock_session.sql`) guards
+on the session's expected backend pid so a foreign backend never acquires
+or releases another service's keys; any backend mismatch, unlock returning
+`released = false`, or missing `layerfs.released` token after a successful
+owner release `DELETE` quarantines the session and answers
+`Unsupported("transaction-pooled PostgreSQL connection")`. Mount, merge,
+Init and the removals refuse it rather than run unadmitted.
 Only a catalog with no GC admission at all (`HistoryError::no_admission`)
 lets them proceed. A refused shared key reports its exclusive holder (a
 compaction or removal row, or else the key's backend as `BusyOp`), never
@@ -697,11 +722,17 @@ suites run the rollback statement on every definite failure.
 
 | `SynchronousCommit` | Write acknowledged after |
 | --- | --- |
-| `Off` (default) | the server accepts it, before the WAL flush |
-| `Local` | the local WAL flush |
+| `Off` | the server accepts it, before the WAL flush |
+| `Local` (default since 2026-11-17, `PostgresSelection::new`) | the local WAL flush |
 | `RemoteWrite` | standbys receive the WAL |
 | `On` | local and synchronous-standby flush |
 | `RemoteApply` | synchronous standbys apply the WAL |
+
+HA deployments that require zero acknowledged-Commit loss across primary
+failover must set `synchronous_commit` to `On` or `RemoteApply` and
+configure PostgreSQL `synchronous_standby_names` (for example `ANY 1 (s1, s2)`
+with at least two synchronous standbys; with no synchronous standby answering,
+Commits wait without bound while holding the lane).
 
 Chosen per Store in `PostgresSelection` and applied with `SET LOCAL` to every
 `Write`, `Stage` and `Publish` transaction
@@ -1746,10 +1777,32 @@ batch locally (`PreparedTail::acknowledged`) keeps its custody as a failed
 install after a known publication does (phase `Install`): the next Commit's
 resolution installs it.
 
-Not done: the fused transaction and a held lane assume one server, as the
-lane barrier does. A writer whose route reaches another server than another
-writer's lane connection is the multi-host case #768 records; the fused
-transaction does not use the lane connection, so it adds no new pairing.
+The fused transaction and a held lane assume one writable server, as the
+lane barrier does. Writable sessions and `store.connect` refuse multi-host
+URLs and `load_balance_hosts` (#812); HA deployments put failover behind
+one address (a VIP or a session-mode proxy) with a single writable primary.
+
+## Distributed verification
+
+\#811 verified the metadata protocol (lane, optimistic heads, exactly-once
+Commit attempts, generation fence, lane liveness, GC admission, ids and
+writer reopen) for many daemons on many hosts sharing one Store. The V1
+TLA+ model (`formal/metadata-protocol/`), V2 multi-host chaos harness
+(`tools/chaos811.py`, `chaos811.rs`) and V3 gap experiments
+(`tools/gap811_v3.py`, `gap811_v3.rs`) live on branch `claude/811-verify`;
+everything here is verification evidence and not a CI gate.
+
+### Summary of findings and resolutions
+
+| Area | Verification result | Resolution on `layerfs_v2_0_0` |
+| --- | --- | --- |
+| V1: TLA+ model (TLC 2.19, up to 1.9 M states) | Base protocol passes all safety and liveness properties; mutations break their corresponding invariants. Found 4 custody/orphan races in initial writer-reopen (`1a7338ffa2`) | All 4 writer-reopen findings fixed and merged in PR #817 (`Session::ready_pinned`, custody updates inside `decided_turn`, `release_orphans` gated on `state.lost.is_empty()`), verified clean turn-by-turn in `AdmissionImpl.tla` |
+| V2: Multi-host chaos (3 containers vs `postgres:17`) | 20 seeded runs (seeds 2 and 4–22, 47.7–67.3 s each) pass all 7 invariant checks; 569 uncertain Commits resolved to 567 absent + 2 installed | Found #814 (refused GC registration rolls back dead-row adoption; open design decision). V2 ran before #817 merged |
+| V3: Failover (`synchronous_commit = local`) | Measured acknowledged Commit loss after promoting an async standby; `on` / `remote_apply` with a synchronous standby prevents loss | Default in `SynchronousCommit` table corrected from `Off` to `Local` and HA synchronous-standby configuration documented above |
+| V3: Multi-host URLs | Safe with `target_session_attrs=read-write` and one writable server; broken with two writable servers (split brain + aligned xids let a forced Commit publish on A while its lane lock sat on B) | Fixed (#812): `Connector::new(..., true)` and `store.connect` (`address::refuse_multihost`) refuse multi-host / multi-`hostaddr` / multi-`port` URLs and `load_balance_hosts` |
+| V3: Transaction poolers (PgBouncer 1.26.1) | Reused single backend bypassed heuristic (`tx-plain`); cross-backend unlock released another service's live mount keys (`tx-steal`) while leaking its own (`tx-pin-after-mount`); `gc_intent` rows still prevented unsafe compaction/removal; session mode passed | Fixed (#813): writable open runs a two-connection session-affinity probe (`layerfs.session_probe` + `pg_backend_pid()`) and seeds `backend_pid`; lock/unlock SQL guards on expected pid so foreign backends never release another service's keys; `release.rs`/`advisory.rs`/`reopen.rs` verify `released = true` and pid, quarantining with `Unsupported("transaction-pooled PostgreSQL connection")` |
+| V3: Lane contention | 8 writers for 60 s: 11,336 Commits, 0 `Busy`, p50/p99 40.7/83.4 ms, lock waits p99 44.6 ms; 16 writers with 50 ms `lock_timeout`: `Busy` only after timeout, no starvation or deadlock | Holds as designed |
+| V3: Lost unmount reply | Dropped reply ends writer backend, leaves 0 advisory keys; kept row blocks compaction/removal until operator release | Holds as documented, no worse |
 
 ## Delta chains
 
