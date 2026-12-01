@@ -1,6 +1,6 @@
 ---
 name: layerfs-js-sdk
-description: Use when building, editing, testing or inspecting a project through LayerFS 2.0 with the `@layerfs/node` package (`import layerfs from "@layerfs/node"`), its Python twin or the `layerfs` command. Activates on LayerFS projects (`<store>/<project>`), Branches, Commits, Workspaces or Sandboxes; `layerfs.file.*`, `layerfs.branch.*`, `layerfs.commit.*`, `layerfs.sandbox.*`, `layerfs.workspace.*` or `layerfs.project.*` calls such as `layerfs.file.edit`, `layerfs.commit.diff`, `layerfs.sandbox.create`, `layerfs.workspace.mount`, `layerfs.workspace.exec`, `layerfs.workspace.status`, `layerfs.workspace.commit` or `layerfs.branch.publish`; `layerfs file read …`-style commands; running npm install, build or tests inside a mounted Workspace; or resolving LayerFS `Conflict`, `Dirty`, `InUse`, `Busy` or `InvalidInput` refusals (`LayerFSError`).
+description: Use when building, editing, testing or inspecting a project through LayerFS 2.0 with the `@layerfs/node` package (`import layerfs from "@layerfs/node"`) or the `layerfs` command. Activates on LayerFS projects (`<store>/<project>`), Branches, Commits, Workspaces or Sandboxes; `layerfs.file.*`, `layerfs.branch.*`, `layerfs.commit.*`, `layerfs.sandbox.*`, `layerfs.workspace.*` or `layerfs.project.*` calls such as `layerfs.file.edit`, `layerfs.commit.diff`, `layerfs.sandbox.create`, `layerfs.workspace.mount`, `layerfs.workspace.exec`, `layerfs.workspace.status`, `layerfs.workspace.commit` or `layerfs.branch.publish`; `layerfs file read …`-style commands; running npm install, build or tests inside a mounted Workspace; or resolving LayerFS `Conflict`, `Dirty`, `InUse`, `Busy` or `InvalidInput` refusals (`LayerFSError`).
 ---
 
 # LayerFS: working on a project
@@ -19,8 +19,8 @@ description: Use when building, editing, testing or inspecting a project through
 > objects; the Node snippets themselves were not run in that pass.
 
 Your project lives in LayerFS, not on your local disk. You read and change it
-through LayerFS calls: from a Node script, from Python, or one call at a time with
-the `layerfs` command. All three make the same call into the same library, so
+through LayerFS calls: from a Node script, or one call at a time with
+the `layerfs` command. Both make the same call into the same library, so
 arguments, answers and refusals are the same.
 
 ## Inside an integration: start here
@@ -144,25 +144,20 @@ import layerfs, { LayerFSError } from "@layerfs/node";
 const { text } = await layerfs.file.read("shop/api", "agent", "/README.md");
 ```
 
-```python
-import layerfs
-text = layerfs.file.read("shop/api", "agent", "/README.md")["text"]
-```
-
 ```bash
 layerfs file read shop/api agent /README.md --text
 ```
 
-| Shell | Node | Python |
-| --- | --- | --- |
-| `layerfs <family> <call> <a> <b> [<c>] --opt <v> --flag` | `family.call(a, b, c?, { opt: v, flag: true })` | `family.call(a, b, c=None, opt=v, flag=True)` |
-| `-m <text>` | `{ message }` | `message=` |
-| `--old-string S` | `{ old_string: "S" }` | `old_string="S"` |
-| `--detail` (long form) | `{ detail: true }` | `detail=True` |
-| `--with live,stats` | `{ with: ["live", "stats"] }` | `with_=["live", "stats"]` |
-| `--progress` | `{ on_progress: (e) => … }` | `on_progress=fn` |
-| one line of JSON on stdout (`--text`: readable) | a plain object | a dict |
-| a refusal: JSON on stderr, exit 125 | throws `LayerFSError` | raises `layerfs.LayerFSError` |
+| Shell | Node |
+| --- | --- |
+| `layerfs <family> <call> <a> <b> [<c>] --opt <v> --flag` | `family.call(a, b, c?, { opt: v, flag: true })` |
+| `-m <text>` | `{ message }` |
+| `--old-string S` | `{ old_string: "S" }` |
+| `--detail` (long form) | `{ detail: true }` |
+| `--with live,stats` | `{ with: ["live", "stats"] }` |
+| `--progress` | `{ on_progress: (e) => … }` |
+| one line of JSON on stdout (`--text`: readable) | a plain object |
+| a refusal: JSON on stderr, exit 125 | throws `LayerFSError` |
 
 - **Positionals go from the outside in:** project, Branch, path, other
   inputs. Everything optional is an option, except a few optional trailing
@@ -173,12 +168,11 @@ layerfs file read shop/api agent /README.md --text
   `layerfs.client({ root, scope })` returns the same ten families bound to
   another LayerFS root or a folder scope. `layerfs.close()` releases the Stores this
   process holds open; call it before a script exits.
-- **Node calls return promises.** Python calls are synchronous.
-- **Answers are snake_case** in every front end. Bytes are `Buffer` in Node,
-  `bytes` in Python.
+- **Node calls return promises.**
+- **Answers are snake_case** in every front end. Bytes are `Buffer` in Node.
 - An unknown option or a wrong argument count is a usage error: exit 2 in the
   shell (seen: `layerfs: file.read takes 3 positional arguments, not 1`),
-  `InvalidInput` in Node and Python, before any effect.
+  `InvalidInput` in Node, before any effect.
 - `layerfs help`, `layerfs help <family>`, `layerfs help <family> <call>` and
   `layerfs help --json` print the table. `layerfs.table` holds it in code.
 

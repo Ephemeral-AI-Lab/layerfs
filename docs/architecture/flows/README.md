@@ -13,7 +13,7 @@ A flow follows one operation across layers, in the order it happens; each step l
 
 | Flow | What it follows |
 | --- | --- |
-| [A call, end to end](call.md) | From a JS, Python or CLI call to its result: the call table, control, and the process the call runs in. |
+| [A call, end to end](call.md) | From a JS or CLI call to its result: the call table, control, and the process the call runs in. |
 | [Project Init](init.md) | `project.init`: reading a native directory and publishing the project's first Commit. |
 | [A Workspace session](workspace.md) | `sandbox.create`, `workspace.mount`, ordinary file access, `exec` and `unmount`. |
 | [A Commit](commit.md) | `workspace.commit`: capture, construction, publish, and install of the new base. |

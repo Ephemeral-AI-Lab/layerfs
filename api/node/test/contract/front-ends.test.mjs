@@ -1,13 +1,11 @@
 // One case list (contract/cases.mjs) through every front end against its own fresh Disposable
 // home, then compared step by step after the ids, times and home paths are normalized (#32):
-// Node (the package), Python (the package, sync, and `layerfs.aio`) and the command. Each case
+// Node (the package) and the command. Each case
 // has a real success or a real refusal; refusals are compared by `code`, the key set
 // {code, message, detail} and, unless the wording is the front end's own, `message` and `detail`.
 //
-// Needs the built addon, and for the other front ends:
-//   Python   LAYERFS_PYTHON (default python3) able to import layerfs (maturin develop in api/python)
-//   command  target/debug/layerfs (or under CARGO_TARGET_DIR, or LAYERFS_CLI)
-// A front end that is absent is skipped with its reason, never counted as agreeing.
+// Needs the built addon, and for the command target/debug/layerfs (or under CARGO_TARGET_DIR,
+// or LAYERFS_CLI). An absent command is skipped with its reason, never counted as agreeing.
 // Point TMPDIR at a filesystem with SQLite locks (ext4, xfs, btrfs).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -22,18 +20,13 @@ import { steps, P } from "./cases.mjs";
 import { refusalOf } from "./refusal.mjs";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
-const driver = fileURLToPath(new URL("./driver.py", import.meta.url));
 const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
 const command = process.env.LAYERFS_CLI || join(target, "debug", "layerfs");
-const python = process.env.LAYERFS_PYTHON || "python3";
 const specs = new Map(table.map((spec) => [`${spec.family}.${spec.call}`, spec]));
 
-const probe = spawnSync(python, ["-B", "-c", `import sys; sys.path.insert(0, ${JSON.stringify(join(root, "api/python/src"))}); import layerfs`], { encoding: "utf8" });
 const missing = {
-  python: probe.status === 0 ? null : `${python} cannot import layerfs (set LAYERFS_PYTHON to an interpreter that can: maturin develop in api/python)`,
   cli: existsSync(command) ? null : `the layerfs command is not built: ${command} (cargo build -p layerfs-cli)`,
 };
-missing.aio = missing.python;
 
 const temp = (tag) => {
   const dir = mkdtempSync(join(tmpdir(), `layerfs-contract-${tag}-`));
@@ -42,27 +35,6 @@ const temp = (tag) => {
 };
 const resolveArgs = (step, ctx) => (typeof step.args === "function" ? step.args(ctx) : step.args);
 const hasOptions = (step) => Object.keys(step.opts).length > 0;
-
-/** JSON for the Python driver: bytes as `{"$bytes"}`, a bigint as its own digits. */
-function toDriver(request) {
-  return JSON.stringify(request, function replace(key, item) {
-    const original = this[key];
-    if (typeof original === "bigint") return JSON.rawJSON(original.toString());
-    if (Buffer.isBuffer(original)) return { $bytes: original.toString("base64") };
-    return item;
-  });
-}
-
-/** The driver's JSON: a whole number beyond a safe integer is a bigint, `{"$bytes"}` a Buffer. */
-function fromDriver(text) {
-  return JSON.parse(text, (_key, item, context) => {
-    if (typeof item === "number" && !Number.isSafeInteger(item) && /^-?\d+$/.test(context.source)) return BigInt(context.source);
-    if (item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === 1 && typeof item.$bytes === "string") {
-      return Buffer.from(item.$bytes, "base64");
-    }
-    return item;
-  });
-}
 
 async function runNode(ctx) {
   const lfs = client({ root: ctx.home });
@@ -80,14 +52,6 @@ async function runNode(ctx) {
   }
   close();
   return out;
-}
-
-function runPython(ctx, aio) {
-  const request = { root: ctx.home, aio, steps: steps.map((step) => ({ call: step.call, args: resolveArgs(step, ctx), opts: { ...step.opts, ...step.pythonOpts } })) };
-  const run = spawnSync(python, ["-B", driver], { input: toDriver(request), encoding: "utf8", timeout: 100_000, maxBuffer: 1 << 28 });
-  assert.equal(run.error, undefined, String(run.error));
-  assert.equal(run.status, 0, `the Python driver failed (aio=${aio}): ${run.stderr}`);
-  return fromDriver(run.stdout);
 }
 
 /** The command line of `step`: positionals (a gap cannot be said), then `--name=value`; content and JSON on stdin. */
@@ -173,7 +137,7 @@ const outcome = (result, ctx) => {
 const shown = (value) => JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? `${v}n` : v)).slice(0, 700);
 
 // --- running every available front end once
-const fronts = ["node", "python", "aio", "cli"];
+const fronts = ["node", "cli"];
 const homes = {};
 const results = {};
 const available = fronts.filter((front) => !missing[front] || front === "node");
@@ -181,7 +145,7 @@ for (const front of available) {
   const ctx = { front, home: temp(front), folder: temp(`${front}-folder`) };
   writeFileSync(join(ctx.folder, "README.md"), "hello\nsecond\n");
   homes[front] = ctx;
-  results[front] = front === "node" ? await runNode(ctx) : front === "cli" ? runCli(ctx) : runPython(ctx, front === "aio");
+  results[front] = front === "node" ? await runNode(ctx) : runCli(ctx);
 }
 
 const index = new Map(steps.map((step, i) => [step.id, i]));

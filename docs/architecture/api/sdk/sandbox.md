@@ -57,7 +57,6 @@ Start a named Sandbox on a machine; mounts start each project's Store daemon in 
 ```text
 CLI     layerfs sandbox create <name> [--machine M] [--image I] [--workspaces K] [--progress]
 Node    await layerfs.sandbox.create(name, { machine, image, workspaces, on_progress })
-Python  layerfs.sandbox.create(name, *, machine=None, image=None, workspaces=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -147,7 +146,6 @@ Every Sandbox in the home, or one project's or one machine's. Records layout 4: 
 ```text
 CLI     layerfs sandbox list [--project P] [--machine M] [--limit 100] [--cursor C]
 Node    await layerfs.sandbox.list({ project, machine, limit, cursor })
-Python  layerfs.sandbox.list(*, project=None, machine=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -186,7 +184,6 @@ One Sandbox: its state and its Workspaces.
 ```text
 CLI     layerfs sandbox get <sandbox> [--with stats]
 Node    await layerfs.sandbox.get(sandbox, { with })
-Python  layerfs.sandbox.get(sandbox, *, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -273,7 +270,6 @@ Stop a Sandbox and remove it.
 ```text
 CLI     layerfs sandbox remove <sandbox> [--force] [--progress]
 Node    await layerfs.sandbox.remove(sandbox, { force, on_progress })
-Python  layerfs.sandbox.remove(sandbox, *, force=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -361,7 +357,6 @@ A Sandbox's files: its roots, one page of a folder, or one byte window of a file
 ```text
 CLI     layerfs sandbox files <sandbox> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]
 Node    await layerfs.sandbox.files(sandbox, path?, { depth, limit, cursor, byte_offset, byte_length })
-Python  layerfs.sandbox.files(sandbox, path=None, *, depth=None, limit=None, cursor=None, byte_offset=None, byte_length=None)
 ```
 
 | Argument | Kind | Rule |
@@ -466,7 +461,6 @@ A Sandbox's daemon log: its last lines, or the lines before a cursor.
 ```text
 CLI     layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]
 Node    await layerfs.sandbox.log(sandbox, { store, limit, cursor })
-Python  layerfs.sandbox.log(sandbox, *, store=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -522,7 +516,6 @@ Check one Sandbox: its record, runtime and daemon, then each of its Workspaces.
 ```text
 CLI     layerfs sandbox doctor <sandbox> [--progress]
 Node    await layerfs.sandbox.doctor(sandbox, { on_progress })
-Python  layerfs.sandbox.doctor(sandbox, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |

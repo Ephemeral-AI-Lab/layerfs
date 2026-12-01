@@ -2,12 +2,12 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The `layerfs` command, the Node and Python bindings and the MCP server: each turns its own input into one call of the table, makes it once, and shows the answer, refusal and events in its own form.
+The `layerfs` command, the Node binding and the MCP server: each turns its own input into one call of the table, makes it once, and shows the answer, refusal and events in its own form.
 
 | | |
 | --- | --- |
 | Layer | [API](../README.md) |
-| Crates | `layerfs-cli`, `layerfs-node`, `layerfs-python`; packages `@layerfs/cli`, `@layerfs/node`, `layerfs` (Python), `@layerfs/mcp` |
+| Crates | `layerfs-cli`, `layerfs-node`; packages `@layerfs/cli`, `@layerfs/node`, `@layerfs/mcp` |
 | Source | [`api/crates/layerfs-cli/src`](../../../../api/crates/layerfs-cli/src), [`api/cli`](../../../../api/cli), [`api/scripts`](../../../../api/scripts); bindings and MCP on their pages |
 | Uses | [Calls](../calls/README.md) |
 | Used by | shells, programs, MCP clients |
@@ -16,18 +16,18 @@ The `layerfs` command, the Node and Python bindings and the MCP server: each tur
 ## Picture
 
 ```text
-  shell words           JS function call         Python function call
-       |                      |                         |
-  layerfs-cli          api/node index.js         api/python _client.py
-  parse.rs, run.rs     bind(): split args        _bind(): split args
-       |               layerfs-node (napi)       layerfs-python (pyo3)
-       | SdkValue             | JSON text               | JSON text
-       v                      v                         v
-  call_scoped          call_json                 call_json   (layerfs-api)
-       |                      |                         |
-  stdout JSON / exit   value | LayerFSError      value | LayerFSError
-  --progress --stream  on_progress, stdout,      on_progress, stdout,
-  --detail --with      stderr functions          stderr functions
+  shell words           JS function call
+       |                      |
+  layerfs-cli          api/node index.js
+  parse.rs, run.rs     bind(): split args
+       |               layerfs-node (napi)
+       | SdkValue             | JSON text
+       v                      v
+  call_scoped          call_json             (layerfs-api)
+       |                      |
+  stdout JSON / exit   value | LayerFSError
+  --progress --stream  on_progress, stdout,
+  --detail --with      stderr functions
 
   MCP server (api/mcp) ---> Node binding, one tool per call
 ```
@@ -44,10 +44,9 @@ call's events.
 | --- | --- | --- | --- | --- |
 | `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_scoped` | one JSON line on stdout; a refusal as JSON on stderr, exit 125 | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
 | Node | positionals, then an options object | `call_json` | a resolved value, or a thrown `LayerFSError` | [bindings](bindings.md#layerfs-node) |
-| Python | positionals; optional positionals and options as keywords; `layerfs.aio` as coroutines | `call_json` | a value, or a raised `LayerFSError` | [bindings](bindings.md#layerfs-python) |
 | MCP | one tool per call in a launch profile | the Node binding | a JSON text block, or `isError` | [MCP](mcp.md) |
 
-Entries outside the table: `close` in Node and Python
+Entries outside the table: `close` in Node
 (`layerfs_api::close()`: close this process's idle Stores and drop their
 leases, then end its idle Sandbox daemon sessions inside 250 ms; the CLI
 calls it after every call); in the CLI only, `worker`, `help` and
@@ -129,7 +128,7 @@ nine `quiet` calls write none.
 
 | Rule | Enforced by |
 | --- | --- |
-| Front ends add no behaviour beyond argument and output shape: each function is built from the table and calls the library once | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`index.js`](../../../../api/node/src/index.js) `bind`, [`_client.py`](../../../../api/python/src/layerfs/_client.py) `_bind`; the [coverage matrix](../calls/coverage.md) |
+| Front ends add no behaviour beyond argument and output shape: each function is built from the table and calls the library once | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`index.js`](../../../../api/node/src/index.js) `bind`; the [coverage matrix](../calls/coverage.md) |
 | No call, argument or result name is written in a front end | [api guide](../../../../api/AGENTS.md); generated types and stubs |
 | Nothing is retried in a front end | [`run/call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs), [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
 | A wrong call is refused the same way everywhere: the checks are the library's | [`guard/arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs); compared by `shell.mjs` and `test_calls.py` |
@@ -146,7 +145,7 @@ nine `quiet` calls write none.
 | stdout cannot be written after the call | 125; the call was made and its effects stay; nothing is repeated | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stderr cannot be written | the line is lost; the exit stays the outcome's | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) `diagnostic` |
 | `workspace exec`: a command exiting 2 or 125 | same exit as a usage error or refusal; stderr tells them apart | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
-| Cargo features | Node: `machine` always, `tls` opt-in; Python and CLI: `machine` by default; without `tls` an `https://` remote is `Unsupported`. PostgreSQL is always built | the three crates' `Cargo.toml` |
+| Cargo features | Node: `machine` always, `tls` opt-in; CLI: `machine` by default; without `tls` an `https://` remote is `Unsupported`. PostgreSQL is always built | the two crates' `Cargo.toml` |
 | Durable Stores | `NOT_RUN — disabled by owner until explicit reauthorization`; a sqlite Store runs WAL with `synchronous=NORMAL` (record label `normal`) | [store family](../sdk/store.md) |
 
 ## Packaging and release
@@ -156,7 +155,6 @@ nine `quiet` calls write none.
 | `@layerfs/cli` 2.0.0-rc.1 ([`api/cli`](../../../../api/cli/package.json)) | `cargo +1.85.1 build --release --locked -p layerfs-cli`, copy to `api/cli/bin/layerfs`, `npm pack` (`prepack` refuses without the binary) | `bin/layerfs`, `LICENSE`, `README.md`, `package.json` | `os` linux, `cpu` x64, `libc` glibc; Node 22 or later |
 | CLI tarball | [`cli-dist.mjs`](../../../../api/scripts/cli-dist.mjs) `<output-dir>`: release build with paths remapped, then `layerfs-<version>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` | `layerfs`, `LICENSE`, `README.md` | runs on linux x64 only; the Cargo target must stay in the worktree |
 | `@layerfs/node` 2.0.0-rc.1 ([`api/node`](../../../../api/node/package.json)) | [`native-addon.mjs`](../../../../api/scripts/native-addon.mjs) (release by default), `npm pack` in `api/node` (`prepack` refuses without `layerfs.node`) | `src/` (with `index.d.ts`), `layerfs.node`, `LICENSE`, `README.md`, `package.json` | linux, x64, glibc; Node 22 or later |
-| `layerfs` Python 2.0.0 ([`pyproject.toml`](../../../../api/python/pyproject.toml)) | `cd api/python && maturin build --locked` | `layerfs` with `_native` (abi3), stubs, `LICENSE` | Python 3.10 or later; not on PyPI |
 | `@layerfs/mcp` 2.0.0 | not packed | | private |
 
 Both npm packages publish under the `rc` tag with public access
@@ -185,5 +183,5 @@ Build first (`--no-run`), then each under a 120 s wall limit.
 
 | Page | What it covers |
 | --- | --- |
-| [bindings](bindings.md) | `layerfs-node` with `api/node`, and `layerfs-python` with `api/python`: loading, values, events, types, tests |
+| [bindings](bindings.md) | `layerfs-node` with `api/node`: loading, values, events, types, tests |
 | [mcp](mcp.md) | the private stdio MCP server: launch, export allowlist, profiles, schemas |

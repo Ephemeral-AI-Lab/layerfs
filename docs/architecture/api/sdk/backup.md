@@ -49,7 +49,6 @@ Connect a bucket (r2, or an S3 endpoint) for Store backups.
 ```text
 CLI     layerfs backup connect <name> <url> --access-key K --key-stdin
 Node    await layerfs.backup.connect(name, url, { access_key, secret_key })
-Python  layerfs.backup.connect(name, url, *, access_key, secret_key)
 ```
 
 | Argument | Kind | Rule |
@@ -72,9 +71,9 @@ Records a bucket after listing it once with the key
 S3 endpoint `http(s)://<host:port>/<bucket>/<prefix>`; the prefix may be
 empty, the bucket may not. An r2 bucket's region is `auto` and an S3
 endpoint's `us-east-1`. `--access-key` is the key's id; its secret comes on
-stdin with `--key-stdin` and no other way (Node and Python pass
+stdin with `--key-stdin` and no other way (Node passes
 `secret_key`). Both are required: a command line without one is exit 2, and
-a Node, Python or MCP call without one is refused `InvalidInput` before
+a Node or MCP call without one is refused `InvalidInput` before
 anything runs. The secret is kept in the home's secret folder
 (`secret/bucket/<bucket>`, `0600`), never answered, and the call log records
 its byte count only, as it does for the URL. The long form is `ok, outcome,
@@ -112,7 +111,6 @@ Forget a bucket; its files stay.
 ```text
 CLI     layerfs backup disconnect <bucket>
 Node    await layerfs.backup.disconnect(bucket)
-Python  layerfs.backup.disconnect(bucket)
 ```
 
 | Argument | Kind | Rule |
@@ -140,7 +138,6 @@ The Store files in the connected buckets, with the Store each is linked to.
 ```text
 CLI     layerfs backup list [--bucket B]
 Node    await layerfs.backup.list({ bucket })
-Python  layerfs.backup.list(*, bucket=None)
 ```
 
 | Argument | Kind | Rule |
@@ -183,7 +180,6 @@ Back up a sqlite Store to a bucket.
 ```text
 CLI     layerfs backup create <store> <bucket> [--file F] [--progress]
 Node    await layerfs.backup.create(store, bucket, { file, on_progress })
-Python  layerfs.backup.create(store, bucket, *, file=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -237,7 +233,6 @@ Restore a Store file from a bucket as a sqlite Store on this computer.
 ```text
 CLI     layerfs backup restore <bucket> <file> <store> [--progress]
 Node    await layerfs.backup.restore(bucket, file, store, { on_progress })
-Python  layerfs.backup.restore(bucket, file, store, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -287,7 +282,6 @@ Check a bucket; --full also tests a write.
 ```text
 CLI     layerfs backup doctor <bucket> [--full]
 Node    await layerfs.backup.doctor(bucket, { full })
-Python  layerfs.backup.doctor(bucket, *, full=None)
 ```
 
 | Argument | Kind | Rule |

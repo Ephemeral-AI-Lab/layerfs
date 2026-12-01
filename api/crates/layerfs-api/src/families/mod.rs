@@ -14,7 +14,7 @@ mod workspace;
 use crate::dispatch::{Families, Family};
 
 /// The ten families, in the order help lists them, the same from the
-/// `layerfs` binary, Node and Python.
+/// `layerfs` binary and Node.
 pub fn families() -> Families {
     &[
         Family {

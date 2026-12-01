@@ -419,7 +419,7 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "home.log",
         "client",
-        "only calls from this front end: cli, node, python or rust",
+        "only calls from this front end: cli, node or rust",
     ),
     (
         "home.log",

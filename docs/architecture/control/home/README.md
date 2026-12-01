@@ -97,7 +97,7 @@ legacy `~/.layerfs`, used as it is until it moves;
 | Fact | Source |
 | --- | --- |
 | The check is one `lstat` of `layerfs.json`; an unreadable or broken one still names the root as the home, so its own refusal is what the caller sees | [`disk/root.rs`](../../../../control/crates/layerfs-home/src/disk/root.rs) `root`, `home_in` |
-| The bare CLI, Node, Python, MCP and the Store-side project discovery share it: each asks the library | [`run/call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `home` |
+| The bare CLI, Node, MCP and the Store-side project discovery share it: each asks the library | [`run/call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `home` |
 | The host worker the CLI starts gets `LAYERFS_ROOT` set to the open home, which holds `layerfs.json` and so is its own home | [`route/host/client.rs`](../../../../control/crates/layerfs-machine/src/route/host/client.rs) |
 
 ## Opening a home
@@ -462,7 +462,7 @@ and reads 0 until the first change.
 | Output | Written when | Source |
 | --- | --- | --- |
 | `LAYERFS_TRACE` file | each connection to a worker appends `{at, event: "worker.connection", op, worker, sent, ms}`; with `LAYERFS_TRACE_STEP` too, one `{at, event: "step", op, step, us, ms}` line per timed step: `dispatch`, then `lease`, `store_open` and `call` for a Store call in this process (a worker-routed call asks its worker for its steps), and op `close` (`stores`, `sessions`) when a process closes its Stores | [`trace.rs`](../../../../control/crates/layerfs-home/src/log/trace.rs) |
-| `trace/calls.jsonl` | every public call through the dispatcher (CLI, Node, Python, direct `layerfs_api::call`) appends one line when it ends | [`calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) |
+| `trace/calls.jsonl` | every public call through the dispatcher (CLI, Node, direct `layerfs_api::call`) appends one line when it ends | [`calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) |
 
 ```json
 {"v":1,"at":1793000004120,"ms":212,"client":"node","argv":["file","write","demo/app","main","/index.ts","<5321 bytes>"],"outcome":"ok","kind":"Committed","commit":"<66 hex>","tag":"ci:run-42"}
@@ -472,7 +472,7 @@ and reads 0 until the first change.
 | --- | --- |
 | `v` | line format, `1` |
 | `at`, `ms` | wall-clock start (ms since the epoch) and duration on a monotonic clock |
-| `client` | `cli`, `node`, `python` or `rust` |
+| `client` | `cli`, `node` or `rust`; a line from before the Python binding was removed may say `python` |
 | `argv` | the CLI words that would make the same call, rendered from the call table and the checked arguments ([`call_log.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_log.rs)); a call refused before its arguments were checked logs `[family, call]` |
 | `outcome` | `"ok"` or the refusal code as it was raised (`home.log` answers its public code); messages and `detail` are never logged |
 | `kind`, `commit`, `layer` | the result's word (a capitalized `kind`, or a migrated call's `outcome`) and the Commit or Layer a saving call saved or names; no other result value |

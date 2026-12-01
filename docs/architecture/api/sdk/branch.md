@@ -67,7 +67,6 @@ A project's Branches, main included, in name order.
 ```text
 CLI     layerfs branch list <project> [--prefix P] [--exclude-prefix P] [--limit 100] [--cursor C]
 Node    await layerfs.branch.list(project, { prefix, exclude_prefix, limit, cursor })
-Python  layerfs.branch.list(project, *, prefix=None, exclude_prefix=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -115,7 +114,6 @@ One Branch and its head Commit.
 ```text
 CLI     layerfs branch get <project> <branch>
 Node    await layerfs.branch.get(project, branch)
-Python  layerfs.branch.get(project, branch)
 ```
 
 | Argument | Kind | Rule |
@@ -141,7 +139,6 @@ A new Branch from another Branch's head, or from a Commit.
 ```text
 CLI     layerfs branch fork <project> <name> [from] [--at C]
 Node    await layerfs.branch.fork(project, name, from?, { at })
-Python  layerfs.branch.fork(project, name, from_=None, *, at=None)
 ```
 
 | Argument | Kind | Rule |
@@ -183,7 +180,6 @@ Merge one Branch into another, or into a new Branch.
 ```text
 CLI     layerfs branch merge <project> <branch> <from> [--into NEW] [--units JSON] [--expected C] [-m msg]
 Node    await layerfs.branch.merge(project, branch, from, { into, units, expected, message })
-Python  layerfs.branch.merge(project, branch, from_, *, into=None, units=None, expected=None, message=None)
 ```
 
 | Argument | Kind | Rule |
@@ -242,7 +238,6 @@ A Branch's head or Commit as main's next head, refusing a stale base.
 ```text
 CLI     layerfs branch publish <project> <branch> [--at C] [--expected C] [--force]
 Node    await layerfs.branch.publish(project, branch, { at, expected, force })
-Python  layerfs.branch.publish(project, branch, *, at=None, expected=None, force=None)
 ```
 
 | Argument | Kind | Rule |
@@ -300,7 +295,6 @@ Remove one Branch; its name stays taken until compaction.
 ```text
 CLI     layerfs branch remove <project> <branch>
 Node    await layerfs.branch.remove(project, branch)
-Python  layerfs.branch.remove(project, branch)
 ```
 
 | Argument | Kind | Rule |

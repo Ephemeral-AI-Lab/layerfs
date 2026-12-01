@@ -204,7 +204,7 @@ To compare one file between two Commits or Branches, use
 ## `file.write`
 
 Creates or replaces one file. `content` is a string (text) or a `Buffer` /
-`Uint8Array` (bytes; Python `bytes`). In the shell the content comes from
+`Uint8Array` (bytes). In the shell the content comes from
 stdin, or from `--from <file>` (a fourth positional is a usage error).
 
 ```js

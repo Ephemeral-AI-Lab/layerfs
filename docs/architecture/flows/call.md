@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-From a JS, Python or CLI call to its result: the call table, control, and the process the call runs in.
+From a JS or CLI call to its result: the call table, control, and the process the call runs in.
 
 This page follows a Store call (`branch`, `commit` or `file` family), the
 most common kind. Workspace calls take the same first steps and then go to a
@@ -14,7 +14,7 @@ runs is the single table in
 
 ```text
  caller process            machine worker            Store
- (CLI, Node, Python)       (sqlite on another        (SQLite file or
+ (CLI, Node)               (sqlite on another        (SQLite file or
                             kernel only)              PostgreSQL schema)
  ------------------------  ------------------------  ----------------
  front end -> call table
@@ -36,7 +36,7 @@ runs is the single table in
                               open, method --------------> read or write
        <-------------- events, then value | refusal
  snake_case keys -> Outcome
- CLI: exit code | Node/Python: {value} | {refused}
+ CLI: exit code | Node: {value} | {refused}
 ```
 
 Every hop is one attempt. Nothing in the path retries, refreshes or replays a
@@ -47,7 +47,7 @@ retries. A lost answer after the request was sent is `Unknown`, never resent.
 
 | # | What happens | Owning topic |
 | --- | --- | --- |
-| 1 | The front end makes one library call: the CLI parses `layerfs <family> <call>`; Node and Python pass JSON text. | [Front ends](../api/front-ends/README.md), [Bindings](../api/front-ends/bindings.md) |
+| 1 | The front end makes one library call: the CLI parses `layerfs <family> <call>`; Node passes JSON text. | [Front ends](../api/front-ends/README.md), [Bindings](../api/front-ends/bindings.md) |
 | 2 | The call table finds `family.call` (85 calls in 10 families) and checks every argument before any effect. | [Calls](../api/calls/README.md#what-it-does), [SDK](../api/sdk/README.md) |
 | 3 | A folder scope, when the client has one, guards and rewrites the checked arguments. | [Calls: folder scope](../api/calls/README.md#folder-scope) |
 | 4 | The home is found in the LayerFS root (the one the client names, else `LAYERFS_ROOT`, else `~/.layerfs`): `<root>/home`, or the root while it holds `layerfs.json`; then it is opened. | [Home](../control/home/README.md) |

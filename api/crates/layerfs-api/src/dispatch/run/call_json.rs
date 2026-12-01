@@ -1,5 +1,5 @@
 //! The library's one call with JSON text on both sides, for the front ends
-//! that cross a language boundary (the Node and Python bindings): arguments,
+//! that cross a language boundary (the Node binding): arguments,
 //! scope, events and the answer are JSON, bytes as `{ "base64": … }`. The
 //! answer is always text: `{ value }` or `{ refused }`, the refusal as
 //! every front end answers it (`{ error, message, fix }` and the fields the

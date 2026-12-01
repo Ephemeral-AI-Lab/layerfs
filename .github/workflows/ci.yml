@@ -3,10 +3,10 @@
 # Slow and FUSE mount tests run in nightly.yml. Selection: tools/ci_tests.py.
 # windows-build only compiles the crates gated for Windows (#527 D6) and
 # reports; it runs no test and its failure fails nothing (continue-on-error).
-# The Node binding (api/crates/layerfs-node) and the JavaScript and Python
+# The Node binding (api/crates/layerfs-node) and the JavaScript
 # packages in api/ stay outside CI (owner, 2026-10-23): no path trigger, excluded
 # from Clippy/tests and skipped by the guard. The other Rust crates under
-# api/crates (layerfs-api, layerfs-cli, layerfs-python) are included.
+# api/crates (layerfs-api, layerfs-cli) are included.
 name: ci
 
 # CI is off on every branch, main included (owner, 2026-12-02): this

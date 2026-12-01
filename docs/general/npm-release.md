@@ -234,8 +234,7 @@ before relying on the window.
 - TLS: not in the default build; an `https://` remote is refused
   `Unsupported`. It needs `--features tls` at build time. PostgreSQL Stores
   are always built in.
-- The `layerfs` command and the Python wheel: separate artifacts, not in this
-  tarball; the Python package is not on PyPI.
+- The `layerfs` command: a separate artifact, not in this tarball.
 - An MCP server: not built.
 - VM machine kinds: the package does not ship the sealed Linux bundle or a
   daemon; those are expected in the host's cache.

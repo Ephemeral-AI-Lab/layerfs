@@ -8,7 +8,7 @@
   1.1.0, compatibility, checks and what is still open; the
   [GitHub release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)
 - [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
-- [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and [Python](../api/python/README.md)
+- [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and the MCP server
 - [Architecture](architecture/README.md): how 2.0 is built, one page per
   component in core, engine, control and api, plus flows across them
 - [Lessons](lesson/README.md): short rules learned in merged work, by category

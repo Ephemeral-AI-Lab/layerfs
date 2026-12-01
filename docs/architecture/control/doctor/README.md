@@ -22,7 +22,7 @@ user-facing contract is [calls.md: The doctors](../../../versioned/2.0.0/calls.m
 ## Picture
 
 ```text
- layerfs home doctor            layerfs.home.doctor()         (Node, Python)
+ layerfs home doctor            layerfs.home.doctor()         (Node)
  layerfs machine doctor <m>     layerfs.machine.doctor(m)
  layerfs store doctor <s> [--machine M]
  layerfs project doctor <p> [--full]
@@ -68,8 +68,8 @@ user-facing contract is [calls.md: The doctors](../../../versioned/2.0.0/calls.m
 
 A Workspace has no doctor of its own; its node is made by its Sandbox's
 doctor. A check still running when its thing's budget ends is `not_checked`
-with `reason: timeout`. In Node: `await layerfs.machine.doctor("lima1")`; in
-Python: `layerfs.store.doctor("team-db", machine="lima1")`.
+with `reason: timeout`. In Node: `await layerfs.machine.doctor("lima1")` or
+`await layerfs.store.doctor("team-db", { machine: "lima1" })`.
 
 ### Home
 

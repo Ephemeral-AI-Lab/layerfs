@@ -66,7 +66,6 @@ Every mounted Workspace, or one Sandbox's.
 ```text
 CLI     layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]
 Node    await layerfs.workspace.list({ sandbox, limit, cursor })
-Python  layerfs.workspace.list(*, sandbox=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
@@ -108,7 +107,6 @@ Mount a project's Branch in a Sandbox, or on this host.
 ```text
 CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P]) [--name N] [--writeback]
 Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback })
-Python  layerfs.workspace.mount(project, branch, *, sandbox=None, host=None, path=None, name=None, writeback=None)
 ```
 
 | Argument | Kind | Rule |
@@ -248,7 +246,6 @@ Run one bash command in a Workspace.
 ```text
 CLI     layerfs workspace exec <workspace> <command> [--cwd D] [--env K=V]... [--stdin] [--stream] [--progress]
 Node    await layerfs.workspace.exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })
-Python  layerfs.workspace.exec(workspace, command, *, cwd=None, env=None, stdin=None, stream=None, stdout=None, stderr=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -256,11 +253,11 @@ Python  layerfs.workspace.exec(workspace, command, *, cwd=None, env=None, stdin=
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
 | `command` | text | one bash command line |
 | `cwd` option | text | the folder the command starts in, as a path from the Workspace's root; default: the root |
-| `env` option | json | one environment variable for the command, `K=V`; repeat the option for more (Node and Python: one object of names to text) |
-| `stdin` option | content | the command's stdin: in the shell, this process's stdin read whole; in Node and Python, text or bytes |
+| `env` option | json | one environment variable for the command, `K=V`; repeat the option for more (Node: one object of names to text) |
+| `stdin` option | content | the command's stdin: in the shell, this process's stdin read whole; in Node, text or bytes |
 | `stream` option | bool | write the command's output to this process's stdout and stderr instead of answering it; the shell prints no result |
-| `stdout` option | function | Node and Python: a function given the command's stdout |
-| `stderr` option | function | Node and Python: a function given the command's stderr |
+| `stdout` option | function | Node: a function given the command's stdout |
+| `stderr` option | function | Node: a function given the command's stderr |
 | `on_progress` option | function |  |
 
 | Answer | Keys |
@@ -295,11 +292,11 @@ process is gone is ended and removed by the next call that finds it
 There is no timeout, no implicit Commit and no automatic unmount.
 
 `--cwd` is a folder of the Workspace as a path from its root; `--env K=V`
-repeats (Node and Python pass one object of names to text); `--stdin` gives
-the command this process's stdin, read whole before it starts (Node and
-Python: text or bytes); without it the command reads `/dev/null`.
+repeats (Node passes one object of names to text); `--stdin` gives
+the command this process's stdin, read whole before it starts (Node:
+text or bytes); without it the command reads `/dev/null`.
 `--stream` writes the output to this process's stdout and stderr after the
-command ends and prints no result (Node and Python: the `stdout` and
+command ends and prints no result (Node: the `stdout` and
 `stderr` functions). The shell exits with the command's own code (0 when it
 has none, 1 for a code outside 0 to 255) and prints the result JSON on
 stdout; a refusal exits 125 with nothing on stdout.
@@ -327,7 +324,6 @@ End the commands running in a Workspace, or one of them.
 ```text
 CLI     layerfs workspace cancel <workspace> [--exec E]
 Node    await layerfs.workspace.cancel(workspace, { exec })
-Python  layerfs.workspace.cancel(workspace, *, exec=None)
 ```
 
 | Argument | Kind | Rule |
@@ -378,7 +374,6 @@ Commit a Workspace's changes to its Branch.
 ```text
 CLI     layerfs workspace commit <workspace> [-m msg] [--expected C] [--force]
 Node    await layerfs.workspace.commit(workspace, { message, expected, force })
-Python  layerfs.workspace.commit(workspace, *, message=None, expected=None, force=None)
 ```
 
 | Argument | Kind | Rule |
@@ -440,7 +435,6 @@ End a Workspace.
 ```text
 CLI     layerfs workspace unmount <workspace> [--discard] [--force]
 Node    await layerfs.workspace.unmount(workspace, { discard, force })
-Python  layerfs.workspace.unmount(workspace, *, discard=None, force=None)
 ```
 
 | Argument | Kind | Rule |
@@ -497,7 +491,6 @@ A Workspace's uncommitted changes, and whether its Branch moved.
 ```text
 CLI     layerfs workspace status <workspace> [--path P]
 Node    await layerfs.workspace.status(workspace, { path })
-Python  layerfs.workspace.status(workspace, *, path=None)
 ```
 
 | Argument | Kind | Rule |
@@ -554,7 +547,6 @@ Every uncommitted change of a Workspace, one page at a time.
 ```text
 CLI     layerfs workspace changes <workspace> [--path P] [--limit 100] [--cursor C]
 Node    await layerfs.workspace.changes(workspace, { path, limit, cursor })
-Python  layerfs.workspace.changes(workspace, *, path=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |

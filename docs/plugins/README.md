@@ -14,7 +14,7 @@ yours, from your fork and under your name: once it is merged, you are a LayerFS 
 
 ## Build a plugin
 
-A plugin builds on LayerFS's `layerfs` package (Node or Python) or the `layerfs` command
+A plugin builds on LayerFS's Node package `@layerfs/node` or the `layerfs` command
 (LayerFS 2.0, #533; listings pinned to a 1.1.0 commit keep building on that commit's four
 packages). [`api/README.md`](../../api/README.md) describes the package. To have a coding agent design and build a plugin around them, paste this into one
 running in your plugin's repository. On [layerfs.ai/plugins](https://layerfs.ai/plugins/)
@@ -29,8 +29,8 @@ Build a LayerFS plugin with me: <what it should do>.
    out commit {{layerfs.commit}}. Build against that commit only, and record it in this
    repository as layerfs.json: { "commit": "<the 40-character SHA>" }. The listing
    prompt reads it from there.
-2. Read api/README.md in that checkout: the `layerfs` package (Node, and Python in
-   api/python) has twelve families of calls from one table; agents that only have Bash use
+2. Read api/README.md in that checkout: the Node package `@layerfs/node` has ten
+   families of calls from one table; agents that only have Bash use
    the `layerfs` command, which makes the same calls. Tell me which calls the plugin
    needs before writing code.
 3. Read the skill in .agents/skills/layerfs-js-sdk/. If agents will call LayerFS through

@@ -167,7 +167,7 @@ fn branch_family() {
 
 #[test]
 fn branch_publish_declares_its_at_expected_and_force_options() {
-    // The shell, Node and Python front ends build their arguments from this
+    // The shell and Node front ends build their arguments from this
     // table, so these options (and their shapes) are the CLI's and SDK's.
     let call = layerfs_api::calls()
         .into_iter()

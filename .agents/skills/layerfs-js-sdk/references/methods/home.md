@@ -83,7 +83,7 @@ $ layerfs home get --with platforms                                            #
 The calls made against this home, newest first, from its call log
 (`trace/calls.jsonl`, then the one file it rotates to). Filters, each of
 which must match: `call` (such as `file.write`), `project`, `client` (`cli`,
-`node`, `python`, `rust`), `tag` (exact, or a prefix ending in `:`),
+`node`, `rust`), `tag` (exact, or a prefix ending in `:`),
 `outcome` (a row's `outcome` or its `error`) and `since` (milliseconds since
 1970). `limit` is 1 to 1000, default 200.
 

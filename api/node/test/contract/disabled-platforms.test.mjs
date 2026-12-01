@@ -1,4 +1,4 @@
-// One public refusal matrix shared with the CLI, Rust API and Python tests.
+// One public refusal matrix shared with the CLI and Rust API tests.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";

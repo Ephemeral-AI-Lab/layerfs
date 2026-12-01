@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-Every call a program can make: **85 calls in 10 families**, the same names and arguments in JavaScript, Python, the MCP server and the `layerfs` command, one page per family.
+Every call a program can make: **85 calls in 10 families**, the same names and arguments in JavaScript, the MCP server and the `layerfs` command, one page per family.
 
 | | |
 | --- | --- |
@@ -72,12 +72,11 @@ paging, progress, refusals) are stated once in the
 [API layer page](../README.md#calling-conventions) and in
 [Calls](../calls/README.md).
 
-Each family page gives, per call: the shell line, the Node and Python
-calls, the positionals and options as built (kind, default, required), the
+Each family page gives, per call: the shell line, the Node
+call, the positionals and options as built (kind, default, required), the
 short and long keys of the answer, its `--with` sections, paging and
 progress, the refusals the call names with their `fix`, and its MCP profile
-(`work` for the table's `agent` profile, `admin` for `full`). Python spells
-`with` as `with_` and `from` as `from_`.
+(`work` for the table's `agent` profile, `admin` for `full`).
 
 | To get | You first need | Made by |
 | --- | --- | --- |

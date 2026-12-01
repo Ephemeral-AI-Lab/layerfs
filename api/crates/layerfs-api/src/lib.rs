@@ -123,7 +123,7 @@ pub fn cli_defers(name: &str, project: &str) -> bool {
     machinery::cli_defers(name, project)
 }
 
-/// [`call`] with JSON text on both sides, for the Node and Python bindings.
+/// [`call`] with JSON text on both sides, for the Node binding.
 pub fn call_json(
     root: Option<&Path>,
     scope: Option<&str>,

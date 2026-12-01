@@ -79,7 +79,6 @@ Every Store, from the home's records.
 ```text
 CLI     layerfs store list [--machine M] [--with stats]
 Node    await layerfs.store.list({ machine, with })
-Python  layerfs.store.list(*, machine=None, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -121,7 +120,6 @@ A Store's record and state.
 ```text
 CLI     layerfs store get <store> [--with live,stats,format]
 Node    await layerfs.store.get(store, { with })
-Python  layerfs.store.get(store, *, with_=None)
 ```
 
 | Argument | Kind | Rule |
@@ -236,7 +234,6 @@ An empty sqlite Store.
 ```text
 CLI     layerfs store create <name> [--machine M]
 Node    await layerfs.store.create(name, { machine })
-Python  layerfs.store.create(name, *, machine=None)
 ```
 
 | Argument | Kind | Rule |
@@ -281,7 +278,6 @@ Connect a PostgreSQL database as a Store, or change a connected one's address, l
 ```text
 CLI     layerfs store connect <store> <url> [--user U] [--password-stdin] [--synchronous-commit local] [--dry-run]
 Node    await layerfs.store.connect(store, url, { user, password, synchronous_commit, dry_run })
-Python  layerfs.store.connect(store, url, *, user=None, password=None, synchronous_commit=None, dry_run=None)
 ```
 
 | Argument | Kind | Rule |
@@ -404,7 +400,6 @@ Forget a PostgreSQL Store, its saved login and its attachments; its data stays.
 ```text
 CLI     layerfs store disconnect <store>
 Node    await layerfs.store.disconnect(store)
-Python  layerfs.store.disconnect(store)
 ```
 
 | Argument | Kind | Rule |
@@ -434,7 +429,6 @@ Let a machine run Sandboxes of a PostgreSQL Store, checked from that machine fir
 ```text
 CLI     layerfs store attach <store> --machine M [--dry-run]
 Node    await layerfs.store.attach(store, { machine, dry_run })
-Python  layerfs.store.attach(store, *, machine, dry_run=None)
 ```
 
 | Argument | Kind | Rule |
@@ -495,7 +489,6 @@ Stop a machine running Sandboxes of a PostgreSQL Store; refused while one runs t
 ```text
 CLI     layerfs store detach <store> --machine M
 Node    await layerfs.store.detach(store, { machine })
-Python  layerfs.store.detach(store, *, machine)
 ```
 
 | Argument | Kind | Rule |
@@ -525,7 +518,6 @@ Move a sqlite Store between this computer and a machine.
 ```text
 CLI     layerfs store move <store> <machine> [--progress]
 Node    await layerfs.store.move(store, machine, { on_progress })
-Python  layerfs.store.move(store, machine, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -578,7 +570,6 @@ Delete a sqlite Store with every project in it.
 ```text
 CLI     layerfs store remove <store>
 Node    await layerfs.store.remove(store)
-Python  layerfs.store.remove(store)
 ```
 
 | Argument | Kind | Rule |
@@ -699,7 +690,6 @@ Reclaim dead bytes from one Store.
 ```text
 CLI     layerfs store compact <store> [--progress]
 Node    await layerfs.store.compact(store, { on_progress })
-Python  layerfs.store.compact(store, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -761,7 +751,6 @@ Bring an older Store to the latest format, in place.
 ```text
 CLI     layerfs store upgrade <store> [--progress]
 Node    await layerfs.store.upgrade(store, { on_progress })
-Python  layerfs.store.upgrade(store, *, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -836,7 +825,6 @@ Check a Store, then each of its projects.
 ```text
 CLI     layerfs store doctor <store> [--machine M] [--progress]
 Node    await layerfs.store.doctor(store, { machine, on_progress })
-Python  layerfs.store.doctor(store, *, machine=None, on_progress=None)
 ```
 
 | Argument | Kind | Rule |

@@ -58,7 +58,6 @@ is missing; a current home is left as it is.
 ```text
 CLI     layerfs home init [--adopt]
 Node    await layerfs.home.init({ adopt })
-Python  layerfs.home.init(adopt=True)
 ```
 
 | Answer | Keys |
@@ -121,7 +120,6 @@ The home's state and build; with --with, the platforms this computer supports or
 ```text
 CLI     layerfs home get [--with platforms,tree]
 Node    await layerfs.home.get({ with })
-Python  layerfs.home.get(*, with_=None)
 ```
 
 | Answer | Keys |
@@ -210,7 +208,7 @@ $ layerfs home get --with live
 layerfs: home.get: --with names `live`; this call takes platforms, tree
 ```
 
-The last is a wrong command line (exit 2); from Node or Python the same
+The last is a wrong command line (exit 2); from Node the same
 request is refused `InvalidInput`.
 
 ### home.log
@@ -220,14 +218,13 @@ The calls made against this home, newest first.
 ```text
 CLI     layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--since T] [--limit 200] [--cursor C]
 Node    await layerfs.home.log({ call, project, client, tag, outcome, since, limit, cursor })
-Python  layerfs.home.log(*, call=None, project=None, client=None, tag=None, outcome=None, since=None, limit=None, cursor=None)
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `call` option | text | only this call: a family alone (`file`), or `family.call` (`file.write`) |
 | `project` option | project | only calls that named this project |
-| `client` option | name | only calls from this front end: cli, node, python or rust |
+| `client` option | name | only calls from this front end: cli, node or rust |
 | `tag` option | text | only calls made with this log tag: the whole tag, or a prefix that ends in `:` |
 | `outcome` option | text | only calls with this outcome word or refusal code |
 | `since` option | int | only calls at or after this time, in milliseconds since 1970, as today |
@@ -249,7 +246,7 @@ then `trace/calls.1.jsonl`. Every option given must match.
 | --- | --- |
 | `call` | `family` or `family.call` (`file`, `file.write`; `-` and `_` are the same) |
 | `project` | lines whose `argv` names this project |
-| `client` | `cli`, `node`, `python` or `rust` |
+| `client` | `cli`, `node` or `rust` (a line from before the Python binding was removed may say `python`) |
 | `tag` | an exact tag, or a prefix ending in `:` |
 | `outcome` | a row's `outcome` (`ok`, `refused`, a result's word such as `committed`) or its `error` (a public refusal code) |
 | `since` | lines that started at or after this time (ms since 1970) |
@@ -293,7 +290,6 @@ Clear this home's call log.
 ```text
 CLI     layerfs home clear-log
 Node    await layerfs.home.clear_log()
-Python  layerfs.home.clear_log()
 ```
 
 | Answer | Keys |
@@ -318,7 +314,6 @@ Check the home, then each machine, PostgreSQL Store and bucket, shallowly.
 ```text
 CLI     layerfs home doctor [--progress]
 Node    await layerfs.home.doctor({ on_progress })
-Python  layerfs.home.doctor(*, on_progress=None)
 ```
 
 | Argument | Kind | Rule |
@@ -367,7 +362,6 @@ Move this home into another folder on the same filesystem; client folders stay.
 ```text
 CLI     layerfs home move <to>
 Node    await layerfs.home.move(to)
-Python  layerfs.home.move(to)
 ```
 
 | Argument | Kind | Rule |
