@@ -4,6 +4,8 @@
 
 ## LayerFS 2.0 (#533, not released)
 
+- [2.0.0 pre-release record](release-notes/2.0.0/README.md): what changed since
+  1.1.0, compatibility, checks and open decisions (draft)
 - [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
 - [The `layerfs` package](../api/README.md) for Node and [Python](../api/python/README.md)
 - [Architecture](architecture/README.md): how 2.0 is built, one page per
