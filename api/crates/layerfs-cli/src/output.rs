@@ -49,7 +49,12 @@ pub fn refusal_text(value: &SdkValue) -> String {
 /// Prints a call's result; `form` is the call's declared answer, which
 /// the readable form reads for the columns its rows may leave out.
 pub fn result(value: &SdkValue, text: bool, form: Option<&Form>) -> ExitCode {
-    stdout_status(write_result(value, text, form))
+    result_gated(value, text, form, false)
+}
+
+/// [`result`], exiting 1 on a successful write when `fail` asks.
+pub fn result_gated(value: &SdkValue, text: bool, form: Option<&Form>, fail: bool) -> ExitCode {
+    gated(write_result(value, text, form), fail)
 }
 
 pub(crate) fn write_result(value: &SdkValue, text: bool, form: Option<&Form>) -> io::Result<()> {
@@ -66,7 +71,12 @@ pub(crate) fn write_result(value: &SdkValue, text: bool, form: Option<&Form>) ->
 /// line, then each check that could not be made and why; in `--detail` mode,
 /// also `observed_at`, `evidence` on findings, and the check `tree`.
 pub fn doctor(report: &SdkValue) -> ExitCode {
-    print(&doctor_text(report))
+    doctor_gated(report, false)
+}
+
+/// [`doctor`], exiting 1 on a successful write when `fail` asks.
+pub fn doctor_gated(report: &SdkValue, fail: bool) -> ExitCode {
+    gated(write_stdout(&doctor_text(report)), fail)
 }
 
 /// Formats a doctor's report in the readable form.
@@ -199,6 +209,20 @@ fn doctor_tree_node(node: &SdkValue, depth: usize, out: &mut String) {
     }
 }
 
+/// Whether a doctor's report is a failure under `--fail-on error`: a
+/// finding whose severity is `error`, or a check that could not be made. A
+/// warning or a notice is not.
+pub fn doctor_failed(report: &SdkValue) -> bool {
+    let rows = |key: &str| match report.get(key) {
+        Some(SdkValue::List(rows)) => rows.as_slice(),
+        _ => &[],
+    };
+    let error = rows("findings")
+        .iter()
+        .any(|finding| finding.get_text("severity") == Some("error"));
+    error || !rows("not_checked").is_empty()
+}
+
 fn name_of(value: &SdkValue) -> String {
     match value {
         SdkValue::Text(text) => text.clone(),
@@ -214,7 +238,14 @@ pub fn diagnostic(line: &str) {
 
 /// Writes `printed` to stdout.
 pub fn print(printed: &str) -> ExitCode {
-    stdout_status(write_stdout(printed))
+    gated(write_stdout(printed), false)
+}
+
+fn gated(result: io::Result<()>, fail: bool) -> ExitCode {
+    match result {
+        Ok(()) if fail => ExitCode::from(1),
+        other => stdout_status(other),
+    }
 }
 
 pub(crate) fn write_stdout(printed: &str) -> io::Result<()> {
@@ -231,7 +262,12 @@ fn stdout_status(result: io::Result<()>) -> ExitCode {
 }
 
 /// Report a local output failure after the call's result is known.
-pub(crate) fn completed(result: io::Result<()>, text: bool, command: Option<i64>) -> ExitCode {
+pub(crate) fn completed(
+    result: io::Result<()>,
+    text: bool,
+    command: Option<i64>,
+    fail: bool,
+) -> ExitCode {
     if let Err(error) = &result {
         let message = format!("the LayerFS call succeeded, but writing stdout failed: {error}");
         if text {
@@ -249,7 +285,10 @@ pub(crate) fn completed(result: io::Result<()>, text: bool, command: Option<i64>
     }
     // The workspace command's status remains authoritative in every form.
     command.map_or_else(
-        || stdout_status(result),
+        || match fail && result.is_ok() {
+            true => ExitCode::from(1),
+            false => stdout_status(result),
+        },
         |code| ExitCode::from(u8::try_from(code).unwrap_or(1)),
     )
 }

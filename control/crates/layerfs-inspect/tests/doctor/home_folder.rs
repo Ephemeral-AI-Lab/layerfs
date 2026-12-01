@@ -87,7 +87,7 @@ fn a_folder_of_home_and_client_folders_is_a_container_never_moved_aside() {
         assert_eq!(fix, format!("export LAYERFS_ROOT={}", folder.display()));
         assert!(!fix.contains("mv "), "{fix}");
     }
-    let got = layerfs_inspect::home::init::init(&folder).unwrap_err();
+    let got = layerfs_inspect::home::init::init(&folder, false).unwrap_err();
     assert_eq!(got.code, "InvalidInput");
     // `home get` says broken, with the same fix, and never `outdated`
     let read = layerfs_inspect::home::get::get(&folder, Default::default(), Default::default());

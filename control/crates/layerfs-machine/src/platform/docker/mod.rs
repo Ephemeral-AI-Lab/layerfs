@@ -23,7 +23,7 @@ pub(crate) use image_cache::cached_image;
 pub(crate) use lifecycle::{load_image, start, stop};
 pub(crate) use profile::PROFILE;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use status::{guest, provider_state, status};
+pub(crate) use status::{guest, provider_state, status, volumes};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) use unsupported::{
     cached_image, guest, load_image, provider_state, start, status, stop,

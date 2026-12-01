@@ -18,7 +18,7 @@ use layerfs_home::names::{MachineName, SandboxName};
 use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::state::{BlockedBy, Reason, State};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::SandboxRecord;
 use layerfs_sandbox::status::state::remove_fix;
 use layerfs_store::admin::record::store::{StoreRecord, StoreRef};
@@ -67,8 +67,8 @@ struct Observed {
 /// Sandbox package's one derivation (`layerfs_sandbox::status::state::state`), so
 /// the doctor and `sandbox get` agree. Its machine's record that cannot be
 /// read is `sandbox.machine_reference`'s finding, not a state here.
-fn recorded_state(home: &Path, record: &SandboxRecord) -> State {
-    layerfs_sandbox::status::state::state(home, record).unwrap_or(State::Ready)
+fn recorded_state(home: &Path, record: &SandboxRecord) -> Result<State, SdkRefusal> {
+    layerfs_sandbox::status::state::state(home, record)
 }
 
 /// The `sandbox` kind's run: its checks into `node`, then its Workspaces'
@@ -209,7 +209,17 @@ fn diagnose(
     operation(&record, checks);
     let state = match probe.blocked {
         Some(by) => State::Blocked(by.clone()),
-        None => recorded_state(home, &record),
+        None => match recorded_state(home, &record) {
+            Ok(state) => state,
+            Err(refusal) => {
+                // a state that cannot be derived is not a ready one
+                checks.unknown(
+                    "sandbox.machine_reference",
+                    format!("its state cannot be read: {}", refusal.message),
+                );
+                return (Route::None, machine);
+            }
+        },
     };
     match state {
         State::Blocked(by) => {
@@ -544,7 +554,18 @@ fn local(
         };
     }
     seen.listing = listing;
-    let recorded = workspace::recorded(&directory);
+    // the folder's records are part of the observation: one that cannot be
+    // read leaves the Workspaces it would name unknown, not none
+    let recorded = match workspace::recorded(&directory) {
+        Ok(recorded) => recorded,
+        Err(refusal) => {
+            checks.unknown(
+                "sandbox.observation",
+                format!("its Workspace records cannot be read: {}", refusal.message),
+            );
+            Vec::new()
+        }
+    };
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     seen.workspaces = match listing {
         Listing::NotAsked => Vec::new(),

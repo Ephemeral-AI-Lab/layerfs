@@ -18,6 +18,9 @@ use layerfs_home::disk::{detect, paths, Layout};
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::state::{BlockedBy, Reason, State};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_store::admin::record::store::StoreRecord;
+use layerfs_store::data::project::record::project::ProjectRecord;
+use layerfs_store::data::project::status::state as project_state;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -354,8 +357,28 @@ fn locate(home: &Path, thing: &Thing) -> Result<Located, SdkRefusal> {
             if !recorded.contains(&SdkValue::text(project)) {
                 return Err(missing());
             }
+            // the record's own operation first (a running Init is `busy`, a
+            // gone one `unresolved`), then its completeness (c7): an
+            // unreadable or unusable record is `broken` `failed`, never
+            // `ready` just because its name is listed
+            let state =
+                match ProjectRecord::read(home, store, project) {
+                    Err(_) => State::broken(Reason::Failed, None),
+                    Ok(None) => State::Ready,
+                    Ok(Some(record)) => project_state::held(store, project, &record)
+                        .unwrap_or_else(|| match StoreRecord::read(home, store) {
+                            Ok(Some(store_record)) => match record.ready(home, &store_record) {
+                                Ok(()) => State::Ready,
+                                Err(refusal) => State::broken(
+                                    Reason::Failed,
+                                    refusal.detail.get_text(layerfs_home::reply::outcome::FIX),
+                                ),
+                            },
+                            _ => State::Ready,
+                        }),
+                };
             Ok(Located {
-                state: State::Ready,
+                state,
                 blocked: blocker(&state_of(node), "store", store),
                 children: Vec::new(),
             })

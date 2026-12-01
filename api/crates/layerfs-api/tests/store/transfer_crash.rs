@@ -455,7 +455,7 @@ fn wrong_direction_refuses_unresolved_without_deleting_leftover_and_remove_clean
         &SdkValue::map([
             ("name", t("other")),
             ("platform", t("lima")),
-            ("vm_name", t("layerfs-test-other")),
+            ("vm_name", t("layerfs-00000000-other")),
         ]),
     )
     .unwrap();

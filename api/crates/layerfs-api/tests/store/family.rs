@@ -619,7 +619,7 @@ fn compact_of_a_remote_sqlite_store_takes_its_machines_worker_route() {
         &SdkValue::map([
             ("name", t("box")),
             ("platform", t("lima")),
-            ("vm_name", t("layerfs-test-box")),
+            ("vm_name", t("layerfs-00000000-box")),
         ]),
     )
     .unwrap();

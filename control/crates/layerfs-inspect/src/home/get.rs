@@ -38,6 +38,9 @@ pub(super) enum Found {
     Current,
     Foreign,
     Container,
+    WorkerRoot,
+    /// A home's data with no `layerfs.json`: `--adopt` writes it.
+    DataWithoutMarker,
 }
 
 /// The sections `home.get` adds when asked (`--with`).
@@ -61,6 +64,8 @@ pub(super) fn state(
         Layout::Empty => (Found::Missing, None),
         Layout::Foreign => (Found::Foreign, None),
         Layout::Container => (Found::Container, None),
+        Layout::WorkerRoot => (Found::WorkerRoot, None),
+        Layout::DataWithoutMarker => (Found::DataWithoutMarker, None),
         Layout::Current(file) => (Found::Current, Some(file.layout)),
     })
 }
@@ -102,6 +107,27 @@ pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
             ),
             layout,
             Some(layerfs_home::disk::layout::container(home).message),
+        ),
+        // a machine's worker root is not a home: `unsupported`, naming the
+        // real home instead of moving the data disk (layerfs-project#752, c5)
+        Ok((Found::WorkerRoot, layout)) => (
+            State::broken(
+                Reason::Unsupported,
+                Some(layerfs_home::disk::layout::worker_root_fix()),
+            ),
+            layout,
+            Some(layerfs_home::disk::layout::worker_root(home).message),
+        ),
+        // a home that lost its `layerfs.json` is not missing and is never
+        // moved: `missing` with the adopt fix, which writes the marker and
+        // keeps the data (layerfs-project#752, c6)
+        Ok((Found::DataWithoutMarker, layout)) => (
+            State::broken(
+                Reason::Missing,
+                Some(layerfs_home::disk::layout::data_without_marker_fix()),
+            ),
+            layout,
+            Some(layerfs_home::disk::layout::data_without_marker(home).message),
         ),
         // `detect` refuses only a read the system refused (permissions,
         // I/O), which may be a real 2.0 home: `failed` with the OS error,

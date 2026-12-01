@@ -13,7 +13,7 @@
                                                   another folder (testing only)
 
 Inputs: families/<family>.json (the call rows; SCHEMA.md is their format), today-table.json
-(today's 84 calls), DECISIONS.md, status.html, pg.html, extra.css, pairs.py, and
+(today's 85 calls), DECISIONS.md, status.html, pg.html, extra.css, pairs.py, and
 layerfs-call-surface.v6.html (CSS, three kept sections and the filter script).
 Every failed rule is printed as `<call>: [<rule>] <what>`; any failure exits 1.
 """

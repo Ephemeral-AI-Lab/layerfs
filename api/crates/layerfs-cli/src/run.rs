@@ -1,5 +1,5 @@
 //! One command line, start to exit code.
-use crate::parse::{parse_cli, Usage};
+use crate::parse::{parse_cli, FailOn, Usage};
 use crate::{help, output, view, worker};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
@@ -230,5 +230,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         (_, _, false) => output::write_result(&value, false, call.form),
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();
-    output::completed(printed, text, command_exit)
+    let fail = fails(&value, call, switches.fail_on);
+    output::completed(printed, text, command_exit, fail)
+}
+
+/// Whether `--fail-on error` asks this doctor's report to exit 1.
+fn fails(value: &SdkValue, call: &layerfs_api::Call, fail_on: FailOn) -> bool {
+    call.call == "doctor" && fail_on == FailOn::Error && output::doctor_failed(value)
 }
