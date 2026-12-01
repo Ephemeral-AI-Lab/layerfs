@@ -212,8 +212,13 @@ bytes), `hash`, `upload` (bytes); at most one byte update per 250 ms, each
 phase's exact last count before the next starts
 ([`jobs/progress.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/progress.rs)).
 The stage is removed afterwards; one a killed backup left is a `home
-leftovers` entry of kind `backup_staging`. A failure leaves the link as it
-was and writes what was tried to its `attempt`. The long form is `file,
+leftovers` entry of kind `backup_staging`. Before its first upload request the
+link names the copy it is about to send (`sending`), so a backup killed,
+or whose answer is lost, after its upload replaced the bucket's copy
+leaves that copy known: the next `backup create` replaces it instead of
+refusing `Conflict`. A failure leaves the link as it
+was, apart from a `sending` the create already wrote, and writes what was
+tried to its `attempt`. The long form is `file,
 size, outcome, store, bucket, object, sha256, heads_sha256`.
 
 | Refusal | When |
@@ -221,7 +226,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `InvalidInput` | a PostgreSQL Store (back it up with PostgreSQL's tools); a bad `--file` |
 | `Busy` | a move or remove runs on the Store, or another backup of it runs in this home |
 | `Exists` | another home wrote the object |
-| `Conflict` | the object is not the copy this home last moved, or exists when none was expected; nothing is uploaded |
+| `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` settles it |
 

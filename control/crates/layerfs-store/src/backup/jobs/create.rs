@@ -8,7 +8,7 @@ use crate::admin::status::get::hex_text;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::backup::bucket::record::{remote_error, BucketRecord};
-use crate::backup::bucket::{pieces, Driver, Metadata};
+use crate::backup::bucket::{pieces, Driver, Metadata, RemoteError};
 use crate::backup::copy as remote;
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk;
@@ -28,14 +28,27 @@ const EXPORTED_FROM: &str = "layerfs-exported-from";
 
 /// What the bucket must hold for a create: the copy this home last moved
 /// through the Store's link to that file, or nothing. A link that records
-/// no sha256 knows no copy, so the file must be absent.
-fn expected(record: &StoreRecord, bucket: &str, file: &str) -> remote::Expected {
-    match record.link(bucket).filter(|link| link.file() == Some(file)) {
+/// no sha256 knows no copy, so the file must be absent. The copy of that
+/// file an earlier create began to send is this home's too: that create may
+/// have been killed, or lost its answer, after its upload replaced the
+/// bucket's copy.
+fn expected(record: &StoreRecord, bucket: &str, file: &str) -> Expected {
+    let link = record.link(bucket);
+    let sending = link.as_ref().and_then(|link| link.sending(file));
+    let last = match link.filter(|link| link.file() == Some(file)) {
         Some(link) => link
             .sha256()
             .map_or(remote::Expected::Absent, remote::Expected::Sha256),
         None => remote::Expected::Absent,
-    }
+    };
+    Expected { last, sending }
+}
+
+/// The copies a create may replace: [`expected`].
+#[derive(Clone, Copy)]
+struct Expected {
+    last: remote::Expected,
+    sending: Option<[u8; 32]>,
 }
 
 /// `backup.create(store, bucket, file?)`, and `backup.restore`'s too. The
@@ -147,10 +160,17 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
         // the bucket may have changed while the snapshot was made
         check(driver.as_ref(), &object, expected, &home_id)?;
         intent::advance(&home, store, &mut op, "upload")?;
+        // the link names the copy before any request: a create killed after
+        // the upload replaced the bucket's copy leaves that copy known
+        let op = &op;
+        let mut announce = |bytes: u64, sha256: &[u8; 32]| {
+            super::ended::sending(&home, store, op, (bucket, &file), bytes, sha256)
+                .map_err(|refusal| RemoteError::Local(refusal.message))
+        };
         // `hash`, then `upload` with its bytes
         let moved = shown
             .transfer(events, || {
-                pieces::upload(driver.as_ref(), &object, &local, &metadata)
+                pieces::upload_announced(driver.as_ref(), &object, &local, &metadata, &mut announce)
             })
             .map_err(remote_error)?;
         Ok((moved, heads))
@@ -298,12 +318,7 @@ fn fetch_staged(step: &Step<'_>, local: &Path, sent: &mut dyn FnMut(u64)) -> Res
 
 /// The bucket holds what this home expects at `object`, and no other home
 /// wrote it (`Exists` when its `layerfs-exported-from` names another home).
-fn check(
-    driver: &dyn Driver,
-    object: &str,
-    expected: remote::Expected,
-    home_id: &str,
-) -> Result<()> {
+fn check(driver: &dyn Driver, object: &str, expected: Expected, home_id: &str) -> Result<()> {
     let found = driver.stat(object).map_err(remote_error)?;
     if let Some(from) = found.as_ref().and_then(|m| m.metadata.get(EXPORTED_FROM)) {
         if from.split_once('/').map_or(from.as_str(), |(id, _)| id) != home_id {
@@ -315,16 +330,15 @@ fn check(
             ));
         }
     }
-    let ok = match (expected, &found) {
+    let sha256 = found
+        .as_ref()
+        .and_then(|meta| meta.metadata.get(pieces::SHA256))
+        .and_then(|s| pieces::parse_hex32(s));
+    let ok = match (expected.last, &found) {
         (remote::Expected::Absent, None) => true,
-        (remote::Expected::Sha256(want), Some(meta)) => {
-            meta.metadata
-                .get(pieces::SHA256)
-                .and_then(|s| pieces::parse_hex32(s))
-                == Some(want)
-        }
+        (remote::Expected::Sha256(want), Some(_)) => sha256 == Some(want),
         _ => false,
-    };
+    } || (sha256.is_some() && sha256 == expected.sending);
     if ok {
         Ok(())
     } else {
