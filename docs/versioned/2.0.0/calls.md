@@ -1,6 +1,7 @@
 # The calls
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](README.md). The source is the one call table,
 one file per call under its family in
@@ -904,7 +905,7 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   with `fix: layerfs sandbox remove <name>`.
 - **The host environment** `host` is built in: `workspace mount
   <project> <branch> --host` mounts in it with no `create` (host mode,
-  [below](#workspace-7)). `sandbox create host` and `sandbox remove host`
+  [below](#workspace-8)). `sandbox create host` and `sandbox remove host`
   are `InvalidInput`; `list`, `get`, `files`, `log` and `doctor` read it
   like any Sandbox. Its daemons end themselves once idle, so it holds a
   Store or its machine only while one runs.
@@ -2127,7 +2128,7 @@ every check was made and nothing was found; otherwise `findings` and
   check reports the reference, an error in `home.records` as in `sandbox
   doctor`); 2 for a wrong command line. Leftovers
   of interrupted operations are in no doctor's report: LayerFS removes them
-  itself (see [`home`](#home-5)).
+  itself (see [`home`](#home-6)).
 
 ## Results
 

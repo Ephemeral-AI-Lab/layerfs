@@ -1,6 +1,7 @@
 # Migrating to LayerFS 2.0.0
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](README.md). It maps what a program written against
 the earlier JavaScript surface used (packages, constructors, methods and
@@ -30,7 +31,8 @@ Two earlier surfaces are meant by "old":
 | **Unavailable** | not built or not verified here; a pointer says what is missing |
 
 What was run for this page, and what was not, is at the [end](#what-was-run).
-Nothing here is published to npm, PyPI or crates.io.
+Nothing from 2.0 is published to npm, PyPI or crates.io, except
+`@layerfs/node@2.0.0-rc.1`, built from older source (2026-11-08).
 
 ## 1. Packages and install
 
@@ -466,7 +468,7 @@ not the native call.
 | `client.results(after?)`, a ring of per-call results (#521) | none | **Not restored** (owner decision, [#31](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/31#issuecomment-6657201351)) |
 | the call trace and operator reads of `@layerfs/backend` | the home's call log: one line per call in `<home>/trace/calls.jsonl` (CLI words with redacted values, outcome, time, client, an optional tag), read with `home.log` and cleared with `home.clear_log`; `LAYERFS_TRACE=<file>` appends one `worker.connection` line per connection to a machine's worker | **Changed** (#659). [home and records](../../architecture/control/home/README.md#traces-and-the-call-log) |
 | a health check (`layerfs doctor` of the 2.0 previews, Node `doctor()`, Python `layerfs.doctor()`) | six table calls: `home.doctor`, `project.doctor` (`--full` reads the data), `sandbox.doctor`, `machine.doctor`, `store.doctor`, `backup.doctor` (`--full` tests a write). Each checks its own thing, then each thing on it shallowly, and changes nothing | **Replaced**, with no alias (R1). [The doctors](calls.md#the-doctors) |
-| leftovers in the doctor's report, `doctor.fix` | none: LayerFS removes what interrupted operations left itself, at fixed points in later calls and only where it can prove nothing owns it; each removal is a line of `log/sweep.jsonl` ([`home`](calls.md#home-5)). The 2.0 previews' `home.leftovers` and `home.prune` were removed in spec v20 (owner 2026-11-19) with no alias; both exit 2 | **Removed** (v20) |
+| leftovers in the doctor's report, `doctor.fix` | none: LayerFS removes what interrupted operations left itself, at fixed points in later calls and only where it can prove nothing owns it; each removal is a line of `log/sweep.jsonl` ([`home`](calls.md#home-6)). The 2.0 previews' `home.leftovers` and `home.prune` were removed in spec v20 (owner 2026-11-19) with no alias; both exit 2 | **Removed** (v20) |
 | `close()` | `close()` closes idle Stores; the command does it after every call | **Changed** (section 2) |
 
 A doctor **exits 0 once its report is made**, whatever it found; the short

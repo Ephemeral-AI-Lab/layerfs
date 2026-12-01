@@ -1,19 +1,20 @@
 # LayerFS documentation
 
-> **Status:** Current documentation entry point; v0.1.7 release documentation.
+> **Status:** Current documentation entry point; LayerFS 2.0 is out as the pre-release `v2.0.0-rc.2`.
 
-## LayerFS 2.0 (#533, not released)
+## LayerFS 2.0 (pre-release `v2.0.0-rc.2`)
 
 - [2.0.0 pre-release record](release-notes/2.0.0/README.md): what changed since
-  1.1.0, compatibility, checks and open decisions (draft)
+  1.1.0, compatibility, checks and what is still open; the
+  [GitHub release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)
 - [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
-- [The `layerfs` package](../api/README.md) for Node and [Python](../api/python/README.md)
+- [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and [Python](../api/python/README.md)
 - [Architecture](architecture/README.md): how 2.0 is built, one page per
-  component in core, engine, connect and api, plus flows across them
+  component in core, engine, control and api, plus flows across them
 - [Lessons](lesson/README.md): short rules learned in merged work, by category
 - [Work order](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md) and [decisions](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md)
 
-## LayerFS 1.1.0 (release candidate)
+## LayerFS 1.1.0
 
 - [Release record, compatibility and the owner waiver](release-notes/1.1.0/README.md)
 - JavaScript packages wiki and how-to guides: `api/README.md` and `api/docs/` at the

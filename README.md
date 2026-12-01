@@ -24,14 +24,15 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <a href="docs/release-notes/2.0.0/README.md"><img src="https://img.shields.io/badge/version-2.0.0%20pre--release-2f6fde.svg" alt="2.0.0 pre-release"></a>
+  <a href="https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2"><img src="https://img.shields.io/badge/version-2.0.0--rc.2%20pre--release-2f6fde.svg" alt="2.0.0-rc.2 pre-release"></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20via%20WSL2%20(no%20Sandbox)-555.svg" alt="Linux and macOS; Windows through WSL2 for Store calls, with no Sandbox">
   <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 https://github.com/user-attachments/assets/70c25887-86a1-4d81-bd78-571cf1c09a18
 
-> **Status:** this is **LayerFS 2.0.0, a pre-release**
+> **Status:** this is **LayerFS 2.0.0, out as the pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)**
 > ([release record](docs/release-notes/2.0.0/README.md)). Not every release gate has run
 > yet; the record says what was verified and what was not. 2.0 breaks 1.1.0 code, homes
 > and Stores, with no conversion: see the [migration guide](docs/versioned/2.0.0/migration.md).

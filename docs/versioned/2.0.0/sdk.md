@@ -1,6 +1,7 @@
 # Node and Python
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](README.md). Sources:
 [`api/node/src/index.js`](../../../api/node/src/index.js),
@@ -60,7 +61,7 @@ const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/web", fo
 - The doctors are table calls of their families (`layerfs.home.doctor()`,
   `layerfs.machine.doctor(machine)` and so on; [the doctors](calls.md#the-doctors)),
   and there is no `layerfs.doctor`. There is no call for leftovers: LayerFS
-  removes what interrupted operations left itself ([`home`](calls.md#home-5)).
+  removes what interrupted operations left itself ([`home`](calls.md#home-6)).
 - `layerfs.close()` (also a named export), outside the table, closes every
   Store this process holds open with no call running, which drops its
   leases; it answers how many it closed. A process calls it before it

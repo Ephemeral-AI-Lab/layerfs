@@ -1,6 +1,7 @@
 # Quickstart
 
-> **Status:** Proposal; target LayerFS 2.0.0; not a released contract.
+> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
 
 Part of the [2.0.0 manual](README.md). It walks through one home, a Store,
 a project, Branch and file calls, a Sandbox with a Workspace, a Workspace
@@ -32,7 +33,7 @@ scratch folder to `/tmp/demo`.
   daemon of the same build (see
   [step 4](#4-a-sandbox-a-workspace-and-a-commit)).
 
-No package is published.
+No package is published for 2.0 yet: build from source as above.
 
 ## 1. One home
 
