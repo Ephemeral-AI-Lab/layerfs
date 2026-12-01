@@ -625,8 +625,6 @@ export interface ProjectFamily {
   export(project: string, destination: string, options?: ProjectExportOptions): Promise<Result>;
   /** retire one project in its Store and remove its home entry */
   delete(project: string, options?: CallOptions): Promise<Result>;
-  /** remove a project's home entry that has no record */
-  prune(project: string, options?: CallOptions): Promise<Result>;
   /** hide one absolute path from the project's whole history; frees no bytes */
   hide_path(project: string, path: string, options?: CallOptions): Promise<Result>;
 }

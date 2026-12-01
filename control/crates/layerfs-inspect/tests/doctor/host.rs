@@ -266,7 +266,7 @@ fn an_orphan_project_folder_is_an_error_with_the_prune_fix() {
         "{report:?}"
     );
     assert!(
-        contains(&report, "layerfs project prune shop/orphan"),
+        contains(&report, "layerfs project delete shop/orphan"),
         "{report:?}"
     );
     // the doctor names the leftover; removing it is the call's effect

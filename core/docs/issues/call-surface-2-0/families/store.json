@@ -414,7 +414,7 @@
         "short": [
           "first connect: {\"projects\":[\"api\",\"web\"]}",
           "an empty database, or a connected Store changed: {\"ok\":true}",
-          "a dry run: {\"outcome\":\"tested\",\"here\":{\"ok\":true,\"latency_ms\":2,\"server_version\":\"17.6\"},\"machines\":[{\"machine\":\"lab\",\"ok\":false,\"step\":\"transport\",\"code\":\"Unavailable\",\"message\":\"machine lab cannot reach PostgreSQL Store shop-pg's server at db.internal: ...\"}]}"
+          "a dry run: {\"outcome\":\"tested\",\"here\":{\"ok\":true,\"latency_ms\":2,\"server_version\":\"17.6\"},\"machines\":[{\"machine\":\"lab\",\"step\":\"transport\",\"code\":\"Unavailable\",\"message\":\"machine lab cannot reach PostgreSQL Store shop-pg's server at db.internal: ...\"}]}"
         ],
         "long": "{\"ok\":true,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"outcome\":\"connected\",\"store\":\"shop-pg\",\"engine\":\"postgresql\",\"url\":\"postgres://db.internal:5432/shop\",\"user\":\"app\",\"synchronous_commit\":\"local\",\"machines\":[],\"here\":null}"
       },
@@ -423,16 +423,6 @@
           "today": "<name>",
           "now": "<store>",
           "why": "an existing thing is named by its own word, never `name`"
-        },
-        {
-          "today": "--auth",
-          "now": "--user, --password-stdin",
-          "why": "this computer is the one place a Store's URL and login are saved; machines attach and inherit both (owner, 2026-11-24)"
-        },
-        {
-          "today": "--machine",
-          "now": "store attach",
-          "why": "no machine has an address of its own"
         }
       ],
       "new_work": "Owner, 2026-11-24: the login is given to connect itself, checked from this process before anything is saved; the user is kept in the record and the password in the home's secret folder (kind `login`, by Store). A connect of a connected Store changes its address, user, password or synchronous_commit, keeping what it is not given, and must reach the same Store (binding) first. `outcome` is connected for a new Store and updated otherwise. Saved logins by name, --auth and --machine are gone."
@@ -520,10 +510,10 @@
       "profile": "full",
       "short": {
         "always": [
-          "ok",
           "outcome"
         ],
         "sometimes": [
+          "ok",
           "latency_ms"
         ]
       },
@@ -538,9 +528,9 @@
       "item": null,
       "examples": {
         "short": [
-          "{\"ok\":true,\"outcome\":\"attached\",\"latency_ms\":3}",
-          "an attached machine checked again: {\"ok\":true,\"outcome\":\"checked\",\"latency_ms\":2}",
-          "a dry run: {\"ok\":true,\"outcome\":\"tested\",\"latency_ms\":3}"
+          "{\"outcome\":\"attached\",\"latency_ms\":3}",
+          "an attached machine checked again: {\"outcome\":\"checked\",\"latency_ms\":2}",
+          "a dry run: {\"outcome\":\"tested\",\"latency_ms\":3}"
         ],
         "long": "{\"ok\":true,\"outcome\":\"attached\",\"store\":\"shop-pg\",\"machine\":\"lab\",\"latency_ms\":3,\"server_version\":\"17.6\"}"
       },

@@ -1,10 +1,10 @@
 //! The `project` calls that need this layer's reads of other entities:
 //! `project.delete`, which retires a project in its Store and removes the
 //! caller's home entry (spec §4), with the project-scope `Busy` checks of
-//! the Sandboxes that use it; `project.prune`, which removes only a home
-//! entry with no record; and the project reads, which take this layer's
-//! machine state (`project.get`, `project.list`). The other `project`
-//! calls are `layerfs-store`'s own.
+//! the Sandboxes that use it, and which removes the home entry of a project
+//! the home records not at all (the `project.prune` fold); and the project
+//! reads, which take this layer's machine state (`project.get`,
+//! `project.list`). The other `project` calls are `layerfs-store`'s own.
 use crate::admin::record::store::StoreRecord;
 use crate::data::project::record::intent::{self, DELETE, INIT};
 use crate::data::project::record::project::ProjectRecord;
@@ -16,7 +16,7 @@ use layerfs_home::lock::home as lock;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -46,7 +46,9 @@ pub fn list(home: &Path, request: &ProjectList, users: &dyn StoreUsers) -> Outco
 /// outcome is not known, recorded with no stack id, is resolved by that
 /// Store's list, read once: retired there when it is listed. Settling such
 /// an Init also removes the folder copy it sent ([`discard_copy`], spec
-/// v20). Answers `{ ok, home_entry_kept,
+/// v20). A name the home records not at all is not a delete: its entry, if
+/// any, is the leftover `project.prune` used to remove, and this call
+/// removes it ([`remove_recordless`]). Answers `{ ok, home_entry_kept,
 /// outcome, deleted_at }`; a home entry it could not remove is kept for the
 /// next run, the project being retired already.
 pub fn delete(
@@ -56,7 +58,14 @@ pub fn delete(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let (store, name) = (project.store.as_str(), project.project.as_str());
-    let prior = ProjectRecord::read(home, store, name)?.and_then(|record| record.op());
+    let record = ProjectRecord::read(home, store, name)?;
+    let Some(record) = record else {
+        // The home records no project of this name: the entry, if any, is a
+        // leftover with no record, and removing it is prune's old job, now
+        // this call's no-record arm.
+        return remove_recordless(home, project);
+    };
+    let prior = record.op();
     let left_init = prior
         .as_ref()
         .is_some_and(|op| op.name() == INIT && op.standing() != Standing::Running);
@@ -92,17 +101,18 @@ pub fn delete(
     outcome
 }
 
-/// `project.prune(project)`: removes the home's entry of a project the home
-/// has no record of, under the home's lock. It opens no Store and reads no
-/// project data: a Store not on record is `NotFound`; an entry that is on
-/// record (valid, broken or unreadable) is `Exists` with the delete's fix;
-/// a symlink or a file is refused; only a real folder with no record is
-/// removed. A whole Store folder with no record is not its business (`home
-/// doctor` names that one). Answers `{ ok, outcome: "pruned", project,
-/// store }`.
-pub fn prune(home: &Path, project: &ProjectRef) -> Outcome {
+/// Removes the home entry of a project the home records not at all: the
+/// leftover of an Init that never reached the Store, or of a delete from
+/// another home. It is `project.delete`'s no-record arm, sharing the checks
+/// and messages `project.prune` had: under the home's lock it reads the home
+/// only (no Store lease, no `intent`), a Store not on record is `NotFound`,
+/// an entry that is not there is `NoSuchProject`, a symlink or a file is
+/// refused `InvalidInput`, and only a real folder is removed. A Store that
+/// still lists a project of that name does not change that: the leftover is
+/// the home's own, and it goes. Answers
+/// `{ ok, home_entry_kept: false, outcome: "pruned" }`.
+fn remove_recordless(home: &Path, project: &ProjectRef) -> Outcome {
     let (store, name) = (project.store.as_str(), project.project.as_str());
-    let handle = project.to_string();
     let _lock = lock::take(home)?;
     if StoreRecord::read(home, store)?.is_none() {
         return Err(refused(
@@ -115,8 +125,8 @@ pub fn prune(home: &Path, project: &ProjectRef) -> Outcome {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(refused(
-                "NotFound",
-                format!("no entry for project {handle}"),
+                "NoSuchProject",
+                format!("no project {store}/{name}"),
             ));
         }
         Err(error) => return Err(failed(error)),
@@ -136,25 +146,12 @@ pub fn prune(home: &Path, project: &ProjectRef) -> Outcome {
             format!("{} is not a project folder", entry.display()),
         ));
     }
-    match ProjectRecord::read(home, store, name) {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            return Err(with_fix(
-                refused("Exists", format!("project {handle} is on record")),
-                format!("layerfs project delete {}", shell_word(&handle)),
-            ));
-        }
-        // a record that cannot be read is still on record: `prune` leaves
-        // the entry alone, and the record's own doctor names it
-        Err(refusal) => return Err(refusal),
-    }
     std::fs::remove_dir_all(&entry).map_err(failed)?;
     layerfs_home::record::generation::moved_above(&entry);
     Ok(SdkValue::map([
         ("ok", SdkValue::Bool(true)),
+        ("home_entry_kept", SdkValue::Bool(false)),
         ("outcome", SdkValue::text("pruned")),
-        ("project", SdkValue::text(&handle)),
-        ("store", SdkValue::text(store)),
     ]))
 }
 

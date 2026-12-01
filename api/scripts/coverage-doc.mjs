@@ -106,7 +106,9 @@ function usage(words) {
   for (const [, optionalPositional, repeated, bracketed, bracketedValue, bare, bareValue, positional] of words.matchAll(pattern)) {
     const flag = repeated ?? flagName(bracketed ?? bare);
     const value = (bracketedValue ?? bareValue)?.replace(/^<(.*)>$/, "$1");
-    if (flag === "with") continue;
+    // `--with` lists sections, no option; a doctor's `--fail-on` is the
+    // command's own switch, not an option of its call (`help.rs`)
+    if (flag === "with" || flag === "fail-on") continue;
     const snake = (text) => text.replaceAll("-", "_");
     if (optionalPositional) out.positionals.push({ name: snake(optionalPositional), optional: true });
     else if (positional) out.positionals.push({ name: snake(positional), optional: false });

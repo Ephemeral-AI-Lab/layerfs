@@ -81,15 +81,16 @@ pub(crate) fn run(probe: &Probe<'_>, node: &mut Node) {
         },
         Ok((_, None)) => {
             checks.fail(RECORD, format!("the home has no record of {handle}"));
-            // a real folder with no record is the one thing `project prune`
-            // removes; a link or an absent entry is left to the hand
+            // a real folder with no record is the one thing `project
+            // delete`'s no-record arm removes; a link or an absent entry is
+            // left to the hand
             let entry = paths::project_dir(probe.home, store, name);
             let folder = std::fs::symlink_metadata(&entry)
                 .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
             if folder {
                 checks.fix(
                     RECORD,
-                    format!("layerfs project prune {}", shell_word(handle)),
+                    format!("layerfs project delete {}", shell_word(handle)),
                 );
             }
             checks.evidence(RECORD, SdkValue::map([("recorded", SdkValue::Bool(false))]));

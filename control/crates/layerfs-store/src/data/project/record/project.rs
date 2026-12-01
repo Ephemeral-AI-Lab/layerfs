@@ -82,8 +82,8 @@ impl ProjectRecord {
     }
 
     /// The delete that clears a record this build cannot use: the project is
-    /// on record, so its entry (not a bare folder) is what `project prune`
-    /// refuses to touch.
+    /// on record, so its entry is the delete's own, never the no-record
+    /// leftover this call's delete removes alone.
     fn delete_fix(&self) -> String {
         format!(
             "layerfs project delete {store}/{name}",

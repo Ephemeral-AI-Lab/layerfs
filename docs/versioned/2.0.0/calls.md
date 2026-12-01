@@ -9,7 +9,7 @@ one file per call under its family in
 help, and the Node and Python functions are all built from that table, so
 the three front ends take the same arguments.
 
-There are 86 calls in ten families: `home` 6, `project` 9, `branch` 6,
+There are 85 calls in ten families: `home` 6, `project` 8, `branch` 6,
 `commit` 3, `file` 14, `sandbox` 7, `workspace` 8, `machine` 14, `store` 13
 and `backup` 6. `layerfs help` lists them, `layerfs help <family> [<call>]`
 prints one family or one call, and `layerfs help --json` prints the whole
@@ -332,7 +332,7 @@ $ layerfs home clear-log --detail
 (Four lines: the three above and the refused `file read` shown under
 [errors](#errors-and-exit-codes), all from the same run.)
 
-### `project` (9)
+### `project` (8)
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
@@ -342,7 +342,6 @@ $ layerfs home clear-log --detail
 | `stats` | `project` | `branch` (default `main`), `at` | entry counts and size of the tree at a Branch's head or a Commit |
 | `export` | `project`, `destination` | `branch` (default `main`), `at`, `on_progress` | exports a Branch's committed tree to a folder on this computer |
 | `delete` | `project` | — | retires one project in its Store and removes its home entry |
-| `prune` | `project` | — | removes a project's home entry that has no record |
 | `hide_path` | `project`, `path` | — | hides one absolute path from the project's whole history; frees no bytes |
 | `doctor` | `project` | `full`, `on_progress` | checks one project's record against its Store's own list; `--full` reads its data ([the doctors](#the-doctors)) |
 
@@ -410,16 +409,15 @@ An export is a read and records no `op`.
   (the project is retired; run `delete` again to remove the entry); long:
   `ok, home_entry_kept, outcome ("deleted"), deleted_at`. Running it again
   clears a `broken` `unresolved` project, including the entry of an Init
-  that never reached the Store.
-- **`prune`** removes only a real folder under
-  `store/<store>/project/<project>/` that has no `record.json`, under the
-  home lock and without opening the Store. It is the fix for the leftover
-  an Init that never reached the Store (or a delete from another home)
-  leaves, and `project init` of that name answers `NameTaken` with it. A
-  Store the home does not record is `NotFound`; an entry on record (valid,
-  broken or unreadable) is `Exists` with `fix: layerfs project delete
-  <project>`; a symlink is `InvalidInput`. Short: `{"ok":true}`; long:
-  `ok, outcome ("pruned"), project, store`.
+  that never reached the Store. A name the home records not at all is not a
+  delete: its entry, if any, is the leftover an Init that never reached the
+  Store (or a delete from another home) leaves, and `delete` removes it
+  under the home lock, opening no Store and writing no intent (the fold of
+  `project prune` into this call, v23): `outcome ("pruned")`, with
+  `home_entry_kept: false`. A Store the home does not record is `NotFound`;
+  a name with no entry is `NoSuchProject`; a symlink or a plain file is
+  `InvalidInput`; a folder that has a record is the delete's own, never
+  this left-over arm.
 - **`hide_path`** (was `remove_file`, removed with no alias) writes a
   marker, not a Commit: it hides the path across the project's history and
   frees no bytes; the marker frontier governs later re-creations. Short:

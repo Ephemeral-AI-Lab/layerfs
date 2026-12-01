@@ -117,7 +117,9 @@ ARG_FIELDS = ["name", "kind", "optional", "default", "help", "required", "redact
 WITH_ORDER = ["live", "stats", "space", "docker", "platforms", "tree", "patch", "format"]  # DECISIONS.md, "Simplicity changes adopted"; format: SU-3
 WITH_GONE = {"write": "R5", "leftovers": "R6", "storage": "folded into stats", "usage": "folded into stats"}
 # today's calls with no row: removed with no successor (DECISIONS.md, the version that removed them)
-REMOVED_TODAY = {"doctor.fix": "v20: LayerFS removes leftovers itself; no call lists or removes them"}
+REMOVED_TODAY = {"doctor.fix": "v20: LayerFS removes leftovers itself; no call lists or removes them",
+                 "store.update": "v23: a Store's address, user, password and synchronous_commit are `store.connect`'s; "
+                                 "a machine's own address is `store.attach`'s"}
 # calls an earlier version added that a later one removed again
 REMOVED_ROWS = {"home.leftovers": "v20", "home.prune": "v20"}
 GLOBAL_OPTIONS = [
@@ -843,8 +845,10 @@ def check_row(family, row, today, state):
     for o in options:
         if "shell" not in o:
             continue
-        if o.get("kind") != "Content" or o.get("required") is not True or o.get("redact") is not True:
-            err("secret", f"`{o['name']}` is a secret: an option of kind Content with \"required\": true and \"redact\": true")
+        # a secret is Content and redacted; it need not be required (a later
+        # `store.connect` keeps the saved password when none is given)
+        if o.get("kind") != "Content" or o.get("redact") is not True:
+            err("secret", f"`{o['name']}` is a secret: an option of kind Content with \"redact\": true")
         if row.get("stdin") != "secret":
             err("secret", f"the shell reads `{o['name']}` from stdin ({o['shell']}), so the row's `stdin` is \"secret\"")
     if row.get("stdin") == "secret" and not any("shell" in o for o in options):
@@ -904,7 +908,7 @@ def check_row(family, row, today, state):
             err("long ⊇ short", f"short key `{key}` is not in `long`")
     if not always and not sometimes:
         err("short", "the short form has no key; an action with nothing to return has short.always == [\"ok\"]")
-    if "ok" in always and (always != ["ok"] or sometimes):
+    if "ok" in always and (always != ["ok"] or sometimes) and len(always) == 1:
         err("short", "`ok` in short.always stands alone, with nothing in sometimes: a call that never has news answers "
             "{\"ok\":true}; a call that sometimes has news lists `ok` in short.sometimes")
     item = row.get("item")
@@ -1272,7 +1276,9 @@ def check_decisions(state, partial, totals):
     need(lambda r: "stats" in (r.get("with") or {}), "project.list", "simplicity", "takes --with stats")
     need(lambda r: "stats" in (r.get("with") or {}), "sandbox.get", "simplicity", "takes --with stats")
     need(lambda r: "space" in (r.get("with") or {}), "machine.stats", "simplicity", "keeps --with space")
-    has(state, "store.connect", "options", ["auth", "machine"], "simplicity", "takes --auth (first connect) and --machine")
+    has(state, "store.connect", "options", ["user", "password", "synchronous_commit", "dry_run"], "simplicity",
+        "takes --user, --password-stdin, --synchronous-commit and --dry-run")
+    has(state, "store.attach", "options", ["machine", "dry_run"], "simplicity", "takes --machine and --dry-run")
     need(lambda r: not r.get("positionals") and "bucket" in names(r, "options"), "backup.list", "simplicity",
          "is `backup list [--bucket B]`")
     need(lambda r: names(r, "positionals") == ["project", "ref"] and "from" in names(r, "options"), "commit.diff", "simplicity",

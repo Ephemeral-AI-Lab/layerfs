@@ -8,12 +8,13 @@ use layerfs_home::names::{MachineName, StoreName};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 
-/// Its answer: `ok` and the outcome (`attached`, `checked` for an
-/// attached machine checked again, or `tested` for a dry run), with what
-/// the check measured.
+/// Its answer: the outcome (`attached`, `checked` for an attached machine
+/// checked again, or `tested` for a dry run) with what the check measured;
+/// `ok` is news only as the whole answer, so the shaper drops it whenever
+/// the outcome is there.
 const FORM: Form = Form::of(
-    &["ok", "outcome"],
-    &["latency_ms"],
+    &["outcome"],
+    &["ok", "latency_ms"],
     &[
         "ok",
         "outcome",

@@ -16,7 +16,7 @@ test("every call is in exactly one bucket, and admin adds the work bucket", () =
   assert.equal(table.length, 85);
   const buckets = table.map(bucketOf);
   assert.equal(buckets.filter((bucket) => bucket === "work").length, 17);
-  assert.equal(buckets.filter((bucket) => bucket === "admin").length, 67);
+  assert.equal(buckets.filter((bucket) => bucket === "admin").length, 68);
   assert.ok(buckets.every((bucket) => bucket === "work" || bucket === "admin"));
   // every entry names its own profile (call surface 2.0); the monitoring calls
   // a UI polls (machine.stats, files, log) are `full` rows

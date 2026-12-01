@@ -332,7 +332,17 @@ home entry cannot be removed, the call still succeeds with
 entry. Running it again also clears a `broken` `unresolved` project,
 including the entry of an Init that never reached the Store
 ([`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs)).
-The long form is `ok, home_entry_kept, outcome ("deleted"), deleted_at`.
+A name the home records not at all is not a delete: its entry, if any, is
+the leftover an Init that never reached the Store, or a delete from
+another home, leaves. The call removes it under the home's lock, opening
+no Store and writing no intent, and answers `outcome: "pruned"` with
+`home_entry_kept: false` — the behaviour `project.prune` had, folded into
+this call (v23). That arm is `NotFound` for a Store the home does not
+record, `NoSuchProject` for a name with no entry, and `InvalidInput` for a
+symlink or a plain file; an entry that has a record is never this arm's
+([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs)
+`remove_recordless`).
+The long form is `ok, home_entry_kept, outcome ("deleted" or "pruned"), deleted_at`.
 
 | Refusal | When | Source |
 | --- | --- | --- |

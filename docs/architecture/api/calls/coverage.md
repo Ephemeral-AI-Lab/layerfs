@@ -42,7 +42,7 @@ check and proves a missing, renamed or extra call is reported.
 
 <!-- BEGIN GENERATED: api/scripts/coverage-doc.mjs -->
 
-86 calls in 10 families, counted from the Node table. Calls present: Node 86, Python 86, Python `aio` 86, CLI 86, MCP 86 (17 in `work`, 69 admin only).
+85 calls in 10 families, counted from the Node table. Calls present: Node 85, Python 85, Python `aio` 85, CLI 85, MCP 85 (17 in `work`, 68 admin only).
 
 Argument names that are Python keywords: from.
 
@@ -63,7 +63,6 @@ Front-end problems: none.
 | `project.doctor` | project | full, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `project.export` | project, destination | branch, at, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | yes | yes | admin |
-| `project.prune` | project | - | yes | yes | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | yes | yes | admin |
 | `branch.list` | project | prefix, exclude_prefix, limit, cursor | yes | yes | yes | yes | admin |
 | `branch.get` | project, branch | - | yes | yes | yes | yes | admin |
@@ -88,20 +87,21 @@ Front-end problems: none.
 | `file.mv` | project, branch, from, to | expected, message | yes | yes | yes | yes | yes |
 | `file.cp` | project, branch, from, to | expected, message | yes | yes | yes | yes | admin |
 | `file.apply` | project, branch, changes | expected, message | yes | yes | yes | yes (stdin/--from) | admin |
-| `sandbox.create` | project, name | machine, image, mount, writeback, on_progress() | yes | yes | yes | yes (--progress) | yes |
+| `sandbox.create` | name | machine, image, workspaces, on_progress() | yes | yes | yes | yes (--progress) | yes |
 | `sandbox.list` | - | project, machine, limit, cursor | yes | yes | yes | yes | admin |
 | `sandbox.get` | sandbox | - | yes | yes | yes | yes | admin |
 | `sandbox.remove` | sandbox | force, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `sandbox.files` | sandbox, ?path | depth, limit, cursor, byte_offset, byte_length | yes | yes | yes | yes | admin |
-| `sandbox.log` | sandbox | limit, cursor | yes | yes | yes | yes | admin |
+| `sandbox.log` | sandbox | store, limit, cursor | yes | yes | yes | yes | admin |
 | `sandbox.doctor` | sandbox | on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `workspace.list` | - | sandbox, limit, cursor | yes | yes | yes | yes | yes |
-| `workspace.mount` | sandbox, branch | name, writeback | yes | yes | yes | yes | admin |
+| `workspace.mount` | project, branch | sandbox, host, path, name, writeback | yes | yes | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes | yes | yes |
 | `workspace.commit` | workspace | message, expected, force | yes | yes | yes | yes | yes |
 | `workspace.unmount` | workspace | discard, force | yes | yes | yes | yes | admin |
 | `workspace.status` | workspace | path | yes | yes | yes | yes | yes |
+| `workspace.changes` | workspace | path, limit, cursor | yes | yes | yes | yes | admin |
 | `machine.list` | - | - | yes | yes | yes | yes | admin |
 | `machine.get` | machine | - | yes | yes | yes | yes | admin |
 | `machine.images` | machine | - | yes | yes | yes | yes | admin |
@@ -114,7 +114,7 @@ Front-end problems: none.
 | `machine.stop` | machine | force, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `machine.create` | name, platform | cpus, memory, disk, image, os_image, on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `machine.remove` | machine | on_progress() | yes | yes | yes | yes (--progress) | admin |
-| `machine.update` | machine | cpus, memory, image, docker, wsl, daemon | yes | yes | yes | yes | admin |
+| `machine.update` | machine | cpus, memory, image, docker, wsl, daemon, workspaces | yes | yes | yes | yes | admin |
 | `machine.doctor` | machine | on_progress() | yes | yes | yes | yes (--progress) | admin |
 | `store.list` | - | machine | yes | yes | yes | yes | admin |
 | `store.get` | store | - | yes | yes | yes | yes | admin |

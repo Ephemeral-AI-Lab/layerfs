@@ -488,10 +488,11 @@ fn project_init_name_collision_reports_holder_and_source() {
 }
 
 /// A folder with no record is not a project: `project init` refuses the name
-/// with the `project prune` line that removes the leftover. A record that
-/// cannot be read is still on record, so it gets no prune line.
+/// with the `project delete` line that removes the leftover, the no-record
+/// arm of `project.delete`. A record that cannot be read is still on record,
+/// so it gets no such line.
 #[test]
-fn project_init_names_project_prune_for_a_leftover_with_no_record() {
+fn project_init_names_project_delete_for_a_leftover_with_no_record() {
     let home = private_home("orphan-init");
     let folder = tempdir("orphan-init-folder");
     std::fs::write(folder.join("README"), b"left\n").unwrap();
@@ -511,12 +512,12 @@ fn project_init_names_project_prune_for_a_leftover_with_no_record() {
     assert_eq!(refusal.code, "Exists", "{}", refusal.message);
     assert_eq!(
         refusal.detail.get_text("fix"),
-        Some("layerfs project prune shop/leftover"),
+        Some("layerfs project delete shop/leftover"),
         "{refusal:?}"
     );
     assert!(leftover.exists(), "init removed the leftover");
 
-    // a record that cannot be read is on record: no prune line
+    // a record that cannot be read is on record: no delete line
     let broken = paths::project_dir(&home, "shop", "broken");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join("record.json"), "{not json").unwrap();
@@ -530,6 +531,135 @@ fn project_init_names_project_prune_for_a_leftover_with_no_record() {
     );
     assert_eq!(refusal.code, "Exists", "{}", refusal.message);
     assert_eq!(refusal.detail.get_text("fix"), None, "{refusal:?}");
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// The fold: `project.delete` removes a home entry the home records not at
+/// all, with `project.prune`'s checks and messages — under the home's lock,
+/// with no Store lease and no intent. An entry on record is the delete's
+/// own, never this no-record arm.
+#[test]
+fn project_delete_removes_a_leftover_with_no_record() {
+    let home = private_home("leftover-delete");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    // a real folder with no record is the leftover
+    let orphan = paths::project_dir(&home, "shop", "orphan");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("sealed.sqlite"), b"leftover").unwrap();
+    let deleted = ok(
+        &home,
+        "project.delete",
+        &[
+            ("project", t("shop/orphan")),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
+    assert_eq!(deleted.get_text("outcome"), Some("pruned"), "{deleted:?}");
+    assert_eq!(
+        deleted.get("home_entry_kept"),
+        Some(&SdkValue::Bool(false)),
+        "{deleted:?}"
+    );
+    assert!(!orphan.exists(), "the leftover is gone");
+
+    // no entry at all is the delete's own no-project refusal
+    let refusal = refused(&home, "project.delete", &[("project", t("shop/none"))]);
+    assert_eq!(refusal.code, "NotFound", "{refusal:?}");
+    assert_eq!(
+        refusal.detail.get_text("code"),
+        Some("NoSuchProject"),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.message, "no project shop/none", "{refusal:?}");
+
+    // a Store the home does not record is not this call's leftover
+    let refusal = refused(&home, "project.delete", &[("project", t("nope/x"))]);
+    assert_eq!(refusal.code, "NotFound", "{refusal:?}");
+    assert!(
+        refusal.message.contains("no Store named nope"),
+        "{refusal:?}"
+    );
+
+    // a symlink and a plain file are left to the hand
+    let target = home.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let linked = paths::project_dir(&home, "shop", "linked");
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    let refusal = refused(&home, "project.delete", &[("project", t("shop/linked"))]);
+    assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    assert!(
+        target.exists() && linked.exists(),
+        "the link is left to the hand"
+    );
+    // a plain file is not a folder at all: its `record.json` cannot be read
+    // (`ENOTDIR`), so the delete's own record read refuses it before the
+    // leftover arm ever sees it
+    let file = paths::project_dir(&home, "shop", "plain");
+    std::fs::write(&file, b"x").unwrap();
+    let refusal = refused(&home, "project.delete", &[("project", t("shop/plain"))]);
+    assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    assert!(file.exists(), "a file is left to the hand");
+
+    // a record that cannot be read is still on record: not the leftover arm
+    let held = paths::project_dir(&home, "shop", "held");
+    std::fs::create_dir_all(&held).unwrap();
+    std::fs::write(held.join("record.json"), "{not json").unwrap();
+    let refusal = refused(&home, "project.delete", &[("project", t("shop/held"))]);
+    assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    assert!(held.exists(), "an entry on record is left alone");
+
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Prune's decision is kept: the leftover goes even when the Store still
+/// lists a project of that name. Only the home entry is removed; the Store's
+/// project stays, so a later `project init` meets the Store's own holder.
+#[test]
+fn project_delete_removes_a_leftover_whose_project_the_store_lists() {
+    let home = private_home("leftover-listed");
+    let folder = tempdir("leftover-listed-folder");
+    std::fs::write(folder.join("README"), b"left\n").unwrap();
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/api")),
+            ("folder", t(&folder.display().to_string())),
+        ],
+    );
+    // the record goes but the folder stays behind: the leftover a delete
+    // from another home leaves, while the Store still lists `api`
+    std::fs::remove_file(paths::project_record(&home, "shop", "api")).unwrap();
+    let entry = paths::project_dir(&home, "shop", "api");
+    assert!(entry.is_dir());
+    std::fs::write(entry.join("kept"), b"left behind").unwrap();
+    let deleted = ok(
+        &home,
+        "project.delete",
+        &[("project", t("shop/api")), ("detail", SdkValue::Bool(true))],
+    );
+    assert_eq!(deleted.get_text("outcome"), Some("pruned"), "{deleted:?}");
+    assert!(!entry.exists(), "the local leftover is gone");
+
+    // the Store's project is untouched: init of the same name meets its holder
+    let refusal = refused(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/api")),
+            ("folder", t(&folder.display().to_string())),
+        ],
+    );
+    assert_eq!(refusal.code, "Exists", "{refusal:?}");
+    assert_eq!(
+        refusal.detail.get_text("source"),
+        Some("store"),
+        "{refusal:?}"
+    );
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(folder);
@@ -804,6 +934,7 @@ fn move_and_sandbox_repair_an_existing_incomplete_project_record() {
 
     // Case 1: Store is on worker with a pre-fix 88-byte host record; move to native repairs it.
     write_stub(12345);
+    // the stub cannot be used: its record has no complete manifest
     assert_eq!(
         layerfs_store::data::project::record::discovery::project(
             Some(&home),
@@ -812,7 +943,7 @@ fn move_and_sandbox_repair_an_existing_incomplete_project_record() {
         )
         .err()
         .map(|r| r.code),
-        Some("NoSuchProject".to_owned())
+        Some("Failed".to_owned())
     );
     let doc_before = ok(
         &home,
@@ -862,7 +993,7 @@ fn move_and_sandbox_repair_an_existing_incomplete_project_record() {
         )
         .err()
         .map(|r| r.code),
-        Some("NoSuchProject".to_owned())
+        Some("Failed".to_owned())
     );
     ok(
         &home,

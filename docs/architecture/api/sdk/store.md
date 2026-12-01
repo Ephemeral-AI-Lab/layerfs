@@ -36,7 +36,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 | [`store.create`](#storecreate) | sqlite | `{ ok }` | `admin` |
 | [`store.connect`](#storeconnect) | PostgreSQL | `{ projects }`, or `{ ok }` | `admin` |
 | [`store.disconnect`](#storedisconnect) | PostgreSQL | `{ ok }` | `admin` |
-| [`store.attach`](#storeattach) | PostgreSQL | `{ ok, outcome }` | `admin` |
+| [`store.attach`](#storeattach) | PostgreSQL | `{ outcome }` | `admin` |
 | [`store.detach`](#storedetach) | PostgreSQL | `{ ok }` | `admin` |
 | [`store.move`](#storemove) | sqlite | `{ moved_bytes }` | `admin` |
 | [`store.remove`](#storeremove) | sqlite | `{ ok }`, or `{ left }` | `admin` |
@@ -445,7 +445,7 @@ Python  layerfs.store.attach(store, *, machine, dry_run=None)
 
 | Answer | Keys |
 | --- | --- |
-| short | `ok`, `outcome`; when set: `latency_ms` |
+| short | `outcome`; when set: `ok`, `latency_ms` |
 | long | `ok, outcome, store, machine, latency_ms, server_version` |
 | call | writes one call-log line; MCP `admin` |
 

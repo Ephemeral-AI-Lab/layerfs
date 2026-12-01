@@ -27,22 +27,25 @@ and `ready` only when its `installed` manifest is present and decodes
 (`ProjectRecord::complete` and `ready`). `project.get`/`project.list`, the
 home tree and `project doctor`'s `project.record` take that one decision: a
 record that exists but cannot be used is `broken` `failed`, fixed by
-`layerfs project delete <store>/<project>`. It is not a folder to
-`project prune`, which only removes a folder with no record. A PostgreSQL
+`layerfs project delete <store>/<project>`. It is not the no-record arm of
+`project.delete`, which only removes a folder with no record. A PostgreSQL
 record (its `stack` is the identity) and a sqlite record placed on a worker
 are exempt: the worker writes and reads that record on its machine.
 
-## Leftover entries (`project prune`)
+## Leftover entries (`project delete`)
 
 A real folder under `store/<store>/project/` with no record is not a
 project: it is the leftover of an Init that never reached the Store, or of
 a delete from another home. `home doctor` reports it as an error whose fix
-is `layerfs project prune <store>/<project>`; `project init` of that name
-answers `NameTaken` with the same fix. `project.prune` reads the home only,
-takes its lock and opens no Store: a Store the home does not record is
-`NotFound`, an entry on record (valid, broken or unreadable) is `Exists`
-with `layerfs project delete <store>/<project>`, a symlink is
-`InvalidInput`, and only a real folder with no record is removed.
+is `layerfs project delete <store>/<project>`; `project init` of that name
+answers `NameTaken` with the same fix. A name the home records not at all
+is `project.delete`'s no-record arm (the fold of `project.prune`, v23): it
+reads the home only, takes its lock and opens no Store — no lease, no
+intent. A Store the home does not record is `NotFound`, a name with no
+entry is `NoSuchProject`, a symlink or a plain file is `InvalidInput`, and
+only a real folder with no record is removed, answering
+`outcome ("pruned")`, `home_entry_kept: false`. The Store may still list a
+project of that name: the leftover is the home's own, and it goes.
 
 ## Init (`family.rs`, `add.rs`, `postgres_init.rs`, `init.rs`)
 

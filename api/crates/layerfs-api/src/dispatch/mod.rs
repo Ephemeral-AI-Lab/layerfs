@@ -6,7 +6,7 @@
 //! refusal every front end answers and the doctors' shared answer) and the
 //! one dispatcher with its call log line (`run/`, #659); moved back from
 //! `layerfs-control` by layerfs-project#107, laid out by #828.
-//! The 83 entries in ten families live beside it (`families/`), one folder
+//! The 85 entries in ten families live beside it (`families/`), one folder
 //! per family and one file per call; each function here that needs them
 //! takes that list.
 pub mod answer;

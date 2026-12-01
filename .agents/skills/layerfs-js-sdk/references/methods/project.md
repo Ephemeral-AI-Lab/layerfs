@@ -17,7 +17,6 @@ project.get(project)
 project.stats(project, { branch, at })
 project.export(project, destination, { branch, at, on_progress })
 project.delete(project)
-project.prune(project)
 project.hide_path(project, path)
 project.doctor(project, { full, on_progress })
 ```
@@ -143,21 +142,15 @@ stays until a later `store.compact`. Short: `{"ok":true}`, or
 again). Refused `Busy` while a Sandbox of the project is recorded or another
 call's `op` holds it.
 
-## `project.prune`
-
-Removes a real folder under `store/<store>/project/` that has no
-`record.json`: the leftover of an Init that never reached the Store, or of a
-delete from another home. It reads the home only, takes its lock and opens
-no Store. A Store the home does not record is `NotFound`; an entry on
-record (valid, broken or unreadable) is `Exists` with
-`fix: layerfs project delete <project>`; a symlink is `InvalidInput`. An
-entry that exists only because a project is on record is `delete`'s, never
-`prune`'s. `project init` of such a name answers `NameTaken` with the prune
-line. Short: `{ ok: true }`; long: `ok, outcome ("pruned"), project, store`.
-
-```js
-await layerfs.project.prune("shop/orphan");
-```
+A name the home records not at all is not a delete: a real folder with no
+`record.json` is the leftover of an Init that never reached the Store, or of
+a delete from another home, and the call removes it (prune's old job, folded
+in). That arm reads the home only, takes its lock and opens no Store; it
+answers `outcome ("pruned")`, `home_entry_kept: false`. A Store the home does
+not record is `NotFound`; a name with no entry `NoSuchProject`; a symlink or
+a plain file `InvalidInput`; an entry on record (valid, broken or unreadable)
+is the delete's own, never this leftover arm. `project init` of a leftover's
+name answers `NameTaken` with the `layerfs project delete <project>` fix.
 
 ## `project.hide_path`
 
@@ -183,5 +176,5 @@ $ layerfs project doctor shop/api                                              #
 {"ok":true}
 ```
 
-An agent working on a project never needs `delete`, `prune` or `hide_path`; they are
+An agent working on a project never needs `delete` or `hide_path`; they are
 for whoever owns the home.
