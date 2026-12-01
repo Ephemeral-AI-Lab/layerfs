@@ -107,7 +107,7 @@ report that a check was not run and why:
 | `node api/scripts/coverage-doc.mjs --check` | the coverage block (needs the built CLI and addon) |
 | `node api/scripts/mcp-profiles.mjs --check` | the MCP profile block |
 
-Each command runs with a wall timeout of at most 120 seconds. CI reports and
+Each command runs with a wall timeout of at most 120 seconds. CI is off and
 never gates; a green run is not verification of a doc change.
 
 ## In the commit and pull request

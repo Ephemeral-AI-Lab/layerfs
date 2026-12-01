@@ -22,40 +22,10 @@
 # suite.
 name: store-ext4
 
+# CI is off on every branch, main included (owner, 2026-12-02): this
+# workflow runs only when started by hand (Actions tab or
+# `gh workflow run`).
 on:
-  push:
-    branches: [main]
-    paths:
-      - "core/**"
-      - "engine/**"
-      - "control/**"
-      - "api/crates/**"
-      - "!api/crates/layerfs-node/**"
-      - "Cargo.*"
-      - ".config/**"
-      - "tools/ci/**"
-      - ".cargo/**"
-      - ".github/workflows/store-ext4.yml"
-      - "!**/*.md"
-  pull_request:
-    # Pull requests run only for main; layerfs_v2_0_0 and every other base run
-    # nothing (owner, 2026-11-16 and 2026-11-24)
-    branches: [main]
-    paths:
-      - "core/**"
-      - "engine/**"
-      - "control/**"
-      - "api/crates/**"
-      - "!api/crates/layerfs-node/**"
-      - "Cargo.*"
-      - ".config/**"
-      - "tools/ci/**"
-      - ".cargo/**"
-      - ".github/workflows/store-ext4.yml"
-      - "!**/*.md"
-  schedule:
-    # After nightly.yml's 04:23 UTC run; the two lanes never share runner time.
-    - cron: "47 4 * * *"
   workflow_dispatch:
 
 permissions:

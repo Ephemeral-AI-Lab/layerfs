@@ -19,8 +19,8 @@ compatibility in 2.0).
 
 It is a **pre-release**: the [release requirements](#release-requirements)
 are not all met, and the pre-release exists so that the merged 2.0 tree gets
-its first CI lanes on `main`, its first installs from published packages and
-outside use before 2.0.0 itself. How to use it is the
+its first installs from published packages and outside use before 2.0.0
+itself. How to use it is the
 [2.0.0 manual](../../versioned/2.0.0/README.md); what it does not do is its
 [limitations](../../versioned/2.0.0/limitations.md).
 
@@ -176,7 +176,7 @@ Durable: `NOT_RUN — disabled by owner until explicit reauthorization`.
 | #533 step-19 terminal pass: the twelve cells 12/12 on all seven machine kinds of that time and two Linux rows, on one Mac, debug builds; R2, Windows and Durable NOT_RUN ([record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/TERMINAL-PASS.md)) | `6837bcfce2`, 2026-11-02 | **No.** It predates PostgreSQL attach, GC, the Normal profile, the #838 restructure, host mode and the FUSE changes, and three of its machine kinds are removed |
 | 2.0.0 interface report ([report](../../general/interface-report-2.0.0.md)) and artifact qualification ([report](../../general/artifact-qualification-2.0.0.md)) | merge of #584 and later, early November | **No.** Dated records; some of their gaps are fixed since |
 | Per-PR checks, recorded in each pull request | each PR's head | Partly: each covers its own change at its own base |
-| GitHub Actions lanes | none | **No.** CI runs only for `main` (owner, 2026-11-16 and 2026-11-24), so no lane has run on `layerfs_v2_0_0`. The first fast and nightly lanes on 2.0 code run after the merge into `main` |
+| GitHub Actions lanes | none | **No.** No lane ran on `layerfs_v2_0_0` (CI ran only for `main`, owner 2026-11-16 and 2026-11-24), and CI is off on every branch since 2026-12-02: a lane runs only when started by hand |
 
 ## Release requirements
 
@@ -245,9 +245,11 @@ The largest growth is PostgreSQL Store support in `layerfs-persistence`
 
 ## Before the tag
 
-- Merge `layerfs_v2_0_0` into `main`. `main` has five commits the branch does
-  not (the README note pointing at `layerfs_v2_0_0`, CI for `main` only, the
-  lessons pointer); drop the README note in the merge.
+- Merge `layerfs_v2_0_0` into `main`: #869 carries it, with a merge of
+  `main` that keeps this tree (`git merge -s ours`), because `main`'s five
+  extra commits (the README note pointing at `layerfs_v2_0_0`, CI for `main`
+  only, the lessons pointer) are covered or replaced here. CI is off on every
+  branch (owner, 2026-12-02).
 - The root README is updated for the pre-release (badges, status, what's new,
   a 2.0 quickstart, the 1.0.0 results labelled as such). Point its badge at the
   GitHub release once the tag exists. The [documentation index](../../README.md)

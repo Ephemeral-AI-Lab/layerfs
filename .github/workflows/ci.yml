@@ -9,37 +9,10 @@
 # api/crates (layerfs-api, layerfs-cli, layerfs-python) are included.
 name: ci
 
+# CI is off on every branch, main included (owner, 2026-12-02): this
+# workflow runs only when started by hand (Actions tab or
+# `gh workflow run`).
 on:
-  push:
-    branches: [main]
-    paths:
-      - "core/**"
-      - "engine/**"
-      - "control/**"
-      - "api/crates/**"
-      - "!api/crates/layerfs-node/**"
-      - "Cargo.*"
-      - ".config/**"
-      - "tools/**"
-      - ".cargo/**"
-      - ".github/workflows/ci.yml"
-      - "!**/*.md"
-  pull_request:
-    # Pull requests run only for main; layerfs_v2_0_0 and every other base run
-    # nothing (owner, 2026-11-16 and 2026-11-24)
-    branches: [main]
-    paths:
-      - "core/**"
-      - "engine/**"
-      - "control/**"
-      - "api/crates/**"
-      - "!api/crates/layerfs-node/**"
-      - "Cargo.*"
-      - ".config/**"
-      - "tools/**"
-      - ".cargo/**"
-      - ".github/workflows/ci.yml"
-      - "!**/*.md"
   workflow_dispatch:
 
 permissions:

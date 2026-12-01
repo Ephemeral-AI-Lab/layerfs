@@ -17,7 +17,7 @@ assignment. Earlier wording of these guides is in the
 | Normal / WAL / synchronous=NORMAL is the only SQLite Store profile (Disposable removed 2026-11-23); Durable execution is `NOT_RUN` | [Persistence profile](#active-persistence-profile--owner-direction-2026-11-17) |
 | One attempted operation: no automatic retry, busy handler, refresh or replay | [§4](#4-code-build-and-docs) |
 | Build tests with `--no-run` first; every test command stops at 120 s, and reaching it is a hang | [§4](#4-code-build-and-docs) |
-| CI reports and never gates; verify your own change and report checks and gaps | [§4](#4-code-build-and-docs) |
+| CI is off on every branch, `main` included; it never gates. Verify your own change and report checks and gaps | [§4](#4-code-build-and-docs) |
 | No new dependency an existing crate covers; no third-party patch, fork or vendor except the fuser Git fork | [§4](#4-code-build-and-docs) |
 | Refactors delete tests that are tricky to adapt; never weaken a surviving assertion | [§4](#4-code-build-and-docs) |
 | Architecture docs change in the same commit as the code | [§4](#4-code-build-and-docs) |
@@ -307,15 +307,14 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
 - **Scope each loop's tests to the change.** After a fix, run what the diff
   can reach; run the full covering checks once, at final identity. How to
   select and group them: [test speed-ups](docs/general/test-speed.md).
-- **CI reports; it never gates** (owner, 2026-10-23). `.github/workflows/ci.yml`
-  runs fmt, guards, Clippy and the fast tests after a push or pull request,
-  `nightly.yml` the slow and FUSE mount tests, `format.yml` the Ruff check;
-  [tools/ci_tests.py](tools/ci_tests.py) picks the lanes. CI runs for
-  `main`: pushes to it and pull requests into it (owner, 2026-11-16), the
-  report-only `store-ext4` Store lane included; `layerfs_v2_0_0` and every
-  other branch run no lane, stacked pull requests included (owner,
-  2026-11-24). Nothing runs before a push and nothing is required: do not
-  wait for CI or treat a green run as verification. Verify the changed scope with
+- **CI is off; it never gates** (owner, 2026-10-23; off on every branch,
+  `main` included, 2026-12-02). No push, pull request or schedule starts a
+  lane: `.github/workflows/ci.yml` (fmt, guards, Clippy and the fast tests),
+  `nightly.yml` (the slow and FUSE mount tests), `format.yml` (the Ruff
+  check) and `store-ext4.yml` (the report-only Store lane) run only when
+  started by hand (`workflow_dispatch`);
+  [tools/ci_tests.py](tools/ci_tests.py) still picks their lanes. Nothing is
+  required: do not wait for CI or treat a green run as verification. Verify the changed scope with
   the [product checks](engine/AGENTS.md#checks-and-completion) and report
   checks and gaps. `tools/preflight.sh` stays retired; restore no equivalent
   wrapper. An empty guard scan proves no implementation.

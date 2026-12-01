@@ -20,7 +20,7 @@ repeat them:
 | fuser Git source and revision | [engine guide](../../engine/AGENTS.md#fuser-git-source) |
 | When architecture docs must change | [architecture doc update policy](architecture-doc-update.md) |
 | Release waivers | [release policy](../general/release-policy.md) |
-| CI reports and never gates | root `AGENTS.md` §4 |
+| CI is off and never gates | root `AGENTS.md` §4 |
 
 The policy applies to PRs into a release branch (`main`, `layerfs_v2_0_0`).
 A PR into a feature branch can be reviewed the same way. The PR that merges a

@@ -10,9 +10,10 @@
 #           negotiation_flags needs one test thread.
 name: nightly
 
+# CI is off on every branch, main included (owner, 2026-12-02): this
+# workflow runs only when started by hand (Actions tab or
+# `gh workflow run`).
 on:
-  schedule:
-    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions:
