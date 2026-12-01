@@ -5,6 +5,8 @@
 //! here fails; they run at integration. The SQLite files of other formats
 //! for the `format` display (M) are copies of a current Store whose header
 //! `user_version` is rewritten: a display test, never an upgrade test.
+#[path = "../support/postgres_url.rs"]
+mod postgres_url;
 #[path = "../support/root.rs"]
 mod root;
 #[path = "../support/worker_store.rs"]
@@ -293,12 +295,9 @@ fn needs_w1_a_current_postgresql_store_answers_current() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     layerfs_home::disk::open(&home).unwrap();
-    // a trust server: the URL's user is the login, any password passes
-    let (scheme, after) = url.split_once("://").unwrap();
-    let (user, address) = after.split_once('@').unwrap();
-    let address = format!("{scheme}://{address}");
-    layerfs_store::backend::postgresql::login::save(&home, "shop", "unused").unwrap();
-    StoreRecord::connected("shop", &address, user, &schema, "off")
+    let pg = postgres_url::TestPostgres::parse(&url);
+    layerfs_store::backend::postgresql::login::save(&home, "shop", &pg.password).unwrap();
+    StoreRecord::connected("shop", &pg.address, &pg.user, &schema, "off")
         .with("binding", SdkValue::Bytes(b"w2-804-upgrade".to_vec()))
         .with("cursor", SdkValue::Bytes([3; 32].to_vec()))
         .write(&home)

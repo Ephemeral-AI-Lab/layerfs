@@ -190,11 +190,8 @@ fn postgresql_saved_queries_resume_in_new_processes() {
     };
     let home = tempdir("pg-continuation-home");
     let source = tempdir("pg-continuation-source");
-    // the URL's user is the Store's login, its password on stdin (a
-    // trust-auth server takes any); the address is connected without it
-    let (scheme, rest) = url.split_once("://").unwrap();
-    let (user, address) = rest.split_once('@').unwrap();
-    let address = format!("{scheme}://{address}");
+    let pg = crate::postgres_url::TestPostgres::parse(&url);
+    let password_stdin = format!("{}\n", pg.password);
     let out = common::run_with_stdin(
         &mut layerfs(
             &home,
@@ -202,15 +199,15 @@ fn postgresql_saved_queries_resume_in_new_processes() {
                 "store",
                 "connect",
                 "q",
-                &address,
+                &pg.address,
                 "--user",
-                user,
+                &pg.user,
                 "--password-stdin",
                 "--synchronous-commit",
                 "off",
             ],
         ),
-        b"unused\n",
+        password_stdin.as_bytes(),
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
     check(&home, &source);
