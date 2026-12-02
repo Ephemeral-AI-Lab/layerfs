@@ -348,11 +348,17 @@ fn host_op(
         project,
         scope,
     } = asked;
+    let op = call.op();
+    // a `sandbox.forget` touches only the worker's own record: it names no
+    // Store, no project and no deployment (design D, #848 §5.B step 4), so
+    // it resolves none and takes no lease here.
+    let forget = op == Op::Forget;
     // the Store it runs on (records layout 4): a mount's project's; a
     // create's none; every other the first of the Sandbox's daemons', the
     // others carried beside it ([`Host::select`] picks a Workspace's)
-    let stores = record.stores();
+    let stores = if forget { Vec::new() } else { record.stores() };
     let target = match (&call, project.as_deref()) {
+        (Call::Forget { .. }, _) => None,
         (Call::Mount { .. }, Some(project)) => Some(resolve::target(&home, project)?),
         (Call::Create { .. }, _) => None,
         _ => stores
@@ -360,7 +366,6 @@ fn host_op(
             .map(|store| store_target(&home, store))
             .transpose()?,
     };
-    let op = call.op();
     // the Sandbox's name is its identity on every machine
     let sandbox = Some(record.name().to_owned());
     // the call's image (sandbox.create) else the Sandbox's own travels in
@@ -639,6 +644,26 @@ pub fn in_worker(
         others,
         scope,
     } = sent;
+    // `sandbox.forget` touches only this worker's own `sandbox/<name>/`
+    // record (design D, #848 §5.B step 4): it runs on no Store and names no
+    // project, so no store/project record and no deployment is resolved.
+    if let Call::Forget { .. } = &call {
+        let host = Host {
+            home: root.to_owned(),
+            store: String::new(),
+            project: String::new(),
+            sandbox,
+            store_record: None,
+            store_path: None,
+            deploy: None,
+            postgresql: None,
+            message,
+            started: None,
+            reach_hint: None,
+            others: Vec::new(),
+        };
+        return runner(host, call);
+    }
     // a folder-scoped call's Workspace is checked here, where its record
     // is, before anything is written or asked (D4)
     if let Some(scope) = scope.as_deref() {

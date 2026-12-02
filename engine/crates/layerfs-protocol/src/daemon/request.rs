@@ -349,7 +349,8 @@ fn put_place(out: &mut Writer, place: &MountPlace) -> Result<(), ControlError> {
     let flags = u8::from(place.sandbox.is_some())
         | (u8::from(place.machine.is_some()) << 1)
         | (u8::from(place.generation.is_some()) << 2)
-        | (u8::from(place.machine_incarnation.is_some()) << 3);
+        | (u8::from(place.machine_incarnation.is_some()) << 3)
+        | (u8::from(place.record_dir.is_some()) << 4);
     out.byte(flags)?;
     if let Some(sandbox) = &place.sandbox {
         out.blob(sandbox.as_bytes())?;
@@ -363,13 +364,16 @@ fn put_place(out: &mut Writer, place: &MountPlace) -> Result<(), ControlError> {
     if let Some(incarnation) = &place.machine_incarnation {
         out.blob(incarnation.as_bytes())?;
     }
+    if let Some(directory) = &place.record_dir {
+        out.blob(directory.as_bytes())?;
+    }
     Ok(())
 }
 
 /// Reads the known names and place values of one placed mount.
 fn place(input: &mut Reader<'_>) -> Result<MountPlace, ControlError> {
     let flags = input.byte()?;
-    if flags & !0b1111 != 0 {
+    if flags & !0b11111 != 0 {
         return Err(ControlError("mount place"));
     }
     let sandbox = if flags & 1 != 0 {
@@ -392,11 +396,20 @@ fn place(input: &mut Reader<'_>) -> Result<MountPlace, ControlError> {
     } else {
         None
     };
+    // The registering side's record directory (#848 §6.5), added as bit 4 of
+    // the place flags: a peer that does not set it sends a place whose
+    // generation/machine are the caller's hint, as before.
+    let record_dir = if flags & 16 != 0 {
+        Some(input.text(NAME_FIELD)?)
+    } else {
+        None
+    };
     Ok(MountPlace {
         sandbox,
         machine,
         generation,
         machine_incarnation,
+        record_dir,
     })
 }
 
@@ -441,6 +454,14 @@ pub struct MountPlace {
     /// incarnation proves the mount dead even though the daemon process is
     /// not the worker that recorded the value.
     pub machine_incarnation: Option<String>,
+    /// The registering side's `sandbox/<name>` directory, when the caller
+    /// names one (design D, #848 §6.5). The Store daemon re-reads
+    /// `<record_dir>/record.json` inside the shared kind-5 name key and
+    /// admits only when it is present, readable, and names this machine and
+    /// generation; `generation`/`machine` therefore become hints, not
+    /// authority. `None` (a private or place-unknown bind) keeps today's
+    /// caller-built authority and takes no name key.
+    pub record_dir: Option<String>,
 }
 
 impl MountPlace {
@@ -454,6 +475,18 @@ impl MountPlace {
             machine: known(machine),
             generation: None,
             machine_incarnation: None,
+            record_dir: None,
+        }
+    }
+
+    /// The same place with the registering side's `sandbox/<name>` directory,
+    /// when the caller knows it: the Store daemon's `reread_in_lock` reads
+    /// `<record_dir>/record.json`.
+    #[must_use]
+    pub fn with_record_dir(self, record_dir: Option<&std::path::Path>) -> Self {
+        Self {
+            record_dir: record_dir.map(|dir| dir.display().to_string()),
+            ..self
         }
     }
 

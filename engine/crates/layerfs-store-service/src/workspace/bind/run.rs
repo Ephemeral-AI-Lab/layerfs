@@ -212,9 +212,47 @@ impl Store {
             // The bound node's markers come with the registration where the
             // provider reads them after the intent committed (PostgreSQL,
             // #768 step B); otherwise they are read after it, below.
+            // Design D (#848 §6.5): every registration that names a Sandbox
+            // takes the kind-5 name key (PostgreSQL session-shared, SQLite a
+            // shared flock in the Store directory) and re-reads **its own
+            // side's** `record.json` inside it, before the insert. The
+            // `MountPlace` the daemon sent is a hint: absent, unreadable, or
+            // a different machine/generation refuses the retryable `Busy`
+            // (the name was removed, or recreated as G+1, since the hint was
+            // built). The key is given back once the intent is registered;
+            // the op's own registration holds its level for the mount's life.
+            let mut name_gate = match place.sandbox.as_deref() {
+                Some(name) if !name.is_empty() => Some(
+                    self.history()
+                        .gc_name_key(name, false)
+                        .map_err(BindError::History)?,
+                ),
+                _ => None,
+            };
+            if let Some(directory) = place.record_dir.as_deref() {
+                let verdict = layerfs_home::record::side::reread(
+                    std::path::Path::new(directory),
+                    place.machine.as_deref(),
+                    place.generation.as_deref(),
+                );
+                if verdict != layerfs_home::record::side::Reread::Admitted {
+                    if let Some(gate) = name_gate.take() {
+                        let _ = gate.release();
+                    }
+                    return Err(BindError::History(layerfs_history::HistoryError::Busy));
+                }
+            }
             let mut markers = MountMarkers::NotRead;
             let node = crate::history::whiteout::node_of(&captured);
-            match (self.history()).gc_register_mount(&intent, captured.branch.stack, node) {
+            let registered =
+                (self.history()).gc_register_mount(&intent, captured.branch.stack, node);
+            // The name key's prefetched level goes back whatever the insert
+            // answered: the registration's own take (PostgreSQL) holds the
+            // level the op keeps.
+            if let Some(gate) = name_gate.take() {
+                let _ = gate.release();
+            }
+            match registered {
                 Ok(read) => {
                     gc_op = Some(intent.op_id);
                     markers = read;

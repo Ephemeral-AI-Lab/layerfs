@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod discovery;
+mod gc_trigger;
 pub mod help;
 pub mod output;
 pub mod parse;

@@ -108,7 +108,20 @@ pub fn remove(
     request: &RemoveRequest,
     local: Local,
 ) -> Result<Removed> {
-    removed(home, events, request, local).map_err(|refusal| {
+    remove_with_build(home, events, request, local, None)
+}
+
+/// [`remove`] with this build's identity for design D's trigger (#848 §5.B):
+/// the API layer passes its build so the executor probe can accept the CLI on
+/// `PATH`; a caller that names none (`None`) starts no scan from a candidate.
+pub fn remove_with_build(
+    home: &Path,
+    events: &mut Events<'_>,
+    request: &RemoveRequest,
+    local: Local,
+    build: Option<&crate::lifecycle::create::BuildId>,
+) -> Result<Removed> {
+    removed(home, events, request, local, build).map_err(|refusal| {
         // an unknown outcome stays as it is: its record keeps the intent
         let status = match request.force || refusal.code == "Unknown" {
             true => None,
@@ -134,6 +147,7 @@ fn removed(
     events: &mut Events<'_>,
     request: &RemoveRequest,
     local: Local,
+    build: Option<&crate::lifecycle::create::BuildId>,
 ) -> Result<Removed> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -147,6 +161,9 @@ fn removed(
              (`layerfs workspace list --sandbox host`), and its daemons end by themselves once idle",
         ));
     }
+    // design D (#848 §5.B): the remove is one of the opportunistic trigger
+    // points; it never scans in this thread and never waits for the scan.
+    crate::lifecycle::trigger::opportunistic(&home, name, false, build);
     if let Some(container) = found.retired_container() {
         let container = format!(
             "its container of the retired docker backend was not touched: {}",

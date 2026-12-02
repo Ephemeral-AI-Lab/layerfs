@@ -174,3 +174,39 @@ impl HostHello {
         })
     }
 }
+
+/// How a detached management call can be started from this process: the
+/// running CLI executable itself, or the CLI `management_cli` resolved on
+/// `PATH` (whose build the caller must probe before spawning it).
+pub enum HostExecutor {
+    /// This process is the `layerfs` CLI: spawn this executable; no probe.
+    SelfExe(PathBuf),
+    /// The caller is an SDK host: spawn this candidate after probing it.
+    Candidate {
+        /// The candidate's path.
+        path: PathBuf,
+        /// The file-identity sentence, for a log line (never a build compare).
+        diagnostic: String,
+    },
+}
+
+/// Names the executor of a detached management call without probing it: the
+/// running executable for the CLI, else the `PATH` candidate from
+/// [`management_cli`]. The caller that gets a candidate must verify its build
+/// (`layerfs --version --json`) before spawning it.
+///
+/// # Errors
+///
+/// `Unavailable` when this process is not the CLI and no candidate build can
+/// be named, exactly as [`management_cli`] refuses.
+pub fn host_executor() -> Result<HostExecutor, SdkRefusal> {
+    match management_cli()? {
+        None => executable().map(HostExecutor::SelfExe).map_err(|error| {
+            refused(
+                "Unavailable",
+                format!("the running executable cannot be named: {error}"),
+            )
+        }),
+        Some((path, diagnostic)) => Ok(HostExecutor::Candidate { path, diagnostic }),
+    }
+}

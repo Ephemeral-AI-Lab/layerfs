@@ -3,7 +3,8 @@
 //! and settling those of a machine incarnation proven dead.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service::with_service;
-use layerfs_home::reply::outcome::failed;
+use layerfs_history::HistoryError;
+use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -85,5 +86,107 @@ pub fn reconcile_machine(
             let request = SdkValue::Map(fields);
             worker.call("store.reconcile", request, &mut |_: SdkValue| {})
         }
+    }
+}
+
+/// Why [`with_name_key`] did not run its body, or why its key section could
+/// not finish: the boundary design D's condition 3 reports (#848 §6.5).
+#[derive(Clone, Debug)]
+pub enum NameKeyError {
+    /// The Store could not be opened from this process: a non-host SQLite
+    /// Store whose directory this home cannot see, a missing Store, a
+    /// filesystem that does not carry SQLite locks, or an open that failed.
+    /// Nothing was read, taken or written.
+    StoreUnreadable(SdkRefusal),
+    /// The Store is open but its kind-5 name key is held by the opposite
+    /// mode, or the Store itself is busy with another holder. Nothing was
+    /// read, taken or written.
+    Busy(SdkRefusal),
+    /// The body ran and refused, or its key could not be released after it.
+    /// The body's effect (if any) stands: the caller must not treat this as
+    /// nothing having run.
+    Body(SdkRefusal),
+}
+
+impl NameKeyError {
+    /// The refusal this failure carries, for the caller's own answer.
+    #[must_use]
+    pub fn refusal(&self) -> &SdkRefusal {
+        match self {
+            Self::StoreUnreadable(refusal) | Self::Busy(refusal) | Self::Body(refusal) => refusal,
+        }
+    }
+}
+
+/// What one key section produced: the body's value, or the failure after it.
+enum Ran<T> {
+    Body(T),
+    Failed(NameKeyError),
+}
+
+/// [`with_name_key`]'s failure before the body: a Store that cannot be opened
+/// here is unreadable, a Store that is open but refuses the key is busy with
+/// another holder. Both ran nothing.
+fn open_failure(refusal: SdkRefusal) -> NameKeyError {
+    if refusal.code == "Busy" {
+        NameKeyError::Busy(refusal)
+    } else {
+        NameKeyError::StoreUnreadable(refusal)
+    }
+}
+
+/// [`with_name_key`]'s failure taking the key: only the opposite mode is
+/// another holder; a Store that cannot give the key at all is unreadable.
+fn key_failure(error: HistoryError) -> NameKeyError {
+    match error {
+        HistoryError::Busy => NameKeyError::Busy(refused(
+            "Busy",
+            "another holder has the kind-5 name key; the sweep leaves this name to the next scan",
+        )),
+        other => NameKeyError::StoreUnreadable(failed(other)),
+    }
+}
+
+/// Runs `body` against the Store `args` names while holding Sandbox
+/// `sandbox`'s kind-5 name key (design D, #848 §6.5): shared for a
+/// registration, exclusive for the sweep. The Store service stays open for the
+/// whole body, so the key covers the record check, the fresh per-generation
+/// read, the phase marker and the deletes the sweep runs inside it, and is
+/// released only when the body returns.
+///
+/// # Errors
+///
+/// [`NameKeyError::StoreUnreadable`] when the Store cannot be opened from this
+/// process (a non-host SQLite Store whose directory is not visible here),
+/// [`NameKeyError::Busy`] when the key is held by the opposite mode or the
+/// Store is busy with another holder, and [`NameKeyError::Body`] when the body
+/// refuses or the key cannot be released after it.
+pub fn with_name_key<T>(
+    args: &OpenArgs,
+    sandbox: &str,
+    exclusive: bool,
+    body: impl FnOnce(&dyn layerfs_history::HistoryCatalog) -> Result<T, SdkRefusal>,
+) -> Result<T, NameKeyError> {
+    let ran = with_service(args, |service| {
+        let history = service.store.history();
+        let key = match history.gc_name_key(sandbox, exclusive) {
+            Ok(key) => key,
+            Err(error) => return Ok(Ran::Failed(key_failure(error))),
+        };
+        // The body's answer and the key's release stay apart: a release
+        // failure never hides what the body already did.
+        let result = body(history);
+        let released = key.release().map_err(failed);
+        match (result, released) {
+            (Ok(value), Ok(())) => Ok(Ran::Body(value)),
+            (Err(refusal), _) | (Ok(_), Err(refusal)) => {
+                Ok(Ran::Failed(NameKeyError::Body(refusal)))
+            }
+        }
+    });
+    match ran {
+        Ok(Ran::Body(value)) => Ok(value),
+        Ok(Ran::Failed(failure)) => Err(failure),
+        Err(refusal) => Err(open_failure(refusal)),
     }
 }

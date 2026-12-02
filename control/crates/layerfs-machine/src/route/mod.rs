@@ -46,7 +46,7 @@ pub use host::frame::{
     HOST_MAX_REPLY, HOST_MAX_REQUEST,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use host::hello::{set_host_build, HostHello, HOST_PROTOCOL};
+pub use host::hello::{host_executor, set_host_build, HostExecutor, HostHello, HOST_PROTOCOL};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use host::start::{
     record_worker_start_failure, start_failure, LAUNCH_BACKGROUND, LAUNCH_MACHINE_START,

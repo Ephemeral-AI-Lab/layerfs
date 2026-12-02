@@ -10,4 +10,5 @@ mod retired_docker;
 mod root;
 mod run_root_live;
 mod sweep_points;
+mod worker_forget;
 mod workspace_names;

@@ -983,6 +983,7 @@ dependencies = [
  "blake3",
  "layerfs-content",
  "layerfs-history",
+ "layerfs-home",
  "layerfs-os",
  "layerfs-overlay",
  "layerfs-persistence",

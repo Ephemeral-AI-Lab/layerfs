@@ -397,7 +397,7 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
         let Ok(state) = crate::lifecycle::registry::daemon_live(host, store) else {
             continue;
         };
-        let recoverable = crate::record::unmount_guard::check_all(&state)?;
+        let (recoverable, dialable) = crate::record::unmount_guard::check_all(&state)?;
         if !force {
             // A daemon that refuses all control connections must refuse
             // this close with its exact cause in bounded time, not hold the
@@ -413,11 +413,31 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             .collect::<Vec<_>>();
         bound.push((store.clone(), bound_mounts(&state, &paths)?));
         mounted.extend(paths.into_iter().map(|path| (store.clone(), path)));
+        // A record a later call may still dial keeps its custody, even when
+        // the daemon reports no mount row for it: a non-force close must
+        // report it instead of stopping the runtime and deleting the
+        // Sandbox (#538).
+        for path in dialable {
+            if !mounted.iter().any(|(_, known)| known == &path) {
+                mounted.push((String::new(), path));
+            }
+        }
     }
-    // a caller that keeps Workspace records sends the paths it holds
+    // A caller that keeps Workspace records sends the paths it holds; each
+    // record decides one: a pending attempt refuses the close, a terminal
+    // one is skipped, and anything still dialable (or with no record at all)
+    // stays mounted (#538).
     for path in held {
-        if !mounted.iter().any(|(_, known)| known == path) {
-            mounted.push((String::new(), path.to_owned()));
+        if mounted.iter().any(|(_, known)| known == path) {
+            continue;
+        }
+        match crate::record::unmount_guard::held(&directory, path)? {
+            crate::record::unmount_guard::Held::Refuse(refusal) => return Err(refusal),
+            crate::record::unmount_guard::Held::Terminal => {}
+            crate::record::unmount_guard::Held::Dialable
+            | crate::record::unmount_guard::Held::Mounted => {
+                mounted.push((String::new(), path.to_owned()));
+            }
         }
     }
     if !mounted.is_empty() && !force {
@@ -517,6 +537,99 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
     ))
+}
+
+/// `sandbox.forget` on the machine that keeps a Sandbox's own record
+/// (design D, #848 §5.B step 4): the worker-side
+/// `sandbox/<name>/record.json` the home cannot see on a docker machine,
+/// read (or deleted) while the caller holds the Store's kind-5 name key.
+///
+/// `delete: false` reads the record and answers `{kind:"Present", machine,
+/// generation}`; `delete: true` re-reads and compares `machine`/`generation`
+/// once more under the worker's create lock, then deletes the folder the
+/// same way [`close`] does: `unmounted` → `registry::forget` → atomic rename
+/// to `sandbox/.trash-*` → `remove_dir_all`. A record of another generation
+/// (a same-name create) and a folder whose `record.json` is missing are
+/// `Busy`, never a delete by name. An absent folder, or only `.trash-*`,
+/// answers `{kind:"Gone"}` and clears the trash.
+///
+/// # Errors
+///
+/// `Busy` when the folder exists but its record is missing, unreadable, or
+/// names another machine/generation; the folder's refusals otherwise.
+pub fn forget_worker(host: &Host, machine: &str, generation: &str, delete: bool) -> Outcome {
+    let id = host.sandbox()?.to_owned();
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    if !directory.exists() {
+        clear_forget_trash(&host.home, &id);
+        return Ok(forgotten());
+    }
+    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    let Some(record) = crate::record::SandboxRecord::read(&host.home, &id)? else {
+        return Err(refused(
+            "Busy",
+            format!("Sandbox {id}'s record is missing (a same-name create may be writing it)"),
+        ));
+    };
+    if record.machine() != machine || record.generation() != Some(generation) {
+        return Err(refused(
+            "Busy",
+            format!(
+                "Sandbox {id}'s record on this machine is not the generation the caller retired"
+            ),
+        ));
+    }
+    if !delete {
+        let mut answer = vec![
+            ("kind", SdkValue::text("Present")),
+            ("machine", SdkValue::text(record.machine())),
+        ];
+        if let Some(generation) = record.generation() {
+            answer.push(("generation", SdkValue::text(generation)));
+        }
+        return Ok(SdkValue::Map(
+            (answer.into_iter())
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+        ));
+    }
+    crate::lifecycle::create::unmounted(&directory)?;
+    crate::lifecycle::registry::forget(&directory)?;
+    let trash = host
+        .home
+        .join("sandbox")
+        .join(format!(".trash-{id}-{}", layerfs_home::disk::now_ms()));
+    std::fs::rename(&directory, &trash).map_err(failed)?;
+    let _ = std::fs::remove_dir_all(&trash);
+    layerfs_home::record::generation::moved_above(&directory);
+    Ok(forgotten())
+}
+
+/// The answer of a record already gone (or deleted now).
+fn forgotten() -> SdkValue {
+    SdkValue::map([("kind", SdkValue::text("Gone"))])
+}
+
+/// Clears a `sandbox/.trash-<name>-*` a crashed earlier forget left: no
+/// record and no mount is the "confirmed stopped" shape §5.B step 4 says
+/// this phase may clear by name.
+fn clear_forget_trash(home: &Path, name: &str) {
+    let prefix = format!(".trash-{name}-");
+    let Ok(entries) = std::fs::read_dir(home.join("sandbox")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        if !file.starts_with(&prefix) {
+            continue;
+        }
+        let trash = entry.path();
+        let _ = crate::lifecycle::create::unmounted(&trash);
+        let _ = std::fs::remove_dir_all(&trash);
+    }
 }
 
 /// Stops Sandbox `id`'s environment (`environment`, its record), then each
@@ -795,7 +908,13 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             .delete()
             .map_err(refusal::wire)?;
     }
+    // Every record that names a mount this daemon lost goes: the Workspace
+    // record and the unmount record beside it, so a path with no daemon left
+    // to dial is not replayed as `Retained` by the next mount of the same
+    // Store (#538).
     for path in records {
+        let unmount = path.with_extension("unmount");
+        let _ = std::fs::remove_file(&unmount);
         let _ = std::fs::remove_file(path);
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;

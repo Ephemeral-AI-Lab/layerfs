@@ -17,6 +17,9 @@ pub enum Op {
     SandboxCreate,
     /// `sandbox.close`: stops it.
     SandboxClose,
+    /// `sandbox.forget`: the worker-side record of a Sandbox whose runtime
+    /// the caller confirmed stopped (design D, #848 §5.B step 4).
+    Forget,
     /// `sandbox.list_workspaces`: its daemon's Workspace list.
     ListWorkspaces,
     /// `backend.daemon.connection_failures`: its daemon's control-capacity
@@ -38,9 +41,10 @@ pub enum Op {
 
 /// Every host operation and the name a request carries (`op`). A
 /// machine's worker runs exactly these.
-pub const OPS: [(Op, &str); 10] = [
+pub const OPS: [(Op, &str); 11] = [
     (Op::SandboxCreate, "sandbox.create"),
     (Op::SandboxClose, "sandbox.close"),
+    (Op::Forget, "sandbox.forget"),
     (Op::ListWorkspaces, "sandbox.list_workspaces"),
     (Op::Capacity, layerfs_protocol::daemon::OPERATION),
     (Op::Mount, "workspace.mount"),
@@ -86,6 +90,7 @@ impl Op {
             Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
             Self::SandboxClose => StoreUrl::Cleanup,
             Self::SandboxCreate
+            | Self::Forget
             | Self::ListWorkspaces
             | Self::Capacity
             | Self::Exec
@@ -151,6 +156,20 @@ pub enum Call {
     Close {
         force: bool,
         held: Option<Vec<String>>,
+    },
+    /// `sandbox.forget`: the worker-side `sandbox/<name>/record.json` of the
+    /// Sandbox the caller confirmed stopped. The caller holds the kind-5
+    /// name key while it sends this, so no named registration can insert
+    /// between the caller's record check and this delete (design D, #848
+    /// §5.B step 4). `machine` and `generation` are the marker's: the worker
+    /// refuses `Busy` unless its own record names exactly them. `delete:
+    /// false` is the read-only phase (the record check the sweep needs
+    /// before the fresh Store read); `delete: true` removes the record
+    /// folder (the second phase).
+    Forget {
+        machine: String,
+        generation: String,
+        delete: bool,
     },
     /// `sandbox.list_workspaces`, with the Workspace `path` it may name.
     ListWorkspaces { path: Option<String> },
@@ -230,6 +249,7 @@ impl Call {
         match self {
             Self::Create { .. } => Op::SandboxCreate,
             Self::Close { .. } => Op::SandboxClose,
+            Self::Forget { .. } => Op::Forget,
             Self::ListWorkspaces { .. } => Op::ListWorkspaces,
             Self::Capacity => Op::Capacity,
             Self::Mount { .. } => Op::Mount,

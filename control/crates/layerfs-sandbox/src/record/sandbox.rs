@@ -714,7 +714,11 @@ pub fn mount_place(home: &Path, directory: &Path, name: &str) -> Result<MountPla
     });
     Ok(MountPlace::new(Some(name), machine.as_deref())
         .with_generation(generation.as_deref())
-        .with_machine_incarnation(incarnation.as_deref()))
+        .with_machine_incarnation(incarnation.as_deref())
+        // design D (#848 §6.5): the registering side's record directory, so
+        // the Store daemon re-reads it inside the kind-5 key instead of
+        // trusting this caller-built hint.
+        .with_record_dir(Some(directory)))
 }
 
 /// Every Sandbox record, by name.

@@ -109,6 +109,11 @@ fn a_frame_reads_back_to_its_request() {
             force: true,
             held: None,
         },
+        Call::Forget {
+            machine: "box".to_owned(),
+            generation: "p1:aa11.sandbox:10:aa".to_owned(),
+            delete: true,
+        },
         Call::ListWorkspaces { path: None },
         Call::Capacity,
         Call::Mount {

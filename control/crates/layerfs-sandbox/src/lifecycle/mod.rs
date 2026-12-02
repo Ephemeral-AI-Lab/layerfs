@@ -3,6 +3,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[doc(hidden)]
 pub mod boot;
+pub mod collect;
 #[cfg(unix)]
 mod connection;
 pub(crate) mod create;
@@ -25,6 +26,7 @@ pub mod serve;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod startup;
+pub mod trigger;
 #[cfg(unix)]
 pub use launch::{ProviderCreate, ProviderFailure, ProviderSandbox};
 #[cfg(unix)]

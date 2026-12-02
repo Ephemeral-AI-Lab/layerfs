@@ -42,6 +42,14 @@ pub fn main(words: Vec<String>) -> ExitCode {
             worker::host_main()
         }
         Some("worker") if words.len() == 1 => worker::main(),
+        #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+        Some("sandbox")
+            if words.len() == 3
+                && words.get(1).map(String::as_str) == Some("gc")
+                && words[2] == "--trigger" =>
+        {
+            crate::gc_trigger::main()
+        }
         Some(family) => {
             let Some(name) = words.get(1) else {
                 return help::print(&[family]);
@@ -238,6 +246,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // form is the command's own output, and `--stream` wrote that itself
     let exits = call.arg("stream").is_some();
     let value = match outcome {
+        // a deferred input that is not JSON is a wrong command line: it
+        // was rejected before the first change was sent
+        Err(refusal) if refusal.detail.get("cli_usage").is_some() => {
+            return wrong_call(call, refusal.message)
+        }
         Err(refusal) => return output::refusal(&refusal, switches.detail, text),
         Ok(value) => value,
     };

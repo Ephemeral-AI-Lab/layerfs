@@ -59,11 +59,16 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         Some(k) => Some(layerfs_sandbox::lifecycle::workspaces_bound(k)?),
         None => None,
     };
+    let build = crate::families::home::build();
     let request = CreateRequest {
         name: text("name").unwrap_or_default(),
         machine: text("machine"),
         image: text("image"),
         workspaces,
+        build: Some(layerfs_sandbox::family::BuildId {
+            commit: build.commit.map(str::to_owned),
+            dirty: build.dirty,
+        }),
     };
     let (home, events) = context.parts();
     // a native start that failed with a daemon of another build says so

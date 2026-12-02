@@ -15,6 +15,19 @@ use layerfs_home::reply::outcome::{public_code, refused, with_fix, FIX};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
+/// The build this library was compiled from, as the API layer names it: the
+/// executor probe compares a candidate CLI's `layerfs --version --json` with
+/// it before a scan is spawned from this process (#848 §7.11). The type is
+/// this crate's own, so the API layer maps its build into it and this crate
+/// never names an API type.
+#[derive(Clone, Debug, Default)]
+pub struct BuildId {
+    /// The commit, empty when the build named none.
+    pub commit: Option<String>,
+    /// Whether the built tree was dirty.
+    pub dirty: bool,
+}
+
 /// `sandbox.create(name, { machine, image, workspaces })`.
 #[derive(Clone, Debug, Default)]
 pub struct CreateRequest {
@@ -28,6 +41,10 @@ pub struct CreateRequest {
     /// The Workspaces each of its daemons holds at most (K); none takes
     /// its machine's, else [`crate::lifecycle::serve::WORKSPACES`].
     pub workspaces: Option<u32>,
+    /// This build's identity, for the trigger's executor probe; `None` (the
+    /// host environment's own create, and a caller that names no build)
+    /// starts no scan when the executor is a `PATH` candidate.
+    pub build: Option<BuildId>,
 }
 
 /// A Sandbox just started, as recorded.
@@ -106,7 +123,7 @@ pub fn create_on(
              `layerfs workspace mount <project> <branch> --host` mounts in with no create",
         ));
     }
-    started_on(home, events, request, local)
+    started_on(home, events, request, local, Trigger::Create)
 }
 
 /// The built-in host environment's record and environment, made once on
@@ -138,18 +155,33 @@ pub fn ensure_host(
         name: name.to_owned(),
         ..CreateRequest::default()
     };
-    match started_on(home, events, &request, local) {
+    match started_on(home, events, &request, local, Trigger::Host) {
         Err(refusal) if refusal.code == "Exists" => Ok(()),
         started => started.map(drop),
     }
 }
 
-/// [`create_on`] past its name checks.
+/// Who calls [`started_on`]: a `sandbox create`, design D's opportunistic
+/// trigger point (#848 §6.1), or the built-in host environment's first use
+/// ([`ensure_host`], host mode), which must not claim a spawn window and must
+/// not spawn (§6.4): a first mount is not a `sandbox create`, so it must not
+/// write a trigger line or make the number of scans depend on mounts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Trigger {
+    /// A `sandbox create`: claims the window and starts one detached scan.
+    Create,
+    /// Host mode ([`ensure_host`]): no claim, no spawn, no `left` line.
+    Host,
+}
+
+/// [`create_on`] past its name checks; `trigger` says whether this start fires
+/// design D's trigger (a `sandbox create`) or is host mode's (it does not).
 fn started_on(
     home: &Path,
     events: &mut Events<'_>,
     request: &CreateRequest,
     local: crate::route::machine::send::Local,
+    trigger: Trigger,
 ) -> Result<Created, SdkRefusal> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -166,6 +198,12 @@ fn started_on(
     }
     if let Some(k) = request.workspaces {
         workspaces_bound(i64::from(k))?;
+    }
+    // design D (#848 §5.B): claim the spawn window and start one detached
+    // `sandbox gc --trigger`; this call never scans and never waits for it.
+    // Host mode (§6.4) is not a trigger point: no claim, no spawn, no `left`.
+    if trigger == Trigger::Create {
+        crate::lifecycle::trigger::opportunistic(&home, name, true, request.build.as_ref());
     }
     let _lock = layerfs_home::lock::home::take(&home)?;
     let machine = named.unwrap_or(layerfs_home::names::HOST_MACHINE);

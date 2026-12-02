@@ -52,6 +52,8 @@ pub use record::adapter_spec::{
 #[cfg(feature = "machine")]
 pub use record::built_ins::ensure_built_ins;
 pub use route::runs_here::{in_process, none_in_process, provided, runs_here};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use route::{host_executor, HostExecutor};
 #[cfg(feature = "machine")]
 pub use setup::bundle::bundle;
 pub use setup::bundle::{bundle_dir, bundle_place, host_daemon, own_daemons, IMAGE_ARCHIVE};

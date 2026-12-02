@@ -6,7 +6,7 @@ use crate::dispatch::Context;
 use crate::dispatch::Form;
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_sandbox::family::{remove, RemoveRequest, Removed};
+use layerfs_sandbox::family::{RemoveRequest, Removed};
 
 /// Its answer: `ok`, the Workspaces a forced remove ended, and what may be
 /// left unrecorded.
@@ -42,11 +42,17 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let (home, events) = context.parts();
     let texts =
         |items: Vec<String>| SdkValue::List(items.into_iter().map(SdkValue::Text).collect());
-    let (outcome, unmounted, left) = match remove(
+    let build = crate::families::home::build();
+    let build = layerfs_sandbox::family::BuildId {
+        commit: build.commit.map(str::to_owned),
+        dirty: build.dirty,
+    };
+    let (outcome, unmounted, left) = match layerfs_sandbox::family::remove_with_build(
         home,
         events,
         &request,
         layerfs_workspace::route::dispatch::call,
+        Some(&build),
     )? {
         Removed::Stopped { unmounted, left } => ("removed", unmounted, left),
         Removed::AlreadyGone { left } => ("already_gone", Vec::new(), left),

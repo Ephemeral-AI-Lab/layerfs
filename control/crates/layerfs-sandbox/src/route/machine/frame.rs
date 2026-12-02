@@ -89,6 +89,15 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
                 fields.push(("held", SdkValue::List(held)));
             }
         }
+        Call::Forget {
+            machine,
+            generation,
+            delete,
+        } => {
+            fields.push(("machine", text(machine)));
+            fields.push(("generation", text(generation)));
+            fields.push(("delete", SdkValue::Bool(*delete)));
+        }
         Call::ListWorkspaces { path } => fields.extend(path.as_deref().map(|p| ("path", text(p)))),
         Call::Status {
             path,
@@ -319,6 +328,11 @@ fn call(op: Op, more: &SdkValue) -> Call {
                 ),
                 _ => None,
             },
+        },
+        Op::Forget => Call::Forget {
+            machine: text("machine").unwrap_or_default(),
+            generation: text("generation").unwrap_or_default(),
+            delete: more.get_bool("delete"),
         },
         Op::ListWorkspaces => Call::ListWorkspaces { path: text("path") },
         Op::Capacity => Call::Capacity,

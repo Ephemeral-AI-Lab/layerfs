@@ -38,6 +38,11 @@ pub fn call(
         Call::Close { force, held } => {
             crate::lifecycle::serve::close(&host, force, held.as_deref().unwrap_or_default(), drain)
         }
+        Call::Forget {
+            machine,
+            generation,
+            delete,
+        } => crate::lifecycle::serve::forget_worker(&host, &machine, &generation, delete),
         _ => Err(refused(
             "UnknownMethod",
             format!("no operation {}", call.op().name()),
