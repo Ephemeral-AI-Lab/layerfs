@@ -4,7 +4,8 @@
 //! outside every home, `<cache>/layerfs/bundle/<version>/linux-<arch>/`,
 //! with its hash in `bundle.json`; `tools/linux_bundle.py` builds and places
 //! it. An installed runtime carries its own beside its command, which comes
-//! first; `LAYERFS_BUNDLE` (internal) names another folder.
+//! first; `LAYERFS_BUNDLE` (internal) names another folder. The host
+//! machine's daemon is found the same way ([`host_daemon`]).
 #[cfg(feature = "machine")]
 use crate::platform::Bundle;
 use layerfs_home::reply::outcome::refused;
@@ -43,12 +44,53 @@ pub fn bundle_place(os: &str) -> Result<(PathBuf, &'static str), SdkRefusal> {
 /// The bundle an installed runtime carries beside its command, when it
 /// has a `bundle.json`.
 fn runtime_place(os: &str) -> Option<PathBuf> {
+    let bin = command_dir()?;
+    let dir = bin.parent()?.join("bundle").join(folder(os));
+    dir.join("bundle.json").is_file().then_some(dir)
+}
+
+/// The folder of this command, its links resolved: an installed
+/// runtime's `bin/`, or a build's output folder.
+fn command_dir() -> Option<PathBuf> {
     let command = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()?;
-    let runtime = command.parent()?.parent()?;
-    let dir = runtime.join("bundle").join(folder(os));
-    dir.join("bundle.json").is_file().then_some(dir)
+    Some(command.parent()?.to_path_buf())
+}
+
+/// The daemon's file name in a runtime's `bin/` and in a bundle.
+const DAEMON: &str = "layerfs-daemon";
+
+/// The daemon the host machine runs when its record names none (no
+/// `machine update --daemon`): on macOS the `layerfs-daemon` beside this
+/// command when it is a file (an installed runtime's `<runtime>/bin/`, as
+/// [`bundle_place`] prefers a runtime's own bundle); else the one in this
+/// host's bundle folder ([`bundle_dir`]). On Linux it is always the
+/// bundle's: a namespaces Sandbox takes its helper from beside its daemon
+/// and its image from that bundle. Read from files only; nothing records it.
+pub fn host_daemon() -> Result<PathBuf, SdkRefusal> {
+    let bundled = bundle_dir(std::env::consts::OS)?.join(DAEMON);
+    if cfg!(target_os = "linux") {
+        return Ok(bundled);
+    }
+    Ok(daemon_beside_command()
+        .filter(|path| path.is_file())
+        .unwrap_or(bundled))
+}
+
+/// The daemons a host machine's record can be pointed at, in the order a
+/// `fix` offers them: the one beside this command, then the one in this
+/// host's bundle folder; whether each is there is the caller's to read.
+pub fn own_daemons() -> Vec<PathBuf> {
+    let bundled = bundle_dir(std::env::consts::OS).ok();
+    (daemon_beside_command().into_iter())
+        .chain(bundled.map(|dir| dir.join(DAEMON)))
+        .collect()
+}
+
+/// The `layerfs-daemon` beside this command, whether or not it is there.
+fn daemon_beside_command() -> Option<PathBuf> {
+    command_dir().map(|dir| dir.join(DAEMON))
 }
 
 /// The cache's bundle of this version, which every build of it shares.

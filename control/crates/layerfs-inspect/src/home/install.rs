@@ -201,7 +201,7 @@ fn artifact(checks: &mut Checks, machine: &str, path: &str, present: bool) {
 }
 
 /// `home.host_daemon`: the daemon the host machine runs (its recorded
-/// one, else the default beside this host's bundle) is present and this
+/// one, else the host's default, [`HostDaemon::of`]) is present and this
 /// build's, in `home.get`'s words: missing is an error when recorded and a
 /// warning for the default (remote machines may still be usable); another
 /// commit is a warning (`DaemonMismatch`); a commit it cannot compare

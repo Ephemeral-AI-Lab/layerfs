@@ -9,7 +9,7 @@
 //! the user cache (O16); a machine's worker from its own bundle folder (a
 //! guest never reads the home, H §7.7).
 use crate::route::machine::Deploy;
-use layerfs_home::reply::outcome::{failed, refused};
+use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_machine::{bundle_dir, IMAGE_ARCHIVE};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -111,8 +111,11 @@ pub fn missing_daemon(machine: &str, path: &str) -> String {
 /// The daemon a Sandbox runs, on `side`: in a worker, the one beside its
 /// own executable (the bundle's); here, the record of the machine whose
 /// calls run in this process (`native`) names it (`daemon`, which
-/// `machine update --daemon` writes), else this host's bundle's. A recorded daemon that is not there is refused
-/// before any launch, naming the call that records another.
+/// `machine update --daemon` writes), else the host's default
+/// ([`layerfs_machine::host_daemon`]: on macOS the one beside this
+/// command). A daemon that is not there is refused `Unavailable` before
+/// any launch, naming the call that records another, with that call as
+/// its `fix` when a daemon to record is found ([`with_daemon_fix`]).
 fn daemon(side: &Side<'_>) -> Result<String> {
     let home = match side {
         Side::Worker(_) => return Ok(beside_self("layerfs-daemon")?.display().to_string()),
@@ -121,23 +124,44 @@ fn daemon(side: &Side<'_>) -> Result<String> {
     let machine = layerfs_machine::in_process()
         .ok_or_else(|| layerfs_machine::none_in_process("a Sandbox in this process"))?;
     let record = MachineRecord::read(home, machine)?;
-    if let Some(path) = record.as_ref().and_then(MachineRecord::daemon) {
-        if !Path::new(path).is_file() {
-            return Err(refused("Unavailable", missing_daemon(machine, path)));
-        }
-        return Ok(path.to_owned());
+    let recorded = record.as_ref().and_then(MachineRecord::daemon);
+    let path = match recorded {
+        Some(path) => PathBuf::from(path),
+        None => layerfs_machine::host_daemon()?,
+    };
+    if path.is_file() {
+        return Ok(path.display().to_string());
     }
-    let path = bundle_dir(std::env::consts::OS)?.join("layerfs-daemon");
-    if !path.is_file() {
-        return Err(refused(
-            "Unavailable",
+    let message = match recorded {
+        Some(path) => missing_daemon(machine, path),
+        None => format!(
+            "no LayerFS daemon at {}, machine {machine}'s default; record one with \
+             `layerfs machine update {machine} --daemon <path>`",
+            path.display()
+        ),
+    };
+    Err(with_daemon_fix(refused("Unavailable", message), machine))
+}
+
+/// `refusal` of machine `machine`'s missing daemon, with the `fix` that
+/// records the first of [`layerfs_machine::own_daemons`] that is there
+/// (`layerfs machine update <machine> --daemon <path>`, the line
+/// `layerfs home doctor` gives); as it is when none is.
+fn with_daemon_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
+    let found = layerfs_machine::own_daemons()
+        .into_iter()
+        .find(|path| path.is_file());
+    match found {
+        Some(own) => with_fix(
+            refusal,
             format!(
-                "no LayerFS daemon at {}; install the bundle",
-                path.display()
+                "layerfs machine update {} --daemon {}",
+                shell_word(machine),
+                shell_word(&own.to_string_lossy())
             ),
-        ));
+        ),
+        None => refusal,
     }
-    Ok(path.display().to_string())
 }
 
 /// The namespaces image archive on `side`: the machine's own archive
