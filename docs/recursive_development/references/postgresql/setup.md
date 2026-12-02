@@ -143,8 +143,9 @@ in a Sandbox, build, commit, unmount, remove.
 
 ## Rules that keep it safe
 
-- The Store, its database and the projects are shared state: agents remove
-  only their own Sandboxes, Workspaces and Branches.
+- The Store, its database, the projects and shared Sandboxes are shared
+  state: agents remove only their own Workspaces and Branches, and a Sandbox
+  only when nobody else uses it.
 - Keep the password in its file; pass it with `--password-stdin` and never on
   a command line that is logged.
 - Watch Docker's own free space (`docker run --rm alpine df -h /`) and the

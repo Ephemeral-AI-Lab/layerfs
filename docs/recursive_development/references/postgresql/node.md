@@ -44,18 +44,18 @@ changes only how those paths merge. See the
 ## The loop
 
 ```text
-layerfs sandbox create <agent> --machine docker --image <image with node>
+layerfs sandbox create <sandbox> --machine docker --image <image with node>   # once; shared
 layerfs branch fork <store>/<repo> <task> main
-layerfs workspace mount <store>/<repo> <task> --sandbox <agent> --name src
-layerfs workspace exec <agent>:src 'npm ci'                 # first time, or after a lockfile change
-layerfs workspace commit <agent>:src -m 'install dependencies'
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <agent>-src
+layerfs workspace exec <sandbox>:<agent>-src 'npm ci'           # first time, or after a lockfile change
+layerfs workspace commit <sandbox>:<agent>-src -m 'install dependencies'
 layerfs file edit <store>/<repo> <task> /src/app.js --old-string … --new-string … -m …
-layerfs workspace commit <agent>:src -m sync                # brings the edit into the mount
-layerfs workspace exec <agent>:src 'npm test'
+layerfs workspace commit <sandbox>:<agent>-src -m sync          # brings the edit into the mount
+layerfs workspace exec <sandbox>:<agent>-src 'npm test'
 ```
 
 Point package-manager caches into the tree too (for example
-`--env npm_config_cache=/layerfs/workspaces/src/.npm-cache`, listed in
+`--env npm_config_cache=/layerfs/workspaces/<agent>-src/.npm-cache`, listed in
 `.gitignore`) or into the Sandbox's home, so an install does not download
 again in every Sandbox.
 

@@ -47,11 +47,17 @@ Use as many agents as the task has independent pieces: pieces that touch
 different files and do not need each other's results. One agent is right for
 a small or tightly coupled change.
 
-- **One Branch per agent.** The lead forks the task Branch (`<task>`), and
-  each agent forks its own from it (`<task>-<piece>`) in every project its
-  piece touches. Agents never share a Branch they both write.
-- **One Sandbox per agent**, with the fixed Workspace names `src` and
-  `target`. Only `file read` and `file grep` cross between agents.
+- **Branches: own or shared.** The lead forks the task Branch (`<task>`).
+  Each agent either forks its own from it (`<task>-<piece>`) in every project
+  its piece touches, or co-develops `<task>` with another agent: Commits
+  merge with what the other committed, source conflicts surface for reading,
+  and generated paths go through `/.lww` (for Rust build output, see
+  [two agents on one Branch](rust.md#two-agents-on-one-branch)).
+- **Sandboxes are shared.** One Sandbox holds Workspaces of every project in
+  its Stores, 16 per daemon by default (`sandbox create --workspaces`, 1 to
+  256), so several agents can work in one. Each agent keeps its own stable
+  Workspace names (`<agent>-src`, `<agent>-target`, `<agent>-dsh`). Agents
+  read each other's work with `file read` and `file grep`.
 - **Contract first.** When one piece consumes what another defines (a call's
   arguments and answer, a file format), the lead writes that contract onto
   `<task>` before the pieces fork. A consumer reads the producer's current
@@ -69,8 +75,9 @@ a small or tightly coupled change.
   ```
 
   Source conflicts surface for reading; generated paths decide themselves
-  through `/.lww` in a Node project. Rust build output never merges: rebuild
-  on `<task>` from a fork of `base`.
+  through `/.lww`. For Rust build output, either merge it the same way (each
+  piece built in its own folder, [rust.md](rust.md#two-agents-on-one-branch))
+  or rebuild on `<task>` from a fork of `base`.
 - **Shared limits.** Heavy Linux builds share one Docker VM's memory: run one
   at a time per small VM. On a macOS host only one task can use the fixed
   `mac-base` folders at a time; others use their own folders and pay a small
@@ -122,6 +129,8 @@ a small or tightly coupled change.
   `node_modules` committed from macOS fails in a Linux Sandbox and the
   reverse. Install, build and test it on one platform: the macOS host mount,
   since its tests need it anyway.
-- **Merging Rust build output** is never needed and never safe: rebuild it.
+- **Two builds in one Rust build folder.** A newer-write-wins merge of one
+  shared folder can leave files from both builds; Cargo usually rebuilds what
+  is stale. Give each agent its own folder and merge those instead.
 - **Memory.** The Node dev server and browser run on the host; Rust builds
   run in the Docker VM.

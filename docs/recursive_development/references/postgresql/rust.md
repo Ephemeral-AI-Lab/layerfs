@@ -21,26 +21,32 @@ So a Rust repository gets two projects in one Store:
 | `<store>/<repo>` | the source tree (and `.git`) | as often as you like |
 | `<store>/<repo>-target` | build output; a Branch `base` = the debug build of `main` | whenever useful |
 
-Build output never merges: each task forks `base`, builds, and is removed;
-`base` is refreshed from a fresh build. No `/.lww` rule is needed for
-`target/`, and the source history never carries build churn.
+Usually each task forks `base`, builds, and is removed, and `base` is
+refreshed from a fresh build, so the source history never carries build
+churn. Build output can also merge: when two agents co-develop one Branch,
+see [Two agents on one Branch](#two-agents-on-one-branch).
 
 ## In a Sandbox
 
 A Sandbox Workspace mounts at `/layerfs/workspaces/<name>`; the name is the
-only part you choose, and it is enough. Fixed names give every Sandbox the
-same absolute paths, so a fork of `base` is warm in any Sandbox.
+only part you choose, and it is enough. Several agents can share one Sandbox
+(16 Workspaces per daemon by default), each with its own stable names, here
+`<agent>-src` and `<agent>-target`. The same names give the same absolute
+paths, so a fork of a base built at those paths is warm. A base built at
+other paths still works: the first build rebuilds only the repository's own
+crates (7 crates and 18 s when both paths moved, measured on macOS), and the
+dependencies stay Fresh.
 
 ```text
-layerfs sandbox create <agent> --machine docker --image <image with the toolchain>
+layerfs sandbox create <sandbox> --machine docker --image <image with the toolchain>   # once, shared
 layerfs branch fork <store>/<repo> <task> main
 layerfs branch fork <store>/<repo>-target <task> base
-layerfs workspace mount <store>/<repo> <task> --sandbox <agent> --name src
-layerfs workspace mount <store>/<repo>-target <task> --sandbox <agent> --name target --writeback
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <agent>-src
+layerfs workspace mount <store>/<repo>-target <task> --sandbox <sandbox> --name <agent>-target --writeback
 
-layerfs workspace exec <agent>:src 'cargo test --locked -p <crate> --no-run -j 4' \
-  --env CARGO_TARGET_DIR=/layerfs/workspaces/target/cargo --env CARGO_INCREMENTAL=0
-layerfs workspace commit <agent>:target -m 'build'           # whenever useful
+layerfs workspace exec <sandbox>:<agent>-src 'cargo test --locked -p <crate> --no-run -j 4' \
+  --env CARGO_TARGET_DIR=/layerfs/workspaces/<agent>-target/cargo --env CARGO_INCREMENTAL=0
+layerfs workspace commit <sandbox>:<agent>-target -m 'build'   # whenever useful
 ```
 
 Cargo reads source from one mount and writes build output to the other as
@@ -49,7 +55,7 @@ output tolerates. If the Sandbox does not apply the image's `Env` (Sandboxes
 made before #892), pass `PATH`, `RUSTUP_HOME`, `CARGO_HOME` and `TMPDIR` with
 `--env` too.
 
-Measured (trial 3):
+Measured (trial 3, one Sandbox per agent with the names `src` and `target`):
 
 | | Build output in LayerFS | Separate plain folders |
 | --- | --- | --- |
@@ -114,6 +120,33 @@ A refreshed `base` keeps every earlier build as Branch history, which
 old builds, rebuild into a new Branch name and remove the old one, or keep
 the build-output project in its own Store (database) and recreate that Store;
 a second Store costs one more daemon in every Sandbox that mounts it.
+
+## Two agents on one Branch
+
+Two agents can co-develop one Rust Branch, build output included, when they
+use `/.lww` deliberately:
+
+- **Source merges normally.** A Commit or `file` write merges with what the
+  other agent committed; overlapping source changes surface as a `Conflict`
+  to read and resolve. Never list source files in `/.lww`.
+- **Build into separate folders.** Each agent mounts the shared target
+  Branch as its own Workspace and builds into its own folder
+  (`CARGO_TARGET_DIR=/layerfs/workspaces/<agent>-target/cargo-<agent>`).
+  Their Commits then touch different paths and merge without deciding
+  anything. Seed a new agent's folder from a warm one with `file cp` (server
+  side; about 1 minute for a large target in quarry-v2).
+- **Let `/.lww` decide the overlaps.** In the target project, a root `/.lww`
+  such as `cargo*/` makes any path both agents changed take the newer
+  version whole instead of conflicting. In a one-project layout the same
+  comes from `%include .gitignore` with `target/` in `.gitignore`.
+- **Know what newer-write-wins does to one shared folder.** Two builds merged
+  into the same folder can leave files from both; Cargo's fingerprints
+  usually catch the mix and rebuild what is stale. Separate folders avoid the
+  question, so prefer them and keep a shared folder for a single writer.
+
+quarry-v2 ran this way with nine agents: one Workspace build folder each
+(`target/<ws>`), `/.lww` = `%include .gitignore`, and merges and publishes
+carrying the build.
 
 ## One project instead
 

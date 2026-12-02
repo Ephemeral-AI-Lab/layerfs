@@ -41,13 +41,18 @@ it.
 
 ## Rules
 
-1. **One Sandbox per agent**, from an image that has the toolchain. Never
-   share a Sandbox between two agents' builds. Creating one takes about 0.2 s
-   once its image is unpacked.
-2. **Fixed Workspace names.** A Sandbox Workspace mounts at
-   `/layerfs/workspaces/<name>`; the name is the only path you choose. Using
-   the same names in every Sandbox gives every task identical absolute paths,
-   which keeps compiler caches valid across forks.
+1. **Sandboxes are shared, not per agent.** A Sandbox, from an image that
+   has the toolchain, holds Workspaces of any projects in its Stores: 16 per
+   daemon by default (`sandbox create --workspaces`, 1 to 256). Several
+   agents and several projects can share one; each Store runs one daemon per
+   Sandbox, so sharing also saves memory. Creating one takes about 0.2 s once
+   its image is unpacked.
+2. **Stable Workspace names.** A Sandbox Workspace mounts at
+   `/layerfs/workspaces/<name>`; the name is the only path you choose, and it
+   must be unique in its Sandbox. Give each agent names it keeps from task to
+   task (`<agent>-src`, `<agent>-target`): the same paths keep compiler
+   caches valid across forks, and a new path costs only a rebuild of the
+   repository's own crates ([rust.md](references/postgresql/rust.md#in-a-sandbox)).
 3. **Sync before you build.** A mounted Workspace does not follow later
    `file` writes. `workspace commit` (with or without local changes) brings it
    to the Branch head.
