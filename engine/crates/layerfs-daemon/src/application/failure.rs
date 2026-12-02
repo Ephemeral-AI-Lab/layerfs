@@ -1,6 +1,6 @@
 //! Original application operation custody, with credential-free diagnostics.
 use crate::{
-    install::outcome::{InstallFailure, InstalledStore},
+    install::outcome::InstallFailure,
     workspace::{ServeFailure, Served},
 };
 use layerfs_protocol::{duplex::ChannelError, provision::install::ControlError};
@@ -44,12 +44,8 @@ pub enum ApplicationError {
     /// Original control receipt retained after an unresolved operation or a
     /// separate failed diagnostic transfer. Its known outcome stays unchanged.
     RetainedControl(Box<Served>),
-    /// Original install result retained after application publication synchronization failed.
-    InstallPublication(Box<Result<InstalledStore, Box<InstallFailure>>>),
     /// A connection worker panicked or was dropped before it could finish.
     Worker(String),
-    /// Actual application state synchronization failed; ownership remains held.
-    Poisoned,
 }
 impl fmt::Display for ApplicationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,11 +68,7 @@ impl fmt::Display for ApplicationError {
                 write!(f, "after original session reply: {}", ending.cause)
             }
             Self::RetainedControl(_) => f.write_str("original control receipt retained"),
-            Self::InstallPublication(_) => {
-                f.write_str("original install result retained; application publication poisoned")
-            }
             Self::Worker(message) => write!(f, "connection worker: {message}"),
-            Self::Poisoned => f.write_str("application state poisoned; original custody retained"),
         }
     }
 }

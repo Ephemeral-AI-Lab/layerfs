@@ -12,3 +12,4 @@ pub use observed::resources::{ResourceDiagnosticError, ResourceFailure, Resource
 pub use startup::cli::{main, NEW_SESSION};
 pub use startup::idle::IDLE_EXIT;
 pub use startup::lifecycle::Application;
+mod table;

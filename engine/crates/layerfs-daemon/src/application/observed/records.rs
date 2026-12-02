@@ -171,11 +171,7 @@ impl Application {
             );
         };
         let observing = std::time::Instant::now();
-        let service = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.startup.service.clone());
+        let service = self.state.lock().startup.service.clone();
         #[cfg(target_os = "linux")]
         let observer = service.as_ref().and_then(|service| {
             crate::workspace::request_token(operation)
@@ -346,9 +342,7 @@ impl Application {
         }
     }
     fn observed_reader_indices(&self) -> Vec<usize> {
-        let Ok(state) = self.state.lock() else {
-            return Vec::new();
-        };
+        let state = self.state.lock();
         state
             .startup
             .installed
@@ -366,7 +360,7 @@ impl Application {
         &self,
         read: impl FnOnce(&crate::bootstrap::OpenedStore) -> T,
     ) -> Option<T> {
-        let state = self.state.lock().ok()?;
+        let state = self.state.lock();
         let startup = &state.startup;
         let opened = startup
             .installed

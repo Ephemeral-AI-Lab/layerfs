@@ -81,7 +81,7 @@ fn run(application: &Application, idle: &IdleExit) {
 }
 
 fn ready(application: &Application) -> Option<Arc<crate::workspace::Service>> {
-    let state = application.state.lock().ok()?;
+    let state = application.state.lock();
     if state.startup.phase != DaemonPhase::ControlReady {
         return None;
     }
@@ -96,9 +96,7 @@ fn ready(application: &Application) -> Option<Arc<crate::workspace::Service>> {
 ///
 /// [`Service::close_if_idle`]: crate::workspace::Service::close_if_idle
 fn end(application: &Application, seen: u64) -> bool {
-    let Ok(mut state) = application.state.lock() else {
-        return false;
-    };
+    let mut state = application.state.lock();
     let quiet = state.startup.phase == DaemonPhase::ControlReady
         && state
             .startup

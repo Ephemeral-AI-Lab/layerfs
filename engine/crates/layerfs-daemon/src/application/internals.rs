@@ -15,9 +15,11 @@ pub use super::connection::retained::{
 };
 #[doc(hidden)]
 pub use super::connection::slots::{
-    disposition, recovery_request, AdmissionClass, Disposition, Finished, Phase, SlotClass,
+    disposition, recovery_request, AdmissionClass, Disposition, Failed, Finished, Phase, SlotClass,
     SlotCounts, SlotTicket, Slots, RESERVED_SLOTS,
 };
+#[doc(hidden)]
+pub use super::table::Table;
 
 #[doc(hidden)]
 pub use crate::operator::list_changes::changes_of;

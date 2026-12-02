@@ -7,14 +7,18 @@
 //! `Slots`/`RetainedFailures` values, no socket and no daemon process.
 
 use layerfs_daemon::application::internals::{
-    disposition, recovery_request, AdmissionClass, Finished, RetainedFailure, RetainedFailures,
-    SlotClass, SlotTicket, Slots, LIMIT, RESERVED_SLOTS, TTL,
+    disposition, recovery_request, AdmissionClass, Failed, Finished, RetainedFailure,
+    RetainedFailures, SlotClass, SlotTicket, Slots, Table, LIMIT, RESERVED_SLOTS, TTL,
 };
 use layerfs_daemon::application::{ApplicationError, ConnectionFailure};
 use layerfs_daemon::workspace::{Served, Success};
 use layerfs_protocol::daemon::{Call, Reply, Request};
 use layerfs_protocol::duplex::{ChannelError, ChannelWork, PeerEndFailure, PeerEndPhase};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 const OWNER: &str = "daemon:pid:layerfs-control-0";
 
@@ -24,9 +28,18 @@ fn failure(slot: usize) -> ConnectionFailure {
         slot,
         received: None,
         original: None,
-        cause: ApplicationError::Poisoned,
+        cause: ApplicationError::Worker("connection worker panicked: a decoded request".to_owned()),
         fence_error: None,
         diagnostic_error: None,
+    }
+}
+
+/// The failure of `slot` as a worker's guard hands it to `Slots::finish`:
+/// with the disposition of it, classified before the state lock.
+fn classified(slot: usize, ticket: SlotTicket) -> Failed {
+    Failed {
+        disposition: disposition(&failure(slot), ticket, OWNER, Instant::now()),
+        failure: failure(slot),
     }
 }
 
@@ -64,8 +77,7 @@ fn finish_frees_even_for_a_retained_failure() {
     let mut store = RetainedFailures::default();
     let now = Instant::now();
     let ticket = slots.admit(AdmissionClass::ControlPool).unwrap();
-    let classified = disposition(&failure(ticket.index), ticket, OWNER, now);
-    match slots.finish(ticket, Err(failure(ticket.index)), Some(classified)) {
+    match slots.finish(ticket, Err(classified(ticket.index, ticket))) {
         Finished::Retained(record) => {
             assert_eq!(record.class, "pool");
             assert_eq!(record.generation, ticket.generation);
@@ -82,19 +94,17 @@ fn finish_frees_even_for_a_retained_failure() {
 #[test]
 fn stale_or_duplicate_finish_changes_nothing() {
     let mut slots = Slots::new(8 + RESERVED_SLOTS);
-    let now = Instant::now();
     let first = slots.admit(AdmissionClass::ControlPool).unwrap();
-    let classified = disposition(&failure(first.index), first, OWNER, now);
-    slots.finish(first, Err(failure(first.index)), Some(classified));
+    slots.finish(first, Err(classified(first.index, first)));
     // A duplicate finish of the same ticket changes nothing.
-    assert!(matches!(slots.finish(first, Ok(()), None), Finished::Stale));
+    assert!(matches!(slots.finish(first, Ok(())), Finished::Stale));
     let second = slots.admit(AdmissionClass::ControlPool).unwrap();
     assert_eq!(second.index, first.index);
     assert!(second.generation > first.generation);
     // The old ticket cannot free the newer worker.
-    assert!(matches!(slots.finish(first, Ok(()), None), Finished::Stale));
+    assert!(matches!(slots.finish(first, Ok(())), Finished::Stale));
     assert_eq!(slots.counts().pool_running, 1);
-    slots.finish(second, Ok(()), None);
+    slots.finish(second, Ok(()));
     assert_eq!(slots.counts().pool_vacant, 8);
 }
 
@@ -153,9 +163,7 @@ fn retained_store_reaps_expired_records() {
     let mut store = RetainedFailures::default();
     let now = Instant::now();
     let ticket = slots.admit(AdmissionClass::ControlPool).unwrap();
-    let classified = disposition(&failure(ticket.index), ticket, OWNER, now);
-    if let Finished::Retained(record) =
-        slots.finish(ticket, Err(failure(ticket.index)), Some(classified))
+    if let Finished::Retained(record) = slots.finish(ticket, Err(classified(ticket.index, ticket)))
     {
         store.record(*record, now);
     }
@@ -277,8 +285,11 @@ fn guard_drop_releases_the_slot_and_records_once() {
         fence_error: None,
         diagnostic_error: None,
     };
-    let classified = disposition(&failure, ticket, OWNER, now);
-    match slots.finish(ticket, Err(failure), Some(classified)) {
+    let failed = Failed {
+        disposition: disposition(&failure, ticket, OWNER, now),
+        failure,
+    };
+    match slots.finish(ticket, Err(failed)) {
         Finished::Retained(record) => {
             assert_eq!(record.slot, ticket.index);
             assert_eq!(record.class, "pool");
@@ -296,10 +307,7 @@ fn guard_drop_releases_the_slot_and_records_once() {
     assert_eq!(counts.pool_running, 0);
     assert_eq!(counts.pool_vacant, 1);
     // A second finish of the same ticket is stale: the record is never doubled.
-    assert!(matches!(
-        slots.finish(ticket, Ok(()), None),
-        Finished::Stale
-    ));
+    assert!(matches!(slots.finish(ticket, Ok(())), Finished::Stale));
     assert_eq!(store.snapshot(now).failures.len(), 1);
 }
 
@@ -337,7 +345,7 @@ fn idle_and_busy_track_the_reapable_phase() {
         .reap_idle(now + ttl + Duration::from_secs(1), ttl)
         .is_empty());
     // A stale ticket changes nothing.
-    slots.finish(second, Ok(()), None);
+    slots.finish(second, Ok(()));
     assert!(!slots.busy(second));
     assert!(!slots.idle(second, now));
 }
@@ -379,9 +387,9 @@ fn reaped_slot_readmits_and_the_old_ticket_finishes_stale() {
     let second = slots.admit(AdmissionClass::ControlPool).unwrap();
     assert_eq!(second.index, first.index);
     assert!(second.generation > first.generation);
-    assert!(matches!(slots.finish(first, Ok(()), None), Finished::Stale));
+    assert!(matches!(slots.finish(first, Ok(())), Finished::Stale));
     assert_eq!(slots.counts().pool_running, 1);
-    slots.finish(second, Ok(()), None);
+    slots.finish(second, Ok(()));
     assert_eq!(slots.counts().pool_vacant, 1);
 }
 
@@ -476,9 +484,9 @@ fn expired_slot_readmits_and_the_old_ticket_finishes_stale() {
     let second = slots.admit(AdmissionClass::ControlPool).unwrap();
     assert_eq!(second.index, first.index);
     assert!(second.generation > first.generation);
-    assert!(matches!(slots.finish(first, Ok(()), None), Finished::Stale));
+    assert!(matches!(slots.finish(first, Ok(())), Finished::Stale));
     assert_eq!(slots.counts().pool_running, 1);
-    slots.finish(second, Ok(()), None);
+    slots.finish(second, Ok(()));
     assert_eq!(slots.counts().pool_vacant, 1);
 }
 
@@ -489,19 +497,24 @@ fn reclaim_frees_the_matching_generation_only() {
     let mut slots = Slots::new(2 + RESERVED_SLOTS);
     let now = Instant::now();
     let first = slots.admit(AdmissionClass::ControlPool).unwrap();
+    assert!(slots.holds(first));
     assert!(slots.inflight(first, now, now + Duration::from_secs(60)));
     // A wrong generation changes nothing.
     assert!(slots.reclaim(first.index, first.generation + 1).is_none());
+    assert!(slots.holds(first));
     assert_eq!(slots.counts().pool_running, 1);
     // The right generation frees the slot and returns its exact ticket.
     let ticket = slots.reclaim(first.index, first.generation).unwrap();
     assert_eq!(ticket, first);
+    assert!(!slots.holds(first));
     assert_eq!(slots.counts().pool_vacant, 2);
     // One-shot: the same generation no longer matches.
     assert!(slots.reclaim(first.index, first.generation).is_none());
     // The reserved slot is reclaimable too.
     let reserved = slots.admit(AdmissionClass::Recovery).unwrap();
+    assert!(slots.holds(reserved));
     assert!(slots.reclaim(reserved.index, reserved.generation).is_some());
+    assert!(!slots.holds(reserved));
     assert_eq!(slots.counts().reserved_vacant, 1);
 }
 
@@ -538,4 +551,51 @@ fn recovery_request_admits_reclaim() {
             args: layerfs_protocol::sdk::SdkValue::Null,
         }
     )));
+}
+
+/// The slots and the retained failures live behind `Table`, the lock of a
+/// table every holder leaves whole (layerfs-project#211): a holder that
+/// panics with the guard costs that holder alone. The holders after it, the
+/// accept loop's admission and a worker's finish, take the table as it is.
+#[test]
+fn a_panic_in_one_holder_leaves_the_table_whole_for_the_next() {
+    let table = Arc::new(Table::new((
+        Slots::new(8 + RESERVED_SLOTS),
+        RetainedFailures::default(),
+    )));
+    let holder = {
+        let table = table.clone();
+        thread::spawn(move || {
+            let (slots, _) = &mut *table.lock();
+            slots.admit(AdmissionClass::ControlPool).unwrap();
+            panic!("a holder panics with the table's guard");
+        })
+    };
+    assert!(holder.join().is_err());
+
+    // The slot taken before the panic is still running: the holders after it
+    // admit another, finish that one and keep its record.
+    let taken = SlotTicket {
+        index: 0,
+        generation: 1,
+        class: SlotClass::Pool,
+    };
+    {
+        let mut state = table.lock();
+        let (slots, retained) = &mut *state;
+        assert_eq!(slots.counts().pool_running, 1);
+        let next = slots.admit(AdmissionClass::ControlPool).unwrap();
+        assert_eq!(next.index, 1);
+        match slots.finish(taken, Err(classified(taken.index, taken))) {
+            Finished::Retained(record) => {
+                retained.record(*record, Instant::now());
+            }
+            Finished::Clean | Finished::Stale => {
+                panic!("the slot taken before the panic was not running")
+            }
+            Finished::Released(_) => panic!("a decoded request's failure was released"),
+        }
+        assert_eq!(slots.counts().pool_running, 1);
+    }
+    assert_eq!(table.lock().1.snapshot(Instant::now()).failures.len(), 1);
 }

@@ -1,6 +1,7 @@
 //! One startup lifecycle owner, Store transfer and bounded connection custody.
 use super::super::connection::retained::{RetainedFailures, RetainedSnapshot};
-use super::super::connection::slots::{SlotClass, SlotCounts, Slots};
+use super::super::connection::slots::{SlotClass, SlotCounts, SlotTicket, Slots};
+use super::super::table::Table;
 use super::super::ApplicationError;
 use super::session::SessionRead;
 use crate::{
@@ -17,7 +18,7 @@ use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest, StoreSes
 use layerfs_protocol::{duplex as transport, provision::daemon_setup::DaemonSetup};
 use layerfs_storage::ReservationBlocks;
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar},
     thread::JoinHandle,
     time::Instant,
 };
@@ -33,10 +34,20 @@ pub(crate) struct State {
     pub startup: Startup,
     pub slots: Slots,
     pub retained: RetainedFailures,
-    /// One detached or joined worker per slot. A reclaimed or expired slot
-    /// detaches its stuck worker (its handle is dropped here) so the accept
-    /// loop never joins a worker that a Store/fence wait still holds.
+    /// One detached or joined worker per slot. A slot taken from its worker
+    /// (expired, reclaimed, idle-reaped) is detached by `State::detach`, so
+    /// the accept loop only ever joins a worker that released its slot itself.
     pub workers: Vec<Option<JoinHandle<()>>>,
+}
+impl State {
+    /// Detaches the worker of each slot that was freed while the worker may
+    /// still run: its eventual finish is stale, and the accept loop must never
+    /// join a worker that a request or a Store/fence wait still holds.
+    pub(in crate::application) fn detach(&mut self, tickets: &[SlotTicket]) {
+        for ticket in tickets {
+            self.workers[ticket.index] = None;
+        }
+    }
 }
 /// One real daemon application; Store/Overlay are initialized once and reused.
 pub struct Application {
@@ -47,23 +58,22 @@ pub struct Application {
     pub(super) kernel: Option<Arc<crate::workspace::KernelServing>>,
     /// NFS serving of the native route, when selected.
     pub(super) export: Option<Arc<crate::workspace::ExportServing>>,
-    pub(crate) state: Mutex<State>,
+    pub(crate) state: Table<State>,
     pub(crate) changed: Condvar,
     /// Per-slot socket fences, keyed by the admission generation that owns
     /// them: the accept loop closes one to reclaim an idle slot or to expire
     /// an in-flight request (#547 slices 4-5). A generation key lets a stale
     /// worker's late `clear_fence` skip a newer worker's fence.
-    pub(crate) fences: Mutex<Vec<Option<(u64, transport::CloseHandle)>>>,
+    pub(crate) fences: Table<Vec<Option<(u64, transport::CloseHandle)>>>,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
 }
 
 impl Drop for Application {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(service) = state.startup.service.take() {
-                service.close_bound();
-            }
+        let mut state = self.state.lock();
+        if let Some(service) = state.startup.service.take() {
+            service.close_bound();
         }
     }
 }
@@ -224,7 +234,7 @@ impl Application {
             owner,
             kernel,
             export,
-            state: Mutex::new(State {
+            state: Table::new(State {
                 startup: Startup {
                     phase,
                     service,
@@ -237,17 +247,17 @@ impl Application {
                 workers: (0..count).map(|_| None).collect(),
             }),
             changed: Condvar::new(),
-            fences: Mutex::new((0..count).map(|_| None).collect()),
+            fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
         }))
     }
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
     /// the Store session is what the daemon already knows (`session.rs`).
-    pub fn status(&self) -> Result<DaemonStatus, ApplicationError> {
-        let state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
+    pub fn status(&self) -> DaemonStatus {
+        let state = self.state.lock();
         let (status, session) = self.observation(&state);
         drop(state);
-        Ok(finished(status, session))
+        finished(status, session)
     }
     /// The startup facts under the state lock, and the Store session as far
     /// as the lock knows it; [`finished`] completes it after the lock.
@@ -281,7 +291,7 @@ impl Application {
     ) -> Result<DaemonStatus, crate::workspace::Failure> {
         use crate::workspace::Failure;
         use layerfs_protocol::daemon::ControlCode;
-        let mut state = self.state.lock().map_err(|_| Failure::Poisoned)?;
+        let mut state = self.state.lock();
         if class == SlotClass::Reserved
             && matches!(
                 state.startup.phase,
@@ -308,22 +318,25 @@ impl Application {
                 DaemonPhase::InstallPending | DaemonPhase::Installing
             )
         {
-            state = self.changed.wait(state).map_err(|_| Failure::Poisoned)?;
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         let (status, session) = self.observation(&state);
         drop(state);
         Ok(finished(status, session))
     }
     /// The bounded retained-failure store, pruned at this observation.
-    pub fn retained_connection_failures(&self) -> Result<RetainedSnapshot, ApplicationError> {
-        let mut state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
-        Ok(state.retained.snapshot(Instant::now()))
+    pub fn retained_connection_failures(&self) -> RetainedSnapshot {
+        let mut state = self.state.lock();
+        state.retained.snapshot(Instant::now())
     }
 
     /// Vacant and in-use control slots, by class.
-    pub fn connection_slots(&self) -> Result<SlotCounts, ApplicationError> {
-        let state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
-        Ok(state.slots.counts())
+    pub fn connection_slots(&self) -> SlotCounts {
+        let state = self.state.lock();
+        state.slots.counts()
     }
 }
 
