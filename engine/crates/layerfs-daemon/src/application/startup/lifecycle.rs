@@ -53,6 +53,8 @@ pub struct Application {
     /// an in-flight request (#547 slices 4-5). A generation key lets a stale
     /// worker's late `clear_fence` skip a newer worker's fence.
     pub(crate) fences: Mutex<Vec<Option<(u64, transport::CloseHandle)>>>,
+    /// What served control outcomes said about the Store session (D11).
+    pub(crate) session: super::session::SessionFacts,
 }
 
 impl Drop for Application {
@@ -229,9 +231,11 @@ impl Application {
             }),
             changed: Condvar::new(),
             fences: Mutex::new((0..count).map(|_| None).collect()),
+            session: super::session::SessionFacts::default(),
         }))
     }
-    /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready.
+    /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
+    /// the Store session is what the daemon already knows (`session.rs`).
     pub fn status(&self) -> Result<DaemonStatus, ApplicationError> {
         let state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
         Ok(self.observation(&state))
@@ -255,6 +259,7 @@ impl Application {
             phase: startup.phase,
             overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
             store_sqlite,
+            store_session: self.store_session(state),
         }
     }
     pub(crate) fn hello(

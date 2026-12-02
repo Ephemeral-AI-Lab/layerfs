@@ -102,6 +102,53 @@ fn saved_authority_schema_authentication_tls_and_transport_are_distinct() {
     assert_eq!(before, f.fingerprint(), "Doctor source rows unchanged");
 }
 #[test]
+fn reach_deadline_bounds_queries_after_authentication() {
+    let Some(mut f) = Fixture::new("reach_deadline") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let (access, binding) = layerfs_persistence::postgresql_access_before(
+        &f.selection,
+        Instant::now() + Duration::from_secs(5),
+        &mut resolver,
+    )
+    .unwrap();
+    assert!(access.schema);
+    assert!(access.missing.is_empty(), "{access:?}");
+    assert_eq!(binding.as_deref(), Some(BINDING));
+    f.admin
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {}.history_meta IN ACCESS EXCLUSIVE MODE",
+            f.selection.schema
+        ))
+        .unwrap();
+    let start = Instant::now();
+    let result = layerfs_persistence::postgresql_access_before(
+        &f.selection,
+        start + Duration::from_millis(400),
+        &mut resolver,
+    );
+    let elapsed = start.elapsed();
+    f.admin.batch_execute("ROLLBACK").unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+
+    f.admin
+        .batch_execute(&format!(
+            "ALTER TABLE {}.pack RENAME TO doctor_missing_pack",
+            f.selection.schema
+        ))
+        .unwrap();
+    let missing = layerfs_persistence::postgresql_access_before(
+        &f.selection,
+        Instant::now() + Duration::from_secs(5),
+        &mut resolver,
+    );
+    assert!(missing.unwrap_err().to_string().contains("Store table set"));
+}
+
+#[test]
 fn namespace_phase_transport_loss_is_unknown_and_releases_its_snapshot() {
     let Some(mut f) = Fixture::new("disconnect") else {
         return;

@@ -1,13 +1,15 @@
-//! `store.doctor`: one Store's checks without the whole-Store data scan,
-//! then a shallow check of each of its projects. A PostgreSQL Store is
-//! checked from this computer, then from each machine attached to it, or
-//! from `--machine` alone (which must be attached).
-use crate::dispatch::table::Kind::Name;
+//! `store.doctor`: one Store (its connection, identity and format, its live
+//! mount holders and its buckets' backups; never a data scan, which is
+//! `store verify`), then each of its projects; with `--full`, every level
+//! below (layerfs-project#227 D3). `--machine` adds the PostgreSQL Store's
+//! reach from that one attached machine.
+use crate::dispatch::table::Kind::{Bool, Name};
 use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
 use crate::dispatch::Context;
-use crate::doctor::{self, FORM};
+use crate::doctor::{self, STORE};
 use layerfs_home::reply::outcome::{refused, Outcome};
-use layerfs_inspect::{Kind, Options};
+use layerfs_inspect::doctor::probe::Options;
+use layerfs_inspect::node::kind::{Id, Kind};
 use layerfs_protocol::sdk::SdkValue;
 use {layerfs_protocol::StoreKind, layerfs_store::admin::record::store::StoreRecord};
 
@@ -16,12 +18,12 @@ pub(crate) const CALL: Call = call(
     "store",
     "doctor",
     &[a("store", Name)],
-    &[opt("machine", Name), PROGRESS],
-    "check a Store, then each of its projects",
+    &[opt("machine", Name), opt("full", Bool), PROGRESS],
+    "check a Store, then each of its projects; with --full, every level below",
     run,
 )
 .unopened()
-.form(&FORM);
+.form(&STORE);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let store = args.get_text("store").unwrap_or("");
@@ -48,7 +50,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     }
     let options = Options {
         machine,
-        ..Options::default()
+        ..doctor::options(args)
     };
-    doctor::run(context, Kind::Store, store, options)
+    doctor::run(context, Id::new(Kind::Store, store), options)
 }

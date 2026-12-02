@@ -189,12 +189,27 @@ fn audit_after(after: Option<&SdkValue>) -> Result<Option<GcAuditAfter>> {
 
 /// The actions on the live intents that hold the Branch: its mounts, and the
 /// Init, merge and removal operations at the Branch or its project.
-fn holders(
-    service: &layerfs_store_service::StoreService,
+/// The same read-only preview as the repair call, on an already opened catalog.
+pub fn preview_catalog(
+    catalog: &dyn layerfs_history::HistoryCatalog,
     branch: layerfs_history::BranchId,
-    request: &Repair,
+    limit: u32,
 ) -> Result<SdkValue> {
-    let catalog = service.store.history();
+    page(
+        catalog,
+        &intents(catalog, branch)?,
+        &Repair {
+            action: "preview".to_owned(),
+            limit,
+            ..Repair::default()
+        },
+    )
+}
+
+fn intents(
+    catalog: &dyn layerfs_history::HistoryCatalog,
+    branch: layerfs_history::BranchId,
+) -> Result<Vec<GcIntent>> {
     let operation = |intent: &GcIntent| {
         matches!(
             intent.kind,
@@ -212,6 +227,16 @@ fn holders(
     }
     mounts.sort_by_key(|intent| intent.op_id);
     mounts.dedup_by_key(|intent| intent.op_id);
+    Ok(mounts)
+}
+
+fn holders(
+    service: &layerfs_store_service::StoreService,
+    branch: layerfs_history::BranchId,
+    request: &Repair,
+) -> Result<SdkValue> {
+    let catalog = service.store.history();
+    let mounts = intents(catalog, branch)?;
     let action = request.action.as_str();
     if matches!(action, "list" | "preview") {
         return page(catalog, &mounts, request);

@@ -12,7 +12,9 @@ use crate::host;
 
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
-    daemon::{Answer, Call, DaemonPhase, HelloRequest, Reply, Request, UnmountControl},
+    daemon::{
+        Answer, Call, DaemonPhase, HelloRequest, Reply, Request, StoreSession, UnmountControl,
+    },
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup, IdleExit},
     DaemonStore, KernelRoute,
@@ -137,7 +139,11 @@ fn control(address: SocketAddr) -> Connection {
         wait_for_store: false,
     });
     match exchange(&mut connection, 1, hello) {
-        Reply::Hello(status) => assert_eq!(status.phase, DaemonPhase::ControlReady),
+        Reply::Hello(status) => {
+            assert_eq!(status.phase, DaemonPhase::ControlReady);
+            // The installed Store's session is open and nothing failed (D11).
+            assert_eq!(status.store_session, StoreSession::Open);
+        }
         other => panic!("unexpected Hello reply: {other:?}"),
     }
     connection

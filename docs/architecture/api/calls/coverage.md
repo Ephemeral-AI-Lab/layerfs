@@ -38,15 +38,9 @@ check and proves a missing, renamed or extra call is reported.
 
 <!-- BEGIN GENERATED: api/scripts/coverage-doc.mjs -->
 
-85 calls in 10 families, counted from the Node table. Calls present: Node 85, CLI 79, MCP 85 (17 in `work`, 68 admin only).
+90 calls in 10 families, counted from the Node table. Calls present: Node 90, CLI 90, MCP 90 (17 in `work`, 73 admin only).
 
-Front-end problems: 6.
-- home.doctor: the command line differs:  | --progress --fail_on is not  | --progress
-- project.doctor: the command line differs: project | --full --progress --fail_on is not project | --full --progress
-- sandbox.doctor: the command line differs: sandbox | --progress --fail_on is not sandbox | --progress
-- machine.doctor: the command line differs: machine | --progress --fail_on is not machine | --progress
-- store.doctor: the command line differs: store | --machine --progress --fail_on is not store | --machine --progress
-- backup.doctor: the command line differs: bucket | --full --fail_on is not bucket | --full
+Front-end problems: none.
 
 | Call | Positionals (`?` optional) | Options (`()` a function) | Node | CLI | MCP |
 | --- | --- | --- | --- | --- | --- |
@@ -54,13 +48,13 @@ Front-end problems: 6.
 | `home.get` | - | - | yes | yes | admin |
 | `home.log` | - | call, project, client, tag, outcome, since, limit, cursor | yes | yes | admin |
 | `home.clear_log` | - | - | yes | yes | admin |
-| `home.doctor` | - | on_progress() | yes | NO | admin |
+| `home.doctor` | - | full, on_progress() | yes | yes (--progress) | admin |
 | `home.move` | to | - | yes | yes | admin |
 | `project.init` | project, folder | timeout, on_progress() | yes | yes (--progress) | admin |
 | `project.list` | - | store, limit, cursor | yes | yes | admin |
 | `project.get` | project | - | yes | yes | admin |
 | `project.stats` | project | branch, at | yes | yes | admin |
-| `project.doctor` | project | full, on_progress() | yes | NO | admin |
+| `project.doctor` | project | on_progress() | yes | yes (--progress) | admin |
 | `project.export` | project, destination | branch, at, on_progress() | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | admin |
@@ -93,7 +87,8 @@ Front-end problems: 6.
 | `sandbox.remove` | sandbox | force, on_progress() | yes | yes (--progress) | admin |
 | `sandbox.files` | sandbox, ?path | depth, limit, cursor, byte_offset, byte_length | yes | yes | admin |
 | `sandbox.log` | sandbox | store, limit, cursor | yes | yes | admin |
-| `sandbox.doctor` | sandbox | on_progress() | yes | NO | admin |
+| `sandbox.tree` | sandbox | full | yes | yes | admin |
+| `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
 | `workspace.list` | - | sandbox, limit, cursor | yes | yes | yes |
 | `workspace.mount` | project, branch | sandbox, host, path, name, writeback | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes (--progress, --stream) | yes |
@@ -102,6 +97,7 @@ Front-end problems: 6.
 | `workspace.unmount` | workspace | discard, force | yes | yes | admin |
 | `workspace.status` | workspace | path | yes | yes | yes |
 | `workspace.changes` | workspace | path, limit, cursor | yes | yes | admin |
+| `workspace.doctor` | workspace | - | yes | yes | admin |
 | `machine.list` | - | - | yes | yes | admin |
 | `machine.get` | machine | - | yes | yes | admin |
 | `machine.images` | machine | - | yes | yes | admin |
@@ -115,7 +111,8 @@ Front-end problems: 6.
 | `machine.create` | name, platform | cpus, memory, disk, image, os_image, on_progress() | yes | yes (--progress) | admin |
 | `machine.remove` | machine | on_progress() | yes | yes (--progress) | admin |
 | `machine.update` | machine | cpus, memory, image, docker, wsl, daemon, workspaces | yes | yes | admin |
-| `machine.doctor` | machine | on_progress() | yes | NO | admin |
+| `machine.tree` | machine | full | yes | yes | admin |
+| `machine.doctor` | machine | full, on_progress() | yes | yes (--progress) | admin |
 | `store.list` | - | machine | yes | yes | admin |
 | `store.get` | store | - | yes | yes | admin |
 | `store.create` | name | machine | yes | yes | admin |
@@ -128,13 +125,15 @@ Front-end problems: 6.
 | `store.compact` | store | on_progress() | yes | yes (--progress) | admin |
 | `store.upgrade` | store | on_progress() | yes | yes (--progress) | admin |
 | `store.repair_mount_holders` | project, branch, action | op, legacy, force, operator, limit, cursor | yes | yes | admin |
-| `store.doctor` | store | machine, on_progress() | yes | NO | admin |
+| `store.tree` | store | full | yes | yes | admin |
+| `store.doctor` | store | machine, full, on_progress() | yes | yes (--progress) | admin |
 | `backup.connect` | name, url | access_key, secret_key | yes | yes | admin |
 | `backup.disconnect` | bucket | - | yes | yes | admin |
 | `backup.list` | - | bucket | yes | yes | admin |
 | `backup.create` | store, bucket | file, on_progress() | yes | yes (--progress) | admin |
 | `backup.restore` | bucket, file, store | on_progress() | yes | yes (--progress) | admin |
-| `backup.doctor` | bucket | full | yes | NO | admin |
+| `backup.doctor` | bucket | - | yes | yes | admin |
+| `backup.test_write` | bucket | - | yes | yes | admin |
 
 <!-- END GENERATED -->
 

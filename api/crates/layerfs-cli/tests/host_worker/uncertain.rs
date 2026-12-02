@@ -107,20 +107,15 @@ fn an_uncertain_outcome_is_recorded_before_its_answer_and_outlives_the_worker() 
     );
     // the fault keeps the real effect: the Commit happened
     assert_eq!(commits(path, "shop/api", "work"), before + 1);
-    // it outlives drain and a replacement worker, and the doctor lists it
-    // with the folder's `rm` as its fix
+    // it outlives drain and a replacement worker (the host machine has no
+    // worker node, so no doctor lists it: layerfs-project#227 §1.1)
     drain(&f.home);
     ok(path, &["file", "write", "shop/api", "work", "/v"], b"v\n");
-    assert_eq!(retained(path).len(), 1);
-    let (check, report) = retained_report(path);
-    assert_eq!(check.get_text("outcome"), Some("notice"), "{check:?}");
-    let report = json::print(&report);
+    let records = retained(path);
+    assert_eq!(records.len(), 1);
+    let report = json::print(&SdkValue::List(records));
     assert!(
         report.contains(&id) && report.contains("uncertain"),
-        "{report}"
-    );
-    assert!(
-        report.contains("rm ") && report.contains("retained"),
         "{report}"
     );
     drain(&f.home);

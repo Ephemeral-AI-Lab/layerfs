@@ -1,6 +1,6 @@
-//! The one doctor runner, its report, its kinds and each check's budget
-//! (call surface 2.0): every `doctor` call answers one [`report::Report`].
-pub mod budget;
-pub mod kinds;
-pub mod report;
-pub mod runner;
+//! Reachability and usability probes over the shared node tree (layerfs-project#227).
+pub mod answer;
+pub mod probe;
+pub mod remedy;
+pub mod verdict;
+pub mod walk;

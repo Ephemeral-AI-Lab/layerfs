@@ -71,7 +71,7 @@ pub struct InstallFailure {
     pub fence_error: Option<ChannelError>,
 }
 impl InstallFailure {
-    pub(super) fn refusal(&self) -> InstallRefusal {
+    pub(crate) fn refusal(&self) -> InstallRefusal {
         let kind =
             match &self.error {
                 InstallError::Store(StorageError::Busy)

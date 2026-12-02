@@ -1,6 +1,9 @@
 //! The call surface contract (2.0). The specification's rows are
 //! `core/docs/issues/call-surface-2-0/calls.json`, read here at test time;
 //! `tests/contract_pending.json` lists what this build has not done yet.
+//! calls.json was frozen on 2026-11-19 and deliberately unfrozen by S1
+//! (Ephemeral-AI-Lab/layerfs#896, version 24): the trees, `workspace.doctor`,
+//! `backup.test_write`, the doctors' node answer and `--fail-on`.
 //!
 //! - Every call of calls.json is migrated (its table entry declares its
 //!   forms, and they are the row's) or listed pending, never both and never
@@ -177,7 +180,7 @@ fn every_call_is_migrated_or_pending_and_the_table_names_no_other() {
     let spec = read(SPEC);
     let pending = read(PENDING);
     let named: Vec<&str> = rows(&spec).into_iter().map(name).collect();
-    assert_eq!(named.len(), 85);
+    assert_eq!(named.len(), 90);
     let waiting = texts(at(&pending, "calls"));
     for call in &named {
         let migrated = layerfs_api::find(call).is_some_and(|entry| entry.form.is_some());
@@ -581,7 +584,7 @@ fn a_migrated_entry_declares_what_its_row_says() {
 
 #[test]
 fn every_row_s_long_example_shapes_to_its_long_and_short_keys() {
-    // one rule, no I/O: all 85 rows, migrated or not
+    // one rule, no I/O: all 90 rows, migrated or not
     let spec = read(SPEC);
     let mut seen = 0;
     for row in rows(&spec) {
@@ -643,7 +646,7 @@ fn every_row_s_long_example_shapes_to_its_long_and_short_keys() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 85);
+    assert_eq!(seen, 90);
 }
 
 fn paged(row: &SdkValue) -> bool {
@@ -1045,28 +1048,36 @@ fn home_get_answers_in_its_row_s_shape() {
     call(&home, "store.create", &[("name", SdkValue::text("shop"))]).unwrap();
     let short = call(&home, "home.get", &[with(&["tree"])]).unwrap();
     let tree = at(&short, "tree");
-    assert_eq!(keys(tree), ["machines", "stores", "buckets"]);
-    // a ready machine and its ready sqlite Store say only what names them
-    let native = (list(at(tree, "machines")).iter())
-        .find(|machine| machine.get_text("machine") == Some(layerfs_home::names::HOST_MACHINE))
+    assert_eq!(keys(tree), texts(at(at(at(said, "with"), "tree"), "keys")));
+    // The host and its ready sqlite Store have separate lists.
+    let host = layerfs_home::names::HOST_MACHINE;
+    let machine = (list(at(tree, "machines")).iter())
+        .find(|machine| machine.get_text("machine") == Some(host))
         .unwrap_or_else(|| panic!("{tree:?}"));
+    assert_eq!(machine.get_text("platform"), Some("host"));
     assert_eq!(
-        json::print(native),
-        r#"{"machine":"HOST_MACHINE","platform":"host","stores":[{"store":"shop","engine":"sqlite"}]}"#.replace("HOST_MACHINE", layerfs_home::names::HOST_MACHINE)
+        machine.get_text("id"),
+        Some(format!("machine:{host}").as_str())
     );
+    assert!(machine.get("stores").is_none(), "{machine:?}");
+    let stores = list(at(tree, "stores"));
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].get_text("store"), Some("shop"));
+    assert_eq!(stores[0].get_text("engine"), Some("sqlite"));
+    assert_eq!(stores[0].get_text("machine"), Some(host));
     let long = call(&home, "home.get", &[DETAIL, with(&["tree"])]).unwrap();
     let mut top = spelled(&pending, "home.get", at(said, "long"));
     top.push("tree".to_owned());
     assert_eq!(keys(&long), top);
     let tree = at(&long, "tree");
-    assert_eq!(keys(tree), texts(at(at(at(said, "with"), "tree"), "keys")));
     let machine = (list(at(tree, "machines")).iter())
         .find(|machine| machine.get_text("machine") == Some(layerfs_home::names::HOST_MACHINE))
         .unwrap();
     let entry = layerfs_api::find("home.get").unwrap();
     let nodes = entry.section("tree").unwrap().form.unwrap();
+    assert_eq!(keys(tree), nodes.long);
     assert_eq!(keys(machine), rows_of(nodes, "machines").unwrap().long);
-    let store = &list(at(machine, "stores"))[0];
+    let store = &list(at(tree, "stores"))[0];
     assert_eq!(keys(store), rows_of(nodes, "stores").unwrap().long);
     assert_eq!(store.get_text("engine"), Some("sqlite"));
     assert_eq!(store.get_text("state"), Some("ready"));
@@ -1305,4 +1316,116 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
     ));
     assert_eq!(folded.code, "Failed");
     assert_eq!(folded.detail.get_text("code"), Some("Cancelled"));
+}
+
+/// S1 (Ephemeral-AI-Lab/layerfs#896): the doctors and trees calls.json
+/// names are the table's, its check codes are the probes' one list, and
+/// `--fail-on`, exit 1 and the `--full` that left two doctors are said as
+/// built.
+#[test]
+fn the_doctors_trees_and_fail_on_are_the_specification_s() {
+    let spec = read(SPEC);
+    assert_eq!(spec.get_int("version"), Some(24));
+    assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
+    let doctor = at(&spec, "doctor");
+    // the doctors and the trees: every one in the table, made by its run
+    // function, and no other call of those names
+    let mut doctors = texts(at(doctor, "calls"));
+    let mut trees = texts(at(doctor, "trees"));
+    let mut built: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for entry in layerfs_api::calls() {
+        let form = entry.form.unwrap_or_else(|| panic!("{}", entry.name()));
+        match entry.call {
+            "doctor" => built.0.push(entry.name()),
+            "tree" => built.1.push(entry.name()),
+            _ => continue,
+        }
+        // a doctor makes its answer; a tree is shaped by the node form
+        // `home get --with tree` shows for its node
+        assert_eq!(
+            form.made,
+            entry.call == "doctor",
+            "{}: made by its run function",
+            entry.name()
+        );
+        // a doctor's answer may hold each list of the kinds directly under
+        // its node
+        if entry.call == "doctor" {
+            let word = match entry.family {
+                "backup" => "bucket",
+                family => family,
+            };
+            for list in texts(at(at(doctor, "children"), word)) {
+                assert!(
+                    form.long.contains(&list.as_str()),
+                    "{}: {list}",
+                    entry.name()
+                );
+            }
+        }
+    }
+    for list in [&mut doctors, &mut trees, &mut built.0, &mut built.1] {
+        list.sort();
+    }
+    assert_eq!(doctors, built.0);
+    assert_eq!(trees, built.1);
+    // the check codes: exactly the probes' one list, in its order
+    let codes: Vec<&str> = (layerfs_inspect::doctor::probe::CHECKS.iter())
+        .map(|check| check.code)
+        .collect();
+    assert_eq!(texts(at(doctor, "checks")), codes);
+    let kinds: Vec<&str> = layerfs_api::NodeKind::ALL
+        .iter()
+        .map(|k| k.word())
+        .collect();
+    assert_eq!(texts(at(doctor, "kinds")), kinds);
+    for kind in layerfs_api::NodeKind::ALL {
+        let lists: Vec<&str> = kind.children().iter().map(|child| child.list()).collect();
+        assert_eq!(
+            texts(at(at(doctor, "children"), kind.word())),
+            lists,
+            "{}",
+            kind.word()
+        );
+    }
+    let statuses: Vec<&str> = (layerfs_api::Status::WORST_FIRST.iter())
+        .map(|status| status.word())
+        .collect();
+    assert_eq!(texts(at(doctor, "worst_first")), statuses);
+    // `--fail-on`: its words, its global option and its exit code
+    let words: Vec<&str> = layerfs_api::FailOn::ALL.iter().map(|f| f.word()).collect();
+    assert_eq!(texts(at(doctor, "fail_on")), words);
+    assert!(list(at(&spec, "global_options"))
+        .iter()
+        .any(|option| option.get_text("name") == Some("fail_on")));
+    assert_eq!(
+        keys(at(&spec, "exit_codes")),
+        ["0", "1", "2", "125", "command"]
+    );
+    // `--full` left project.doctor and backup.doctor with no alias; the
+    // other doctors and the trees take it
+    for name in ["project.doctor", "backup.doctor"] {
+        let entry = layerfs_api::find(name).unwrap();
+        assert!(entry.arg("full").is_none(), "{name}");
+        let said = row(&spec, name);
+        assert!(list(at(said, "options")).is_empty(), "{name}");
+        assert!(
+            list(at(said, "dropped"))
+                .iter()
+                .any(|gone| gone.get_text("today") == Some("--full")),
+            "{name}"
+        );
+    }
+    for name in [
+        "home.doctor",
+        "machine.doctor",
+        "store.doctor",
+        "sandbox.doctor",
+        "machine.tree",
+        "sandbox.tree",
+        "store.tree",
+    ] {
+        let full = layerfs_api::find(name).unwrap().arg("full");
+        assert_eq!(full.map(|arg| arg.kind), Some(Kind::Bool), "{name}");
+    }
 }

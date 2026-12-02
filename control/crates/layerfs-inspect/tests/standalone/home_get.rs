@@ -118,3 +118,38 @@ fn a_binary_names_its_build_after_the_marker() {
     assert_eq!(stamp(&with("unknown")), None);
     assert_eq!(stamp(b"no marker here"), None);
 }
+
+/// `--with tree` (layerfs-project#227 §3.1): null while the home is not
+/// ready; then the home's lists, each node keyed by its kind and carrying
+/// its `id`, the built-in machines among them.
+#[test]
+fn the_tree_section_is_the_home_s_full_tree() {
+    let home = folder("tree");
+    let with = With {
+        platforms: false,
+        tree: true,
+    };
+    let missing = home.join("none");
+    let got = get(&missing, Build::default(), with).unwrap();
+    assert_eq!(got.get("tree"), Some(&SdkValue::Null));
+    layerfs_home::disk::ensure(&home).unwrap();
+    let got = get(&home, Build::default(), with).unwrap();
+    let tree = got.get("tree").unwrap();
+    let SdkValue::Map(fields) = tree else {
+        panic!("{tree:?}")
+    };
+    let keys: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["machines", "stores", "buckets"]);
+    let Some(SdkValue::List(machines)) = tree.get("machines") else {
+        panic!("{tree:?}")
+    };
+    let docker = (machines.iter())
+        .find(|machine| machine.get_text("machine") == Some("docker"))
+        .unwrap_or_else(|| panic!("{machines:?}"));
+    assert_eq!(docker.get_text("id"), Some("machine:docker"));
+    let Some(SdkValue::List(workers)) = docker.get("workers") else {
+        panic!("{docker:?}")
+    };
+    assert_eq!(workers[0].get_text("id"), Some("worker:docker"));
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -144,6 +144,42 @@ fn another(record: &StoreRecord, step: ConnectionStep) -> SdkRefusal {
 /// step ([`STEP`]).
 pub fn check(record: &StoreRecord, postgresql: &PgSelection) -> Result<SdkValue> {
     let access = access(postgresql)?;
+    check_access(record, &access, || binding_of(&access, postgresql))
+}
+
+/// The reachability check with a deadline from DNS through every query.
+pub fn check_before(
+    record: &StoreRecord,
+    postgresql: &PgSelection,
+    deadline: std::time::Instant,
+) -> Result<SdkValue> {
+    let selection = crate::backend::postgresql::open::selection(
+        postgresql.url()?,
+        &postgresql.schema()?,
+        &postgresql.setting()?,
+    );
+    let (access, binding) = layerfs_persistence::postgresql_access_before(
+        &selection,
+        deadline,
+        &mut layerfs_os::network::resolve_all_within,
+    )
+    .map_err(|error| {
+        let code = match error {
+            _ if std::time::Instant::now() >= deadline => "Timeout",
+            layerfs_persistence::PostgresStatusError::Denied(..) => "Denied",
+            layerfs_persistence::PostgresStatusError::Unreachable(..) => "Unavailable",
+            layerfs_persistence::PostgresStatusError::Failed(_) => "Failed",
+        };
+        at_step(refused(code, error.to_string()), error.step())
+    })?;
+    check_access(record, &access, || Ok(binding))
+}
+
+fn check_access(
+    record: &StoreRecord,
+    access: &PostgresAccess,
+    binding: impl FnOnce() -> Result<Option<Vec<u8>>>,
+) -> Result<SdkValue> {
     let denied = |first: &str| {
         let message = format!(
             "role {} lacks {first} ({} privilege(s) missing in all)",
@@ -159,14 +195,14 @@ pub fn check(record: &StoreRecord, postgresql: &PgSelection) -> Result<SdkValue>
     if let Some(first) = access.missing.first().filter(|m| m.contains(" on schema ")) {
         return Err(denied(first));
     }
-    let binding = binding_of(&access, postgresql)?;
+    let binding = binding()?;
     if record.binding() != binding.as_deref() {
         return Err(another(record, ConnectionStep::Identity));
     }
     if let Some(first) = access.missing.first() {
         return Err(denied(first));
     }
-    Ok(reached(&access))
+    Ok(reached(access))
 }
 
 /// The light check of a connection the Store's own calls use (this

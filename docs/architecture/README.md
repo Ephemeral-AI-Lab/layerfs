@@ -69,7 +69,7 @@ enforces it.
 |  | [Stores and projects](control/stores-and-projects/README.md) | `layerfs-store` | Which Stores and projects exist and where: records, placement, leases, SQLite and PostgreSQL, transfer. |
 |  | [Sandboxes](control/sandboxes/README.md) | `layerfs-sandbox`, `layerfs-workspace` | How a Sandbox runs on a machine's kernel: launch, the daemon channel, exec and the backends. |
 |  | [Backups](control/backups/README.md) | `layerfs-store` (`backup/`) | Whole-Store backup to a bucket and restore, over bucket drivers that know nothing about Stores. |
-|  | [Doctor](control/doctor/README.md) | `layerfs-inspect` (doctor) | Checking a home, its machines, Sandboxes and backups, and reporting what is wrong. |
+|  | [Doctor](control/doctor/README.md) | `layerfs-inspect` (node, tree, doctor) | Listing a home's nodes as one tree, checking each one's reach and usability, and reporting what is wrong with a proven remedy or none. |
 | [API](api/README.md) | [Calls](api/calls/README.md) | `layerfs-api` | The call table, its checks and the one dispatcher every front end goes through. |
 |  | [SDK](api/sdk/README.md) | `layerfs-api` | Every call a program can make, one page per call family. |
 |  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node` | The `layerfs` command, the Node addon and the MCP server, over the call table. |

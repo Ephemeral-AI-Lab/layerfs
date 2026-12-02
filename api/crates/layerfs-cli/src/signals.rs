@@ -1,5 +1,5 @@
-//! Ctrl-C and SIGTERM during `store upgrade` (#804 §6), the only call that
-//! installs a handler. SIGINT and SIGTERM are blocked on the main thread
+//! Ctrl-C and SIGTERM during doctors and `store upgrade` (#804 §6).
+//! SIGINT and SIGTERM are blocked on the main thread
 //! before any thread starts, so every thread the call starts inherits the
 //! mask and neither signal ends the process; one thread takes them with
 //! `sigwait`. The first asks the call to stop (the process-wide cancel
@@ -46,19 +46,19 @@ const THREAD: &str = "layerfs-signals";
 const WRITE_WAIT: Duration = Duration::from_millis(500);
 
 /// Blocks SIGINT and SIGTERM in this thread and starts the thread that
-/// takes them; `store` names the Store the second signal's fix upgrades,
-/// `detail` and `text` how its refusal is printed. Call it before any
+/// takes them. For an upgrade, `store` names the Store in the second
+/// signal's refusal. For a doctor, a second signal ends the walk immediately. Call it before any
 /// other thread starts.
-pub fn cancel_on_signal(store: &str, detail: bool, text: bool) -> std::io::Result<()> {
+pub fn cancel_on_signal(store: Option<&str>, detail: bool, text: bool) -> std::io::Result<()> {
     let mut signals = SigSet::empty();
     signals.add(Signal::SIGINT);
     signals.add(Signal::SIGTERM);
     signals.thread_block().map_err(std::io::Error::from)?;
-    let store = store.to_owned();
+    let store = store.map(str::to_owned);
     quiet_panics_here();
     std::thread::Builder::new()
         .name(THREAD.to_owned())
-        .spawn(move || wait(signals, &store, detail, text))?;
+        .spawn(move || wait(signals, store.as_deref(), detail, text))?;
     Ok(())
 }
 
@@ -84,7 +84,7 @@ fn next(signals: &SigSet) {
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| signals.wait()));
 }
 
-fn wait(signals: SigSet, store: &str, detail: bool, text: bool) {
+fn wait(signals: SigSet, store: Option<&str>, detail: bool, text: bool) {
     let mut seen = 0;
     loop {
         next(&signals);
@@ -96,6 +96,9 @@ fn wait(signals: SigSet, store: &str, detail: bool, text: bool) {
             layerfs_api::cancel::request();
             continue;
         }
+        let Some(store) = store else {
+            std::process::exit(128 + Signal::SIGINT as i32);
+        };
         let refusal = SdkRefusal {
             code: "Unknown".to_owned(),
             message: "stopped by a second signal: whether the Store was upgraded is not known"

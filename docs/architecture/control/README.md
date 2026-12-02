@@ -20,9 +20,9 @@ bucket, takes every input as an argument and writes no record.
 
 ```text
                      layerfs-inspect             layerfs-workspace
-          worker server, inventory, doctor,      Workspace calls, exec,
-          machine/Store/project/backup calls     unmount guard
-          + checks                                      |
+          worker server, inventory, tree,        Workspace calls, exec,
+          doctor, machine/Store/project/backup   unmount guard
+          calls + checks                                |
                             |                           |
                             v                           |
               +----> layerfs-sandbox <------------------+
@@ -65,7 +65,7 @@ feature, which the guest worker's build leaves off
 | [Stores and projects](stores-and-projects/README.md) | `layerfs-store` (but `backup/`) | Store and project records, placement, leases, the open-Store cache, Store calls | [SQLite and PostgreSQL](stores-and-projects/sqlite-and-postgresql.md), [Projects](stores-and-projects/projects.md) |
 | [Sandboxes](sandboxes/README.md) | `layerfs-sandbox`, `layerfs-workspace` | Sandbox records and lifecycle, Workspace calls, exec; the two backends; the inspect route | [Daemon channel and exec](sandboxes/daemon-channel-and-exec.md), [Backends](sandboxes/backends.md), [Inspection](sandboxes/inspect.md) |
 | [Backups](backups/README.md) | `layerfs-store` `backup/` | Whole-Store backup to a bucket and restore | [Buckets](backups/buckets.md) |
-| [Doctor](doctor/README.md) | `layerfs-inspect` `doctor/` | Read-only home, host, machine, Sandbox, Store and backup checks | [Checks](doctor/checks.md) |
+| [Doctor](doctor/README.md) | `layerfs-inspect` `node/`, `tree/`, `doctor/` | One node tree for `tree` and the read-only doctors: reach and usability of the home, machines, workers, Sandboxes, daemons, Workspaces, Stores, projects and buckets | [Checks](doctor/checks.md), [Findings](doctor/findings.md) |
 
 ## Where each call runs
 

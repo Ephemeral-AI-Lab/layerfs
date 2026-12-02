@@ -1,7 +1,7 @@
 //! One observational hello and ping on a socket with an absolute deadline.
 use super::{
     super::{frame_bytes, read_frame_within, Endpoint, Hello, MAX_HELLO},
-    client::refusal_of,
+    client::{refusal_of, request},
 };
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -18,6 +18,10 @@ pub enum DiagnosticOperation {
     Store,
     /// The machine's Sandbox network (`machine.network`).
     Network,
+    /// A read of a Store's live project list.
+    ProjectList,
+    /// A PostgreSQL reachability observation from this worker.
+    StoreReach,
 }
 /// An authenticated diagnostic connection; nothing is automatically retried.
 pub struct DiagnosticWorker {
@@ -103,13 +107,20 @@ impl DiagnosticWorker {
         ) {
             return Err(refusal);
         }
-        let op = match operation {
-            DiagnosticOperation::Sandbox => "doctor.sandbox",
-            DiagnosticOperation::Store => "store.diagnose",
-            DiagnosticOperation::Network => "network.inspect",
+        let (op, maximum) = match operation {
+            DiagnosticOperation::Sandbox => ("doctor.sandbox", 64 * 1024),
+            DiagnosticOperation::Store => ("store.diagnose", 64 * 1024),
+            DiagnosticOperation::Network => ("network.inspect", 64 * 1024),
+            DiagnosticOperation::ProjectList => ("project.list", super::super::MAX_FRAME),
+            DiagnosticOperation::StoreReach => ("store.reach", 64 * 1024),
         };
-        let request = frame_bytes(&SdkValue::map([("op", SdkValue::text(op)), ("args", args)]))?;
-        if request.len() > 64 * 1024 {
+        let request = match operation {
+            DiagnosticOperation::ProjectList | DiagnosticOperation::StoreReach => {
+                request(op, args)?
+            }
+            _ => frame_bytes(&SdkValue::map([("op", SdkValue::text(op)), ("args", args)]))?,
+        };
+        if request.len() > maximum {
             return Err(refused(
                 "TooLarge",
                 "diagnostic request exceeds bounded frame",
@@ -122,7 +133,7 @@ impl DiagnosticWorker {
             )
         })?;
         loop {
-            let frame = read_frame_within(&mut self.stream, 64 * 1024)
+            let frame = read_frame_within(&mut self.stream, maximum)
                 .map_err(|_| {
                     refused(
                         "Unknown",

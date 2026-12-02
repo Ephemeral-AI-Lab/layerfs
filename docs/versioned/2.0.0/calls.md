@@ -166,15 +166,21 @@ $ layerfs home get
 {"home":"/tmp/demo/home","state":"ready","version":"2.0.0","generation":2}
 $ layerfs store create shop
 {"ok":true}
-$ layerfs home get --with tree
-{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","generation":43,"tree":{"machines":[{"machine":"docker","platform":"docker","state":"stopped"},{"machine":"macos-host","platform":"host","stores":[{"store":"shop","engine":"sqlite","projects":["api"]}]}],"stores":[],"buckets":[]}}
 $ layerfs home get --with live
 layerfs: home.get: --with names `live`; this call takes platforms, tree
 $ echo $?
 2
 ```
 
-(`generation` 43: the tree was read after the rest of this page's run.)
+The tree's shape (written from the contract, not run):
+
+```json
+{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","generation":2,
+ "tree":{"machines":[{"machine":"docker","id":"machine:docker","platform":"docker","state":"stopped"},
+                     {"machine":"macos-host","id":"machine:macos-host","platform":"host","more":true}],
+         "stores":[{"store":"shop","id":"store:shop","machine":"macos-host","engine":"sqlite"}],
+         "buckets":[]}}
+```
 
 ## The calls
 
@@ -185,10 +191,10 @@ $ echo $?
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
 | `init` | — | — | creates this home; a current home is left as it is |
-| `get` | — | `--with platforms,tree` | the home's state and build; with `--with`, the platforms this computer supports or the tree of everything in the home |
+| `get` | — | `--with platforms,tree` | the home's state and build; with `--with`, the platforms this computer supports or the home's node tree ([the doctors](#the-doctors)) |
 | `log` | — | `call`, `project`, `client`, `tag`, `outcome`, `since`, `limit` (200), `cursor` | the calls made against this home, newest first |
 | `clear_log` | — | — | clears this home's call log |
-| `doctor` | — | `on_progress` | checks the home, then each machine, PostgreSQL Store and bucket, shallowly ([the doctors](#the-doctors)) |
+| `doctor` | — | `full`, `on_progress` | checks the home and its machines, Stores and buckets; `--full` every level below ([the doctors](#the-doctors)) |
 | `move` | `to` | — | moves this home into another folder on the same filesystem; client folders stay |
 
 - `init`, `get`, `doctor` and `move` are not opened by the dispatcher:
@@ -254,32 +260,21 @@ $ echo $?
   ready, missing, version, options, description, socket, candidates`. It
   needs no home. (1.x's `machine.platforms` is gone, with no alias; these
   are its rows.)
-- **`get --with tree`** adds `tree: { machines, stores, buckets }`, read
-  from the home's records only: each machine with its sqlite `stores` and
-  its `sandboxes`, the PostgreSQL Stores (which live on no machine) and the
-  buckets. A node's short form is what names it (machine `machine,
-  platform`; Store `store, engine`; Sandbox `sandbox, project`; bucket
-  `bucket, provider`), then what is news: its state only when it is not
-  `ready`, a machine's `cpus` and `memory_bytes`, a Store's `projects` and
-  `machines`, a Sandbox's `image`, `workspaces` (each `{ workspace,
-  branch }`) and `workspaces_not_listed`. The long forms are: machine
-  `machine, platform, cpus, memory_bytes, state, op, reason, fix, stores,
-  sandboxes`; Store `store, engine, projects, machines, state, op,
-  blocked_by, reason, fix`; Sandbox `sandbox, project, image, workspaces,
-  workspaces_not_listed, state, op, blocked_by, reason, fix`; bucket
-  `bucket, provider`. A PostgreSQL Store's `machines` are the names of
-  the machines attached to it (below); a sqlite Store's are null. A Workspace is in the home's
-  records only on the host machine and for a Sandbox reached directly: any other
-  Sandbox answers `workspaces` null and `workspaces_not_listed: true`. A Store or Sandbox whose machine is stopped, busy or
-  broken is `blocked`, and `blocked_by` names that machine. A machine that
-  only a Store or Sandbox names, with no record of its own, is listed too
-  (`broken`, `missing`, unless it is the host machine or `docker`), so nothing in the
-  home is left out. A record that cannot be read does not fail the tree:
-  an unreadable machine record is a `broken` `failed` machine, a Store
-  record whose machine is not known (unreadable, or of a kind this build
-  does not read) is among the `stores` on no machine with its state, and
-  an unreadable Sandbox or Workspace record is left out; each kind's
-  doctor names the record.
+- **`get --with tree`** adds `tree`: the home's node tree, as
+  [the doctors](#the-doctors) walk it, read from the home's records and,
+  for a Sandbox on a worker machine, one read of that worker's Workspace
+  records. It holds the home's direct children (`machines`, `stores`,
+  `buckets`); each child with children of its own carries `"more": true`,
+  and `machine tree`, `store tree` or `sandbox tree` shows what is below
+  it. Each node is keyed by its kind word with `id` (`<kind>:<name>`), its
+  link fields, then `state` and its companions (`reason`, `blocked_by`,
+  `fix`) as the records give them. A machine that only a Store or Sandbox
+  names, with no record of its own, is listed too (`broken`, `missing`,
+  unless it is the host machine or `docker`), so nothing in the home is
+  left out. A record that cannot be read does not fail the tree: it is a
+  node with `state: broken, reason: failed`. A worker that is busy leaves
+  its daemon `workspaces_not_listed: true`. A list longer than 20 holds the
+  first 20 and `<kind>_count`.
 - **`log`** reads the home's call log (`trace/calls.jsonl`, then the one
   file it rotates to), newest first. A row's short form is
   `{ call, outcome, logged_at }`, with `project` when the call named one and
@@ -345,7 +340,7 @@ $ layerfs home clear-log --detail
 | `delete` | `project` | — | retires one project in its Store and removes its home entry |
 | `prune` | `project` | — | removes a project's home entry that has no record |
 | `hide_path` | `project`, `path` | — | hides one absolute path from the project's whole history; frees no bytes |
-| `doctor` | `project` | `full`, `on_progress` | checks one project's record against its Store's own list; `--full` reads its data ([the doctors](#the-doctors)) |
+| `doctor` | `project` | `on_progress` | checks one project: its record, its Store's own list and its manifest ([the doctors](#the-doctors)) |
 
 A project's `state` is `ready`, `busy` (an Init or a delete of it runs:
 `op {name, phase, started_at}`, `name` being `init` or `delete`),
@@ -488,12 +483,7 @@ $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
 {"phase":"export","done":14,"total":null}
 {"phase":"finalize","done":14,"total":null}
 {"file_count":2,"size":14}
-$ layerfs project doctor shop/api --full --progress
-{"phase":"data","done":0,"total":3}
-{"phase":"data","done":1,"total":3}
-{"phase":"data","done":2,"total":3}
-{"phase":"data","done":3,"total":3}
-{"phase":"self","done":1,"total":1,"node":{"project":"shop/api","status":"ok","coverage":"full","checks":[{"check":"project.record","outcome":"pass","from":null},{"check":"project.listed","outcome":"pass","from":null},{"check":"project.data","outcome":"pass","from":null}],"blocked_by":null,"reason":null}}
+$ layerfs project doctor shop/api
 {"ok":true}
 ```
 
@@ -671,8 +661,7 @@ A call that finds no ready worker (none running yet, one exiting after
 its idle minute, or one still starting) runs directly in the CLI, chosen
 before anything is sent, and starts the worker in the background without
 waiting, so the next call uses it; `LAYERFS_TRACE` records the reason
-(`worker.route`). A start that fails does not fail the call; `machine
-doctor` names it.
+(`worker.route`). A start that fails does not fail the call.
 
 The CLI's writes on the same local SQLite Stores (`write`, `edit`, `mkdir`,
 `rm`, `cp`, `mv`, `apply`) also run in the host worker, each one call
@@ -721,8 +710,8 @@ the whole input was sent, a lost answer is `Unknown` with a request ID;
 check the Branch before writing again, since nothing is resent. The worker
 keeps the outcome of a call it could not answer, and an outcome its Store
 could not settle, in `machine/<host>/retained/<request id>.json`;
-`machine doctor` reports them as a `machine.worker.retained` notice, whose
-fix is `rm` of the records once their Branches were checked. At most 256
+the doctor's `worker.retained` notice reports them, with no fix: check
+their Branches, then remove the records. At most 256
 are kept: the oldest `undelivered` records make room, `uncertain` ones are
 never removed by the worker. A record the worker cannot write is not
 retried: the `Unknown` answer says `recorded: false`, and the `machine
@@ -869,7 +858,7 @@ $ layerfs file blame shop/api agent /docs/a.txt
 {"ranges":[{"start":1,"end":1,"commit":"32919f55…"},{"start":2,"end":2,"commit":"125470c8…"}],"commits":[{"commit":"32919f55…"},{"commit":"125470c8…","message":"edit a"}]}
 ```
 
-### `sandbox` (7)
+### `sandbox` (8)
 
 Each call answers its short form, `--detail` its long form (see
 [the form of an answer](#the-form-of-an-answer)). `sandbox.doctor` is one of [the doctors](#the-doctors). Removed with no
@@ -885,7 +874,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
 | `remove` | `sandbox` | `force`, `on_progress` | stops a Sandbox and its daemons and removes it |
 | `files` | `sandbox`, `[path]` | `depth` (1), `limit` (100), `cursor`, `byte_offset` (0), `byte_length` (262144) | a Sandbox's roots, one page of a folder, or one byte window of a file |
 | `log` | `sandbox` | `store`, `limit` (200), `cursor` | one of a Sandbox's daemon logs: its last lines, then the lines before a cursor |
-| `doctor` | `sandbox` | `on_progress` | checks one Sandbox, each of its daemons and its Workspaces (see [the doctors](#the-doctors)) |
+| `doctor` | `sandbox` | `full`, `on_progress` | checks one Sandbox and its daemons; `--full` their Workspaces too ([the doctors](#the-doctors)) |
+| `tree` | `sandbox` | `full` | lists a Sandbox's daemons, or with `--full` their Workspaces too, from records ([the doctors](#the-doctors)) |
 
 - **A Sandbox is an environment (records layout 4).** `create` starts a
   runtime on a machine (a root of its own under the `namespaces` backend;
@@ -905,7 +895,7 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   with `fix: layerfs sandbox remove <name>`.
 - **The host environment** `host` is built in: `workspace mount
   <project> <branch> --host` mounts in it with no `create` (host mode,
-  [below](#workspace-8)). `sandbox create host` and `sandbox remove host`
+  [below](#workspace-9)). `sandbox create host` and `sandbox remove host`
   are `InvalidInput`; `list`, `get`, `files`, `log` and `doctor` read it
   like any Sandbox. Its daemons end themselves once idle, so it holds a
   Store or its machine only while one runs.
@@ -1167,7 +1157,7 @@ create's answer was not printed in that run.) The host machine's daemon
 was this build's (`layerfs machine update macos-host --daemon
 target/debug/layerfs-daemon` on each scratch home).
 
-### `workspace` (8)
+### `workspace` (9)
 
 A Workspace is `<sandbox>:<name>` (`host:<name>` in host mode), the handle
 `mount` answers as `workspace`; every other `workspace` call takes it. The
@@ -1184,6 +1174,7 @@ path form of the handle is gone: `<sandbox>:/path` is refused
 | `unmount` | `workspace` | `discard`, `force` | ends a Workspace |
 | `status` | `workspace` | `path` | a Workspace's uncommitted changes, and whether its Branch moved |
 | `changes` | `workspace` | `path`, `limit` (100), `cursor` | every uncommitted change of a Workspace, one page at a time |
+| `doctor` | `workspace` | — | checks one Workspace: listed by its daemon, its root answers, no uncertain outcome ([the doctors](#the-doctors)) |
 
 - `list` reads Workspace records and asks no daemon: the home's own for a
   Sandbox on the host machine (the host environment included) or one
@@ -1412,7 +1403,7 @@ $ layerfs workspace mount shop/api agent --host --path /tmp/demo/full
 {"error":"InvalidInput","message":"--path /tmp/demo/full is not empty: a Workspace mounts at an empty directory"}
 ```
 
-### `machine` (14)
+### `machine` (15)
 
 Each call answers its short form, `--detail` its long form (see
 [the form of an answer](#the-form-of-an-answer)). `machine.doctor` is one of [the doctors](#the-doctors). Removed with no alias:
@@ -1437,7 +1428,8 @@ positional `machine`, except `create`, which takes `name` and `platform`.
 | `create` | `name`, `platform` | `cpus` (2), `memory` (4G), `disk` (20G), `image`, `os_image`, `on_progress` | creates a VM machine (`lima`, `apple-container`) and starts it |
 | `remove` | `machine` | `on_progress` | deletes a VM machine and its disk |
 | `update` | `machine` | `cpus`, `memory`, `image`, `docker`, `wsl`, `daemon` | sets a machine's image, or a built-in machine's Docker socket, WSL distribution and daemon; no `disk` |
-| `doctor` | `machine` | `on_progress` | checks a machine, then each Store and Sandbox on it ([the doctors](#the-doctors)) |
+| `doctor` | `machine` | `full`, `on_progress` | checks a machine and its worker, Sandboxes and Store reaches; `--full` every level below ([the doctors](#the-doctors)) |
+| `tree` | `machine` | `full` | lists what is on a machine, or with `--full` every level below, from records ([the doctors](#the-doctors)) |
 
 - **State from records.** `list` and `get` read the home's records and
   probe nothing. A machine's `state` is `ready`, `busy` (with `op { name,
@@ -1454,7 +1446,7 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   the records already read: `layerfs sandbox remove <s> && … && layerfs
   store remove <st> && layerfs machine remove <m>`, shell-quoted, in that
   order (each step takes records alone); with nothing on it, `layerfs
-  machine remove <m>`. `home get --with tree` and `machine doctor` show the
+  machine remove <m>`. `home get --with tree` and `machine tree` show the
   same line.
 - **`--with live`** probes the provider and says hello to the worker once
   (`list`: every machine at the same time), within 10 s, starting nothing.
@@ -1467,7 +1459,14 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   kept in `observed.json` beside the record, which does not. `get --with
   live` adds the `live` section: `disk_free_bytes`, `tool_version` (the
   provider tool's first line of `--version`) and `worker` (`{protocol,
-  bundle}` as it answered), each null when not read.
+  bundle}` as it answered), each null when not read. It also gains
+  `network` (from the worker's `network.inspect`, on Linux machines and a
+  Linux host as root: IPv4 forwarding, `table inet layerfs`, and each
+  `lfs*` link with the recorded Sandbox it is named for, a link no Sandbox
+  of the home owns marked as such) and `volumes` (on `docker`: each
+  provider volume's `layerfs.home` and `layerfs.machine` labels against the
+  home's machine records). LayerFS sweeps what it can prove is its own;
+  nothing else is removed.
 - **Item and long keys.** A `list` row and the `get` answer have `machine,
   platform, state, op, reason, fix, observed_at, backend, supports,
   loopback, cpus, memory_bytes, disk_bytes, image, os_image, docker, wsl, daemon, message,
@@ -1551,13 +1550,8 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   sidecars with no image and `.tmp-*` folders. A named image a live copy
   holds is `Busy` with that copy's `op`; one a Sandbox uses is `InUse`
   `{sandbox_count}`; a copy lock that cannot be checked is `Failed`.
-  **`doctor`**'s `machine.capacity` evidence adds `reclaimable_image_bytes`
-  (what `prune --unused` frees); that prune is its fix only when there are
-  such bytes. On `docker` it also reads each provider volume's
-  `layerfs.home` and `layerfs.machine` labels against the home's machine
-  records: a foreign home or an orphan machine is an error, an unlabelled
-  volume no record explains a warning, with `fix: docker volume inspect
-  <name>`.
+  `machine doctor`'s `machine.disk` warning (under 2 GiB free) names the
+  free bytes; `prune --unused` frees what an unused image holds.
 - **`stats`** short: `cpus, memory_used_bytes, memory_total_bytes,
   disk_free_bytes, disk_total_bytes`, and `incomplete` when the 4 s budget
   ended first. Long adds `disk_used_bytes, reasons, machine, platform,
@@ -1610,7 +1604,7 @@ See [machines](machines-and-stores.md#machines) for kinds, defaults and
 refusals, and
 [removed platforms](machines-and-stores.md#removed-platforms-firecracker-microsandbox-and-ssh).
 
-### `store` (13)
+### `store` (14)
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
@@ -1626,7 +1620,8 @@ refusals, and
 | `compact` | `store` | `on_progress` | reclaims the dead bytes of one Store; a sqlite Store on another machine is compacted by that machine's worker |
 | `upgrade` | `store` | `on_progress` | brings an older-format Store to the latest format, in place, in one transaction |
 | `repair_mount_holders` | `project`, `branch`, `action` | `op`, `legacy`, `force`, `operator`, `limit` (100), `cursor` | the operator's explicit repair of the admissions that hold one Branch: list, preview, settle, release, settle_legacy or audit; answers `status` and `operation` per row |
-| `doctor` | `store` | `machine`, `on_progress` | checks a Store, then each of its projects ([the doctors](#the-doctors)) |
+| `doctor` | `store` | `machine`, `full`, `on_progress` | checks a Store and its projects; `--machine` one more reach of a PostgreSQL Store ([the doctors](#the-doctors)) |
+| `tree` | `store` | `full` | lists a Store's projects from records ([the doctors](#the-doctors)) |
 
 `store.doctor` is one of [the doctors](#the-doctors). `store.status` and `store.stats` are gone into
 `store get` (`--with live`, `--with stats`), `store.push` and `store.pull`
@@ -1776,7 +1771,10 @@ attached to the Store and dial with both.
   cleanup`, the record writing `cleanup` in its final step, while `store
   compact`'s progress events are `mark, build, verify, install`; else null), `behind` (the buckets whose backup heads differ from the
   Store's; null for PostgreSQL or when the heads could not be read),
-  `server_version` and `latency_ms` (PostgreSQL only).
+  `server_version` and `latency_ms` (PostgreSQL only), and `gc_audit` (a
+  SQLite Store: one bounded page, 16 rows, of its retained `done`
+  operator-audit rows, read where it lives; `unknown` when the page cannot
+  be read; nothing is changed).
 - **`get --with stats`** opens the Store, as a Store call does (refused
   while a move or remove holds it): `size` (the file with its write-ahead
   log, or the PostgreSQL schema), `logical_bytes`, `canonical_bytes`,
@@ -1953,7 +1951,7 @@ not reach it; `--dry-run` makes the checks and answers `{ ok, outcome:
 
 See [Stores](machines-and-stores.md#stores).
 
-### `backup` (6)
+### `backup` (7)
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
@@ -1962,7 +1960,8 @@ See [Stores](machines-and-stores.md#stores).
 | `list` | — | `bucket` | the Store files in the connected buckets, with the Store each is linked to |
 | `create` | `store`, `bucket` | `file`, `on_progress` | backs up a sqlite Store to a bucket |
 | `restore` | `bucket`, `file`, `store` | `on_progress` | restores a Store file from a bucket as a sqlite Store on this computer |
-| `doctor` | `bucket` | `full` | checks a bucket; `--full` also tests a write |
+| `doctor` | `bucket` | — | checks a bucket: one signed request with its saved key ([the doctors](#the-doctors)) |
+| `test_write` | `bucket` | — | writes, reads and deletes one test object: changes the bucket |
 
 `backup.doctor` is one of [the doctors](#the-doctors). 1.x's `--key` reference (`env:` or `file:`),
 `--region` and `--part-size` are gone with no alias; `list`'s bucket and
@@ -2011,138 +2010,138 @@ the Store.
   it); a lost reply to the upload, or a restore killed at its install,
   leaves the Store `broken` `unresolved` until `layerfs store get <store>
   --with live` settles it.
-- **`doctor`** runs the `bucket.*` checks: `bucket.configuration`,
-  `bucket.credentials` (a record with no key id or a home with no saved
-  secret fails with the fix `layerfs backup connect <bucket> <url>
-  --access-key <key> --key-stdin`, as `backup create` and `restore`
-  refuse it), `bucket.transport`, `bucket.list`; `--full` adds
-  the write test (`bucket.write_capability`, `bucket.put`, `bucket.get`,
-  `bucket.delete`, and `bucket.reconcile` after a put whose reply was
-  lost). Without `--full` those checks are left out of the report.
+- **`doctor`** makes one signed request: `bucket.reach` (it does not
+  answer) and `bucket.credentials` (it refuses the key, or a record with no
+  key id or a home with no saved secret). `--full` is removed with no
+  alias (exit 2).
+- **`test_write`** (`layerfs backup test-write <bucket>`) returns each attempted step
+  and the key and version of any retained probe object. It checks that the
+  bucket takes a write: with versioning `Enabled`, one single-part PUT
+  with `If-None-Match: *` under the bucket's prefix, then a GET and a
+  DELETE of the version it owns; after a PUT whose reply was lost, a GET
+  of that key instead of a resend. It changes the bucket, and a DELETE
+  that fails leaves `possible_retained_key` and `owned_version` in the
+  answer.
 
 See [backups](machines-and-stores.md#backups).
 
 ## The doctors
 
-Six table calls check one thing each and change nothing: they take no
-lock, write no record, remove no stale lease and start no machine.
+A doctor asks, per node, whether it can be reached and is usable: one
+probe or one small read per node, in bounded time, never a data scan. It
+changes nothing: it takes no lock, writes no record, removes no stale
+lease and starts no machine. A `tree` call lists the same nodes from the
+home's records without probing them.
 
 For how to read a report and run a fix, see [the doctors, for users](doctor.md).
 
 ```bash
-layerfs home doctor                 # the home, then each machine, PostgreSQL Store and bucket, shallowly
-layerfs machine doctor <machine>    # the machine, then each Store and Sandbox on it
-layerfs store doctor <store> [--machine M]   # the Store, then each of its projects
-layerfs project doctor <project> [--full]   # the project's record (its manifests decode) against its Store's own list; --full reads its data
-layerfs sandbox doctor <sandbox>    # the Sandbox: record, runtime, daemon; then each of its Workspaces
-layerfs backup doctor <bucket> [--full]               # the bucket's record and reach; --full writes and reads one object
+layerfs home doctor [--full]                       # the home; its machines, Stores and buckets
+layerfs machine doctor <machine> [--full]          # a machine; its worker, Sandboxes and Store reaches
+layerfs store doctor <store> [--machine M] [--full]  # a Store; its projects
+layerfs sandbox doctor <sandbox> [--full]          # a Sandbox; its daemons
+layerfs workspace doctor <sandbox>:<workspace>     # one Workspace
+layerfs project doctor <project>                   # one project: record, listed, manifest
+layerfs backup doctor <bucket>                     # one signed request to the bucket
+layerfs machine tree <machine> [--full]            # list, no probes; also sandbox tree, store tree
 ```
 
-Each answers the same report. The short form is `{"ok":true}` alone when
-every check was made and nothing was found; otherwise `findings` and
-`not_checked`, each present only with entries:
+- **Nodes.** Ten kinds, each node keyed by its kind word and carrying
+  `id` (`<kind>:<name>`): `home`, `machine: <m>`, `worker: <m>`,
+  `sandbox: <s>`, `daemon: <s>/<store>`, `workspace: <s>:<w>`,
+  `store: <store>`, `store_reach: <store>@<m>` (a PostgreSQL Store as one
+  attached machine reaches it), `project: <store>/<p>`, `bucket: <b>`.
+  Children are lists named by kind: `machines`, `workers`, `sandboxes`,
+  `daemons`, `workspaces`, `stores`, `store_reaches`, `projects`,
+  `buckets`. Workers, daemons and Store reaches are reached through their
+  parent's `--full` (and `store doctor --machine` for one reach).
+- **One level or `--full`.** Without `--full` a doctor probes its node and
+  its direct children; with `--full`, every level below, each node with
+  its own default check. A project has no children, so `project doctor`
+  takes no `--full`.
+- **Dependencies.** A node depends on what it needs, which is not always
+  its parent: a Sandbox on its machine (and the worker, on a worker
+  machine), a daemon on its Sandbox and on its Store as seen from that
+  machine, a Workspace on its daemon, a sqlite Store or a Store reach on its
+  machine and worker, a project on its Store. A node whose dependency is
+  `error` or `not_checked` is `not_checked` with `blocked_by` and is not
+  probed; a `warning` or `notice` blocks nothing.
+- **Statuses.** `ok`, `notice`, `warning`, `error` and `not_checked`, worst
+  first `error`, `warning`, `not_checked`, `notice`, `ok`. A node with
+  several findings shows the first in its kind's check order; the next
+  shows once that one is fixed. The codes are in
+  [the check catalogue](../../architecture/control/doctor/checks.md#check-codes).
+- **Short form**: `{"ok":true}` when every node is `ok` or `notice`;
+  otherwise the nested path to each node that is not, each with `status`,
+  `check`, `message` and `fix` (one shell line, when a remedy is proven).
+- **Long form** (`--detail`): every walked node with `status`, `rollup`
+  (on a node with children: the worst status below it and itself, with
+  counts), and on a finding `check`, `message`, `evidence`, `remedy`
+  (`{ id, steps: [{ call, args, argv, safety }], impact, proven_by }`, or
+  null) and `no_fix_reason` when there is none; a `not_checked` node has
+  `blocked_by` (`{ <kind>: <name>, status }`) or `reason` (`timeout`,
+  `busy`, `lost`, `incomplete`, `cancelled`), never both; the root adds
+  `observed_at` and `took_ms`.
 
 ```json
-{"findings":[{"store":"bad","check":"home.records","severity":"error","message":"…"}],
- "not_checked":[{"sandbox":"sb","blocked_by":{"machine":"docker","reason":"stopped"}}]}
+{ "sandbox": "dev", "id": "sandbox:dev", "status": "ok",
+  "rollup": { "status": "error", "ok": 1, "error": 1 },
+  "observed_at": "2026-12-03T10:15:02Z", "took_ms": 96,
+  "daemons": [
+    { "daemon": "dev/lab", "id": "daemon:dev/lab", "status": "error",
+      "check": "daemon.store_session",
+      "message": "its Store session is stale (StaleStore)",
+      "evidence": { "store": "lab", "session": "stale" },
+      "remedy": null,
+      "no_fix_reason": "removing the Sandbox leaves its mount holder" } ] }
 ```
 
-- A finding names its thing by its own word (`home`, `machine`, `store`,
-  `project`, `sandbox`, `workspace`, `bucket`), then `check`, `severity`
-  (`error`, `warning` or `notice`) and `message`; `fix` (one command) and
-  `from` (the machine a check was made from) when there is one.
-- A `not_checked` entry names a thing, or one of its checks, that gave no
-  verdict: `blocked_by` (the thing at the root of the block and its state,
-  as in the lists) or `reason` (`timeout`, `busy`, `lost`), never both.
-  `lost` is only a reply that did not arrive; a check that waits on one
-  that failed is `blocked_by` that thing with `failed` (a Store whose id is
-  not its record's leaves its projects' checks `blocked_by {store,
-  reason: failed}`).
-- The long form (`--detail`) adds `status` (the worst of `error`, `warning`,
-  `not_checked`, `notice`, `ok`), `counts` (things per status),
-  `observed_at` and `tree`: the doctor's own thing with `status`,
-  `coverage` (`none`, `shallow` or `full`; `full` only when a check of
-  the Full list was made), its `checks` (`{ check,
-  outcome, from }`, outcome `pass`, `notice`, `warning`, `error` or
-  `not_checked`), `blocked_by`, `reason` and one list per kind of thing on
-  it, each checked shallowly. Its `ok` is false whenever anything was found
-  or could not be checked.
-- The doctor checks its own thing, then each thing on it. A thing whose
-  parent is stopped or failed is `not_checked` with `blocked_by`, and none
-  of its checks is tried; a stopped machine gets no worker checks.
-  Each thing has its own time budget; a check still running when it ends is
-  `not_checked` with `timeout`.
-- `--progress` (`on_progress`) sends one event per finished thing:
-  `{ phase, done, total, node }`, `phase` `self` then the kind of thing
-  (`machines`, `stores`, `projects`, `sandboxes`, `workspaces`, `buckets`).
-  The Full check of `project doctor` (and of `backup doctor`, which sends
-  none today) may also send `{ phase: "data", done, total }` events, with
-  no `node`, while it reads.
-- A Workspace has no doctor of its own: `sandbox doctor` checks each of
-  the Sandbox's daemons (records layout 4; with several, each message
-  names its Store), reads each one's list once and gives each Workspace it lists or the home records one node,
-  `<sandbox>:<name>`, with `workspace.mounted` and `workspace.activity`; a
-  failed or uncertain one is an error fixed by `layerfs workspace unmount
-  <workspace> --discard --force`. A daemon that is not ready leaves its
-  Workspaces `not_checked`, blocked by the Sandbox (or its machine's
-  worker), and none is tried.
-- A project's checks, in this order: `project.record` (its record and its
-  Store's record read, and a local sqlite project's `manifest` and
-  `installed` manifests decode; a record that exists but cannot be used
-  fails this check with `layerfs project delete <project>`), `project.listed` (the Store's own list holds it, by
-  its stack id, or by its name for a record without one; a record the Store
-  does not list is a `notice` whose `fix` `layerfs project delete
-  <project>` removes the entry) and, with `--full` only, `project.data`:
-  everything main's head and each live Branch's head reach (what a mount
-  can reach) is read and checked where the Store's calls run, in this
-  process or in the machine's worker. It writes nothing to the Store; its
-  visited set is a temporary database outside the Store, removed when the
-  walk ends, so memory does not grow with the project. An object two
-  Branches share is read once; two projects each read it. Each problem is
-  one `project.data` finding naming the object and the head whose tree
-  reached it (the first 64, then a count); an object that could not be read
-  (a damaged pack) is one such error finding, with no `not_checked` entry
-  beside it. While it reads it sends `{ phase: "data",
-  done, total }` events counting trees. `store doctor` never runs
-  `project.data`.
-- `store doctor --machine` is for a PostgreSQL Store and a machine
+- **Remedies.** A fix is emitted only when a test proves it clears its
+  finding; otherwise the node answers `no_fix_reason`. A step's `safety`
+  is `read`, `safe`, `disruptive` or `destructive`, and `impact` says what
+  is lost or interrupted. The doctor never runs a remedy.
+- **Worker machines.** A Sandbox on a worker machine is probed with its
+  daemons and Workspaces inside the worker, by one request with a
+  deadline; its Workspace records are read there too. A worker that is
+  busy leaves that daemon `workspaces_not_listed: true` (in `tree`) or its
+  Workspaces `not_checked`, never an error. A worker of another build is
+  `worker.build`, and its Sandboxes are `not_checked`, blocked by it.
+- **Budgets.** Each node has its own: 2 s for a Sandbox or a project, 5 s
+  for every other kind. A probe still running when it ends is
+  `not_checked` with `timeout`. Machines are walked in parallel, at most 4.
+- **`--progress`** (`on_progress`) sends `{ phase, done, total, node }` per
+  finished node, in the order they finish; `phase` is the kind's list
+  word. Ctrl-C or an SDK abort answers the partial tree, unfinished nodes
+  `not_checked` with `cancelled`.
+- **Trees.** `machine tree`, `sandbox tree`, `store tree` and `home get
+  --with tree` answer the node and its direct children (each child with
+  children of its own carries `"more": true`), or with `--full` every
+  level below. Each node keeps `state` and its companions as the records
+  give them; an unreadable record is `state: broken, reason: failed`. A
+  list longer than 20 holds the first 20 and `<kind>_count`; a narrower
+  `tree` call shows the rest.
+- **`store doctor --machine`** is for a PostgreSQL Store and a machine
   attached to it (else refused `InvalidInput` with `layerfs store attach
-  <store> --machine <machine>` as its fix); a sqlite Store refuses it.
-- A Store's checks, in this order: `store.record` (its record reads and
-  names it), `store.operation` (an operation whose owner is gone with its
-  outcome unknown is an error whose `fix` is the call that clears it; for a
-  sqlite Store it also reads the compaction record beside the file through
-  its machine: a run live there passes, one left unresolved is an error
-  with `fix: layerfs store compact <store>`; under a machine that is not
-  ready it waits with `store.connection`),
-  `store.connection` (a sqlite Store's file is where its record says,
-  read through its machine; a PostgreSQL Store's server answers this
-  computer with the Store's user and saved password), `store.identity` (the Store's id is the
-  recorded one), `store.schema` (its schema is this build's) and, for a
-  sqlite Store, `store.backups` (a notice per bucket whose backup heads
-  differ from the Store's, `fix` `layerfs backup create <store>
-  <bucket>`). That is the whole cut: no Store data is scanned. A sqlite
-  Store file whose id is not the recorded one fails `store.identity`, and
-  `store.schema` is then not made; a file of the right id whose schema is
-  not this build's fails `store.schema`. A PostgreSQL Store that this
-  computer reached is then checked from every attached machine, or from
-  `--machine` alone, each as one more `store.connection` row with `from`;
-  when this computer cannot connect no machine is checked. A Store whose machine is not ready shows its
-  `store.connection` as `not_checked` with `blocked_by`, and nothing after
-  it is tried.
-- `--text` prints a count line (`N error(s), N warning(s), N notice(s), N
-  not checked`, or `ok` alone), then each finding, its `from` and its `fix`,
-  then each `not_checked` entry.
-- Exit 0 once the report is made, whatever it finds; `--fail-on error`
-  exits 1 when a finding is an error (a warning, a notice or a
-  `not_checked` entry still exits 0), and `--fail-on never` is the
-  default. 125 with `NotFound`
-  when the thing is not in the home (a machine that only a Store or Sandbox
-  record names, with no record of its own, is not: that record's own
-  check reports the reference, an error in `home.records` as in `sandbox
-  doctor`); 2 for a wrong command line. Leftovers
-  of interrupted operations are in no doctor's report: LayerFS removes them
-  itself (see [`home`](#home-6)).
+  <store> --machine <machine>` as its fix): one `store_reach` from that
+  machine. A sqlite Store refuses it.
+- **Not in the doctors.** The bucket write test is `backup test-write`; a
+  project's or Store's data is read by `project verify` and `store verify`
+  (planned, Ephemeral-AI-Lab/layerfs#897); leftover network links and
+  Docker volume labels are in `machine get --with live` (`network`,
+  `volumes`); a SQLite Store's operator-audit rows in `store get --with
+  live` (`gc_audit`). Leftovers of interrupted operations are in no
+  doctor's answer: LayerFS removes them itself (see [`home`](#home-6)).
+- `--text` prints one line per node that is not `ok`, with its fix, then
+  the counts.
+- **Exit.** 0 once the report is made, whatever it finds; with `--fail-on
+  error`, `warning` or `not_checked` (CLI only; `never` is the default) 1
+  when the root's rollup reaches that status (`not_checked` ranks between
+  `notice` and `warning`: `--fail-on warning` ignores it, `--fail-on
+  not_checked` also fails on a warning or an error). 125 with `NotFound`
+  when the node is not in the home; 2 for a wrong command line.
+- **Removed with no alias:** `project doctor --full` (its data read is
+  `project verify`, planned) and `backup doctor --full` (now `backup
+  test-write`); both are exit 2.
 
 ## Results
 
@@ -2181,7 +2180,7 @@ every check was made and nothing was found; otherwise `findings` and
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | the call succeeded; a doctor exits 0 once its report is made, whatever it found (with `--fail-on error` a report with an error finding exits 1) |
+| 0 | the call succeeded; a doctor exits 0 once its report is made, whatever it found (with `--fail-on error`, `warning` or `not_checked` it exits 1 when the report's rollup reaches that status) |
 | 2 | the command line is wrong (wrong number of positionals, unknown option, a required option missing, a `--with` section the call does not take, a value that is not a whole number or not `true`/`false`, bad JSON, an unreadable `--from` file); nothing was called |
 | 125 | LayerFS refused or failed the call; the refusal is on stderr, as JSON or readably, the form the result would take |
 
@@ -2282,7 +2281,7 @@ the request was sent and no answer settled it, and its message says so
 | `--with <a,b>` | `home get` (`platforms`, `tree`), `project list` (`stats`), `commit diff` (`patch`), `sandbox get` (`stats`), `machine list` and `machine get` (`live`), `machine images` (`docker`), `machine stats` (`space`), `store list` (`stats`, `format`), `store get` (`live`, `stats`, `format`) | adds the named sections to the answer; a name the call does not take is exit 2 |
 | `--progress` | `home doctor`, `project init`, `project export`, `project doctor`, `sandbox create`, `sandbox remove`, `sandbox doctor`, `workspace exec`, `machine load-image`, `machine start`, `machine stop`, `machine create`, `machine remove`, `machine doctor`, `store move`, `store compact`, `store upgrade`, `store doctor`, `backup create`, `backup restore` | progress as one JSON line per event on stderr, the event itself: `{"phase", "done", "total", …}` (a doctor adds `node`; `workspace exec` adds `exec` to its one `start` event). On a terminal it is one status line instead: `phase: <phase>  done/total`, in byte units (with a rate) for the byte phases `send`, `snapshot`, `hash`, `upload` and `download`, plain counts for every other phase; `LAYERFS_PROGRESS_JSON` set keeps the JSON lines on a terminal. `backup doctor` sends no progress |
 | `--stream` | `workspace exec` | passes the command's stdout and stderr through (output over 1 MiB too), prints no result and exits with the command's code |
-| `--fail-on never or error` | the six `doctor` calls | a report's exit code: `never` (the default) exits 0 whatever it found; `error` exits 1 when a finding is an error. A warning, a notice or a check that could not be made stays 0, and a refusal stays 125 |
+| `--fail-on never, error, warning or not_checked` | the `doctor` calls | a report's exit code: `never` (the default) exits 0 whatever it found; otherwise 1 when the report's rollup reaches that status, `not_checked` ranking between `notice` and `warning` (`--fail-on warning` ignores a node that was not checked; `--fail-on not_checked` fails on it, a warning or an error). A refusal stays 125 |
 | `--from <file>` | `file write`, `file apply` | reads the content or JSON from a file instead of stdin |
 | `--<option>-from <file>` | a text option (`--message-from`, `--old-string-from`, `--new-string-from`, `--cursor-from`, `--path-from` and the others `layerfs help --json` lists under `switches`) | reads the option's value from a file |
 | `-m <text>` | `branch merge`, the seven `file` writes, `workspace commit` | the commit message, the same as `--message`; help shows it as `[-m msg]` |

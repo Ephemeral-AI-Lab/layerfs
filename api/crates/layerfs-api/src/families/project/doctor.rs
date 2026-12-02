@@ -1,14 +1,15 @@
-//! `project.doctor`: one project's record, and its record against the
-//! Store's own list (a project the Store does not list is a notice with
-//! its fix); `--full` also reads and checks everything main's head and
-//! each Branch's head reach (`project.data`), sending `data` progress
-//! events while it reads.
-use crate::dispatch::table::Kind::{Bool, Project};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+//! `project.doctor`: one project's record, its place in its Store's own
+//! list and its manifest (layerfs-project#227 §2.3). A project has nothing
+//! under it, so it takes no `--full`; the data audit that `--full` read is
+//! `project verify` (D7), and `--full` is refused as an unknown option,
+//! with no alias.
+use crate::dispatch::table::Kind::Project;
+use crate::dispatch::table::{a, call, Call, PROGRESS};
 use crate::dispatch::Context;
-use crate::doctor::{self, FORM};
+use crate::doctor::{self, PROJECT};
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_inspect::{Kind, Options};
+use layerfs_inspect::doctor::probe::Options;
+use layerfs_inspect::node::kind::{Id, Kind};
 use layerfs_protocol::sdk::SdkValue;
 
 /// Its table entry.
@@ -16,18 +17,15 @@ pub(crate) const CALL: Call = call(
     "project",
     "doctor",
     &[a("project", Project)],
-    &[opt("full", Bool), PROGRESS],
-    "check one project's record; with --full, also read and check its data",
+    &[PROGRESS],
+    "check one project: its record, its Store's list and its manifest",
     run,
 )
 .unopened()
-.form(&FORM);
+.form(&PROJECT);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let project = args.get_text("project").unwrap_or("");
-    let options = Options {
-        full: args.get("full") == Some(&SdkValue::Bool(true)),
-        ..Options::default()
-    };
-    doctor::run(context, Kind::Project, project, options)
+    let id = Id::new(Kind::Project, project);
+    doctor::run(context, id, Options::default())
 }

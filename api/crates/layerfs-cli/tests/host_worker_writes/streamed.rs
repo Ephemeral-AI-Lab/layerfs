@@ -8,6 +8,7 @@ use crate::writes;
 
 use fixture::Fixture;
 use layerfs_home::json;
+use layerfs_protocol::sdk::SdkValue;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Output, Stdio};
@@ -198,12 +199,7 @@ fn stopped_or_refused_inputs_commit_nothing() {
 fn lost_inputs_and_unread_answers_leave_inspectable_evidence() {
     let home = prepare(&["work"]);
     let path = &home.paths.home;
-    assert_eq!(
-        retained_check(path).get_text("outcome"),
-        Some("pass"),
-        "{:?}",
-        retained_check(path)
-    );
+    assert!(retained(path).is_empty());
 
     // SIGKILL while the CLI spools its piped input: nothing was sent, so
     // nothing commits, nothing is kept and no spool file is left
@@ -287,24 +283,18 @@ fn lost_inputs_and_unread_answers_leave_inspectable_evidence() {
     );
     assert_eq!(commits(path, "shop/api", "work"), before + 2);
     assert_eq!(retained(path).len(), 1);
-    let (check, report) = retained_report(path);
-    assert_eq!(check.get_text("outcome"), Some("notice"), "{check:?}");
-    let report = json::print(&report);
+    // the record names the request and why it was kept (the host machine
+    // has no worker node, so no doctor lists it: layerfs-project#227 §1.1)
+    let report = json::print(&SdkValue::List(retained(path)));
     assert!(
         report.contains("c0ffee") && report.contains("undelivered"),
         "{report}"
     );
-    // the finding names the folder; its fix removes the checked records
     let dir = path.join("machine").join(host()).join("retained");
-    assert!(
-        report.contains(&format!("rm {}/*.json", dir.display())),
-        "{report}"
-    );
     for record in std::fs::read_dir(&dir).unwrap() {
         std::fs::remove_file(record.unwrap().path()).unwrap();
     }
     assert!(retained(path).is_empty());
-    assert_eq!(retained_check(path).get_text("outcome"), Some("pass"));
     drain(&home);
 }
 

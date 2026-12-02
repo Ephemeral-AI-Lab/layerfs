@@ -59,8 +59,17 @@ const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/web", fo
   (`form` as `layerfs help --json` prints it); `families` lists the ten
   families.
 - The doctors are table calls of their families (`layerfs.home.doctor()`,
-  `layerfs.machine.doctor(machine)` and so on; [the doctors](calls.md#the-doctors)),
-  and there is no `layerfs.doctor`. There is no call for leftovers: LayerFS
+  `layerfs.machine.doctor(machine, { full: true })`,
+  `layerfs.workspace.doctor("dev:agent")` and so on;
+  [the doctors](calls.md#the-doctors)), and there is no `layerfs.doctor`.
+  A doctor answers `{ ok: true }` or the path to each node that is not `ok`
+  or `notice`; with `detail: true` every node with `status`, `rollup`,
+  `check`, `evidence` and `remedy` (`{ id, steps: [{ call, args, argv,
+  safety }], impact, proven_by }`) or `no_fix_reason`. A remedy's `call`
+  and `args` are a table call you can make yourself after reading its
+  `impact`; the doctor never runs it. The trees (`machine.tree`,
+  `sandbox.tree`, `store.tree`, `home.get({ with: ["tree"] })`) list the
+  same nodes without probing. There is no call for leftovers: LayerFS
   removes what interrupted operations left itself ([`home`](calls.md#home-6)).
 - `layerfs.close()` (also a named export), outside the table, closes every
   Store this process holds open with no call running, which drops its
@@ -189,7 +198,7 @@ destination before deciding on another attempt.
 
 | Option | Calls | Called with |
 | --- | --- | --- |
-| `on_progress` | the 19 calls whose row says progress: `project.init`, `project.export`, `sandbox.create`, `sandbox.remove`, `workspace.exec`, `machine.load_image`, `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `store.move`, `store.compact`, `backup.create`, `backup.restore`, and the doctors `home.doctor`, `project.doctor`, `sandbox.doctor`, `machine.doctor`, `store.doctor` | each event, `{ phase, done, total }` (an object or dict); a doctor adds `node` (the finished thing's tree node); `workspace.exec` sends one `{ phase: "start", done: 0, total: 1, exec }` before the command starts |
+| `on_progress` | the 19 calls whose row says progress: `project.init`, `project.export`, `sandbox.create`, `sandbox.remove`, `workspace.exec`, `machine.load_image`, `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `store.move`, `store.compact`, `backup.create`, `backup.restore`, and the doctors `home.doctor`, `project.doctor`, `sandbox.doctor`, `machine.doctor`, `store.doctor` | each event, `{ phase, done, total }` (an object or dict); a doctor adds `node` (the finished node, in the order nodes finish), and aborting a doctor answers the partial tree with unfinished nodes `not_checked`, `reason: "cancelled"`; `workspace.exec` sends one `{ phase: "start", done: 0, total: 1, exec }` before the command starts |
 | `stdout`, `stderr` | `workspace.exec` | the command's output, piece by piece: a string when the piece is UTF-8, else a `Buffer` (Node) or `bytes` (Python) |
 
 There is one progress stream and no job registry (O22). Another process

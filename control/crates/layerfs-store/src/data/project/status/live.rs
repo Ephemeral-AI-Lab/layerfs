@@ -3,7 +3,7 @@
 //! a home record against it.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service;
-use crate::admin::record::store::StoreRecord;
+use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
 use crate::data::project::frame::{ListedProject, ListingFrame, ListingReply};
 use crate::data::project::record::project::ProjectRecord;
@@ -26,10 +26,54 @@ pub fn projects(
     record: &StoreRecord,
     stats: bool,
 ) -> Result<Vec<ListedProject>> {
+    projects_on(home, store, record, stats, None)
+}
+
+/// Reads the same listing with an absolute deadline for a worker route.
+pub fn projects_before(
+    home: &Path,
+    store: &str,
+    record: &StoreRecord,
+    deadline: std::time::Instant,
+) -> Result<Vec<ListedProject>> {
+    projects_on(home, store, record, false, Some(deadline))
+}
+
+fn projects_on(
+    home: &Path,
+    store: &str,
+    record: &StoreRecord,
+    stats: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<ListedProject>> {
     let store_ref = record.store_ref()?;
     record.unblocked()?;
     if let Executor::Worker(mut worker) = executor::plan(home, store_ref)? {
-        return on_worker(&mut worker, store, record, stats);
+        return on_worker(&mut worker, store, record, stats, deadline);
+    }
+    if let Some(deadline) = deadline {
+        use layerfs_home::reply::outcome::failed;
+        return match store_ref {
+            StoreRef::Postgres { .. } => {
+                let handles =
+                    crate::backend::postgresql::diagnostic::catalog_before(record, deadline)?;
+                listing::listed_catalog(&handles.history, stats).map_err(failed)
+            }
+            StoreRef::Sqlite { .. } => {
+                let path = layerfs_home::disk::paths::store_file(home, store);
+                layerfs_store_service::store::kernel_guard::check(&path).map_err(|reason| {
+                    layerfs_home::reply::outcome::refused("Unsupported", reason.0)
+                })?;
+                let identity = crate::admin::record::identity::identity_in(record)?;
+                let handles = layerfs_persistence::SqliteHandles::open_diagnostic(
+                    &path,
+                    &identity.binding,
+                    identity.cursor_key,
+                )
+                .map_err(failed)?;
+                listing::listed_catalog(&handles.history, stats).map_err(failed)
+            }
+        };
     }
     let open = OpenArgs::of_record(home, store, record)?;
     service::with_service(&open, |service| listing::listed(service, stats))
@@ -43,15 +87,23 @@ fn on_worker(
     store: &str,
     record: &StoreRecord,
     stats: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<ListedProject>> {
     let frame = ListingFrame {
         store: StoreName::parse(store)?,
         store_record: Some(record.to_record().clone()),
         stats,
     };
-    let answer = worker
-        .call("project.list", frame.encode(), &mut |_| {})
-        .map_err(|refusal| crate::data::unknown::named_unknown(refusal, "store", store, None))?;
+    let answer = match deadline {
+        Some(deadline) => worker.diagnose_before(
+            layerfs_machine::route::DiagnosticOperation::ProjectList,
+            frame.encode(),
+            deadline,
+            &mut |_| Ok(()),
+        ),
+        None => worker.call("project.list", frame.encode(), &mut |_| {}),
+    }
+    .map_err(|refusal| crate::data::unknown::named_unknown(refusal, "store", store, None))?;
     Ok(ListingReply::decode(&answer)?.projects)
 }
 

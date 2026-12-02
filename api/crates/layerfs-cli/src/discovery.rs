@@ -76,6 +76,7 @@ pub fn help() -> ExitCode {
         switch("--help", all()),
         switch("--", all()),
         switch("--progress", selected(|c| c.arg("on_progress").is_some())),
+        switch("--fail-on", selected(crate::parse::is_doctor)),
         switch("--stream", selected(|c| c.arg("stream").is_some())),
         switch("--scope", all()),
         switch("--scope-project", all()),

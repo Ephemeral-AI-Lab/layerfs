@@ -5,7 +5,7 @@
 //! `--x-from <file>`. A secret option (`password`) is read from stdin when
 //! its own flag is given (`--password-stdin`) and taken no other way.
 //! Anything wrong here is exit 2, before any call.
-use layerfs_api::{json, Arg, Call, Kind};
+use layerfs_api::{json, Arg, Call, FailOn, Kind};
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Read;
 
@@ -28,19 +28,10 @@ pub struct Switches {
     pub scope: Option<SdkValue>,
     /// `--detail`: the long form, of the result and of a refusal.
     pub detail: bool,
-    /// `--fail-on` (`doctor` only): whether a report with an error finding
-    /// exits 1 (`error`) or 0 (`never`, the default).
+    /// `--fail-on` (`doctor` only): the rollup status that exits 1
+    /// (`error`, `warning` or `not_checked`, each with what is worse), or
+    /// none (`never`, the default: a report exits 0 whatever it found).
     pub fail_on: FailOn,
-}
-
-/// When a doctor's report fails the call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FailOn {
-    /// A report is the answer, whatever it found: exit 0.
-    #[default]
-    Never,
-    /// Exit 1 when a finding is an error.
-    Error,
 }
 
 /// Whether `call` is a doctor: the calls `--fail-on` belongs to, as their
@@ -49,15 +40,10 @@ pub fn is_doctor(call: &Call) -> bool {
     call.call == "doctor"
 }
 
-impl FailOn {
-    /// The word `--fail-on` takes, if it is one.
-    fn parse(word: &str) -> Option<Self> {
-        match word {
-            "never" => Some(FailOn::Never),
-            "error" => Some(FailOn::Error),
-            _ => None,
-        }
-    }
+/// The words `--fail-on` takes, as its usage line and refusal say them.
+pub fn fail_on_words() -> String {
+    let words: Vec<&str> = FailOn::ALL.iter().map(|when| when.word()).collect();
+    words.join("|")
 }
 
 /// One parsed call: its named arguments and the switches.
@@ -176,10 +162,11 @@ fn parse_with(
             // `--fail-on` is the doctor's own switch, not a call option
             "--fail-on" if is_doctor(call) => {
                 let word = take(&mut i)?;
-                switches.fail_on = FailOn::parse(&word).ok_or_else(|| {
+                switches.fail_on = FailOn::named(&word).ok_or_else(|| {
                     usage(format!(
-                        "{}: --fail-on is never or error, not {word:?}",
-                        call.name()
+                        "{}: --fail-on is one of {}, not {word:?}",
+                        call.name(),
+                        fail_on_words()
                     ))
                 })?;
             }
@@ -232,6 +219,9 @@ fn parse_with(
                     accepted.push("--text".to_owned());
                     accepted.push("--json".to_owned());
                     accepted.push("--detail".to_owned());
+                    if is_doctor(call) {
+                        accepted.push("--fail-on".to_owned());
+                    }
                     if !call.with.is_empty() {
                         accepted.push("--with".to_owned());
                     }

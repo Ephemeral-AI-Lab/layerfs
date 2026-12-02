@@ -6,3 +6,4 @@ pub(crate) mod idle;
 pub(crate) mod install;
 pub(crate) mod lifecycle;
 pub(crate) mod serving;
+pub(crate) mod session;

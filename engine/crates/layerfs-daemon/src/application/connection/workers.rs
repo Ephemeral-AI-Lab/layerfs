@@ -694,7 +694,11 @@ impl Application {
             }
         }
         match service {
-            Some(service) => service.execute_control(request),
+            Some(service) => {
+                let outcome = service.execute_control(request);
+                self.session.note(&outcome);
+                outcome
+            }
             None if phase == DaemonPhase::Retained => Err(Failure::Rejected(
                 ControlCode::Unknown,
                 "original Store startup custody retained",

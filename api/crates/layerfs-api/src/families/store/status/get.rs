@@ -1,5 +1,7 @@
 //! `store.get`: a Store's record and state, from the home's records; with
-//! `--with live`, read where the Store lives; with `--with stats`, its
+//! `--with live`, read where the Store lives (with a sqlite Store's
+//! retained done audit, `gc_audit`, which left the doctor:
+//! layerfs-project#227 §5); with `--with stats`, its
 //! counters; with `--with format`, its format, read without opening it
 //! (#804).
 use crate::dispatch::table::Kind::Name;
@@ -120,6 +122,7 @@ pub(crate) const CALL: Call = call(
             "behind",
             "server_version",
             "latency_ms",
+            "gc_audit",
         ],
     ),
     Section::own(
@@ -150,5 +153,16 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     };
     let (home, events) = context.parts();
     let reads = layerfs_sandbox::users::reads();
-    layerfs_store::admin::status::get::get(home, events, store.as_str(), with, reads)
+    let answer = layerfs_store::admin::status::get::get(home, events, store.as_str(), with, reads)?;
+    if !with.live {
+        return Ok(answer);
+    }
+    use layerfs_home::disk::with_field;
+    let audit = layerfs_inspect::store_gc_audit(home, store.as_str());
+    let section = answer.get("live").cloned().unwrap_or_default();
+    Ok(with_field(
+        answer,
+        "live",
+        with_field(section, "gc_audit", audit),
+    ))
 }

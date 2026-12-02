@@ -47,6 +47,10 @@ pub fn home_of(home: Option<&Path>) -> Result<PathBuf> {
 /// namespaces Sandbox's local root must ([`layerfs_home::disk::traversable`]).
 pub fn private(path: &Path, dir: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path).map_err(failed)?;
+    check_private(path, dir, &meta)
+}
+
+fn check_private(path: &Path, dir: bool, meta: &fs::Metadata) -> Result<()> {
     let others = if dir { 0o076 } else { 0o077 };
     if meta.file_type().is_symlink()
         || meta.is_dir() != dir
@@ -82,7 +86,11 @@ fn project_dir(home: Option<&Path>, store: Option<&str>, name: Option<&str>) -> 
     let store = store.unwrap_or(name);
     crate::admin::record::identity::store_dir(&home, store)?;
     let path = layerfs_home::disk::paths::project_dir(&home, store, name);
-    private(&path, true)?;
+    let meta = fs::symlink_metadata(&path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => refused("NoSuchProject", "no project record"),
+        _ => failed(error),
+    })?;
+    check_private(&path, true, &meta)?;
     Ok(path)
 }
 /// Calls take turns on one directory: in this process before its OS lock,

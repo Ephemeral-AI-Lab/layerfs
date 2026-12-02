@@ -304,7 +304,7 @@ pub fn connect(
     if update.here.is_ok() && (request.dry_run || update.redials()) {
         for machine in &machines {
             let url = update.dial().to_owned();
-            let seen = check_dialling(home, events, update.trial(), machine, url, users).1;
+            let seen = check_dialling(home, events, update.trial(), machine, url, users, None).1;
             checked.push((machine.as_str(), seen));
         }
     }
@@ -577,8 +577,31 @@ pub fn check_from(
     machine: &str,
     users: &dyn StoreUsers,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
+    check_from_on(home, events, record, machine, users, None)
+}
+
+/// Checks Store reachability with an absolute deadline for a worker route.
+pub fn check_from_before(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &StoreRecord,
+    machine: &str,
+    users: &dyn StoreUsers,
+    deadline: std::time::Instant,
+) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
+    check_from_on(home, events, record, machine, users, Some(deadline))
+}
+
+fn check_from_on(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &StoreRecord,
+    machine: &str,
+    users: &dyn StoreUsers,
+    deadline: Option<std::time::Instant>,
+) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
     match crate::admin::record::store::url(record) {
-        Ok(url) => check_dialling(home, events, record, machine, url, users),
+        Ok(url) => check_dialling(home, events, record, machine, url, users, deadline),
         Err(refusal) => {
             let refusal = check::at_step(refusal, ConnectionStep::Configuration);
             (None, Err(on_machine(refusal, machine)))
@@ -601,8 +624,9 @@ fn check_dialling(
     machine: &str,
     url: String,
     users: &dyn StoreUsers,
+    deadline: Option<std::time::Instant>,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
-    let (host, checked) = dial_from(home, events, record, machine, url, users);
+    let (host, checked) = dial_from(home, events, record, machine, url, users, deadline);
     (
         host,
         checked.map_err(|refusal| on_machine(refusal, machine)),
@@ -617,6 +641,7 @@ fn dial_from(
     machine: &str,
     url: String,
     users: &dyn StoreUsers,
+    deadline: Option<std::time::Instant>,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
     let name = record.name();
     let configuration = |refusal| check::at_step(refusal, ConnectionStep::Configuration);
@@ -644,13 +669,37 @@ fn dial_from(
         Err(refusal) => return (Some(host), Err(refusal)),
     };
     let checked = match executor {
-        Executor::Local => check::check(record, &postgresql),
+        Executor::Local => match deadline {
+            Some(deadline) => check::check_before(record, &postgresql, deadline),
+            None => check::check(record, &postgresql),
+        },
         Executor::Worker(mut worker) => {
             let request = SdkValue::map([
                 ("store", SdkValue::text(name)),
                 ("store_record", record.to_record().clone()),
                 ("postgresql", postgresql.encode()),
             ]);
+            if let Some(deadline) = deadline {
+                let ms = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis();
+                let request = layerfs_home::disk::with_field(
+                    request,
+                    "timeout_ms",
+                    SdkValue::Int(i64::try_from(ms).unwrap_or(i64::MAX).max(1)),
+                );
+                let mut sink = |event| {
+                    events.event(event);
+                    Ok(())
+                };
+                let checked = worker.diagnose_before(
+                    layerfs_machine::route::DiagnosticOperation::StoreReach,
+                    request,
+                    deadline,
+                    &mut sink,
+                );
+                return (Some(host), checked);
+            }
             let mut sink = |event| events.event(event);
             match worker.attempt("store.reach", request, &mut sink) {
                 Ok(outcome) => outcome,
@@ -688,5 +737,11 @@ pub fn reach_in_worker(args: &SdkValue) -> Outcome {
                 "store.reach carries the resolved postgresql value",
             )
         })?;
-    check::check(&record, &postgresql)
+    match args.get_int("timeout_ms") {
+        Some(ms) => {
+            let limit = std::time::Duration::from_millis(ms.clamp(1, 5_000) as u64);
+            check::check_before(&record, &postgresql, std::time::Instant::now() + limit)
+        }
+        None => check::check(&record, &postgresql),
+    }
 }

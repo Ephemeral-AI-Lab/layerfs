@@ -1,118 +1,159 @@
-# The six doctors
+# The doctors and the trees
 
 > **Status:** Current general guide for the LayerFS 2.0 call surface. Part of
 > the `layerfs-js-sdk` skill. There is no `doctor` family and no
-> `layerfs.doctor()` function any more (no alias for `layerfs doctor` or
-> `doctor.fix`): each thing that can be checked has a `doctor` call in its own
-> family. Outputs marked "seen" were printed by the built `layerfs` command on
-> a throwaway home on 2026-11-18; the rest is from the spec rows and the
-> manual's [doctors section](../../../../../docs/versioned/2.0.0/calls.md#the-doctors).
+> `layerfs.doctor()` function: each thing that can be checked has a `doctor`
+> call in its own family. Written from the S1 contract
+> (Ephemeral-AI-Lab/layerfs#896) and the manual's
+> [doctors section](../../../../../docs/versioned/2.0.0/calls.md#the-doctors);
+> outputs below are shapes, not runs.
 
 ```js
-home.doctor({ on_progress })                     // the home, then each machine, PostgreSQL Store and bucket
-machine.doctor(machine, { on_progress })         // the machine, then each Store and Sandbox on it
-store.doctor(store, { machine, on_progress })    // the Store, then each of its projects
-project.doctor(project, { full, on_progress })   // the record against the Store's own list; full reads its data
-sandbox.doctor(sandbox, { on_progress })         // record, runtime, daemon; then each of its Workspaces
-backup.doctor(bucket, { full })                  // the bucket's record and reach; full writes and reads one object
+home.doctor({ full, detail, on_progress })                 // the home and its machines, Stores, buckets
+machine.doctor(machine, { full, detail, on_progress })     // a machine, its worker, Sandboxes, Store reaches
+store.doctor(store, { machine, full, detail, on_progress }) // a Store and its projects; machine: one more reach
+sandbox.doctor(sandbox, { full, detail, on_progress })     // a Sandbox, its daemons and Workspaces
+workspace.doctor(workspace, { detail })                    // one Workspace, "<sandbox>:<name>"
+project.doctor(project, { detail, on_progress })           // one project (no children; no full)
+backup.doctor(bucket, { detail })                          // one signed request to the bucket
+
+machine.tree(machine, { full })                            // list, no probes
+sandbox.tree(sandbox, { full })
+store.tree(store, { full })
+home.get({ with: ["tree"] })                               // the home's tree
+backup.test_write(bucket)                                  // writes, reads and deletes one object: changes the bucket
 ```
 
-A doctor checks one thing and changes nothing: it takes no lock, writes no
-record, removes no stale lease and starts no machine. It checks its own
-thing, then each thing on it, shallowly. A Workspace has no doctor of its
-own: `sandbox.doctor` gives each one a node.
+A doctor asks, per node, whether it can be reached and is usable: one probe
+per node in bounded time, never a data scan. It changes nothing. Without
+`full` it checks the node and its direct children; with `full`, every level
+below. A tree lists the same nodes without probing them. Data audits
+(`store.verify`, `project.verify`) are planned (Ephemeral-AI-Lab/layerfs#897);
+`project.doctor` and `backup.doctor` take no `full`.
 
-## The report
+## Nodes
 
-The short form is `{"ok":true}` alone when every check was made and nothing
-was found; otherwise `findings` and `not_checked`, each present only with
-entries.
+Ten kinds, each node keyed by its kind word and carrying `id`
+(`"<kind>:<name>"`): `home`, `machine: m`, `worker: m`, `sandbox: s`,
+`daemon: "s/store"`, `workspace: "s:w"`, `store: s`,
+`store_reach: "store@m"`, `project: "store/p"`, `bucket: b`. Children are
+lists named by kind: `machines`, `workers`, `sandboxes`, `daemons`,
+`workspaces`, `stores`, `store_reaches`, `projects`, `buckets`. A daemon
+whose worker was busy shows `workspaces_not_listed: true`. In a tree, a
+child with children of its own carries `more: true`, and a list longer than
+20 is cut with `<kind>_count`.
 
-- A finding names its thing by its own word (`home`, `machine`, `store`,
-  `project`, `sandbox`, `workspace`, `bucket`), then `check`, `severity`
-  (`error`, `warning` or `notice`) and `message`; `fix` (one shell line) and
-  `from` (the machine a check was made from) when there is one.
-- A `not_checked` entry names a thing, or one of its checks, that gave no
-  verdict: `blocked_by` (the thing at the root of the block and its state) or
-  `reason` (`timeout`, `busy`, `lost`), never both.
-- The long form (`detail: true`) adds `evidence` on each finding (e.g.
-  `{ step: "handshake" | "authentication" | "transport" }`, retained backup
-  keys, or reclaimable image bytes), plus `status` (the worst of `error`,
-  `warning`, `not_checked`, `notice`, `ok`), `counts`, `observed_at` and
-  `tree`: the doctor's own thing with `status`, `coverage` (`none`,
-  `shallow` or `full`), its `checks` (`{ check, outcome, from }`),
-  `blocked_by`, `reason` and one list per kind of thing on it.
-- `on_progress` (`--progress`) receives one event per finished thing:
-  `{ phase, done, total, node }`, `phase` `self` then the kind of thing
-  (`machines`, `stores`, `projects`, `sandboxes`, `workspaces`, `buckets`).
-  `project.doctor` with `full` also sends `{ phase: "data", done, total }`
-  while it reads.
-- The shell exits 0 once the report is made, whatever it finds; 125 with
-  `NotFound` when the thing is not in the home.
+## Statuses
 
-```bash
-$ layerfs machine doctor native                                                # seen
-{"ok":true}
-$ layerfs store doctor shop --detail                                           # seen
-{"ok":true,"findings":[],"not_checked":[],"status":"ok","counts":{"ok":2,"notice":0,"warning":0,"error":0,"not_checked":0},"observed_at":"2026-11-18T22:05:32Z","tree":{"store":"shop","status":"ok","coverage":"shallow","checks":[{"check":"store.record","outcome":"pass","from":null},{"check":"store.operation","outcome":"pass","from":null},{"check":"store.connection","outcome":"pass","from":null},{"check":"store.identity","outcome":"pass","from":null},{"check":"store.schema","outcome":"pass","from":null}],"blocked_by":null,"reason":null,"projects":[{"project":"shop/api","status":"ok","coverage":"shallow","checks":[{"check":"project.record","outcome":"pass","from":null},{"check":"project.listed","outcome":"pass","from":null}],"blocked_by":null,"reason":null}]}}
-$ layerfs backup doctor nope                                                   # seen, exit 125
-{"error":"NotFound","message":"no bucket named nope"}
-```
+| Status | Meaning |
+| --- | --- |
+| `ok` | reached and usable |
+| `notice` | worth knowing; blocks nothing |
+| `warning` | usable, and something is wrong |
+| `error` | not usable until fixed; nodes that depend on it are `not_checked` |
+| `not_checked` | not probed: `blocked_by: { <kind>: <name>, status }`, or `reason`: `timeout`, `busy`, `lost`, `incomplete`, `cancelled` |
 
-The shape of a finding, from the manual (not run):
+Worst first: `error`, `warning`, `not_checked`, `notice`, `ok`. A node with
+children has `rollup: { status, <status>: count, … }` in the long form,
+the worst status below it and itself.
 
-```json
-{"findings":[{"store":"bad","check":"home.records","severity":"error","message":"…"}],
- "not_checked":[{"sandbox":"sb","blocked_by":{"machine":"docker","reason":"stopped"}}]}
-```
+## Answers
 
 ```js
-const report = await layerfs.home.doctor({ detail: true });
-for (const f of report.findings) console.log(f.severity, f.check, f.message, f.fix ?? "");
-for (const n of report.not_checked) console.log("not checked:", JSON.stringify(n));
+const short = await layerfs.sandbox.doctor("dev");
+// {"ok":true}, or the path to each node that is not ok or notice:
+// { sandbox: "dev", id: "sandbox:dev",
+//   daemons: [ { daemon: "dev/lab", id: "daemon:dev/lab", status: "error",
+//                check: "daemon.store_session", message: "…", fix: null } ] }
+
+const long = await layerfs.sandbox.doctor("dev", { full: true, detail: true });
+// every node: status, rollup (with children), check, message, evidence,
+// remedy or no_fix_reason, blocked_by or reason; observed_at, took_ms at the root
 ```
 
-## What each one checks
+Walk the long form recursively: every key in the kind-list words above is
+an array of nodes.
 
-- **`project.doctor`**: `project.record`, `project.listed` (a record its
-  Store does not list is a `notice` whose `fix` is
-  `layerfs project delete <project>`) and, with `full` only,
-  `project.data`: everything `main`'s head and each Branch's head reach is
-  read and checked where the Store's calls run. It writes nothing to the
-  Store.
-- **`store.doctor`**: `store.record` (for a PostgreSQL Store whose record
-  lacks a saved login, names a missing login, or holds outdated pre-2.0
-  fields, `store.record` fails with the `fix` from `store list`/`store get`
-  while remaining checks still run), `store.operation` (an operation left
-  with its outcome unknown is an error whose `fix` clears it),
-  `store.connection` (for PostgreSQL, probes from this computer and from each
-  machine with an own address, recorded reach, or Sandbox of the Store — plus
-  `machine` when given — with a 5 s connect-and-login handshake limit so a
-  silent server fails `store.connection` with `evidence: { step: "handshake" }`
-  and records reach `failed` without a second dial), `store.identity`,
-  `store.schema` and, for a sqlite Store, `store.backups` (a notice per
-  bucket whose backup is behind, `fix` `layerfs backup create <store> <bucket>`).
-  No Store data is scanned.
-- **`sandbox.doctor`**: the Sandbox's record and references, its operation,
-  runtime, network, route and daemon (`sandbox.record` … `sandbox.observation`), then one
-  node per Workspace (`workspace.mounted`, `workspace.activity`); a failed or
-  uncertain Workspace is an error fixed by
-  `layerfs workspace unmount <workspace> --discard --force`.
-- **`machine.doctor`**: `machine.record`, `machine.operation`,
-  `machine.configuration`, `machine.provider`, `machine.state`, the worker
-  checks (`machine.worker.endpoint`, `.auth`, `.compatibility`, `.ping`),
-  `machine.capacity` and `machine.network` (its Sandboxes' network), each
-  where it applies (`native` answered only
-  `record`, `operation` and `state` in the run); then each Store and Sandbox
-  on it. A stopped machine gets no worker checks.
-- **`home.doctor`**: `home.build`, `home.prerequisites`, `home.layout`,
-  `home.records`, `home.bundle`, `home.host_daemon`, `home.artifacts`,
-  `home.capacity`; then
-  each machine, PostgreSQL Store and bucket.
-- **`backup.doctor`**: `bucket.configuration`, `bucket.credentials`,
-  `bucket.transport`, `bucket.list`; `full` adds a write test
-  (`bucket.write_capability`, `bucket.put`, `bucket.get`, `bucket.delete`,
-  and `bucket.reconcile` after a put whose reply was lost).
+```js
+const LISTS = ["machines", "workers", "sandboxes", "daemons", "workspaces",
+               "stores", "store_reaches", "projects", "buckets"];
+function* nodes(n) { yield n; for (const k of LISTS) for (const c of n[k] ?? []) yield* nodes(c); }
+for (const n of nodes(long)) if (n.status !== "ok") console.log(n.id, n.status, n.check ?? n.reason, n.message ?? "");
+```
 
-Leftovers of interrupted operations are in no doctor's report: LayerFS
-removes them itself ([home: leftovers](home.md#leftovers)).
+`on_progress` receives `{ phase, done, total, node }` per finished node
+(`phase` is the kind's list word). Aborting the call gives the partial tree,
+unfinished nodes `not_checked` with `reason: "cancelled"`. The shell exits 0
+once the report is made, 1 with `--fail-on error|warning|not_checked` when
+the rollup reaches it (CLI only), 2 for a wrong command line (`--full` on
+`project doctor` or `backup doctor` included), 125 with `NotFound` when the
+node is not in the home.
+
+## Remedies
+
+A finding's fix is a remedy, never free text, and only when a test proves
+it clears the finding; otherwise `remedy` is `null` and `no_fix_reason` says
+why.
+
+```js
+// remedy: { id, steps: [ { call, args, argv, safety } ], impact, proven_by }
+for (const n of nodes(long)) {
+  if (!n.remedy) continue;
+  const safeties = n.remedy.steps.map(s => s.safety);       // read | safe | disruptive | destructive
+  console.log(n.id, n.remedy.impact, safeties);
+  // call it yourself after reading impact, e.g. step.call "store.repair-mount-holders"
+  // with step.args; the doctor never runs it
+}
+```
+
+`args` hold only names the doctor observed. `argv` is the shell form; the
+short form's `fix` joins it into one line. A `destructive` step loses data
+(uncommitted changes, a Store's content); `disruptive` interrupts something
+(an admission, a Sandbox). Known findings with no proven remedy today:
+`workspace.activity` (no call gives up custody),
+`project.manifest` (no call restores it), `daemon.store_session`
+(removing the Sandbox leaves its mount holder).
+
+## Check codes
+
+One row per code, in the order the probes run them; a node with several
+findings answers the first.
+
+| Code | Kind | Statuses | Meaning |
+| --- | --- | --- | --- |
+| `home.layout` | home | error | the home's folder layout is not current |
+| `home.record` | home | error | a record cannot be read |
+| `home.disk` | home | warning | under 2 GiB free at the home |
+| `machine.provider` | machine | error, notice | the provider is silent, the VM missing or broken (error), or stopped (notice) |
+| `machine.daemon` | machine | error, warning | the daemon executable is missing (error) or of another build (warning) |
+| `machine.bundle` | machine | error | the sealed bundle for this version is missing |
+| `machine.disk` | machine | warning | under 2 GiB free on the data disk |
+| `worker.answer` | worker | error | the worker does not answer an authenticated hello |
+| `worker.build` | worker | error | the worker is of another build |
+| `worker.retained` | worker | notice | the worker retains write records |
+| `sandbox.runtime` | sandbox | error | the runtime is not the recorded one (pid, start time, boot) |
+| `sandbox.network` | sandbox | error | a namespaces Sandbox's network is not there |
+| `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello |
+| `daemon.phase` | daemon | warning, error | installing or starting (warning), or a retained startup failure (error) |
+| `daemon.store_session` | daemon | error | the daemon's Store session is quarantined, uncertain or stale |
+| `workspace.listed` | workspace | error | recorded but not listed by its daemon, or listed but not recorded |
+| `workspace.root` | workspace | error | the Workspace's root does not answer |
+| `workspace.activity` | workspace | error | an uncertain outcome or retained custody |
+| `store.connection` | store | error | the Store cannot be connected to or logged in to |
+| `store.identity` | store | error | the Store's id does not match its record |
+| `store.format` | store | error | the Store's format is not this build's |
+| `store.mount_holders` | store | error, notice, not_checked | a holder this home owns is not live (error), another home's holders (notice), more than 64 rows (not_checked) |
+| `store.backup` | store | notice | a linked bucket's backup is behind |
+| `store_reach.connection` | store_reach | error | the machine cannot reach the PostgreSQL Store |
+| `project.record` | project | error | the project's record cannot be read |
+| `project.listed` | project | notice | the Store lists a project the home does not record |
+| `project.manifest` | project | error | the project's manifest is missing or incomplete |
+| `bucket.reach` | bucket | error | the bucket does not answer a signed request |
+| `bucket.credentials` | bucket | error | the bucket refuses the credentials |
+
+Not in any doctor: data audits (`verify`, planned), the bucket write test
+(`backup.test_write`), leftover network links and Docker volume labels
+(`machine.get(m, { with: ["live"] })` → `network`, `volumes`), a SQLite
+Store's operator-audit rows (`store.get(s, { with: ["live"] })` →
+`gc_audit`). Leftovers of interrupted operations are removed by LayerFS
+itself.

@@ -332,7 +332,6 @@ fn a_write_past_the_free_space_is_a_definite_capacity_refusal() {
     assert!(!found);
     assert_eq!(home.ping().get_text("state"), Some("ready"));
     assert!(retained(path).is_empty());
-    assert_eq!(retained_check(path).get_text("outcome"), Some("pass"));
     ok(
         path,
         &["file", "write", "shop/api", "work", "/after"],

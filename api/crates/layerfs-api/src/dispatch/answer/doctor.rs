@@ -1,84 +1,94 @@
-//! The one answer of the six doctors (call surface 2.0, `calls.json`
-//! `doctor`): `{"ok":true}` alone when every check was made and nothing
-//! was found, else `findings` and `not_checked`; the long form adds
-//! `status`, `counts`, `observed_at` and `tree`, and its `ok` is false
-//! whenever anything was found or could not be checked. A finding and a
-//! `not_checked` entry name their thing by its own word. A doctor exits 0
-//! once its report is made; only a thing it cannot find is a refusal. The
-//! shell's `--fail-on error` is the one exception: a report with an error
-//! finding then exits 1, while a warning, a notice or a `not_checked` entry
-//! still exits 0.
-use crate::dispatch::{Context, Form, Part, THING};
+//! The doctors' answer (layerfs-project#227 §3.2): every doctor walks the
+//! one node tree (`layerfs_inspect::doctor::walk`) from its own node, and
+//! answers the short form (`{"ok":true}` when every node is `ok` or
+//! `notice`, otherwise the nested path to each node that is not, each with
+//! `status`, `check`, `message` and `fix`), or with `--detail` the long
+//! form (every walked node with its status, rollup, evidence, remedy or
+//! `no_fix_reason`; `observed_at` and `took_ms` at the root). Both are made
+//! by `layerfs_inspect::doctor::answer`, which this hands the [`argv`]
+//! deriver, so a remedy's shell line is the call table's own. A node is
+//! keyed by its kind word and nests its children in lists named by kind.
+//!
+//! A doctor changes nothing and exits 0 once its report is made; only a
+//! node it cannot find is a refusal. The shell's `--fail-on` exits 1 when
+//! the answer's rollup reaches the status it names. Each finished node is
+//! one progress event `{ phase, done, total, node }`, except under `backup
+//! doctor`, whose row declares no progress.
+use crate::dispatch::answer::argv::argv;
+use crate::dispatch::{Context, Form};
+use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_inspect::{Kind, Options, Thing};
+use layerfs_inspect::doctor::probe::Options;
+use layerfs_inspect::doctor::remedy::Step;
+use layerfs_inspect::doctor::{answer, walk};
+use layerfs_inspect::node::kind::{Id, Kind};
+use layerfs_protocol::sdk::SdkValue;
 
-/// The words a finding or a `not_checked` entry names its thing by.
-const THINGS: &[&str] = &[
-    "home",
-    "machine",
-    "store",
-    "project",
-    "sandbox",
-    "workspace",
-    "bucket",
-];
+/// The answer of a doctor whose node is of kind `word`, with the lists of
+/// nodes directly under it. The run function makes both forms (§3.2).
+macro_rules! doctor_form {
+    ($word:literal, [$($list:literal),*]) => {
+        Form::of(
+            &[],
+            &[
+                "ok", $word, "id", "status", "check", "message", "fix", "blocked_by", "reason",
+                $($list),*
+            ],
+            &[
+                "ok", $word, "id", "status", "rollup", "check", "message", "fix", "evidence",
+                "remedy", "no_fix_reason", "blocked_by", "reason", "observed_at", "took_ms",
+                $($list),*
+            ],
+        )
+        .made()
+    };
+}
 
-/// One finding.
-const FINDING: Form = Form::of(
-    &[THING, "check", "severity", "message"],
-    &["fix", "from"],
-    &[
-        THING, "check", "severity", "message", "fix", "from", "evidence",
-    ],
-)
-.things(THINGS);
+/// `home.doctor`: the home, then its machines, Stores and buckets.
+pub(crate) const HOME: Form = doctor_form!("home", ["machines", "stores", "buckets"]);
+/// `machine.doctor`: a machine, then its worker, Sandboxes and the
+/// PostgreSQL Stores it reaches.
+pub(crate) const MACHINE: Form = doctor_form!("machine", ["workers", "sandboxes", "store_reaches"]);
+/// `store.doctor`: a Store, then its projects (and with `--machine`, its
+/// reach from that machine).
+pub(crate) const STORE: Form = doctor_form!("store", ["store_reaches", "projects"]);
+/// `sandbox.doctor`: a Sandbox, then its daemons (and their Workspaces).
+pub(crate) const SANDBOX: Form = doctor_form!("sandbox", ["daemons"]);
+/// `project.doctor`: one project, which has nothing under it.
+pub(crate) const PROJECT: Form = doctor_form!("project", []);
+/// `backup.doctor`: one bucket, which has nothing under it.
+pub(crate) const BUCKET: Form = doctor_form!("bucket", []);
+/// `workspace.doctor`: one Workspace, which has nothing under it.
+pub(crate) const WORKSPACE: Form = doctor_form!("workspace", []);
 
-/// One check that could not be made: `blocked_by` or `reason`, never both.
-const NOT_CHECKED: Form = Form::of(
-    &[THING],
-    &["check", "blocked_by", "reason"],
-    &[THING, "check", "blocked_by", "reason"],
-)
-.things(THINGS);
+/// The options of a doctor call: `--full` (D3) where its entry takes it.
+pub(crate) fn options(args: &SdkValue) -> Options {
+    Options {
+        full: args.get("full") == Some(&SdkValue::Bool(true)),
+        ..Options::default()
+    }
+}
 
-/// The answer every doctor declares. `tree` is the long form's alone and
-/// is answered as the report makes it: the doctor's own node with one list
-/// per kind of thing on it.
-pub(crate) const FORM: Form = Form::of(
-    &[],
-    &["ok", "findings", "not_checked"],
-    &[
-        "ok",
-        "findings",
-        "not_checked",
-        "status",
-        "counts",
-        "observed_at",
-        "tree",
-    ],
-)
-.parts(&[
-    ("findings", Part::Rows(&FINDING)),
-    ("not_checked", Part::Rows(&NOT_CHECKED)),
-]);
-
-/// Runs the doctor of the `kind` thing named `name` with `options`: its
-/// long form, which the dispatcher shapes. Each finished thing is one
-/// progress event on the call's stream, except `backup doctor`'s.
-pub(crate) fn run(context: &mut Context<'_>, kind: Kind, name: &str, options: Options) -> Outcome {
-    let (home, events) = context.parts();
+/// Runs the doctor of node `id` with `options`: the short form, or the
+/// long one when the caller asked for `--detail`.
+pub(crate) fn run(context: &mut Context<'_>, id: Id, options: Options) -> Outcome {
+    let detail = context.detail();
     let options = Options {
         build: crate::families::home::build(),
         ..options
     };
+    let (home, events) = context.parts();
     // `backup doctor` declares no progress (its row's `progress` is false)
-    let thing = Thing::new(kind, name);
-    let report = if kind == Kind::Bucket {
+    let report = if id.kind == Kind::Bucket {
         let mut quiet = |_| {};
-        let mut silent = layerfs_home::reply::events::Events::new(&mut quiet);
-        layerfs_inspect::run(home, thing, &options, &mut silent)?
+        let mut silent = Events::new(&mut quiet);
+        walk::run(home, &id, &options, &mut silent)?
     } else {
-        layerfs_inspect::run(home, thing, &options, events)?
+        walk::run(home, &id, &options, events)?
     };
-    Ok(report.to_sdk())
+    let derive = |step: &Step| argv(crate::families::families(), step);
+    Ok(match detail {
+        true => answer::long(&report, &derive),
+        false => answer::short(&report, &derive),
+    })
 }

@@ -412,7 +412,17 @@ fn plant_mount(home: &Path, sandbox: &str) {
 fn a_live_mount_intent_of_a_forgotten_sandbox_keeps_holding_the_store() {
     let (home, folder) = project();
     plant_mount(&home, "gone");
-    let doctor = ok(&home, "store.doctor", &[("store", t("shop"))]);
+    let doctor = ok(
+        &home,
+        "store.doctor",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert_eq!(doctor.get_text("status"), Some("notice"), "{doctor:?}");
+    assert_eq!(
+        doctor.get_text("check"),
+        Some("store.mount_holders"),
+        "{doctor:?}"
+    );
     let reported = format!("{doctor:?}");
     assert!(reported.contains("store.mount_holders"), "{doctor:?}");
     assert!(!reported.contains("leftovers"), "{doctor:?}");

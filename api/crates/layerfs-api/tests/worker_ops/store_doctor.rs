@@ -1,12 +1,16 @@
-//! The Store doctor (call surface 2.0, `checks.store`): its records checks,
-//! the shallow cut on this computer (reached, id and schema, heads against
-//! each bucket link) in the frozen order, and the same cut through a real
-//! worker's `store.diagnose`, which refuses a request without `cut`.
+//! The worker op `store.diagnose` (layerfs-project#227 §4, §7.1), served
+//! by a real worker: its one cut, `schema`, the Store probe's shallow cut
+//! made where the file is (reached, id and format, heads, mount holders,
+//! and the retained done audit `store get --with live` reads);
+//! with `project`, that project's manifest as the machine's Sandboxes read
+//! it (Ephemeral-AI-Lab/layerfs#749). A request without the cut and the
+//! `project` cut of the removed `project doctor --full` are refused.
+//!
+//! The worker's table serves `layerfs_inspect::diagnose_store_in_worker`;
+//! these cases pass once S1's integration points it at
+//! `layerfs_inspect::doctor::probe::store::worker::in_worker`.
 use layerfs_history::HistoryCatalogConfig;
-use layerfs_home::disk::{self, paths, with_field, write_entity};
-use layerfs_home::record::intent::Op;
-use layerfs_home::reply::events::Events;
-use layerfs_inspect::{self, Kind, Options, Thing};
+use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_machine::route::{diagnostic_connect, Endpoint};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::sdk::SdkValue;
@@ -38,16 +42,6 @@ impl Drop for Fixture {
     }
 }
 
-fn fields(name: &str) -> SdkValue {
-    SdkValue::map([
-        ("name", SdkValue::text(name)),
-        ("kind", SdkValue::text("sqlite")),
-        ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-        ("binding", SdkValue::Bytes(BINDING.to_vec())),
-        ("cursor", SdkValue::Bytes(vec![9; 32])),
-    ])
-}
-
 /// A real sqlite Store file of the fixture's identity at `path`.
 fn store_file(path: &Path) -> SqliteHandles {
     disk::private_dir(path.parent().unwrap()).unwrap();
@@ -61,163 +55,6 @@ fn store_file(path: &Path) -> SqliteHandles {
         },
     )
     .unwrap()
-}
-
-fn report(root: &Path, name: &str) -> SdkValue {
-    let mut sink = |_| {};
-    let mut events = Events::new(&mut sink);
-    let thing = Thing::new(Kind::Store, name);
-    layerfs_inspect::run(root, thing, &Options::default(), &mut events)
-        .unwrap()
-        .to_sdk()
-}
-
-fn list<'a>(value: &'a SdkValue, key: &str) -> &'a [SdkValue] {
-    match value.get(key) {
-        Some(SdkValue::List(items)) => items,
-        _ => &[],
-    }
-}
-
-/// `(check, outcome)` of each row of the report's Store node.
-fn rows(report: &SdkValue) -> Vec<(String, String)> {
-    list(report.get("tree").unwrap(), "checks")
-        .iter()
-        .map(|row| {
-            let text = |key: &str| row.get_text(key).unwrap_or("").to_owned();
-            (text("check"), text("outcome"))
-        })
-        .collect()
-}
-
-fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
-    rows.iter()
-        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-        .collect()
-}
-
-#[test]
-fn a_native_store_is_reached_checked_to_its_schema_and_its_backups_compared() {
-    let f = Fixture::new();
-    let path = paths::store_file(&f.root, "one");
-    let writer = store_file(&path);
-    // one link whose heads are not the Store's now, one with none recorded
-    let link = |heads: SdkValue| SdkValue::map([("file", SdkValue::text("one")), ("heads", heads)]);
-    let record = with_field(
-        fields("one"),
-        "backups",
-        SdkValue::map([
-            ("r2-main", link(SdkValue::text("00".repeat(32)))),
-            ("old", link(SdkValue::Null)),
-        ]),
-    );
-    write_entity(&paths::store_record(&f.root, "one"), &record).unwrap();
-    let before = std::fs::read(paths::store_record(&f.root, "one")).unwrap();
-    let out = report(&f.root, "one");
-    assert_eq!(
-        rows(&out),
-        pairs(&[
-            ("store.record", "pass"),
-            ("store.operation", "pass"),
-            ("store.connection", "pass"),
-            ("store.identity", "pass"),
-            ("store.schema", "pass"),
-            ("store.mount_holders", "pass"),
-            ("store.gc_audit", "pass"),
-            ("store.backups", "notice"),
-        ]),
-        "{out:?}"
-    );
-    let findings = list(&out, "findings");
-    assert_eq!(findings.len(), 1, "{out:?}");
-    assert_eq!(findings[0].get_text("check"), Some("store.backups"));
-    assert_eq!(
-        findings[0].get_text("message"),
-        Some("its backup in r2-main is behind")
-    );
-    assert_eq!(
-        findings[0].get_text("fix"),
-        Some("layerfs backup create one r2-main")
-    );
-    // a doctor writes nothing
-    assert_eq!(
-        before,
-        std::fs::read(paths::store_record(&f.root, "one")).unwrap()
-    );
-    drop(writer);
-}
-
-/// A file of another Store (its record names another id) fails
-/// `store.identity`, and its schema is then not checked (R4 F4).
-#[test]
-fn a_file_of_another_store_fails_its_identity() {
-    let f = Fixture::new();
-    let path = paths::store_file(&f.root, "two");
-    let writer = store_file(&path);
-    let record = with_field(
-        fields("two"),
-        "binding",
-        SdkValue::Bytes(b"another-store".to_vec()),
-    );
-    write_entity(&paths::store_record(&f.root, "two"), &record).unwrap();
-    let out = report(&f.root, "two");
-    let rows = rows(&out);
-    assert!(
-        rows.contains(&("store.identity".to_owned(), "error".to_owned())),
-        "{out:?}"
-    );
-    assert!(
-        !rows.iter().any(|(check, _)| check == "store.schema"),
-        "{out:?}"
-    );
-    drop(writer);
-}
-
-#[test]
-fn records_checks_come_first_and_a_missing_file_stops_at_the_connection() {
-    let f = Fixture::new();
-    let record_path = paths::store_record(&f.root, "one");
-    // a record naming another Store fails its record check and stops
-    write_entity(&record_path, &fields("two")).unwrap();
-    assert_eq!(
-        rows(&report(&f.root, "one")),
-        pairs(&[("store.record", "error")])
-    );
-    // a valid record with no file: an unresolved operation, then no file
-    let op = Op::begin("store.remove", "delete", SdkValue::Null)
-        .unwrap()
-        .as_uncertain();
-    let gone = SdkValue::map([
-        ("pid", SdkValue::Int(0x7fff_fff0)),
-        ("start", SdkValue::Int(1)),
-    ]);
-    let op = with_field(op.to_record().clone(), "owner", gone);
-    write_entity(&record_path, &with_field(fields("one"), "op", op)).unwrap();
-    let out = report(&f.root, "one");
-    assert_eq!(
-        rows(&out),
-        pairs(&[
-            ("store.record", "pass"),
-            ("store.operation", "error"),
-            ("store.connection", "error"),
-        ]),
-        "{out:?}"
-    );
-    let findings = list(&out, "findings");
-    assert_eq!(
-        findings[0].get_text("fix"),
-        Some("layerfs store remove one")
-    );
-    assert_eq!(
-        findings[1].get_text("message"),
-        Some(
-            format!(
-                "machine {} has no file where its record says; `layerfs store remove` deletes its record and every project record in it - check the machine's mounts first if the file may come back",
-                layerfs_home::names::HOST_MACHINE
-            )
-            .as_str()
-        )
-    );
 }
 
 struct Server(Child);
@@ -247,19 +84,17 @@ fn worker_child() {
     }
 }
 
-#[test]
-fn a_worker_makes_the_shallow_cut_and_refuses_a_request_without_one() {
-    let f = Fixture::new();
-    let writer = store_file(&paths::store_file(&f.root, "one"));
+/// A worker serving `root`, and its endpoint.
+fn worker(root: &Path) -> (Server, Endpoint) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "store_doctor::worker_child"])
-        .env("LAYERFS_DOCTOR_WORKER_FIXTURE_ROOT", &f.root)
+        .env("LAYERFS_DOCTOR_WORKER_FIXTURE_ROOT", root)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     let until = Instant::now() + Duration::from_secs(3);
     let endpoint = loop {
-        if let Ok(text) = std::fs::read_to_string(f.root.join("endpoint")) {
+        if let Ok(text) = std::fs::read_to_string(root.join("endpoint")) {
             if let Ok(address) = text.parse() {
                 break Endpoint {
                     address,
@@ -271,103 +106,114 @@ fn a_worker_makes_the_shallow_cut_and_refuses_a_request_without_one() {
         assert!(child.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(5));
     };
-    let _server = Server(child);
-    let ask = |args: SdkValue| {
-        diagnostic_connect(&endpoint, Instant::now() + Duration::from_secs(2))
-            .unwrap()
-            .diagnose_store(
-                args,
-                Some(Instant::now() + Duration::from_secs(5)),
-                &mut |_| Ok(()),
-            )
-    };
-    let args = |store: &str, binding: &[u8]| {
-        SdkValue::map([
-            ("store", SdkValue::text(store)),
-            ("binding", SdkValue::Bytes(binding.to_vec())),
-            ("cursor", SdkValue::Bytes(vec![9; 32])),
-            ("cut", SdkValue::text("schema")),
-            ("heads", SdkValue::Bool(true)),
-        ])
-    };
-    let found = ask(args("one", BINDING)).unwrap();
+    (Server(child), endpoint)
+}
+
+fn ask(endpoint: &Endpoint, args: SdkValue) -> layerfs_home::reply::outcome::Outcome {
+    diagnostic_connect(endpoint, Instant::now() + Duration::from_secs(2))
+        .unwrap()
+        .diagnose_store(
+            args,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &mut |_| Ok(()),
+        )
+}
+
+fn args(store: &str, binding: &[u8]) -> SdkValue {
+    SdkValue::map([
+        ("store", SdkValue::text(store)),
+        ("binding", SdkValue::Bytes(binding.to_vec())),
+        ("cursor", SdkValue::Bytes(vec![9; 32])),
+        ("cut", SdkValue::text("schema")),
+        ("heads", SdkValue::Bool(true)),
+    ])
+}
+
+#[test]
+fn a_worker_makes_the_schema_cut_and_refuses_any_other() {
+    let f = Fixture::new();
+    let writer = store_file(&paths::store_file(&f.root, "one"));
+    let (_server, endpoint) = worker(&f.root);
+    let found = ask(&endpoint, args("one", BINDING)).unwrap();
     assert_eq!(found.get("found"), Some(&SdkValue::Bool(true)), "{found:?}");
     assert!(found.get("schema_error").is_none(), "{found:?}");
+    assert!(found.get("format").is_some(), "{found:?}");
     assert_eq!(found.get_text("heads").map(str::len), Some(64), "{found:?}");
+    // the Store's live mount admissions: none yet
+    assert_eq!(
+        found.get("mount_holders"),
+        Some(&SdkValue::List(Vec::new())),
+        "{found:?}"
+    );
+    // one page of the retained done audit, which `store get --with live`
+    // reads through this cut; the compaction record left the doctor
+    assert!(
+        found
+            .get("gc_audit")
+            .and_then(|page| page.get("items"))
+            .is_some(),
+        "{found:?}"
+    );
+    assert!(found.get("compaction").is_none(), "{found:?}");
     // another Store's id: the cut names the identity, not the schema
-    let other = ask(args("one", b"another-store")).unwrap();
+    let other = ask(&endpoint, args("one", b"another-store")).unwrap();
     assert!(other.get_text("identity_error").is_some(), "{other:?}");
     assert!(other.get("schema_error").is_none(), "{other:?}");
     // no file
-    let none = ask(args("two", BINDING)).unwrap();
+    let none = ask(&endpoint, args("two", BINDING)).unwrap();
     assert_eq!(none.get("found"), Some(&SdkValue::Bool(false)));
-    // a request without the cut (today's whole-Store scan) is refused
-    let full = with_field(args("one", BINDING), "cut", SdkValue::Null);
-    assert_eq!(ask(full).unwrap_err().code, "InvalidInput");
+    // no cut (the old whole-Store scan), and the removed project cut
+    for cut in [SdkValue::Null, SdkValue::text("project")] {
+        let refused = ask(&endpoint, with_field(args("one", BINDING), "cut", cut)).unwrap_err();
+        assert_eq!(refused.code, "InvalidInput", "{refused:?}");
+    }
     drop(writer);
 }
 
-/// A `<store>.compact-op` record beside `file` naming this process as its
-/// owner (`live`), or a process that is gone.
-fn compact_record(file: &Path, live: bool) {
-    let (start, boot) = match (live, layerfs_home::record::process::me()) {
-        (true, Some((start, boot))) => (start.to_string(), format!("{boot:032x}")),
-        (true, None) => (String::new(), String::new()),
-        (false, _) => ("1".to_owned(), "0".repeat(32)),
-    };
-    let zeros = |n: usize| "0".repeat(n);
-    let text = format!(
-        "version=1\nop_id={}\ngeneration=4\nphase=build\nstarted_ms=1794993419000\n\
-owner_pid={}\nowner_pid_start={start}\nowner_pid_boot={boot}\nowner_pid_namespace=\n\
-catalog_id={}\nnext_history_serial=1\nnext_pack_id=1\nnext_ordinal=1\n\
-mark_serial=0\nmark_pack_id=1\nmark_digest={}\nmark_totals=0,0,0,0\nmark_stamp=0\nhistory_rows=0\n\
-live_heads_digest={}\nreturned=0\n",
-        zeros(32),
-        std::process::id(),
-        zeros(32),
-        zeros(64),
-        zeros(64),
-    );
-    let mut path = file.as_os_str().to_owned();
-    path.push(".compact-op");
-    std::fs::write(path, text).unwrap();
-}
-
-/// v19: `store.operation` also reads the compaction record beside a sqlite
-/// Store's file through its machine: a run live there passes, naming its
-/// phase; a run whose process is gone fails with `store compact` as the fix.
+/// Ephemeral-AI-Lab/layerfs#749: the manifest a worker's Sandboxes read is
+/// the record under the worker's root, complete or not.
 #[test]
-fn store_operation_reads_the_compaction_record_beside_the_file() {
+fn a_worker_answers_a_project_s_manifest_as_its_sandboxes_read_it() {
+    use layerfs_store::data::project::init::sqlite::{add_project, ProjectAdd};
     let f = Fixture::new();
-    let path = paths::store_file(&f.root, "one");
-    let writer = store_file(&path);
-    write_entity(&paths::store_record(&f.root, "one"), &fields("one")).unwrap();
-    compact_record(&path, true);
-    let out = report(&f.root, "one");
-    assert_eq!(
-        rows(&out)[1],
-        ("store.operation".to_owned(), "pass".to_owned())
-    );
-    assert!(
-        !list(&out, "findings")
-            .iter()
-            .any(|f| f.get_text("check") == Some("store.operation")),
-        "{out:?}"
-    );
-    compact_record(&path, false);
-    let out = report(&f.root, "one");
-    let finding = list(&out, "findings")
-        .iter()
-        .find(|f| f.get_text("check") == Some("store.operation"))
-        .unwrap_or_else(|| panic!("an operation finding: {out:?}"))
-        .clone();
-    assert_eq!(finding.get_text("severity"), Some("error"), "{finding:?}");
-    assert!(
-        finding
-            .get_text("message")
-            .is_some_and(|m| m.contains("compaction") && m.contains("build")),
-        "{finding:?}"
-    );
-    assert_eq!(finding.get_text("fix"), Some("layerfs store compact one"));
-    drop(writer);
+    match layerfs_store::backend::sqlite::create::create(&f.root, "two", None) {
+        Ok(_) => {}
+        Err(refusal) if refusal.code == "Unsupported" => {
+            eprintln!("NOT_RUN: unsupported Store filesystem: {refusal:?}");
+            return;
+        }
+        Err(refusal) => panic!("{refusal:?}"),
+    }
+    let source = f.root.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("a.txt"), b"hello\n").unwrap();
+    add_project(&ProjectAdd {
+        home: f.root.clone(),
+        store: layerfs_home::names::StoreName::parse("two").unwrap(),
+        name: "app".to_owned(),
+        source,
+        timeout_ms: Some(60_000),
+        store_record: None,
+    })
+    .unwrap();
+    layerfs_store::admin::open::close::close_idle(Duration::ZERO);
+    let (_server, endpoint) = worker(&f.root);
+    let manifest = |project: &str| {
+        let asked = with_field(args("two", BINDING), "project", SdkValue::text(project));
+        let answer = ask(&endpoint, asked).unwrap();
+        let state = answer.get("manifest").cloned().unwrap_or_default();
+        state.get_text("state").unwrap_or("").to_owned()
+    };
+    assert_eq!(manifest("app"), "complete");
+    assert_eq!(manifest("ghost"), "missing");
+    // the record an older worker Init left: no manifest, no installed
+    let path = paths::project_record(&f.root, "two", "app");
+    let Some(SdkValue::Map(fields)) = read_record(&path).unwrap() else {
+        panic!("project app's record")
+    };
+    let kept: Vec<_> = (fields.into_iter())
+        .filter(|(name, _)| name != "manifest" && name != "installed")
+        .collect();
+    write_entity(&path, &SdkValue::Map(kept)).unwrap();
+    assert_eq!(manifest("app"), "incomplete");
 }

@@ -50,7 +50,7 @@ Entries outside the table: `close` in Node
 (`layerfs_api::close()`: close this process's idle Stores and drop their
 leases, then end its idle Sandbox daemon sessions inside 250 ms; the CLI
 calls it after every call); in the CLI only, `worker`, `help` and
-`--version`. The six doctors are table calls of their families
+`--version`. The seven doctors are table calls of their families
 ([Doctors](../../control/doctor/README.md)); the 1.x `doctor` entry outside
 the table, in every front end, was removed with no alias.
 
@@ -141,7 +141,7 @@ nine `quiet` calls write none.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| CLI exit codes | 0 result (`workspace exec`: the command's code); 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED` |
+| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED` |
 | stdout cannot be written after the call | 125; the call was made and its effects stay; nothing is repeated | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stderr cannot be written | the line is lost; the exit stays the outcome's | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) `diagnostic` |
 | `workspace exec`: a command exiting 2 or 125 | same exit as a usage error or refusal; stderr tells them apart | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |

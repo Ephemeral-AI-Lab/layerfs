@@ -186,6 +186,21 @@ impl Worker {
         })
     }
 
+    /// Runs an observational request on one authenticated socket, bounded
+    /// by `deadline` from connect through the complete answer.
+    pub fn diagnose_before(
+        &mut self,
+        operation: layerfs_machine::route::DiagnosticOperation,
+        request: SdkValue,
+        deadline: std::time::Instant,
+        events: &mut EventSink<'_>,
+    ) -> Outcome {
+        self.ready()?;
+        let endpoint = self.endpoint.as_ref().expect("ready supplies an endpoint");
+        layerfs_machine::route::diagnostic_connect(endpoint, deadline)?
+            .diagnose(operation, request, events)
+    }
+
     /// [`Worker::call`] whose `events` may refuse one: the connection then
     /// closes, the worker stops at its next event, and the call's outcome
     /// is that refusal (`project.export`'s local writer failed).

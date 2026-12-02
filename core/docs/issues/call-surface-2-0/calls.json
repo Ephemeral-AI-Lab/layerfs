@@ -1,6 +1,7 @@
 {
- "version": 23,
+ "version": 24,
  "frozen": "2026-11-19",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. This file is edited directly: build.py and families/*.json still describe version 23.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -74,7 +75,8 @@
   "Unknown"
  ],
  "exit_codes": {
-  "0": "done; a doctor exits 0 once its report is made, whatever it found",
+  "0": "done; a doctor exits 0 once its report is made, whatever it found, unless --fail-on says otherwise",
+  "1": "a doctor's --fail-on <status>: the answer's rollup reached that status (error; warning or worse; not_checked or worse); shell only",
   "2": "wrong command line; nothing was called",
   "125": "refused or failed; the refusal is on stderr, one line of JSON when stdout gets JSON, else readable error: and fix: lines (V22)",
   "command": "workspace exec exits with the command's own code (0 when it has none, 1 for a code outside 0 to 255) and prints its result JSON on stdout; a refusal still exits 125 with {\"error\",...} on stderr and nothing on stdout"
@@ -113,6 +115,14 @@
    "node": "on_progress: fn",
    "python": "on_progress=fn",
    "help": "progress events; only on the calls whose row says progress"
+  },
+  {
+   "name": "fail_on",
+   "kind": "Text",
+   "cli": "--fail-on never|error|warning|not_checked",
+   "node": null,
+   "python": null,
+   "help": "doctors only: exit 1 when the answer's rollup reaches this status (not_checked ranks above notice and below warning); never by default; shell only"
   },
   {
    "name": "text",
@@ -157,369 +167,121 @@
  ],
  "doctor": {
   "calls": [
-   "project.doctor",
-   "sandbox.doctor",
    "home.doctor",
    "machine.doctor",
    "store.doctor",
+   "sandbox.doctor",
+   "workspace.doctor",
+   "project.doctor",
    "backup.doctor"
   ],
-  "checks": {
-   "home": [
-    {
-     "check": "home.build",
-     "what": "the calling program exists and can run",
-     "full_only": false
-    },
-    {
-     "check": "home.prerequisites",
-     "what": "what a Sandbox on this computer needs is installed",
-     "full_only": false
-    },
-    {
-     "check": "home.layout",
-     "what": "the home folder is a current-layout home this build reads",
-     "full_only": false
-    },
-    {
-     "check": "home.records",
-     "what": "every record in the home: references between records, file modes, leases and half-finished operations",
-     "full_only": false
-    },
-    {
-     "check": "home.bundle",
-     "what": "the Linux bundle is present and complete, where a recorded machine needs it",
-     "full_only": false
-    },
-    {
-     "check": "home.host_daemon",
-     "what": "the daemon for this computer is present and from this build",
-     "full_only": false
-    },
-    {
-     "check": "home.artifacts",
-     "what": "each machine's configured daemon file is present and can run",
-     "full_only": false
-    },
-    {
-     "check": "home.capacity",
-     "what": "free space on the disk that holds the home can be measured",
-     "full_only": false
-    }
-   ],
-   "machine": [
-    {
-     "check": "machine.record",
-     "what": "its record is valid and names a platform this build runs",
-     "full_only": false
-    },
-    {
-     "check": "machine.operation",
-     "what": "no operation on it is half-finished or left with its outcome not known",
-     "full_only": false
-    },
-    {
-     "check": "machine.configuration",
-     "what": "its record makes a valid request to its provider",
-     "full_only": false
-    },
-    {
-     "check": "machine.provider",
-     "what": "its provider answers and its VM or container runs",
-     "full_only": false
-    },
-    {
-     "check": "machine.state",
-     "what": "the recorded state agrees with what the provider reports",
-     "full_only": false
-    },
-    {
-     "check": "machine.worker.endpoint",
-     "what": "a worker endpoint and secret are saved for it",
-     "full_only": false
-    },
-    {
-     "check": "machine.worker.auth",
-     "what": "the worker accepts the secret and answers hello",
-     "full_only": false
-    },
-    {
-     "check": "machine.worker.compatibility",
-     "what": "the worker is from this build",
-     "full_only": false
-    },
-    {
-     "check": "machine.worker.ping",
-     "what": "the worker answers a request",
-     "full_only": false
-    },
-    {
-     "check": "machine.worker.retained",
-     "what": "the host worker keeps no write outcome its caller may not know",
-     "full_only": false
-    },
-    {
-     "check": "machine.capacity",
-     "what": "its data disk has room, and its data volumes are labelled for this home",
-     "full_only": false
-    },
-    {
-     "check": "machine.network",
-     "what": "its Sandboxes' network is in place: forwarding on, the firewall table present, and no host end of a Sandbox that is gone",
-     "full_only": false
-    }
-   ],
-   "store": [
-    {
-     "check": "store.record",
-     "what": "its record is valid: name, engine and the saved id",
-     "full_only": false
-    },
-    {
-     "check": "store.operation",
-     "what": "no operation on it is half-finished or left with its outcome not known, in the home's record or, for a sqlite Store, beside its file on its machine; and no lease is stale",
-     "full_only": false
-    },
-    {
-     "check": "store.connection",
-     "what": "it is reached where it lives: a sqlite Store through its machine; a PostgreSQL Store from this computer, and once more from each machine that has a Sandbox of it, with `from` naming that machine",
-     "full_only": false
-    },
-    {
-     "check": "store.identity",
-     "what": "the id in its data is the id in its record",
-     "full_only": false
-    },
-    {
-     "check": "store.schema",
-     "what": "its schema is the one this build reads",
-     "full_only": false
-    },
-    {
-     "check": "store.backups",
-     "what": "no backup of it is behind: its heads against each bucket link (sqlite; a notice per bucket)",
-     "full_only": false
-    },
-    {
-     "check": "store.mount_holders",
-     "what": "live mount admissions are verified against this home's records; one that blocks removal or compaction is a warning, and the doctor never releases or settles it",
-     "full_only": false
-    },
-    {
-     "check": "store.gc_audit",
-     "what": "one bounded page of the retained done operator-audit rows, as evidence; the doctor changes nothing",
-     "full_only": false
-    }
-   ],
-   "project": [
-    {
-     "check": "project.record",
-     "full_only": false,
-     "what": "the home's record of the project and its folder read, and the Store the record sits under is on record"
-    },
-    {
-     "check": "project.listed",
-     "full_only": false,
-     "what": "the Store's own list holds the project the record names, by its stack id, or by its name for a record without one"
-    },
-    {
-     "check": "project.data",
-     "full_only": true,
-     "what": "everything reachable from main's head and from each Branch's head is read and checked"
-    }
-   ],
-   "sandbox": [
-    {
-     "check": "sandbox.record",
-     "what": "its record exists, parses and has a supported version",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.machine_reference",
-     "what": "the machine its record names has a record",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.store_reference",
-     "what": "the Store of its project has a readable record",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.project_reference",
-     "what": "its project has a record",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.store_placement",
-     "what": "a sqlite Store and the Sandbox are on the same machine",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.operation",
-     "what": "no operation of an ended owner is left on its record",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.runtime",
-     "what": "its recorded runtime process runs, by id, start time and boot",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.network",
-     "what": "its commands' network namespace is its own, not the machine's",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.route",
-     "what": "the saved route to its daemon can be used: its machine's worker, or its forward",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.forward_process",
-     "what": "the forward's process runs, where the route has one",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.worker_compatibility",
-     "what": "its machine's worker is from this build, where the worker makes the report",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.daemon_keys",
-     "what": "the saved daemon endpoint and identities are readable and match the route",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.daemon_connect",
-     "what": "the daemon accepts a connection",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.daemon_auth",
-     "what": "the daemon accepts the saved identities",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.daemon_instance",
-     "what": "the daemon is the instance the Sandbox was started with",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.daemon_ready",
-     "what": "the daemon reports that it is ready for calls",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.session",
-     "what": "the doctor's own session with the daemon ended cleanly",
-     "full_only": false
-    },
-    {
-     "check": "sandbox.observation",
-     "what": "the daemon's record did not change while it was read",
-     "full_only": false
-    }
-   ],
-   "workspace": [
-    {
-     "check": "workspace.mounted",
-     "what": "the daemon reports its mount as present",
-     "full_only": false
-    },
-    {
-     "check": "workspace.activity",
-     "what": "no failed or uncertain operation is kept on it",
-     "full_only": false
-    }
-   ],
-   "bucket": [
-    {
-     "check": "bucket.configuration",
-     "what": "its record is valid: provider, address, bucket, prefix and key",
-     "full_only": false
-    },
-    {
-     "check": "bucket.credentials",
-     "what": "its key can be read from the home",
-     "full_only": false
-    },
-    {
-     "check": "bucket.transport",
-     "what": "its address answers",
-     "full_only": false
-    },
-    {
-     "check": "bucket.list",
-     "what": "one listing page under its prefix succeeds with its key",
-     "full_only": false
-    },
-    {
-     "check": "bucket.write_capability",
-     "what": "the bucket keeps object versions, so a test object can be removed again",
-     "full_only": true
-    },
-    {
-     "check": "bucket.put",
-     "what": "one small test object is written",
-     "full_only": true
-    },
-    {
-     "check": "bucket.get",
-     "what": "the test object is read back",
-     "full_only": true
-    },
-    {
-     "check": "bucket.delete",
-     "what": "the test object's version is deleted",
-     "full_only": true
-    },
-    {
-     "check": "bucket.reconcile",
-     "what": "after a put whose reply was lost: the test object is found and owned, without a second put",
-     "full_only": true
-    }
-   ]
-  },
-  "check_entry": [
-   "check",
-   "what",
-   "full_only"
+  "trees": [
+   "machine.tree",
+   "sandbox.tree",
+   "store.tree"
   ],
-  "check_owner": {
-   "home": "home.doctor",
-   "machine": "machine.doctor",
-   "store": "store.doctor",
-   "project": "project.doctor",
-   "sandbox": "sandbox.doctor",
-   "workspace": "sandbox.doctor",
-   "bucket": "backup.doctor"
-  },
-  "things": [
+  "checks": [
+   "home.layout",
+   "home.record",
+   "home.disk",
+   "machine.provider",
+   "machine.daemon",
+   "machine.bundle",
+   "machine.disk",
+   "worker.answer",
+   "worker.build",
+   "worker.retained",
+   "sandbox.runtime",
+   "sandbox.network",
+   "daemon.answer",
+   "daemon.phase",
+   "daemon.store_session",
+   "workspace.listed",
+   "workspace.root",
+   "workspace.activity",
+   "store.connection",
+   "store.identity",
+   "store.format",
+   "store.mount_holders",
+   "store.backup",
+   "store_reach.connection",
+   "project.record",
+   "project.listed",
+   "project.manifest",
+   "bucket.reach",
+   "bucket.credentials"
+  ],
+  "checks_are": "every check code, by kind in the kinds' order, each kind's in the order its probe runs them; the one source is layerfs_inspect::doctor::probe::CHECKS, and a node answers the first failing one",
+  "kinds": [
    "home",
    "machine",
-   "store",
-   "project",
+   "worker",
    "sandbox",
+   "daemon",
    "workspace",
+   "store",
+   "store_reach",
+   "project",
    "bucket"
   ],
-  "short": {
-   "always": [],
-   "sometimes": [
-    "ok",
-    "findings",
-    "not_checked"
-   ]
+  "ids": {
+   "home": "home",
+   "machine": "machine:<m>",
+   "worker": "worker:<m>",
+   "sandbox": "sandbox:<s>",
+   "daemon": "daemon:<s>/<store>",
+   "workspace": "workspace:<s>:<w>",
+   "store": "store:<store>",
+   "store_reach": "store_reach:<store>@<m>",
+   "project": "project:<store>/<p>",
+   "bucket": "bucket:<b>"
   },
-  "ok": "{\"ok\":true} alone, only when every check was made and nothing was found",
-  "long": [
-   "ok",
-   "findings",
-   "not_checked",
+  "children": {
+   "home": [
+    "machines",
+    "stores",
+    "buckets"
+   ],
+   "machine": [
+    "workers",
+    "sandboxes",
+    "store_reaches"
+   ],
+   "worker": [],
+   "sandbox": [
+    "daemons"
+   ],
+   "daemon": [
+    "workspaces"
+   ],
+   "workspace": [],
+   "store": [
+    "projects"
+   ],
+   "store_reach": [],
+   "project": [],
+   "bucket": []
+  },
+  "full": "without --full the node and its direct children, each with its own default check; with --full every level below (D3)",
+  "short": "{\"ok\":true} when every node is ok or notice; otherwise the nested path to each node that is not, each with status, check, message and fix",
+  "node": [
+   "<kind>",
+   "id",
    "status",
-   "counts",
+   "rollup",
+   "check",
+   "message",
+   "fix",
+   "evidence",
+   "remedy",
+   "no_fix_reason",
+   "blocked_by",
+   "reason",
+   "<child lists>"
+  ],
+  "root": [
    "observed_at",
-   "tree"
+   "took_ms"
   ],
   "status": [
    "ok",
@@ -535,135 +297,41 @@
    "notice",
    "ok"
   ],
-  "outcomes": [
-   "pass",
-   "notice",
-   "warning",
+  "rollup": "on every node with children (long form): status, the worst in its subtree, itself included, and a count per status",
+  "blocked_by": [
+   "<kind>",
+   "status"
+  ],
+  "blocks": [
    "error",
    "not_checked"
   ],
-  "coverage": [
-   "none",
-   "shallow",
-   "full"
-  ],
-  "full": [
-   "project.doctor",
-   "backup.doctor"
-  ],
-  "finding": {
-   "short": {
-    "always": [
-     "<thing>",
-     "check",
-     "severity",
-     "message"
-    ],
-    "sometimes": [
-     "fix",
-     "from"
-    ]
-   },
-   "long": [
-    "<thing>",
-    "check",
-    "severity",
-    "message",
-    "fix",
-    "from",
-    "evidence"
-   ]
-  },
-  "severity": [
-   "error",
-   "warning",
-   "notice"
-  ],
-  "not_checked": {
-   "short": {
-    "always": [
-     "<thing>"
-    ],
-    "one_of": [
-     "blocked_by",
-     "reason"
-    ],
-    "sometimes": [
-     "check"
-    ]
-   },
-   "long": [
-    "<thing>",
-    "check",
-    "blocked_by",
-    "reason"
-   ]
-  },
   "not_checked_reason": [
    "timeout",
    "busy",
-   "lost"
-  ],
-  "not_checked_reason_is": "why a check that was tried gave no verdict; a separate list from a state's reason codes",
-  "blocked_by": [
-   "<thing>",
-   "reason"
-  ],
-  "blocked_by_reason": [
-   "stopped",
-   "busy",
-   "engine_down",
-   "not_answering",
-   "outdated",
-   "unreachable",
-   "missing",
-   "failed",
-   "unresolved",
    "lost",
-   "unsupported",
-   "partial"
+   "incomplete",
+   "cancelled"
   ],
-  "counts": [
-   "ok",
-   "notice",
-   "warning",
-   "error",
-   "not_checked"
+  "remedy": [
+   "id",
+   "steps",
+   "impact",
+   "proven_by"
   ],
-  "counts_is": "a map from each status to a number of things: the one plural key that is not a list",
-  "check": [
-   "check",
-   "outcome",
-   "from"
+  "step": [
+   "call",
+   "args",
+   "argv",
+   "safety"
   ],
-  "node": [
-   "<thing>",
-   "status",
-   "coverage",
-   "checks",
-   "blocked_by",
-   "reason",
-   "<child lists>"
+  "safety": [
+   "read",
+   "safe",
+   "disruptive",
+   "destructive"
   ],
-  "children": {
-   "home": [
-    "machines",
-    "stores",
-    "buckets"
-   ],
-   "machine": [
-    "stores",
-    "sandboxes"
-   ],
-   "store": [
-    "projects"
-   ],
-   "sandbox": [
-    "workspaces"
-   ],
-   "project": [],
-   "bucket": []
-  },
+  "fix": "one shell line: the remedy's steps' argv, derived from the call table, joined by &&; only a remedy a test proves is emitted (D6), else no_fix_reason",
   "progress_event": [
    "phase",
    "done",
@@ -671,15 +339,22 @@
    "node"
   ],
   "phases": [
-   "self",
    "machines",
-   "stores",
-   "projects",
+   "workers",
    "sandboxes",
+   "daemons",
    "workspaces",
+   "stores",
+   "store_reaches",
+   "projects",
    "buckets"
   ],
-  "full_progress": "the Full check of project.doctor and backup.doctor may send {phase: \"data\", done, total} events without node while it reads (CF-3)",
+  "fail_on": [
+   "never",
+   "error",
+   "warning",
+   "not_checked"
+  ],
   "exit": 0
  },
  "list_shape": {
@@ -1318,21 +993,15 @@
      "call": "project.doctor",
      "badge": "new",
      "today": [],
-     "help": "check one project's record; with --full, also read and check its data",
-     "cli": "layerfs project doctor <project> [--full]",
+     "help": "check one project: its record, its Store's list and its manifest",
+     "cli": "layerfs project doctor <project>",
      "positionals": [
       {
        "name": "project",
        "kind": "Project"
       }
      ],
-     "options": [
-      {
-       "name": "full",
-       "kind": "Bool",
-       "help": "also read and check everything the project's Branches reach; can take minutes"
-      }
-     ],
+     "options": [],
      "stdin": null,
      "with": {},
      "paging": null,
@@ -1343,49 +1012,49 @@
       "always": [],
       "sometimes": [
        "ok",
-       "findings",
-       "not_checked"
+       "project",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason"
       ]
      },
      "long": [
       "ok",
-      "findings",
-      "not_checked",
+      "project",
+      "id",
       "status",
-      "counts",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
       "observed_at",
-      "tree"
+      "took_ms"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "a problem: {\"findings\":[{\"project\":\"shop/old\",\"check\":\"project.listed\",\"severity\":\"notice\",\"message\":\"on record, but the Store does not list it\",\"fix\":\"layerfs project delete shop/old\"}]}",
-       "its machine is stopped: {\"not_checked\":[{\"project\":\"sim-website/website\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}"
+       "its manifest is missing (Ephemeral-AI-Lab/layerfs#749): {\"project\":\"shop/web\",\"status\":\"error\",\"check\":\"project.manifest\",\"message\":\"its manifest is missing\"}"
       ],
-      "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":1,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"project\":\"shop/api\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"project.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"project.listed\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}}"
+      "long": "{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1},\"check\":\"project.manifest\",\"message\":\"its manifest is missing\",\"evidence\":{\"store\":\"shop\"},\"remedy\":null,\"no_fix_reason\":\"no call restores a project's manifest\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
-     "dropped": [],
-     "new_work": "The call and its answer shape are new. The record check is not: `project.get` and `project.list` already compare a project's record with the Store's own list (and hide a project the Store does not list); the doctor reports that case as a notice with a fix. `--full` is new work: a streamed, bounded-memory walk of everything reachable from main's head and the head of each Branch, on both engines and through a machine's worker; today's integrity check has no scope smaller than a Store. It writes nothing to the Store; its visited set may live in a scratch file outside the Store, as today's integrity scan keeps its own in a private SQLite temporary database that is removed when the scan's connection closes. Progress events are new. The fix `layerfs project delete <project>` finishes a delete that kept the home's entry; no call today removes the entry of a project that was deleted from another home.",
-     "checks": {
-      "project": [
-       {
-        "check": "project.record",
-        "full_only": false,
-        "what": "the home's record of the project and its folder read, and the Store the record sits under is on record"
-       },
-       {
-        "check": "project.listed",
-        "full_only": false,
-        "what": "the Store's own list holds the project the record names, by its stack id, or by its name for a record without one"
-       },
-       {
-        "check": "project.data",
-        "full_only": true,
-        "what": "everything reachable from main's head and from each Branch's head is read and checked"
-       }
-      ]
-     }
+     "dropped": [
+      {
+       "today": "--full",
+       "now": "",
+       "why": "the data audit leaves the doctor (D7): `project verify <store>/<project>`; removed with no alias"
+      }
+     ],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3)."
     }
    ]
   },
@@ -3506,18 +3175,90 @@
      "new_work": "The call moves from the `logs` family; the reader is today's (last lines, oldest first, 64 KiB a call). Changes: one cursor that reads older lines (`before` today), `lines` to `items`, `has_more` and `before` to `next_cursor`. Following (today's `cursor`, the lines after) is not in 2.0."
     },
     {
-     "call": "sandbox.doctor",
+     "call": "sandbox.tree",
      "badge": "new",
      "today": [],
-     "help": "check one Sandbox: its record, runtime and daemon, then each of its Workspaces",
-     "cli": "layerfs sandbox doctor <sandbox>",
+     "help": "a Sandbox and its daemons, from the records; with --full, their Workspaces too",
+     "cli": "layerfs sandbox tree <sandbox> [--full]",
      "positionals": [
       {
        "name": "sandbox",
        "kind": "Name"
       }
      ],
-     "options": [],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below; else the Sandbox and its daemons"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "sandbox",
+       "id"
+      ],
+      "sometimes": [
+       "image",
+       "state",
+       "op",
+       "blocked_by",
+       "reason",
+       "fix",
+       "daemons",
+       "daemons_count",
+       "more"
+      ]
+     },
+     "long": [
+      "sandbox",
+      "id",
+      "machine",
+      "image",
+      "state",
+      "op",
+      "blocked_by",
+      "reason",
+      "fix",
+      "daemons",
+      "daemons_count",
+      "more"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"image\":\"rust:1.85.1\",\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"more\":true}]}"
+      ],
+      "long": "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"machine\":\"docker\",\"image\":\"rust:1.85.1\",\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"sandbox\":\"agent-a\",\"store\":\"lab\",\"workspaces\":null,\"workspaces_count\":null,\"workspaces_not_listed\":null,\"more\":true}],\"daemons_count\":null,\"more\":null}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes."
+    },
+    {
+     "call": "sandbox.doctor",
+     "badge": "new",
+     "today": [],
+     "help": "check one Sandbox, then each of its daemons; with --full, their Workspaces too",
+     "cli": "layerfs sandbox doctor <sandbox> [--full]",
+     "positionals": [
+      {
+       "name": "sandbox",
+       "kind": "Name"
+      }
+     ],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below, each node with its own check; else the node and its direct children"
+      }
+     ],
      "stdin": null,
      "with": {},
      "paging": null,
@@ -3528,28 +3269,43 @@
       "always": [],
       "sometimes": [
        "ok",
-       "findings",
-       "not_checked"
+       "sandbox",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason",
+       "daemons"
       ]
      },
      "long": [
       "ok",
-      "findings",
-      "not_checked",
+      "sandbox",
+      "id",
       "status",
-      "counts",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
       "observed_at",
-      "tree"
+      "took_ms",
+      "daemons"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "a problem: {\"findings\":[{\"workspace\":\"tests:agent\",\"check\":\"workspace.activity\",\"severity\":\"error\",\"message\":\"a local failure stopped its writes\",\"fix\":\"layerfs workspace unmount tests:agent --discard --force\"}]}",
-       "its machine is stopped: {\"not_checked\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
-       "its daemon did not answer in time: {\"not_checked\":[{\"sandbox\":\"tests\",\"check\":\"sandbox.daemon_ready\",\"reason\":\"timeout\"}]}"
+       "its daemon's Store session is stale: {\"sandbox\":\"dev\",\"daemons\":[{\"daemon\":\"dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\"}]}",
+       "its machine does not answer: {\"sandbox\":\"sim-1\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}"
       ],
-      "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":2,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"sandbox\":\"tests\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"sandbox.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.runtime\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.route\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_connect\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_auth\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_ready\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"workspaces\":[{\"workspace\":\"tests:agent\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"workspace.mounted\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"workspace.activity\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}]}}"
+      "long": "{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"ok\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"daemons\":[{\"daemon\":\"dev/lab\",\"id\":\"daemon:dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\",\"evidence\":{\"store\":\"lab\",\"session\":\"stale\"},\"remedy\":null,\"no_fix_reason\":\"removing the Sandbox leaves its mount holder (Ephemeral-AI-Lab/layerfs#748)\"}]}"
      },
      "dropped": [
       {
@@ -3563,7 +3319,7 @@
        "why": "the global option, as on every call"
       }
      ],
-     "new_work": "The table call and the one doctor shape are new: today `layerfs doctor sandbox <sandbox>` is a shell command outside the call table, with its own report (`checks` with outcomes pass, fail, unknown, skipped and blocked). The Sandbox's checks exist and keep their ids (`checks.sandbox`, in the order they run); the ids that go are in `off_table`; `unknown` and `skipped` become `not_checked` with a `reason`, `blocked` becomes `not_checked` with `blocked_by`. Per-Workspace nodes are new: today one check, `sandbox.workspaces`, covers the daemon's whole list (`sandbox.doctor_workspaces` rows carry `mounted` and `activity`); it becomes `workspace.mounted` and `workspace.activity` on one node per Workspace, which needs each row's handle. Progress events are new. A per-thing time budget replaces the call's one budget.",
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
      "off_table": [
       {
        "today": "layerfs doctor sandbox <sandbox>",
@@ -3590,113 +3346,7 @@
        "now": "",
        "why": "always skipped today: a check that is never made is left out"
       }
-     ],
-     "checks": {
-      "sandbox": [
-       {
-        "check": "sandbox.record",
-        "what": "its record exists, parses and has a supported version",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.machine_reference",
-        "what": "the machine its record names has a record",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.store_reference",
-        "what": "the Store of its project has a readable record",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.project_reference",
-        "what": "its project has a record",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.store_placement",
-        "what": "a sqlite Store and the Sandbox are on the same machine",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.operation",
-        "what": "no operation of an ended owner is left on its record",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.runtime",
-        "what": "its recorded runtime process runs, by id, start time and boot",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.network",
-        "what": "its commands' network namespace is its own, not the machine's",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.route",
-        "what": "the saved route to its daemon can be used: its machine's worker, or its forward",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.forward_process",
-        "what": "the forward's process runs, where the route has one",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.worker_compatibility",
-        "what": "its machine's worker is from this build, where the worker makes the report",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.daemon_keys",
-        "what": "the saved daemon endpoint and identities are readable and match the route",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.daemon_connect",
-        "what": "the daemon accepts a connection",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.daemon_auth",
-        "what": "the daemon accepts the saved identities",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.daemon_instance",
-        "what": "the daemon is the instance the Sandbox was started with",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.daemon_ready",
-        "what": "the daemon reports that it is ready for calls",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.session",
-        "what": "the doctor's own session with the daemon ended cleanly",
-        "full_only": false
-       },
-       {
-        "check": "sandbox.observation",
-        "what": "the daemon's record did not change while it was read",
-        "full_only": false
-       }
-      ],
-      "workspace": [
-       {
-        "check": "workspace.mounted",
-        "what": "the daemon reports its mount as present",
-        "full_only": false
-       },
-       {
-        "check": "workspace.activity",
-        "what": "no failed or uncertain operation is kept on it",
-        "full_only": false
-       }
-      ]
-     }
+     ]
     }
    ]
   },
@@ -4496,6 +4146,68 @@
      },
      "dropped": [],
      "new_work": "New call. The daemon's changed-path read (`backend.daemon.workspace.list_changed`) takes `after` (a position: a name binding, or a changed inode once every binding was read) and `limit`, and answers `next`; the worker frame's status carries both. A page that holds only some name bindings streams the rest (at most 262144), keeping only which inode each binds, so a name whose folder was made or renamed on another page still has its path; a changed inode a binding names is listed by that binding. The cursor is the call surface's one cursor: it carries the Workspace, `--path` and the daemon's position."
+    },
+    {
+     "call": "workspace.doctor",
+     "badge": "new",
+     "today": [],
+     "help": "check one Workspace: its daemon lists it, its root answers and no outcome is uncertain",
+     "cli": "layerfs workspace doctor <workspace>",
+     "positionals": [
+      {
+       "name": "workspace",
+       "kind": "Text"
+      }
+     ],
+     "options": [],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [],
+      "sometimes": [
+       "ok",
+       "workspace",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason"
+      ]
+     },
+     "long": [
+      "ok",
+      "workspace",
+      "id",
+      "status",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
+      "observed_at",
+      "took_ms"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"ok\":true}",
+       "an uncertain outcome (Ephemeral-AI-Lab/layerfs#747): {\"workspace\":\"dev:agent\",\"status\":\"error\",\"check\":\"workspace.activity\",\"message\":\"an outcome of its writes is uncertain\"}",
+       "its daemon does not answer: {\"workspace\":\"dev:agent\",\"status\":\"not_checked\",\"blocked_by\":{\"daemon\":\"dev/lab\",\"status\":\"error\"}}"
+      ],
+      "long": "{\"workspace\":\"dev:agent\",\"id\":\"workspace:dev:agent\",\"status\":\"ok\",\"rollup\":{\"status\":\"ok\",\"ok\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+     },
+     "dropped": [],
+     "new_work": "Ephemeral-AI-Lab/layerfs#829, built in S1 (Ephemeral-AI-Lab/layerfs#896): the Workspace node `sandbox doctor --full` gives, on its own: workspace.listed, workspace.root, workspace.activity; not_checked with blocked_by when its daemon, Sandbox or machine is not usable. No --full."
     }
    ]
   },
@@ -5490,12 +5202,13 @@
         "stores",
         "buckets"
        ],
-       "help": "everything in the home, from its records only: `machines` (each with its sqlite `stores` and its `sandboxes`), `stores` (the PostgreSQL Stores, which live on no machine) and `buckets`. A node holds what the records hold and no more: a machine {machine, platform, cpus, memory_bytes}; a Store {store, engine, projects}, and a PostgreSQL Store also `connections` (every side that connects, as `store get` answers them: this computer, then each machine with its own address, a reach seen or a Sandbox); a Sandbox {sandbox, stores, image, workspaces}; a bucket {bucket, provider}; each with `state` and its companion when it is not ready. Each node's keys are in `nodes`",
+       "help": "everything in the home, from its records only (layerfs-project#227 §1, §3.1): `machines` (each with its `workers`, `sandboxes` and `store_reaches`), `stores` (every Store; a sqlite one names its `machine`, a PostgreSQL one the `machines` attached to it; each with its `projects`) and `buckets`. Every node has `id` (`<kind>:<name>`) and its link fields; a Sandbox lists its `daemons`, a daemon its `workspaces`; `state` and its companion when it is not ready; a list longer than 20 shows its first 20 and `<list>_count`, one that could not be read `<list>_not_listed`. machine.tree, sandbox.tree and store.tree answer the same nodes. Each node's keys are in `nodes`",
        "nodes": {
         "machine": {
          "short": {
           "always": [
            "machine",
+           "id",
            "platform"
           ],
           "sometimes": [
@@ -5505,12 +5218,17 @@
            "op",
            "reason",
            "fix",
-           "stores",
-           "sandboxes"
+           "workers",
+           "sandboxes",
+           "sandboxes_count",
+           "store_reaches",
+           "store_reaches_count",
+           "more"
           ]
          },
          "long": [
           "machine",
+          "id",
           "platform",
           "cpus",
           "memory_bytes",
@@ -5518,95 +5236,187 @@
           "op",
           "reason",
           "fix",
-          "stores",
-          "sandboxes"
+          "workers",
+          "sandboxes",
+          "sandboxes_count",
+          "store_reaches",
+          "store_reaches_count",
+          "more"
          ]
         },
-        "store": {
+        "worker": {
          "short": {
           "always": [
-           "store",
-           "engine"
+           "worker",
+           "id"
           ],
-          "sometimes": [
-           "projects",
-           "machines",
-           "state",
-           "op",
-           "blocked_by",
-           "reason",
-           "fix"
-          ]
+          "sometimes": []
          },
          "long": [
-          "store",
-          "engine",
-          "projects",
-          "machines",
-          "state",
-          "op",
-          "blocked_by",
-          "reason",
-          "fix"
+          "worker",
+          "id",
+          "machine",
+          "recorded"
          ]
         },
         "sandbox": {
          "short": {
           "always": [
            "sandbox",
-           "stores"
+           "id"
           ],
           "sometimes": [
            "image",
-           "workspaces",
-           "workspaces_not_listed",
            "state",
            "op",
            "blocked_by",
            "reason",
-           "fix"
+           "fix",
+           "daemons",
+           "daemons_count",
+           "more"
           ]
          },
          "long": [
           "sandbox",
-          "stores",
+          "id",
+          "machine",
           "image",
-          "workspaces",
-          "workspaces_not_listed",
           "state",
           "op",
           "blocked_by",
           "reason",
-          "fix"
+          "fix",
+          "daemons",
+          "daemons_count",
+          "more"
+         ]
+        },
+        "daemon": {
+         "short": {
+          "always": [
+           "daemon",
+           "id"
+          ],
+          "sometimes": [
+           "workspaces",
+           "workspaces_count",
+           "workspaces_not_listed",
+           "more"
+          ]
+         },
+         "long": [
+          "daemon",
+          "id",
+          "sandbox",
+          "store",
+          "workspaces",
+          "workspaces_count",
+          "workspaces_not_listed",
+          "more"
+         ]
+        },
+        "workspace": {
+         "short": {
+          "always": [
+           "workspace",
+           "id"
+          ],
+          "sometimes": [
+           "branch"
+          ]
+         },
+         "long": [
+          "workspace",
+          "id",
+          "sandbox",
+          "project",
+          "branch"
+         ]
+        },
+        "store_reach": {
+         "short": {
+          "always": [
+           "store_reach",
+           "id"
+          ],
+          "sometimes": [
+           "reached"
+          ]
+         },
+         "long": [
+          "store_reach",
+          "id",
+          "store",
+          "machine",
+          "reached"
+         ]
+        },
+        "store": {
+         "short": {
+          "always": [
+           "store",
+           "id",
+           "engine"
+          ],
+          "sometimes": [
+           "machine",
+           "machines",
+           "state",
+           "op",
+           "blocked_by",
+           "reason",
+           "fix",
+           "projects",
+           "projects_count",
+           "projects_not_listed",
+           "more"
+          ]
+         },
+         "long": [
+          "store",
+          "id",
+          "machine",
+          "engine",
+          "machines",
+          "state",
+          "op",
+          "blocked_by",
+          "reason",
+          "fix",
+          "projects",
+          "projects_count",
+          "projects_not_listed",
+          "more"
+         ]
+        },
+        "project": {
+         "short": {
+          "always": [
+           "project",
+           "id"
+          ],
+          "sometimes": []
+         },
+         "long": [
+          "project",
+          "id",
+          "store"
          ]
         },
         "bucket": {
          "short": {
           "always": [
            "bucket",
+           "id",
            "provider"
           ],
           "sometimes": []
          },
          "long": [
           "bucket",
+          "id",
           "provider"
-         ]
-        },
-        "projects": {
-         "scalar": "project"
-        },
-        "workspaces": {
-         "short": {
-          "always": [
-           "workspace",
-           "branch"
-          ],
-          "sometimes": []
-         },
-         "long": [
-          "workspace",
-          "branch"
          ]
         },
         "machines": {
@@ -5617,151 +5427,65 @@
         "machines": [
          {
           "machine": "native",
+          "id": "machine:native",
           "platform": "native",
-          "cpus": null,
-          "memory_bytes": null,
-          "state": "ready",
-          "op": null,
-          "reason": null,
-          "fix": null,
-          "stores": [
-           {
-            "store": "qv2-store",
-            "engine": "sqlite",
-            "projects": [
-             "qv2-strata",
-             "qv2-probe"
-            ],
-            "connections": null,
-            "state": "ready",
-            "op": null,
-            "blocked_by": null,
-            "reason": null,
-            "fix": null
-           }
-          ],
           "sandboxes": [
            {
             "sandbox": "tests",
-            "stores": [
-             "qv2-store"
-            ],
+            "id": "sandbox:tests",
+            "machine": "native",
             "image": "node:22",
-            "workspaces": [
+            "daemons": [
              {
-              "workspace": "tests:agent",
-              "branch": "agent"
+              "daemon": "tests/shop",
+              "id": "daemon:tests/shop",
+              "sandbox": "tests",
+              "store": "shop",
+              "workspaces": [
+               {
+                "workspace": "tests:agent",
+                "id": "workspace:tests:agent",
+                "sandbox": "tests",
+                "project": "shop/web",
+                "branch": "agent"
+               }
+              ]
              }
-            ],
-            "workspaces_not_listed": false,
-            "state": "ready",
-            "op": null,
-            "blocked_by": null,
-            "reason": null,
-            "fix": null
+            ]
            }
           ]
          },
          {
           "machine": "docker",
+          "id": "machine:docker",
           "platform": "docker",
-          "cpus": null,
-          "memory_bytes": null,
           "state": "stopped",
-          "op": null,
-          "reason": null,
-          "fix": null,
-          "stores": [
+          "workers": [
            {
-            "store": "sim-website",
-            "engine": "sqlite",
-            "projects": [
-             "website"
-            ],
-            "connections": null,
-            "state": "blocked",
-            "op": null,
-            "blocked_by": {
-             "machine": "docker",
-             "reason": "stopped"
-            },
-            "reason": null,
-            "fix": null
-           }
-          ],
-          "sandboxes": [
-           {
-            "sandbox": "sim-1",
-            "stores": [
-             "sim-website"
-            ],
-            "image": "node:22",
-            "workspaces": null,
-            "workspaces_not_listed": false,
-            "state": "blocked",
-            "op": null,
-            "blocked_by": {
-             "machine": "docker",
-             "reason": "stopped"
-            },
-            "reason": null,
-            "fix": null
+            "worker": "docker",
+            "id": "worker:docker",
+            "machine": "docker",
+            "recorded": true
            }
           ]
          }
         ],
         "stores": [
          {
-          "store": "demo-experiments",
-          "engine": "postgresql",
+          "store": "shop",
+          "id": "store:shop",
+          "machine": "native",
+          "engine": "sqlite",
           "projects": [
-           "abc"
-          ],
-          "connections": [
            {
-            "machine": null,
-            "url": "postgres://db.internal:5432/experiments",
-            "own": false,
-            "server": {
-             "host": "db.internal",
-             "port": 5432,
-             "database": "experiments"
-            },
-            "reached": "ok",
-            "reach": {
-             "at": "2026-11-18T09:15:59Z",
-             "ok": true,
-             "latency_ms": 2,
-             "server_version": "17.6",
-             "error": null
-            }
-           },
-           {
-            "machine": "demo-build",
-            "url": "postgres://db.internal:5432/experiments",
-            "own": false,
-            "server": {
-             "host": "db.internal",
-             "port": 5432,
-             "database": "experiments"
-            },
-            "reached": null,
-            "reach": null
+            "project": "shop/web",
+            "id": "project:shop/web",
+            "store": "shop"
            }
-          ],
-          "state": "ready",
-          "op": null,
-          "blocked_by": null,
-          "reason": null,
-          "fix": null
+          ]
          }
         ],
-        "buckets": [
-         {
-          "bucket": "r2-main",
-          "provider": "r2"
-         }
-        ]
+        "buckets": []
        }
       }
      },
@@ -5997,10 +5721,16 @@
      "call": "home.doctor",
      "badge": "new",
      "today": [],
-     "help": "check the home, then each machine, PostgreSQL Store and bucket, shallowly",
-     "cli": "layerfs home doctor",
+     "help": "check the home, then each machine, Store and bucket; with --full, every level below",
+     "cli": "layerfs home doctor [--full]",
      "positionals": [],
-     "options": [],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below, each node with its own check; else the node and its direct children"
+      }
+     ],
      "stdin": null,
      "with": {},
      "paging": null,
@@ -6011,27 +5741,46 @@
       "always": [],
       "sometimes": [
        "ok",
-       "findings",
-       "not_checked"
+       "home",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason",
+       "machines",
+       "stores",
+       "buckets"
       ]
      },
      "long": [
       "ok",
-      "findings",
-      "not_checked",
+      "home",
+      "id",
       "status",
-      "counts",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
       "observed_at",
-      "tree"
+      "took_ms",
+      "machines",
+      "stores",
+      "buckets"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "problems: {\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"},{\"sandbox\":\"old-run\",\"check\":\"home.records\",\"severity\":\"error\",\"message\":\"its record names machine lab, which has no record\",\"fix\":\"layerfs sandbox remove old-run\"}]}",
-       "a check gave no verdict: {\"not_checked\":[{\"store\":\"demo-experiments\",\"check\":\"store.connection\",\"reason\":\"timeout\"}]}"
+       "the Docker Engine does not answer: {\"home\":\"\",\"machines\":[{\"machine\":\"docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\"}]}"
       ],
-      "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":5,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"home\":\"/Users/me/.layerfs\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"home.build\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.prerequisites\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.layout\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.records\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.bundle\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.host_daemon\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.capacity\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"machines\":[{\"machine\":\"native\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null},{\"machine\":\"docker\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}],\"stores\":[{\"store\":\"demo-experiments\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"store.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.schema\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.connection\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}],\"buckets\":[{\"bucket\":\"r2-main\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"bucket.configuration\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.credentials\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.transport\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.list\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}]}}"
+      "long": "{\"home\":\"\",\"id\":\"home\",\"status\":\"ok\",\"rollup\":{\"status\":\"notice\",\"ok\":3,\"notice\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"notice\",\"check\":\"machine.provider\",\"message\":\"stopped\",\"evidence\":{\"state\":\"stopped\"}},{\"machine\":\"macos-host\",\"id\":\"machine:macos-host\",\"status\":\"ok\"}],\"stores\":[{\"store\":\"shop\",\"id\":\"store:shop\",\"status\":\"ok\"}],\"buckets\":[]}"
      },
      "dropped": [
       {
@@ -6055,7 +5804,7 @@
        "why": "the global option, as on every call"
       }
      ],
-     "new_work": "The table call and the one doctor shape are new: today `layerfs doctor` is a shell command outside the call table that answers two reports (the whole-home sweep `{ok, findings, leftovers}` and the per-target `{checks, findings, counts, ...}`). The home's own checks exist as the `host` target and are renamed `home.*` (`checks.home`, in the order they run); `host.bundle_hashes` and `host.remote`, which are always skipped today, are left out. `home.capacity` measures and applies no threshold today: a finding for a nearly full disk needs one, which is new. Outcomes map: `pass` to `ok`, `fail` to its finding's severity, `unknown` and `skipped` to `not_checked` with a `reason` (or left out when the check does not apply), `blocked` to `not_checked` with `blocked_by`. New work: running the shallow check of each machine, PostgreSQL Store and bucket inside this call (today one call is one target), each with its own time budget; one event per finished thing; a records finding named by the thing's own word (today `entity {kind, name}`). The leftover list leaves the report: LayerFS removes leftovers itself (v20).",
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
      "off_table": [
       {
        "today": "layerfs doctor",
@@ -6097,51 +5846,7 @@
        "now": "",
        "why": "always skipped today: a check that is never made is left out"
       }
-     ],
-     "checks": {
-      "home": [
-       {
-        "check": "home.build",
-        "what": "the calling program exists and can run",
-        "full_only": false
-       },
-       {
-        "check": "home.prerequisites",
-        "what": "what a Sandbox on this computer needs is installed",
-        "full_only": false
-       },
-       {
-        "check": "home.layout",
-        "what": "the home folder is a current-layout home this build reads",
-        "full_only": false
-       },
-       {
-        "check": "home.records",
-        "what": "every record in the home: references between records, file modes, leases and half-finished operations",
-        "full_only": false
-       },
-       {
-        "check": "home.bundle",
-        "what": "the Linux bundle is present and complete, where a recorded machine needs it",
-        "full_only": false
-       },
-       {
-        "check": "home.host_daemon",
-        "what": "the daemon for this computer is present and from this build",
-        "full_only": false
-       },
-       {
-        "check": "home.artifacts",
-        "what": "each machine's configured daemon file is present and can run",
-        "full_only": false
-       },
-       {
-        "check": "home.capacity",
-        "what": "free space on the disk that holds the home can be measured",
-        "full_only": false
-       }
-      ]
-     }
+     ]
     },
     {
      "call": "home.move",
@@ -6319,9 +6024,11 @@
         "disk_free_bytes",
         "tool_version",
         "machine_state",
-        "worker"
+        "worker",
+        "network",
+        "volumes"
        ],
-       "help": "a live observation, starting nothing. On the macOS or Linux host, machine_state is the host machine's state and worker.health describes the endpoint after a bounded authenticated probe. For a guest, the provider and worker hello give the top-level state and worker protocol and bundle. disk_free_bytes is available space on the machine's data disk, tool_version is the provider tool's version. A value that was not read is null"
+       "help": "a live observation, starting nothing. On the macOS or Linux host, machine_state is the host machine's state and worker.health describes the endpoint after a bounded authenticated probe. For a guest, the provider and worker hello give the top-level state and worker protocol and bundle. disk_free_bytes is available space on the machine's data disk, tool_version is the provider tool's version. A value that was not read is null. network (from the doctor, layerfs-project#227 §5): the machine's Sandbox network {table, forwarding, links: [{link, addresses, sandbox}], leftovers}, read while the machine is ready (native only on Linux as root), else null; volumes: the docker machine's data volumes' labels {errors, warnings, volumes}, null on other machines"
       }
      },
      "paging": null,
@@ -7362,18 +7069,97 @@
      "new_work": null
     },
     {
-     "call": "machine.doctor",
+     "call": "machine.tree",
      "badge": "new",
      "today": [],
-     "help": "check a machine, then each Store and Sandbox on it",
-     "cli": "layerfs machine doctor <machine>",
+     "help": "a machine and what is on it, from the records; with --full, every level below",
+     "cli": "layerfs machine tree <machine> [--full]",
      "positionals": [
       {
        "name": "machine",
        "kind": "Name"
       }
      ],
-     "options": [],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below; else the machine and what is directly on it"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "machine",
+       "id",
+       "platform"
+      ],
+      "sometimes": [
+       "cpus",
+       "memory_bytes",
+       "state",
+       "op",
+       "reason",
+       "fix",
+       "workers",
+       "sandboxes",
+       "sandboxes_count",
+       "store_reaches",
+       "store_reaches_count",
+       "more"
+      ]
+     },
+     "long": [
+      "machine",
+      "id",
+      "platform",
+      "cpus",
+      "memory_bytes",
+      "state",
+      "op",
+      "reason",
+      "fix",
+      "workers",
+      "sandboxes",
+      "sandboxes_count",
+      "store_reaches",
+      "store_reaches_count",
+      "more"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"platform\":\"docker\",\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\"}],\"sandboxes\":[{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"image\":\"rust:1.85.1\",\"more\":true}],\"store_reaches\":[{\"store_reach\":\"lab@docker\",\"id\":\"store_reach:lab@docker\"}]}"
+      ],
+      "long": "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"machine\":\"docker\",\"recorded\":true}],\"sandboxes\":[{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"machine\":\"docker\",\"image\":\"rust:1.85.1\",\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"daemons\":null,\"daemons_count\":null,\"more\":true}],\"sandboxes_count\":null,\"store_reaches\":[{\"store_reach\":\"lab@docker\",\"id\":\"store_reach:lab@docker\",\"store\":\"lab\",\"machine\":\"docker\",\"reached\":true}],\"store_reaches_count\":null,\"more\":null}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes."
+    },
+    {
+     "call": "machine.doctor",
+     "badge": "new",
+     "today": [],
+     "help": "check a machine, then its worker, Sandboxes and Store reaches; with --full, every level below",
+     "cli": "layerfs machine doctor <machine> [--full]",
+     "positionals": [
+      {
+       "name": "machine",
+       "kind": "Name"
+      }
+     ],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below, each node with its own check; else the node and its direct children"
+      }
+     ],
      "stdin": null,
      "with": {},
      "paging": null,
@@ -7384,30 +7170,49 @@
       "always": [],
       "sometimes": [
        "ok",
-       "findings",
-       "not_checked"
+       "machine",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason",
+       "workers",
+       "sandboxes",
+       "store_reaches"
       ]
      },
      "long": [
       "ok",
-      "findings",
-      "not_checked",
+      "machine",
+      "id",
       "status",
-      "counts",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
       "observed_at",
-      "tree"
+      "took_ms",
+      "workers",
+      "sandboxes",
+      "store_reaches"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "an outdated worker with a Sandbox on it: {\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build; 1 Sandbox is on it\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}],\"not_checked\":[{\"store\":\"demo-build-cache\",\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"}},{\"sandbox\":\"build-1\",\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"}}]}",
-       "a check ran out of time: {\"not_checked\":[{\"machine\":\"dev\",\"check\":\"machine.capacity\",\"reason\":\"timeout\"}]}"
+       "the Docker Engine does not answer: {\"machine\":\"docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"sandboxes\":[{\"sandbox\":\"dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}]}"
       ],
-      "long": "{\"ok\":false,\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build; 1 Sandbox is on it\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\",\"from\":null,\"evidence\":{\"protocol\":3}}],\"not_checked\":[{\"store\":\"demo-build-cache\",\"check\":null,\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null},{\"sandbox\":\"build-1\",\"check\":null,\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}],\"status\":\"error\",\"counts\":{\"ok\":0,\"notice\":0,\"warning\":0,\"error\":1,\"not_checked\":2},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"machine\":\"demo-build\",\"status\":\"error\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.operation\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.configuration\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.provider\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.endpoint\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.auth\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.compatibility\",\"outcome\":\"error\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"stores\":[{\"store\":\"demo-build-cache\",\"status\":\"not_checked\",\"coverage\":\"none\",\"checks\":[],\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}],\"sandboxes\":[{\"sandbox\":\"build-1\",\"status\":\"not_checked\",\"coverage\":\"none\",\"checks\":[],\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}]}}"
+      "long": "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1,\"not_checked\":2},\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"evidence\":{\"platform\":\"docker\"},\"remedy\":null,\"no_fix_reason\":\"starting the Docker Engine is outside LayerFS\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"sandboxes\":[{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"store_reaches\":[]}"
      },
      "dropped": [],
-     "new_work": "The call is new on the table; its own checks exist as today's `layerfs doctor machine <machine>`. New: the shallow check of each Store and Sandbox on the machine in the same call (today one call is one target), the one answer shape (findings, not_checked, tree) in place of today's per-check report with pass, fail, unknown, skipped and blocked, a time budget per thing in place of one --timeout for the call, and one progress event per finished thing: {phase: self|stores|sandboxes, done, total, node}. The shallow Store check is new work (C14; see store.doctor). The `--force` form of the outdated fix, with the Sandbox count in the message, is new. `reclaimable_image_bytes` in `machine.capacity`'s evidence, read from the machine's image listing, is new (v19); no new check id.",
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
      "off_table": [
       {
        "today": "layerfs doctor machine <machine>",
@@ -7424,71 +7229,7 @@
        "now": "--text",
        "why": "the global option, as on every call"
       }
-     ],
-     "checks": {
-      "machine": [
-       {
-        "check": "machine.record",
-        "what": "its record is valid and names a platform this build runs",
-        "full_only": false
-       },
-       {
-        "check": "machine.operation",
-        "what": "no operation on it is half-finished or left with its outcome not known",
-        "full_only": false
-       },
-       {
-        "check": "machine.configuration",
-        "what": "its record makes a valid request to its provider",
-        "full_only": false
-       },
-       {
-        "check": "machine.provider",
-        "what": "its provider answers and its VM or container runs",
-        "full_only": false
-       },
-       {
-        "check": "machine.state",
-        "what": "the recorded state agrees with what the provider reports",
-        "full_only": false
-       },
-       {
-        "check": "machine.worker.endpoint",
-        "what": "a worker endpoint and secret are saved for it",
-        "full_only": false
-       },
-       {
-        "check": "machine.worker.auth",
-        "what": "the worker accepts the secret and answers hello",
-        "full_only": false
-       },
-       {
-        "check": "machine.worker.compatibility",
-        "what": "the worker is from this build",
-        "full_only": false
-       },
-       {
-        "check": "machine.worker.ping",
-        "what": "the worker answers a request",
-        "full_only": false
-       },
-       {
-        "check": "machine.worker.retained",
-        "what": "the host worker keeps no write outcome its caller may not know",
-        "full_only": false
-       },
-       {
-        "check": "machine.capacity",
-        "what": "its data disk has room, and its data volumes are labelled for this home",
-        "full_only": false
-       },
-       {
-        "check": "machine.network",
-        "what": "its Sandboxes' network is in place: forwarding on, the firewall table present, and no host end of a Sandbox that is gone",
-        "full_only": false
-       }
-      ]
-     }
+     ]
     }
    ]
   },
@@ -7641,9 +7382,10 @@
         "phases",
         "behind",
         "server_version",
-        "latency_ms"
+        "latency_ms",
+        "gc_audit"
        ],
-       "help": "reads the Store where it lives, starting nothing: a sqlite Store's file through its machine, a PostgreSQL Store's server from this computer; state, its companion and observed_at at the top level then come from the read, and the record is written only when the state word or its reason changed. It settles an uncertain backup or restore whose owner is gone. holders: the pids of other live processes that hold it; phases: the steps a running compaction's record can show, in order (SQLite mark, build, verify, install, cleanup; the record writes cleanup in its final step), else null; behind: the buckets whose backup is older than the Store, null for PostgreSQL; server_version and latency_ms: the PostgreSQL server's answer, null for sqlite"
+       "help": "reads the Store where it lives, starting nothing: a sqlite Store's file through its machine, a PostgreSQL Store's server from this computer; state, its companion and observed_at at the top level then come from the read, and the record is written only when the state word or its reason changed. It settles an uncertain backup or restore whose owner is gone. holders: the pids of other live processes that hold it; phases: the steps a running compaction's record can show, in order (SQLite mark, build, verify, install, cleanup; the record writes cleanup in its final step), else null; behind: the buckets whose backup is older than the Store, null for PostgreSQL; server_version and latency_ms: the PostgreSQL server's answer, null for sqlite; gc_audit (from the doctor, layerfs-project#227 §5): a sqlite Store's retained done audit, its page {items, ..}; null for PostgreSQL or when not read."
       },
       "stats": {
        "keys": [
@@ -8589,11 +8331,82 @@
      ]
     },
     {
+     "call": "store.tree",
+     "badge": "new",
+     "today": [],
+     "help": "a Store and its projects, from the records",
+     "cli": "layerfs store tree <store> [--full]",
+     "positionals": [
+      {
+       "name": "store",
+       "kind": "Name"
+      }
+     ],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below: a project has nothing under it, so the same nodes"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "store",
+       "id",
+       "engine"
+      ],
+      "sometimes": [
+       "machine",
+       "machines",
+       "state",
+       "op",
+       "blocked_by",
+       "reason",
+       "fix",
+       "projects",
+       "projects_count",
+       "projects_not_listed",
+       "more"
+      ]
+     },
+     "long": [
+      "store",
+      "id",
+      "machine",
+      "engine",
+      "machines",
+      "state",
+      "op",
+      "blocked_by",
+      "reason",
+      "fix",
+      "projects",
+      "projects_count",
+      "projects_not_listed",
+      "more"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"store\":\"shop\",\"id\":\"store:shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"projects\":[{\"project\":\"shop/api\",\"id\":\"project:shop/api\"},{\"project\":\"shop/web\",\"id\":\"project:shop/web\"}]}"
+      ],
+      "long": "{\"store\":\"shop\",\"id\":\"store:shop\",\"machine\":\"native\",\"engine\":\"sqlite\",\"machines\":null,\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"projects\":[{\"project\":\"shop/api\",\"id\":\"project:shop/api\",\"store\":\"shop\"},{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"store\":\"shop\"}],\"projects_count\":null,\"projects_not_listed\":null,\"more\":null}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes."
+    },
+    {
      "call": "store.doctor",
      "badge": "new",
      "today": [],
-     "help": "check a Store, then each of its projects",
-     "cli": "layerfs store doctor <store> [--machine M]",
+     "help": "check a Store, then each of its projects; with --full, every level below",
+     "cli": "layerfs store doctor <store> [--machine M] [--full]",
      "positionals": [
       {
        "name": "store",
@@ -8604,7 +8417,12 @@
       {
        "name": "machine",
        "kind": "Name",
-       "help": "check a PostgreSQL Store from this computer and this attached machine only"
+       "help": "also check a PostgreSQL Store's reach from this attached machine"
+      },
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below, each node with its own check; else the node and its direct children"
       }
      ],
      "stdin": null,
@@ -8617,33 +8435,47 @@
       "always": [],
       "sometimes": [
        "ok",
-       "findings",
-       "not_checked"
+       "store",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason",
+       "store_reaches",
+       "projects"
       ]
      },
      "long": [
       "ok",
-      "findings",
-      "not_checked",
+      "store",
+      "id",
       "status",
-      "counts",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
       "observed_at",
-      "tree"
+      "took_ms",
+      "store_reaches",
+      "projects"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "a project the Store does not list: {\"findings\":[{\"project\":\"qv2-store/qv2-probe\",\"check\":\"project.listed\",\"severity\":\"notice\",\"message\":\"on record, but the Store does not list it\",\"fix\":\"layerfs project delete qv2-store/qv2-probe\"}]}",
-       "a backup is behind: {\"findings\":[{\"store\":\"shop\",\"check\":\"store.backups\",\"severity\":\"notice\",\"message\":\"its backup in r2-main is behind\",\"fix\":\"layerfs backup create shop r2-main\"}]}",
-       "a check ran out of time: {\"not_checked\":[{\"project\":\"qv2-store/qv2-strata\",\"check\":\"project.listed\",\"reason\":\"timeout\"}]}",
-       "its machine is stopped: {\"not_checked\":[{\"store\":\"sim-website\",\"check\":\"store.operation\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}},{\"store\":\"sim-website\",\"check\":\"store.connection\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}},{\"project\":\"sim-website/website\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
-       "PostgreSQL, one machine cannot reach it: {\"findings\":[{\"store\":\"shop-pg\",\"check\":\"store.connection\",\"severity\":\"error\",\"message\":\"machine lab cannot reach the server at db.internal:5432\",\"from\":\"lab\"}]}"
+       "an orphan mount holder (Ephemeral-AI-Lab/layerfs#748): {\"store\":\"lab\",\"status\":\"error\",\"check\":\"store.mount_holders\",\"message\":\"1 mount holder of this home is not live\"}"
       ],
-      "long": "{\"ok\":false,\"findings\":[{\"project\":\"qv2-store/qv2-probe\",\"check\":\"project.listed\",\"severity\":\"notice\",\"message\":\"on record, but the Store does not list it\",\"fix\":\"layerfs project delete qv2-store/qv2-probe\",\"from\":null,\"evidence\":{\"recorded\":true,\"listed\":false}}],\"not_checked\":[],\"status\":\"notice\",\"counts\":{\"ok\":2,\"notice\":1,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"store\":\"qv2-store\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"store.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.operation\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.connection\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.identity\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.schema\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"projects\":[{\"project\":\"qv2-store/qv2-strata\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"project.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"project.listed\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null},{\"project\":\"qv2-store/qv2-probe\",\"status\":\"notice\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"project.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"project.listed\",\"outcome\":\"notice\",\"from\":null}],\"blocked_by\":null,\"reason\":null}]}}"
+      "long": "{\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":\"store.mount_holders\",\"message\":\"1 mount holder of this home is not live\",\"evidence\":{\"holders\":[{\"project\":\"lab/app\",\"branch\":\"work\",\"sandbox\":\"dev\",\"liveness\":\"orphan\"}]},\"remedy\":null,\"no_fix_reason\":\"no settle and release of this holder is proven yet\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"store_reaches\":[],\"projects\":[{\"project\":\"lab/app\",\"id\":\"project:lab/app\",\"status\":\"ok\"}]}"
      },
      "dropped": [],
-     "new_work": "The call is new on the table. The shallow Store check is new work (C14): today's cheapest Store mode still scans the file, so it needs a cut that stops after the schema check and a new argument on the worker's Store diagnosis that an older worker will not know. Probing a PostgreSQL Store from each machine that has a Sandbox of it is new; the probe itself exists (store.status --machine uses it). `store.operation` and `store.backups` are new check ids: the first reads the record's `op` and the leases, the second reads the Store's heads where it lives (the same read as store.get --with live `behind`) and compares them with each link. `store.record`, `store.identity`, `store.connection` and `store.schema` exist. The project record comparison exists (project.get makes it); reporting it as a notice is new. One answer shape, a time budget per thing and one progress event per finished thing ({phase: self|projects, done, total, node}) are new. v19: `store.operation` also reads a sqlite Store's compaction record through its machine (the shallow cut answers it), and is `not_checked` with `blocked_by` under a stopped machine.",
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
      "off_table": [
       {
        "today": "layerfs doctor store integrity <store> · layerfs doctor store connection <store>",
@@ -8665,41 +8497,7 @@
        "now": "--text",
        "why": "the global option, as on every call"
       }
-     ],
-     "checks": {
-      "store": [
-       {
-        "check": "store.record",
-        "what": "its record is valid: name, engine and the saved id",
-        "full_only": false
-       },
-       {
-        "check": "store.operation",
-        "what": "no operation on it is half-finished or left with its outcome not known, in the home's record or, for a sqlite Store, beside its file on its machine; and no lease is stale",
-        "full_only": false
-       },
-       {
-        "check": "store.connection",
-        "what": "it is reached where it lives: a sqlite Store through its machine; a PostgreSQL Store from this computer, then (when this computer is let in) once more from each machine attached to it, with `from` naming that machine",
-        "full_only": false
-       },
-       {
-        "check": "store.identity",
-        "what": "the id in its data is the id in its record",
-        "full_only": false
-       },
-       {
-        "check": "store.schema",
-        "what": "its schema is the one this build reads",
-        "full_only": false
-       },
-       {
-        "check": "store.backups",
-        "what": "no backup of it is behind: its heads against each bucket link (sqlite; a notice per bucket)",
-        "full_only": false
-       }
-      ]
-     }
+     ]
     }
    ]
   },
@@ -9055,21 +8853,15 @@
      "call": "backup.doctor",
      "badge": "new",
      "today": [],
-     "help": "check a bucket; --full also tests a write",
-     "cli": "layerfs backup doctor <bucket> [--full]",
+     "help": "check a bucket: it answers a signed request with its saved key",
+     "cli": "layerfs backup doctor <bucket>",
      "positionals": [
       {
        "name": "bucket",
        "kind": "Name"
       }
      ],
-     "options": [
-      {
-       "name": "full",
-       "kind": "Bool",
-       "help": "also write one small object, read it back and delete it"
-      }
-     ],
+     "options": [],
      "stdin": null,
      "with": {},
      "paging": null,
@@ -9080,30 +8872,49 @@
       "always": [],
       "sometimes": [
        "ok",
-       "findings",
-       "not_checked"
+       "bucket",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason"
       ]
      },
      "long": [
       "ok",
-      "findings",
-      "not_checked",
+      "bucket",
+      "id",
       "status",
-      "counts",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
       "observed_at",
-      "tree"
+      "took_ms"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "the bucket does not answer: {\"findings\":[{\"bucket\":\"minio-lab\",\"check\":\"bucket.transport\",\"severity\":\"error\",\"message\":\"minio-lab did not answer at http://lab:9000\"}]}",
-       "the listing ran out of time: {\"not_checked\":[{\"bucket\":\"r2-main\",\"check\":\"bucket.list\",\"reason\":\"timeout\"}]}"
+       "the bucket refuses its key: {\"bucket\":\"r2\",\"status\":\"error\",\"check\":\"bucket.credentials\",\"message\":\"the bucket refuses the saved key (HTTP 403)\"}"
       ],
-      "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":1,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"bucket\":\"r2-main\",\"status\":\"ok\",\"coverage\":\"full\",\"checks\":[{\"check\":\"bucket.configuration\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.credentials\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.transport\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.list\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.write_capability\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.put\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.get\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.delete\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}}"
+      "long": "{\"bucket\":\"r2\",\"id\":\"bucket:r2\",\"status\":\"ok\",\"rollup\":{\"status\":\"ok\",\"ok\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
-     "dropped": [],
-     "new_work": "The call is new on the table; its checks exist as today's `layerfs doctor backup connection <bucket>` (backup.configuration, credentials, transport, list, and write_capability, put, get, delete, reconcile behind --write-test). New: the `bucket.*` ids, the one answer shape (a check that was not asked for is left out, where today it is listed as skipped), and the bucket's own time budget in place of --timeout.",
+     "dropped": [
+      {
+       "today": "--full",
+       "now": "",
+       "why": "the write test leaves the doctor (§5): `backup test-write <bucket>`; removed with no alias"
+      }
+     ],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
      "off_table": [
       {
        "today": "layerfs doctor backup connection <bucket>",
@@ -9125,56 +8936,49 @@
        "now": "--text",
        "why": "the global option, as on every call"
       }
+     ]
+    },
+    {
+     "call": "backup.test_write",
+     "badge": "new",
+     "today": [],
+     "help": "write one small object to a bucket, read it back and delete it; changes the bucket",
+     "cli": "layerfs backup test-write <bucket>",
+     "positionals": [
+      {
+       "name": "bucket",
+       "kind": "Name"
+      }
      ],
-     "checks": {
-      "bucket": [
-       {
-        "check": "bucket.configuration",
-        "what": "its record is valid: provider, address, bucket, prefix and key",
-        "full_only": false
-       },
-       {
-        "check": "bucket.credentials",
-        "what": "its key can be read from the home",
-        "full_only": false
-       },
-       {
-        "check": "bucket.transport",
-        "what": "its address answers",
-        "full_only": false
-       },
-       {
-        "check": "bucket.list",
-        "what": "one listing page under its prefix succeeds with its key",
-        "full_only": false
-       },
-       {
-        "check": "bucket.write_capability",
-        "what": "the bucket keeps object versions, so a test object can be removed again",
-        "full_only": true
-       },
-       {
-        "check": "bucket.put",
-        "what": "one small test object is written",
-        "full_only": true
-       },
-       {
-        "check": "bucket.get",
-        "what": "the test object is read back",
-        "full_only": true
-       },
-       {
-        "check": "bucket.delete",
-        "what": "the test object's version is deleted",
-        "full_only": true
-       },
-       {
-        "check": "bucket.reconcile",
-        "what": "after a put whose reply was lost: the test object is found and owned, without a second put",
-        "full_only": true
-       }
+     "options": [],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [],
+      "sometimes": [
+       "ok",
+       "steps",
+       "retained"
       ]
-     }
+     },
+     "long": [
+      "ok",
+      "steps",
+      "retained"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"ok\":true,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"put\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"get\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"delete\",\"outcome\":\"ok\",\"evidence\":null}],\"retained\":null}"
+      ],
+      "long": "{\"ok\":false,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"unsupported\",\"evidence\":null}],\"retained\":null}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, §5): what `backup doctor --full` did, as its own call: one version-owned write, read and delete of one small object. It changes the bucket. One attempt: an uncertain write is reported, never resent."
     }
    ]
   }

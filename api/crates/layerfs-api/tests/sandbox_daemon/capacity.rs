@@ -136,6 +136,7 @@ fn serve(stream: std::net::TcpStream, model: &SdkValue, stall: bool) {
                 phase: DaemonPhase::ControlReady,
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
+                store_session: layerfs_protocol::daemon::StoreSession::Unknown,
             }),
             Request::Sdk(sdk) if sdk.method == "sandbox.list_workspaces" => {
                 Reply::Sdk(no_workspaces())

@@ -113,3 +113,42 @@ pub fn of(home: &Path, record: &StoreRecord, unanswered: &mut Vec<String>) -> Sd
         Err(_) => SdkValue::Null,
     }
 }
+
+/// The format evidence (#804 §2): `{ version, latest, status, raw,
+/// variant }`, the format with the raw encoding (`user_version`, or
+/// `history_meta.schema_version`) and the recorded-source variant.
+fn format_evidence(evidence: &layerfs_persistence::upgrade::FormatEvidence) -> SdkValue {
+    let format = &evidence.format;
+    SdkValue::map([
+        (
+            "version",
+            format.version.map_or(SdkValue::Null, SdkValue::Int),
+        ),
+        ("latest", SdkValue::Int(format.latest)),
+        ("status", SdkValue::text(format.status.word())),
+        ("raw", SdkValue::Int(evidence.raw)),
+        ("variant", SdkValue::opt_text(evidence.variant.clone())),
+    ])
+}
+
+/// The engine's words for a format it could not read.
+fn upgrade_error(error: &layerfs_persistence::upgrade::UpgradeError) -> String {
+    use layerfs_persistence::upgrade::UpgradeError;
+    match error {
+        UpgradeError::InUse(why)
+        | UpgradeError::Busy(why)
+        | UpgradeError::Unsupported(why)
+        | UpgradeError::Failed(why)
+        | UpgradeError::Unknown(why) => why.clone(),
+        UpgradeError::Cancelled => crate::upgrade::CANCELLED.to_owned(),
+    }
+}
+
+/// The format of the sqlite Store file at `path` from its header alone,
+/// whatever this build makes of it.
+pub fn sqlite_evidence(path: &std::path::Path) -> SdkValue {
+    match layerfs_persistence::upgrade::sqlite_format_evidence(path) {
+        Ok(evidence) => format_evidence(&evidence),
+        Err(error) => SdkValue::map([("error", SdkValue::text(upgrade_error(&error)))]),
+    }
+}

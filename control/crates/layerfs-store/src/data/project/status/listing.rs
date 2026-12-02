@@ -8,7 +8,7 @@
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service;
 use crate::data::project::frame::{ListedProject, ListingFrame, ListingReply};
-use layerfs_history::NodeId;
+use layerfs_history::{HistoryCatalog, HistoryResult, NodeId};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::node_text;
 use layerfs_protocol::sdk::SdkRefusal;
@@ -25,26 +25,31 @@ pub fn listed(
 ) -> std::result::Result<Vec<ListedProject>, SdkRefusal> {
     service
         .store
-        .published(|history| {
-            let stacks = layerfs_project::store::projects(history)?;
-            let mut out = Vec::with_capacity(stacks.len());
-            for stack in stacks {
-                let size = match stats {
-                    true => history
-                        .layer(stack.head_layer)?
-                        .map(|layer| i64::try_from(layer.logical).unwrap_or(i64::MAX)),
-                    false => None,
-                };
-                out.push(ListedProject {
-                    name: stack.name.as_str().to_owned(),
-                    stack: stack.id,
-                    head: Some(node_text(NodeId::Layer(stack.head_layer))),
-                    size,
-                });
-            }
-            Ok(out)
-        })
+        .published(|history| listed_catalog(history, stats))
         .map_err(lookup::published)
+}
+
+pub(super) fn listed_catalog(
+    history: &dyn HistoryCatalog,
+    stats: bool,
+) -> HistoryResult<Vec<ListedProject>> {
+    let stacks = layerfs_project::store::projects(history)?;
+    let mut out = Vec::with_capacity(stacks.len());
+    for stack in stacks {
+        let size = match stats {
+            true => history
+                .layer(stack.head_layer)?
+                .map(|layer| i64::try_from(layer.logical).unwrap_or(i64::MAX)),
+            false => None,
+        };
+        out.push(ListedProject {
+            name: stack.name.as_str().to_owned(),
+            stack: stack.id,
+            head: Some(node_text(NodeId::Layer(stack.head_layer))),
+            size,
+        });
+    }
+    Ok(out)
 }
 
 /// The `project.list` worker op: Store `store`'s live projects, in name

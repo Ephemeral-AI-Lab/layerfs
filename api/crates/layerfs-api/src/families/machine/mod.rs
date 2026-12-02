@@ -1,4 +1,4 @@
-//! The `machine` family: 13 calls, one file each (call surface 2.0;
+//! The `machine` family: 15 calls, one file each (call surface 2.0;
 //! `machine.status` is `machine get`, `machine.space` is `machine stats
 //! --with space`, `machine.platforms` is `home get --with platforms`,
 //! `logs.machine` is `machine log`). `stats` also holds the small helpers
@@ -27,6 +27,7 @@ pub(crate) fn calls() -> Calls {
         lifecycle::create::CALL,
         lifecycle::remove::CALL,
         update::CALL,
+        status::tree::CALL,
         status::doctor::CALL,
     ]
 }

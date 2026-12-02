@@ -1,16 +1,4 @@
-//! The Sandbox network checks: `machine.network` (the machine's firewall
-//! table, IPv4 forwarding and `lfs*` links no Sandbox holds) and
-//! `sandbox.network` (a running Sandbox's init stage holds a network of its
-//! own and its host end is there with its recorded address). Report-only:
-//! each finding names its fix, and nothing is removed, because on a Linux
-//! host the network namespace is shared with the user's other homes, whose
-//! links this home cannot tell from leftovers. A link is this home's
-//! leftover only when no Sandbox recorded in the home owns it, whichever
-//! machine it is on: `native` and a Linux Engine `docker` share the host's
-//! namespace, so each sees the other's links. Read on the side that runs the
-//! Sandboxes: a machine's worker (`network.inspect`), or the caller for
-//! `native` on Linux.
-use super::super::doctor::budget::Checks;
+//! The machine's read-only Sandbox network section and worker read.
 #[cfg(target_os = "linux")]
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::outcome::Outcome;
@@ -21,11 +9,6 @@ use std::path::Path;
 
 /// The worker operation that answers [`report`].
 pub const OP: &str = "network.inspect";
-#[cfg(feature = "machine")]
-const MACHINE: &str = "machine.network";
-#[cfg(target_os = "linux")]
-const SANDBOX: &str = "sandbox.network";
-
 /// The worker's answer to [`OP`]: [`report`] of its own root.
 pub fn inspect_in_worker(root: &Path) -> Outcome {
     report(root)
@@ -122,195 +105,111 @@ pub(crate) fn report(_root: &Path) -> Outcome {
     ))
 }
 
-/// `machine.network` from a [`report`] of machine `name`, on which
-/// `sandboxes` are recorded; `host` when its network is a Linux host's,
-/// shared with other homes and machines (`native`, a Linux Engine docker).
-/// A link the report names no owner for is still this home's when `owned`
-/// ([`owned_links`] of every Sandbox the home records, on any machine)
-/// holds it: a worker reads only its own machine's records.
+/// The links of a [`report`].
 #[cfg(feature = "machine")]
-pub(super) fn machine(
-    report: &SdkValue,
-    (name, sandboxes, host): (&str, usize, bool),
-    owned: &[(String, String)],
-    checks: &mut Checks,
-) {
-    use layerfs_home::reply::outcome::shell_word;
-    let restart = format!(
-        "layerfs machine stop {m} && layerfs machine start {m}",
-        m = shell_word(name)
-    );
-    if report.get("forwarding") == Some(&SdkValue::Bool(false)) {
-        checks.fail(
-            MACHINE,
-            "it forwards no IPv4 (net.ipv4.ip_forward=0), so no Sandbox can start on it",
-        );
-        checks.fix(
-            MACHINE,
-            match host {
-                true => "sysctl -w net.ipv4.ip_forward=1 (a host setting LayerFS never changes)"
-                    .to_owned(),
-                false => restart,
-            },
-        );
-        checks.evidence(MACHINE, report.clone());
-        return;
-    }
-    if report.get("table") != Some(&SdkValue::Bool(true)) && sandboxes > 0 {
-        checks.fail(
-            MACHINE,
-            "its firewall table inet layerfs is missing while Sandboxes are recorded on it: their \
-             siblings are not kept apart and their traffic is not translated",
-        );
-        checks.fix(
-            MACHINE,
-            match host {
-                true => "a Sandbox start writes the table again: `layerfs sandbox create` on it"
-                    .to_owned(),
-                false => restart,
-            },
-        );
-        checks.evidence(MACHINE, report.clone());
-        return;
-    }
-    let links = match report.get("links") {
+fn links(report: &SdkValue) -> &[SdkValue] {
+    match report.get("links") {
         Some(SdkValue::List(links)) => links.as_slice(),
         _ => &[],
-    };
-    let left: Vec<&str> = (links.iter())
+    }
+}
+
+/// The links of a [`report`] no Sandbox of the home owns: the report names
+/// no owner, and `owned` ([`owned_links`] of every Sandbox the home
+/// records, on any machine) does not hold it.
+#[cfg(feature = "machine")]
+fn leftovers<'a>(report: &'a SdkValue, owned: &[(String, String)]) -> Vec<&'a str> {
+    (links(report).iter())
         .filter(|link| matches!(link.get("sandbox"), None | Some(SdkValue::Null)))
         .filter_map(|link| link.get_text("link"))
         .filter(|link| !owned.iter().any(|(name, _)| name == link))
+        .collect()
+}
+
+/// `machine get --with live`'s `network` section (layerfs-project#227 §5;
+/// it left the doctor): machine `name`'s Sandbox network as the side that
+/// runs its Sandboxes reads it, `{ table, forwarding, links: [{ link,
+/// addresses, sandbox }], leftovers }`. `sandbox` names the Sandbox of the
+/// home whose host end the link is, on any machine; `leftovers` the links
+/// no Sandbox of the home owns (on a Linux host they may be another home's),
+/// null when the home's Sandbox records cannot all be read, since then no
+/// link can be told a leftover. Read by its worker (the worker operation
+/// `network.inspect`, one connection within 5 s), or by this process for a
+/// machine whose calls run here on Linux, as root; null where it does not
+/// apply or was not read (another OS, not root, a worker that did not
+/// answer). Report-only: nothing is removed.
+#[cfg(feature = "machine")]
+pub fn section(home: &Path, name: &str) -> SdkValue {
+    let Ok(report) = read(home, name) else {
+        return SdkValue::Null;
+    };
+    let owned = owned_in(home).ok();
+    let shown = (links(&report).iter())
+        .map(|link| {
+            let named = link.get_text("sandbox").or_else(|| {
+                let link = link.get_text("link")?;
+                let owners = owned.as_deref().unwrap_or_default();
+                (owners.iter())
+                    .find(|(held, _)| held == link)
+                    .map(|(_, sandbox)| sandbox.as_str())
+            });
+            layerfs_home::disk::with_field(link.clone(), "sandbox", SdkValue::opt_text(named))
+        })
         .collect();
-    if !left.is_empty() {
-        let whose = match host {
-            true => "; on a Linux host they may be another home's, which this home cannot see",
-            false => "",
-        };
-        checks.warning(
-            MACHINE,
-            format!(
-                "its Sandbox links {} belong to no Sandbox recorded here{whose}",
-                left.join(", ")
-            ),
-        );
-        let commands: Vec<String> = left
-            .iter()
-            .map(|link| format!("ip link delete {link}"))
-            .collect();
-        checks.fix(
-            MACHINE,
-            format!(
-                "on the machine, as root, once nothing holds them: {}",
-                commands.join(" && ")
-            ),
-        );
-        checks.evidence(MACHINE, report.clone());
-        return;
-    }
-    checks.pass(
-        MACHINE,
-        format!(
-            "it forwards IPv4, {} its firewall table, and each of its {} Sandbox links belongs to a \
-             Sandbox recorded in this home",
-            match report.get("table") == Some(&SdkValue::Bool(true)) {
-                true => "has",
-                false => "needs no",
-            },
-            links.len()
+    let leftovers = owned.as_deref().map_or(SdkValue::Null, |owned| {
+        SdkValue::List(
+            (leftovers(&report, owned).into_iter())
+                .map(SdkValue::text)
+                .collect(),
+        )
+    });
+    SdkValue::map([
+        ("table", report.get("table").cloned().unwrap_or_default()),
+        (
+            "forwarding",
+            report.get("forwarding").cloned().unwrap_or_default(),
         ),
-    );
-    checks.evidence(MACHINE, report.clone());
+        ("links", SdkValue::List(shown)),
+        ("leftovers", leftovers),
+    ])
 }
 
-/// `sandbox.network` of a running namespaces Sandbox on this kernel: its
-/// init stage holds a network namespace of its own, and its host end is
-/// there with the address its record keeps. Left out for a native one.
-#[cfg(target_os = "linux")]
-pub(crate) fn sandbox(record: &SandboxRecord, checks: &mut Checks) {
-    use layerfs_sandbox::network::{inspect, pool::link_name, private};
-    use layerfs_sandbox::status::state::remove_fix;
-    let Some(daemon) = record.daemon() else {
-        return;
+/// The [`report`] of machine `name`: its worker's `network.inspect`, or
+/// this process's own on Linux, as root, for a machine whose calls run
+/// here.
+#[cfg(feature = "machine")]
+fn read(home: &Path, name: &str) -> Outcome {
+    use layerfs_machine::route::{diagnostic_connect, DiagnosticOperation, Endpoint};
+    use std::time::{Duration, Instant};
+    let unsupported = || {
+        layerfs_home::reply::outcome::refused(
+            "Unsupported",
+            "this machine's Sandbox network is read only on Linux, as root",
+        )
     };
-    if daemon.runtime() != Some("namespaces") {
-        return;
-    }
-    let fix = remove_fix(record.name());
-    let pid = daemon.pid().and_then(|pid| u32::try_from(pid).ok());
-    let (Some(pid), Some(id)) = (pid, daemon.container()) else {
-        checks.unknown(SANDBOX, "its record names no init process or runtime id");
-        return;
-    };
-    match private(pid) {
-        Ok(true) => {}
-        Ok(false) => {
-            checks.fail(
-                SANDBOX,
-                "its init stage holds no network of its own: an earlier build started it, and \
-                 its commands are refused",
-            );
-            checks.fix(SANDBOX, fix);
-            return;
+    if layerfs_machine::runs_here(home, name)? {
+        #[cfg(target_os = "linux")]
+        if layerfs_sandbox::network::privileged() {
+            return report(home);
         }
-        Err(error) => {
-            checks.unknown(
-                SANDBOX,
-                format!("its init stage's network could not be read: {error}"),
-            );
-            return;
-        }
+        return Err(unsupported());
     }
-    let link = link_name(id);
-    let recorded = daemon.network().map(str::to_owned);
-    let seen = match inspect() {
-        Ok(seen) => seen,
-        Err(error) => {
-            checks.unknown(
-                SANDBOX,
-                format!("this machine's links could not be read: {error}"),
-            );
-            return;
-        }
+    let saved = layerfs_home::secret::keys::worker_secret(home, name)?.ok_or_else(|| {
+        layerfs_home::reply::outcome::refused("Unavailable", "it records no worker endpoint")
+    })?;
+    let endpoint = Endpoint {
+        address: saved.address,
+        secret: saved.secret,
     };
-    let Some((_, addresses)) = seen.links.iter().find(|(name, _)| *name == link) else {
-        checks.fail(SANDBOX, format!("its host end {link} is missing"));
-        checks.fix(SANDBOX, fix);
-        return;
-    };
-    // the record keeps the guest's address; the host end holds the other
-    // address of the same /31
-    let matches = recorded
-        .as_deref()
-        .and_then(|line| line.split_once(' '))
-        .is_some_and(|(name, guest)| {
-            let guest = layerfs_sandbox::network::pool::Ipv4Net::parse(guest);
-            name == link
-                && guest
-                    .is_some_and(|guest| addresses.iter().any(|host| host.base() == guest.base()))
-        });
-    if !matches {
-        checks.fail(
-            SANDBOX,
-            format!(
-                "its host end {link} does not hold the network its record keeps ({})",
-                recorded.as_deref().unwrap_or("none")
-            ),
-        );
-        checks.fix(SANDBOX, fix);
-        return;
-    }
-    checks.pass(
-        SANDBOX,
-        format!(
-            "it holds a network of its own, joined by its host end {link} ({})",
-            recorded.unwrap_or_default()
-        ),
-    );
+    let stop = Instant::now() + Duration::from_secs(5);
+    diagnostic_connect(&endpoint, stop).and_then(|worker| {
+        worker.diagnose(
+            DiagnosticOperation::Network,
+            SdkValue::Null,
+            &mut |_| Ok(()),
+        )
+    })
 }
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn sandbox(_record: &SandboxRecord, _checks: &mut Checks) {}
 
 #[cfg(test)]
 mod tests {
@@ -395,32 +294,12 @@ mod tests {
             ),
         ]);
         let owned = owned_links(&[record("on-docker", "docker", "lfsba9876543210")]);
-        let mut checks = Checks::default();
-        machine(&report, ("native", 0, true), &owned, &mut checks);
-        let printed = layerfs_home::json::print(&checks.to_wire());
-        assert_eq!(
-            checks.outcome(MACHINE),
-            Some(("fail", Some("warning"))),
-            "{printed}"
-        );
-        assert!(printed.contains("lfs00000000000f"), "{printed}");
-        assert!(
-            !printed.contains("ip link delete lfsba9876543210"),
-            "{printed}"
-        );
-        // with both owned, it passes
+        assert_eq!(leftovers(&report, &owned), ["lfs00000000000f"]);
         let owned = [
             owned,
             owned_links(&[record("on-native", "native", "lfs00000000000f")]),
         ]
         .concat();
-        let mut checks = Checks::default();
-        machine(&report, ("native", 2, true), &owned, &mut checks);
-        let printed = layerfs_home::json::print(&checks.to_wire());
-        assert_eq!(
-            checks.outcome(MACHINE).map(|(o, _)| o),
-            Some("pass"),
-            "{printed}"
-        );
+        assert!(leftovers(&report, &owned).is_empty());
     }
 }

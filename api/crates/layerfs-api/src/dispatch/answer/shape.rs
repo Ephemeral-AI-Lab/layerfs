@@ -256,6 +256,11 @@ pub fn shape(
     value: SdkValue,
     asked: &Asked,
 ) -> SdkValue {
+    if form.made {
+        // its run function made the form asked, a node's record fields
+        // beside the declared keys (`layerfs_inspect::doctor::answer`)
+        return value;
+    }
     let fields = match value {
         SdkValue::Map(fields) => fields,
         _ => Vec::new(),

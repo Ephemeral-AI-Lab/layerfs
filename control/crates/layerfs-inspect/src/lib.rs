@@ -10,8 +10,9 @@ pub mod doctor;
 pub(crate) mod files;
 pub mod home;
 pub(crate) mod machine;
-pub(crate) mod sandbox;
+pub mod node;
 pub(crate) mod store;
+pub mod tree;
 pub use layerfs_project::store::{
     projects, AddFailure, AddRequest, AddedProject, CreateRequest, InitError, InitFailure,
     InitRequest, InstallError, InstallFailure, InstallWork, Installed, ProjectApi, SealedProject,
@@ -19,30 +20,15 @@ pub use layerfs_project::store::{
 pub use layerfs_project::{InitCounters, InitCounts, InitStep, ProjectError, SourceRefusal};
 pub use layerfs_store_service::methods::call;
 
-// The six doctors (call surface 2.0): `home`, `machine`, `store`,
-// `project`, `sandbox` and `backup doctor` answer one report ([`report`])
-// made by one runner ([`frame`]) over each kind's checks ([`kinds`]). A
-// doctor changes nothing and starts no machine. It waits for no lock: the
-// only locks it takes are the host worker's startup lock and `worker.lock`,
-// each tried once without waiting by the host worker probe and released at
-// once, and only for a socket that has no listener or lacks its private
-// mode (`machine get --with live` shares that probe). A home that changes meanwhile may be
-// reported as it was part way.
-//
-// No doctor's report holds what interrupted operations left: LayerFS
-// removes it itself where nothing can own it (spec v20,
-// `layerfs_sandbox::record::sweep` and the sweeps of image copies and backups).
-
-pub use doctor::kinds::kinds;
-pub use doctor::report::{Kind, Node, Report, Thing};
-pub use doctor::runner::{run, run_with, CheckId, KindDoctor, Located, Options, Probe, Registry};
-
-pub(crate) use home::scan::shell;
+pub use doctor::probe::remote::in_worker as diagnose_worker_sandbox;
+pub use doctor::probe::store::worker::in_worker as diagnose_store_in_worker;
 pub use machine::network::{inspect_in_worker as inspect_network_in_worker, OP as NETWORK_OP};
-pub use sandbox::doctor::worker_diagnose as diagnose_worker_sandbox;
-#[path = "home/bucket.rs"]
-mod backup_target;
-pub use store::doctor::in_worker as diagnose_store_in_worker;
+// what left the doctor for `get --with live` (layerfs-project#227 §5)
+#[cfg(feature = "machine")]
+pub use machine::network::section as machine_network;
+#[cfg(feature = "machine")]
+pub use machine::volumes::section as machine_volumes;
+pub use store::status::gc_audit as store_gc_audit;
 
 // Inspection (layerfs-project#178, #179 A): reads of a machine and its
 // Sandboxes that clients poll, on one route for every machine kind.

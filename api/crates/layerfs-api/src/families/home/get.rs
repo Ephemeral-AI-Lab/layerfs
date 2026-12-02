@@ -50,62 +50,127 @@ const PLATFORM: Form = Form::of(
 const PLATFORMS: Form = Form::of(&["host", "items"], &[], &["host", "items"])
     .parts(&[("items", Part::Rows(&PLATFORM))]);
 
-const STORE: Form = Form::of(
-    &["store", "engine"],
+// The tree's nodes (layerfs-project#227 §3.1), one form per kind, as
+// `tree::build` answers them: the kind key and `id`, the link fields, the
+// kind's own fields, `state` and its companions, then the lists of its
+// children (`<list>_count` beside a list cut at 20, `<list>_not_listed`
+// for one that could not be read), and `more` on a node shown without its
+// children. `machine.tree`, `sandbox.tree` and `store.tree` answer the same
+// nodes.
+
+/// A project under its Store.
+pub(crate) const PROJECT_NODE: Form =
+    Form::of(&["project", "id"], &[], &["project", "id", "store"]);
+/// A Store: a sqlite one names its `machine`, a PostgreSQL one the
+/// `machines` attached to it.
+pub(crate) const STORE_NODE: Form = Form::of(
+    &["store", "id", "engine"],
     &[
-        "projects",
+        "machine",
         "machines",
         "state",
         "op",
         "blocked_by",
         "reason",
         "fix",
+        "projects",
+        "projects_count",
+        "projects_not_listed",
+        "more",
     ],
     &[
         "store",
+        "id",
+        "machine",
         "engine",
-        "projects",
         "machines",
         "state",
         "op",
         "blocked_by",
         "reason",
         "fix",
+        "projects",
+        "projects_count",
+        "projects_not_listed",
+        "more",
     ],
 )
 .parts(&[
-    ("projects", Part::Scalars("project")),
+    ("projects", Part::Rows(&PROJECT_NODE)),
     ("machines", Part::Scalars("machine")),
 ]);
-const WORKSPACE: Form = Form::of(&["workspace", "branch"], &[], &["workspace", "branch"]);
-const SANDBOX: Form = Form::of(
-    &["sandbox", "stores"],
+/// A Workspace under its daemon.
+pub(crate) const WORKSPACE_NODE: Form = Form::of(
+    &["workspace", "id"],
+    &["branch"],
+    &["workspace", "id", "sandbox", "project", "branch"],
+);
+/// A Sandbox's daemon of one Store.
+pub(crate) const DAEMON_NODE: Form = Form::of(
+    &["daemon", "id"],
+    &[
+        "workspaces",
+        "workspaces_count",
+        "workspaces_not_listed",
+        "more",
+    ],
+    &[
+        "daemon",
+        "id",
+        "sandbox",
+        "store",
+        "workspaces",
+        "workspaces_count",
+        "workspaces_not_listed",
+        "more",
+    ],
+)
+.parts(&[("workspaces", Part::Rows(&WORKSPACE_NODE))]);
+/// A Sandbox on its machine.
+pub(crate) const SANDBOX_NODE: Form = Form::of(
+    &["sandbox", "id"],
     &[
         "image",
-        "workspaces",
-        "workspaces_not_listed",
         "state",
         "op",
         "blocked_by",
         "reason",
         "fix",
+        "daemons",
+        "daemons_count",
+        "more",
     ],
     &[
         "sandbox",
-        "stores",
+        "id",
+        "machine",
         "image",
-        "workspaces",
-        "workspaces_not_listed",
         "state",
         "op",
         "blocked_by",
         "reason",
         "fix",
+        "daemons",
+        "daemons_count",
+        "more",
     ],
 )
-.parts(&[("workspaces", Part::Rows(&WORKSPACE))]);
-const MACHINE: Form = Form::of(
-    &["machine", "platform"],
+.parts(&[("daemons", Part::Rows(&DAEMON_NODE))]);
+/// A worker machine's worker.
+pub(crate) const WORKER_NODE: Form = Form::of(
+    &["worker", "id"],
+    &[],
+    &["worker", "id", "machine", "recorded"],
+);
+/// A PostgreSQL Store as reached from one machine.
+pub(crate) const STORE_REACH_NODE: Form = Form::of(
+    &["store_reach", "id"],
+    &["reached"],
+    &["store_reach", "id", "store", "machine", "reached"],
+);
+/// A machine.
+pub(crate) const MACHINE_NODE: Form = Form::of(
+    &["machine", "id", "platform"],
     &[
         "cpus",
         "memory_bytes",
@@ -113,11 +178,16 @@ const MACHINE: Form = Form::of(
         "op",
         "reason",
         "fix",
-        "stores",
+        "workers",
         "sandboxes",
+        "sandboxes_count",
+        "store_reaches",
+        "store_reaches_count",
+        "more",
     ],
     &[
         "machine",
+        "id",
         "platform",
         "cpus",
         "memory_bytes",
@@ -125,24 +195,42 @@ const MACHINE: Form = Form::of(
         "op",
         "reason",
         "fix",
-        "stores",
+        "workers",
         "sandboxes",
+        "sandboxes_count",
+        "store_reaches",
+        "store_reaches_count",
+        "more",
     ],
 )
 .parts(&[
-    ("stores", Part::Rows(&STORE)),
-    ("sandboxes", Part::Rows(&SANDBOX)),
+    ("workers", Part::Rows(&WORKER_NODE)),
+    ("sandboxes", Part::Rows(&SANDBOX_NODE)),
+    ("store_reaches", Part::Rows(&STORE_REACH_NODE)),
 ]);
-const BUCKET: Form = Form::of(&["bucket", "provider"], &[], &["bucket", "provider"]);
+/// A bucket.
+pub(crate) const BUCKET_NODE: Form = Form::of(
+    &["bucket", "id", "provider"],
+    &[],
+    &["bucket", "id", "provider"],
+);
+/// The home: its lists alone.
 const TREE: Form = Form::of(
     &["machines", "stores", "buckets"],
-    &[],
-    &["machines", "stores", "buckets"],
+    &["machines_count", "stores_count", "buckets_count"],
+    &[
+        "machines",
+        "machines_count",
+        "stores",
+        "stores_count",
+        "buckets",
+        "buckets_count",
+    ],
 )
 .parts(&[
-    ("machines", Part::Rows(&MACHINE)),
-    ("stores", Part::Rows(&STORE)),
-    ("buckets", Part::Rows(&BUCKET)),
+    ("machines", Part::Rows(&MACHINE_NODE)),
+    ("stores", Part::Rows(&STORE_NODE)),
+    ("buckets", Part::Rows(&BUCKET_NODE)),
 ]);
 
 /// Its table entry: never opens the home and writes no log line.

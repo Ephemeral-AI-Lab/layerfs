@@ -1,4 +1,5 @@
 mod home_machine;
+mod nodes;
 #[path = "../support/root.rs"]
 mod root;
 mod sandbox;

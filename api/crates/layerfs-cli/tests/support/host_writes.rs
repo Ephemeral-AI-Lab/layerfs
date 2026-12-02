@@ -237,24 +237,6 @@ pub fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-pub fn retained_check(home: &Path) -> SdkValue {
-    retained_report(home).0
-}
-
-pub fn retained_report(home: &Path) -> (SdkValue, SdkValue) {
-    let report = ok(home, &["machine", "doctor", host()], b"");
-    let Some(SdkValue::List(checks)) = report.get("tree").and_then(|tree| tree.get("checks"))
-    else {
-        panic!("{report:?}");
-    };
-    let check = checks
-        .iter()
-        .find(|check| check.get_text("check") == Some("machine.worker.retained"))
-        .cloned()
-        .unwrap_or_else(|| panic!("no retained check: {report:?}"));
-    (check, report)
-}
-
 /// One frame: a 4-byte big-endian length, the top bit for data.
 pub fn frame(bytes: &[u8], attached: bool) -> Vec<u8> {
     let mut out = ((bytes.len() as u32) | if attached { 1 << 31 } else { 0 })

@@ -101,7 +101,7 @@ calls only to give some a longer line in the table below. 17 calls are in
 | Bucket | Calls |
 | --- | --- |
 | `work` | `branch.fork`; `commit.list`, `commit.diff`; `file.read`, `file.list`, `file.glob`, `file.grep`, `file.write`, `file.edit`, `file.rm`, `file.mv`; `sandbox.create`; `workspace.list`, `workspace.exec`, `workspace.cancel`, `workspace.commit`, `workspace.status` |
-| `admin` | every other call, the six doctors included |
+| `admin` | every other call, including the seven doctors and the bucket write test |
 
 `work` lets an agent fork a Branch, read and change its files (each write is
 one explicit Commit), read and compare its Commits, start a Sandbox and run,
@@ -116,7 +116,7 @@ built addon).
 
 <!-- BEGIN GENERATED: api/scripts/mcp-profiles.mjs -->
 
-85 calls: 17 in `work` (the table's `agent` profile), 68 in `admin` only (`full`); `--profile admin` lists 85.
+90 calls: 17 in `work` (the table's `agent` profile), 73 in `admin` only (`full`); `--profile admin` lists 90.
 
 | Call | Bucket | Profiles that list it | Why |
 | --- | --- | --- | --- |
@@ -163,6 +163,7 @@ built addon).
 | `sandbox.remove` | admin | admin | stop a Sandbox and remove it; the `full` profile (administration) |
 | `sandbox.files` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
 | `sandbox.log` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
+| `sandbox.tree` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
 | `sandbox.doctor` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
 | `workspace.list` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |
 | `workspace.mount` | admin | admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `full` profile (administration) |
@@ -171,6 +172,8 @@ built addon).
 | `workspace.commit` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |
 | `workspace.unmount` | admin | admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `full` profile (administration) |
 | `workspace.status` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |
+| `workspace.changes` | admin | admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `full` profile (administration) |
+| `workspace.doctor` | admin | admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `full` profile (administration) |
 | `machine.list` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
 | `machine.get` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
 | `machine.images` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
@@ -184,6 +187,7 @@ built addon).
 | `machine.create` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
 | `machine.remove` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
 | `machine.update` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
+| `machine.tree` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
 | `machine.doctor` | admin | admin | machines hold Stores and workers: read, start, stop, create, change, inspect and check them; the `full` profile (administration) |
 | `store.list` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `store.get` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
@@ -197,6 +201,7 @@ built addon).
 | `store.compact` | admin | admin | reclaim one Store's dead bytes; a folder scope refuses it; the `full` profile (administration) |
 | `store.upgrade` | admin | admin | bring an older-format Store to the latest format, in place; Ctrl-C cancels it before COMMIT; the `full` profile (administration) |
 | `store.repair_mount_holders` | admin | admin | the operator's explicit repair of the admissions that hold one Branch: list, preview, settle, release, settle_legacy or audit; the `full` profile (administration) |
+| `store.tree` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `store.doctor` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `backup.connect` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
 | `backup.disconnect` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
@@ -204,6 +209,7 @@ built addon).
 | `backup.create` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
 | `backup.restore` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
 | `backup.doctor` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
+| `backup.test_write` | admin | admin | connect buckets, back up and restore a Store, and check a bucket; the `full` profile (administration) |
 
 <!-- END GENERATED -->
 

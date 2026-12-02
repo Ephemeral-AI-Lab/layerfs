@@ -8,10 +8,11 @@
 //! re-exported here. The `branch`, `commit` and `file`
 //! calls reach the Store engine's SDK facade (layerfs-store-service
 //! `methods/`) in the caller's process, the only route for Store calls
-//! (#352 F-020). The six doctors (`home`, `machine`, `store`, `project`,
-//! `sandbox`, `backup doctor`) are table calls of their families that never
-//! open the home; they share one answer (`dispatch/answer/doctor.rs`), which
-//! is no family.
+//! (#352 F-020). The seven doctors (`home`, `machine`, `store`, `sandbox`,
+//! `workspace`, `project`, `backup doctor`) and the three trees (`machine`,
+//! `sandbox`, `store tree`) are table calls of their families that never
+//! open the home; the doctors share one answer (`dispatch/answer/doctor.rs`),
+//! which is no family.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -20,7 +21,7 @@ mod families;
 pub mod worker;
 
 use dispatch as machinery;
-// the six doctors' shared answer (`dispatch/answer/doctor.rs`), which each
+// the doctors' shared answer (`dispatch/answer/doctor.rs`), which each
 // family's doctor entry names
 use dispatch::answer::doctor;
 use layerfs_home::reply::outcome::Outcome;
@@ -54,6 +55,18 @@ pub fn running(
 ) -> Result<Option<layerfs_machine::route::Endpoint>, layerfs_protocol::sdk::SdkRefusal> {
     layerfs_machine::with_users::running(home, name, &layerfs_sandbox::users::MACHINE)
 }
+/// A doctor's statuses and `--fail-on` (layerfs-project#227 §3.2), and the
+/// node kinds whose lists nest its answer, for the front ends.
+pub use layerfs_inspect::doctor::answer::FailOn;
+pub use layerfs_inspect::doctor::verdict::Status;
+pub use layerfs_inspect::node::kind::Kind as NodeKind;
+
+/// A remedy step's shell words, derived from the call table as `layerfs
+/// help` prints the call; None when the shell cannot say it.
+pub fn argv(step: &layerfs_inspect::doctor::remedy::Step) -> Option<Vec<String>> {
+    dispatch::answer::argv::argv(families(), step)
+}
+
 /// The process-wide cancel request a front end sets on a signal (#804 §6).
 pub use layerfs_home::cancel;
 pub use layerfs_store::admin::with_users::close_idle;

@@ -2,7 +2,7 @@
 //! or a readable form (`--text`, the default on a terminal); a refusal on
 //! stderr in the same form, exit 125.
 use crate::run::REFUSED;
-use layerfs_api::{json, Form, Part};
+use layerfs_api::{json, Form, NodeKind, Part, Status};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -61,155 +61,209 @@ pub(crate) fn write_result(value: &SdkValue, text: bool, form: Option<&Form>) ->
     write_stdout(&printed)
 }
 
-/// A doctor's report in the readable form: a count line, then each finding as
-/// `<severity> <thing> <name> <check>: <message>` with its fix on the next
-/// line, then each check that could not be made and why; in `--detail` mode,
-/// also `observed_at`, `evidence` on findings, and the check `tree`.
-pub fn doctor(report: &SdkValue) -> ExitCode {
-    print(&doctor_text(report))
+/// A doctor's answer in the readable form (`--text`, layerfs-project#227
+/// §3.2), from its long form: one line per node that is not `ok` (its id,
+/// status, check and message, then its fix), in the answer's order, then
+/// the counts. A node that is `not_checked` says what blocked it or why.
+pub fn doctor(answer: &SdkValue) -> ExitCode {
+    print(&doctor_text(answer))
 }
 
-/// Formats a doctor's report in the readable form.
-pub fn doctor_text(report: &SdkValue) -> String {
-    let empty = Vec::new();
-    let rows = |key: &str| match report.get(key) {
-        Some(SdkValue::List(rows)) => rows,
-        _ => &empty,
-    };
-    let (found, open) = (rows("findings"), rows("not_checked"));
-    let text = |value: &SdkValue, key: &str| value.get_text(key).unwrap_or("").to_owned();
-    // a finding or entry names its thing by its own word, its first key
-    let named = |value: &SdkValue| match value {
-        SdkValue::Map(fields) => fields.first().map_or(String::new(), |(word, name)| {
-            format!("{word} {}", name_of(name))
-        }),
-        _ => String::new(),
-    };
-    let count = |severity: &str| {
-        (found.iter())
-            .filter(|f| text(f, "severity") == severity)
-            .count()
-    };
-    let summary = match (found.len(), open.len()) {
-        (0, 0) => "ok: every check was made and nothing was found".to_owned(),
-        _ => format!(
-            "{} error(s), {} warning(s), {} notice(s), {} not checked",
-            count("error"),
-            count("warning"),
-            count("notice"),
-            open.len()
-        ),
-    };
-    let mut printed = format!("{}\n", crate::style::bold(&summary));
-    let width = if open.is_empty() { 8 } else { 11 };
-    let pad = " ".repeat(width + 1);
-    // worst first (the frozen `doctor.worst_first`), report order within one severity
-    let mut ordered: Vec<&SdkValue> = found.iter().collect();
-    ordered.sort_by_key(|f| match text(f, "severity").as_str() {
-        "error" => 0,
-        "warning" => 1,
-        _ => 2,
-    });
-    for finding in ordered {
-        printed.push_str(&format!(
-            "{:<width$} {} {}: {}\n",
-            text(finding, "severity"),
-            named(finding),
-            text(finding, "check"),
-            text(finding, "message"),
-        ));
-        if let Some(from) = finding.get_text("from") {
-            printed.push_str(&format!("{pad}from: {from}\n"));
-        }
-        if let Some(fix) = finding.get_text("fix") {
-            printed.push_str(&format!("{pad}fix: {fix}\n"));
-        }
-        match finding.get("evidence") {
-            Some(SdkValue::Map(fields)) if !fields.is_empty() => {
-                let items: Vec<String> = fields
-                    .iter()
-                    .map(|(k, v)| format!("{k}={}", format_field(k, v)))
-                    .collect();
-                printed.push_str(&format!("{pad}evidence: {}\n", items.join(", ")));
+/// Formats a doctor's long answer in the readable form (`--text`): one
+/// line per node that is not `ok`, worst first, with its id, status, check,
+/// message and fix; then the count of nodes per status.
+pub fn doctor_text(answer: &SdkValue) -> String {
+    let mut nodes = Vec::new();
+    doctor_nodes(answer, &mut nodes);
+    let mut counts: Vec<(Status, usize)> = Status::WORST_FIRST.iter().map(|s| (*s, 0)).collect();
+    let mut rows: Vec<[String; 3]> = Vec::new();
+    for node in &nodes {
+        for list in unlisted_kinds(node) {
+            let status = Status::NotChecked;
+            if let Some((_, count)) = counts.iter_mut().find(|(held, _)| *held == status) {
+                *count += 1;
             }
-            Some(ev) if !matches!(ev, SdkValue::Null) => {
-                printed.push_str(&format!("{pad}evidence: {}\n", inline("evidence", ev)));
-            }
-            _ => {}
+            rows.push([
+                node_id(node),
+                status.word().to_owned(),
+                format!("{list} were not listed"),
+            ]);
         }
-    }
-    for entry in open {
-        let why = match (entry.get("blocked_by"), entry.get_text("reason")) {
-            (Some(by @ SdkValue::Map(_)), _) => {
-                format!("blocked by {} ({})", named(by), text(by, "reason"))
+        let status = node_status(node).unwrap_or(Status::Ok);
+        if let Some((_, count)) = counts.iter_mut().find(|(held, _)| *held == status) {
+            *count += 1;
+        }
+        if status == Status::Ok {
+            continue;
+        }
+        let said = match status {
+            Status::NotChecked => unchecked(node),
+            _ => {
+                let check = node.get_text("check").unwrap_or("");
+                let message = node.get_text("message").unwrap_or("");
+                match fix_of(node) {
+                    Some(fix) => format!("{check}: {message}  fix: {fix}"),
+                    None => format!("{check}: {message}"),
+                }
             }
-            (_, Some(reason)) => reason.to_owned(),
-            _ => String::new(),
         };
-        let check = entry
-            .get_text("check")
-            .map_or(String::new(), |check| format!(" {check}"));
+        rows.push([node_id(node), status.word().to_owned(), said]);
+    }
+    // worst first (`doctor.worst_first`), the walk's order within a status
+    let rank =
+        |row: &[String; 3]| (Status::WORST_FIRST.iter()).position(|status| status.word() == row[1]);
+    rows.sort_by_key(rank);
+    let mut printed = String::new();
+    if rows.is_empty() {
+        printed.push_str("ok: every node is ok\n");
+    }
+    let width = |at: usize| rows.iter().map(|row| row[at].chars().count()).max();
+    let (id_width, status_width) = (width(0).unwrap_or(0), width(1).unwrap_or(0));
+    for [id, status, said] in &rows {
         printed.push_str(&format!(
-            "{:<width$} {}{check}: {why}\n",
-            "not checked",
-            named(entry)
+            "{id:<id_width$}  {status:<status_width$}  {said}\n"
         ));
     }
-    if let Some(observed_at) = report.get_text("observed_at") {
-        printed.push_str(&format!("observed at: {observed_at}\n"));
-    }
-    if let Some(tree) = report.get("tree") {
-        doctor_tree_node(tree, 0, &mut printed);
-    }
+    let counted: Vec<String> = (counts.iter())
+        .filter(|(_, count)| *count > 0)
+        .map(|(status, count)| format!("{count} {}", status.word()))
+        .collect();
+    printed.push_str(&crate::style::bold(&format!(
+        "counts: {}",
+        counted.join(", ")
+    )));
+    printed.push('\n');
     printed
 }
 
-fn doctor_tree_node(node: &SdkValue, depth: usize, out: &mut String) {
+/// Every node of a doctor's answer, the root first, then each list of
+/// nodes under it (keyed by its kind's list word) in order.
+fn doctor_nodes<'a>(node: &'a SdkValue, out: &mut Vec<&'a SdkValue>) {
     let SdkValue::Map(fields) = node else { return };
-    let pad = "  ".repeat(depth);
-    let thing = fields
-        .first()
-        .map_or(String::new(), |(k, v)| format!("{k} {}", name_of(v)));
-    let status = node.get_text("status").unwrap_or("ok");
-    let coverage = node.get_text("coverage").unwrap_or("none");
-    out.push_str(&format!("{pad}{thing} [{status}, {coverage}]\n"));
-    if let Some(SdkValue::List(checks)) = node.get("checks") {
-        for c in checks {
-            let id = c.get_text("check").unwrap_or("");
-            let outcome = c.get_text("outcome").unwrap_or("");
-            match c.get_text("from") {
-                Some(from) => out.push_str(&format!("{pad}  {id} ({from}): {outcome}\n")),
-                None => out.push_str(&format!("{pad}  {id}: {outcome}\n")),
-            }
-        }
-    }
-    for child_key in [
-        "machines",
-        "stores",
-        "projects",
-        "sandboxes",
-        "workspaces",
-        "buckets",
-    ] {
-        if let Some(SdkValue::List(children)) = node.get(child_key) {
+    out.push(node);
+    for (key, value) in fields {
+        let listed = NodeKind::ALL.iter().any(|kind| kind.list() == key);
+        if let (true, SdkValue::List(children)) = (listed, value) {
             for child in children {
-                doctor_tree_node(child, depth + 1, out);
+                doctor_nodes(child, out);
             }
         }
     }
 }
 
-/// Whether a doctor's report is a failure under `--fail-on error`: a
-/// finding whose severity is `error`. A warning, a notice and a check that
-/// could not be made (a timeout, a stopped provider) are not: the gate
-/// fails on what was found wrong, never on what was not looked at.
-pub fn doctor_failed(report: &SdkValue) -> bool {
-    match report.get("findings") {
-        Some(SdkValue::List(rows)) => rows
-            .iter()
-            .any(|finding| finding.get_text("severity") == Some("error")),
-        _ => false,
+fn unlisted_kinds(node: &SdkValue) -> impl Iterator<Item = &'static str> + '_ {
+    NodeKind::ALL
+        .into_iter()
+        .map(NodeKind::list)
+        .filter(|list| node.get(&format!("{list}_not_listed")) == Some(&SdkValue::Bool(true)))
+}
+
+/// A node's own status, when it says one.
+fn node_status(node: &SdkValue) -> Option<Status> {
+    node.get_text("status").and_then(Status::named)
+}
+
+/// A node's id: its `id`, else `<kind>:<name>` from the kind word that
+/// names it (the home is `home`).
+fn node_id(node: &SdkValue) -> String {
+    if let Some(id) = node.get_text("id") {
+        return id.to_owned();
     }
+    let named = NodeKind::ALL.iter().find_map(|kind| {
+        let name = node.get(kind.word())?;
+        Some(match kind {
+            NodeKind::Home => "home".to_owned(),
+            kind => format!("{}:{}", kind.word(), name_of(name)),
+        })
+    });
+    named.unwrap_or_default()
+}
+
+/// What a `not_checked` node says: what blocked it, or why it has no
+/// verdict.
+fn unchecked(node: &SdkValue) -> String {
+    let check = node
+        .get_text("check")
+        .map_or(String::new(), |check| format!("{check}: "));
+    match (node.get("blocked_by"), node.get_text("reason")) {
+        (Some(by @ SdkValue::Map(fields)), _) => {
+            let named = (fields.iter())
+                .find(|(key, _)| key != "status")
+                .map_or(String::new(), |(kind, name)| {
+                    format!("{kind}:{}", name_of(name))
+                });
+            match by.get_text("status") {
+                Some(status) => format!("{check}blocked by {named} ({status})"),
+                None => format!("{check}blocked by {named}"),
+            }
+        }
+        (_, Some(reason)) => format!("{check}{reason}"),
+        _ => check.trim_end_matches(": ").to_owned(),
+    }
+}
+
+/// A node's fix as one shell line: its `fix`, else its remedy's steps'
+/// words, each step quoted for the shell and joined by `&&`.
+fn fix_of(node: &SdkValue) -> Option<String> {
+    if let Some(fix) = node.get_text("fix") {
+        return Some(fix.to_owned());
+    }
+    let Some(SdkValue::List(steps)) = node.get("remedy").and_then(|remedy| remedy.get("steps"))
+    else {
+        return None;
+    };
+    let lines: Option<Vec<String>> = (steps.iter())
+        .map(|step| match step.get("argv") {
+            Some(SdkValue::List(words)) => {
+                let words: Option<Vec<String>> = words
+                    .iter()
+                    .map(|word| match word {
+                        SdkValue::Text(word) => Some(quoted(word)),
+                        _ => None,
+                    })
+                    .collect();
+                words.map(|words| words.join(" "))
+            }
+            _ => None,
+        })
+        .collect();
+    lines
+        .filter(|lines| !lines.is_empty())
+        .map(|lines| lines.join(" && "))
+}
+
+/// One shell word, single-quoted when it holds anything but plain
+/// characters.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c);
+    match !word.is_empty() && word.chars().all(plain) {
+        true => word.to_owned(),
+        false => format!("'{}'", word.replace('\'', "'\\''")),
+    }
+}
+
+/// The worst status a doctor's answer holds, in either form: each node's
+/// own status and rollup (a short form holds only the nodes that are not
+/// `ok`); `ok` when it says none. `--fail-on` compares it.
+pub fn doctor_status(answer: &SdkValue) -> Status {
+    let mut nodes = Vec::new();
+    doctor_nodes(answer, &mut nodes);
+    let mut worst = Status::Ok;
+    for node in nodes {
+        if unlisted_kinds(node).next().is_some() {
+            worst = worst.worse(Status::NotChecked);
+        }
+        let rollup = node
+            .get("rollup")
+            .and_then(|rollup| rollup.get_text("status"));
+        for status in node_status(node)
+            .into_iter()
+            .chain(rollup.and_then(Status::named))
+        {
+            worst = worst.worse(status);
+        }
+    }
+    worst
 }
 
 fn name_of(value: &SdkValue) -> String {

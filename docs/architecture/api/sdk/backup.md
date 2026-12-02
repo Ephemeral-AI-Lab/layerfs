@@ -277,44 +277,32 @@ next restore
 
 ### backup.doctor
 
-Check a bucket; --full also tests a write.
+```text
+layerfs backup doctor <bucket>
+layerfs.backup.doctor("bucket")
+```
+
+Check that the bucket answers one signed read with the saved credentials.
+
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
+
+Source: [`backup.doctor`](../../../../api/crates/layerfs-api/src/families/backup/doctor.rs).
+
+### backup.test_write
 
 ```text
-CLI     layerfs backup doctor <bucket> [--full]
-Node    await layerfs.backup.doctor(bucket, { full })
+layerfs backup test-write <bucket>
+layerfs.backup.test_write("bucket")
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `bucket` | name | a connected bucket's name |
-| `full` option | bool | also write one small object, read it back and delete it |
+This call changes the bucket. With object versioning enabled, it writes a
+small object, reads it back, then deletes its exact version. The answer
+contains `ok`, the attempted `steps` with their outcomes and evidence, and
+`retained` with the key and version when cleanup could not be confirmed.
 
-| Answer | Keys |
-| --- | --- |
-| short | each when set: `ok`, `findings`, `not_checked` |
-| long | `ok, findings, not_checked, status, counts, observed_at, tree` |
-| `findings[]` short | `<thing>`, `check`, `severity`, `message`; when set: `fix`, `from` |
-| `findings[]` long | `<thing>, check, severity, message, fix, from, evidence` |
-| `not_checked[]` short | `<thing>`; when set: `check`, `blocked_by`, `reason` |
-| `not_checked[]` long | `<thing>, check, blocked_by, reason` |
-| call | writes one call-log line; MCP `admin` |
-
-One bucket's checks, in order: `bucket.configuration` (its record),
-`bucket.credentials` (its key can be read from the home),
-`bucket.transport` (its address answers), `bucket.list` (one listing page
-under its prefix). `--full` also writes one small object, reads it back and
-deletes it: `bucket.write_capability`, `bucket.put`, `bucket.get`,
-`bucket.delete`, and `bucket.reconcile` after a put whose reply was lost;
-the node's coverage is then `full`. Without `--full` those checks are left
-out of the report. A backup that is behind is not a bucket check: `store
-doctor` reports it (`store.backups`). It sends no progress, changes nothing
-but the `--full` test object, and exits 0 once its report is made. It
-replaces the shell's `layerfs doctor backup`, removed with no alias.
-
-```console
-$ layerfs backup doctor nope
-{"error":"NotFound","message":"no bucket named nope"}
-```
+Source: [`backup.test_write`](../../../../api/crates/layerfs-api/src/families/backup/test_write.rs).
 
 ## Family errors
 

@@ -139,6 +139,7 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
                 phase: DaemonPhase::ControlReady,
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
+                store_session: layerfs_protocol::daemon::StoreSession::Unknown,
             }),
             Request::Status(_) => Reply::Status(Box::new(status())),
             Request::Unmount(control) if control.discard => {

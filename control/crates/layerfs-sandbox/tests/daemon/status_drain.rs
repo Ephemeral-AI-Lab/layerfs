@@ -147,6 +147,7 @@ fn serve(stream: TcpStream, drain: Drain, seen: &Sent) {
                 phase: DaemonPhase::ControlReady,
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
+                store_session: layerfs_protocol::daemon::StoreSession::Unknown,
             }),
             Request::Drain(token) => {
                 seen.lock().unwrap().push("Drain");

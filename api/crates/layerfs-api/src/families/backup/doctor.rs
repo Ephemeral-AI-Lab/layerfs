@@ -1,12 +1,14 @@
-//! `backup.doctor`: one bucket's checks (its record, key, address and one
-//! listing page); `--full` also writes one small object, reads it back and
-//! deletes it.
-use crate::dispatch::table::Kind::{Bool, Name};
-use crate::dispatch::table::{a, call, opt, Call};
+//! `backup.doctor`: one bucket answers a signed request with its saved
+//! credentials (layerfs-project#227 §2.3). It writes nothing: the write
+//! test that `--full` made is `backup test-write` (§5), and `--full` is
+//! refused as an unknown option, with no alias.
+use crate::dispatch::table::Kind::Name;
+use crate::dispatch::table::{a, call, Call};
 use crate::dispatch::Context;
-use crate::doctor::{self, FORM};
+use crate::doctor::{self, BUCKET};
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_inspect::{Kind, Options};
+use layerfs_inspect::doctor::probe::Options;
+use layerfs_inspect::node::kind::{Id, Kind};
 use layerfs_protocol::sdk::SdkValue;
 
 /// Its table entry.
@@ -14,18 +16,15 @@ pub(crate) const CALL: Call = call(
     "backup",
     "doctor",
     &[a("bucket", Name)],
-    &[opt("full", Bool)],
-    "check a bucket; --full also tests a write",
+    &[],
+    "check a bucket: it answers a signed request with its saved key",
     run,
 )
 .unopened()
-.form(&FORM);
+.form(&BUCKET);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let bucket = args.get_text("bucket").unwrap_or("");
-    let options = Options {
-        full: args.get("full") == Some(&SdkValue::Bool(true)),
-        ..Options::default()
-    };
-    doctor::run(context, Kind::Bucket, bucket, options)
+    let id = Id::new(Kind::Bucket, bucket);
+    doctor::run(context, id, Options::default())
 }

@@ -32,7 +32,9 @@ pub(crate) fn put_status(out: &mut Writer, status: &DaemonStatus) -> Result<(), 
     out.put(&status.instance)?;
     out.byte(status.phase as u8)?;
     out.blob(status.overlay_sqlite.as_deref().unwrap_or("").as_bytes())?;
-    out.blob(status.store_sqlite.as_deref().unwrap_or("").as_bytes())
+    out.blob(status.store_sqlite.as_deref().unwrap_or("").as_bytes())?;
+    // D11's trailing byte: an older decoder ends before it (see `status`).
+    out.byte(status.store_session as u8)
 }
 pub(crate) fn status(input: &mut Reader<'_>) -> Result<DaemonStatus, ControlError> {
     let instance = input.array()?;
@@ -45,11 +47,26 @@ pub(crate) fn status(input: &mut Reader<'_>) -> Result<DaemonStatus, ControlErro
     };
     let overlay = input.text(64)?;
     let store = input.text(64)?;
+    // An older daemon's answer ends here: its Store session is not said.
+    let store_session = if input.at_end() {
+        StoreSession::Unknown
+    } else {
+        match input.byte()? {
+            0 => StoreSession::Unknown,
+            1 => StoreSession::NotOpen,
+            2 => StoreSession::Open,
+            3 => StoreSession::Quarantined,
+            4 => StoreSession::Uncertain,
+            5 => StoreSession::Stale,
+            _ => return Err(ControlError("daemon store session")),
+        }
+    };
     let value = DaemonStatus {
         instance,
         phase,
         overlay_sqlite: (!overlay.is_empty()).then_some(overlay),
         store_sqlite: (!store.is_empty()).then_some(store),
+        store_session,
     };
     check(&value)?;
     Ok(value)
@@ -114,4 +131,28 @@ pub struct DaemonStatus {
     pub overlay_sqlite: Option<String>,
     /// Actual validated global Store version when established.
     pub store_sqlite: Option<String>,
+    /// Whether the daemon can read its Store (layerfs-project#227 D11);
+    /// `Unknown` from a daemon that does not send it.
+    pub store_session: StoreSession,
+}
+/// The daemon's Store session as its Hello answers it (layerfs-project#227
+/// D11): the `daemon.store_session` check is an error for `Quarantined`,
+/// `Uncertain` and `Stale`. Additive: an older daemon's answer, which ends
+/// before this field, reads as `Unknown`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum StoreSession {
+    /// The daemon did not say (an older build).
+    Unknown = 0,
+    /// No Store session yet: installation is pending or running.
+    NotOpen = 1,
+    /// The session is open and usable.
+    Open = 2,
+    /// The session was quarantined after an outcome it could not settle
+    /// (Ephemeral-AI-Lab/layerfs#747).
+    Quarantined = 3,
+    /// A Store write's outcome is unknown and custody is retained.
+    Uncertain = 4,
+    /// The Store's history no longer matches the session (`StaleStore`).
+    Stale = 5,
 }
