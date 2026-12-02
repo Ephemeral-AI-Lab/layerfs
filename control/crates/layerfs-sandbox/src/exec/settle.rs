@@ -106,12 +106,17 @@ pub fn cancel(
     grace: Duration,
     remote: &mut Remote<'_>,
 ) -> Result<Outcome> {
-    let record = {
+    let (record, unmarked) = {
         let _sandbox = lock_in(dir, sandbox)?;
         let Some(mut record) = exec::read(file)? else {
             super::pending::mark(file)?;
             return Ok(Outcome::Ended);
         };
+        if record.detached {
+            let claimed = claim(file, &record)?;
+            drop(_sandbox);
+            return detached_cancel(dir, sandbox, file, (&record, &claimed), grace, remote);
+        }
         match (record.owned(), &record.route) {
             (true, _) => {}
             (false, Route::Local) => return stale(dir, file, &record),
@@ -121,14 +126,20 @@ pub fn cancel(
                 return stale_remote(dir, sandbox, file, (&record, &claimed), remote);
             }
         }
-        record.cancel = Some(now_ms());
-        write_entity(file, &record.encode())?;
-        record
+        let unmarked = record.cancel.is_none();
+        if unmarked {
+            record.cancel = Some(now_ms());
+            write_entity(file, &record.encode())?;
+        }
+        (record, unmarked)
     };
     match (&record.route, &record.stop) {
-        // not started yet: its owner ends it when the worker says it did
-        (Route::Machine(_), None) => Ok(Outcome::Cancelled("SIGKILL")),
-        (Route::Machine(_), Some(_)) => Ok(remote(&record, grace)),
+        // Not started yet (unmarked): its owner ends it when the worker says
+        // it did; an already-marked record without a stop handle (including a
+        // claimed detached or stale record) queries the worker rather than
+        // reporting an unconfirmed SIGKILL.
+        (Route::Machine(_), None) if unmarked => Ok(Outcome::Cancelled("SIGKILL")),
+        (Route::Machine(_), _) => Ok(remote(&record, grace)),
         (Route::Local, Some(handle)) => stop(handle, grace),
         (Route::Local, None) => Ok(Outcome::Cancelled("SIGKILL")),
     }
@@ -154,15 +165,16 @@ pub fn stale(dir: &Path, file: &Path, found: &ExecRecord) -> Result<Outcome> {
     Ok(outcome)
 }
 
-/// Takes stale record `found` at `file` (route a machine) over for this
-/// process, under the Sandbox lock the caller holds: it names this process
-/// its owner and is marked cancelled, so no other caller ends it or starts
-/// a command of its id while its worker is asked, without the lock held
-/// across that exchange. The record as written.
+/// Takes stale or detached record `found` at `file` over for this process,
+/// under the Sandbox lock the caller holds: it names this process its owner,
+/// marks it cancelled and clears `detached`, so no other caller ends it,
+/// settles it as ended or starts a command of its id while its stop or worker
+/// cancel runs without the lock held. The record as written.
 pub fn claim(file: &Path, found: &ExecRecord) -> Result<ExecRecord> {
     let mut claimed = found.clone();
     claimed.owner = ExecRecord::new_owner();
     claimed.cancel = Some(now_ms());
+    claimed.detached = false;
     write_entity(file, &claimed.encode())?;
     Ok(claimed)
 }
@@ -191,6 +203,41 @@ pub fn stale_remote(
         }
     }
     logged(dir, found, outcome, kept);
+    Ok(outcome)
+}
+
+/// Ends a detached command record (whose root process already exited and
+/// `workspace.exec` already answered, leaving background descendants behind)
+/// with the requested `grace`, then removes the record once confirmed ended.
+fn detached_cancel(
+    dir: &Path,
+    sandbox: &str,
+    file: &Path,
+    (found, claimed): (&ExecRecord, &ExecRecord),
+    grace: Duration,
+    remote: &mut Remote<'_>,
+) -> Result<Outcome> {
+    let outcome = match (&found.route, &found.stop) {
+        (Route::Local, Some(handle)) => match stop(handle, grace) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _sandbox = lock_in(dir, sandbox)?;
+                if exec::read(file)?.as_ref() == Some(claimed) {
+                    let _ = write_entity(file, &found.encode());
+                }
+                return Err(error);
+            }
+        },
+        (Route::Local, None) => Outcome::Ended,
+        (Route::Machine(_), _) => remote(claimed, grace),
+    };
+    let _sandbox = lock_in(dir, sandbox)?;
+    if exec::read(file)?.as_ref() == Some(claimed) {
+        match outcome == Outcome::Unknown {
+            true => write_entity(file, &found.encode())?,
+            false => exec::remove(file)?,
+        }
+    }
     Ok(outcome)
 }
 
@@ -230,12 +277,36 @@ pub fn settle(
 ) -> Result<()> {
     let (mut live, mut claimed) = (Vec::new(), Vec::new());
     for (file, found) in exec::listed(dir, workspace)? {
+        if found.detached {
+            if !found.active() {
+                let _sandbox = lock_in(dir, sandbox)?;
+                if exec::read(&file)?.as_ref() == Some(&found) {
+                    if let Some(handle) = &found.stop {
+                        crate::runtime::stop::release(handle);
+                    }
+                    exec::remove(&file)?;
+                }
+                continue;
+            }
+            live.push((file, found));
+            continue;
+        }
         if found.owned() {
             live.push((file, found));
             continue;
         }
         let _sandbox = lock_in(dir, sandbox)?;
         match exec::read(&file)? {
+            Some(now) if now.detached => {
+                if now.active() {
+                    live.push((file, now));
+                } else {
+                    if let Some(handle) = &now.stop {
+                        crate::runtime::stop::release(handle);
+                    }
+                    exec::remove(&file)?;
+                }
+            }
             Some(now) if !now.owned() && now.route == Route::Local => {
                 stale(dir, &file, &now)?;
             }

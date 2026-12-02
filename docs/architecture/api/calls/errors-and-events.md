@@ -240,7 +240,8 @@ again.
 
 ## workspace.exec output
 
-Output is answered after the command ends; it is never live.
+Output is answered after the root command ends (with open descendant streams
+drained for at most 200 ms); it is never live.
 
 ```text
  command --> stdout, stderr  (output.rs, each kept in memory up to 1 MiB)
@@ -267,7 +268,7 @@ Output is answered after the command ends; it is never live.
 | A spilled stream is also sent to the caller whole, as `{ stream, bytes }` events of at most 1 MiB, stdout then stderr, before the call answers | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `drain` |
 | A non-empty inline stream is sent as one event after the answer is built; an empty one sends none. There is no chronological interleaving | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
 | Without a function or `--stream`, events are dropped; a spilled stream's file stays until the unmount | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
-| No total is capped (a spilled stream is bounded by free space); the Sandbox backend reads the command's output only as fast as this side takes it; there is no timeout | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs) |
+| No total is capped (a spilled stream is bounded by free space); the Sandbox backend reads the command's output only as fast as this side takes it; there is no timeout while the root runs. After the root exits, stdout and stderr are drained for at most 200 ms (`POST_EXIT_DRAIN`): if a descendant still holds either stream open at that limit, the pipes are closed, `output_held: true` is answered, and later output is not returned | [`streams.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/streams.rs), [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs) |
 | An event's `bytes` is text when valid UTF-8, else `{ base64 }` (Node `Buffer`); pages cut at byte counts, so one stream may mix both | [`value.rs`](../../../../control/crates/layerfs-home/src/json/value.rs) |
 | A spill or drain failure makes the call `Failed` after the command ran, with no exit code in the error | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
 

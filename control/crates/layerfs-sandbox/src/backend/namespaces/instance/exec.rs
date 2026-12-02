@@ -6,8 +6,8 @@
 //! (`linux::environment`), which the helper composes from the file the
 //! Sandbox's create wrote; a Sandbox an earlier build made has no such
 //! file, and its command starts from the search path and the request's
-//! alone. Its standard input is the request's bytes, given whole once it
-//! runs, or `/dev/null` with none.
+//! alone. Its standard input is the request's bytes, fed non-blockingly while
+//! the root runs and closed on root exit, or `/dev/null` with none.
 use super::{cgroup, handle::Sandbox};
 use crate::runtime::stop::{self, ExecSlot, Stop};
 use crate::runtime::trace;
@@ -45,9 +45,11 @@ impl Sandbox {
 
     /// Runs `request` once while this Sandbox's init stage runs, as its
     /// uid:gid, in its directory inside the Sandbox, its stdout and stderr
-    /// streamed to the sinks as they arrive, then waits for its exit. A sink
-    /// failure closes the command's pipes, still waits for its exit, and
-    /// returns the sink's error. With a `slot`, the command runs in a group
+    /// streamed to the sinks while the root runs and for at most
+    /// [`crate::spawn::POST_EXIT_DRAIN`] after the root exits (closing open
+    /// pipes with `output_held: true` at the limit). A sink failure closes
+    /// the command's pipes, still waits for the root exit, and returns the
+    /// sink's error. With a `slot`, the command runs in a group
     /// of its own (`ws-<workspace>/exec-<exec>`, its stop handle), which the
     /// helper never joins: a cancel ends only the command, and the helper
     /// reports how it ended. The slot is told the stop handle only once the
@@ -216,38 +218,27 @@ impl Sandbox {
         let (refused, input) = match (ready, group) {
             (Some(mut ready), Some((path, slot))) => {
                 let (refused, started) = told(&mut ready, path, slot);
-                (refused, started.then_some(Input::Socket(ready)))
+                (refused, started.then_some(streams::Input::Socket(ready)))
             }
-            _ => (None, child.stdin.take().map(Input::Pipe)),
+            _ => (None, child.stdin.take().map(streams::Input::Pipe)),
         };
         let out = child.stdout.take();
         let err = child.stderr.take();
-        let copied = std::thread::scope(|scope| {
-            scope.spawn(move || match input {
-                Some(Input::Socket(socket)) => {
-                    if let Some(bytes) = request.stdin.as_deref() {
-                        let _ = (&socket).write_all(bytes);
-                    }
-                    let _ = socket.shutdown(std::net::Shutdown::Write);
-                }
-                Some(Input::Pipe(pipe)) => streams::feed(Some(pipe), request.stdin.as_deref()),
-                None => {}
-            });
-            let errors = scope.spawn(move || streams::copy(err, stderr));
-            let outs = streams::copy(out, stdout);
-            let errs = errors
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("stderr copy panicked")));
-            Ok::<_, io::Error>((outs?, errs?))
-        });
-        // the pipes are closed here either way; the exit is still waited for
-        let status = child.wait();
+        let driven = streams::drive(
+            child,
+            input,
+            request.stdin.as_deref(),
+            out,
+            stdout,
+            err,
+            stderr,
+        );
         trace::mark("exec.helper_wait");
         if let (Some(file), Some(spawned)) = (&traced, spawned) {
             trace::helper(file, spawned);
         }
-        let (out_bytes, err_bytes) = copied.map_err(|error| self.io(error))?;
-        let status = status.map_err(|error| self.io(error))?;
+        let driven = driven.map_err(|error| self.io(error))?;
+        let status = driven.status;
         if let Some(error) = refused {
             let mut failure = self.io(error);
             failure.attempted = true;
@@ -265,17 +256,11 @@ impl Sandbox {
         Ok(ExecExit {
             code,
             pid: Some(pid),
-            stdout_bytes: out_bytes,
-            stderr_bytes: err_bytes,
+            stdout_bytes: driven.stdout_bytes,
+            stderr_bytes: driven.stderr_bytes,
+            output_held: driven.output_held,
         })
     }
-}
-
-/// Where a command's standard input is written: the helper's socket (a
-/// command in its own group), or the helper's stdin pipe.
-enum Input {
-    Socket(UnixStream),
-    Pipe(std::process::ChildStdin),
 }
 
 /// Waits for the helper to say the command is in its group `path` (one

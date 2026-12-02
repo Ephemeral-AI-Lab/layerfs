@@ -104,7 +104,7 @@ function descriptionOf(spec) {
     notes.push("The destination is a path on the machine running this MCP server, not on the caller; a folder scope refuses this call.");
   }
   if (spec.family === "workspace" && spec.call === "exec") {
-    notes.push("Each stream's text is in the result up to its last 1 MiB; a longer stream answers its last 1 MiB, and stdout_file or stderr_file names the file on the machine that holds the whole stream; stdout_bytes and stderr_bytes give its full size.");
+    notes.push("Each stream's text is in the result up to its last 1 MiB; a longer stream answers its last 1 MiB, and stdout_file or stderr_file names the file on the machine that holds the whole stream; stdout_bytes and stderr_bytes give its full size. If a background descendant still holds stdout or stderr 200 ms after the root command exits, the pipes close and output_held is true (redirect background output to a file, e.g. > app.log 2>&1 &, so later writes do not hit SIGPIPE/EPIPE).");
   }
   return [spec.help, ...notes].join(" ");
 }

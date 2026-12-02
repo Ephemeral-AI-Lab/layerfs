@@ -15,7 +15,7 @@ use layerfs_sandbox::exec::output::{Place, Spool};
 use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState};
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
 use layerfs_sandbox::route::machine::Host;
-use layerfs_sandbox::{ExecSlot, Stop};
+use layerfs_sandbox::{ExecExit, ExecSlot, Stop};
 
 /// One exec as a host operation carries it.
 #[derive(Clone, Debug, Default)]
@@ -54,7 +54,7 @@ fn run(
     (directory, place): (&str, Option<&Place>),
     (arguments, env, stdin): (Vec<String>, &[String], Option<&[u8]>),
     slot: ExecSlot<'_>,
-) -> Result<(i32, Spool, Spool), SdkRefusal> {
+) -> Result<(ExecExit, Spool, Spool), SdkRefusal> {
     let runtime = state.runtime()?;
     let stepped = layerfs_home::log::trace::stepping();
     if stepped {
@@ -128,7 +128,8 @@ pub fn checked_env(env: &[String]) -> Result<(), SdkRefusal> {
 /// `path` (a `directory` a caller checked, and the `command`).
 ///
 /// Its result is `exit_code`, `cancelled` (a cancel ended it: exit code
-/// 128 + the signal), the streams (`crate::output::fields`: each inline,
+/// 128 + the signal), `output_held` (a descendant still held stdout or stderr
+/// past the post-exit drain limit), the streams (`crate::output::fields`: each inline,
 /// or null with its tail and file once past 1 MiB, both sizes), then
 /// `exec`, `stop` (`cgroup` or `group`, how a cancel ends it) and
 /// `duration_ms`. A `directory` from a caller that keeps the Workspace's
@@ -184,10 +185,10 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
             )?)
         }
     };
-    let mut form = None;
+    let mut handle: Option<Stop> = None;
     let started = host.started.clone();
     let mut spawned = |stop: &Stop| {
-        form = Some(stop.form());
+        handle = Some(stop.clone());
         // a caller that keeps the record records the handle now
         if let Some(started) = &started {
             let stop = layerfs_sandbox::record::exec::stop_value(stop);
@@ -213,19 +214,32 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         (arguments, exec.env, exec.stdin),
         slot,
     );
+    let output_held = ran.as_ref().is_ok_and(|(exit, _, _)| exit.output_held);
+    let live_descendants = handle
+        .as_ref()
+        .is_some_and(|stop| layerfs_sandbox::cancel::running(stop).unwrap_or(true));
+    let detached = output_held || live_descendants;
     let cancelled = match running {
-        Some(running) => running.end()?,
+        Some(running) => running.finish(detached)?,
         None => false,
     };
     layerfs_home::log::trace::step("exec_record_end");
-    let (code, stdout, stderr) = ran?;
+    let (exit, stdout, stderr) = ran?;
+    let code = exit.code;
     let mut result = vec![
         ("exit_code", SdkValue::Int(i64::from(code))),
         ("cancelled", SdkValue::Bool(cancelled && code > 128)),
+        ("output_held", SdkValue::Bool(exit.output_held)),
     ];
+    if detached {
+        result.push(("detached", SdkValue::Bool(true)));
+    }
     result.extend(layerfs_sandbox::exec::output::fields(stdout, stderr)?);
     result.push(("exec", SdkValue::text(id.as_str())));
-    result.push(("stop", SdkValue::opt_text(form.map(str::to_owned))));
+    result.push((
+        "stop",
+        SdkValue::opt_text(handle.as_ref().map(|stop| stop.form().to_owned())),
+    ));
     let took = i64::try_from(begun.elapsed().as_millis()).unwrap_or(i64::MAX);
     result.push(("duration_ms", SdkValue::Int(took)));
     Ok(SdkValue::Map(

@@ -34,10 +34,12 @@ impl Sandbox {
 
     /// Runs `request` once while this Sandbox's daemon runs: as its uid/gid
     /// with no supplementary groups, in its directory, its stdout and stderr
-    /// streamed to the sinks as they arrive, then waits for its exit. A sink
-    /// failure closes the command's pipes, still waits for its exit, and
-    /// returns the sink's error. Its standard input is the request's bytes,
-    /// written whole and then closed, or `/dev/null` with none. The exit
+    /// streamed to the sinks while the root runs and for at most
+    /// [`crate::spawn::POST_EXIT_DRAIN`] after the root exits (closing open
+    /// pipes with `output_held: true` at the limit). A sink failure closes the
+    /// command's pipes, still waits for the root exit, and returns the sink's
+    /// error. Its standard input is the request's bytes, fed while the root
+    /// runs and closed on root exit, or `/dev/null` with none. The exit
     /// code is 128 + the signal for a command a signal ended, as the Engine
     /// reports it; the process id is diagnostic only. A `slot` is told the
     /// command's stop handle, its process group and leader, before its
@@ -115,22 +117,20 @@ impl Sandbox {
         };
         let out = child.stdout.take();
         let err = child.stderr.take();
-        let input = child.stdin.take();
-        let copied = std::thread::scope(|scope| {
-            scope.spawn(move || streams::feed(input, request.stdin.as_deref()));
-            let errors = scope.spawn(move || streams::copy(err, stderr));
-            let outs = streams::copy(out, stdout);
-            let errs = errors
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("stderr copy panicked")));
-            Ok::<_, io::Error>((outs?, errs?))
-        });
-        // the pipes are closed here either way; the exit is still waited for
-        let status = child.wait();
+        let input = child.stdin.take().map(streams::Input::Pipe);
+        let driven = streams::drive(
+            child,
+            input,
+            request.stdin.as_deref(),
+            out,
+            stdout,
+            err,
+            stderr,
+        );
         // a name left behind is harmless: its group is checked again when ended
         let _ = groups::forget_if_empty(self.directory(), leader);
-        let (out_bytes, err_bytes) = copied.map_err(|error| self.io(error))?;
-        let status = status.map_err(|error| self.io(error))?;
+        let driven = driven.map_err(|error| self.io(error))?;
+        let status = driven.status;
         let code = status
             .code()
             .or_else(|| status.signal().map(|signal| 128 + signal))
@@ -138,8 +138,9 @@ impl Sandbox {
         Ok(ExecExit {
             code,
             pid: Some(pid),
-            stdout_bytes: out_bytes,
-            stderr_bytes: err_bytes,
+            stdout_bytes: driven.stdout_bytes,
+            stderr_bytes: driven.stderr_bytes,
+            output_held: driven.output_held,
         })
     }
 }

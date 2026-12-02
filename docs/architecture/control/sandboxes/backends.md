@@ -230,11 +230,22 @@ that already exited; a running one is left for `stop`.
 | Namespaces | the helper's code, which is the command's or 128 + its signal; 125 is the helper's own failure; a helper ended by a signal (its setup failed, or the Sandbox ended) is a failure, never an exit code | the helper's | [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/exec.rs), [`helper main.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/main.rs) |
 
 Both: stdout and stderr are copied to the sinks as they arrive in 8 KiB
-windows (stderr on a scoped thread); counts are what each sink accepted. A
-sink failure closes the pipes, still waits for the exit, and returns the
-sink's error. End of stream is never the exit. Stdin is refused
-(`Unsupported`); there is no timeout. The exit is the root process's; it does
-not prove descendants ended.
+windows via a shared non-blocking `poll` loop (`spawn/streams.rs`); counts are
+what each sink accepted. A sink failure closes the pipes, still waits for the
+root exit, and returns the sink's error. End of stream is never the exit: once
+the command's root process exits, stdout and stderr are drained for at most
+200 ms (`POST_EXIT_DRAIN`), after which the pipes are closed and
+`ExecExit.output_held` is `true` if a descendant still held either stream open
+(later output is not returned). Stdin is fed non-blockingly on both backends
+(or `/dev/null` when absent) and stops as soon as the root exits, so stdin over
+64 KiB never blocks the answer on a descendant that inherited it. There is no timeout while the root runs. The exit is the root process's;
+descendants are not signalled when the command answers and keep running in the
+Sandbox until they exit or are ended by `workspace.cancel`,
+`workspace.unmount --force` or `sandbox.remove` (on `process`, a descendant that
+calls `setsid` leaves the command's process group and escapes `workspace.cancel`
+and Sandbox stop; because stdout and stderr pipes close at `POST_EXIT_DRAIN`, a
+background child that keeps writing without redirecting output receives
+`SIGPIPE`/`EPIPE`).
 
 ## `spawn/`: one daemon process on this kernel
 

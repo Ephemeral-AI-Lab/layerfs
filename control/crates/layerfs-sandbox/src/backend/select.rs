@@ -15,7 +15,7 @@ use crate::route::machine::Deploy;
 use crate::Image;
 #[cfg(target_os = "linux")]
 use crate::SandboxRecord;
-use crate::{CommandIdentity, ExecSlot, Sandbox};
+use crate::{CommandIdentity, ExecExit, ExecSlot, Sandbox};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
 #[cfg(target_os = "linux")]
@@ -270,7 +270,7 @@ pub fn run(
     (arguments, environment, stdin): (Vec<String>, Vec<String>, Option<Vec<u8>>),
     (directory, place): (&str, Option<&Place>),
     slot: ExecSlot<'_>,
-) -> Result<(i32, Spool, Spool), SdkRefusal> {
+) -> Result<(ExecExit, Spool, Spool), SdkRefusal> {
     let (mut stdout, mut stderr) = (Spool::at(place, "stdout"), Spool::at(place, "stderr"));
     let request = crate::ExecRequest {
         identity,
@@ -282,7 +282,7 @@ pub fn run(
     let exit = runtime
         .run_in(&request, slot, &mut stdout, &mut stderr)
         .map_err(|failure| no_helper(sandbox, failure))?;
-    Ok((exit.code, stdout, stderr))
+    Ok((exit, stdout, stderr))
 }
 
 /// A command's failure `failure` in Sandbox `sandbox`; one refused because

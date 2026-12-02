@@ -5,17 +5,18 @@
 //! directly, a worker's root on every other machine).
 //!
 //! `{ v, id, workspace, path, name, owner, route, stop, started, tag?,
-//! program?, cancel? }`: its owner process (pid, kernel start time, boot, as
-//! an `op` names its owner), its route (`local`, or `machine:<name>` when
-//! the command runs in that machine's worker), its stop handle
+//! program?, cancel?, detached? }`: its owner process (pid, kernel start time,
+//! boot, as an `op` names its owner), its route (`local`, or `machine:<name>`
+//! when the command runs in that machine's worker), its stop handle
 //! (`{ cgroup: { path } }` or `{ group: { pgid, leader } }`, null until
 //! known), the log tag of the call that started it and the program its
 //! command starts with ([`program`]; each written only when there is one,
 //! so never in a record from before layerfs-project#178). A cancel marks
 //! it (`cancel`, when) before it signals. It is created new under the
 //! Sandbox lock when the command starts (a duplicate id is refused without
-//! a scan) and removed when the command ends ([`Running`]). A record whose
-//! owner is gone is stale: [`running`] leaves it out.
+//! a scan) and removed when the command ends, or kept with `detached: true`
+//! while background descendants remain ([`Running`]). A non-detached record
+//! whose owner is gone is stale: [`running`] leaves it out.
 use crate::exec::id::ExecId;
 use crate::record::lock_in;
 use crate::Stop;
@@ -64,6 +65,9 @@ pub struct ExecRecord {
     pub tag: Option<String>,
     /// The program its command starts with ([`program`]).
     pub program: Option<String>,
+    /// True once the root process exited and `workspace.exec` answered while
+    /// background descendants still ran in its stop handle.
+    pub detached: bool,
 }
 
 /// The longest [`program`] a record keeps, in characters.
@@ -131,6 +135,7 @@ impl ExecRecord {
             cancel: None,
             tag: None,
             program: None,
+            detached: false,
         }
     }
 
@@ -168,6 +173,22 @@ impl ExecRecord {
         layerfs_home::record::process::recorded_alive(&self.owner)
     }
 
+    /// Whether this record names a command that is still active: either a
+    /// foreground exec whose owner still runs, or a `detached` exec whose
+    /// local stop handle still has running descendants (or whose route is a
+    /// machine worker, until cancel, forced unmount or Sandbox removal settles
+    /// it there).
+    pub fn active(&self) -> bool {
+        if !self.detached {
+            return self.owned();
+        }
+        match (&self.route, &self.stop) {
+            (Route::Local, Some(handle)) => crate::runtime::stop::running(handle).unwrap_or(true),
+            (Route::Local, None) => false,
+            (Route::Machine(_), _) => true,
+        }
+    }
+
     /// The record as written.
     pub fn encode(&self) -> SdkValue {
         let text = |text: &str| SdkValue::text(text);
@@ -193,6 +214,9 @@ impl ExecRecord {
         fields.extend(self.tag.as_deref().map(|tag| ("tag", text(tag))));
         fields.extend(self.program.as_deref().map(|p| ("program", text(p))));
         fields.extend(self.cancel.map(|at| ("cancel", SdkValue::Int(at))));
+        if self.detached {
+            fields.push(("detached", SdkValue::Bool(true)));
+        }
         SdkValue::Map(fields.into_iter().map(|(n, v)| (n.to_owned(), v)).collect())
     }
 
@@ -215,6 +239,7 @@ impl ExecRecord {
             cancel: value.get_int("cancel"),
             tag: text("tag"),
             program: text("program"),
+            detached: value.get_bool("detached"),
         })
     }
 }
@@ -296,16 +321,16 @@ pub fn listed(dir: &Path, workspace: Option<&str>) -> Result<Vec<(PathBuf, ExecR
 }
 
 /// The commands still running in Sandbox folder `dir`, oldest first: every
-/// record whose owner process is the one it names and still runs
-/// ([`ExecRecord::owned`]), the rule `sandbox.remove` and
-/// `workspace.unmount` refuse `Busy` by ([`super::cancel::settle`]). A
-/// stale record (its owner gone) is left out and left alone: this is a
-/// read, and the next cancel, unmount or close ends it. `None` when the
-/// records cannot be read.
+/// record active by [`ExecRecord::active`] (its owner process runs, or a
+/// `detached` record with live descendants or a `machine` route), the rule
+/// `sandbox.remove` and `workspace.unmount` refuse `Busy` by
+/// ([`super::cancel::settle`]). An ended stale/detached record is left out and
+/// left alone: this is a read, and the next cancel, settle, unmount or close
+/// ends/reaps it. `None` when the records cannot be read.
 pub fn running(dir: &Path) -> Option<Vec<ExecRecord>> {
     let mut live: Vec<ExecRecord> = (listed(dir, None).ok()?.into_iter())
         .map(|(_, record)| record)
-        .filter(ExecRecord::owned)
+        .filter(ExecRecord::active)
         .collect();
     live.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
     Some(live)
@@ -342,9 +367,9 @@ pub fn remove(path: &Path) -> Result<()> {
 
 /// The record of one command this process runs, held while it runs: made
 /// new under Sandbox `sandbox`'s lock in its folder `dir` ([`Running::start`]),
-/// told the command's stop handle at spawn ([`Running::spawned`]) and
-/// removed when it ends ([`Running::end`]), or when it is dropped on a
-/// failure.
+/// told the command's stop handle at spawn ([`Running::spawned`]), and
+/// completed by [`Running::finish`] (kept marked `detached` when lingering
+/// descendants may remain, otherwise removed) or removed on drop on failure.
 pub struct Running {
     dir: PathBuf,
     sandbox: String,
@@ -379,24 +404,34 @@ impl Running {
         };
         let mut lock = lock_in(dir, sandbox)?;
         if let Some(found) = read(&path)? {
-            match (found.owned(), &found.route) {
-                (true, _) => return Err(exists("already runs a command with")),
-                (false, Route::Local) => {
-                    super::super::exec::settle::stale(dir, &path, &found)?;
+            if found.detached {
+                if found.active() {
+                    return Err(exists("already runs a command with"));
                 }
-                (false, Route::Machine(_)) => {
-                    let claimed = super::super::exec::settle::claim(&path, &found)?;
-                    drop(lock);
-                    let pair = (&found, &claimed);
-                    let ended = super::super::exec::settle::stale_remote(
-                        dir, sandbox, &path, pair, remote,
-                    )?;
-                    if ended == super::super::exec::settle::Outcome::Unknown {
-                        return Err(exists("has a stale command, not confirmed ended, with"));
+                if let Some(handle) = &found.stop {
+                    crate::runtime::stop::release(handle);
+                }
+                remove(&path)?;
+            } else {
+                match (found.owned(), &found.route) {
+                    (true, _) => return Err(exists("already runs a command with")),
+                    (false, Route::Local) => {
+                        super::super::exec::settle::stale(dir, &path, &found)?;
                     }
-                    lock = lock_in(dir, sandbox)?;
-                    if read(&path)?.is_some() {
-                        return Err(exists("already runs a command with"));
+                    (false, Route::Machine(_)) => {
+                        let claimed = super::super::exec::settle::claim(&path, &found)?;
+                        drop(lock);
+                        let pair = (&found, &claimed);
+                        let ended = super::super::exec::settle::stale_remote(
+                            dir, sandbox, &path, pair, remote,
+                        )?;
+                        if ended == super::super::exec::settle::Outcome::Unknown {
+                            return Err(exists("has a stale command, not confirmed ended, with"));
+                        }
+                        lock = lock_in(dir, sandbox)?;
+                        if read(&path)?.is_some() {
+                            return Err(exists("already runs a command with"));
+                        }
                     }
                 }
             }
@@ -439,11 +474,32 @@ impl Running {
 
     /// Removes the record once the command ended: whether a cancel marked
     /// it.
-    pub fn end(mut self) -> Result<bool> {
+    pub fn end(self) -> Result<bool> {
+        self.finish(false)
+    }
+
+    /// Completes the record once the root command ended. When `keep_detached`
+    /// is true and either a stop handle is known or the route is a machine
+    /// worker (whose cancel derives its stop handle from the workspace and exec
+    /// ids, even if the reply was lost before `exec_started` or raced an early
+    /// cancel), keeps the record marked `detached` (even if a cancel previously
+    /// marked it, so an unconfirmed or raced cancel never drops custody of live
+    /// descendants) so a later `workspace.cancel`, `workspace.unmount`, or
+    /// `sandbox.remove` can still end lingering descendants; otherwise removes
+    /// it. Returns whether a cancel marked it.
+    pub fn finish(mut self, keep_detached: bool) -> Result<bool> {
         self.ended = true;
         let _sandbox = lock_in(&self.dir, &self.sandbox)?;
-        let cancelled = read(&self.path)?.is_some_and(|record| record.cancel.is_some());
-        remove(&self.path)?;
+        let Some(mut record) = read(&self.path)? else {
+            return Ok(false);
+        };
+        let cancelled = record.cancel.is_some();
+        if keep_detached && (record.stop.is_some() || matches!(record.route, Route::Machine(_))) {
+            record.detached = true;
+            write_entity(&self.path, &record.encode())?;
+        } else {
+            remove(&self.path)?;
+        }
         Ok(cancelled)
     }
 }

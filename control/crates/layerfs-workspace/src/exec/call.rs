@@ -64,7 +64,7 @@ pub struct CancelRequest {
 /// `workspace.exec`: a command in the Workspace, always through the
 /// Sandbox's runtime in its machine; its output comes as events too. The
 /// answer is `{ exit_code, stdout, stderr, stdout_file, stderr_file,
-/// cancelled, exec, stop, stdout_bytes, stderr_bytes, duration_ms }`: a
+/// cancelled, output_held, exec, stop, stdout_bytes, stderr_bytes, duration_ms }`: a
 /// stream past 1 MiB is its last 1 MiB, with the file that holds all of it.
 /// A lost reply is the refusal `Unknown` with `exec` and a `fix` naming
 /// `workspace cancel --exec`; nothing is run again.
@@ -142,8 +142,12 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         }
         None => on_machine(&at.home, events, &at.record, asked, dispatch),
     };
+    let keep = match &out {
+        Ok(value) => value.get_bool("output_held") || value.get_bool("detached"),
+        Err(refusal) => refusal.code == "Unknown",
+    };
     let cancelled = match running {
-        Some((running, _)) => running.end()?,
+        Some((running, _)) => running.finish(keep)?,
         None => false,
     };
     let out = out.map_err(|refusal| lost(refusal, &request.ws, &id))?;
@@ -199,6 +203,7 @@ fn answer(out: &SdkValue, cancelled: bool) -> SdkValue {
         ("stdout_file", take("stdoutFile")),
         ("stderr_file", take("stderrFile")),
         ("cancelled", SdkValue::Bool(cancelled)),
+        ("output_held", SdkValue::Bool(out.get_bool("output_held"))),
         ("exec", take("exec")),
         ("stop", take("stop")),
         ("stdout_bytes", take("stdoutBytes")),
