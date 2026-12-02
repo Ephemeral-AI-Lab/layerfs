@@ -26,10 +26,11 @@ host's loopback).
 
 - syncing `main` from GitHub (`git pull --ff-only` on a host mount of a sync
   Branch, then `branch publish`);
-- publishing a Branch to `main` (merge onto the latest `main`, build and
-  test, then `branch publish --expected`; publish refuses to skip what
-  `main` gained);
-- making a pull request with git on a host mount.
+- publishing a task to `main`, where parallel tasks integrate (merge onto
+  the latest `main` as `<task>-pub`, build and test, one git commit, then
+  `branch publish --expected`; publish refuses to skip what `main` gained);
+- GitHub following `main`: a pull request for review, then a fast-forward
+  push of the same commit.
 
 A Docker bind of a host mount keeps it busy after the container exits;
 never bind one into `docker run -v`.

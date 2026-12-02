@@ -146,11 +146,13 @@ from the start:
    dsh-layerfs tests the change touches, and commit both Branches when
    useful. The two Branch heads together record which LayerFS build the UI
    was tested with.
-6. **Deliver in order.** The LayerFS pull request first (with its Linux mount
-   proof when it touches mount code), then the dsh-layerfs one, which tracks
-   LayerFS `main` and records the commit it was tested with. Sync both
-   projects' `main` from GitHub afterwards
-   ([sync-and-publish.md](sync-and-publish.md#sync-from-github)).
+6. **Deliver in order.** Publish the LayerFS task to `<store>/layerfs`
+   `main` first (with its Linux mount proof when it touches mount code),
+   then the dsh-layerfs one, which records the LayerFS commit it was tested
+   with. Each publish merges onto the latest `main`, adds one git commit and
+   publishes with `--expected`; GitHub then follows each project by
+   fast-forward, LayerFS first
+   ([sync-and-publish.md](sync-and-publish.md#publish-a-branch-to-main)).
 
 ## Pitfalls
 

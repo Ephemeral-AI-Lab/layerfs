@@ -96,8 +96,13 @@ it.
    Run one heavy build at a time per small VM, and only for compiles; run a
    build that waits for its turn in the background. Size the VM to the
    number of agents that build at once.
-10. **git only on a host mount**, and `git --no-optional-locks` for reads:
-    plain `git status` rewrites `.git/index`, which changes the tree.
+10. **git only on a host mount, and git commits only at delivery.** A task
+    Branch never gets a git commit: delivery merges it onto the latest
+    `main` as `<task>-pub`, makes one git commit there, publishes with
+    `--expected`, and GitHub follows by fast-forward
+    ([sync-and-publish.md](references/postgresql/sync-and-publish.md)). Use
+    `git --no-optional-locks` for reads: plain `git status` rewrites
+    `.git/index`, which changes the tree.
 11. **Tests that need root, FUSE or namespaces** cannot run as a Sandbox
     command (non-root, no capabilities): use a privileged container on an
     exported tree.

@@ -7,11 +7,12 @@
 
 A project's `main` moves only by `branch publish`. Two things move it:
 
-- a **sync**, which brings `main` up to GitHub's `main`;
-- a **publish**, which delivers a task Branch.
+- a **publish**, which delivers a task Branch;
+- a **sync**, which brings in what GitHub's `main` gained from elsewhere.
 
-Each one does its work on a Branch of its own, so `main` never holds a
-half-done state.
+LayerFS `main` is where parallel tasks integrate, and GitHub's `main`
+follows it by fast-forward (owner, 2026-12-03). Each publish or sync does its
+work on a Branch of its own, so `main` never holds a half-done state.
 
 ## Sync from GitHub
 
@@ -29,10 +30,12 @@ layerfs workspace unmount host:sync-<stamp>
 layerfs branch remove <store>/<repo> sync-<stamp>
 ```
 
-- **`--ff-only`, not a plain `git pull`.** If `main` ever holds a commit
-  GitHub lacks, a plain pull makes a merge commit and `main` drifts from
-  GitHub without saying so. `--ff-only` refuses instead. When it refuses,
-  publish that work to GitHub first (a pull request), then sync.
+- **`--ff-only`, not a plain `git pull`.** A plain pull can make a merge
+  commit on its own. With `--ff-only`, a LayerFS `main` that is only ahead of
+  GitHub (published tasks not yet pushed) pulls nothing, and one that is only
+  behind fast-forwards. When both sides gained commits it refuses: treat
+  that as a task (merge `origin/main` with git on a host mount of a fork,
+  build, test, then publish as below).
 - **Run git on a host mount**, where git and its credentials live. Use
   `git --no-optional-locks` for reads; a plain `git status` rewrites
   `.git/index`.
@@ -50,14 +53,10 @@ runs in a Docker Sandbox instead of on a host mount.
 
 ## Publish a Branch to `main`
 
-This applies to a project whose `main` LayerFS owns. When `main` follows
-GitHub, deliver through a pull request instead and sync afterwards (see
-[Publishing to GitHub](#publishing-to-github)).
-
 `branch publish` refuses to skip anything `main` gained since the Branch
-forked. Checked on 2026-12-03 in a throwaway project: Branch `b2`, forked
-before `b1` was published, was refused in both cases below, and `main`
-kept `b1`'s files.
+forked, so two tasks racing for `main` cannot overwrite each other. Checked
+on 2026-12-03 in a throwaway project: Branch `b2`, forked before `b1` was
+published, was refused in both cases below, and `main` kept `b1`'s files.
 
 | Call | Answer |
 | --- | --- |
@@ -65,40 +64,62 @@ kept `b1`'s files.
 | `branch publish <p> b2 --expected <main's current head>` | the same `Conflict`: `--expected` adds a check and never bypasses this one |
 | `branch publish <p> b2 --force` | overwrites what `main` gained: never use it to deliver work |
 
-So, to deliver, put the Branch on top of the latest `main`, check the
-result, then publish it.
+So each task delivers by putting its work on the latest `main`, checking
+the result, giving it one git commit, and publishing it:
 
 ```text
 layerfs project get <store>/<repo>                                   # main's head: <main>
 layerfs branch merge <store>/<repo> main <task> --into <task>-pub -m '<task> on main <main>'
-# build and test <task>-pub (a Workspace per call, as for any Branch)
+# cargo clean -p <crates main changed>, then build and test <task>-pub
+layerfs workspace mount <store>/<repo> <task>-pub --host --path <empty folder> --name <task>-pub
+git -C <folder> add -A && git -C <folder> commit -F <message with the LOC block>
+layerfs workspace commit host:<task>-pub -m '<task>: git commit'
+layerfs workspace unmount host:<task>-pub
 layerfs branch publish <store>/<repo> <task>-pub --expected <main>
 layerfs branch remove <store>/<repo> <task>-pub
 ```
 
-- **`--into` writes the merge to a new Branch** and leaves `<task>` as it
-  is, which suits a task Branch other agents still work on.
-- **When one agent owns the Branch**, merging `main` into the Branch itself
-  works the same way: `branch merge <store>/<repo> <task> main`, then
-  `branch publish <store>/<repo> <task> --expected <main>`.
-- **Build and test the merge result before publishing.** It is a tree
-  nobody has built yet. Run `cargo clean -p` on the crates the merge
-  touched, because merged files keep old Commit times.
-- **`--expected <main>`** makes the publish refuse with `Conflict` if
-  another publish landed after you read `main`'s head. Merge again and
-  repeat.
+- **Git commits happen only here, on `<task>-pub`, never during the task.**
+  Until then a task Branch's `.git` is the `.git` it forked with, so the
+  LayerFS merge is clean (only `main`'s side changed `.git`; the project has
+  no `/.lww`, and `.git`'s own files such as `index` and refs would conflict
+  if both sides changed them). The git commit then sits on `main`'s git
+  head, so `main`'s git history stays linear: one commit per published task.
+- **Build and test the merge result before the git commit.** It is a tree
+  nobody has built yet. Run `cargo clean -p` on the crates `main` changed,
+  because merged files keep old Commit times.
+- **If the publish answers `Conflict`**, another task published after you
+  read `main`'s head: remove `<task>-pub` and start again from the merge.
+- **`--into` leaves `<task>` as it is**, so other agents can keep working on
+  it; the task Branch never carries the git commit.
 - A merge `Conflict` lists the conflicting paths and changes nothing.
   Resolve them on the task Branch with `file` calls, then merge again.
 
-## Publishing to GitHub
+## GitHub follows by fast-forward
 
-A LayerFS publish does not reach GitHub. For a pull request:
+A LayerFS publish does not reach GitHub. Each published task's git commit
+goes to GitHub as a pull request for review, then lands by a fast-forward
+push of that same commit (owner, 2026-12-03):
 
-1. Mount the task Branch on the host.
-2. Commit and push with git there, as usual.
-3. Open the pull request.
+```text
+layerfs branch fork <store>/<repo> push-<stamp> main
+layerfs workspace mount <store>/<repo> push-<stamp> --host --path <empty folder> --name push-<stamp>
+git -C <folder> push origin <commit>:refs/heads/<task>      # the review branch; open the PR from it
+# after review:
+git -C <folder> push origin <commit>:main                   # fast-forward; GitHub marks the PR merged
+layerfs workspace unmount host:push-<stamp> --discard
+layerfs branch remove <store>/<repo> push-<stamp>
+```
 
-Once the pull request is merged on GitHub, sync `main` as above. Never
-publish a task Branch to the lab's `main` before its pull request is merged.
-`main` follows GitHub's `main`, and a publish made first would make the next
-`--ff-only` pull refuse.
+- **Fast-forward only, never GitHub's squash or rebase merge.** Those make
+  new commits, the two histories diverge, and the next sync refuses. A push
+  that is not a fast-forward is refused by git; fetch, sync and look before
+  doing anything else.
+- **Land in publish order.** While an earlier task's commit is not on
+  GitHub, a later task's pull request shows both commits (a stacked pull
+  request); pushing the later commit lands both.
+- **Pushing changes no tracked file**, but `git push` writes
+  `.git/refs/remotes/…` and logs in the Workspace: unmount with `--discard`.
+  The next sync brings those refs in from GitHub.
+- Each git commit carries the repository's commit rules (the production LOC
+  block, the review record when one is required) as for any commit.
