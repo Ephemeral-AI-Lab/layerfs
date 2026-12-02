@@ -70,6 +70,7 @@ impl NamespaceProvider {
             image,
             archive,
             closed_ports,
+            image_environment,
         } = request.options.clone()
         else {
             return Err(fail(RuntimeError::Unsupported(
@@ -86,6 +87,7 @@ impl NamespaceProvider {
             archive,
             runtime: runtime(&request.daemon_executable),
             closed_ports,
+            image_environment,
         };
         create::create(&self.local, &helper, &request, &options).map_err(|failure| {
             let CreateFailure {

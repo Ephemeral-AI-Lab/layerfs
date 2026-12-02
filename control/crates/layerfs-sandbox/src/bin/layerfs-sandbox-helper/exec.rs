@@ -42,6 +42,17 @@
 //! `PATH` inside the Sandbox, so an image's own `bash` wins, and an image with
 //! none (alpine, distroless) runs the runtime's static `bash` instead of
 //! failing.
+//!
+//! With `--image-env <file>` (a Sandbox whose create recorded its image's
+//! environment, `config/image.env`) the command's environment is composed
+//! (`linux::environment::compose`): the container search path, then the
+//! image's variables, then this process's own (LayerFS's `HOME` and the
+//! caller's), the runtime's `bin` ending its `PATH` as above. The file is
+//! read before any namespace is entered, and its variables are set on the
+//! command only: this process, root on the machine, never runs with them.
+//! Without it the command inherits this process's environment, as a
+//! Sandbox an earlier build made expects.
+use layerfs_sandbox::backend::namespaces::linux::environment;
 use layerfs_sandbox::namespaces::OneThread;
 use nix::{
     sched::{setns, CloneFlags},
@@ -71,6 +82,7 @@ struct Run {
     command_cgroup: Option<PathBuf>,
     trace: Option<PathBuf>,
     runtime: Option<PathBuf>,
+    image_environment: Option<PathBuf>,
     stdin: bool,
     uid: u32,
     gid: u32,
@@ -86,6 +98,10 @@ pub(super) fn run(arguments: &[OsString]) -> Result<i32, String> {
     // opened before the Sandbox's mount namespace hides these host paths
     let mut stamps = Stamps::open(run.trace.as_deref());
     stamps.mark("helper.start");
+    // also a host path: a file this stage cannot read ends it with a signal,
+    // and the command never runs
+    let image = (run.image_environment.as_deref())
+        .map(|path| image_environment(path).unwrap_or_else(|error| fail(&error)));
     let process = OneThread::open().map_err(|error| format!("this helper's threads: {error}"))?;
     let sandbox = group(&run.cgroup)?;
     let command_group = match &run.command_cgroup {
@@ -118,11 +134,35 @@ pub(super) fn run(arguments: &[OsString]) -> Result<i32, String> {
             false => Stdio::null(),
         })
         .process_group(0);
+    // the image's variables, then this process's own, on the command alone;
+    // this process's are the backend's `String`s, so none is left out
+    let composed = image.map(|image| {
+        let own: Vec<String> = (std::env::vars_os())
+            .filter_map(|(name, value)| {
+                Some(format!(
+                    "{}={}",
+                    name.into_string().ok()?,
+                    value.into_string().ok()?
+                ))
+            })
+            .collect();
+        environment::compose(CONTAINER_PATH, &image, &own)
+    });
+    if let Some(entries) = &composed {
+        command
+            .env_clear()
+            .envs(entries.iter().map(|(name, value)| (name, value)));
+    }
     if let Some(runtime) = &run.runtime {
         // set on the command, so its lookup of a bare program name (`bash`)
         // searches this PATH, in the Sandbox's root
-        let path = (std::env::var_os("PATH").filter(|path| !path.is_empty()))
-            .unwrap_or_else(|| CONTAINER_PATH.into());
+        let path = match &composed {
+            Some(entries) => (entries.iter())
+                .find(|(name, _)| name == "PATH")
+                .map(|(_, path)| OsString::from(path)),
+            None => std::env::var_os("PATH"),
+        };
+        let path = (path.filter(|path| !path.is_empty())).unwrap_or_else(|| CONTAINER_PATH.into());
         let path =
             layerfs_sandbox::backend::namespaces::linux::runtime::search_path(&path, runtime);
         command.env("PATH", path);
@@ -298,6 +338,21 @@ impl Namespaces {
 /// A container's search path, for a command started with none.
 const CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// The entries of the image environment file at `path`, opened through no
+/// link and read up to its limit.
+fn image_environment(path: &Path) -> Result<Vec<String>, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(environment::MAX as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    environment::decode(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// Group `cgroup`'s directory, opened to create a process inside it.
 fn group(cgroup: &Path) -> Result<File, String> {
     fs::OpenOptions::new()
@@ -325,6 +380,7 @@ fn parse(arguments: &[OsString]) -> Result<Run, String> {
     let (mut init, mut uid, mut gid) = (0, 0, 0);
     let (mut cgroup, mut directory) = (PathBuf::new(), PathBuf::new());
     let (mut command_cgroup, mut trace, mut runtime) = (None, None, None);
+    let mut image_environment = None;
     let mut stdin = false;
     let mut command = Vec::new();
     let mut index = 0;
@@ -345,6 +401,7 @@ fn parse(arguments: &[OsString]) -> Result<Run, String> {
             Some("--command-cgroup") => command_cgroup = Some(PathBuf::from(value)),
             Some("--trace") => trace = Some(PathBuf::from(value)),
             Some("--runtime") => runtime = Some(PathBuf::from(value)),
+            Some("--image-env") => image_environment = Some(PathBuf::from(value)),
             Some("--cwd") => directory = PathBuf::from(value),
             Some("--stdin") if value == "inherit" => stdin = true,
             _ => {
@@ -364,6 +421,7 @@ fn parse(arguments: &[OsString]) -> Result<Run, String> {
         || runtime
             .as_deref()
             .is_some_and(|runtime| !runtime.is_absolute())
+        || (image_environment.as_deref()).is_some_and(|path: &Path| !path.is_absolute())
         || command.is_empty()
     {
         return Err("missing or invalid exec argument".to_owned());
@@ -374,6 +432,7 @@ fn parse(arguments: &[OsString]) -> Result<Run, String> {
         command_cgroup,
         trace,
         runtime,
+        image_environment,
         stdin,
         uid,
         gid,

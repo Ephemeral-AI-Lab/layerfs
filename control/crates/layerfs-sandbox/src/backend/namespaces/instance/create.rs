@@ -11,7 +11,7 @@
 //! made so the caller can end and delete it once.
 use super::{
     super::{
-        linux::host_checks,
+        linux::{environment, host_checks},
         rootfs::{self, ImageRoot},
     },
     cgroup,
@@ -54,6 +54,9 @@ pub(crate) struct Options {
     /// worker on `0.0.0.0`), closed to the Sandbox's commands by the
     /// firewall table; none for a loopback worker or `process`.
     pub(crate) closed_ports: Vec<u16>,
+    /// The image's configured `Env`, written once to the Sandbox's
+    /// `config/image.env`, which its commands start from.
+    pub(crate) image_environment: Vec<String>,
 }
 
 /// What a start checked of the machine's network, before any effect.
@@ -270,6 +273,7 @@ fn start_request(
         return Err(RuntimeError::Protocol("namespaces startup wait"));
     }
     check_environment(&options.environment)?;
+    environment::encode(&options.image_environment)?;
     for bind in &options.binds {
         check_bind(&paths, bind)?;
     }
@@ -356,7 +360,8 @@ fn check_bind(paths: &Paths, bind: &Bind) -> Result<(), RuntimeError> {
 }
 
 /// The Sandbox's own directories and files, its copied daemon, helper and
-/// runtime layer, its init spec and the empty log; returns the log file. Its overlay's writable layer
+/// runtime layer, its init spec, its image's environment and the empty log;
+/// returns the log file. Its overlay's writable layer
 /// and work directory are made here, empty: the init stage mounts them with
 /// the image underneath.
 fn prepare(
@@ -447,6 +452,10 @@ fn prepare(
         resolver,
     };
     private(&paths.spec)?.write_all(&spec.encode()?)?;
+    // what the image says its commands start with, kept for every later
+    // command and reopen (root's, so a command never reads it)
+    private(&paths.image_environment)?
+        .write_all(&environment::encode(&options.image_environment)?)?;
     Ok(private(&paths.local.log)?)
 }
 

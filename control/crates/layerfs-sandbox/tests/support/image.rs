@@ -142,16 +142,34 @@ pub fn archive(directory: &Path, name: &str, digest: &str, layers: Vec<Vec<u8>>)
         directory,
         name,
         &format!("blobs/sha256/{}", hex(digest)),
+        CONFIG,
         layers,
     )
 }
 
-/// The same image as older writers name it: the config blob is `<hex>.json`.
-pub fn legacy_archive(directory: &Path, name: &str, digest: &str, layers: Vec<Vec<u8>>) -> PathBuf {
-    write(directory, name, &format!("{}.json", hex(digest)), layers)
+/// [`archive`] with `config` as its config blob's bytes (an image's
+/// `config.Env`, say), still named by `digest`.
+pub fn configured_archive(
+    directory: &Path,
+    name: &str,
+    digest: &str,
+    config: &[u8],
+    layers: Vec<Vec<u8>>,
+) -> PathBuf {
+    let blob = format!("blobs/sha256/{}", hex(digest));
+    write(directory, name, &blob, config, layers)
 }
 
-fn write(directory: &Path, name: &str, config: &str, layers: Vec<Vec<u8>>) -> PathBuf {
+/// The config blob of a fixture's image unless a test gives its own.
+const CONFIG: &[u8] = br#"{"architecture":"amd64","os":"linux"}"#;
+
+/// The same image as older writers name it: the config blob is `<hex>.json`.
+pub fn legacy_archive(directory: &Path, name: &str, digest: &str, layers: Vec<Vec<u8>>) -> PathBuf {
+    let blob = format!("{}.json", hex(digest));
+    write(directory, name, &blob, CONFIG, layers)
+}
+
+fn write(directory: &Path, name: &str, config: &str, blob: &[u8], layers: Vec<Vec<u8>>) -> PathBuf {
     let mut manifest =
         format!("[{{\"Config\":\"{config}\",\"RepoTags\":[\"layerfs-test:latest\"],\"Layers\":[");
     for index in 0..layers.len() {
@@ -163,7 +181,7 @@ fn write(directory: &Path, name: &str, config: &str, layers: Vec<Vec<u8>>) -> Pa
     manifest.push_str("]}]");
     let mut tar = Tar::new()
         .file("manifest.json", 0o644, manifest.as_bytes())
-        .file(config, 0o644, br#"{"architecture":"amd64","os":"linux"}"#);
+        .file(config, 0o644, blob);
     for (index, layer) in layers.iter().enumerate() {
         tar = tar.file(&format!("{index}/layer.tar"), 0o644, layer);
     }

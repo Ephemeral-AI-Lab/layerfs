@@ -1,9 +1,13 @@
 //! One ordinary command in a namespace Sandbox: the helper enters the
 //! Sandbox's mount, PID and IPC namespaces, becomes uid:gid with no
 //! capabilities and no-new-privs, and runs the command there. The streams are
-//! the helper's own pipes; nothing of this process's environment but the
-//! search path reaches it. Its standard input is the request's bytes, given
-//! whole once it runs, or `/dev/null` with none.
+//! the helper's own pipes; nothing of this process's environment reaches it.
+//! Its environment is its image's, then the search path and the request's
+//! (`linux::environment`), which the helper composes from the file the
+//! Sandbox's create wrote; a Sandbox an earlier build made has no such
+//! file, and its command starts from the search path and the request's
+//! alone. Its standard input is the request's bytes, given whole once it
+//! runs, or `/dev/null` with none.
 use super::{cgroup, handle::Sandbox};
 use crate::runtime::stop::{self, ExecSlot, Stop};
 use crate::runtime::trace;
@@ -157,6 +161,19 @@ impl Sandbox {
                 .arg("--runtime")
                 .arg(crate::backend::namespaces::linux::runtime::GUEST);
         }
+        // the image's environment, which the helper reads and sets on the
+        // command alone, so none of it reaches the helper's own process
+        let composed = match std::fs::symlink_metadata(&self.paths.image_environment) {
+            Ok(metadata) if metadata.is_file() => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Ok(_) => return Err(self.invalid("the Sandbox's image environment is not a file")),
+            Err(error) => return Err(self.io(error)),
+        };
+        if composed {
+            command
+                .arg("--image-env")
+                .arg(&self.paths.image_environment);
+        }
         command
             .arg("--uid")
             .arg(request.identity.uid.to_string())
@@ -167,11 +184,15 @@ impl Sandbox {
             .arg("--")
             .args(&request.arguments)
             .env_clear()
-            .env("PATH", search_path())
             .current_dir(self.directory())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // with the image's environment the helper sets the search path
+        // first; without it the command inherits this one
+        if !composed {
+            command.env("PATH", search_path());
+        }
         for entry in &request.environment {
             if let Some((name, value)) = entry.split_once('=') {
                 command.env(name, value);

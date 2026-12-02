@@ -1251,7 +1251,11 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   `sandbox files` reads and `unmount` deletes. The shell exits with the
   command's own code in every form and prints the result JSON on stdout; a
   refusal exits 125. `--cwd` is a folder of the Workspace as a path from
-  its root; `--env K=V` repeats (Node and Python: one object); `--stdin`
+  its root; `--env K=V` repeats (Node and Python: one object). On a Linux
+  machine the command starts from its Sandbox image's own environment
+  (its `ENV` lines, as `docker run` gives them: `rust:1.85.1-bookworm`
+  puts `cargo` on `PATH`), with `HOME` the Sandbox's `/layerfs/home`;
+  `--env` replaces any of them. `--stdin`
   gives the command this process's stdin, read whole (Node and Python:
   text or bytes); without it the command reads `/dev/null`. `--stream`
   writes the output to this process's stdout and stderr and prints no

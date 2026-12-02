@@ -88,6 +88,7 @@ fn runtime_preserves_partial_launch_owner_and_reopens_the_exact_process() {
         image: Image::parse(&format!("sha256:{}", "b".repeat(64))).unwrap(),
         archive: "/does-not-exist/image.tar".into(),
         closed_ports: Vec::new(),
+        image_environment: Vec::new(),
     };
     assert_eq!(
         provider.launch(wrong_options).err().unwrap().phase,

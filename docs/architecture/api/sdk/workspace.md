@@ -292,7 +292,13 @@ process is gone is ended and removed by the next call that finds it
 There is no timeout, no implicit Commit and no automatic unmount.
 
 `--cwd` is a folder of the Workspace as a path from its root; `--env K=V`
-repeats (Node passes one object of names to text); `--stdin` gives
+repeats (Node passes one object of names to text). In a Linux (namespaces)
+Sandbox the command starts from its image's configured environment
+(`Config.Env`, as `docker run` gives it), with `HOME` the Sandbox's
+`/layerfs/home` and `/layerfs/tools/bin` at the end of `PATH`; `--env`
+replaces any of them
+([Backends](../../control/sandboxes/backends.md#backendnamespaces-linux-namespaces-and-the-helper)).
+`--stdin` gives
 the command this process's stdin, read whole before it starts (Node:
 text or bytes); without it the command reads `/dev/null`.
 `--stream` writes the output to this process's stdout and stderr after the
