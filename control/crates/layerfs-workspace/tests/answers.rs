@@ -289,7 +289,7 @@ fn an_unreported_write_out_refusal_names_commit_and_discard() {
         message: "refused".to_owned(),
         detail: SdkValue::map([("phase", SdkValue::text(phase))]),
     };
-    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w", false);
+    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w", false, true);
     assert_eq!(
         unreported.detail.get_text("fix"),
         Some(
@@ -302,21 +302,23 @@ fn an_unreported_write_out_refusal_names_commit_and_discard() {
         unreported.detail.get_text("phase"),
         Some("unmount:writeback")
     );
-    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w", false);
+    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w", false, true);
     assert_eq!(
         dirty.detail.get_text("fix"),
         Some("layerfs workspace commit sb:w")
     );
     let drain = refused("Failed", "unmount:drain");
-    assert_eq!(unmount_fix(drain.clone(), "sb:w", false), drain);
+    assert_eq!(unmount_fix(drain.clone(), "sb:w", false, true), drain);
 }
 
-/// A process that holds the mount (`Busy` at `unmount:kernel`, the NFS
-/// client's or the kernel's busy answer): the fix is LayerFS's own forced
-/// unmount, which drops uncommitted changes with no `Dirty` check, so it
-/// always names `--discard --force` and the message says so. A call that did
-/// not discard gets the Commit that keeps the changes first. Another `Busy`
-/// (running commands, an unmount already admitted) has none.
+/// A process that holds the mount (`Busy` at `unmount:kernel`). Over NFS
+/// (macOS) the fix is the forced unmount, which drops uncommitted changes
+/// with no `Dirty` check, so it always names `--discard --force` (after the
+/// Commit that keeps the changes when the call did not discard) and the
+/// message says so. Over FUSE a forced unmount cannot end the Workspace while
+/// the holder lives, so the fix names no `--force`: commit, stop the holder,
+/// then unmount. Another `Busy` (running commands, an unmount already
+/// admitted) has none.
 #[test]
 fn a_held_mount_names_the_forced_unmount() {
     use layerfs_protocol::sdk::SdkRefusal;
@@ -326,7 +328,7 @@ fn a_held_mount_names_the_forced_unmount() {
         detail: SdkValue::map([("phase", SdkValue::text(phase))]),
     };
     let held = refused("Busy", "unmount:kernel");
-    let kept = unmount_fix(held.clone(), "host:my build", false);
+    let kept = unmount_fix(held.clone(), "host:my build", false, true);
     assert_eq!(
         kept.detail.get_text("fix"),
         Some(
@@ -341,19 +343,63 @@ fn a_held_mount_names_the_forced_unmount() {
     assert_eq!(
         kept.message,
         format!(
-            "{}; a forced unmount ends it, leaves the holding process running and drops \
-             every uncommitted change, including any written after this refusal",
+            "{}; a forced unmount ends the Workspace, leaves the holding process running and \
+             drops every uncommitted change, including any written after this refusal",
             held.message
         )
     );
-    let discarded = unmount_fix(held, "host:build", true);
+    let discarded = unmount_fix(held.clone(), "host:build", true, true);
     assert_eq!(
         discarded.detail.get_text("fix"),
         Some("layerfs workspace unmount host:build --discard --force")
     );
     assert_eq!(discarded.message, kept.message);
     let admitted = refused("Busy", "unmount:admission");
-    assert_eq!(unmount_fix(admitted.clone(), "host:build", true), admitted);
+    assert_eq!(
+        unmount_fix(admitted.clone(), "host:build", true, true),
+        admitted
+    );
     let failed = refused("Failed", "unmount:kernel");
-    assert_eq!(unmount_fix(failed.clone(), "host:build", false), failed);
+    assert_eq!(
+        unmount_fix(failed.clone(), "host:build", false, true),
+        failed
+    );
+}
+
+/// The same refusal over FUSE: the kernel refuses a forced detach while the
+/// holder lives, and a forced attempt without an abort control keeps the
+/// Workspace retained, so no fix names `--force`.
+#[test]
+fn a_held_fuse_mount_names_no_forced_unmount() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    let held = SdkRefusal {
+        code: "Busy".to_owned(),
+        message: "kernel reported the mount busy; no terminal effect".to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text("unmount:kernel"))]),
+    };
+    let kept = unmount_fix(held.clone(), "box:w", false, false);
+    assert_eq!(
+        kept.detail.get_text("fix"),
+        Some(
+            "layerfs workspace commit box:w # keeps the changes; once that process has \
+             stopped: layerfs workspace unmount box:w"
+        )
+    );
+    assert_eq!(
+        kept.message,
+        format!(
+            "{}; stop the process that holds the mount (an open file, a shell in its folder), \
+             then unmount again: a forced unmount cannot end the Workspace while it runs",
+            held.message
+        )
+    );
+    let discarded = unmount_fix(held, "box:w", true, false);
+    assert_eq!(
+        discarded.detail.get_text("fix"),
+        Some("layerfs workspace unmount box:w --discard # once that process has stopped")
+    );
+    assert_eq!(discarded.message, kept.message);
+    for refusal in [&kept, &discarded] {
+        assert!(!refusal.detail.get_text("fix").unwrap().contains("--force"));
+    }
 }

@@ -481,14 +481,10 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 /// (`Dirty`): committing them is the fix that keeps them. A write refused at
 /// write-out that no Commit has reported (phase `unmount:writeback`): the
 /// Commit reports it, and the unmount can follow; discard drops it. A
-/// process that holds the mount (`Busy` at phase `unmount:kernel`): the
-/// forced unmount ends the Workspace without that process, which keeps
-/// running. A forced unmount drops uncommitted changes with no `Dirty`
-/// check, and the holder may still be writing, so the fix always names
-/// `--discard --force` and the message says what it drops. A call that did
-/// not discard (`discard` false) gets the Commit that keeps the changes
-/// first.
-pub fn unmount_fix(mut refusal: SdkRefusal, ws: &str, discard: bool) -> SdkRefusal {
+/// process that holds the mount (`Busy` at phase `unmount:kernel`): see
+/// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
+/// whether the Workspace's Sandbox serves it over NFS (its record's route).
+pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
     if refusal.code == "Dirty" {
@@ -501,19 +497,44 @@ pub fn unmount_fix(mut refusal: SdkRefusal, ws: &str, discard: bool) -> SdkRefus
                 format!("{commit} # reports it once; then unmount. To drop it instead: {discard}");
             with_fix(refusal, fix)
         }
-        Some("unmount:kernel") if refusal.code == "Busy" => {
-            let force = format!("layerfs workspace unmount {ws} --discard --force");
-            refusal.message.push_str(
-                "; a forced unmount ends it, leaves the holding process running and \
-                 drops every uncommitted change, including any written after this refusal",
-            );
-            match discard {
-                true => with_fix(refusal, force),
-                false => with_fix(refusal, format!("{commit} && {force}")),
-            }
-        }
+        Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard, nfs),
         _ => refusal,
     }
+}
+
+/// A Workspace a process holds, with its `fix`; `ws` is already a shell
+/// word. Over NFS (macOS) one forced client unmount ends the Workspace and
+/// leaves the holder running; it drops uncommitted changes with no `Dirty`
+/// check, also ones the holder writes after this refusal, so the fix always
+/// names `--discard --force`, after the Commit that keeps the changes when
+/// the call did not discard. Over FUSE the kernel refuses the forced detach
+/// while the holder lives, and without an abort control the forced attempt
+/// keeps the Workspace retained, so the fix names no `--force`: commit to
+/// keep the changes, stop the holder, then unmount.
+fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
+    let commit = format!("layerfs workspace commit {ws}");
+    if nfs {
+        refusal.message.push_str(
+            "; a forced unmount ends the Workspace, leaves the holding process running \
+             and drops every uncommitted change, including any written after this refusal",
+        );
+        let force = format!("layerfs workspace unmount {ws} --discard --force");
+        return match discard {
+            true => with_fix(refusal, force),
+            false => with_fix(refusal, format!("{commit} && {force}")),
+        };
+    }
+    refusal.message.push_str(
+        "; stop the process that holds the mount (an open file, a shell in its folder), \
+         then unmount again: a forced unmount cannot end the Workspace while it runs",
+    );
+    let fix = match discard {
+        true => format!("layerfs workspace unmount {ws} --discard # once that process has stopped"),
+        false => format!(
+            "{commit} # keeps the changes; once that process has stopped: layerfs workspace unmount {ws}"
+        ),
+    };
+    with_fix(refusal, fix)
 }
 
 /// `workspace.unmount`: the Workspace's terminal unmount. On a Sandbox
@@ -543,8 +564,9 @@ pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -
         force: request.force,
     };
     let discard = request.discard == Some(true);
+    let nfs = at.record.route() == Some("nfs");
     changing(events, at, call, Message::Absent)
-        .map_err(|refusal| unmount_fix(refusal, &request.ws, discard))
+        .map_err(|refusal| unmount_fix(refusal, &request.ws, discard, nfs))
 }
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).
