@@ -1287,9 +1287,11 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   carry `running` (the exec ids). A process that holds the mount (an
   open file, a shell's folder, a container's bind of a host mount) makes it
   `Busy` with `phase` `unmount:kernel` and the fix `layerfs workspace
-  unmount <workspace> --force` (`--discard --force` when the call had
-  `--discard`; without it, uncommitted changes are refused `Dirty` first).
-  The forced unmount ends the Workspace and leaves that process running.
+  commit <workspace> && layerfs workspace unmount <workspace> --discard
+  --force` (only the forced unmount when the call had `--discard`). The
+  forced unmount ends the Workspace and leaves that process running.
+  `--force` drops uncommitted changes, with or without `--discard` and with
+  no `Dirty` refusal, including any the holder writes after the refusal.
 - `status` answers `changes`: the first 20 entries of one bounded read of
   256 overlay rows, each `{path, change}` (`added`, `modified`,
   `removed`) with `type: "dir"` for a folder; `changes_count` past the 20

@@ -483,10 +483,12 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 /// Commit reports it, and the unmount can follow; discard drops it. A
 /// process that holds the mount (`Busy` at phase `unmount:kernel`): the
 /// forced unmount ends the Workspace without that process, which keeps
-/// running. A forced unmount drops uncommitted changes, so the fix names
-/// `--discard` when the refused call did (`discard`); without it the daemon
-/// refused `Dirty` before asking the kernel, so there were none to drop.
-pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool) -> SdkRefusal {
+/// running. A forced unmount drops uncommitted changes with no `Dirty`
+/// check, and the holder may still be writing, so the fix always names
+/// `--discard --force` and the message says what it drops. A call that did
+/// not discard (`discard` false) gets the Commit that keeps the changes
+/// first.
+pub fn unmount_fix(mut refusal: SdkRefusal, ws: &str, discard: bool) -> SdkRefusal {
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
     if refusal.code == "Dirty" {
@@ -500,12 +502,15 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool) -> SdkRefusal {
             with_fix(refusal, fix)
         }
         Some("unmount:kernel") if refusal.code == "Busy" => {
-            let flags = if discard {
-                "--discard --force"
-            } else {
-                "--force"
-            };
-            with_fix(refusal, format!("layerfs workspace unmount {ws} {flags}"))
+            let force = format!("layerfs workspace unmount {ws} --discard --force");
+            refusal.message.push_str(
+                "; a forced unmount ends it, leaves the holding process running and \
+                 drops every uncommitted change, including any written after this refusal",
+            );
+            match discard {
+                true => with_fix(refusal, force),
+                false => with_fix(refusal, format!("{commit} && {force}")),
+            }
         }
         _ => refusal,
     }
