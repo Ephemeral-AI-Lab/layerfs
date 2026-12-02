@@ -1,8 +1,11 @@
 //! Embed the source identity used to compile the CLI.
 use std::process::Command;
 
+/// Run Git read-only: `--no-optional-locks` stops `git status` refreshing
+/// and rewriting the index, so a build never changes the source tree.
 fn git(args: &[&str]) -> String {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .args(args)
         .output()
         .expect("run git for CLI identity");
