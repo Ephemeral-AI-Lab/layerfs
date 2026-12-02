@@ -146,6 +146,33 @@ fn verbose_helper_preserves_busy_refusal_without_pipe_deadlock() {
     assert_eq!(phase, MountPhase::Ready);
 }
 
+/// A busy answer keeps what the operating system said and drops the advice
+/// macOS `umount` ends it with (`diskutil unmount`), which would unmount
+/// around the daemon; any other ` -- try ` text stays. The Workspace stays
+/// Ready.
+#[test]
+fn busy_refusal_keeps_the_os_words_without_the_helpers_advice() {
+    let (reply, phase) = run_case(
+        "advice",
+        Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            "echo \"umount({dir}): Resource busy -- try 'diskutil unmount'\" >&2; \
+             echo \"note -- try this stays\" >&2; exit 1"
+                .into(),
+        ]),
+        || {},
+    );
+    assert!(
+        reply.contains("Busy")
+            && reply.contains("unmount:kernel")
+            && reply.contains("): Resource busy\\nnote -- try this stays"),
+        "{reply}"
+    );
+    assert!(!reply.contains("diskutil"), "{reply}");
+    assert_eq!(phase, MountPhase::Ready);
+}
+
 fn wait_reaped(serving: &ExportServing, pid: u32, limit: Duration) -> String {
     let deadline = Instant::now() + limit;
     loop {

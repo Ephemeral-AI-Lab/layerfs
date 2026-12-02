@@ -1288,7 +1288,17 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   `Dirty` carries `changes` (the first 20 entries, as `status`'s short
   form lists them), `changes_count` past the 20 shown and `pending_merge`,
   with the fix `layerfs workspace commit <workspace>`; `Busy` and an unconfirmed forced cancel (`Unknown`)
-  carry `running` (the exec ids).
+  carry `running` (the exec ids). A process that holds the mount (an
+  open file, a shell's folder, a container's bind of a host mount) makes it
+  `Busy` with `phase` `unmount:kernel`. On macOS (`macos-host`, NFS) its fix
+  is `layerfs workspace commit <workspace> && layerfs workspace unmount
+  <workspace> --discard --force` (only the forced unmount when the call had
+  `--discard`): the forced unmount ends the Workspace and leaves that
+  process running. On Linux (FUSE) a forced unmount cannot end the
+  Workspace while the process holds it, so the fix is to commit, stop that
+  process, then unmount again, with no `--force`. `--force` drops
+  uncommitted changes, with or without `--discard` and with no `Dirty`
+  refusal, including any the holder writes after the refusal.
 - `status` answers `changes`: the first 20 entries of one bounded read of
   256 overlay rows, each `{path, change}` (`added`, `modified`,
   `removed`) with `type: "dir"` for a folder; `changes_count` past the 20

@@ -447,7 +447,7 @@ Node    await layerfs.workspace.unmount(workspace, { discard, force })
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
 | `discard` option | bool | drop its uncommitted changes |
-| `force` option | bool | cancel its running commands and abort its connection |
+| `force` option | bool | cancel its running commands and abort its connection; drops uncommitted changes, with or without `discard` |
 
 | Answer | Keys |
 | --- | --- |
@@ -460,7 +460,11 @@ closes its overlay connection and deletes its overlay file; the Branch's
 history stays. `--discard` drops uncommitted changes instead of refusing
 `Dirty`. `--force` cancels each running command first, then one abort write
 ends the connection (also after a normal unmount stalled); on the `macos-host` NFS
-route one forced client unmount takes its place. The long form's `outcome`
+route one forced client unmount takes its place. A forced unmount drops
+uncommitted changes as `--discard` does, with no `Dirty` refusal, whether
+or not `--discard` is given
+([`serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)
+`unmount`). The long form's `outcome`
 is `unmounted` or `force_unmounted`, with a forced unmount's `abort`,
 `detach` and `cleanup`.
 
@@ -481,7 +485,7 @@ Workspace the daemon no longer knows answers `ok`
 | Refusal | When |
 | --- | --- |
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit` |
-| `Busy` | without `--force`, commands run (`running`, the exec ids); another unmount is in progress; a process holds the mount |
+| `Busy` | without `--force`, commands run (`running`, the exec ids); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
 | `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
 
