@@ -1,0 +1,127 @@
+# Several repositories and several agents
+
+> **Status:** Current general guide. Part of the
+> [`layerfs-recursive-development`](../../SKILL.md) skill. How to lay out
+> and run work on LayerFS (Rust), dsh-layerfs (its TypeScript plugin for
+> DeepSeek Harness), or both, with one agent or many. Built from the
+> single-repository measurements in [rust.md](rust.md) and [node.md](node.md);
+> a run across both repositories has not been measured yet.
+
+## One Store, one project per repository
+
+| Store | Project | Layout |
+| --- | --- | --- |
+| `<store>` | `<store>/layerfs` | Rust source ([rust.md](rust.md)) |
+| `<store>` (a second Store only if its history grows too large) | `<store>/layerfs-target` | Rust build output: `base`, `mac-base` |
+| `<store>` | `<store>/dsh-layerfs` | Node, one project: source, `node_modules` and `lib/` with `/.lww` = `%include .gitignore` ([node.md](node.md)) |
+
+Do not give each repository its own Store:
+
+- Every Store runs its own daemon (90–270 MB) in each Sandbox that mounts
+  it; projects in one Store share one daemon.
+- A Node repository's `node_modules` changes only with its dependencies and
+  deduplicates across Branches, so it needs no separate history or reset.
+- Only Rust build output grows with every build. If its history becomes a
+  burden, move that one project to a second Store.
+
+Import each repository once from a fresh clone (`project init`). For a Node
+repository, add `/.lww` in one Commit and list `.lww` in the clone's
+`.git/info/exclude` so git does not show it as untracked.
+
+## Which repositories a task touches
+
+| Task | Projects to fork | Builds | Where the consumer gets LayerFS |
+| --- | --- | --- | --- |
+| **LayerFS only** | `layerfs`, `layerfs-target` (`base` and/or `mac-base`) | [rust.md](rust.md): Linux in a Sandbox, macOS on a host mount, privileged tests on an export | not applicable |
+| **dsh-layerfs only** | `dsh-layerfs` | Node on the macOS host mount ([node.md](node.md)) | the installed runtime it already pins, or `DSH_LAYERFS_CLI`/`_DAEMON`/`_BUNDLE` pointed at a LayerFS build of `main` |
+| **Both** | all three | both of the above | `DSH_LAYERFS_*` pointed at the LayerFS task Branch's build |
+
+A LayerFS-only change that alters the call surface (`calls.json`, answer
+shapes, refusals) can still break dsh-layerfs: read how dsh-layerfs uses the
+changed call (`layerfs file grep <store>/dsh-layerfs main <call name> /src`)
+before deciding it is LayerFS only.
+
+## Splitting work between agents
+
+Use as many agents as the task has independent pieces: pieces that touch
+different files and do not need each other's results. One agent is right for
+a small or tightly coupled change.
+
+- **One Branch per agent.** The lead forks the task Branch (`<task>`), and
+  each agent forks its own from it (`<task>-<piece>`) in every project its
+  piece touches. Agents never share a Branch they both write.
+- **One Sandbox per agent**, with the fixed Workspace names `src` and
+  `target`. Only `file read` and `file grep` cross between agents.
+- **Contract first.** When one piece consumes what another defines (a call's
+  arguments and answer, a file format), the lead writes that contract onto
+  `<task>` before the pieces fork. A consumer reads the producer's current
+  state straight from the Store, with no mount and no copy:
+
+  ```text
+  layerfs file read <store>/layerfs <task>-<piece> <path>
+  ```
+
+- **Integrate on the task Branch.** As each piece is done, the lead merges it
+  in and builds the result once:
+
+  ```text
+  layerfs branch merge <store>/<repo> <task> <task>-<piece> -m 'merge <piece>'
+  ```
+
+  Source conflicts surface for reading; generated paths decide themselves
+  through `/.lww` in a Node project. Rust build output never merges: rebuild
+  on `<task>` from a fork of `base`.
+- **Shared limits.** Heavy Linux builds share one Docker VM's memory: run one
+  at a time per small VM. On a macOS host only one task can use the fixed
+  `mac-base` folders at a time; others use their own folders and pay a small
+  first rebuild ([rust.md](rust.md#on-a-macos-host-mount)).
+
+## The loop for a change in both repositories
+
+1. **Fork the same task name** in every project it touches:
+
+   ```text
+   layerfs branch fork <store>/layerfs        <task> main
+   layerfs branch fork <store>/layerfs-target <task> base
+   layerfs branch fork <store>/layerfs-target <task>-mac mac-base
+   layerfs branch fork <store>/dsh-layerfs    <task> main
+   ```
+
+2. **Contract first** in the LayerFS Branch: the changed calls in
+   `calls.json` and their architecture pages.
+3. **LayerFS side** as in [rust.md](rust.md). It hands the Node side three
+   artifacts: the macOS `layerfs` and `layerfs-daemon`, and the Linux bundle
+   (`tools/linux_bundle.py`, which needs Docker and a git checkout root, so
+   run it on the host mount).
+4. **dsh-layerfs side on the host mount.** Its live tests need the CLI and a
+   LayerFS home, and its end-to-end tests need its dev server, Playwright and
+   a browser:
+
+   ```text
+   DSH_LAYERFS_CLI=<built layerfs> DSH_LAYERFS_DAEMON=<built layerfs-daemon> \
+   DSH_LAYERFS_BUNDLE=<bundle>/<version>/linux-<arch>/ \
+   DSH_LAYERFS_FOLDER=<private folder> node scripts/dev.mjs --port <private port>
+   ```
+
+   Use a private folder and port, never the running app's.
+5. **Iterate against one build.** Change LayerFS, rebuild the CLI and daemon
+   (a warm `mac-base` fork rebuilds a small change in seconds), rerun the
+   dsh-layerfs tests the change touches, and commit both Branches when
+   useful. The two Branch heads together record which LayerFS build the UI
+   was tested with.
+6. **Deliver in order.** The LayerFS pull request first (with its Linux mount
+   proof when it touches mount code), then the dsh-layerfs one, which tracks
+   LayerFS `main` and records the commit it was tested with. Sync both
+   projects' `main` from GitHub afterwards
+   ([workflow.md](workflow.md#sync-from-github-an-import-nothing-is-exported-through-git)).
+
+## Pitfalls
+
+- **`node_modules` is platform-specific.** dsh-layerfs depends on esbuild,
+  which installs a binary for the platform that ran the install. A
+  `node_modules` committed from macOS fails in a Linux Sandbox and the
+  reverse. Install, build and test it on one platform: the macOS host mount,
+  since its tests need it anyway.
+- **Merging Rust build output** is never needed and never safe: rebuild it.
+- **Memory.** The Node dev server and browser run on the host; Rust builds
+  run in the Docker VM.

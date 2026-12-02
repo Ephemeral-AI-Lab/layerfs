@@ -12,6 +12,8 @@
 - [Architecture](architecture/README.md): how 2.0 is built, one page per
   component in core, engine, control and api, plus flows across them
 - [Lessons](lesson/README.md): short rules learned in merged work, by category
+- [Recursive development](recursive_development/SKILL.md): building projects inside
+  LayerFS (LayerFS itself included), a skill with Rust and Node layouts
 - [Work order](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md) and [decisions](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md)
 
 ## LayerFS 1.1.0

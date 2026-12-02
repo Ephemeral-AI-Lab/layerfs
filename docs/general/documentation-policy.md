@@ -29,6 +29,10 @@
   category and symptom in
   [the lesson index](../lesson/README.md). Lessons are informative, never
   override AGENTS.md or a policy, and are not product contracts.
+- `docs/recursive_development/` is a skill (`SKILL.md` and `references/`) for
+  developing projects inside LayerFS, LayerFS itself included: layouts per
+  language, the workflow and measured costs. Informative, not a product
+  contract.
 - `docs/plugins/` contains the plugin listing guide, its template and checker;
   the listings themselves are `plugins/<plugin-id>/` at the repository root.
 - `docs/research/` contains informative studies and historical design material.
