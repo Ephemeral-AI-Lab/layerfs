@@ -63,7 +63,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `sandbox.list`: one page of the Sandboxes by name, each with its
 /// state from its record and its machine's; no machine or daemon is asked.

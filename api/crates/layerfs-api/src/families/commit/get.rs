@@ -46,7 +46,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .scoped(Rule::History)
-.form(&FORM);
+.form(&FORM)
+.read_only();
 
 /// Runs `commit.get`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

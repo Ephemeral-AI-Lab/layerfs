@@ -25,4 +25,6 @@ pub use layerfs_home::json;
 pub use run::call::{asks_detail, call, call_scoped, close, home, Client, DETAIL, WITH};
 pub(crate) use run::call::{call_cli, cli_defers};
 pub use run::call_json::call_json;
+#[doc(hidden)]
+pub use run::call_json::call_json_controlled;
 pub use table::{find, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Redact, Run};

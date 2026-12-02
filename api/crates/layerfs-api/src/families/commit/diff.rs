@@ -48,7 +48,8 @@ pub(crate) const CALL: Call = call(
 .form(&FORM)
 .with(&[Section::item("patch", &["hunks", "hunks_omitted"]).shaped(&PATCH)])
 .paged(Paging::Cursor)
-.agent();
+.agent()
+.read_only();
 
 /// Runs `commit.diff`: each text file's lines are read only when
 /// `--with patch` asks for them.

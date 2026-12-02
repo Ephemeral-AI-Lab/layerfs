@@ -25,7 +25,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .scoped(Rule::BranchGet)
-.form(&FORM);
+.form(&FORM)
+.read_only();
 
 /// Runs `branch.get`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

@@ -51,7 +51,8 @@ pub(crate) const CALL: Call = call(
 )
 .form(&FORM)
 .paged(Paging::Cursor)
-.agent();
+.agent()
+.read_only();
 
 /// Runs `workspace.list`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

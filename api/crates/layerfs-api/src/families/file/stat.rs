@@ -38,7 +38,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .scoped(Rule::File(&["path"]))
-.form(&FORM);
+.form(&FORM)
+.read_only();
 
 /// Runs `file.stat`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

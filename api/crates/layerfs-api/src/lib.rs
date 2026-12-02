@@ -24,8 +24,8 @@ use dispatch as machinery;
 // the doctors' shared answer (`dispatch/answer/doctor.rs`), which each
 // family's doctor entry names
 use dispatch::answer::doctor;
-use layerfs_home::reply::outcome::Outcome;
-use layerfs_protocol::sdk::SdkValue;
+pub use layerfs_home::reply::outcome::Outcome;
+pub use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
 pub use dispatch::answer::{keys, refusal, shape};

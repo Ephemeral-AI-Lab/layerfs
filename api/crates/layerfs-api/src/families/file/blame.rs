@@ -50,7 +50,8 @@ pub(crate) const CALL: Call = call(
 )
 .scoped(Rule::File(&["path"]))
 .form(&FORM)
-.paged(Paging::Line);
+.paged(Paging::Line)
+.read_only();
 
 /// Runs `file.blame`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

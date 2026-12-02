@@ -77,7 +77,8 @@ pub(crate) const CALL: Call = call(
         "incomplete",
         "reasons",
     ],
-)]);
+)])
+.read_only();
 
 /// Runs `machine.stats`: one bounded request where the machine's data is,
 /// and with `--with space` one bounded walk of LayerFS's folders there. It

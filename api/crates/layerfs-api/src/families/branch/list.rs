@@ -34,7 +34,8 @@ pub(crate) const CALL: Call = call(
 )
 .scoped(Rule::BranchList)
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `branch.list`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

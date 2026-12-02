@@ -172,6 +172,9 @@ pub struct Call {
     pub policy: Policy,
     /// Whether its call log line names the Commit it saved.
     pub saves: bool,
+    /// Whether it changes nothing: a panic in [`crate::call_json`] before any
+    /// event is sent answers `Failed` instead of `Unknown` (layerfs-project#210).
+    pub read_only: bool,
 }
 
 impl Call {
@@ -236,6 +239,14 @@ impl Call {
     pub const fn saves(self) -> Self {
         Call {
             saves: true,
+            ..self
+        }
+    }
+
+    /// This call, read-only (a panic before any event answers `Failed`).
+    pub const fn read_only(self) -> Self {
+        Call {
+            read_only: true,
             ..self
         }
     }
@@ -343,6 +354,7 @@ pub const fn call(
         scope: Rule::Outside,
         policy: Policy::None,
         saves: false,
+        read_only: false,
     }
 }
 

@@ -62,7 +62,8 @@ pub(crate) const CALL: Call = call(
 )
 .form(&FORM)
 .agent()
-.scoped(Rule::Workspace);
+.scoped(Rule::Workspace)
+.read_only();
 
 /// Runs `workspace.status`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

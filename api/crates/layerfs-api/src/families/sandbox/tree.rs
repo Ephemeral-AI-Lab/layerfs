@@ -24,7 +24,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&SANDBOX_NODE);
+.form(&SANDBOX_NODE)
+.read_only();
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let sandbox = args.get_text("sandbox").unwrap_or("");

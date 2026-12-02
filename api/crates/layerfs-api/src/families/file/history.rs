@@ -55,7 +55,8 @@ pub(crate) const CALL: Call = call(
 )
 .scoped(Rule::History)
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `file.history`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

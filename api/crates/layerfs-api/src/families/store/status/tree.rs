@@ -21,7 +21,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&STORE_NODE);
+.form(&STORE_NODE)
+.read_only();
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let store = args.get_text("store").unwrap_or("");

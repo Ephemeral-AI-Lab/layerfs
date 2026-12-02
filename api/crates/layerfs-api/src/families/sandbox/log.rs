@@ -29,7 +29,8 @@ pub(crate) const CALL: Call = call(
 )
 .quiet()
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `sandbox.log`: of the daemon of Store `store` (records layout 4;
 /// none: the Sandbox's one daemon), the last `limit` lines (200 by default), oldest

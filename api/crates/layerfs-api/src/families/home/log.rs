@@ -50,7 +50,8 @@ pub(crate) const CALL: Call = call(
 )
 .quiet()
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `home.log`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

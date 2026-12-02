@@ -70,7 +70,8 @@ pub(crate) const CALL: Call = call(
 )
 .quiet()
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `machine.files`. With no `path`: the machine's roots, each with a
 /// `role`: its LayerFS folders, then `/` on a machine that is LayerFS's

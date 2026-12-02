@@ -14,7 +14,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&verify::PROJECT);
+.form(&verify::PROJECT)
+.read_only();
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let project = args.get_text("project").unwrap_or_default();

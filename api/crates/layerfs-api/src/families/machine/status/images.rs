@@ -63,7 +63,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .form(&FORM)
-.with(&[Section::own("docker", &["images", "reason", "message"])]);
+.with(&[Section::own("docker", &["images", "reason", "message"])])
+.read_only();
 
 /// Runs `machine.images`: the host's Docker is read only with `--with
 /// docker`.

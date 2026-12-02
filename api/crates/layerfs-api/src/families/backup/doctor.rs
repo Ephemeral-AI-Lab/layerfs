@@ -21,7 +21,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&BUCKET);
+.form(&BUCKET)
+.read_only();
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let bucket = args.get_text("bucket").unwrap_or("");

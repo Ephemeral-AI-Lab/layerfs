@@ -50,7 +50,8 @@ pub(crate) const CALL: Call = call(
 .scoped(Rule::History)
 .form(&FORM)
 .paged(Paging::Cursor)
-.agent();
+.agent()
+.read_only();
 
 /// Runs `commit.list`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

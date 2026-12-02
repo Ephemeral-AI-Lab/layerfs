@@ -70,7 +70,8 @@ pub(crate) const CALL: Call = call(
 )
 .quiet()
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `sandbox.files`. With no `path`: the Sandbox's roots, each with a
 /// `role` (`workspace`, with the Workspace's handle; `home`; `log`; and

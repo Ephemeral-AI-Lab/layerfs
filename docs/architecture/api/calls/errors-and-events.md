@@ -133,7 +133,7 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
 
 | Code | Outcome | Source |
 | --- | --- | --- |
-| `Unknown` | may have happened. Every call is one attempt; nothing is resent. A GC call's detail names its entity and, when one is known, its durable op. Read state with `list`, `get` or `status` before acting again | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `lost`, `answer`; [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) `retain`; [`bucket/record.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/record.rs) |
+| `Unknown` | may have happened. Every call is one attempt; nothing is resent. A GC call's detail names its entity and, when one is known, its durable op. Read state with `list`, `get` or `status` before acting again | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `lost`, `answer`; [`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs); [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) `retain`; [`bucket/record.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/record.rs) |
 | `Unresolved` | an earlier `Unknown` on this entity stands; this call did nothing | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) `blocks` |
 | daemon `Unknown` | a Workspace operation's outcome is uncertain at the daemon | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) `ControlCode::Unknown` |
 | `attempted: true` (`Failed`, or `Unavailable` with `outcome: "unknown"`) after a daemon exchange or a runtime stop, delete or reopen | uncertain, though the code is not `Unknown`: the request was sent and no answer settled it. The message says so in words ("the request was sent; its outcome is not known"; a failed connection fence is named too), and `attempted: true` is flat beside `error` in both forms and in the long form's `detail` | [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs) `failure`, `mount_failure`, `wire`, `uncertain` |
@@ -150,7 +150,9 @@ and Sandbox [`create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecyc
 [`remove.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs).
 A read never clears an intent. An engine read that fails is a known `Failed`,
 never `Unknown` (`read_failure` in
-[`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)).
+[`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)),
+and so is a `read_only` call that panics in `call_json` before entering its
+event sink ([`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs)).
 After an `Unknown` from `project.init` on a worker, the worker removes its
 staged copy when its Init ends
 ([`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs)).
@@ -213,7 +215,7 @@ family page lists its calls' phases; the doctors' report is in
 
 | Front end | Progress reaches | A handler that fails | Source |
 | --- | --- | --- | --- |
-| Node | `on_progress(event.progress)`, the payload only. The addon counts queued events and the call settles only after all are delivered | a synchronous throw becomes `LayerFSHandlerWarning` and later events still arrive; an `async` handler's rejected promise is not awaited, so Node's unhandled-rejection rule applies | [`index.js`](../../../../api/node/src/index.js), [`layerfs-node/src/call.rs`](../../../../api/crates/layerfs-node/src/call.rs) |
+| Node | `on_progress(event.progress)`, the payload only. The addon counts queued events and the call settles only after all are delivered | a synchronous throw becomes `LayerFSHandlerWarning` and later events still arrive; an `async` handler's rejected promise is not awaited, so Node's unhandled-rejection rule applies | [`index.js`](../../../../api/node/src/index.js), [`layerfs-node/src/run.rs`](../../../../api/crates/layerfs-node/src/run.rs) |
 | CLI | with `--progress`: a status line on a terminal stderr, else (or with `LAYERFS_PROGRESS_JSON` set) the event itself as one JSON line on stderr (`{"phase","done","total",…}`, without the `progress` wrapper); written before the result | a write that fails is ignored; the exit code is the outcome's | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
 
 Without a function (SDK) or `--progress` (CLI), progress events are dropped.

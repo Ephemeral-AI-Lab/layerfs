@@ -24,7 +24,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&MACHINE_NODE);
+.form(&MACHINE_NODE)
+.read_only();
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let machine = args.get_text("machine").unwrap_or("");

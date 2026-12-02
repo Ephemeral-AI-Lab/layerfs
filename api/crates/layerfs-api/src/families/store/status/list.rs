@@ -70,7 +70,8 @@ pub(crate) const CALL: Call = call(
 .with(&[
     Section::item("stats", &["size"]),
     Section::item("format", &["format"]),
-]);
+])
+.read_only();
 
 /// Runs `store.list`: sizes are read only when `stats` was asked for, and
 /// formats only when `format` was.

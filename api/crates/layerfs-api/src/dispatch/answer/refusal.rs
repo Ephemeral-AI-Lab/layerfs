@@ -60,3 +60,11 @@ pub fn value(refusal: &SdkRefusal, detail: bool) -> SdkValue {
     }
     SdkValue::Map(fields)
 }
+
+/// One refusal as the JSON answer text (`{"refused": ...}`), for a front end
+/// that refuses outside `call_json` (such as a failed thread spawn).
+pub fn answer_json(code: &str, message: impl Into<String>) -> String {
+    let refusal = public(layerfs_home::reply::outcome::refused(code, message));
+    let answer = SdkValue::map([("refused", value(&refusal, false))]);
+    layerfs_home::json::print(&answer)
+}

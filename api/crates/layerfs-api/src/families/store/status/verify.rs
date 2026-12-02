@@ -14,7 +14,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&verify::STORE);
+.form(&verify::STORE)
+.read_only();
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     verify::run(context, args.get_text("store").unwrap_or_default(), None)

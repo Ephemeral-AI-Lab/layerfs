@@ -32,7 +32,8 @@ pub(crate) const CALL: Call = call(
     "entry counts and size of the tree at a Branch's head or a Commit",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.read_only();
 
 /// Runs `project.stats`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

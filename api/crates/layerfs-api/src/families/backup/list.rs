@@ -46,7 +46,8 @@ pub(crate) const CALL: Call = call(
     "the Store files in the connected buckets, with the Store each is linked to",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.read_only();
 
 /// Runs `backup.list`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

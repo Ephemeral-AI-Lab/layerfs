@@ -35,7 +35,8 @@ pub(crate) const CALL: Call = call(
     "one project: its Store, state and main's head",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.read_only();
 
 /// Runs `project.get`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

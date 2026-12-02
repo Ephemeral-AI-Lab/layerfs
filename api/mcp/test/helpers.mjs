@@ -39,7 +39,7 @@ export function workspace(prefix, files = {}) {
 }
 
 /** A connected SDK client over a spawned `node src/server.js`. */
-export async function connect({ root, profile, scope, extra = [] }) {
+export async function connect({ root, profile, scope, extra = [], env = {} }) {
   const args = [SERVER, "--root", root];
   if (profile) args.push("--profile", profile);
   if (scope) {
@@ -50,7 +50,7 @@ export async function connect({ root, profile, scope, extra = [] }) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args,
-    env: { ...process.env, LAYERFS_CLI: CLI },
+    env: { ...process.env, LAYERFS_CLI: CLI, ...env },
     stderr: "pipe",
   });
   let log = "";

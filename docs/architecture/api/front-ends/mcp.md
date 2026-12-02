@@ -268,8 +268,6 @@ the SDK's request schema (`-32603`). The call does not run.
 - stdio only: no HTTP/SSE transport, no authentication (it runs as the user
   who launched it), no resources, prompts or sampling.
 - One home and one fixed scope per process; no `init`/`open`/`close` tool.
-- Calls run on Node's default thread pool (`UV_THREADPOOL_SIZE` 4): many long
-  concurrent calls can starve each other. The server does not raise it.
 - No batching or automatic paging: `limit` and `cursor` pass through, and
   `next_cursor` comes back as the call gives it.
 
@@ -286,7 +284,7 @@ ext4, xfs or btrfs, the built addon (`api/node/layerfs.node`) and
 | [`workflow.test.mjs`](../../../../api/mcp/test/protocol/workflow.test.mjs) | `node --test api/mcp/test/protocol/workflow.test.mjs` | initialize, `tools/list` counts, a Store/project/Branch/file history flow, export with progress, refusals, scope, the work profile |
 | [`purity.test.mjs`](../../../../api/mcp/test/protocol/purity.test.mjs) | `node --test api/mcp/test/protocol/purity.test.mjs` | stdout is JSON-RPC only while a call logs to stderr |
 | [`values.test.mjs`](../../../../api/mcp/test/tools/values.test.mjs) | `node --test api/mcp/test/tools/values.test.mjs` | bytes round-trip, the integer wrapper |
-| [`concurrency.test.mjs`](../../../../api/mcp/test/protocol/concurrency.test.mjs) | `node --test api/mcp/test/protocol/concurrency.test.mjs` | 10 concurrent calls; stdin close and SIGTERM exit 0 within 5 s, no process left |
+| [`concurrency.test.mjs`](../../../../api/mcp/test/protocol/concurrency.test.mjs) | `node --test api/mcp/test/protocol/concurrency.test.mjs` | 10 concurrent calls; `workspace_cancel` served while four `workspace_exec` calls run concurrently (`UV_THREADPOOL_SIZE=4`, needs `LAYERFS_DAEMON` or built `layerfs-daemon`); stdin close and SIGTERM exit 0 within 5 s, no process left |
 | [`export-roots.test.mjs`](../../../../api/mcp/test/tools/export-roots.test.mjs) | `node --test api/mcp/test/tools/export-roots.test.mjs` | the allowlist cases above |
 | [`profiles.test.mjs`](../../../../api/mcp/test/tools/profiles.test.mjs) | `node --test api/mcp/test/tools/profiles.test.mjs` | every call in exactly one bucket; the generated table equals this page; every schema valid |
 | coverage | `node api/scripts/coverage-doc.mjs --check` | the MCP column of the [coverage matrix](../calls/coverage.md) matches the same tool list |

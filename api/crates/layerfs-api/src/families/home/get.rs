@@ -248,7 +248,8 @@ pub(crate) const CALL: Call = call(
 .with(&[
     Section::own("platforms", &["host", "items"]).shaped(&PLATFORMS),
     Section::own("tree", &["machines", "stores", "buckets"]).shaped(&TREE),
-]);
+])
+.read_only();
 
 /// The commit this library was built from (`LAYERFS_BUILD_COMMIT`), empty
 /// when the build named none.

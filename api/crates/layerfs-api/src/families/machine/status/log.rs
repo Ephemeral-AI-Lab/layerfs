@@ -20,7 +20,8 @@ pub(crate) const CALL: Call = call(
 )
 .quiet()
 .form(&FORM)
-.paged(Paging::Cursor);
+.paged(Paging::Cursor)
+.read_only();
 
 /// Runs `machine.log`: the last `limit` lines, oldest first, or with
 /// `cursor` the lines before it; `next_cursor` continues with the lines

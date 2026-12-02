@@ -60,7 +60,8 @@ pub(crate) const CALL: Call = call(
 .scoped(Rule::File(&["path", "paths"]))
 .form(&FORM)
 .paged(Paging::Cursor)
-.agent();
+.agent()
+.read_only();
 
 /// Runs `file.grep`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

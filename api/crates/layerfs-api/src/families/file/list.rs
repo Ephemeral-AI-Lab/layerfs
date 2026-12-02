@@ -45,7 +45,8 @@ pub(crate) const CALL: Call = call(
 .scoped(Rule::File(&["path"]))
 .form(&FORM)
 .paged(Paging::Cursor)
-.agent();
+.agent()
+.read_only();
 
 /// Runs `file.list`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
