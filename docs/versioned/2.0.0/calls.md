@@ -10,9 +10,9 @@ one file per call under its family in
 help, and the Node and Python functions are all built from that table, so
 the three front ends take the same arguments.
 
-There are 85 calls in ten families: `home` 6, `project` 8, `branch` 6,
-`commit` 3, `file` 14, `sandbox` 7, `workspace` 8, `machine` 14, `store` 13
-and `backup` 6. `layerfs help` lists them, `layerfs help <family> [<call>]`
+There are 92 calls in ten families: `home` 6, `project` 9, `branch` 6,
+`commit` 3, `file` 14, `sandbox` 8, `workspace` 9, `machine` 15, `store` 15
+and `backup` 7. `layerfs help` lists them, `layerfs help <family> [<call>]`
 prints one family or one call, and `layerfs help --json` prints the whole
 table (each call's arguments and the form of its answer). Outside the table
 the command has `worker` (a machine's worker process), `help` and

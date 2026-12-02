@@ -41,8 +41,8 @@ writes `calls.json`, `pairs.html` and `layerfs-call-surface.html` only when
 every rule passes. `python3 -I build.py "$PWD" --today <repo>` re-extracts
 `today-table.json` from a checkout.
 
-90 calls in 10 families: project 8, file 14, sandbox 8, workspace 9, branch 6,
-commit 3, home 6, machine 15, store 14, backup 7 (version 20 removed
+92 calls in 10 families: project 9, file 14, sandbox 8, workspace 9, branch 6,
+commit 3, home 6, machine 15, store 15, backup 7 (version 20 removed
 `home.leftovers` and `home.prune`; `workspace.changes` arrived on 2026-11-30;
 S1 added the three `tree` calls, `workspace.doctor` and `backup.test_write`;
 see DECISIONS.md).

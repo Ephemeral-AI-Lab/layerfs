@@ -46,7 +46,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters"
+          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters",
+          "redact": true
         }
       ],
       "stdin": null,
@@ -250,7 +251,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries both Commits and the filters"
+          "help": "the `next_cursor` of the page before; it carries both Commits and the filters",
+          "redact": true
         }
       ],
       "stdin": null,

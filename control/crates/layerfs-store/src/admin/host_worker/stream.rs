@@ -28,7 +28,7 @@
 //! change is printed once, and the worker builds it from its frames under
 //! the same budget, holding one frame and that value.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::admin::host_worker::write::{header, InputKind};
+use crate::admin::host_worker::write::{cli_json, cli_usage, header, InputKind, CLI_JSON};
 use layerfs_home::json;
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_machine::route::{
@@ -54,7 +54,10 @@ enum Item {
 }
 
 fn not_json(why: &str) -> SdkRefusal {
-    refused("InvalidInput", format!("the input is not JSON: {why}"))
+    cli_json(refused(
+        "InvalidInput",
+        format!("the input is not JSON: {why}"),
+    ))
 }
 
 fn unreadable(error: std::io::Error) -> SdkRefusal {
@@ -93,9 +96,27 @@ pub(crate) fn send(
             }
         })
         .map_err(|error| refused("Failed", format!("cannot start the input reader: {error}")))?;
+    let mut sent = 0usize;
     loop {
         let item = match received.recv_timeout(STREAM_KEEPALIVE) {
-            Ok(item) => item?,
+            Ok(Ok(item)) => item,
+            // A list that does not parse before its first change is a wrong
+            // command line, not a call refused: nothing was sent.
+            Ok(Err(refusal))
+                if kind == InputKind::Changes
+                    && sent == 0
+                    && refusal.detail.get(CLI_JSON).is_some() =>
+            {
+                return Err(cli_usage(refusal))
+            }
+            Ok(Err(mut refusal)) => {
+                // the marker is the CLI's; a later parse error stays a
+                // refusal, whose detail must be the library's alone
+                if let SdkValue::Map(fields) = &mut refusal.detail {
+                    fields.retain(|(name, _)| name != CLI_JSON);
+                }
+                return Err(refusal);
+            }
             Err(RecvTimeoutError::Timeout) => {
                 sender.wait()?;
                 continue;
@@ -107,7 +128,10 @@ pub(crate) fn send(
         match (kind, item) {
             (_, Item::Piece(piece)) => sender.content(&piece)?,
             (InputKind::Content, Item::End) => return sender.end_content(),
-            (_, Item::Change(change)) => send_change(change, sender)?,
+            (_, Item::Change(change)) => {
+                send_change(change, sender)?;
+                sent += 1;
+            }
             (InputKind::Changes, Item::End) => return Ok(()),
         }
     }
@@ -126,7 +150,10 @@ fn split_content(mut change: SdkValue) -> Result<(SdkValue, Option<SdkValue>), S
         .iter()
         .position(|(name, _)| matches!(name.as_str(), "content" | "bytes"))
     {
-        Some(at) if write => {
+        // Only text and bytes travel as data frames. Any other content is
+        // left in the change, so the engine names the change that is wrong
+        // (with its `detail.index`) instead of the sender refusing it here.
+        Some(at) if write && matches!(fields[at].1, SdkValue::Text(_) | SdkValue::Bytes(_)) => {
             let content = fields.remove(at).1;
             fields.push(("streamed".to_owned(), SdkValue::Bool(true)));
             Some(content)

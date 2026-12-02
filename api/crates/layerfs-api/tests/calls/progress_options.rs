@@ -16,7 +16,7 @@ fn declaring(option: &str) -> Vec<String> {
 
 #[test]
 fn progress_and_exec_functions_are_declared_by_their_calls() {
-    // six of them doctors: each finished thing is one event
+    // seven of them doctors: each finished thing is one event
     assert_eq!(
         declaring("on_progress"),
         [

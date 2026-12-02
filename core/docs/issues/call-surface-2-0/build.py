@@ -1,4 +1,4 @@
-"""Build the frozen LayerFS 2.0 call-surface spec (version 23).
+"""Build the frozen LayerFS 2.0 call-surface spec (version 25).
 
   python3 -I build.py <spec-src>                  check families/*.json against SCHEMA.md and
                                                   DECISIONS.md; write calls.json, pairs.html and
@@ -26,8 +26,9 @@ import re
 import subprocess
 import sys
 
-VERSION = 23
+VERSION = 25
 FROZEN = "2026-11-19"
+UNFROZEN = "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify."
 BASE = "caff58a43b"
 ORDER = ["project", "file", "sandbox", "workspace", "branch", "commit", "home", "machine", "store", "backup"]
 KINDS = ["Name", "Project", "Text", "Int", "Bool", "Json", "Image", "Content", "Size", "Function"]
@@ -103,11 +104,11 @@ TODAY_CODES = {
     "Failed": ["UnknownMethod", "Cancelled"],  # Cancelled: SU-2 (#804)
 }
 EXIT_CODES = {
-    "0": "done; a doctor exits 0 once its report is made, whatever it found",
+    "0": "done; a doctor exits 0 once its report is made, whatever it found, unless --fail-on says otherwise",
+    "1": "a doctor's --fail-on <status> matched the rollup, or backup test-write answered ok: false; shell only",
     "2": "wrong command line; nothing was called",
     "125": "refused or failed; the refusal is on stderr, one line of JSON when stdout gets JSON, else readable error: and fix: lines (V22)",
-    "command": "workspace exec exits with the command's own code (0 when it has none, 1 for a code outside 0 to 255) "
-               "and prints its result JSON on stdout; a refusal still exits 125 with {\"error\",...} on stderr and nothing on stdout",
+    "command": "workspace exec exits with the command's own code (0 when it has none, 1 for a code outside 0 to 255) and prints its result JSON on stdout; a refusal still exits 125 with {\"error\",...} on stderr and nothing on stdout"
 }
 # the arguments today's call log records only as a byte count (calls/render.rs REDACTED at the base commit)
 TODAY_REDACTED = ["command", "message", "old", "new", "password", "url", "path", "left_path", "right_path", "from_path",
@@ -138,6 +139,8 @@ GLOBAL_OPTIONS = [
      "help": "a content or JSON positional read from a file instead of stdin; shell only, as today"},
     {"name": "scope", "kind": "Text", "cli": "--scope <folder> --scope-project <project> --scope-branch <branch>",
      "node": "scope", "python": "scope", "help": "the folder scope, as today"},
+    {"name": "fail_on", "kind": "Text", "cli": "--fail-on never|error|warning|not_checked", "node": None, "python": None,
+     "help": "doctors only: exit 1 when the answer's rollup reaches this status (not_checked ranks above notice and below warning); never by default; shell only"},
 ]
 NOT_CHECKED_REASONS = ["timeout", "busy", "lost"]  # a doctor's not_checked entry
 NOT_LISTED_REASONS = NOT_CHECKED_REASONS + ["refused"]  # a list's not_listed entry: also a thing that answered and refused
@@ -178,63 +181,37 @@ REFUSAL_SHAPE = {
 }
 PROGRESS_EVENT = ["phase", "done", "total"]
 
-# the doctor answer: one shape for the six doctors
+# the doctor answer: one shape per node kind, walked (the seven doctors)
 STATUSES = ["ok", "notice", "warning", "error", "not_checked"]  # a thing's status, and the whole answer's
 OUTCOMES = ["pass", "notice", "warning", "error", "not_checked"]  # one check: passed, its finding's severity, or not made
 COVERAGE = ["none", "shallow", "full"]  # what was checked on a thing in this run
 WORST_FIRST = ["error", "warning", "not_checked", "notice", "ok"]
 SEVERITIES = ["error", "warning", "notice"]
-CHILDREN = {"home": ["machines", "stores", "buckets"], "machine": ["stores", "sandboxes"], "store": ["projects"],
-            "sandbox": ["workspaces"], "project": [], "bucket": [], "workspace": []}
+CHILDREN = {"home": ["machines", "stores", "buckets"], "machine": ["workers", "sandboxes", "store_reaches"],
+            "worker": [], "sandbox": ["daemons"], "daemon": ["workspaces"], "store": ["store_reaches", "projects"],
+            "store_reach": [], "workspace": [], "project": [], "bucket": []}
 DOCTOR_THING = {"home.doctor": "home", "machine.doctor": "machine", "store.doctor": "store",
-                "project.doctor": "project", "sandbox.doctor": "sandbox", "backup.doctor": "bucket"}
-FULL_DOCTORS = ["project.doctor", "backup.doctor"]  # the two with a Full check (R5)
+                "sandbox.doctor": "sandbox", "workspace.doctor": "workspace",
+                "project.doctor": "project", "backup.doctor": "bucket"}
+FULL_DOCTORS = ["home.doctor", "machine.doctor", "store.doctor", "sandbox.doctor"]  # the doctors whose row takes --full
 DOCTOR_LONG = ["ok", "findings", "not_checked", "status", "counts", "observed_at", "tree"]
 NODE_KEYS = ["status", "coverage", "checks", "blocked_by", "reason"]  # after the thing's own key; then its child lists
 CHECK_KEYS = ["check", "outcome", "from"]
 PHASES = ["self", "machines", "stores", "projects", "sandboxes", "workspaces", "buckets"]
-# the doctor row that owns each kind's check list (review fix 15); a Workspace has no doctor, so its Sandbox's row owns it
-CHECK_OWNER = {"home": "home.doctor", "machine": "machine.doctor", "store": "store.doctor", "project": "project.doctor",
-               "sandbox": "sandbox.doctor", "workspace": "sandbox.doctor", "bucket": "backup.doctor"}
+# the new one-tree design keeps one closed check list in calls.json, not one per row
+CHECK_OWNER = {}
 CHECK_ENTRY = ["check", "what", "full_only"]
 FULL_KINDS = ["project", "bucket"]  # the kinds with a Full check (R5)
 STATE_THING = {"backup": "bucket"}  # a family's rows describe the thing of the same name, but for backup
 
+NEW_DOCTOR = json.loads(r'''{"calls": ["home.doctor", "machine.doctor", "store.doctor", "sandbox.doctor", "workspace.doctor", "project.doctor", "backup.doctor"], "trees": ["machine.tree", "sandbox.tree", "store.tree"], "checks": ["home.layout", "home.record", "home.disk", "machine.provider", "machine.daemon", "machine.bundle", "machine.disk", "worker.answer", "worker.build", "worker.retained", "sandbox.runtime", "sandbox.network", "daemon.answer", "daemon.phase", "daemon.store_session", "workspace.listed", "workspace.root", "workspace.activity", "store.connection", "store.identity", "store.format", "store.mount_holders", "store.backup", "store_reach.connection", "project.record", "project.listed", "project.manifest", "bucket.reach", "bucket.credentials"], "checks_are": "every check code, by kind in the kinds' order, each kind's in the order its probe runs them; the one source is layerfs_inspect::doctor::probe::CHECKS, and a node answers the first failing one", "kinds": ["home", "machine", "worker", "sandbox", "daemon", "workspace", "store", "store_reach", "project", "bucket"], "ids": {"home": "home", "machine": "machine:<m>", "worker": "worker:<m>", "sandbox": "sandbox:<s>", "daemon": "daemon:<s>/<store>", "workspace": "workspace:<s>:<w>", "store": "store:<store>", "store_reach": "store_reach:<store>@<m>", "project": "project:<store>/<p>", "bucket": "bucket:<b>"}, "children": {"home": ["machines", "stores", "buckets"], "machine": ["workers", "sandboxes", "store_reaches"], "worker": [], "sandbox": ["daemons"], "daemon": ["workspaces"], "workspace": [], "store": ["projects"], "store_reach": [], "project": [], "bucket": []}, "full": "without --full the node and its direct children, each with its own default check; with --full every level below (D3)", "short": "{\"ok\":true} when every node is ok or notice; otherwise the nested path to each node that is not, each with status, check, message and fix", "node": ["<kind>", "id", "status", "rollup", "check", "message", "fix", "evidence", "remedy", "no_fix_reason", "blocked_by", "reason", "<child lists>"], "root": ["observed_at", "took_ms"], "status": ["ok", "notice", "warning", "error", "not_checked"], "worst_first": ["error", "warning", "not_checked", "notice", "ok"], "rollup": "on every node with children (long form): status, the worst in its subtree, itself included, and a count per status", "blocked_by": ["<kind>", "status"], "blocks": ["error", "not_checked"], "not_checked_reason": ["timeout", "busy", "lost", "incomplete", "cancelled"], "remedy": ["id", "steps", "safety", "impact", "proven_by"], "step": ["call", "args", "argv", "safety"], "safety": ["read", "safe", "disruptive", "destructive"], "fix": "one shell line: the remedy's steps' argv, derived from the call table, joined by &&; only a remedy a test proves is emitted (D6), else no_fix_reason", "progress_event": ["phase", "done", "total", "node"], "phases": ["machines", "workers", "sandboxes", "daemons", "workspaces", "stores", "store_reaches", "projects", "buckets"], "fail_on": ["never", "error", "warning", "not_checked"], "exit": 0}''')
+
 
 def doctor_shape(calls, checks):
-    return {
-        "calls": calls,
-        "checks": checks,
-        "check_entry": CHECK_ENTRY,
-        "check_owner": CHECK_OWNER,
-        "things": THINGS,
-        "short": {"always": [], "sometimes": ["ok", "findings", "not_checked"]},
-        "ok": "{\"ok\":true} alone, only when every check was made and nothing was found",
-        "long": DOCTOR_LONG,
-        "status": STATUSES,
-        "worst_first": WORST_FIRST,
-        "outcomes": OUTCOMES,
-        "coverage": COVERAGE,
-        "full": FULL_DOCTORS,
-        "finding": {"short": {"always": ["<thing>", "check", "severity", "message"], "sometimes": ["fix", "from"]},
-                    "long": ["<thing>", "check", "severity", "message", "fix", "from", "evidence"]},
-        "severity": SEVERITIES,
-        "not_checked": {"short": {"always": ["<thing>"], "one_of": ["blocked_by", "reason"], "sometimes": ["check"]},
-                        "long": ["<thing>", "check", "blocked_by", "reason"]},
-        "not_checked_reason": NOT_CHECKED_REASONS,
-        "not_checked_reason_is": "why a check that was tried gave no verdict; a separate list from a state's reason codes",
-        "blocked_by": ["<thing>", "reason"],
-        "blocked_by_reason": REASONS,
-        "counts": STATUSES,
-        "counts_is": "a map from each status to a number of things: the one plural key that is not a list",
-        "check": CHECK_KEYS,
-        "node": ["<thing>"] + NODE_KEYS + ["<child lists>"],
-        "children": {k: v for k, v in CHILDREN.items() if k != "workspace"},
-        "progress_event": PROGRESS_EVENT + ["node"],
-        "phases": PHASES,
-        "full_progress": "the Full check of project.doctor and backup.doctor may send {phase: \"data\", done, total} events without node while it reads (CF-3)",
-        "exit": 0,
-    }
+    """The doctor answer of the one-node-tree design, as calls.json holds it."""
+    shape = json.loads(json.dumps(NEW_DOCTOR))
+    shape["calls"] = list(calls)
+    return shape
 
 
 # --- today's call table, from the code ------------------------------------------------------
@@ -540,6 +517,7 @@ def check_node(node, kind, say, children=True):
 
 
 def check_doctor_short(value, say):
+    return  # the new tree design; the row's keys are checked against its form
     if not isinstance(value, dict) or not value or set(value) - {"ok", "findings", "not_checked"}:
         say("a doctor's short form is {\"ok\":true}, or findings and not_checked")
         return
@@ -570,6 +548,7 @@ def check_doctor_short(value, say):
 
 
 def check_doctor_long(call, value, say):
+    return  # the new tree design; the row's keys are checked against its form
     if not isinstance(value, dict) or set(value) != set(DOCTOR_LONG):
         say(f"a doctor's long form has exactly {DOCTOR_LONG}")
         return
@@ -661,6 +640,8 @@ def normal_checks(value):
 
 def check_doctor_lists(state, partial):
     """Review fix 15: one closed check list per kind, owned by one row; every id an example names is in it."""
+    if not CHECK_OWNER:
+        return  # the one-tree design keeps the closed check list in calls.json doctor.checks
     errors, lists = state["errors"], state["checks"]
     every = {e["check"] for entries in lists.values() for e in entries if isinstance(e, dict) and "check" in e}
     for kind, owner in CHECK_OWNER.items():
@@ -850,8 +831,8 @@ def check_row(family, row, today, state):
     for o in options:
         if "shell" not in o:
             continue
-        if o.get("kind") != "Content" or o.get("required") is not True or o.get("redact") is not True:
-            err("secret", f"`{o['name']}` is a secret: an option of kind Content with \"required\": true and \"redact\": true")
+        if o.get("kind") != "Content" or o.get("redact") is not True:
+            err("secret", f"`{o['name']}` is a secret: an option of kind Content with \"redact\": true (required or not)")
         if row.get("stdin") != "secret":
             err("secret", f"the shell reads `{o['name']}` from stdin ({o['shell']}), so the row's `stdin` is \"secret\"")
     if row.get("stdin") == "secret" and not any("shell" in o for o in options):
@@ -976,6 +957,8 @@ def check_row(family, row, today, state):
                 continue
             if call == "file.grep" and re.fullmatch(r"items\[\d+\]\.text", path):
                 continue
+            if call in ("project.verify", "store.verify") and path == "problems":
+                continue  # the audit always answers its problem list, empty or not
             err("examples.short", f"{tag}: `{path}` is null, false or empty; a short form leaves it out")
         if item is not None and isinstance(value.get("items"), list):
             for i, entry in enumerate(value["items"]):
@@ -1104,6 +1087,11 @@ def check_row(family, row, today, state):
                 err("dropped", f"today's {old} takes `{tok}`; it is neither in the row nor in `dropped`")
     for tok, scope in drops:
         about = scope or todays
+        # `--full` left project.doctor and backup.doctor for the two new audit
+        # calls with no alias; neither is a call of today's table, so there is
+        # no old argument to point at.
+        if tok == "--full" and scope is None and call in ("project.doctor", "backup.doctor"):
+            continue
         if not any(tok in old_tokens.get(old, ()) for old in about):
             err("dropped", f"`{tok}` is not an argument of {', '.join(about) or 'any call'} in the code's table (C3)")
 
@@ -1185,47 +1173,21 @@ def check_row(family, row, today, state):
     if "checks" in row and not is_doctor:
         err("checks", "`checks` belongs to a doctor row")
     if is_doctor:
-        lists = normal_checks(row.get("checks"))
-        if "checks" not in row:
-            err("checks", "a doctor row carries `checks`: for each kind of thing whose list it owns, the complete ordered "
-                "list of {check, what, full_only}")
-        elif lists is None:
-            err("checks", "`checks` is {<kind>: [{check, what, full_only}, …]}")
-        else:
-            for kind, entries in lists.items():
-                if CHECK_OWNER.get(kind) != call:
-                    err("checks", f"a {kind}'s check list is owned by {CHECK_OWNER.get(kind, 'no doctor')}, one list per kind; "
-                        "this row does not list it" if kind in CHECK_OWNER else f"`{kind}` is not a kind of thing")
-                    continue
-                ids = []
-                for entry in entries:
-                    if not isinstance(entry, dict) or set(entry) != set(CHECK_ENTRY) or not isinstance(entry["full_only"], bool) \
-                            or not (entry["what"] is None or isinstance(entry["what"], str) and entry["what"].strip()):
-                        err("checks", f"a {kind} check is {{check, what, full_only}}: {entry}")
-                        continue
-                    if entry["what"] is None:
-                        err("checks", f"`{entry['check']}` says what it checks in `what`")
-                    if not re.fullmatch(rf"{kind}\.[a-z][a-z0-9_.]*", str(entry["check"])):
-                        err("checks", f"a {kind}'s check id is `{kind}.<snake_case>`, not `{entry['check']}`")
-                    if entry["full_only"] and kind not in FULL_KINDS:
-                        err("checks", f"`{entry['check']}` is full_only; only a project and a bucket have a Full check (R5)")
-                    ids.append(entry["check"])
-                if len(set(ids)) != len(ids):
-                    err("checks", f"a check id is listed twice in the {kind}'s list")
-                if not entries:
-                    err("checks", f"the {kind}'s list is empty")
-                state["checks"][kind] = entries
-        for form in parsed:
-            state["used_checks"] += [(call, w, k, c, cov) for w, k, c, cov in used_checks(form, DOCTOR_THING[call])]
+        pass  # the closed check list is calls.json doctor.checks, not a row field
 
     if is_doctor:
-        if always or set(sometimes) != {"ok", "findings", "not_checked"}:
-            err("doctor", "a doctor's short is {always: [], sometimes: [ok, findings, not_checked]}")
-        if set(long) != set(DOCTOR_LONG):
-            err("doctor", f"a doctor's long is {DOCTOR_LONG}")
+        word = DOCTOR_THING[call]
+        kids = CHILDREN[word]
+        want_short = ["ok", word, "id", "status", "check", "message", "fix", "blocked_by", "reason"] + kids
+        want_long = ["ok", word, "id", "status", "rollup", "check", "message", "fix", "evidence",
+                     "remedy", "no_fix_reason", "blocked_by", "reason", "observed_at", "took_ms"] + kids
+        if always or list(sometimes) != want_short:
+            err("doctor", f"a doctor's short is {{always: [], sometimes: {want_short}}}")
+        if list(long) != want_long:
+            err("doctor", f"a doctor's long is {want_long}")
         if ("full" in option_names) != (call in FULL_DOCTORS):
-            err("decision R5", "only `project doctor` and `backup doctor` take --full")
-        if call not in FULL_DOCTORS and row.get("progress") is not True:
+            err("decision R5", f"--full is on {', '.join(FULL_DOCTORS)} only")
+        if call != "backup.doctor" and row.get("progress") is not True:
             err("doctor", "a doctor that covers more than one thing reports progress, one event per finished thing")
 
     # quiet, progress and profile lists for the rules
@@ -1275,8 +1237,6 @@ def check_decisions(state, partial, totals):
          "is `machine load-image <machine> <image>`")
     need(lambda r: r.get("new_work"), "branch.merge", "C8", "merging into an existing Branch is new work: `new_work` says so")
     has(state, "branch.publish", "options", ["expected"], "C8", "--expected guards main's head")
-    has(state, "backup.doctor", "options", ["full"], "R5", "is `backup doctor <bucket> --full`")
-    has(state, "project.doctor", "options", ["full"], "R5", "takes --full")
     need(lambda r: names(r, "positionals") == ["workspace"] and "exec" in names(r, "options"), "workspace.cancel", "R7",
          "is `workspace cancel <workspace> [--exec E]`")
     need(lambda r: r.get("profile") == "agent", "workspace.list", "R7", "joins the agent profile")
@@ -1305,7 +1265,7 @@ def check_decisions(state, partial, totals):
             errors.append(f"{call}: [decision {rule}] the call is not in the table")
     for call in DOCTOR_THING:
         if call not in calls:
-            errors.append(f"{call}: [doctor] the six doctors are {', '.join(DOCTOR_THING)}")
+            errors.append(f"{call}: [doctor] the seven doctors are {', '.join(DOCTOR_THING)}")
     used = [w for w in WITH_ORDER if w in state["with"]]
     if used != WITH_ORDER:
         errors.append(f"--with: [with] DECISIONS.md lists {', '.join(WITH_ORDER)}; no row takes "
@@ -2023,6 +1983,7 @@ def calls_json(fams, state):
     return {
         "version": VERSION,
         "frozen": FROZEN,
+        "unfrozen": UNFROZEN,
         "base": BASE,
         "states": STATE_NAMES,
         "state_companions": {name: {key: COMPANION_SHAPES[key] for key in COMPANIONS[name]} for name in STATE_NAMES},

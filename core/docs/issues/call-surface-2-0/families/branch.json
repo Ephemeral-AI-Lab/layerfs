@@ -45,7 +45,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries the filters only"
+          "help": "the `next_cursor` of the page before; it carries the filters only",
+          "redact": true
         }
       ],
       "stdin": null,

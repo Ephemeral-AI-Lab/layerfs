@@ -192,7 +192,8 @@ impl Audit<'_, '_> {
         let malformed = self.view.query(
             "SELECT count(*) FROM branch b WHERE layer_stack_id=?1 AND b.name<>'main'
              AND (blob_length(branch_id)!=17 OR byte_length(name)>63)
-             AND NOT EXISTS(SELECT 1 FROM branch_retired r WHERE r.branch_id=b.branch_id)",
+             AND NOT EXISTS(SELECT 1 FROM branch_retired r WHERE r.branch_id=b.branch_id)
+             AND NOT EXISTS(SELECT 1 FROM layer_stack_retired s WHERE s.layer_stack_id=b.layer_stack_id)",
             vec![Param::Bytes(id.clone())],
         )?;
         if malformed

@@ -121,7 +121,8 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
             });
         }
         InputKind::Changes => {
-            let text = String::from_utf8(bytes).map_err(|_| not_json("it is not UTF-8"))?;
+            let text =
+                String::from_utf8(bytes).map_err(|_| cli_usage(not_json("it is not UTF-8")))?;
             let list = match layerfs_home::json::parse(&text) {
                 Ok(SdkValue::List(list)) => list,
                 Ok(_) => {
@@ -130,7 +131,7 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
                         "`changes` must be a list of changes",
                     ))
                 }
-                Err(error) => return Err(not_json(&error.0)),
+                Err(error) => return Err(cli_usage(not_json(&error.0))),
             };
             drop(text);
             let changes = list
@@ -149,7 +150,30 @@ fn input_error(error: std::io::Error) -> SdkRefusal {
 }
 
 fn not_json(why: &str) -> SdkRefusal {
-    refused("InvalidInput", format!("the input is not JSON: {why}"))
+    cli_json(refused(
+        "InvalidInput",
+        format!("the input is not JSON: {why}"),
+    ))
+}
+
+/// The detail key that says a refusal is the input's JSON, not its shape.
+pub(crate) const CLI_JSON: &str = "cli_json";
+
+/// The detail key the CLI reads to answer a deferred input that is not
+/// JSON as a wrong command line (exit 2) instead of a refusal (125).
+pub(crate) const CLI_USAGE: &str = "cli_usage";
+
+/// `refusal` marked as the input's JSON.
+pub(crate) fn cli_json(mut refusal: SdkRefusal) -> SdkRefusal {
+    refusal.detail = layerfs_home::disk::with_field(refusal.detail, CLI_JSON, SdkValue::Bool(true));
+    refusal
+}
+
+/// `refusal` marked as a command-line error of the deferred input.
+pub(crate) fn cli_usage(mut refusal: SdkRefusal) -> SdkRefusal {
+    refusal.detail =
+        layerfs_home::disk::with_field(refusal.detail, CLI_USAGE, SdkValue::Bool(true));
+    refusal
 }
 
 /// One public change record as the Store takes it.

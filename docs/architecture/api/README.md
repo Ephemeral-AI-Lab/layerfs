@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node and a local MCP server) that expose its 85 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 85 in `admin`).
+The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node and a local MCP server) that expose its 92 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 92 in `admin`).
 
 | | |
 | --- | --- |
@@ -35,7 +35,7 @@ The public surface: the `layerfs-api` call table with its one dispatcher, and th
 | Part | What it holds | Source |
 | --- | --- | --- |
 | `families()` | the ten families in help order: `home`, `project`, `branch`, `commit`, `file`, `sandbox`, `workspace`, `machine`, `store`, `backup` | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs) |
-| `calls/` | the table types, argument checks, folder scope, dispatcher, argv rendering, key casing, the short and long answer forms, refusals, text form, platform policy and call context; `calls/doctor/` holds the six doctors' shared answer, which is no family | [`dispatch/`](../../../api/crates/layerfs-api/src/dispatch), [Calls](calls/README.md) |
+| `calls/` | the table types, argument checks, folder scope, dispatcher, argv rendering, key casing, the short and long answer forms, refusals, text form, platform policy and call context; `calls/doctor/` holds the seven doctors' shared answer, which is no family | [`dispatch/`](../../../api/crates/layerfs-api/src/dispatch), [Calls](calls/README.md) |
 | `<family>/` | one file per call, `<family>/<call>.rs`; the family's `mod.rs` lists them in help order. Each `run` builds one typed request and calls one control-crate function | [`src/`](../../../api/crates/layerfs-api/src), [SDK](sdk/README.md) |
 | Entry points | `calls()`, `find`, `table_json`, `call`, `call_scoped`, `call_json` | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs) |
 | Re-exports | the control-crate paths the front ends need (`home`, `worker`, `daemon`, `ProjectApi`, `WorkspaceApi`), so front ends reach control through this crate | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs) |
@@ -84,7 +84,7 @@ give each call's own arguments, answer and errors.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
-| [`table.rs`](../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host | 85 calls in ten families; one source file per call; refusals before any effect |
+| [`table.rs`](../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host | 92 calls in ten families; one source file per call; refusals before any effect |
 | [`coverage.test.mjs`](../../../api/node/test/drift/coverage.test.mjs) | `node --test api/node/test/drift/coverage.test.mjs` | macOS or Linux, with the built addon and CLI | every front end matches the table |
 | [`file-history.mjs`](../../../api/node/examples/file-history.mjs) | `node api/node/examples/file-history.mjs` | macOS or Linux, with the built addon | a Store, Init, file writes and history reads |
 

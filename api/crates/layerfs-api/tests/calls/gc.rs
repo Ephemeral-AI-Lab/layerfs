@@ -408,6 +408,9 @@ fn plant_mount(home: &Path, sandbox: &str) {
 /// and `branch remove` stay `InUse` (mounts active). The Store doctor reports
 /// it as the `store.mount_holders` warning of the lean doctor, never as a
 /// leftover it releases itself (V20-4).
+// The doctor's `machine.provider` check needs the machine adapters; a build
+// without them answers `error` for the host machine and blocks the Store.
+#[cfg(feature = "machine")]
 #[test]
 fn a_live_mount_intent_of_a_forgotten_sandbox_keeps_holding_the_store() {
     let (home, folder) = project();

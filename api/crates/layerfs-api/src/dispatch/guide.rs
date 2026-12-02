@@ -752,6 +752,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("workspace.unmount", "layerfs workspace unmount box:work"),
     ("workspace.status", "layerfs workspace status box:work"),
+    ("workspace.changes", "layerfs workspace changes box:work --limit 10"),
     ("workspace.doctor", "layerfs workspace doctor box:work"),
     ("machine.list", "layerfs machine list --with live"),
     ("machine.get", "layerfs machine get docker --with live"),

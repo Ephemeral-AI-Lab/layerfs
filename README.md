@@ -69,11 +69,11 @@ https://github.com/user-attachments/assets/70c25887-86a1-4d81-bd78-571cf1c09a18
   daemon for each Store mounted in it. It reports CPU, memory and pids per Workspace,
   cancels running commands on request, and every Sandbox outside `macos-host` gets a
   network of its own.
-- **One call table, every language.** 85 calls in ten families with the same arguments,
+- **One call table, every language.** 92 calls in ten families with the same arguments,
   answers and refusals in the native `layerfs` command, Node (`@layerfs/node`) and an
   MCP server ([`api/`](api/README.md)). The 2.0.0 release also shipped a Python package;
   it has since been removed. A
-  refusal comes with its fix where there is one, and six doctors check a home without
+  refusal comes with its fix where there is one, and seven doctors check a home without
   changing it.
 
 The [2.0.0 manual](docs/versioned/2.0.0/README.md) has the details, and its

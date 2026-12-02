@@ -1,7 +1,7 @@
 {
  "version": 25,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -117,14 +117,6 @@
    "help": "progress events; only on the calls whose row says progress"
   },
   {
-   "name": "fail_on",
-   "kind": "Text",
-   "cli": "--fail-on never|error|warning|not_checked",
-   "node": null,
-   "python": null,
-   "help": "doctors only: exit 1 when the answer's rollup reaches this status (not_checked ranks above notice and below warning); never by default; shell only"
-  },
-  {
    "name": "text",
    "kind": "Bool",
    "cli": "--text",
@@ -163,16 +155,24 @@
    "node": "scope",
    "python": "scope",
    "help": "the folder scope, as today"
+  },
+  {
+   "name": "fail_on",
+   "kind": "Text",
+   "cli": "--fail-on never|error|warning|not_checked",
+   "node": null,
+   "python": null,
+   "help": "doctors only: exit 1 when the answer's rollup reaches this status (not_checked ranks above notice and below warning); never by default; shell only"
   }
  ],
  "doctor": {
   "calls": [
+   "project.doctor",
+   "sandbox.doctor",
+   "workspace.doctor",
    "home.doctor",
    "machine.doctor",
    "store.doctor",
-   "sandbox.doctor",
-   "workspace.doctor",
-   "project.doctor",
    "backup.doctor"
   ],
   "trees": [
@@ -1051,7 +1051,7 @@
        "{\"ok\":true}",
        "its manifest is missing (Ephemeral-AI-Lab/layerfs#749): {\"project\":\"shop/web\",\"status\":\"error\",\"check\":\"project.manifest\",\"message\":\"its manifest is missing\"}"
       ],
-      "long": "{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"status\":\"error\",\"check\":\"project.manifest\",\"message\":\"its manifest is missing\",\"evidence\":{\"store\":\"shop\"},\"remedy\":null,\"no_fix_reason\":\"no call restores a project's manifest\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+      "long": "{\"ok\":false,\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"status\":\"error\",\"rollup\":null,\"check\":\"project.manifest\",\"message\":\"its manifest is missing\",\"fix\":null,\"evidence\":{\"store\":\"shop\"},\"remedy\":null,\"no_fix_reason\":\"no call restores a project's manifest\",\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
      "dropped": [
       {
@@ -2675,7 +2675,8 @@
       {
        "name": "cursor",
        "kind": "Text",
-       "help": "the `next_cursor` of the page before; it carries the filters"
+       "help": "the `next_cursor` of the page before; it carries the filters",
+       "redact": true
       }
      ],
      "stdin": null,
@@ -3287,72 +3288,6 @@
      "new_work": "The call moves from the `logs` family; the reader is today's (last lines, oldest first, 64 KiB a call). Changes: one cursor that reads older lines (`before` today), `lines` to `items`, `has_more` and `before` to `next_cursor`. Following (today's `cursor`, the lines after) is not in 2.0."
     },
     {
-     "call": "sandbox.tree",
-     "badge": "new",
-     "today": [],
-     "help": "a Sandbox and its daemons, from the records; with --full, their Workspaces too",
-     "cli": "layerfs sandbox tree <sandbox> [--full]",
-     "positionals": [
-      {
-       "name": "sandbox",
-       "kind": "Name"
-      }
-     ],
-     "options": [
-      {
-       "name": "full",
-       "kind": "Bool",
-       "help": "every level below; else the Sandbox and its daemons"
-      }
-     ],
-     "stdin": null,
-     "with": {},
-     "paging": null,
-     "progress": false,
-     "quiet": false,
-     "profile": "full",
-     "short": {
-      "always": [
-       "sandbox",
-       "id"
-      ],
-      "sometimes": [
-       "image",
-       "state",
-       "op",
-       "blocked_by",
-       "reason",
-       "fix",
-       "daemons",
-       "daemons_count",
-       "more"
-      ]
-     },
-     "long": [
-      "sandbox",
-      "id",
-      "machine",
-      "image",
-      "state",
-      "op",
-      "blocked_by",
-      "reason",
-      "fix",
-      "daemons",
-      "daemons_count",
-      "more"
-     ],
-     "item": null,
-     "examples": {
-      "short": [
-       "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"image\":\"rust:1.85.1\",\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"more\":true}]}"
-      ],
-      "long": "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"machine\":\"docker\",\"image\":\"rust:1.85.1\",\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"sandbox\":\"agent-a\",\"store\":\"lab\",\"workspaces\":null,\"workspaces_count\":null,\"workspaces_not_listed\":null,\"more\":true}],\"daemons_count\":null,\"more\":null}"
-     },
-     "dropped": [],
-     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes."
-    },
-    {
      "call": "sandbox.doctor",
      "badge": "new",
      "today": [],
@@ -3417,7 +3352,7 @@
        "its daemon's Store session is stale: {\"sandbox\":\"dev\",\"daemons\":[{\"daemon\":\"dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\"}]}",
        "its machine does not answer: {\"sandbox\":\"sim-1\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}"
       ],
-      "long": "{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"ok\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"daemons\":[{\"daemon\":\"dev/lab\",\"id\":\"daemon:dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\",\"evidence\":{\"store\":\"lab\",\"session\":\"stale\"},\"remedy\":null,\"no_fix_reason\":\"removing the Sandbox leaves its mount holder (Ephemeral-AI-Lab/layerfs#748)\"}]}"
+      "long": "{\"ok\":true,\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"ok\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"daemons\":[{\"daemon\":\"dev/lab\",\"id\":\"daemon:dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\",\"evidence\":{\"store\":\"lab\",\"session\":\"stale\"},\"remedy\":null,\"no_fix_reason\":\"removing the Sandbox leaves its mount holder (Ephemeral-AI-Lab/layerfs#748)\"}]}"
      },
      "dropped": [
       {
@@ -3459,6 +3394,76 @@
        "why": "always skipped today: a check that is never made is left out"
       }
      ]
+    },
+    {
+     "call": "sandbox.tree",
+     "badge": "new",
+     "today": [],
+     "help": "a Sandbox and its daemons, from the records; with --full, their Workspaces too",
+     "cli": "layerfs sandbox tree <sandbox> [--full]",
+     "positionals": [
+      {
+       "name": "sandbox",
+       "kind": "Name"
+      }
+     ],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below; else the Sandbox and its daemons"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "sandbox",
+       "id"
+      ],
+      "sometimes": [
+       "image",
+       "state",
+       "op",
+       "blocked_by",
+       "reason",
+       "fix",
+       "daemons",
+       "daemons_count",
+       "more"
+      ]
+     },
+     "long": [
+      "sandbox",
+      "id",
+      "machine",
+      "image",
+      "state",
+      "op",
+      "blocked_by",
+      "reason",
+      "fix",
+      "daemons",
+      "daemons_count",
+      "more"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"image\":\"rust:1.85.1\",\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"more\":true}]}"
+      ],
+      "long": "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"machine\":\"docker\",\"image\":\"rust:1.85.1\",\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"sandbox\":\"agent-a\",\"store\":\"lab\",\"workspaces\":null,\"workspaces_count\":null,\"workspaces_not_listed\":null,\"more\":true}],\"daemons_count\":null,\"more\":null}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes.",
+     "states": {
+      "reasons": [],
+      "ops": []
+     }
     }
    ]
   },
@@ -4316,7 +4321,7 @@
        "an uncertain outcome (Ephemeral-AI-Lab/layerfs#747): {\"workspace\":\"dev:agent\",\"status\":\"error\",\"check\":\"workspace.activity\",\"message\":\"an outcome of its writes is uncertain\"}",
        "its daemon does not answer: {\"workspace\":\"dev:agent\",\"status\":\"not_checked\",\"blocked_by\":{\"daemon\":\"dev/lab\",\"status\":\"error\"}}"
       ],
-      "long": "{\"workspace\":\"dev:agent\",\"id\":\"workspace:dev:agent\",\"status\":\"ok\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+      "long": "{\"ok\":true,\"workspace\":\"dev:agent\",\"id\":\"workspace:dev:agent\",\"status\":\"ok\",\"rollup\":null,\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
      "dropped": [],
      "new_work": "Ephemeral-AI-Lab/layerfs#829, built in S1 (Ephemeral-AI-Lab/layerfs#896): the Workspace node `sandbox doctor --full` gives, on its own: workspace.listed, workspace.root, workspace.activity; not_checked with blocked_by when its daemon, Sandbox or machine is not usable. No --full."
@@ -5892,7 +5897,7 @@
        "{\"ok\":true}",
        "the Docker Engine does not answer: {\"id\":\"home\",\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\"}]}"
       ],
-      "long": "{\"id\":\"home\",\"status\":\"ok\",\"rollup\":{\"status\":\"notice\",\"ok\":3,\"notice\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"notice\",\"check\":\"machine.provider\",\"message\":\"stopped\",\"evidence\":{\"state\":\"stopped\"}},{\"machine\":\"macos-host\",\"id\":\"machine:macos-host\",\"status\":\"ok\"}],\"stores\":[{\"store\":\"shop\",\"id\":\"store:shop\",\"status\":\"ok\"}]}"
+      "long": "{\"ok\":true,\"home\":\"home\",\"id\":\"home\",\"status\":\"ok\",\"rollup\":{\"status\":\"notice\",\"ok\":3,\"notice\":1},\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"notice\",\"check\":\"machine.provider\",\"message\":\"stopped\",\"evidence\":{\"state\":\"stopped\"}},{\"machine\":\"macos-host\",\"id\":\"machine:macos-host\",\"status\":\"ok\"}],\"stores\":[{\"store\":\"shop\",\"id\":\"store:shop\",\"status\":\"ok\"}],\"buckets\":[]}"
      },
      "dropped": [
       {
@@ -6091,7 +6096,7 @@
       "short": [
        "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}]}"
       ],
-      "long": "{\"items\":[{\"machine\":\"dev\",\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"os_image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"sim-website\"],\"stores_count\":null,\"sandboxes\":[],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}]}"
+      "long": "{\"items\":[{\"machine\":\"dev\",\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"loopback\":null,\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"loopback\":null,\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"os_image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"sim-website\"],\"stores_count\":null,\"sandboxes\":[],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}]}"
      },
      "dropped": [],
      "new_work": "The probe exists today and becomes opt-in; a records-only answer is new. The six states and the reason codes are new: today the record holds running, stopped or failed with a sentence in `error`, and the answer says running, stopped, failed, missing, unknown, creating, removing, unresolved or unsupported. The record must also keep the reason code a start or a live read found (`outdated` today is only a sentence), so that a records-only read answers it. The observation file that holds `observed_at` beside each record is new, as is the rule that a live read writes the record only when the state word or its reason changes (today a read writes nothing).",
@@ -6198,7 +6203,7 @@
        "--with live: {\"platform\":\"lima\",\"state\":\"ready\",\"observed_at\":\"2026-11-18T09:16:59Z\",\"live\":{\"disk_free_bytes\":52613349376,\"tool_version\":\"1.2.3\",\"worker\":{\"protocol\":3,\"bundle\":\"8888888888888888888888888888888888888888888888888888888888888888\"}}}",
        "--with live, the probe did not answer: {\"platform\":\"lima\",\"state\":\"unknown\",\"observed_at\":\"2026-11-18T09:15:59Z\"}"
       ],
-      "long": "{\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"machine\":\"dev\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}"
+      "long": "{\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"machine\":\"dev\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"loopback\":null,\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}"
      },
      "dropped": [
       {
@@ -6944,7 +6949,7 @@
        "already stopped: {\"unchanged\":true}",
        "--force with a Sandbox on it: {\"stopped_sandboxes\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
       ],
-      "long": "{\"ok\":true,\"unchanged\":false,\"stopped_sandboxes\":null,\"stopped_sandboxes_count\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"stopped_sandboxes\":null,\"stopped_sandboxes_count\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"unrecorded_writes\":null,\"unrecorded_writes_count\":null,\"running_writes\":null,\"running_writes_note\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
      },
      "dropped": [
       {
@@ -7181,6 +7186,96 @@
      "new_work": null
     },
     {
+     "call": "machine.doctor",
+     "badge": "new",
+     "today": [],
+     "help": "check a machine, then its worker, Sandboxes and Store reaches; with --full, every level below",
+     "cli": "layerfs machine doctor <machine> [--full]",
+     "positionals": [
+      {
+       "name": "machine",
+       "kind": "Name"
+      }
+     ],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below, each node with its own check; else the node and its direct children"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": true,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [],
+      "sometimes": [
+       "ok",
+       "machine",
+       "id",
+       "status",
+       "check",
+       "message",
+       "fix",
+       "blocked_by",
+       "reason",
+       "workers",
+       "sandboxes",
+       "store_reaches"
+      ]
+     },
+     "long": [
+      "ok",
+      "machine",
+      "id",
+      "status",
+      "rollup",
+      "check",
+      "message",
+      "fix",
+      "evidence",
+      "remedy",
+      "no_fix_reason",
+      "blocked_by",
+      "reason",
+      "observed_at",
+      "took_ms",
+      "workers",
+      "sandboxes",
+      "store_reaches"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"ok\":true}",
+       "the Docker Engine does not answer: {\"machine\":\"docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"sandboxes\":[{\"sandbox\":\"dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}]}"
+      ],
+      "long": "{\"ok\":false,\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1,\"not_checked\":2},\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"fix\":null,\"evidence\":{\"platform\":\"docker\"},\"remedy\":null,\"no_fix_reason\":\"starting the Docker Engine is outside LayerFS\",\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"sandboxes\":[{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"store_reaches\":[]}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
+     "off_table": [
+      {
+       "today": "layerfs doctor machine <machine>",
+       "now": "layerfs machine doctor <machine>",
+       "why": "one doctor per thing, a call of its family (no alias, R1)"
+      },
+      {
+       "today": "--timeout",
+       "now": "",
+       "why": "each thing has its own time budget"
+      },
+      {
+       "today": "--text",
+       "now": "--text",
+       "why": "the global option, as on every call"
+      }
+     ]
+    },
+    {
      "call": "machine.tree",
      "badge": "new",
      "today": [],
@@ -7251,97 +7346,11 @@
       "long": "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"machine\":\"docker\",\"recorded\":true}],\"sandboxes\":[{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"machine\":\"docker\",\"image\":\"rust:1.85.1\",\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"daemons\":null,\"daemons_count\":null,\"more\":true}],\"sandboxes_count\":null,\"store_reaches\":[{\"store_reach\":\"lab@docker\",\"id\":\"store_reach:lab@docker\",\"store\":\"lab\",\"machine\":\"docker\",\"reached\":true}],\"store_reaches_count\":null,\"more\":null}"
      },
      "dropped": [],
-     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes."
-    },
-    {
-     "call": "machine.doctor",
-     "badge": "new",
-     "today": [],
-     "help": "check a machine, then its worker, Sandboxes and Store reaches; with --full, every level below",
-     "cli": "layerfs machine doctor <machine> [--full]",
-     "positionals": [
-      {
-       "name": "machine",
-       "kind": "Name"
-      }
-     ],
-     "options": [
-      {
-       "name": "full",
-       "kind": "Bool",
-       "help": "every level below, each node with its own check; else the node and its direct children"
-      }
-     ],
-     "stdin": null,
-     "with": {},
-     "paging": null,
-     "progress": true,
-     "quiet": false,
-     "profile": "full",
-     "short": {
-      "always": [],
-      "sometimes": [
-       "ok",
-       "machine",
-       "id",
-       "status",
-       "check",
-       "message",
-       "fix",
-       "blocked_by",
-       "reason",
-       "workers",
-       "sandboxes",
-       "store_reaches"
-      ]
-     },
-     "long": [
-      "ok",
-      "machine",
-      "id",
-      "status",
-      "rollup",
-      "check",
-      "message",
-      "fix",
-      "evidence",
-      "remedy",
-      "no_fix_reason",
-      "blocked_by",
-      "reason",
-      "observed_at",
-      "took_ms",
-      "workers",
-      "sandboxes",
-      "store_reaches"
-     ],
-     "item": null,
-     "examples": {
-      "short": [
-       "{\"ok\":true}",
-       "the Docker Engine does not answer: {\"machine\":\"docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"sandboxes\":[{\"sandbox\":\"dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}]}"
-      ],
-      "long": "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1,\"not_checked\":2},\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"evidence\":{\"platform\":\"docker\"},\"remedy\":null,\"no_fix_reason\":\"starting the Docker Engine is outside LayerFS\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"sandboxes\":[{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}]}"
-     },
-     "dropped": [],
-     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
-     "off_table": [
-      {
-       "today": "layerfs doctor machine <machine>",
-       "now": "layerfs machine doctor <machine>",
-       "why": "one doctor per thing, a call of its family (no alias, R1)"
-      },
-      {
-       "today": "--timeout",
-       "now": "",
-       "why": "each thing has its own time budget"
-      },
-      {
-       "today": "--text",
-       "now": "--text",
-       "why": "the global option, as on every call"
-      }
-     ]
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes.",
+     "states": {
+      "reasons": [],
+      "ops": []
+     }
     }
    ]
   },
@@ -7672,10 +7681,11 @@
      "call": "store.connect",
      "badge": "reshaped",
      "today": [
-      "store.connect"
+      "store.connect",
+      "store.update"
      ],
      "help": "connect a PostgreSQL database as a Store, or change a connected one's address, login or setting",
-     "cli": "layerfs store connect <store> <url> [--user U] [--password-stdin] [--synchronous-commit local] [--dry-run]",
+     "cli": "layerfs store connect <store> <url> [--user U] [--password-stdin] [--auth A] [--machine M] [--synchronous-commit local] [--dry-run]",
      "positionals": [
       {
        "name": "store",
@@ -7699,6 +7709,16 @@
        "help": "its password; needed on a Store's first connect, else the saved one is kept; the shell reads it from stdin with --password-stdin",
        "redact": true,
        "shell": "--password-stdin"
+      },
+      {
+       "name": "auth",
+       "kind": "Name",
+       "help": "a saved login to use for this Store"
+      },
+      {
+       "name": "machine",
+       "kind": "Name",
+       "help": "the machine whose own address this connect sets; takes no --auth"
       },
       {
        "name": "synchronous_commit",
@@ -7747,7 +7767,7 @@
       "short": [
        "first connect: {\"projects\":[\"api\",\"web\"]}",
        "an empty database, or a connected Store changed: {\"ok\":true}",
-       "a dry run: {\"outcome\":\"tested\",\"here\":{\"ok\":true,\"latency_ms\":2,\"server_version\":\"17.6\"},\"machines\":[{\"machine\":\"lab\",\"ok\":false,\"step\":\"transport\",\"code\":\"Unavailable\",\"message\":\"machine lab cannot reach PostgreSQL Store shop-pg's server at db.internal: ...\"}]}"
+       "a dry run: {\"outcome\":\"tested\",\"here\":{\"ok\":true,\"latency_ms\":2,\"server_version\":\"17.6\"},\"machines\":[{\"machine\":\"lab\",\"step\":\"transport\",\"code\":\"Unavailable\",\"message\":\"machine lab cannot reach PostgreSQL Store shop-pg's server at db.internal: ...\"}]}"
       ],
       "long": "{\"ok\":true,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"outcome\":\"connected\",\"store\":\"shop-pg\",\"engine\":\"postgresql\",\"url\":\"postgres://db.internal:5432/shop\",\"user\":\"app\",\"synchronous_commit\":\"local\",\"machines\":[],\"here\":null}"
      },
@@ -7758,14 +7778,14 @@
        "why": "an existing thing is named by its own word, never `name`"
       },
       {
-       "today": "--auth",
-       "now": "--user, --password-stdin",
-       "why": "this computer is the one place a Store's URL and login are saved; machines attach and inherit both (owner, 2026-11-24)"
+       "today": "--url",
+       "now": "<url>",
+       "why": "a URL is this call positional; store.update is store.connect now"
       },
       {
-       "today": "--machine",
-       "now": "store attach",
-       "why": "no machine has an address of its own"
+       "today": "--clear",
+       "now": "(dropped)",
+       "why": "a machine own address is removed with store.disconnect --machine"
       }
      ],
      "new_work": "Owner, 2026-11-24: the login is given to connect itself, checked from this process before anything is saved; the user is kept in the record and the password in the home's secret folder (kind `login`, by Store). A connect of a connected Store changes its address, user, password or synchronous_commit, keeping what it is not given, and must reach the same Store (binding) first. `outcome` is connected for a new Store and updated otherwise. Saved logins by name, --auth and --machine are gone."
@@ -7851,10 +7871,10 @@
      "profile": "full",
      "short": {
       "always": [
-       "ok",
        "outcome"
       ],
       "sometimes": [
+       "ok",
        "latency_ms"
       ]
      },
@@ -7869,9 +7889,9 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true,\"outcome\":\"attached\",\"latency_ms\":3}",
-       "an attached machine checked again: {\"ok\":true,\"outcome\":\"checked\",\"latency_ms\":2}",
-       "a dry run: {\"ok\":true,\"outcome\":\"tested\",\"latency_ms\":3}"
+       "{\"outcome\":\"attached\",\"latency_ms\":3}",
+       "an attached machine checked again: {\"outcome\":\"checked\",\"latency_ms\":2}",
+       "a dry run: {\"outcome\":\"tested\",\"latency_ms\":3}"
       ],
       "long": "{\"ok\":true,\"outcome\":\"attached\",\"store\":\"shop-pg\",\"machine\":\"lab\",\"latency_ms\":3,\"server_version\":\"17.6\"}"
      },
@@ -8448,77 +8468,6 @@
      ]
     },
     {
-     "call": "store.tree",
-     "badge": "new",
-     "today": [],
-     "help": "a Store and its projects, from the records",
-     "cli": "layerfs store tree <store> [--full]",
-     "positionals": [
-      {
-       "name": "store",
-       "kind": "Name"
-      }
-     ],
-     "options": [
-      {
-       "name": "full",
-       "kind": "Bool",
-       "help": "every level below: a project has nothing under it, so the same nodes"
-      }
-     ],
-     "stdin": null,
-     "with": {},
-     "paging": null,
-     "progress": false,
-     "quiet": false,
-     "profile": "full",
-     "short": {
-      "always": [
-       "store",
-       "id",
-       "engine"
-      ],
-      "sometimes": [
-       "machine",
-       "machines",
-       "state",
-       "op",
-       "blocked_by",
-       "reason",
-       "fix",
-       "projects",
-       "projects_count",
-       "projects_not_listed",
-       "more"
-      ]
-     },
-     "long": [
-      "store",
-      "id",
-      "machine",
-      "engine",
-      "machines",
-      "state",
-      "op",
-      "blocked_by",
-      "reason",
-      "fix",
-      "projects",
-      "projects_count",
-      "projects_not_listed",
-      "more"
-     ],
-     "item": null,
-     "examples": {
-      "short": [
-       "{\"store\":\"shop\",\"id\":\"store:shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"projects\":[{\"project\":\"shop/api\",\"id\":\"project:shop/api\"},{\"project\":\"shop/web\",\"id\":\"project:shop/web\"}]}"
-      ],
-      "long": "{\"store\":\"shop\",\"id\":\"store:shop\",\"machine\":\"native\",\"engine\":\"sqlite\",\"machines\":null,\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"projects\":[{\"project\":\"shop/api\",\"id\":\"project:shop/api\",\"store\":\"shop\"},{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"store\":\"shop\"}],\"projects_count\":null,\"projects_not_listed\":null,\"more\":null}"
-     },
-     "dropped": [],
-     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes."
-    },
-    {
      "call": "store.doctor",
      "badge": "new",
      "today": [],
@@ -8589,7 +8538,7 @@
        "{\"ok\":true}",
        "an uncertain mount holder: {\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"check\":\"store.mount_holders\",\"message\":\"mount holder 77777777777777777777777777777777 of Sandbox dev on docker may still be active\"}"
       ],
-      "long": "{\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":\"store.mount_holders\",\"message\":\"mount holder 77777777777777777777777777777777 of Sandbox dev on docker may still be active\",\"evidence\":{\"holders\":[{\"operation\":\"77777777777777777777777777777777\",\"project\":\"app\",\"branch\":\"work\",\"workspace\":null,\"sandbox\":\"dev\",\"machine\":\"docker\",\"status\":\"live\",\"liveness\":\"uncertain\"}],\"holder_count\":1},\"remedy\":null,\"no_fix_reason\":\"the holder's custody is uncertain; releasing it may remove protection from a live Workspace\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"projects\":[{\"project\":\"lab/app\",\"id\":\"project:lab/app\",\"status\":\"ok\"}]}"
+      "long": "{\"ok\":false,\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":\"store.mount_holders\",\"message\":\"mount holder 77777777777777777777777777777777 of Sandbox dev on docker may still be active\",\"fix\":null,\"evidence\":{\"holders\":[{\"operation\":\"77777777777777777777777777777777\",\"project\":\"app\",\"branch\":\"work\",\"workspace\":null,\"sandbox\":\"dev\",\"machine\":\"docker\",\"status\":\"live\",\"liveness\":\"uncertain\"}],\"holder_count\":1},\"remedy\":null,\"no_fix_reason\":\"the holder's custody is uncertain; releasing it may remove protection from a live Workspace\",\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"store_reaches\":[],\"projects\":[{\"project\":\"lab/app\",\"id\":\"project:lab/app\",\"status\":\"ok\"}]}"
      },
      "dropped": [],
      "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
@@ -8615,6 +8564,81 @@
        "why": "the global option, as on every call"
       }
      ]
+    },
+    {
+     "call": "store.tree",
+     "badge": "new",
+     "today": [],
+     "help": "a Store and its projects, from the records",
+     "cli": "layerfs store tree <store> [--full]",
+     "positionals": [
+      {
+       "name": "store",
+       "kind": "Name"
+      }
+     ],
+     "options": [
+      {
+       "name": "full",
+       "kind": "Bool",
+       "help": "every level below: a project has nothing under it, so the same nodes"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "store",
+       "id",
+       "engine"
+      ],
+      "sometimes": [
+       "machine",
+       "machines",
+       "state",
+       "op",
+       "blocked_by",
+       "reason",
+       "fix",
+       "projects",
+       "projects_count",
+       "projects_not_listed",
+       "more"
+      ]
+     },
+     "long": [
+      "store",
+      "id",
+      "machine",
+      "engine",
+      "machines",
+      "state",
+      "op",
+      "blocked_by",
+      "reason",
+      "fix",
+      "projects",
+      "projects_count",
+      "projects_not_listed",
+      "more"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"store\":\"shop\",\"id\":\"store:shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"projects\":[{\"project\":\"shop/api\",\"id\":\"project:shop/api\"},{\"project\":\"shop/web\",\"id\":\"project:shop/web\"}]}"
+      ],
+      "long": "{\"store\":\"shop\",\"id\":\"store:shop\",\"machine\":\"native\",\"engine\":\"sqlite\",\"machines\":null,\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"projects\":[{\"project\":\"shop/api\",\"id\":\"project:shop/api\",\"store\":\"shop\"},{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"store\":\"shop\"}],\"projects_count\":null,\"projects_not_listed\":null,\"more\":null}"
+     },
+     "dropped": [],
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes.",
+     "states": {
+      "reasons": [],
+      "ops": []
+     }
     },
     {
      "call": "store.verify",
@@ -9072,7 +9096,7 @@
        "{\"ok\":true}",
        "the bucket refuses its key: {\"bucket\":\"r2\",\"status\":\"error\",\"check\":\"bucket.credentials\",\"message\":\"the bucket refuses the saved key (HTTP 403)\"}"
       ],
-      "long": "{\"bucket\":\"r2\",\"id\":\"bucket:r2\",\"status\":\"ok\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+      "long": "{\"ok\":true,\"bucket\":\"r2\",\"id\":\"bucket:r2\",\"status\":\"ok\",\"rollup\":null,\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
      "dropped": [
       {
@@ -9140,9 +9164,9 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"put\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"get\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"delete\",\"outcome\":\"ok\",\"evidence\":null}],\"retained\":null}"
+       "{\"steps\":[{\"step\":\"versioning\",\"outcome\":\"unsupported\"},{\"step\":\"put\",\"outcome\":\"ok\"},{\"step\":\"get\",\"outcome\":\"ok\"},{\"step\":\"delete\",\"outcome\":\"ok\"}]}"
       ],
-      "long": "{\"ok\":false,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"unsupported\",\"evidence\":null}],\"retained\":null}"
+      "long": "{\"ok\":true,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"unsupported\",\"evidence\":null}],\"retained\":null}"
      },
      "dropped": [],
      "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, §5): what `backup doctor --full` did, as its own call: one version-owned write, read and delete of one small object. It changes the bucket. One attempt: an uncertain write is reported, never resent."

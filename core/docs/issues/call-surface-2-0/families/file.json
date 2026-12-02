@@ -221,7 +221,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters"
+          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters",
+          "redact": true
         }
       ],
       "stdin": null,
@@ -338,7 +339,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters"
+          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters",
+          "redact": true
         }
       ],
       "stdin": null,
@@ -400,7 +402,7 @@
     {
       "call": "file.grep",
       "badge": "extended",
-      "note": "searches one pinned snapshot with regular expressions or literal text, with optional context, matching file names or per-file counts",
+      "note": "the pattern is literal text, as the code searches today (its help said regular expression); pattern first; <code>path</code> defaults to <code>/</code>; files that are not text are skipped and counted in <code>skipped_binary</code>; a cursor carries the Commit the first page read and the call's filters: given with another pin or other filters, or to another call, it is refused <code>InvalidInput</code>; when its Commit is gone, <code>NotFound</code>",
       "today": [
         "file.grep"
       ],
@@ -620,7 +622,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters"
+          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters",
+          "redact": true
         }
       ],
       "stdin": null,

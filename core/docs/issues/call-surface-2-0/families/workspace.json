@@ -35,7 +35,8 @@
     {
      "name": "cursor",
      "kind": "Text",
-     "help": "the `next_cursor` of the page before; it carries the filters"
+     "help": "the `next_cursor` of the page before; it carries the filters",
+     "redact": true
     }
    ],
    "stdin": null,
@@ -210,7 +211,7 @@
     },
     {
      "error": "InvalidInput",
-     "when": "the Branch is main, or the default name is empty or reserved",
+     "when": "the Branch is main, or the default name is empty or reserved; both or neither of --sandbox and --host; --path without --host, or not an empty directory the caller owns",
      "adds": [
       "fix"
      ]
@@ -225,7 +226,7 @@
   {
    "call": "workspace.exec",
    "badge": "reshaped",
-   "note": "runs one bash command in the Workspace's directory and waits for it. Short: <code>exit_code</code>, and <code>stdout</code> and <code>stderr</code> (empty strings when no output). A stream of at most 1 MiB is answered whole; a longer one answers its last 1 MiB and names the file that holds all of it (<code>stdout_file</code>, <code>stderr_file</code>: a path <code>sandbox files</code> reads, kept until the Workspace is unmounted). No total is capped. The shell exits with the command's own code and prints raw streams by default or a JSON result with <code>--json</code>; a refusal exits 125. A cancelled command answers <code>cancelled:true</code> and exit code 128 plus the signal. <code>--cwd</code> is a folder of the Workspace, as a path from its root; <code>--env K=V</code> repeats, and Node and Python pass one object; <code>--stdin</code> gives the command the caller's stdin, read whole before it starts (without it the command reads <code>/dev/null</code>); <code>--stream</code> writes the command's output to the caller's stdout and stderr and prints no result (Node and Python: the <code>stdout</code> and <code>stderr</code> functions), after the command ends, as today. <code>--progress</code> sends one event before the command starts, <code>{\"phase\":\"start\",\"done\":0,\"total\":1,\"exec\":\"exec-…\"}</code>: the id <code>workspace cancel --exec</code> takes. There is no timeout. A lost reply is the refusal <code>Unknown</code>, which carries <code>exec</code> and a <code>fix</code> naming <code>workspace cancel --exec</code>; the command is never run again. The shell's <code>--events</code> is gone",
+   "note": "runs one bash command in the Workspace's directory and waits for it. Short: <code>exit_code</code>, and <code>stdout</code> and <code>stderr</code> only when not empty. A stream of at most 1 MiB is answered whole; a longer one answers its last 1 MiB and names the file that holds all of it (<code>stdout_file</code>, <code>stderr_file</code>: a path <code>sandbox files</code> reads, kept until the Workspace is unmounted). No total is capped. The shell exits with the command's own code and prints the result JSON on stdout; a refusal exits 125. A cancelled command answers <code>cancelled:true</code> and exit code 128 plus the signal. <code>--cwd</code> is a folder of the Workspace, as a path from its root; <code>--env K=V</code> repeats, and Node and Python pass one object; <code>--stdin</code> gives the command the caller's stdin, read whole before it starts (without it the command reads <code>/dev/null</code>); <code>--stream</code> writes the command's output to the caller's stdout and stderr and prints no result (Node and Python: the <code>stdout</code> and <code>stderr</code> functions), after the command ends, as today. <code>--progress</code> sends one event before the command starts, <code>{\"phase\":\"start\",\"done\":0,\"total\":1,\"exec\":\"exec-…\"}</code>: the id <code>workspace cancel --exec</code> takes. There is no timeout. A lost reply is the refusal <code>Unknown</code>, which carries <code>exec</code> and a <code>fix</code> naming <code>workspace cancel --exec</code>; the command is never run again. The shell's <code>--events</code> is gone",
    "today": [
     "workspace.exec"
    ],
@@ -810,6 +811,69 @@
    },
    "dropped": [],
    "new_work": "New call. The daemon's changed-path read (`backend.daemon.workspace.list_changed`) takes `after` (a position: a name binding, or a changed inode once every binding was read) and `limit`, and answers `next`; the worker frame's status carries both. A page that holds only some name bindings streams the rest (at most 262144), keeping only which inode each binds, so a name whose folder was made or renamed on another page still has its path; a changed inode a binding names is listed by that binding. The cursor is the call surface's one cursor: it carries the Workspace, `--path` and the daemon's position."
+  },
+  {
+   "call": "workspace.doctor",
+   "badge": "new",
+   "today": [],
+   "help": "check one Workspace: its daemon lists it, its root answers and no outcome is uncertain",
+   "cli": "layerfs workspace doctor <workspace> [--progress]",
+   "positionals": [
+    {
+     "name": "workspace",
+     "kind": "Text"
+    }
+   ],
+   "options": [],
+   "stdin": null,
+   "with": {},
+   "paging": null,
+   "progress": true,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [],
+    "sometimes": [
+     "ok",
+     "workspace",
+     "id",
+     "status",
+     "check",
+     "message",
+     "fix",
+     "blocked_by",
+     "reason"
+    ]
+   },
+   "long": [
+    "ok",
+    "workspace",
+    "id",
+    "status",
+    "rollup",
+    "check",
+    "message",
+    "fix",
+    "evidence",
+    "remedy",
+    "no_fix_reason",
+    "blocked_by",
+    "reason",
+    "observed_at",
+    "took_ms"
+   ],
+   "item": null,
+   "examples": {
+    "short": [
+     "{\"ok\":true}",
+     "an uncertain outcome (Ephemeral-AI-Lab/layerfs#747): {\"workspace\":\"dev:agent\",\"status\":\"error\",\"check\":\"workspace.activity\",\"message\":\"an outcome of its writes is uncertain\"}",
+     "its daemon does not answer: {\"workspace\":\"dev:agent\",\"status\":\"not_checked\",\"blocked_by\":{\"daemon\":\"dev/lab\",\"status\":\"error\"}}"
+    ],
+    "long": "{\"ok\":true,\"workspace\":\"dev:agent\",\"id\":\"workspace:dev:agent\",\"status\":\"ok\",\"rollup\":null,\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+   },
+   "dropped": [],
+   "new_work": "Ephemeral-AI-Lab/layerfs#829, built in S1 (Ephemeral-AI-Lab/layerfs#896): the Workspace node `sandbox doctor --full` gives, on its own: workspace.listed, workspace.root, workspace.activity; not_checked with blocked_by when its daemon, Sandbox or machine is not usable. No --full.",
+   "note": "One Workspace: its daemon lists it, its root answers and no outcome is uncertain."
   }
  ]
 }

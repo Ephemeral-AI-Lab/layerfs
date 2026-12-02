@@ -492,7 +492,7 @@ call's internal parts, commands outside the call table (`help`,
 `--version`, `worker`), usage errors or a call whose entry
 is `quiet` (`home.get`, `home.log`, `home.clear_log`, `home.move`, `sandbox.log`,
 `machine.log`, and the monitoring reads `sandbox.files`, `machine.files`
-and `machine.stats`). The six doctors are table calls and log a line. `LAYERFS_LOGS=0` turns the log off for the process; it is
+and `machine.stats`). The seven doctors are table calls and log a line. `LAYERFS_LOGS=0` turns the log off for the process; it is
 independent of `LAYERFS_TRACE`.
 
 ## Invariants

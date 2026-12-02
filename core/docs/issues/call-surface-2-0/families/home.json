@@ -4,7 +4,7 @@
  "old_count": 2,
  "blurb": "The home itself: its state, its call log and the whole-home doctor.",
  "reasons": [
-  "<b>One doctor shape:</b> the six doctors answer the same keys, so a UI draws them with one component and an agent reads them with one rule: <code>{\"ok\":true}</code>, or what was found and what could not be checked.",
+  "<b>One doctor shape:</b> the seven doctors answer the same keys, so a UI draws them with one component and an agent reads them with one rule: <code>{\"ok\":true}</code>, or what was found and what could not be checked.",
   "<b>Why <code>--with tree</code>:</b> a page that shows everything in the home needs one read that contacts nothing. Opening the Doctor page runs no doctor; it reads the tree and shows each thing as not checked.",
   "<b>Why the call log lives here:</b> it is the home's own file. A machine's and a Sandbox's logs are read from their own families."
  ],
@@ -56,11 +56,11 @@
    "item": null,
    "examples": {
     "short": [
-      "{\"home\":\"/Users/me/.layerfs/home\"}",
-      "already a current home: {\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":true}",
-      "an adopted home: {\"home\":\"/Users/me/.layerfs/home\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"/Users/me/.layerfs/home/trace: missing\"]}"
-     ],
-     "long": "{\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":false,\"outcome\":\"adopted\",\"layout\":4,\"version\":\"2.0.0\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"/Users/me/.layerfs/home/trace: missing\"]}"
+     "{\"home\":\"/Users/me/.layerfs/home\"}",
+     "already a current home: {\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":true}",
+     "an adopted home: {\"home\":\"/Users/me/.layerfs/home\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"/Users/me/.layerfs/home/trace: missing\"]}"
+    ],
+    "long": "{\"home\":\"/Users/me/.layerfs/home\",\"unchanged\":false,\"outcome\":\"adopted\",\"layout\":4,\"version\":\"2.0.0\",\"id\":\"2f51a567b6f153b6e914393cab0904b6\",\"id_source\":\"records\",\"warnings\":[\"/Users/me/.layerfs/home/trace: missing\"]}"
    },
    "dropped": [],
    "new_work": "No new capability beyond `--adopt`. `outcome` is `created`, `unchanged` or `adopted`; `unchanged` is new as a key; `version` is the build's version; an adopted home also answers the `id` it wrote, `id_source` (`records` when the records' longest agreed prefix was kept, `fresh` when no record named the home) and read only `warnings`. A home whose data is there but `layerfs.json` is missing is refused without `--adopt`; with it the marker is written and the data is never moved, rewritten or initialized. No `created_at`: the home's own file (`layerfs.json`) records its layout and id and no time. An older home is refused, not converted (v20)."
@@ -171,12 +171,13 @@
       "stores",
       "buckets"
      ],
-     "help": "everything in the home, from its records only: `machines` (each with its sqlite `stores` and its `sandboxes`), `stores` (the PostgreSQL Stores, which live on no machine) and `buckets`. A node holds what the records hold and no more: a machine {machine, platform, cpus, memory_bytes}; a Store {store, engine, projects}, and a PostgreSQL Store also `connections` (every side that connects, as `store get` answers them: this computer, then each machine with its own address, a reach seen or a Sandbox); a Sandbox {sandbox, stores, image, workspaces}; a bucket {bucket, provider}; each with `state` and its companion when it is not ready. Each node's keys are in `nodes`",
+     "help": "everything in the home, from its records only (layerfs-project#227 §1, §3.1): `machines` (each with its `workers`, `sandboxes` and `store_reaches`), `stores` (every Store; a sqlite one names its `machine`, a PostgreSQL one the `machines` attached to it; each with its `projects`) and `buckets`. Every node has `id` (`<kind>:<name>`) and its link fields; a Sandbox lists its `daemons`, a daemon its `workspaces`; `state` and its companion when it is not ready; a list longer than 20 shows its first 20 and `<list>_count`, one that could not be read `<list>_not_listed`. machine.tree, sandbox.tree and store.tree answer the same nodes. Each node's keys are in `nodes`",
      "nodes": {
       "machine": {
        "short": {
         "always": [
          "machine",
+         "id",
          "platform"
         ],
         "sometimes": [
@@ -186,12 +187,17 @@
          "op",
          "reason",
          "fix",
-         "stores",
-         "sandboxes"
+         "workers",
+         "sandboxes",
+         "sandboxes_count",
+         "store_reaches",
+         "store_reaches_count",
+         "more"
         ]
        },
        "long": [
         "machine",
+        "id",
         "platform",
         "cpus",
         "memory_bytes",
@@ -199,95 +205,187 @@
         "op",
         "reason",
         "fix",
-        "stores",
-        "sandboxes"
+        "workers",
+        "sandboxes",
+        "sandboxes_count",
+        "store_reaches",
+        "store_reaches_count",
+        "more"
        ]
       },
-      "store": {
+      "worker": {
        "short": {
         "always": [
-         "store",
-         "engine"
+         "worker",
+         "id"
         ],
-        "sometimes": [
-         "projects",
-         "machines",
-         "state",
-         "op",
-         "blocked_by",
-         "reason",
-         "fix"
-        ]
+        "sometimes": []
        },
        "long": [
-        "store",
-        "engine",
-        "projects",
-        "machines",
-        "state",
-        "op",
-        "blocked_by",
-        "reason",
-        "fix"
+        "worker",
+        "id",
+        "machine",
+        "recorded"
        ]
       },
       "sandbox": {
        "short": {
         "always": [
          "sandbox",
-         "stores"
+         "id"
         ],
         "sometimes": [
          "image",
-         "workspaces",
-         "workspaces_not_listed",
          "state",
          "op",
          "blocked_by",
          "reason",
-         "fix"
+         "fix",
+         "daemons",
+         "daemons_count",
+         "more"
         ]
        },
        "long": [
         "sandbox",
-        "stores",
+        "id",
+        "machine",
         "image",
-        "workspaces",
-        "workspaces_not_listed",
         "state",
         "op",
         "blocked_by",
         "reason",
-        "fix"
+        "fix",
+        "daemons",
+        "daemons_count",
+        "more"
+       ]
+      },
+      "daemon": {
+       "short": {
+        "always": [
+         "daemon",
+         "id"
+        ],
+        "sometimes": [
+         "workspaces",
+         "workspaces_count",
+         "workspaces_not_listed",
+         "more"
+        ]
+       },
+       "long": [
+        "daemon",
+        "id",
+        "sandbox",
+        "store",
+        "workspaces",
+        "workspaces_count",
+        "workspaces_not_listed",
+        "more"
+       ]
+      },
+      "workspace": {
+       "short": {
+        "always": [
+         "workspace",
+         "id"
+        ],
+        "sometimes": [
+         "branch"
+        ]
+       },
+       "long": [
+        "workspace",
+        "id",
+        "sandbox",
+        "project",
+        "branch"
+       ]
+      },
+      "store_reach": {
+       "short": {
+        "always": [
+         "store_reach",
+         "id"
+        ],
+        "sometimes": [
+         "reached"
+        ]
+       },
+       "long": [
+        "store_reach",
+        "id",
+        "store",
+        "machine",
+        "reached"
+       ]
+      },
+      "store": {
+       "short": {
+        "always": [
+         "store",
+         "id",
+         "engine"
+        ],
+        "sometimes": [
+         "machine",
+         "machines",
+         "state",
+         "op",
+         "blocked_by",
+         "reason",
+         "fix",
+         "projects",
+         "projects_count",
+         "projects_not_listed",
+         "more"
+        ]
+       },
+       "long": [
+        "store",
+        "id",
+        "machine",
+        "engine",
+        "machines",
+        "state",
+        "op",
+        "blocked_by",
+        "reason",
+        "fix",
+        "projects",
+        "projects_count",
+        "projects_not_listed",
+        "more"
+       ]
+      },
+      "project": {
+       "short": {
+        "always": [
+         "project",
+         "id"
+        ],
+        "sometimes": []
+       },
+       "long": [
+        "project",
+        "id",
+        "store"
        ]
       },
       "bucket": {
        "short": {
         "always": [
          "bucket",
+         "id",
          "provider"
         ],
         "sometimes": []
        },
        "long": [
         "bucket",
+        "id",
         "provider"
-       ]
-      },
-      "projects": {
-       "scalar": "project"
-      },
-      "workspaces": {
-       "short": {
-        "always": [
-         "workspace",
-         "branch"
-        ],
-        "sometimes": []
-       },
-       "long": [
-        "workspace",
-        "branch"
        ]
       },
       "machines": {
@@ -298,151 +396,65 @@
       "machines": [
        {
         "machine": "native",
+        "id": "machine:native",
         "platform": "native",
-        "cpus": null,
-        "memory_bytes": null,
-        "state": "ready",
-        "op": null,
-        "reason": null,
-        "fix": null,
-        "stores": [
-         {
-          "store": "qv2-store",
-          "engine": "sqlite",
-          "projects": [
-           "qv2-strata",
-           "qv2-probe"
-          ],
-          "connections": null,
-          "state": "ready",
-          "op": null,
-          "blocked_by": null,
-          "reason": null,
-          "fix": null
-         }
-        ],
         "sandboxes": [
          {
           "sandbox": "tests",
-          "stores": [
-           "qv2-store"
-          ],
+          "id": "sandbox:tests",
+          "machine": "native",
           "image": "node:22",
-          "workspaces": [
+          "daemons": [
            {
-            "workspace": "tests:agent",
-            "branch": "agent"
+            "daemon": "tests/shop",
+            "id": "daemon:tests/shop",
+            "sandbox": "tests",
+            "store": "shop",
+            "workspaces": [
+             {
+              "workspace": "tests:agent",
+              "id": "workspace:tests:agent",
+              "sandbox": "tests",
+              "project": "shop/web",
+              "branch": "agent"
+             }
+            ]
            }
-          ],
-          "workspaces_not_listed": false,
-          "state": "ready",
-          "op": null,
-          "blocked_by": null,
-          "reason": null,
-          "fix": null
+          ]
          }
         ]
        },
        {
         "machine": "docker",
+        "id": "machine:docker",
         "platform": "docker",
-        "cpus": null,
-        "memory_bytes": null,
         "state": "stopped",
-        "op": null,
-        "reason": null,
-        "fix": null,
-        "stores": [
+        "workers": [
          {
-          "store": "sim-website",
-          "engine": "sqlite",
-          "projects": [
-           "website"
-          ],
-          "connections": null,
-          "state": "blocked",
-          "op": null,
-          "blocked_by": {
-           "machine": "docker",
-           "reason": "stopped"
-          },
-          "reason": null,
-          "fix": null
-         }
-        ],
-        "sandboxes": [
-         {
-          "sandbox": "sim-1",
-          "stores": [
-           "sim-website"
-          ],
-          "image": "node:22",
-          "workspaces": null,
-          "workspaces_not_listed": false,
-          "state": "blocked",
-          "op": null,
-          "blocked_by": {
-           "machine": "docker",
-           "reason": "stopped"
-          },
-          "reason": null,
-          "fix": null
+          "worker": "docker",
+          "id": "worker:docker",
+          "machine": "docker",
+          "recorded": true
          }
         ]
        }
       ],
       "stores": [
        {
-        "store": "demo-experiments",
-        "engine": "postgresql",
+        "store": "shop",
+        "id": "store:shop",
+        "machine": "native",
+        "engine": "sqlite",
         "projects": [
-         "abc"
-        ],
-        "connections": [
          {
-          "machine": null,
-          "url": "postgres://db.internal:5432/experiments",
-          "own": false,
-          "server": {
-           "host": "db.internal",
-           "port": 5432,
-           "database": "experiments"
-          },
-          "reached": "ok",
-          "reach": {
-           "at": "2026-11-18T09:15:59Z",
-           "ok": true,
-           "latency_ms": 2,
-           "server_version": "17.6",
-           "error": null
-          }
-         },
-         {
-          "machine": "demo-build",
-          "url": "postgres://db.internal:5432/experiments",
-          "own": false,
-          "server": {
-           "host": "db.internal",
-           "port": 5432,
-           "database": "experiments"
-          },
-          "reached": null,
-          "reach": null
+          "project": "shop/web",
+          "id": "project:shop/web",
+          "store": "shop"
          }
-        ],
-        "state": "ready",
-        "op": null,
-        "blocked_by": null,
-        "reason": null,
-        "fix": null
+        ]
        }
       ],
-      "buckets": [
-       {
-        "bucket": "r2-main",
-        "provider": "r2"
-       }
-      ]
+      "buckets": []
      }
     }
    },
@@ -574,7 +586,8 @@
     {
      "name": "cursor",
      "kind": "Text",
-     "help": "the `next_cursor` of the page before; it carries the filters"
+     "help": "the `next_cursor` of the page before; it carries the filters",
+     "redact": true
     }
    ],
    "stdin": null,
@@ -678,12 +691,18 @@
   {
    "call": "home.doctor",
    "badge": "new",
-   "note": "replaces the shell's <code>layerfs doctor</code> (no alias). Checks the home itself (this build, its prerequisites, the Linux bundle, the home folder and its layout, free disk, and every record in the home), then gives each machine, PostgreSQL Store and bucket its own shallow check. It goes no deeper: a Store on a machine and a Sandbox are <code>machine doctor</code>'s. The records check (<code>home.records</code>) reads references between records, file modes, leases and half-finished operations, and its finding names the thing it is about, at any depth. Short: <code>{\"ok\":true}</code>, or <code>findings</code> and <code>not_checked</code>; a <code>not_checked</code> entry carries <code>blocked_by</code> or <code>reason</code> (<code>timeout</code>, <code>busy</code>, <code>lost</code>). A stopped machine is not a problem: its record and state are checked, and the checks that need it running do not apply. No option changes what it checks, and there is no <code>--timeout</code> (each thing has its own time budget), no leftovers (LayerFS removes them itself, v20). <code>--progress</code> sends one event per finished thing. The call repairs nothing and exits 0 once its report is made",
+   "note": "The home's own checks, then its machines, Stores and buckets as one node tree.",
    "today": [],
-   "help": "check the home, then each machine, PostgreSQL Store and bucket, shallowly",
-   "cli": "layerfs home doctor",
+   "help": "check the home, then each machine, Store and bucket; with --full, every level below",
+   "cli": "layerfs home doctor [--full]",
    "positionals": [],
-   "options": [],
+   "options": [
+    {
+     "name": "full",
+     "kind": "Bool",
+     "help": "every level below, each node with its own check; else the node and its direct children"
+    }
+   ],
    "stdin": null,
    "with": {},
    "paging": null,
@@ -694,27 +713,46 @@
     "always": [],
     "sometimes": [
      "ok",
-     "findings",
-     "not_checked"
+     "home",
+     "id",
+     "status",
+     "check",
+     "message",
+     "fix",
+     "blocked_by",
+     "reason",
+     "machines",
+     "stores",
+     "buckets"
     ]
    },
    "long": [
     "ok",
-    "findings",
-    "not_checked",
+    "home",
+    "id",
     "status",
-    "counts",
+    "rollup",
+    "check",
+    "message",
+    "fix",
+    "evidence",
+    "remedy",
+    "no_fix_reason",
+    "blocked_by",
+    "reason",
     "observed_at",
-    "tree"
+    "took_ms",
+    "machines",
+    "stores",
+    "buckets"
    ],
    "item": null,
    "examples": {
     "short": [
      "{\"ok\":true}",
-     "problems: {\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"},{\"sandbox\":\"old-run\",\"check\":\"home.records\",\"severity\":\"error\",\"message\":\"its record names machine lab, which has no record\",\"fix\":\"layerfs sandbox remove old-run\"}]}",
-     "a check gave no verdict: {\"not_checked\":[{\"store\":\"demo-experiments\",\"check\":\"store.connection\",\"reason\":\"timeout\"}]}"
+     "the Docker Engine does not answer: {\"id\":\"home\",\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\"}]}"
     ],
-    "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":5,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"home\":\"/Users/me/.layerfs\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"home.build\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.prerequisites\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.layout\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.records\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.bundle\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.host_daemon\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"home.capacity\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"machines\":[{\"machine\":\"native\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null},{\"machine\":\"docker\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}],\"stores\":[{\"store\":\"demo-experiments\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"store.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.schema\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"store.connection\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}],\"buckets\":[{\"bucket\":\"r2-main\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"bucket.configuration\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.credentials\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.transport\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"bucket.list\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}]}}"
+    "long": "{\"ok\":true,\"home\":\"home\",\"id\":\"home\",\"status\":\"ok\",\"rollup\":{\"status\":\"notice\",\"ok\":3,\"notice\":1},\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"notice\",\"check\":\"machine.provider\",\"message\":\"stopped\",\"evidence\":{\"state\":\"stopped\"}},{\"machine\":\"macos-host\",\"id\":\"machine:macos-host\",\"status\":\"ok\"}],\"stores\":[{\"store\":\"shop\",\"id\":\"store:shop\",\"status\":\"ok\"}],\"buckets\":[]}"
    },
    "dropped": [
     {
@@ -729,7 +767,7 @@
     },
     {
      "today": "--write-test (layerfs doctor backup connection)",
-     "now": "backup doctor --full",
+     "now": "backup test-write <bucket>",
      "why": "R5"
     },
     {
@@ -738,7 +776,7 @@
      "why": "the global option, as on every call"
     }
    ],
-   "new_work": "The table call and the one doctor shape are new: today `layerfs doctor` is a shell command outside the call table that answers two reports (the whole-home sweep `{ok, findings, leftovers}` and the per-target `{checks, findings, counts, ...}`). The home's own checks exist as the `host` target and are renamed `home.*` (`checks.home`, in the order they run); `host.bundle_hashes` and `host.remote`, which are always skipped today, are left out. `home.capacity` measures and applies no threshold today: a finding for a nearly full disk needs one, which is new. Outcomes map: `pass` to `ok`, `fail` to its finding's severity, `unknown` and `skipped` to `not_checked` with a `reason` (or left out when the check does not apply), `blocked` to `not_checked` with `blocked_by`. New work: running the shallow check of each machine, PostgreSQL Store and bucket inside this call (today one call is one target), each with its own time budget; one event per finished thing; a records finding named by the thing's own word (today `entity {kind, name}`). The leftover list leaves the report: LayerFS removes leftovers itself (v20).",
+   "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
    "off_table": [
     {
      "today": "layerfs doctor",
@@ -780,51 +818,7 @@
      "now": "",
      "why": "always skipped today: a check that is never made is left out"
     }
-   ],
-   "checks": {
-    "home": [
-     {
-      "check": "home.build",
-      "what": "the calling program exists and can run",
-      "full_only": false
-     },
-     {
-      "check": "home.prerequisites",
-      "what": "what a Sandbox on this computer needs is installed",
-      "full_only": false
-     },
-     {
-      "check": "home.layout",
-      "what": "the home folder is a current-layout home this build reads",
-      "full_only": false
-     },
-     {
-      "check": "home.records",
-      "what": "every record in the home: references between records, file modes, leases and half-finished operations",
-      "full_only": false
-     },
-     {
-      "check": "home.bundle",
-      "what": "the Linux bundle is present and complete, where a recorded machine needs it",
-      "full_only": false
-     },
-     {
-      "check": "home.host_daemon",
-      "what": "the daemon for this computer is present and from this build",
-      "full_only": false
-     },
-     {
-      "check": "home.artifacts",
-      "what": "each machine's configured daemon file is present and can run",
-      "full_only": false
-     },
-     {
-      "check": "home.capacity",
-      "what": "free space on the disk that holds the home can be measured",
-      "full_only": false
-     }
-    ]
-   }
+   ]
   },
   {
    "call": "home.move",

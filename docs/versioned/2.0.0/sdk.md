@@ -152,7 +152,7 @@ asyncio.run(main())
 
 See [`project.export`](../../architecture/api/sdk/project.md#projectexport)
 for destination validation, fidelity, routing, refusal codes and result fields.
-The table has 85 calls, eight in the `project` family.
+The table has 92 calls, nine in the `project` family.
 
 ```js
 // /exports exists; the destination is absent or empty on this host.

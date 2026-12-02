@@ -135,9 +135,9 @@ could not list in `not_listed`.
 
 ## Doctors
 
-Six calls check one thing each and change nothing: `home.doctor`,
+Seven calls check one thing each and change nothing: `home.doctor`,
 `machine.doctor`, `store.doctor`, `project.doctor`, `sandbox.doctor`,
-`backup.doctor`. Each answers `{"ok":true}` when nothing was found, else
+`workspace.doctor`, `backup.doctor`. Each answers `{"ok":true}` when nothing was found, else
 `findings` and `not_checked`; the long form adds the checked `tree`. See the
 `layerfs-js-sdk` skill's [doctors page](../../layerfs-js-sdk/references/methods/doctor.md).
 What interrupted operations left behind LayerFS removes itself; each

@@ -80,6 +80,8 @@ pub(crate) const CALL: Call = call(
     &[
         opt("user", Text),
         opt("password", Content).from_stdin("--password-stdin"),
+        opt("auth", Name),
+        opt("machine", Name),
         opt("synchronous_commit", Text),
         opt("dry_run", Bool),
     ],
@@ -90,6 +92,20 @@ pub(crate) const CALL: Call = call(
 
 /// Runs `store.connect`; a new Store needs `user` and `password`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
+    // The simplicity ruling makes `--auth` and `--machine` options of this
+    // call; this build keeps the login on the connect itself, so naming one
+    // of them is refused rather than silently ignored.
+    for option in ["auth", "machine"] {
+        if args.get(option).is_some() {
+            return Err(refused(
+                "InvalidInput",
+                format!(
+                    "`--{option}` is not available: give the login with `--user` and `--password-stdin`, \
+                     and attach a machine with `store attach`"
+                ),
+            ));
+        }
+    }
     let text = |name: &str| args.get_text(name).map(str::to_owned);
     let password = match args.get("password") {
         Some(SdkValue::Bytes(bytes)) => Some(

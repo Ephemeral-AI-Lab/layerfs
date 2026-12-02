@@ -578,7 +578,8 @@
     {
      "name": "cursor",
      "kind": "Text",
-     "help": "the `next_cursor` of the page before"
+     "help": "the `next_cursor` of the page before",
+     "redact": true
     },
     {
      "name": "byte_offset",
@@ -698,7 +699,8 @@
     {
      "name": "cursor",
      "kind": "Text",
-     "help": "the `next_cursor` of the page before: the lines before it"
+     "help": "the `next_cursor` of the page before: the lines before it",
+     "redact": true
     }
    ],
    "stdin": null,
@@ -752,17 +754,23 @@
   {
    "call": "sandbox.doctor",
    "badge": "new",
-   "note": "checks the Sandbox (its record, its runtime, its daemon), then each of its Workspaces from the daemon's list (<code>workspace.mounted</code>, <code>workspace.activity</code>); a Workspace has no doctor of its own. Short: <code>{\"ok\":true}</code>, or <code>findings</code> and <code>not_checked</code>. A <code>not_checked</code> entry carries <code>blocked_by</code> (its machine is not ready: no live check is tried) or <code>reason</code> (<code>timeout</code>, <code>busy</code>, <code>lost</code>). No <code>--timeout</code>: each thing has its own time budget. <code>--progress</code> sends one event per finished thing, the Sandbox (<code>self</code>) then each Workspace (<code>workspaces</code>). The call repairs nothing and exits 0 once its report is made",
+   "note": "One Sandbox's runtime, then each of its daemons.",
    "today": [],
-   "help": "check one Sandbox: its record, runtime and daemon, then each of its Workspaces",
-   "cli": "layerfs sandbox doctor <sandbox>",
+   "help": "check one Sandbox, then each of its daemons; with --full, their Workspaces too",
+   "cli": "layerfs sandbox doctor <sandbox> [--full]",
    "positionals": [
     {
      "name": "sandbox",
      "kind": "Name"
     }
    ],
-   "options": [],
+   "options": [
+    {
+     "name": "full",
+     "kind": "Bool",
+     "help": "every level below, each node with its own check; else the node and its direct children"
+    }
+   ],
    "stdin": null,
    "with": {},
    "paging": null,
@@ -773,28 +781,43 @@
     "always": [],
     "sometimes": [
      "ok",
-     "findings",
-     "not_checked"
+     "sandbox",
+     "id",
+     "status",
+     "check",
+     "message",
+     "fix",
+     "blocked_by",
+     "reason",
+     "daemons"
     ]
    },
    "long": [
     "ok",
-    "findings",
-    "not_checked",
+    "sandbox",
+    "id",
     "status",
-    "counts",
+    "rollup",
+    "check",
+    "message",
+    "fix",
+    "evidence",
+    "remedy",
+    "no_fix_reason",
+    "blocked_by",
+    "reason",
     "observed_at",
-    "tree"
+    "took_ms",
+    "daemons"
    ],
    "item": null,
    "examples": {
     "short": [
      "{\"ok\":true}",
-     "a problem: {\"findings\":[{\"workspace\":\"tests:agent\",\"check\":\"workspace.activity\",\"severity\":\"error\",\"message\":\"a local failure stopped its writes\",\"fix\":\"layerfs workspace unmount tests:agent --discard --force\"}]}",
-     "its machine is stopped: {\"not_checked\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
-     "its daemon did not answer in time: {\"not_checked\":[{\"sandbox\":\"tests\",\"check\":\"sandbox.daemon_ready\",\"reason\":\"timeout\"}]}"
+     "its daemon's Store session is stale: {\"sandbox\":\"dev\",\"daemons\":[{\"daemon\":\"dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\"}]}",
+     "its machine does not answer: {\"sandbox\":\"sim-1\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}"
     ],
-    "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":2,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"sandbox\":\"tests\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"sandbox.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.runtime\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.route\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_connect\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_auth\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_ready\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"workspaces\":[{\"workspace\":\"tests:agent\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"workspace.mounted\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"workspace.activity\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}]}}"
+    "long": "{\"ok\":true,\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"ok\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":null,\"message\":null,\"fix\":null,\"evidence\":null,\"remedy\":null,\"no_fix_reason\":null,\"blocked_by\":null,\"reason\":null,\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"daemons\":[{\"daemon\":\"dev/lab\",\"id\":\"daemon:dev/lab\",\"status\":\"error\",\"check\":\"daemon.store_session\",\"message\":\"its Store session is stale (StaleStore)\",\"evidence\":{\"store\":\"lab\",\"session\":\"stale\"},\"remedy\":null,\"no_fix_reason\":\"removing the Sandbox leaves its mount holder (Ephemeral-AI-Lab/layerfs#748)\"}]}"
    },
    "dropped": [
     {
@@ -808,7 +831,7 @@
      "why": "the global option, as on every call"
     }
    ],
-   "new_work": "The table call and the one doctor shape are new: today `layerfs doctor sandbox <sandbox>` is a shell command outside the call table, with its own report (`checks` with outcomes pass, fail, unknown, skipped and blocked). The Sandbox's checks exist and keep their ids (`checks.sandbox`, in the order they run); the ids that go are in `off_table`; `unknown` and `skipped` become `not_checked` with a `reason`, `blocked` becomes `not_checked` with `blocked_by`. Per-Workspace nodes are new: today one check, `sandbox.workspaces`, covers the daemon's whole list (`sandbox.doctor_workspaces` rows carry `mounted` and `activity`); it becomes `workspace.mounted` and `workspace.activity` on one node per Workspace, which needs each row's handle. Progress events are new. A per-thing time budget replaces the call's one budget.",
+   "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
    "off_table": [
     {
      "today": "layerfs doctor sandbox <sandbox>",
@@ -835,112 +858,77 @@
      "now": "",
      "why": "always skipped today: a check that is never made is left out"
     }
+   ]
+  },
+  {
+   "call": "sandbox.tree",
+   "badge": "new",
+   "today": [],
+   "help": "a Sandbox and its daemons, from the records; with --full, their Workspaces too",
+   "cli": "layerfs sandbox tree <sandbox> [--full]",
+   "positionals": [
+    {
+     "name": "sandbox",
+     "kind": "Name"
+    }
    ],
-   "checks": {
-    "sandbox": [
-     {
-      "check": "sandbox.record",
-      "what": "its record exists, parses and has a supported version",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.machine_reference",
-      "what": "the machine its record names has a record",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.store_reference",
-      "what": "the Store of its project has a readable record",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.project_reference",
-      "what": "its project has a record",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.store_placement",
-      "what": "a sqlite Store and the Sandbox are on the same machine",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.operation",
-      "what": "no operation of an ended owner is left on its record",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.runtime",
-      "what": "its recorded runtime process runs, by id, start time and boot",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.network",
-      "what": "its commands' network namespace is its own, not the machine's",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.route",
-      "what": "the saved route to its daemon can be used: its machine's worker, or its forward",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.forward_process",
-      "what": "the forward's process runs, where the route has one",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.worker_compatibility",
-      "what": "its machine's worker is from this build, where the worker makes the report",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.daemon_keys",
-      "what": "the saved daemon endpoint and identities are readable and match the route",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.daemon_connect",
-      "what": "the daemon accepts a connection",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.daemon_auth",
-      "what": "the daemon accepts the saved identities",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.daemon_instance",
-      "what": "the daemon is the instance the Sandbox was started with",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.daemon_ready",
-      "what": "the daemon reports that it is ready for calls",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.session",
-      "what": "the doctor's own session with the daemon ended cleanly",
-      "full_only": false
-     },
-     {
-      "check": "sandbox.observation",
-      "what": "the daemon's record did not change while it was read",
-      "full_only": false
-     }
+   "options": [
+    {
+     "name": "full",
+     "kind": "Bool",
+     "help": "every level below; else the Sandbox and its daemons"
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": null,
+   "progress": false,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [
+     "sandbox",
+     "id"
     ],
-    "workspace": [
-     {
-      "check": "workspace.mounted",
-      "what": "the daemon reports its mount as present",
-      "full_only": false
-     },
-     {
-      "check": "workspace.activity",
-      "what": "no failed or uncertain operation is kept on it",
-      "full_only": false
-     }
+    "sometimes": [
+     "image",
+     "state",
+     "op",
+     "blocked_by",
+     "reason",
+     "fix",
+     "daemons",
+     "daemons_count",
+     "more"
     ]
+   },
+   "long": [
+    "sandbox",
+    "id",
+    "machine",
+    "image",
+    "state",
+    "op",
+    "blocked_by",
+    "reason",
+    "fix",
+    "daemons",
+    "daemons_count",
+    "more"
+   ],
+   "item": null,
+   "examples": {
+    "short": [
+     "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"image\":\"rust:1.85.1\",\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"more\":true}]}"
+    ],
+    "long": "{\"sandbox\":\"agent-a\",\"id\":\"sandbox:agent-a\",\"machine\":\"docker\",\"image\":\"rust:1.85.1\",\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"daemons\":[{\"daemon\":\"agent-a/lab\",\"id\":\"daemon:agent-a/lab\",\"sandbox\":\"agent-a\",\"store\":\"lab\",\"workspaces\":null,\"workspaces_count\":null,\"workspaces_not_listed\":null,\"more\":true}],\"daemons_count\":null,\"more\":null}"
+   },
+   "dropped": [],
+   "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, D4): the node and its direct children as the home's records (and for a worker machine's Workspaces, one read of its worker) describe them, each with id, its link fields and state, as home get --with tree shows the same node; a child with children of its own carries more: true; --full expands every level; a list longer than 20 shows its first 20 and <list>_count. No probe and no --live: the doctor checks the same nodes.",
+   "note": "The Sandbox and its daemons, from records only.",
+   "states": {
+    "reasons": [],
+    "ops": []
    }
   }
  ]

@@ -91,10 +91,12 @@ the project record check is not new (and its finding is a notice with a fix, not
 
 ## Totals after the freeze
 
-85 calls in 10 families: project 8, file 14, sandbox 7, workspace 8, branch 6, commit 3, home 6,
-machine 14, store 13, backup 6. (85 at the freeze, with home 7; version 20 removed `home leftovers`
+92 calls in 10 families: project 9, file 14, sandbox 8, workspace 9, branch 6, commit 3, home 6,
+machine 15, store 15, backup 7. (85 at the freeze, with home 7; version 20 removed `home leftovers`
 and `home prune`; `home move` was added on 2026-11-28, HM-1; `workspace changes` was added on
-2026-11-30. A home entry with no record is removed by `project delete`, not a call of its own.)
+2026-11-30; `workspace doctor` was added on 2026-12-02; project verify, store verify, the three
+trees and backup test-write were added with the 2.0 refactor. A home entry with no record is
+removed by `project delete`, not a call of its own.)
 
 ## Fixes from the exit review
 
