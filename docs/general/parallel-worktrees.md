@@ -121,9 +121,12 @@ An executing `cargo test` first compiles with `--no-run`; compilation is logged
 separately. Test execution accepts an explicit timeout of at most 100 seconds,
 leaving cancellation time under the repository's 120-second ceiling. Host timeout
 cancels the invocation's process group; Linux timeout kills its acknowledged
-container. Failed/interrupted build containers remain stopped for diagnosis, with
-their IDs in the operation log directory. Release those exact containers after
-diagnosis before asking cleanup to remove their referenced volumes.
+container. A Linux build container mounts an anonymous volume at `/tmp`; a
+successful one is removed with it (`docker rm -v`). Failed/interrupted build
+containers remain stopped for diagnosis, with their `/tmp` volume and their IDs
+in the operation log directory. Release those exact containers after diagnosis
+with `docker rm -v <id>`, which also removes their `/tmp` volume, before asking
+cleanup to remove their referenced volumes.
 
 One nonblocking lease protects a worktree/platform's writable build caches.
 Another invocation against that cache fails immediately; A and B have different

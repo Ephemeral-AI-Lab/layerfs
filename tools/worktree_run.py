@@ -50,7 +50,9 @@ def finish(record, success, deadline):
             bounded(["docker", "kill", container["Id"]], deadline)
     if success:
         for container in containers:
-            bounded(["docker", "rm", container["Id"]], deadline)
+            # -v takes the container's anonymous volumes; the named Store
+            # volume is checked and removed below.
+            bounded(["docker", "rm", "-v", container["Id"]], deadline)
         consumers = bounded(["docker", "ps", "-aq", "--filter", "volume=" + record["store_volume"]], deadline)
         if consumers.strip():
             raise Refused("Store volume still has consumers; retained")

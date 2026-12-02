@@ -185,8 +185,9 @@ def docker_build(record, command, extra=(), network="none"):
         "--mount",
         f"type=volume,src={record['linux_cargo_volume']},dst=/cargo-home,volume-nocopy",
         # an anonymous volume (ext4 in the Docker VM, removed with the
-        # container): a Store opened under the temp folder needs a filesystem
-        # LayerFS supports, and the image's own /tmp is overlayfs
+        # container by `docker rm -v` in execute): a Store opened under the
+        # temp folder needs a filesystem LayerFS supports, and the image's
+        # own /tmp is overlayfs
         "--mount",
         "type=volume,dst=/tmp",
         *[v for k, value in env.items() for v in ("-e", k + "=" + value)],
@@ -229,9 +230,11 @@ def execute(command, cwd, env=None, timeout=None, log=None):
                 run(["docker", "kill", container], timeout=5)
             elif "status" in locals() and status == 0 and info["State"]["ExitCode"] != 0:
                 raise Refused(f"Container exited {info['State']['ExitCode']}; inspect {log}")
-            # Failed/interrupted containers remain stopped for diagnosis.
+            # Failed/interrupted containers remain stopped for diagnosis, with
+            # their anonymous /tmp volume. -v removes that volume with the
+            # container; named cache volumes are never removed by it.
             if "status" in locals() and status == 0:
-                run(["docker", "rm", container], timeout=5)
+                run(["docker", "rm", "-v", container], timeout=5)
 
 
 def inputs(record):
