@@ -77,11 +77,41 @@ a small or tightly coupled change.
   Source conflicts surface for reading; generated paths decide themselves
   through `/.lww`. For Rust build output, either merge it the same way (each
   piece built in its own folder, [rust.md](rust.md#two-agents-on-one-branch))
-  or rebuild on `<task>` from a fork of `base`.
+  or rebuild on `<task>` from a fork of `base`. After each merge, run
+  `cargo clean -p` on the crates it touched before trusting a warm build
+  ([rust.md](rust.md#keep-it-small-and-warm)). Unmount a piece's Workspaces
+  as soon as it is merged.
 - **Shared limits.** Heavy Linux builds share one Docker VM's memory: run one
   at a time per small VM. On a macOS host only one task can use the fixed
   `mac-base` folders at a time; others use their own folders and pay a small
   first rebuild ([rust.md](rust.md#on-a-macos-host-mount)).
+
+## Running a multi-agent task
+
+S1 (#896, 2026-12-03) ran eight agents in one shared Sandbox for about two
+hours and stopped on the usage budget before integration. What to set up
+from the start:
+
+- **The brief every piece gets** states: its Branch names and Workspace
+  names; source only through `file` calls; the build commands with their
+  environment; when to commit build output and when to `--discard`; the
+  merge trap (`cargo clean -p`); the build slot only for compiles, waited for
+  in the background; its own scratch folder outside every mount (pieces that
+  shared one put helpers beside each other's files); and where to log
+  friction.
+- **A friction log** in one shared file: time, piece, call, what happened,
+  and a class (product bug, usability, known issue, agent mistake). It is the
+  run's main output for the tool, so record awkward calls instead of quietly
+  working around them.
+- **A handoff file kept current from the start** (each piece's Branch heads,
+  merged or not, what passed, what remains, what is mounted, the commands to
+  resume), so stopping early costs nothing.
+- **Size the run to the budget.** Keep room for integration (merges, one
+  build, the tests), the proofs, the review and the pull request; with too
+  little left, stop pieces early, commit what they have, and hand off.
+- **Close the run**: unmount everything, remove the task Branches, `store
+  compact`, and post the storage numbers and the friction log by class on the
+  tracking issue.
 
 ## The loop for a change in both repositories
 

@@ -46,8 +46,21 @@ layerfs workspace mount <store>/<repo>-target <task> --sandbox <sandbox> --name 
 
 layerfs workspace exec <sandbox>:<agent>-src 'cargo test --locked -p <crate> --no-run -j 4' \
   --env CARGO_TARGET_DIR=/layerfs/workspaces/<agent>-target/cargo --env CARGO_INCREMENTAL=0
-layerfs workspace commit <sandbox>:<agent>-target -m 'build'   # whenever useful
+layerfs workspace commit <sandbox>:<agent>-target -m 'build'   # a build a later step starts from
+layerfs workspace exec <sandbox>:<agent>-src 'cargo test …; cargo clippy …' --env …   # verification
+layerfs workspace unmount <sandbox>:<agent>-target --discard   # drop the test and lint output
 ```
+
+Commit build output only when a later step starts from it: a handoff,
+continuing on the Branch, a refreshed base. In S1 (#896) every piece built at
+its own new paths, and a first commit with test binaries stored 114–637 MB
+(piece A: the whole daemon test suite plus clippy, 637 MB), while a 3-file
+change afterwards stored 13.6 MB. Test programs are rebuilt whenever their
+crate or a crate it uses changes, so committing them rarely saves later work; the dependencies'
+compiled libraries are the part a later build reuses. A build folder that
+keeps being committed also keeps Cargo's outdated copies, which Cargo never
+deletes (piece E's held four builds of most crates: build, check, clippy,
+test).
 
 Cargo reads source from one mount and writes build output to the other as
 ordinary folders. `--writeback` lets the kernel cache writes, which build
@@ -80,6 +93,13 @@ layerfs workspace mount <store>/<repo>-target <task>-mac --host --path <dir>/mac
 layerfs workspace commit host:<task>-mac -m 'build'
 ```
 
+**Do not run several builds at once on a host mount.** In S1, parallel
+`cargo check` runs on host-mounted forks failed with `E0463 can't find crate`
+for files that exist and `failed to link or copy … build-script-build`, and a
+rerun failed on other crates (#887; not yet reduced). Single builds work.
+Until that is fixed, build Linux in a Sandbox and keep the Mac to one build
+at a time.
+
 Measured with build output on the NFS host mount against local disk (the
 source on the host mount in both):
 
@@ -109,11 +129,26 @@ source on the host mount in both):
   namespaces, overlay) compiles only on Linux; macOS-only code only on macOS.
 - Memory: rustc takes 0.5–1.2 GB per crate; a `-j 4` build peaked near
   2.6 GiB. Four parallel builds in a 7.75 GiB VM were OOM-killed.
-- After an export (`project export`) onto a warm target, touch the changed
-  files: an export keeps each file's Commit time, which can be older than the
-  build, and Cargo then reuses a stale build silently.
+- Build the test targets agents use into `base` (`cargo test --no-run` for
+  the crates being worked on, plus `cargo clippy`), so a task's first build
+  adds only what its change touches instead of hundreds of MB.
+- After a `branch merge`, a sync or an export onto a warm target, run
+  `cargo clean -p` on the crates whose files changed (or touch those files).
+  Merged and exported files keep the time of the Commit that first wrote
+  them, which can be older than the build, and Cargo then reuses a stale
+  build silently. In S1 this gave `cannot find function` for code the
+  Branch had, and two test failures against old code (#887).
+- Throwaway verification output can go to Sandbox-local disk outside the
+  mount (`CARGO_TARGET_DIR=/layerfs/home/<agent>-verify`): never committed,
+  kept while the Sandbox lives, but not warm from `base`.
 
 ## Growth and reset
+
+Per-task build Branches cost only until they are removed: content no other
+Branch holds is reclaimed by `store compact` after `branch remove`. When pieces'
+build Branches are not merged (S1 rebuilt once on the task Branch), their
+builds stay reclaimable; merging them is possible too
+([below](#two-agents-on-one-branch)) and keeps their bytes as history.
 
 A refreshed `base` keeps every earlier build as Branch history, which
 `store compact` cannot reclaim (it reclaims removed Branches only). To drop

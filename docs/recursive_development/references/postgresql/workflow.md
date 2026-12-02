@@ -10,7 +10,7 @@
 
 | Work | Where | Why |
 | --- | --- | --- |
-| Read, search, edit source | `file` calls on the task Branch | No mount needed; each change is a Commit |
+| Read, search, edit source | `file` calls on the task Branch | No mount needed; each change is a Commit. Format with `cargo fmt` in a Sandbox, then `workspace commit` |
 | Linux builds and tests | `workspace exec` in the agent's Sandbox | Isolated files, processes and network |
 | macOS builds, git, the pull request | a host mount (`workspace mount … --host --path <empty folder>`) | The host's toolchain and credentials |
 | Tests that need root, FUSE or namespaces | a privileged container on an exported tree | Sandbox commands run non-root with no capabilities |
@@ -55,10 +55,13 @@ Tests that need user namespaces as root skip in a VM whose
 
 ## Keep the Store healthy
 
-- **Commit generated state when useful.** Deduplication makes a commit cost
-  only what changed, provided the generated files are stable (Cargo with
-  incremental compilation off). Every Commit is history until its Branch is
-  removed and the Store compacted.
+- **Commit generated state when a later step starts from it.** Deduplication
+  makes a commit cost only what changed, provided the generated files are
+  stable (Cargo with incremental compilation off). Every Commit is history
+  until its Branch is removed and the Store compacted. End a Workspace whose
+  remaining output is throwaway with `workspace unmount --discard`.
+- **Unmount what is done.** A mounted Workspace's overlay file keeps its
+  largest size until unmount, even after everything is committed.
 - **Remove finished task Branches**, then `layerfs store compact <store>`.
   After merged work is synced into `main`, the removed Branches usually own
   almost nothing: one compaction found 2.16 MB of dead bytes and freed 0.
@@ -77,6 +80,9 @@ Tests that need user namespaces as root skip in a VM whose
 | `workspace commit`, nothing changed | 0.12 s |
 | `workspace commit`, 893 MB of new build output | 4.7 s |
 | `workspace commit`, a task build after a one-line change | 0.7 s |
+| `workspace commit`, 3.9 GB already in the Store (about 4,400 files) | 3.25 s |
+| `workspace exec true` and a small `workspace commit`, any overlay size up to 3.8 GB, after 43 Commits | 0.02 s each |
+| Fork, mount, exec, commit, unmount (a Workspace per call) | 0.15–0.25 s |
 | `branch publish` | 0.06 s |
 | `store compact`, nothing to reclaim | 4.4 s |
 | `workspace status` with a large change | 1.3–2.1 s (lists at most 256 paths) |

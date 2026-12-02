@@ -65,8 +65,11 @@ layerfs machine update <host machine> --daemon <runtime>/bin/layerfs-daemon
 ## 4. The Store
 
 The URL is dialled exactly as written, from every attached machine, and
-never rewritten. Use the host's LAN address, which both the host and the
-Docker VM reach:
+never rewritten. Use an address both the host and the Docker VM reach and
+that does not change: a DHCP reservation for the host's LAN address, or a
+host name both machines resolve. A plain DHCP address can change (the lab's
+did on 2026-12-03), and the Store then turns `blocked: unreachable` on every
+machine:
 
 ```sh
 layerfs store connect <store> 'postgresql://<LAN address>:<port>/<database>?sslmode=disable' \
@@ -77,8 +80,8 @@ layerfs store attach <store> --machine docker --dry-run
 layerfs store attach <store> --machine docker
 ```
 
-If the host's LAN address changes, run `store connect` again with the new
-URL.
+If the address changes anyway, run `store connect` again with the new URL;
+attachments stay.
 
 ## 5. Projects
 
@@ -149,4 +152,10 @@ in a Sandbox, build, commit, unmount, remove.
 - Keep the password in its file; pass it with `--password-stdin` and never on
   a command line that is logged.
 - Watch Docker's own free space (`docker run --rm alpine df -h /`) and the
-  VM's memory: every Sandbox shares them.
+  VM's memory: every Sandbox shares them. Size the VM's memory to the number
+  of agents that build at once: a `-j 4` Rust build peaks near 2.6 GiB, and
+  in S1 eight agents on a 7.75 GiB VM waited 100–387 s for one shared build
+  slot.
+- Every mounted Workspace keeps a local overlay file in its Sandbox that
+  stays at the largest size it reached until unmount (S1: 7.5 GB of free
+  pages in five committed Workspaces). Unmount Workspaces that are done.

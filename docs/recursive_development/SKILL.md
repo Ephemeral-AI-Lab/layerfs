@@ -10,7 +10,8 @@ description: Use when developing a code project inside LayerFS (recursive develo
 > 2026-12-02: three trials and the merged fixes #888–#892) and from the
 > quarry-v2 run in the dsh-layerfs repository (2026-11, nine agents, one
 > Rust project). Measurements are observations on one macOS host with Docker
-> Desktop, not benchmarks or product contracts. Every call is in the
+> Desktop, not benchmarks or product contracts. Revised after S1
+> (#896, 2026-12-03: eight agents in one shared Sandbox). Every call is in the
 > [2.0.0 call table](../versioned/2.0.0/calls.md).
 
 An agent lives on the host and works through the `layerfs` command; no MCP
@@ -21,9 +22,9 @@ commands.
 | Need | LayerFS piece | Note |
 | --- | --- | --- |
 | A worktree per task | `branch fork <project> <task> main` | 0.04–0.08 s; copies nothing |
-| Read and edit source | `file read`, `grep`, `glob`, `edit`, `write`, `apply` | Each change is one Commit; reads see committed state only |
+| Read and edit source | `file read`, `grep`, `glob`, `edit`, `write`, `apply` ([cheat sheet](#file-calls)) | Each change is one Commit; reads see committed state only |
 | Build, test, any shell command | `workspace mount … --sandbox`, `workspace exec` | A Workspace is the whole tree, with no `.gitignore` filtering |
-| Save what a command produced | `workspace commit` | Merges with what the Branch gained since the mount |
+| Save what a command produced | `workspace commit`, or `workspace unmount --discard` to drop it | A commit merges with what the Branch gained since the mount |
 | Deliver | `branch publish`, or git on a host mount for a pull request | Publishing refuses a stale base unless `--expected` matches |
 
 ## Choose the layout
@@ -51,32 +52,107 @@ it.
    `/layerfs/workspaces/<name>`; the name is the only path you choose, and it
    must be unique in its Sandbox. Give each agent names it keeps from task to
    task (`<agent>-src`, `<agent>-target`): the same paths keep compiler
-   caches valid across forks, and a new path costs only a rebuild of the
-   repository's own crates ([rust.md](references/postgresql/rust.md#in-a-sandbox)).
-3. **Sync before you build.** A mounted Workspace does not follow later
-   `file` writes. `workspace commit` (with or without local changes) brings it
-   to the Branch head.
-4. **Commit before you read.** `file read` and `file grep` see committed
-   state only.
-5. **Build output and caches live in LayerFS, committed when useful**,
-   as often as after every command: unchanged files deduplicate, so a commit
-   costs only what changed. quarry-v2 committed after every bash call
-   (4,330 Commits, `target/` included) and its Store stayed at 4.93 GB for a
-   tree of at least 11.4 GB. An unmount without a commit discards them.
-6. **Turn off churn the Store cannot share**: Cargo incremental compilation
+   caches valid across forks, and a new path costs a rebuild of the
+   repository's own crates (about 18 s,
+   [rust.md](references/postgresql/rust.md#in-a-sandbox)). One call at a time
+   per name.
+3. **Source only through `file` calls.** Read, search and edit the task
+   Branch with `file read`, `grep`, `glob`, `edit`, `write` and `apply`
+   ([cheat sheet](#file-calls)). No local copies pushed back, and no host
+   mount just to edit. Format in a Sandbox (`workspace exec … 'cargo fmt'`,
+   then `workspace commit`). Where a `file` call is awkward, note it for
+   [#899](https://github.com/Ephemeral-AI-Lab/layerfs/issues/899) instead of
+   working around it.
+4. **Mount per call by default.** Fork, mount, exec, commit and unmount take
+   0.15–0.25 s together, and `exec` and `commit` times do not grow with the
+   overlay or the number of Commits. Keep a Workspace mounted only for
+   [what needs it](#workspaces-that-stay-mounted), and unmount it when that
+   is done.
+5. **A mount does not follow the Branch until it commits.** `file` writes
+   and other agents' Commits reach a mounted Workspace only at its next
+   `workspace commit` (with or without local changes). Commit, or check
+   `workspace status` (`branch_moved`), before any step that needs the
+   current Branch. `file read` and `file grep` see committed state only.
+6. **Commit source always; build output only when a later step starts from
+   it** (a handoff, continuing on the Branch, a refreshed base). Commit the
+   build worth keeping first, then run tests and lints, then end the build
+   Workspace with `workspace unmount --discard`: the verification output goes
+   and the committed build stays. `--discard` drops every uncommitted change
+   of that Workspace and never changes the Branch; never `rm` a file the
+   Branch already has just to keep it out of a commit (the commit records
+   the deletion). Throwaway output can also go to Sandbox-local disk outside
+   the mount (`/layerfs/home/<agent>-*`).
+7. **Turn off churn the Store cannot share**: Cargo incremental compilation
    (`CARGO_INCREMENTAL=0`, as quarry-v2 did); keep mount paths out of
    compiler flags. Dropping debug info (`debug = 0`) shrinks every build
    further when no debugger is needed.
-7. **Memory is the shared limit, not disk.** Sandboxes isolate files,
+8. **After a merge or sync, distrust a warm build.** Files a merge brings in
+   keep the time of the Commit that first wrote them, which can be older
+   than the build, so Cargo reuses stale output silently (S1: `cannot find
+   function` for code the Branch had). Run `cargo clean -p` on the crates
+   the merge touched before trusting a build.
+9. **Memory is the shared limit, not disk.** Sandboxes isolate files,
    processes and network, but every Sandbox on a machine shares its memory.
-   Run one heavy build at a time per small VM.
-8. **git only on a host mount**, and `git --no-optional-locks` for reads:
-   plain `git status` rewrites `.git/index`, which changes the tree.
-9. **Tests that need root, FUSE or namespaces** cannot run as a Sandbox
-   command (non-root, no capabilities): use a privileged container on an
-   exported tree.
-10. **Clean up**: unmount, remove your Sandbox and task Branches, then
-    `store compact`. A removed Branch's name stays taken until compaction.
+   Run one heavy build at a time per small VM, and only for compiles; run a
+   build that waits for its turn in the background. Size the VM to the
+   number of agents that build at once.
+10. **git only on a host mount**, and `git --no-optional-locks` for reads:
+    plain `git status` rewrites `.git/index`, which changes the tree.
+11. **Tests that need root, FUSE or namespaces** cannot run as a Sandbox
+    command (non-root, no capabilities): use a privileged container on an
+    exported tree.
+12. **Shell helpers** export `LAYERFS_ROOT` (a call without it does not find
+    the Store) and run under bash with arrays and `printf`: zsh does not
+    split `$VAR` into words, and its `echo` rewrites `\n` escapes.
+13. **Clean up**: unmount, remove your task Branches (and a Sandbox only when
+    nobody else uses it), then `store compact`. A removed Branch's name stays
+    taken until compaction.
+
+## File calls
+
+The `layerfs` command's own help (`layerfs help file <call>`) is the
+reference; these are the mistakes S1's agents made most.
+
+| Call | Shape | Watch for |
+| --- | --- | --- |
+| `file read` | `file read <project> <branch> <path> [--line N] [--limit N]` | Paths are absolute (`/core/…`). `--line`, not `--offset`. At most 2,000 lines per call; the answer says where to continue. The text is in the field `text` |
+| `file grep` | `file grep <project> <branch> <pattern> [folder] [--include G] [--exclude G] [--ignore-case]` | The pattern is literal text, not a regex: an alternation silently matches nothing. One folder per call, no context lines. Put options before `--`, and `--` before a pattern that starts with `-` |
+| `file glob` | `file glob <project> <branch> <pattern> [folder] [--exclude G]` | Answers paths as plain strings |
+| `file edit` | `file edit <project> <branch> <path> --old-string S --new-string S [--replace-all] [--expected C] -m msg` | One replacement, one Commit; the old text must occur exactly once |
+| `file write` | `file write <project> <branch> <path> --from <file> -m msg` (or stdin) | One Commit |
+| `file apply` | `file apply <project> <branch> --from <changes.json> -m msg` | Several changes, one Commit, all or none; a new folder needs its own `mkdir` change first |
+
+Pass `--text` for readable answers (raw lines, tables, a `more:` hint for the
+next page). The command answers JSON when its output is not a terminal,
+which includes an agent's shell tool; [#899](https://github.com/Ephemeral-AI-Lab/layerfs/issues/899)
+makes text the default and fills the gaps above.
+
+## Where the code is (LayerFS)
+
+Crates live under `/<layer>/crates/<crate>`; the root
+[AGENTS.md](../../AGENTS.md#layers) lists every crate by layer, and each
+layer has its own guide.
+
+| Layer | Crates |
+| --- | --- |
+| `/core` | `layerfs-content`, `layerfs-history`, `layerfs-storage`, `layerfs-telemetry` |
+| `/engine` | `layerfs-daemon`, `-fuse`, `-nfs`, `-os`, `-overlay`, `-persistence`, `-project`, `-protocol`, `-store-service`, `-vfs` |
+| `/control` | `layerfs-home`, `-inspect`, `-machine`, `-sandbox`, `-store`, `-workspace` |
+| `/api` | `layerfs-api`, `-cli`, `-node`; JavaScript packages under `/api` |
+
+Find a file with `file glob` before guessing a path.
+
+## Workspaces that stay mounted
+
+| Case | Why per call does not fit |
+| --- | --- |
+| A build iterated before its result is worth committing | Unmount would lose the uncommitted build; per-call commits would keep every intermediate build in history (114–637 MB for a first test build) |
+| Repeated builds on a macOS host mount | The first build after a fresh mount took 9.6 s against 2.7 s warm (cold page cache) |
+| Processes that outlive one command | Dev servers and browser tests, watchers, daemons under test |
+
+A Workspace that stays mounted keeps its overlay file at the largest size it
+reached until unmount, and does not see the Branch move until it commits
+(rule 5).
 
 ## References
 
