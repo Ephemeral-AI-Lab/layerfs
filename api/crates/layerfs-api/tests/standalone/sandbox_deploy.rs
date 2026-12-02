@@ -1,8 +1,10 @@
 //! Where a Sandbox's daemon and the sealed Linux bundle are looked for
 //! (#533 review P0-4, O16): `<cache>/layerfs/bundle/<version>/<os>-<arch>/`,
 //! the cache `XDG_CACHE_HOME` or `~/.cache`. A `native` Sandbox with no
-//! daemon recorded names this host's bundle folder; a machine that needs
-//! the Linux bundle names `linux-<arch>` and the tool that places it. One
+//! daemon recorded (and, on macOS, none beside the command) names this
+//! host's bundle folder; a recorded daemon that is gone is refused with
+//! the fix that records the one found there; a machine that needs the
+//! Linux bundle names `linux-<arch>` and the tool that places it. One
 //! test, because it sets the process's environment.
 #![cfg(feature = "machine")]
 #[path = "../support/root.rs"]
@@ -70,6 +72,7 @@ fn the_daemon_and_the_linux_bundle_come_from_the_versioned_cache() {
         &mut |event| events.push(event),
     )
     .unwrap_err();
+    let fix = refusal.detail.get_text("fix").map(str::to_owned);
     let (code, message) = (refusal.code, refusal.message);
     let phases: Vec<_> = (events.iter())
         .filter_map(|event| {
@@ -93,10 +96,55 @@ fn the_daemon_and_the_linux_bundle_come_from_the_versioned_cache() {
         message.contains(&expected.display().to_string()),
         "{message}"
     );
+    // no daemon to record beside this test or in the bundle folder: no fix
+    assert_eq!(fix, None, "{message}");
     // nothing was claimed
     assert_eq!(
         call(&home, "sandbox.list", &[]).unwrap().get("items"),
         Some(&SdkValue::List(Vec::new()))
+    );
+
+    // a recorded daemon that is gone: refused naming it, and once the
+    // bundle folder holds a daemon, with the fix that records that one
+    let host = layerfs_home::names::HOST_MACHINE;
+    let gone = home.join("gone-daemon");
+    std::fs::write(&gone, "").unwrap();
+    let recorded = [
+        ("machine", t(host)),
+        ("daemon", t(&gone.display().to_string())),
+    ];
+    call(&home, "machine.update", &recorded).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let create = || {
+        let args = SdkValue::map([("name", t("t")), ("machine", t(host))]);
+        layerfs_api::call(
+            Some(crate::root::root_of(&home)),
+            "sandbox.create",
+            args,
+            &mut |_| {},
+        )
+        .unwrap_err()
+    };
+    let refusal = create();
+    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+    assert!(
+        refusal
+            .message
+            .contains(&format!("recorded daemon {} is not there", gone.display())),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.detail.get_text("fix"), None, "{refusal:?}");
+    std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+    std::fs::write(&expected, "").unwrap();
+    let refusal = create();
+    let fix = format!(
+        "layerfs machine update {host} --daemon {}",
+        expected.display()
+    );
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some(fix.as_str()),
+        "{refusal:?}"
     );
 
     // a VM needs the Linux bundle: refused naming linux-<arch> (or, on a

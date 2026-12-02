@@ -246,8 +246,10 @@ fn bundle_value(build: Build<'_>) -> SdkValue {
 }
 
 /// The daemon the host machine runs, as its Sandbox launch chooses it: the
-/// one its record names (`recorded`), else the one beside this host's
-/// bundle (`default`), with the build it names; read from files only.
+/// one its record names (`recorded`), else the host's default
+/// ([`layerfs_machine::host_daemon`]: on macOS the one beside this
+/// command, else the bundle folder's) (`default`), with the build it
+/// names; read from files only.
 pub struct HostDaemon {
     /// Where it is.
     pub path: std::path::PathBuf,
@@ -270,12 +272,7 @@ impl HostDaemon {
             .and_then(|r| r.daemon().map(std::path::PathBuf::from));
         let (path, source) = match recorded {
             Some(path) => (path, "recorded"),
-            None => (
-                layerfs_machine::bundle_dir(std::env::consts::OS)
-                    .ok()?
-                    .join("layerfs-daemon"),
-                "default",
-            ),
+            None => (layerfs_machine::host_daemon().ok()?, "default"),
         };
         // only a regular file is read (a FIFO or device would block or never end)
         let present = path.is_file();
@@ -372,18 +369,13 @@ pub fn native_start(home: &Path, build: Build<'_>, refusal: SdkRefusal) -> SdkRe
     layerfs_home::reply::outcome::with_fix(SdkRefusal { message, ..refusal }, fix)
 }
 
-/// This build's own `layerfs-daemon`: the one beside the running program
-/// (a runtime's `bin/`), else the default beside this host's bundle, the
-/// first that is a file stamped with `build`'s commit. Read from files only.
+/// This build's own `layerfs-daemon`: of [`layerfs_machine::own_daemons`]
+/// (the one beside the running program, such as a runtime's `bin/`, then
+/// the one in this host's bundle folder), the first that is a file stamped
+/// with `build`'s commit. Read from files only.
 pub fn own_daemon(build: Build<'_>) -> Option<std::path::PathBuf> {
     let ours = build.commit?;
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("layerfs-daemon")));
-    let bundle = layerfs_machine::bundle_dir(std::env::consts::OS)
-        .ok()
-        .map(|dir| dir.join("layerfs-daemon"));
-    [beside, bundle].into_iter().flatten().find(|path| {
+    layerfs_machine::own_daemons().into_iter().find(|path| {
         path.is_file()
             && std::fs::read(path)
                 .ok()
@@ -393,7 +385,7 @@ pub fn own_daemon(build: Build<'_>) -> Option<std::path::PathBuf> {
 }
 
 /// The host machine's daemon (macOS only; null elsewhere): the one its
-/// record names, else the default beside the macOS bundle.
+/// record names, else the default ([`HostDaemon::of`]).
 #[cfg(target_os = "macos")]
 fn daemon_value(home: &Path, build: Build<'_>) -> SdkValue {
     let Some(daemon) = HostDaemon::of(home) else {

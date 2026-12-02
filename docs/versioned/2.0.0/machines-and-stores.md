@@ -181,10 +181,17 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   run: an absolute path to a file, replacing what was recorded;
   `machine get` shows it); `wsl` is a Windows host's setting. Any
   update is `InUse` while Sandboxes run on the machine, naming them.
-- A recorded daemon that is not there (its build moved or was removed)
-  refuses a Sandbox on that machine `Unavailable` before any launch,
-  naming `machine update <name> --daemon <path>`; `layerfs home doctor`
-  (check `home.host_daemon`) reports it as an error.
+- With no daemon recorded, the host machine runs on macOS the
+  `layerfs-daemon` beside the `layerfs` you run (an installed runtime's
+  `bin/`), else the one in this host's bundle folder under the cache (on
+  Linux always that one). Nothing writes this default into the record, so
+  a daemon you recorded stays until you record another.
+- A recorded daemon that is not there (its build moved or was removed), or
+  no default daemon, refuses a Sandbox on that machine `Unavailable` before
+  any launch, naming `machine update <name> --daemon <path>`; its `fix` is
+  that line with the daemon beside the `layerfs` you run, else the bundle
+  folder's, when one is there. `layerfs home doctor` (check
+  `home.host_daemon`) reports a missing recorded daemon as an error.
 - Resizing a VM with `machine update` is `Unsupported` ("not built yet");
   nothing is changed.
 

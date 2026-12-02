@@ -54,7 +54,8 @@ pub use record::built_ins::ensure_built_ins;
 pub use route::runs_here::{in_process, none_in_process, provided, runs_here};
 #[cfg(feature = "machine")]
 pub use setup::bundle::bundle;
-pub use setup::bundle::{bundle_dir, bundle_place, IMAGE_ARCHIVE};
+pub use setup::bundle::{bundle_dir, bundle_place, host_daemon, own_daemons, IMAGE_ARCHIVE};
+
 #[cfg(feature = "machine")]
 pub use setup::default_image::docker_default;
 #[cfg(feature = "machine")]
