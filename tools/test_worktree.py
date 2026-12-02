@@ -128,6 +128,25 @@ class WorktreeTests(unittest.TestCase):
                 )
         self.assertFalse(any(cmd[1] == "rm" for cmd in calls))
 
+    def test_successful_container_is_removed_with_its_anonymous_volumes(self):
+        calls = []
+
+        def run(cmd, *args, **kwargs):
+            calls.append(cmd)
+            content = (
+                b"id\n" if cmd[1] == "create" else json.dumps([{"State": {"Running": False, "ExitCode": 0}}]).encode()
+            )
+            return SimpleNamespace(stdout=content)
+
+        with patch.object(resources, "run", side_effect=run), patch.object(resources.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = 0
+            resources.execute(
+                ["docker", "run", "--rm", "--mount", "type=volume,dst=/tmp", "image", "true"],
+                self.root,
+                log=self.root / "container.log",
+            )
+        self.assertEqual(calls[-1], ["docker", "rm", "-v", "id"])
+
     def test_cargo_scope_and_frozen_harness_guards(self):
         command = builds.cargo_arguments(["--", "test", "-p", "layerfs-storage", "--no-run"])
         self.assertIn("--offline", command)
@@ -259,7 +278,7 @@ class WorktreeTests(unittest.TestCase):
             patch.object(runs, "check_store"),
         ):
             runs.finish(record, True, time.monotonic() + 20)
-        self.assertEqual(calls[0], ["docker", "rm", "id"])
+        self.assertEqual(calls[0], ["docker", "rm", "-v", "id"])
         self.assertEqual(calls[-1], ["docker", "volume", "rm", "mine-store"])
         self.assertTrue(record["released"])
 
