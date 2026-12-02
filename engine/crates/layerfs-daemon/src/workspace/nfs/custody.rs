@@ -9,7 +9,8 @@ use super::super::kernel::bounded;
 use layerfs_nfs::Server;
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    ForcedFacts, MountPhase, MountWork, ReadyMount, TeardownCustody, TeardownStage, WorkspaceToken,
+    AbortDisposition, DetachDisposition, ForcedFacts, MountPhase, MountWork, ReadyMount,
+    TeardownCustody, TeardownStage, WorkspaceToken,
 };
 use std::{fmt, sync::Arc};
 
@@ -55,6 +56,20 @@ impl ExportKept {
             && self.stage == TeardownStage::Detach
             && self.forced.is_none()
             && self.ready.is_some()
+    }
+    /// Whether one more forced attempt may finish this custody: a forced
+    /// attempt stopped at its one client unmount, which the helper reported
+    /// `Busy` while the host still listed the mount. The export and its
+    /// receipt are held and the abort is written; only that detach is asked
+    /// again (#538). Only `Busy` qualifies: a failed or interrupted helper
+    /// proved nothing about the mount.
+    pub(crate) fn restartable(&self) -> bool {
+        self.exported.is_some()
+            && self.ready.is_some()
+            && self.stage == TeardownStage::Detach
+            && self.forced.as_ref().is_some_and(|facts| {
+                facts.abort == AbortDisposition::Written && facts.detach == DetachDisposition::Busy
+            })
     }
     pub(crate) fn custody(&self, token: WorkspaceToken) -> TeardownCustody {
         TeardownCustody {

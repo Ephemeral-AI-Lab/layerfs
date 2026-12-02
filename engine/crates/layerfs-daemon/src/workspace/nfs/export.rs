@@ -686,7 +686,7 @@ impl Service {
             }
         }
         self.teardown_export(token, &workspace, exported, None)?;
-        self.close(token, &workspace, None)
+        self.close(token, &workspace, None, None, true)
     }
     /// Whether a failed or timed-out helper proves the client mount is gone:
     /// Attach saw the mount listed (`tracked`), the helper cannot detach
@@ -846,20 +846,27 @@ impl Service {
         token: WorkspaceToken,
         relinquish_unknown: bool,
     ) -> Result<Success, Failure> {
-        let (workspace, exported, commit) = {
+        if let Some(workspace) = self.admit_unattached(token)? {
+            return self.close(token, &workspace, None, None, false);
+        }
+        let (workspace, exported, commit, prior) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound_mut(&mut entries, token)?;
-            let commit = super::super::teardown::forced::guard(value, token, relinquish_unknown)?;
+            // Read before `take` drops the retained custody: a restartable
+            // prior's Commit custody and fence must reach this attempt's
+            // receipt, and `take` consumes the only copy (#538).
+            let (commit, prior) =
+                super::super::teardown::forced::guard(value, token, relinquish_unknown)?;
             let exported = take(&mut value.kernel, MountPhase::Stopping)?;
             value.enter(Activity::Closing);
             value.epoch = value.epoch.saturating_add(1);
-            (value.workspace.clone(), exported, commit)
+            (value.workspace.clone(), exported, commit, prior)
         };
         let mut facts = ForcedFacts {
             abort: AbortDisposition::Written,
             detach: DetachDisposition::NotAttempted,
-            commit,
-            fenced: 0,
+            commit: prior.as_ref().map_or(commit, |facts| facts.commit.clone()),
+            fenced: prior.as_ref().map_or(0, |facts| facts.fenced),
         };
         let helper = self
             .export
@@ -879,7 +886,20 @@ impl Service {
             Ran::Done => {}
             Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
                 if self.detached_export(&exported, helper.as_ref(), &ran) => {}
-            Ran::Busy(detail) | Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
+            // A helper that reported the mount busy while the host still
+            // lists it leaves the one detach to one more forced call; every
+            // other result is terminal (#538).
+            Ran::Busy(detail) => {
+                facts.detach = DetachDisposition::Busy;
+                return Err(self.keep_export(
+                    token,
+                    TeardownStage::Detach,
+                    format!("forced client unmount: {detail}"),
+                    exported,
+                    Some(facts),
+                ));
+            }
+            Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
                 facts.detach = DetachDisposition::Failed;
                 return Err(self.keep_export(
                     token,
@@ -892,7 +912,7 @@ impl Service {
         }
         facts.detach = DetachDisposition::Detached;
         let work = self.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
-        let kernel = self.closed(token, &workspace, None, Some(facts.clone()))?;
+        let kernel = self.closed(token, &workspace, None, Some(facts.clone()), true)?;
         let (cleanup, observation_failure) = match self
             .owner
             .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
@@ -925,6 +945,7 @@ impl Service {
                 observation_failure,
                 kernel,
             },
+            true,
         )
     }
 }
@@ -936,9 +957,11 @@ pub(crate) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Exported, F
             Kernel::Exported(exported) => *exported,
             _ => unreachable!("checked export"),
         },
-        Kernel::ExportKept(kept) if phase == MountPhase::Stopping && kept.forceable() => {
+        Kernel::ExportKept(kept)
+            if phase == MountPhase::Stopping && (kept.forceable() || kept.restartable()) =>
+        {
             match std::mem::replace(kernel, Kernel::Unattached) {
-                Kernel::ExportKept(mut kept) => *kept.exported.take().expect("forceable export"),
+                Kernel::ExportKept(mut kept) => *kept.exported.take().expect("retained export"),
                 _ => unreachable!("checked retained export"),
             }
         }

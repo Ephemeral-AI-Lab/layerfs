@@ -15,7 +15,6 @@ use super::{
     super::fuse::dispatcher::{stage, work, Attached, Evidence, Leaving},
     detach_retry::Retried,
 };
-#[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 #[cfg(target_os = "linux")]
 use layerfs_fuse::{
@@ -26,13 +25,14 @@ use layerfs_fuse::{
 use layerfs_overlay::{CleanupState, KernelMount};
 #[cfg(target_os = "linux")]
 use layerfs_protocol::daemon::{
-    AbortDisposition, DetachDisposition, ForceUnmounted, ForcedCleanup, ForcedFacts, ForcedOutcome,
-    MountPhase, Reply, TeardownStage,
+    AbortDisposition, DetachDisposition, ForceUnmounted, ForcedCleanup, ForcedOutcome, MountPhase,
+    Reply, TeardownStage,
 };
-use layerfs_protocol::daemon::{Activity, CommitKnowledge, ControlCode, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    Activity, CommitKnowledge, ControlCode, ForcedFacts, WorkspaceToken,
+};
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
@@ -54,26 +54,39 @@ pub(crate) fn guard(
     value: &Binding,
     token: WorkspaceToken,
     relinquish_unknown: bool,
-) -> Result<CommitKnowledge, Failure> {
+) -> Result<(CommitKnowledge, Option<ForcedFacts>), Failure> {
     // Stored custody answers first: no second abort or detach ever follows
-    // it. Two shapes are the exception, both admitted with nothing yet
+    // it. Three shapes are the exception, each admitted with nothing further
     // aborted or detached: an export whose client unmount is not established
     // (`ExportKept` at `Detach`, export still held, see
     // `ExportKept::forceable`), where the one forced client unmount is the
-    // abort; and a normal unmount stalled at Join, admitted idle with no
-    // Commit custody, whose abort control is still unused. A forced detach
+    // abort; a forced attempt stopped at that same `Detach` with its abort
+    // written and its client unmount answered `Busy`
+    // (`ExportKept::restartable`, #538), whose only remaining step is that
+    // detach again; and a normal unmount stalled at Join, admitted idle with
+    // no Commit custody, whose abort control is still unused. A forced detach
     // the kernel refused is taken out before this guard and asked again
     // (`Kept::retryable`, #538); its abort is never repeated.
     if let Kernel::ExportKept(kept) = &value.kernel {
         if kept.forceable() {
-            return Ok(CommitKnowledge::Absent);
+            return Ok((CommitKnowledge::Absent, None));
+        }
+        // A forced attempt stopped at its one client unmount: `take` will
+        // consume the export, so the Commit custody and fence its receipt
+        // must carry come back here, from the prior facts (#538).
+        if kept.restartable() {
+            let prior = kept
+                .forced
+                .clone()
+                .expect("restartable custody carries its facts");
+            return Ok((prior.commit.clone(), Some(prior)));
         }
         return Err(Failure::Retained(Box::new(kept.custody(token))));
     }
     #[cfg(target_os = "linux")]
     if let Kernel::Retained(kept) = &value.kernel {
         if kept.forceable() {
-            return Ok(CommitKnowledge::Absent);
+            return Ok((CommitKnowledge::Absent, None));
         }
         return Err(Failure::Retained(Box::new(kept.custody(token))));
     }
@@ -117,7 +130,7 @@ pub(crate) fn guard(
             "no abort control is bound to this connection",
         ));
     }
-    Ok(commit)
+    Ok((commit, None))
 }
 /// Only a serving connection can be forced; answers whether its abort control
 /// is bound. Outside Linux no entry ever owns a connection.
@@ -152,6 +165,49 @@ fn connection(kernel: &Kernel) -> Result<bool, Failure> {
         )),
     }
 }
+impl Service {
+    /// A forced terminal call over an entry with no kernel connection (an
+    /// export already torn down, or a crash before Close) can only close
+    /// logically. It runs the same before-effect admission as the guard, but
+    /// admits only `CommitKnowledge::Absent`: `Uncertain` and `LocalFailure`
+    /// are refused for both `relinquish_unknown` values because the logical
+    /// Close has no `ForcedFacts` channel to report their custody (#538
+    /// item 4). Returns `None` when the entry owns a connection.
+    pub(crate) fn admit_unattached(
+        &self,
+        token: WorkspaceToken,
+    ) -> Result<Option<Arc<BoundWorkspace>>, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound_mut(&mut entries, token)?;
+        if !matches!(value.kernel, Kernel::Unattached) {
+            return Ok(None);
+        }
+        if matches!(
+            value.activity,
+            Activity::Committing | Activity::Attaching | Activity::Closing
+        ) {
+            return Err(refused(
+                ControlCode::Busy,
+                ADMISSION,
+                "Workspace control operation active",
+            ));
+        }
+        // The success short-circuit reports no ForcedFacts: a retained
+        // publication cannot travel through it, and an unknown custody is
+        // never relinquished here.
+        if value.activity != Activity::Idle {
+            return Err(refused(
+                ControlCode::Unknown,
+                CUSTODY,
+                "original Commit custody retained and not relinquished",
+            ));
+        }
+        let workspace = value.workspace.clone();
+        value.enter(Activity::Closing);
+        value.epoch = value.epoch.saturating_add(1);
+        Ok(Some(workspace))
+    }
+}
 #[cfg(not(target_os = "linux"))]
 impl Service {
     /// The same guard as on Linux; no entry here can pass it.
@@ -163,8 +219,11 @@ impl Service {
         if self.export.is_some() {
             return self.force_export(token, relinquish_unknown);
         }
+        if let Some(workspace) = self.admit_unattached(token)? {
+            return self.close(token, &workspace, None, None, false);
+        }
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        guard(bound_mut(&mut entries, token)?, token, relinquish_unknown)?;
+        let _ = guard(bound_mut(&mut entries, token)?, token, relinquish_unknown)?;
         Err(refused(
             ControlCode::Invalid,
             ADMISSION,
@@ -180,6 +239,8 @@ struct Admitted {
     /// Restored only if the abort is refused before any effect.
     prior: Activity,
     commit: CommitKnowledge,
+    /// The facts a restartable custody handed back: its `commit`/`fenced`.
+    carried: Option<ForcedFacts>,
     /// Taken from a normal unmount stalled at Join: already detached.
     stalled: bool,
 }
@@ -226,6 +287,9 @@ impl Service {
         if self.export.is_some() {
             return self.force_export(token, relinquish_unknown);
         }
+        if let Some(workspace) = self.admit_unattached(token)? {
+            return self.close(token, &workspace, None, None, false);
+        }
         // A forced detach the kernel refused `EBUSY`: its holder may be gone.
         if let Some(retry) = self.take_retryable(token)? {
             let retried = self.retry_detach(token, retry)?;
@@ -243,7 +307,7 @@ impl Service {
     ) -> Result<Admitted, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
-        let commit = guard(value, token, relinquish_unknown)?;
+        let (commit, carried) = guard(value, token, relinquish_unknown)?;
         let stalled = matches!(value.kernel, Kernel::Retained(_));
         let attached = if stalled {
             take_stalled(&mut value.kernel)
@@ -258,6 +322,7 @@ impl Service {
             attached,
             prior,
             commit,
+            carried,
             stalled,
         })
     }
@@ -274,6 +339,7 @@ impl Service {
             attached,
             prior,
             commit,
+            carried,
             stalled,
         } = admitted;
         let Attached { mut session, ready } = *attached;
@@ -286,8 +352,10 @@ impl Service {
             } else {
                 DetachDisposition::NotAttempted
             },
-            commit,
-            fenced: 0,
+            commit: carried
+                .as_ref()
+                .map_or(commit, |facts| facts.commit.clone()),
+            fenced: carried.as_ref().map_or(0, |facts| facts.fenced),
         };
         let aborted = if stalled {
             session.abort_detached()
@@ -438,7 +506,7 @@ impl Service {
             ..observer.facts()
         });
         let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
-        let kernel = self.closed(token, &workspace, Some(drained), Some(facts.clone()))?;
+        let kernel = self.closed(token, &workspace, Some(drained), Some(facts.clone()), true)?;
         // One observation of the closed namespace; a failed one claims no
         // state. Its completion is read and dropped here.
         let (cleanup, observation_failure) = match self
@@ -473,6 +541,7 @@ impl Service {
                 observation_failure,
                 kernel,
             },
+            true,
         )
     }
 }

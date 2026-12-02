@@ -271,6 +271,9 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         (Request::ForceUnmount { token, .. }, Reply::ForceUnmounted(closed)) => {
             *token == closed.token
         }
+        // A logical Close of an entry with no kernel connection is the same
+        // terminal success (#538).
+        (Request::ForceUnmount { token, .. }, Reply::Unmounted(closed)) => *token == *closed,
         (
             Request::Attach(token)
             | Request::AttachNamed { token, .. }

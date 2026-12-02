@@ -27,7 +27,7 @@ impl WorkspaceApi<'_> {
         force: bool,
     ) -> Result<Option<ForcedOutcome>, Box<OperationFailure>> {
         if force {
-            return self.force_unmount(token, false).map(Some);
+            return self.force_unmount(token, false);
         }
         match self.unmount_checked(token, true)? {
             Unmounted::Closed => Ok(None),
@@ -59,13 +59,16 @@ impl WorkspaceApi<'_> {
         &mut self,
         token: WorkspaceToken,
         relinquish_unknown: bool,
-    ) -> Result<ForcedOutcome, Box<OperationFailure>> {
+    ) -> Result<Option<ForcedOutcome>, Box<OperationFailure>> {
         let request = Request::ForceUnmount {
             token,
             relinquish_unknown,
         };
         match self.exchange(request.clone())? {
-            Reply::ForceUnmounted(closed) => Ok(closed.outcome),
+            Reply::ForceUnmounted(closed) => Ok(Some(closed.outcome)),
+            // An entry with no kernel connection is only closed logically
+            // (#538): there are no abort/detach facts to report.
+            Reply::Unmounted(closed) if closed == token => Ok(None),
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }

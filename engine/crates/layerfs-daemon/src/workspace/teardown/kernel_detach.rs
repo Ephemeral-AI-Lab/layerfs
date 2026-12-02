@@ -167,7 +167,7 @@ impl Service {
                 ));
             }
         };
-        self.close(token, &workspace, Some(drained))
+        self.close(token, &workspace, Some(drained), None, true)
     }
     /// Describes the exact retained kernel owner for an operator. Observation
     /// only: nothing is transferred, released, retried or settled.

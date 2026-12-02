@@ -103,7 +103,7 @@ fn a_busy_force_keeps_the_record_it_replaced() {
         discovery::load(&file).unwrap().get_text("state"),
         Some("Unmounting")
     );
-    finish(&attempt, "/w", &Err(refused("Busy"))).unwrap();
+    finish(&attempt, "/w", &Err(refused("Busy")), false, false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -116,7 +116,7 @@ fn a_dirty_force_keeps_the_record_it_replaced() {
     let prior = completed();
     discovery::save(&file, prior.clone()).unwrap();
     let attempt = begin_at(file.clone(), "/w", true).unwrap();
-    finish(&attempt, "/w", &Err(refused("Dirty"))).unwrap();
+    finish(&attempt, "/w", &Err(refused("Dirty")), false, false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -140,7 +140,7 @@ fn a_first_attempt_that_does_not_run_leaves_no_record() {
     let dir = fixture("first");
     let file = record_file(&dir);
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
-    finish(&attempt, "/w", &Err(refused("Busy"))).unwrap();
+    finish(&attempt, "/w", &Err(refused("Busy")), false, false).unwrap();
     assert!(!file.exists());
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -204,7 +204,7 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
         let dir = fixture(&format!("stage-{stage}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
-        finish(&attempt, "/w", &Err(refusal_at(stage))).unwrap();
+        finish(&attempt, "/w", &Err(refusal_at(stage)), false, false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(kept.get_text("stage"), Some(stage));
         assert_eq!(forceable(&kept), forceable_stage, "{stage}: {kept:?}");
@@ -269,7 +269,7 @@ fn a_forced_detach_refused_busy_is_sent_again() {
         let dir = fixture(&format!("retry-{label}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", true).unwrap();
-        finish(&attempt, "/w", &Err(refusal)).unwrap();
+        finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(retryable(&kept), expected, "{label}: {kept:?}");
         assert_eq!(admits(&kept, false), expected, "{label}: {kept:?}");
@@ -331,7 +331,7 @@ fn a_current_record_answers_every_version_zero_field() {
     let dir = fixture("version-one");
     let file = record_file(&dir);
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
-    finish(&attempt, "/w", &Err(refusal_at("Detach"))).unwrap();
+    finish(&attempt, "/w", &Err(refusal_at("Detach")), false, false).unwrap();
     let value = discovery::load(&file).unwrap();
     assert_eq!(value.get_int("v"), Some(1));
 
@@ -406,13 +406,13 @@ fn a_refusal_before_any_effect_keeps_no_record() {
         let dir = fixture(&format!("before-{}", phase.replace(':', "-")));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
-        finish(&attempt, "/w", &Err(refusal.clone())).unwrap();
+        finish(&attempt, "/w", &Err(refusal.clone()), false, false).unwrap();
         assert!(!file.exists(), "{phase}");
         drop(attempt);
         let prior = completed();
         discovery::save(&file, prior.clone()).unwrap();
         let attempt = begin_at(file.clone(), "/w", true).unwrap();
-        finish(&attempt, "/w", &Err(refusal)).unwrap();
+        finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
         assert_restored(&file, &prior);
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();

@@ -21,11 +21,23 @@ use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::data::project::record::discovery::{home_of, private};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 type Result<T> = std::result::Result<T, SdkRefusal>;
+
+/// Whether a refresh found the daemon still owning one `workspace/<id>.json`
+/// record's entry: an answered `status`, at any kernel phase (including
+/// `Unattached` without a `ready`), is [`EntryPresence::Present`]; a
+/// `status` refused `Missing` or a record file gone is
+/// [`EntryPresence::Missing`] (#538 item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryPresence {
+    Present,
+    Missing,
+}
 
 /// This process's effective uid and gid: a native Sandbox's command
 /// identity (its commands run as this user).
@@ -373,19 +385,25 @@ fn recorded_identity(value: &DaemonRecord) -> CommandIdentity {
     }
 }
 /// Refresh shared executor/mount metadata without repeating an operation.
-pub fn refresh(state: &SandboxState) -> Result<()> {
+pub fn refresh(state: &SandboxState) -> Result<BTreeMap<String, EntryPresence>> {
     refresh_except(state, &[])
 }
 /// [`refresh`], waiting at most `wait` in total for all status probes. An
 /// unmount uses a short bound so a refusing daemon returns its exact refusal
 /// instead of blocking behind the folder guard (#540).
-pub fn refresh_within(state: &SandboxState, wait: std::time::Duration) -> Result<()> {
+pub fn refresh_within(
+    state: &SandboxState,
+    wait: std::time::Duration,
+) -> Result<BTreeMap<String, EntryPresence>> {
     refresh_except_within(state, &[], wait)
 }
 /// Explicit Sandbox close may dispose retained unmounts without asking their
 /// daemon for a Ready receipt that no longer exists. Other records still
 /// undergo the ordinary refresh and MountsActive admission.
-pub fn refresh_except(state: &SandboxState, retained: &[String]) -> Result<()> {
+pub fn refresh_except(
+    state: &SandboxState,
+    retained: &[String],
+) -> Result<BTreeMap<String, EntryPresence>> {
     refresh_except_within(
         state,
         retained,
@@ -401,36 +419,50 @@ pub fn refresh_except_within(
     state: &SandboxState,
     retained: &[String],
     wait: std::time::Duration,
-) -> Result<()> {
+) -> Result<BTreeMap<String, EntryPresence>> {
     let deadline = std::time::Instant::now() + wait;
     let mut mounts = std::collections::BTreeMap::new();
-    for (_, value) in workspaces(&state.directory)? {
+    let mut presence = BTreeMap::new();
+    for (file, value) in workspaces(&state.directory)? {
         if value.store() != Some(state.store.as_str()) {
             continue;
         }
-        let path = layerfs_home::reply::values::required(value.path(), "path")?;
-        if retained.iter().any(|kept| kept == path) {
+        let path = layerfs_home::reply::values::required(value.path(), "path")?.to_owned();
+        if retained.iter().any(|kept| *kept == path) {
             continue;
         }
         let token = token_of(&value)?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let status = match workspace(&mut *state.controls.lend_within(remaining)?).status(token) {
             Ok(status) => status,
-            // Unmounted by the daemon; its owner removes the record next.
-            Err(failure) if absent(&failure) => continue,
+            // The daemon no longer owns this entry. It is the one fact a
+            // terminal call may act on (#538); the owner removes the record.
+            Err(failure) if absent(&failure) => {
+                presence.insert(path, EntryPresence::Missing);
+                continue;
+            }
             // its refusal, never the raw failure (an unreadable answer
             // from a daemon of another build is a public refusal with a fix)
             Err(failure) => return Err(crate::route::daemon::refusal::failure(failure)),
         };
-        let ready = status
-            .kernel
-            .and_then(|k| k.ready)
-            .ok_or_else(|| refused("NotMounted", "saved Workspace is no longer mounted"))?;
+        // A record removed while the probe ran names a Workspace this daemon
+        // no longer owns, whatever its answer was.
+        if !file.exists() {
+            presence.insert(path, EntryPresence::Missing);
+            continue;
+        }
+        presence.insert(path.clone(), EntryPresence::Present);
+        // A Ready receipt is the mount table's entry; `Unattached` (and any
+        // other phase without one) is still an entry the daemon owns, so it
+        // is `Present` without being dialable from the mount table.
+        let Some(ready) = status.kernel.and_then(|k| k.ready) else {
+            continue;
+        };
         if ready.directory != path {
             return Err(refused("StaleSandbox", "mount path mismatch"));
         }
         mounts.insert(
-            path.to_owned(),
+            path,
             Mount {
                 workspace: MountedWorkspace {
                     bound: BoundWorkspace {
@@ -444,7 +476,7 @@ pub fn refresh_except_within(
         );
     }
     *layerfs_home::lock::mutex::lock(&state.mounts)? = mounts;
-    Ok(())
+    Ok(presence)
 }
 /// The Workspace record in Sandbox folder `directory` whose path or name
 /// is `path` (a name when it is not absolute), if any.
@@ -456,6 +488,22 @@ pub fn workspace_at(directory: &Path, path: &str) -> Result<Option<WorkspaceReco
             true => record.name() == Some(path),
             false => record.path() == Some(path),
         }))
+}
+
+/// The token of the Workspace record at `path` in this daemon's Store: the
+/// dial token for an entry whose status is `Present` without a `ready`
+/// mount (an `Unattached` entry a force may still close) (#538 item 1).
+pub fn workspace_token(
+    state: &SandboxState,
+    path: &str,
+) -> Result<Option<layerfs_protocol::daemon::WorkspaceToken>> {
+    let Some(record) = workspace_at(&state.directory, path)? else {
+        return Ok(None);
+    };
+    if record.store() != Some(state.store.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(token_of(&record)?))
 }
 /// The Workspace records in Sandbox folder `directory`
 /// (`workspace/<id>.json`), each with its file; one its owner removed after

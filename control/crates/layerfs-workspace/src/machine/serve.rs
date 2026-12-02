@@ -619,6 +619,18 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let state = sandbox(host)?;
     let path = required(path, "path")?;
+    // The daemon's ownership of this entry, from a refresh before the first
+    // `find` (#538 items 1-2): a cached SandboxState may be stale, and a
+    // crashed attempt's record must not be answered from the record alone.
+    let presence = layerfs_sandbox::record::discovery::refresh_within(&state, UNMOUNT_STATUS_WAIT)?;
+    let entry_missing = presence.get(path).copied()
+        != Some(layerfs_sandbox::record::discovery::EntryPresence::Present);
+    if entry_missing {
+        // The daemon no longer owns the entry: the terminal write belongs
+        // here, after the refresh and before `begin`, under the record's
+        // exclusive lease (#538 item 3). `find`/`inspect` stay read-only.
+        layerfs_sandbox::record::unmount_guard::terminalize_missing(&state, path)?;
+    }
     if let Some(value) = layerfs_sandbox::record::unmount_guard::find(&state, path)? {
         if !layerfs_sandbox::record::unmount_guard::admits(&value, force) {
             return layerfs_sandbox::record::unmount_guard::repeat(&value);
@@ -632,7 +644,19 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
             return layerfs_sandbox::record::unmount_guard::repeat(&value);
         }
     }
-    let token = state.unmount_token(path)?;
+    // An `Unattached` entry (an export already torn down, or a crash before
+    // Close) is `Present` but has no Ready row in the mount table; its record
+    // still names the token a force may dial (#538 item 4).
+    let token = match state.unmount_token(path) {
+        Ok(token) => token,
+        Err(error) if error.code == "NotMounted" => {
+            match layerfs_sandbox::record::discovery::workspace_token(&state, path)? {
+                Some(token) => token,
+                None => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
     let unreached = &mut layerfs_sandbox::exec::settle::unreached;
@@ -653,15 +677,22 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     // Only this Workspace's lease remains held. Other Workspaces and
     // processes can take Sandbox ownership while the daemon helper waits.
     let mut sent = false;
+    let mut unanswered = false;
     let outcome = (|| {
         let mut control = state.controls.lend()?;
         sent = true;
         let mut api = workspace(&mut control);
         // A request whose sending was never attempted reached no daemon:
         // the attempt's record is undone like a call that never connected.
+        // One that was attempted may have run; without an answer, only a
+        // pre-depart attempt may be restored (`finish` below).
         let mut answered = |failure: Box<layerfs_sandbox::OperationFailure>| {
-            if matches!(&failure.cause, OperationCause::Exchange(exchange) if !exchange.attempted) {
-                sent = false;
+            if let OperationCause::Exchange(exchange) = &failure.cause {
+                if exchange.attempted {
+                    unanswered = true;
+                } else {
+                    sent = false;
+                }
             }
             refusal::failure(failure)
         };
@@ -680,26 +711,52 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         }
     })();
     let outcome = match outcome {
-        Err(error) if error.code == "Missing" => {
+        // Only an admission refusal may be folded: the daemon answers
+        // `Missing` there when the entry is already gone, which is a settled
+        // terminal. A post-detach `Missing` (for example a logical Close)
+        // stays a refusal for `finish`, which decides between the terminal
+        // and the restored prior.
+        Err(error)
+            if error.code == "Missing" && error.detail.get_text("phase") == Some("admission") =>
+        {
             Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))]))
         }
         other => other,
     };
+    // A daemon that already tore the entry down and then lost the connection
+    // leaves no entry behind: the refresh after the lost answer is the fact
+    // that separates a post-depart attempt (terminal) from a pre-depart one
+    // (restore the prior, #538 item 3).
+    let detached = if unanswered {
+        layerfs_sandbox::record::discovery::refresh_within(&state, UNMOUNT_STATUS_WAIT)
+            .map(|presence| {
+                presence.get(path).copied()
+                    != Some(layerfs_sandbox::record::discovery::EntryPresence::Present)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
     // Preserve the daemon's known outcome before any discovery-lock wait.
     // A file/cleanup failure is separate from an already successful detach.
     let publication = if !sent {
-        layerfs_sandbox::record::unmount_guard::cancel(&attempt)
+        layerfs_sandbox::record::unmount_guard::cancel(&attempt).map(|()| false)
     } else {
-        layerfs_sandbox::record::unmount_guard::finish(&attempt, path, &outcome)
+        layerfs_sandbox::record::unmount_guard::finish(
+            &attempt, path, &outcome, unanswered, detached,
+        )
     };
-    if let Err(error) = publication {
-        return layerfs_sandbox::record::unmount_guard::cleanup_failure(outcome, error);
-    }
+    let terminal = match publication {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            return layerfs_sandbox::record::unmount_guard::cleanup_failure(outcome, error)
+        }
+    };
     let outcome = match outcome {
         Err(refusal) if refusal.code == "Dirty" => Err(dirty(&state, path, refusal)),
         other => other,
     };
-    if outcome.is_ok() {
+    if outcome.is_ok() || terminal {
         let cleanup = (|| {
             let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
             let _sandbox = layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;

@@ -273,7 +273,9 @@ pub fn held(home: &Path, record: &SandboxRecord) -> Result<Vec<String>> {
             .collect();
     };
     let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
-    let recoverable = unmount_guard::check_all(&state)?;
+    // `dialable` is the close's business (`serve::close` unions it into the
+    // mounts it reports); this enumeration is the home's `.json` records.
+    let (recoverable, _) = unmount_guard::check_all(&state)?;
     discovery::refresh_except(&state, &recoverable)?;
     let mounted = layerfs_home::lock::mutex::lock(&state.mounts)?
         .keys()
