@@ -25,6 +25,10 @@ pub(crate) struct Paths {
     pub(crate) helper: PathBuf,
     /// The init stage's inputs, `<directory>/config/helper.spec`, 0600.
     pub(crate) spec: PathBuf,
+    /// The image's environment its commands start from,
+    /// `<directory>/config/image.env`, 0600 (`linux::environment`); a
+    /// Sandbox an earlier build made has none.
+    pub(crate) image_environment: PathBuf,
     /// The private root, `<directory>.root`; the init stage mounts the
     /// Sandbox's overlay on it and pivots to it, so it is empty again once the
     /// namespaces end.
@@ -58,6 +62,8 @@ impl Paths {
             bin: local.directory.join("bin").join(DAEMON),
             helper: local.directory.join("bin").join(HELPER),
             spec: local.directory.join("config").join("helper.spec"),
+            image_environment: (local.directory.join("config"))
+                .join(crate::backend::namespaces::linux::environment::FILE),
             root: PathBuf::from(root),
             upper: local.directory.join("rootfs").join("upper"),
             work: local.directory.join("rootfs").join("work"),

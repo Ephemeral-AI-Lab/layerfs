@@ -72,6 +72,7 @@ fn options(backend: Backend) -> ProviderLaunchOptions {
             image: image(),
             archive: PathBuf::from("/layerfs/bundle/images/a.tar"),
             closed_ports: Vec::new(),
+            image_environment: Vec::new(),
         },
     }
 }

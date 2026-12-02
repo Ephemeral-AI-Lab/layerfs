@@ -219,6 +219,35 @@ pub fn namespaces_image(deploy: &Deploy) -> Result<(Image, PathBuf), SdkRefusal>
     Ok((image, archive))
 }
 
+/// The environment `image` is configured with (`Config.Env`, `K=V` each),
+/// which a namespaces Sandbox's commands start from (`linux::environment`):
+/// for an image copied from Docker, what this machine's image cache
+/// recorded of it then (its sidecar's `config.Env`; none when it names
+/// none); for any other, what `archive`'s config blob says when the
+/// archive holds it, else none. Read once, at the Sandbox's create, which
+/// an archive that cannot be read refuses `InvalidInput`.
+#[cfg(target_os = "linux")]
+pub fn image_environment(
+    deploy: &Deploy,
+    image: &Image,
+    archive: &std::path::Path,
+) -> Result<Vec<String>, SdkRefusal> {
+    if let Some(directory) = deploy.local_dir.as_deref() {
+        let cache = crate::namespaces::rootfs::cache(std::path::Path::new(directory));
+        let sidecar = crate::image::cache::Sidecar::read(&cache, image.hex())?;
+        if let Some(sidecar) = sidecar.filter(|sidecar| sidecar.source == "imported") {
+            return Ok(crate::image::cache::texts(sidecar.config.get("Env")));
+        }
+    }
+    let found = crate::namespaces::rootfs::environment(archive, image).map_err(|error| {
+        refused(
+            "InvalidInput",
+            format!("deploy.imageArchive {}: {error}", archive.display()),
+        )
+    })?;
+    Ok(found.unwrap_or_default())
+}
+
 /// Where its commands keep scratch files: the Sandbox's own `tmp`
 /// directory (deleted with it), so a Sandbox leaves nothing in this
 /// machine's `/tmp`. The path is this host's; [`home`] is the command's.

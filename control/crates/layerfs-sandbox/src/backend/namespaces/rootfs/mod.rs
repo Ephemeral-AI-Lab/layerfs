@@ -102,6 +102,6 @@ pub use cache::{
     cache, ensure, ensure_flat, ensure_held, lookup, remove, remove_temporary, temporary_digest,
     ImageHold, Temporary,
 };
-pub use docker_archive::{holds, image_of, images, validate_import, ImageEntry};
+pub use docker_archive::{environment, holds, image_of, images, validate_import, ImageEntry};
 pub use root::ImageRoot;
 pub(crate) use root::{refuse, PATH_MAX};

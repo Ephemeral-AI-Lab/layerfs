@@ -123,6 +123,7 @@ impl Fixture {
                 // Sandboxes of one process all close the same port, as a
                 // worker's do (`CLOSED`)
                 closed_ports: vec![CLOSED],
+                image_environment: Vec::new(),
             },
         }
     }
@@ -700,6 +701,7 @@ fn a_request_is_refused_before_any_effect() {
         image: fixture.image(),
         archive: fixture.archive.clone(),
         closed_ports: Vec::new(),
+        image_environment: Vec::new(),
     };
     let failure = provider
         .launch_with_binds(request, vec![fixture.store_bind()])
@@ -729,6 +731,7 @@ fn a_request_is_refused_before_any_effect() {
         image: fixture.image(),
         archive: fixture.archive.clone(),
         closed_ports: Vec::new(),
+        image_environment: Vec::new(),
     };
     let exposed = Bind::stores(&fixture.root).unwrap();
     let failure = provider
@@ -744,6 +747,7 @@ fn a_request_is_refused_before_any_effect() {
         image: fixture.image(),
         archive: fixture.base.join("no-such-image.tar"),
         closed_ports: Vec::new(),
+        image_environment: Vec::new(),
     };
     let failure = provider
         .launch_with_binds(request, vec![fixture.store_bind()])
@@ -760,6 +764,7 @@ fn a_request_is_refused_before_any_effect() {
         image: other.clone(),
         archive: fixture.archive.clone(),
         closed_ports: Vec::new(),
+        image_environment: Vec::new(),
     };
     let failure = provider
         .launch_with_binds(request, vec![fixture.store_bind()])

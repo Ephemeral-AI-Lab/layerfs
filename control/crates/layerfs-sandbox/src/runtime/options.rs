@@ -47,12 +47,16 @@ pub enum ProviderLaunchOptions {
     /// digest names, which is unpacked once per digest. `closed_ports` are
     /// the launcher's own listening ports that are not on loopback (a
     /// worker on `0.0.0.0`), which the Sandbox's commands cannot connect to.
+    /// `image_environment` is the image's configured `Env` (`K=V` each),
+    /// which a Sandbox's create records and its commands start from; a
+    /// daemon start is given none and records nothing.
     Namespaces {
         command_identity: CommandIdentity,
         environment: Vec<(String, String)>,
         image: crate::Image,
         archive: PathBuf,
         closed_ports: Vec<u16>,
+        image_environment: Vec<String>,
     },
 }
 /// Persisted physical facts supplied by the record owner; no filesystem discovery here.

@@ -92,5 +92,6 @@ fn spec(arguments: &[std::ffi::OsString]) -> Result<&std::path::Path, String> {
 const USAGE: &str = "usage: layerfs-sandbox-helper init|init-inner --spec <file> | daemon \
                      --spec <file> --inner <pid>:<start> --config <file> --log <file> | clear \
                      --inner <pid>:<start> <point>… | exec \
-                     --init <pid> --cgroup <dir> [--leave <dir>] [--trace <file>] --uid <uid> \
+                     --init <pid> --cgroup <dir> [--command-cgroup <dir>] [--trace <file>] \
+                     [--runtime <dir>] [--image-env <file>] [--stdin inherit] --uid <uid> \
                      --gid <gid> --cwd <dir> -- <command> …";

@@ -118,6 +118,65 @@ pub fn holds(archive: &Path, image: &Image) -> Result<(), RuntimeError> {
     manifest(archive, Some(image)).map(drop)
 }
 
+/// The environment `archive`'s config blob of `image` gives the image
+/// (`config.Env`, each `K=V` as written, in order; empty when it names
+/// none), or `None` when the archive holds no such image. Read once, when a
+/// Sandbox is created from it (`backend::select::image_environment`); like
+/// [`unpack`], it reads the blob the archive names by the digest and does
+/// not hash it again.
+pub fn environment(archive: &Path, image: &Image) -> Result<Option<Vec<String>>, RuntimeError> {
+    let manifests = parse_manifests(&manifest_bytes(archive)?)?;
+    let Some(manifest) =
+        (manifests.into_iter()).find(|entry| check_config(image, &entry.config).is_ok())
+    else {
+        return Ok(None);
+    };
+    let located = locate(archive, std::slice::from_ref(&manifest.config))?;
+    let blob = located.first().copied().flatten().ok_or_else(|| {
+        refuse(format!(
+            "the image archive has no config blob {}",
+            manifest.config.display()
+        ))
+    })?;
+    config_environment(&read_blob(archive, blob, MANIFEST_MAX)?).map(Some)
+}
+
+/// `config.Env` of one image config blob: its entries in order, none when
+/// `config` or `Env` is absent or null. A key given twice is refused.
+fn config_environment(bytes: &[u8]) -> Result<Vec<String>, RuntimeError> {
+    let mut entries = Vec::new();
+    let mut json = Json::new(bytes);
+    let mut seen = 0;
+    json.object::<RuntimeError>(|reader, key| {
+        if key.overflow || key.text() != "config" {
+            return Ok(reader.skip(0)?);
+        }
+        layerfs_home::json::once(&mut seen, 1)?;
+        if reader.null()? {
+            return Ok(());
+        }
+        reader.object::<RuntimeError>(|reader, key| {
+            if key.overflow || key.text() != "Env" {
+                return Ok(reader.skip(0)?);
+            }
+            layerfs_home::json::once(&mut seen, 2)?;
+            if reader.null()? {
+                return Ok(());
+            }
+            reader.array(|reader| {
+                let mut text = Vec::new();
+                reader.text_into(&mut text, MANIFEST_MAX)?;
+                let entry =
+                    String::from_utf8(text).map_err(|_| refuse("image config Env is not UTF-8"))?;
+                entries.push(entry);
+                Ok(())
+            })
+        })
+    })?;
+    json.finish()?;
+    Ok(entries)
+}
+
 /// The archive's `manifest.json`, as the entry whose config digest is
 /// `image`, or with no `image` its one entry.
 fn manifest_bytes(archive: &Path) -> Result<Vec<u8>, RuntimeError> {

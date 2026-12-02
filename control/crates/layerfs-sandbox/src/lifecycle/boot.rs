@@ -110,7 +110,7 @@ pub fn start(
         daemon_config: Vec::new(),
         labels: crate::lifecycle::serve::labels(id),
         startup_timeout: crate::lifecycle::serve::STARTUP,
-        options: launch_options(backend, identity, host, mount_home)?,
+        options: commands_environment(host, launch_options(backend, identity, host, mount_home)?)?,
     };
     let started = runtime
         .launch_with_binds(request, binds)
@@ -458,9 +458,44 @@ fn launch_options(
                 image,
                 archive,
                 closed_ports: crate::lifecycle::network::closed_ports(),
+                // a daemon start records none: `commands_environment` fills
+                // it for the Sandbox's own start
+                image_environment: Vec::new(),
             }
         }
     })
+}
+
+/// `options` of a Sandbox's start, with a namespaces one's image
+/// environment, which its commands start from: read once, here, and kept
+/// by the Sandbox (`select::image_environment`).
+#[cfg(target_os = "linux")]
+fn commands_environment(
+    host: &Host,
+    mut options: ProviderLaunchOptions,
+) -> Result<ProviderLaunchOptions, SdkRefusal> {
+    if let (
+        ProviderLaunchOptions::Namespaces {
+            image,
+            archive,
+            image_environment,
+            ..
+        },
+        Some(deploy),
+    ) = (&mut options, host.deploy())
+    {
+        *image_environment = crate::backend::select::image_environment(deploy, image, archive)?;
+    }
+    Ok(options)
+}
+
+/// A process Sandbox's start: its commands get no image environment.
+#[cfg(not(target_os = "linux"))]
+fn commands_environment(
+    _: &Host,
+    options: ProviderLaunchOptions,
+) -> Result<ProviderLaunchOptions, SdkRefusal> {
+    Ok(options)
 }
 
 #[cfg(not(target_os = "linux"))]
