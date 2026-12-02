@@ -54,7 +54,8 @@ Tests that need user namespaces as root skip in a VM whose
   remaining output is throwaway with `workspace unmount --discard`.
 - **Unmount what is done.** A mounted Workspace's overlay file keeps its
   largest size until unmount, even after everything is committed.
-- **Remove finished task Branches**, then `layerfs store compact <store>`.
+- **Remove finished task Branches**, then `layerfs store compact <store>` in a
+  quiet window ([compaction.md](compaction.md)).
   After merged work is synced into `main`, the removed Branches usually own
   almost nothing: one compaction found 2.16 MB of dead bytes and freed 0.
   Compaction refuses `InUse` while any Workspace of the Store is mounted.

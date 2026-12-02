@@ -109,9 +109,14 @@ it.
 12. **Shell helpers** export `LAYERFS_ROOT` (a call without it does not find
     the Store) and run under bash with arrays and `printf`: zsh does not
     split `$VAR` into words, and its `echo` rewrites `\n` escapes.
-13. **Clean up**: unmount, remove your task Branches (and a Sandbox only when
-    nobody else uses it), then `store compact`. A removed Branch's name stays
-    taken until compaction.
+13. **Remove softly during work, compact in a quiet window.** Remove
+    finished Branches and `--discard` throwaway output as you go; run
+    `store compact` only when no Workspace of the Store is mounted anywhere
+    (it is refused `InUse` otherwise), as a run's closing step. A removed
+    Branch's name stays taken until compaction; `project hide-path` frees no
+    bytes; old Commits of a kept Branch are never reclaimed
+    ([compaction.md](references/postgresql/compaction.md)). Remove a Sandbox
+    only when nobody else uses it.
 
 ## File calls
 
@@ -169,5 +174,6 @@ These assume a PostgreSQL Store shared by the host and a Docker machine.
 | [rust.md](references/postgresql/rust.md) | Source and build output in two projects; the Sandbox and macOS loops; measured costs |
 | [node.md](references/postgresql/node.md) | One project with `node_modules`; `/.lww`; when to split |
 | [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, measured times |
+| [compaction.md](references/postgresql/compaction.md) | What each removal frees, removing softly during work, `store compact` in a quiet window, what compaction cannot reclaim |
 | [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests |
 | [multi-repo.md](references/postgresql/multi-repo.md) | LayerFS only, dsh-layerfs only, or both; splitting a task between several agents (a Branch and a Sandbox each, contract first, merging on the task Branch); delivery order |
