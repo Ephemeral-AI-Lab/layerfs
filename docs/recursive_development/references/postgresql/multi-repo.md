@@ -150,7 +150,7 @@ from the start:
    proof when it touches mount code), then the dsh-layerfs one, which tracks
    LayerFS `main` and records the commit it was tested with. Sync both
    projects' `main` from GitHub afterwards
-   ([workflow.md](workflow.md#sync-from-github-an-import-nothing-is-exported-through-git)).
+   ([sync-and-publish.md](sync-and-publish.md#sync-from-github)).
 
 ## Pitfalls
 

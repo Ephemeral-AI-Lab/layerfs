@@ -25,7 +25,7 @@ commands.
 | Read and edit source | `file read`, `grep`, `glob`, `edit`, `write`, `apply` ([cheat sheet](#file-calls)) | Each change is one Commit; reads see committed state only |
 | Build, test, any shell command | `workspace mount … --sandbox`, `workspace exec` | A Workspace is the whole tree, with no `.gitignore` filtering |
 | Save what a command produced | `workspace commit`, or `workspace unmount --discard` to drop it | A commit merges with what the Branch gained since the mount |
-| Deliver | `branch publish`, or git on a host mount for a pull request | Publishing refuses a stale base unless `--expected` matches |
+| Deliver | `branch publish`, or git on a host mount for a pull request | Publishing refuses to skip what `main` gained since the fork ([sync-and-publish.md](references/postgresql/sync-and-publish.md)) |
 
 ## Choose the layout
 
@@ -163,5 +163,6 @@ These assume a PostgreSQL Store shared by the host and a Docker machine.
 | [setup.md](references/postgresql/setup.md) | PostgreSQL (yours, local or remote; a light local example), machines, the Store, projects, a development image |
 | [rust.md](references/postgresql/rust.md) | Source and build output in two projects; the Sandbox and macOS loops; measured costs |
 | [node.md](references/postgresql/node.md) | One project with `node_modules`; `/.lww`; when to split |
-| [workflow.md](references/postgresql/workflow.md) | Where work runs, syncing with GitHub, delivering, privileged tests, Store health, measured times |
+| [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, measured times |
+| [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests |
 | [multi-repo.md](references/postgresql/multi-repo.md) | LayerFS only, dsh-layerfs only, or both; splitting a task between several agents (a Branch and a Sandbox each, contract first, merging on the task Branch); delivery order |

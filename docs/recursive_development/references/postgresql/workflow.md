@@ -20,28 +20,19 @@ LayerFS dials the Store URL exactly as configured, so use an address both
 the host and the Docker machine can reach (Docker Desktop does not share the
 host's loopback).
 
-## Sync from GitHub (an import; nothing is exported through git)
+## Sync from GitHub, publish, deliver
 
-```text
-layerfs branch fork <store>/<repo> sync main
-layerfs workspace mount <store>/<repo> sync --host --path <empty folder> --name sync
-git -C <folder> fetch origin main && git -C <folder> merge --ff-only origin/main
-layerfs workspace commit host:sync -m 'sync main to GitHub main <sha>'
-layerfs branch publish <store>/<repo> sync --expected <main's head>
-layerfs workspace unmount host:sync && layerfs branch remove <store>/<repo> sync
-```
+[sync-and-publish.md](sync-and-publish.md) covers all three:
 
-Six commits took 3 s to fetch and merge, 0.17 s to commit and 0.06 s to
-publish. Refresh the build bases afterwards when `main` moved enough to
-matter ([rust.md](rust.md#growth-and-reset)).
+- syncing `main` from GitHub (`git pull --ff-only` on a host mount of a sync
+  Branch, then `branch publish`);
+- publishing a Branch to `main` (merge onto the latest `main`, build and
+  test, then `branch publish --expected`; publish refuses to skip what
+  `main` gained);
+- making a pull request with git on a host mount.
 
-## Deliver a change
-
-Edit on the task Branch with `file` calls, build and test in the Sandbox,
-then mount the Branch on the host to make the pull request with git (read
-with `git --no-optional-locks`; commit and push as usual). A Docker bind of a
-host mount keeps it busy after the container exits; never bind one into
-`docker run -v`.
+A Docker bind of a host mount keeps it busy after the container exits;
+never bind one into `docker run -v`.
 
 ## Test what a Sandbox cannot
 
