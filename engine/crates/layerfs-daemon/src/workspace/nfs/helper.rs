@@ -176,7 +176,7 @@ impl Helpers {
         match status {
             Ok(status) if status.success() => Ran::Done,
             Ok(status) => {
-                let detail = format!("{status}: {}", output.trim());
+                let detail = format!("{status}: {}", without_advice(output.trim()));
                 if output.to_ascii_lowercase().contains("busy") {
                     Ran::Busy(detail)
                 } else {
@@ -238,6 +238,17 @@ pub(super) fn mounted_under(home: &Path, table: Option<&Path>) -> io::Result<Vec
     found.sort_by_key(|point| std::cmp::Reverse(point.components().count()));
     found.dedup();
     Ok(found)
+}
+
+/// A helper's answer without the advice it adds for a tool of its own: macOS
+/// `umount` ends a busy answer with ` -- try 'diskutil unmount'`. That tool
+/// would unmount around the daemon, which would still hold the Workspace;
+/// what the operating system said before the advice is kept.
+fn without_advice(output: &str) -> String {
+    (output.lines())
+        .map(|line| line.split_once(" -- try ").map_or(line, |(said, _)| said))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn drain(pipes: &mut [Box<dyn Read>], output: &mut Vec<u8>) {

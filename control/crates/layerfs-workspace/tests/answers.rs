@@ -289,7 +289,7 @@ fn an_unreported_write_out_refusal_names_commit_and_discard() {
         message: "refused".to_owned(),
         detail: SdkValue::map([("phase", SdkValue::text(phase))]),
     };
-    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w");
+    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w", false);
     assert_eq!(
         unreported.detail.get_text("fix"),
         Some(
@@ -302,11 +302,46 @@ fn an_unreported_write_out_refusal_names_commit_and_discard() {
         unreported.detail.get_text("phase"),
         Some("unmount:writeback")
     );
-    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w");
+    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w", false);
     assert_eq!(
         dirty.detail.get_text("fix"),
         Some("layerfs workspace commit sb:w")
     );
     let drain = refused("Failed", "unmount:drain");
-    assert_eq!(unmount_fix(drain.clone(), "sb:w"), drain);
+    assert_eq!(unmount_fix(drain.clone(), "sb:w", false), drain);
+}
+
+/// A process that holds the mount (`Busy` at `unmount:kernel`, the NFS
+/// client's or the kernel's busy answer): the fix is LayerFS's own forced
+/// unmount, with `--discard` only when the refused call discarded (without
+/// it the daemon refuses `Dirty` before asking the kernel). Another `Busy`
+/// (running commands, an unmount already admitted) has none.
+#[test]
+fn a_held_mount_names_the_forced_unmount() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    let refused = |code: &str, phase: &str| SdkRefusal {
+        code: code.to_owned(),
+        message: "client reported the mount busy; no terminal effect".to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text(phase))]),
+    };
+    let held = refused("Busy", "unmount:kernel");
+    let clean = unmount_fix(held.clone(), "host:my build", false);
+    assert_eq!(
+        clean.detail.get_text("fix"),
+        Some("layerfs workspace unmount 'host:my build' --force")
+    );
+    assert_eq!(
+        (clean.code.as_str(), clean.detail.get_text("phase")),
+        ("Busy", Some("unmount:kernel"))
+    );
+    assert_eq!(clean.message, held.message);
+    let discarded = unmount_fix(held, "host:build", true);
+    assert_eq!(
+        discarded.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:build --discard --force")
+    );
+    let admitted = refused("Busy", "unmount:admission");
+    assert_eq!(unmount_fix(admitted.clone(), "host:build", true), admitted);
+    let failed = refused("Failed", "unmount:kernel");
+    assert_eq!(unmount_fix(failed.clone(), "host:build", false), failed);
 }
