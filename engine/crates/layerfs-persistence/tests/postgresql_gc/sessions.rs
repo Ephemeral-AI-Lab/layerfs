@@ -227,6 +227,7 @@ fn a_mount_register_and_release_are_pinned_on_both_engines() {
     assert_eq!(
         (register.statements, register.transactions, register.commits),
         (3, 1, 1),
+
         "{register:?}"
     );
     assert_eq!(

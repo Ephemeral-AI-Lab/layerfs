@@ -20,6 +20,17 @@ pub use crate::backend::sqlite::compact::{
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
     GAP_BYTES, SRC_MMAP_BYTES, WINDOW_BYTES,
 };
+pub use crate::gc::admission::name::name_key;
+
+/// The advisory keys a registration takes for `intent`, as the registration
+/// derives them: the kind-5 name key of design D is checked through this
+/// seam, so a test reads exactly what the session lock would take.
+pub fn admission_keys(
+    history: &crate::HistoryProvider,
+    intent: &layerfs_history::records::GcIntent,
+) -> Vec<(u8, Vec<u8>, bool)> {
+    crate::gc::admission::intents::advisory_keys(history.catalog_id, intent)
+}
 pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
 pub use crate::upgrade::chain::{
@@ -242,4 +253,276 @@ pub fn postgresql_step_columns(acquisition: bool) -> (String, String) {
         frozen::columns_v3(acquisition),
         frozen::columns_v4(acquisition),
     )
+}
+
+/// One bound value of a sweep scan, mirroring the crate-internal `Param` so
+/// the public seam never names the private backend type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SweepParam {
+    /// An `i64`.
+    I64(i64),
+    /// A `TEXT` value.
+    Text(String),
+    /// A `BLOB` value.
+    Bytes(Vec<u8>),
+    /// A nullable `BLOB`.
+    OptionalBytes(Option<Vec<u8>>),
+    /// A nullable `TEXT`.
+    OptionalText(Option<String>),
+}
+
+impl From<crate::backend::seam::Param> for SweepParam {
+    fn from(value: crate::backend::seam::Param) -> Self {
+        match value {
+            crate::backend::seam::Param::I64(value) => Self::I64(value),
+            crate::backend::seam::Param::Text(value) => Self::Text(value),
+            crate::backend::seam::Param::Bytes(value) => Self::Bytes(value),
+            crate::backend::seam::Param::OptionalBytes(value) => Self::OptionalBytes(value),
+            crate::backend::seam::Param::OptionalText(value) => Self::OptionalText(value),
+        }
+    }
+}
+
+impl From<&SweepParam> for crate::backend::seam::Param {
+    fn from(value: &SweepParam) -> Self {
+        match value {
+            SweepParam::I64(value) => Self::I64(*value),
+            SweepParam::Text(value) => Self::Text(value.clone()),
+            SweepParam::Bytes(value) => Self::Bytes(value.clone()),
+            SweepParam::OptionalBytes(value) => Self::OptionalBytes(value.clone()),
+            SweepParam::OptionalText(value) => Self::OptionalText(value.clone()),
+        }
+    }
+}
+
+/// The statement pair one sweep scan ran: the key, the exact `&'static str`
+/// the resolver returns for it, and the values bound.
+#[derive(Clone, Debug)]
+pub struct SweepScan {
+    /// The statement key the sweep resolved (`gc_intent_*_locked` on
+    /// PostgreSQL, the plain key on SQLite).
+    pub key: &'static str,
+    /// The exact text [`crate::internals::sweep_locked_text`] resolves for
+    /// `key`, not a copy.
+    pub statement: &'static str,
+    /// The values bound, in parameter order.
+    pub params: Vec<SweepParam>,
+}
+
+/// One scanned conflict-set row: the decoded intent plus the two raw cells
+/// the sweep's tuple needs (`evidence`, and `updated_ms` on PostgreSQL).
+#[derive(Clone, Debug)]
+pub struct SweepCandidate {
+    /// The statement pair that produced the row.
+    pub scan: SweepScan,
+    /// The operation id.
+    pub op_id: [u8; 16],
+    /// The recorded owner runtime token.
+    pub owner_runtime: Option<String>,
+    /// The recorded owner boot token.
+    pub owner_boot: Option<String>,
+    /// The raw `evidence` column (NULL when the intent carried no place).
+    pub evidence: Option<String>,
+    /// The raw `updated_ms` column; `None` on SQLite, whose tuple omits it.
+    pub updated_ms: Option<i64>,
+    /// The `intent_row`-decoded intent.
+    pub intent: layerfs_history::records::GcIntent,
+}
+
+/// One applied sweep batch, as the bounded-scan seam records it.
+#[derive(Clone, Debug)]
+pub struct SweepBatch {
+    /// The statement key the batch resolved.
+    pub key: &'static str,
+    /// The exact text the batch ran.
+    pub statement: &'static str,
+    /// The values bound.
+    pub params: Vec<SweepParam>,
+    /// Candidates judged by this batch (at most the batch size).
+    pub examined: usize,
+    /// Rows this batch released.
+    pub released: usize,
+}
+
+/// What one armed sweep trace observed.
+#[derive(Clone, Debug, Default)]
+pub struct SweepTrace {
+    /// The batches applied, in order.
+    pub batches: Vec<SweepBatch>,
+    /// Rows the whole sweep released.
+    pub released: usize,
+    /// Rows the sweep left behind.
+    pub left: usize,
+    /// Why the rows were left (`busy`, `unknown`, `too-many`, `row-changed`).
+    pub reason: Option<&'static str>,
+}
+
+/// The fixed batch size of one locking scan, as the generated `_locked` texts
+/// carry it.
+#[must_use]
+pub fn sweep_batch_size() -> usize {
+    crate::gc::admission::sweep::BATCH
+}
+
+/// The most candidates one sweep examines before it leaves the rest.
+#[must_use]
+pub fn sweep_candidate_cap() -> usize {
+    crate::gc::admission::sweep::MAX_CANDIDATES
+}
+
+/// The `_locked` sibling text of one plain intent-scope key, from the
+/// PostgreSQL resolver (the same `include_str!` the engine resolves).
+#[must_use]
+pub fn sweep_locked_text(plain_key: &str) -> Option<&'static str> {
+    let key = crate::gc::admission::sweep::locked_key(plain_key)?;
+    crate::backend::postgresql::history::statements::statement(key).ok()
+}
+
+/// The plain intent-scope text of one key, from the shared SQLite resolver.
+#[must_use]
+pub fn sweep_plain_text(key: &str) -> Option<&'static str> {
+    crate::backend::sqlite::history::history(key).ok()
+}
+
+/// The six generated `_locked` texts as `(key, exact text)`.
+#[must_use]
+pub fn sweep_rendered_texts() -> Vec<(&'static str, &'static str)> {
+    [
+        "gc_intent_ops_branch_locked",
+        "gc_intent_ops_project_locked",
+        "gc_intent_ops_store_locked",
+        "gc_intent_all_branch_locked",
+        "gc_intent_all_project_locked",
+        "gc_intent_all_store_locked",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        crate::backend::postgresql::history::statements::statement(key)
+            .ok()
+            .map(|text| (key, text))
+    })
+    .collect()
+}
+
+/// The PostgreSQL tuple-conditioned release text, prepared by a PG test.
+///
+/// # Panics
+///
+/// Panics only when the shipped `gc_intent_release_tuple` key is absent from
+/// the statement map, which the crate's own map makes impossible.
+#[must_use]
+pub fn postgresql_release_tuple_text() -> &'static str {
+    crate::backend::postgresql::history::statements::statement("gc_intent_release_tuple")
+        .expect("the PostgreSQL release_tuple text is shipped")
+}
+
+/// The SQLite tuple-conditioned release text.
+///
+/// # Panics
+///
+/// Panics only when the shipped `gc_intent_release_tuple` key is absent from
+/// the statement map, which the crate's own map makes impossible.
+#[must_use]
+pub fn sqlite_release_tuple_text() -> &'static str {
+    crate::backend::sqlite::history::history("gc_intent_release_tuple")
+        .expect("the SQLite release_tuple text is shipped")
+}
+
+/// Scans the conflict set an admission of `intent` judged, without deleting
+/// anything: the item-5 seam's capture.
+///
+/// # Errors
+///
+/// Returns the statement map's `Integrity` refusal for an unknown key and the
+/// engine's own history error for a failed scan.
+pub fn sweep_scan(
+    history: &crate::HistoryProvider,
+    intent: &layerfs_history::records::GcIntent,
+) -> layerfs_history::HistoryResult<Vec<SweepCandidate>> {
+    let (key, params) = crate::gc::admission::intents::conflict_pair(intent);
+    let scanned = crate::gc::admission::sweep::scan_candidates(history, key, params, true, intent)?;
+    Ok(scanned
+        .into_iter()
+        .map(|scanned| SweepCandidate {
+            scan: SweepScan {
+                key: scanned.key,
+                statement: scanned.statement,
+                params: scanned.params.into_iter().map(Into::into).collect(),
+            },
+            op_id: scanned.row.intent.op_id,
+            owner_runtime: scanned.row.intent.owner_runtime.clone(),
+            owner_boot: scanned.row.intent.owner_boot.clone(),
+            evidence: scanned.row.evidence.clone(),
+            updated_ms: scanned.row.updated_ms,
+            intent: scanned.row.intent,
+        })
+        .collect())
+}
+
+/// Applies one captured candidate through the tuple-conditioned delete in its
+/// own write transaction; returns the rows released (0 = the row changed,
+/// kept).
+///
+/// # Errors
+///
+/// Returns the engine's history error when its write transaction fails; a
+/// `Busy` or `Unknown` outcome leaves the row for the next attempt.
+pub fn apply_sweep_candidate(
+    history: &crate::HistoryProvider,
+    candidate: &SweepCandidate,
+) -> layerfs_history::HistoryResult<usize> {
+    let row = crate::gc::admission::sweep::SweepRow {
+        intent: candidate.intent.clone(),
+        evidence: candidate.evidence.clone(),
+        updated_ms: candidate.updated_ms,
+    };
+    crate::gc::admission::sweep::apply_candidate(history, &row)
+}
+
+/// Arms a sweep trace on this thread, returning (and saving) an outer one.
+#[must_use]
+pub fn sweep_trace_start() -> SweepTraceGuard {
+    SweepTraceGuard {
+        previous: crate::gc::admission::sweep::trace_start(),
+        finished: false,
+    }
+}
+
+/// A thread-scoped sweep trace [`sweep_trace_start`] armed.
+pub struct SweepTraceGuard {
+    previous: Option<crate::gc::admission::sweep::Trace>,
+    finished: bool,
+}
+
+impl SweepTraceGuard {
+    /// Ends the trace, restores the outer one and returns what it observed.
+    #[must_use]
+    pub fn finish(mut self) -> SweepTrace {
+        let trace = crate::gc::admission::sweep::trace_finish(self.previous.take());
+        self.finished = true;
+        SweepTrace {
+            batches: trace
+                .batches
+                .into_iter()
+                .map(|batch| SweepBatch {
+                    key: batch.key,
+                    statement: batch.statement,
+                    params: batch.params.into_iter().map(Into::into).collect(),
+                    examined: batch.examined,
+                    released: batch.released,
+                })
+                .collect(),
+            released: trace.released,
+            left: trace.left,
+            reason: trace.reason,
+        }
+    }
+}
+
+impl Drop for SweepTraceGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = crate::gc::admission::sweep::trace_finish(self.previous.take());
+        }
+    }
 }

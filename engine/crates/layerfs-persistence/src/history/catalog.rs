@@ -447,6 +447,19 @@ impl HistoryCatalog for HistoryProvider {
         super::super::gc::admission::intents::release(self, op_id)
     }
 
+    fn gc_name_key(&self, sandbox: &str, exclusive: bool) -> HistoryResult<Box<dyn GcNameKey>> {
+        super::super::gc::admission::name::take(self, sandbox, exclusive)
+            .map(|gate| Box::new(gate) as Box<dyn GcNameKey>)
+    }
+
+    fn gc_machine_intents(&self, machine: &str) -> HistoryResult<Vec<GcIntent>> {
+        super::super::gc::admission::intents::machine_intents(self, machine)
+    }
+
+    fn gc_sandbox_intents(&self, machine: &str, sandbox: &str) -> HistoryResult<Vec<GcIntent>> {
+        super::super::gc::admission::intents::sandbox_intents(self, machine, sandbox)
+    }
+
     fn gc_release_done(&self, op_id: &[u8; 16], evidence: &str) -> HistoryResult<bool> {
         super::super::gc::admission::intents::release_done(self, op_id, evidence)
     }

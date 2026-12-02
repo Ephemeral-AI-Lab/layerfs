@@ -74,9 +74,24 @@ pub(crate) fn remove_branch(
     removed_ms: i64,
     intent: &GcIntent,
 ) -> HistoryResult<()> {
-    provider.write(|tx| {
+    // `admit_ran` is set only after the pre-admission Branch read passed and
+    // the pair is stored; the failure-path sweep is gated on it, never on
+    // "any Err" (#814 I5).
+    let mut admit_ran = false;
+    let mut scan: Option<(&'static str, Vec<Param>)> = None;
+    let result = provider.write(|tx| {
         let owners = OwnerView::now();
         let record = branch::branch(tx, branch)?.ok_or(HistoryError::Missing(Missing::Branch))?;
+        let pair = (
+            ALL_BRANCH,
+            params![
+                Some(record.stack.as_slice().to_vec()),
+                branch.as_slice().to_vec(),
+                intent.op_id.to_vec()
+            ],
+        );
+        scan = Some((pair.0, pair.1.clone()));
+        admit_ran = true;
         admit(
             tx,
             provider,
@@ -85,17 +100,16 @@ pub(crate) fn remove_branch(
             record.stack,
             true,
             (3, branch.as_slice()),
-            (
-                ALL_BRANCH,
-                params![
-                    Some(record.stack.as_slice().to_vec()),
-                    branch.as_slice().to_vec(),
-                    intent.op_id.to_vec()
-                ],
-            ),
+            pair,
         )?;
         crate::history::graph::removal::mark_branch_removed(tx, branch, removed_ms)
-    })
+    });
+    if result.is_err() && admit_ran {
+        if let Some((key, params)) = scan.take() {
+            super::sweep::sweep(provider, intent, key, params, false);
+        }
+    }
+    result
 }
 
 /// `project.delete`: the same-home retry classification, then admission and
@@ -106,7 +120,14 @@ pub(crate) fn delete_stack(
     deleted_ms: i64,
     intent: &GcIntent,
 ) -> HistoryResult<GcDeletion> {
-    provider.write(|tx| {
+    // The scan binds the Stack record's name (`$2`), which a re-derivation
+    // from the intent cannot carry (an unnamed `project_removal_from_id`
+    // intent).  The slot is filled only after the `stack_deleted_ms`/
+    // `layer_stack` reads pass; an early `Retired`/`Absent` leaves it `None`
+    // and `admit_ran` false, so the failure-path sweep does not run.
+    let mut admit_ran = false;
+    let mut scan: Option<(&'static str, Vec<Param>)> = None;
+    let result = provider.write(|tx| {
         let owners = OwnerView::now();
         if let Some(recorded) = layerstack::stack_deleted_ms(tx, stack)? {
             return Ok(GcDeletion::Retired {
@@ -122,6 +143,16 @@ pub(crate) fn delete_stack(
                 None => GcDeletion::Absent,
             });
         };
+        let pair = (
+            ALL_PROJECT,
+            params![
+                stack.as_slice().to_vec(),
+                Some(record.name.as_str().to_owned()),
+                intent.op_id.to_vec()
+            ],
+        );
+        scan = Some((pair.0, pair.1.clone()));
+        admit_ran = true;
         admit(
             tx,
             provider,
@@ -130,18 +161,17 @@ pub(crate) fn delete_stack(
             stack,
             false,
             (2, stack.as_slice()),
-            (
-                ALL_PROJECT,
-                params![
-                    stack.as_slice().to_vec(),
-                    Some(record.name.as_str().to_owned()),
-                    intent.op_id.to_vec()
-                ],
-            ),
+            pair,
         )?;
         layerstack::mark_stack_deleted(tx, stack, deleted_ms)?;
         Ok(GcDeletion::Marked { deleted_ms })
-    })
+    });
+    if result.is_err() && admit_ran {
+        if let Some((key, params)) = scan.take() {
+            super::sweep::sweep(provider, intent, key, params, false);
+        }
+    }
+    result
 }
 
 /// `project.hide_path`: admission first, then the marker and epoch bump in
@@ -152,11 +182,23 @@ pub(crate) fn remove_path(
     intent: &GcIntent,
 ) -> HistoryResult<PathRemovalOutcome> {
     let postgres = postgres(provider);
-    provider.write(|tx| {
+    let mut admit_ran = false;
+    let mut scan: Option<(&'static str, Vec<Param>)> = None;
+    let result = provider.write(|tx| {
         let owners = OwnerView::now();
         if layerstack::layer_stack(tx, request.stack)?.is_none() {
             return Err(HistoryError::Missing(Missing::LayerStack));
         }
+        let pair = (
+            ALL_PROJECT,
+            params![
+                request.stack.as_slice().to_vec(),
+                intent.project.clone(),
+                intent.op_id.to_vec()
+            ],
+        );
+        scan = Some((pair.0, pair.1.clone()));
+        admit_ran = true;
         admit(
             tx,
             provider,
@@ -165,14 +207,7 @@ pub(crate) fn remove_path(
             request.stack,
             false,
             (2, request.stack.as_slice()),
-            (
-                ALL_PROJECT,
-                params![
-                    request.stack.as_slice().to_vec(),
-                    intent.project.clone(),
-                    intent.op_id.to_vec()
-                ],
-            ),
+            pair,
         )?;
         let key = trace_key(&provider.trace_salt, request.stack, &request.path);
         let stored = one(
@@ -238,7 +273,17 @@ pub(crate) fn remove_path(
             frontier_serial: frontier,
             removed_ms: request.removed_ms,
         })
-    })
+    });
+    // A marker write can fail after `admit()` settled a dead row (`paths::mark`
+    // writes `path_removed`, then `paths_advance_epoch` refuses), which is the
+    // one SQLite removal refusal a sweep of the whole marker transaction is
+    // needed for; `admit_ran` also covers a plain conflict refusal.
+    if result.is_err() && admit_ran {
+        if let Some((key, params)) = scan.take() {
+            super::sweep::sweep(provider, intent, key, params, false);
+        }
+    }
+    result
 }
 
 /// Every live intent recorded at one scope, for `store.status` and tests.

@@ -16,6 +16,7 @@ use layerfs_history::records::{
     PathRemovalRequest,
 };
 use layerfs_history::{CatalogId, HistoryCatalog, LayerStackId};
+use layerfs_persistence::internals;
 use support::pg::{
     commit, commit_request, counts, epoch, layer_request, merge_request, project, publish, url,
     Schema,
@@ -1359,4 +1360,350 @@ fn an_unreadable_generation_fence_ends_its_transaction() {
     let snapshot = handles.history.branch_snapshot(work).unwrap().unwrap();
     assert_eq!(snapshot.branch.head_commit, Some(first.id));
     let _next = commit(&handles.history, work, 7);
+}
+
+// --- #814: the failure-path sweep on PostgreSQL ---------------------------
+
+/// This boot's id, as the admission's owner proof reads it.
+#[cfg(target_os = "linux")]
+fn this_boot() -> u128 {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    u128::from_str_radix(text.trim().replace('-', "").as_str(), 16).unwrap()
+}
+
+/// This process's PID namespace inode.
+#[cfg(target_os = "linux")]
+fn this_namespace() -> u64 {
+    let target = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    target
+        .to_str()
+        .unwrap()
+        .strip_prefix("pid:[")
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// A runtime token whose pid cannot exist: the admission can prove it gone.
+#[cfg(target_os = "linux")]
+fn dead_runtime() -> String {
+    format!("pid:4294967295@0@ns:{}", this_namespace())
+}
+
+/// This boot with the real retry suffix shape (`op:<hex16(op)>`).
+#[cfg(target_os = "linux")]
+fn dead_boot(tag: u8) -> String {
+    format!("boot:{:032x}:op:{}", this_boot(), hex16(&op(tag)))
+}
+
+/// A mount record the admission can prove dead, carrying no place authority
+/// (so its `evidence` column is NULL).
+#[cfg(target_os = "linux")]
+fn dead_mount(
+    stack: layerfs_history::LayerStackId,
+    branch: layerfs_history::BranchId,
+    tag: u8,
+) -> GcIntent {
+    GcIntent::shared(
+        op(tag),
+        GcIntentKind::Mount,
+        GcScopeKind::Branch,
+        branch.as_slice(),
+    )
+    .in_project(stack.as_slice())
+    .named(Some("proj"), Some("work"))
+    .placed(Some([tag; 32]), Some("sandbox"), Some("machine"))
+    .owned(Some(&dead_runtime()), Some(&dead_boot(tag)))
+}
+
+/// 8a/release_tuple_pg: prepare the PostgreSQL tuple delete and bind the five
+/// members (NULL `evidence`): exactly one returned row for the matching dead
+/// row, zero for a stale `updated_ms`.
+#[cfg(target_os = "linux")]
+#[test]
+fn release_tuple_pg() {
+    let Some(url) = url() else {
+        println!("NOT_RUN[8a/release_tuple_pg]: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let schema = Schema::new(url, "sweep_release_tuple");
+    let handles = schema.create(&binding("sweep_release_tuple"), CURSOR);
+    let (project_id, branch, _) = project(&handles.history, 1);
+    let mut admin = schema.admin();
+
+    let tuple_of = |admin: &mut postgres::Client,
+                    tag: u8|
+     -> (Option<String>, Option<String>, Option<String>, i64) {
+        let row = admin
+            .query_one(
+                "SELECT owner_runtime, owner_boot, evidence, updated_ms FROM gc_intent WHERE op_id=$1",
+                &[&op(tag).as_slice()],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2), row.get(3))
+    };
+    let stmt = admin
+        .prepare(internals::postgresql_release_tuple_text())
+        .unwrap();
+
+    // The matching tuple: exactly one released row, and the row is gone.
+    handles
+        .history
+        .gc_register(&dead_mount(project_id, branch, 31))
+        .unwrap();
+    let (runtime, boot, evidence, updated) = tuple_of(&mut admin, 31);
+    assert!(evidence.is_none(), "the dead fixture records no place");
+    let released = admin
+        .query(
+            &stmt,
+            &[&op(31).as_slice(), &runtime, &boot, &evidence, &updated],
+        )
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    let gone: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM gc_intent WHERE op_id=$1",
+            &[&op(31).as_slice()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(gone, 0);
+
+    // A stale tuple: zero returned rows and the row survives.
+    handles
+        .history
+        .gc_register(&dead_mount(project_id, branch, 32))
+        .unwrap();
+    let (runtime, boot, evidence, updated) = tuple_of(&mut admin, 32);
+    admin
+        .execute(
+            "UPDATE gc_intent SET updated_ms = updated_ms + 1 WHERE op_id=$1",
+            &[&op(32).as_slice()],
+        )
+        .unwrap();
+    let released = admin
+        .query(
+            &stmt,
+            &[&op(32).as_slice(), &runtime, &boot, &evidence, &updated],
+        )
+        .unwrap();
+    assert_eq!(released.len(), 0);
+    let alive: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM gc_intent WHERE op_id=$1",
+            &[&op(32).as_slice()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(alive, 1);
+}
+
+/// 5/sweep_drift_pg (with 15/debt_metric_pg): a stamp-only bump between the
+/// scan and the stale apply is 0 released and the row survives, recorded as
+/// `row-changed`; an unchanged tuple releases exactly one row.
+#[cfg(target_os = "linux")]
+#[test]
+fn sweep_drift_pg() {
+    let Some(url) = url() else {
+        println!("NOT_RUN[5/sweep_drift_pg]: LAYERFS_TEST_POSTGRES_URL is unset");
+        println!("NOT_RUN[15/debt_metric_pg]: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let schema = Schema::new(url, "sweep_drift");
+    let handles = schema.create(&binding("sweep_drift"), CURSOR);
+    let (project_id, branch, _) = project(&handles.history, 2);
+    for tag in [21u8, 22] {
+        handles
+            .history
+            .gc_register(&dead_mount(project_id, branch, tag))
+            .unwrap();
+    }
+    let intent = removal(project_id, 40);
+    let candidates = internals::sweep_scan(&handles.history, &intent).unwrap();
+    let find = |tag: u8| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.op_id == op(tag))
+            .unwrap_or_else(|| panic!("no candidate for op {tag}"))
+            .clone()
+    };
+    let drift = find(21);
+    let matching = find(22);
+    assert!(drift.updated_ms.is_some());
+
+    let mut admin = schema.admin();
+    admin
+        .execute(
+            "UPDATE gc_intent SET updated_ms = updated_ms + 1 WHERE op_id=$1",
+            &[&op(21).as_slice()],
+        )
+        .unwrap();
+    let capture = layerfs_persistence::gc::metrics::CompactMetricsCapture::start();
+    let released = internals::apply_sweep_candidate(&handles.history, &drift).unwrap();
+    let metrics = capture.finish();
+    assert_eq!(released, 0);
+    let stamp: i64 = admin
+        .query_one(
+            "SELECT updated_ms FROM gc_intent WHERE op_id=$1",
+            &[&op(21).as_slice()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stamp, drift.updated_ms.unwrap() + 1);
+    let debt: Vec<(String, u64)> = metrics
+        .samples()
+        .into_iter()
+        .filter(|sample| sample.name == "gc_debt_rows")
+        .map(|sample| {
+            (
+                sample.label("reason").unwrap_or("").to_owned(),
+                sample.value,
+            )
+        })
+        .collect();
+    assert_eq!(debt, vec![("row-changed".to_owned(), 1)], "{debt:?}");
+
+    // The non-zero direction: an unchanged tuple releases exactly one row.
+    let released = internals::apply_sweep_candidate(&handles.history, &matching).unwrap();
+    assert_eq!(released, 1);
+    let gone: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM gc_intent WHERE op_id=$1",
+            &[&op(22).as_slice()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(gone, 0);
+}
+
+/// 14/bounded_scan_pg: the refusal's sweep cleans all N dead rows in batched
+/// locking scans, each batch at most the batch size and the `_locked` text
+/// carrying `FOR UPDATE`/`ORDER BY op_id`.
+#[cfg(target_os = "linux")]
+#[test]
+fn bounded_scan_pg() {
+    let Some(url) = url() else {
+        println!("NOT_RUN[14/bounded_scan_pg]: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let schema = Schema::new(url, "sweep_bounded");
+    let handles = schema.create(&binding("sweep_bounded"), CURSOR);
+    let (project_id, branch, _) = project(&handles.history, 3);
+    handles
+        .history
+        .gc_register(
+            &GcIntent::shared(
+                op(200),
+                GcIntentKind::Mount,
+                GcScopeKind::Branch,
+                branch.as_slice(),
+            )
+            .in_project(project_id.as_slice())
+            .named(Some("proj"), Some("work"))
+            .placed(Some([200; 32]), Some("sandbox"), Some("machine"))
+            .owned(
+                Some(&format!("pid:1@1@ns:{}", this_namespace() + 1)),
+                Some(&dead_boot(200)),
+            ),
+        )
+        .unwrap();
+    let dead = internals::sweep_batch_size() * 3;
+    for tag in 1..=u8::try_from(dead).unwrap() {
+        handles
+            .history
+            .gc_register(&dead_mount(project_id, branch, tag))
+            .unwrap();
+    }
+    let trace = internals::sweep_trace_start();
+    let refusal = handles
+        .history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 250))
+        .expect_err("the live holder refuses");
+    let trace = trace.finish();
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    let listed = handles
+        .history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap();
+    assert_eq!(listed.len(), 1, "the dead rows are gone");
+    assert_eq!(listed[0].op_id, op(200));
+    assert_eq!(trace.released, dead, "{trace:?}");
+    assert!(trace.batches.len() >= 3, "{trace:?}");
+    assert!(trace
+        .batches
+        .iter()
+        .all(|batch| batch.examined <= internals::sweep_batch_size()));
+    assert!(trace.batches.iter().all(|batch| {
+        batch.statement.contains("FOR UPDATE")
+            && batch.statement.contains("ORDER BY op_id")
+            && batch.statement.contains("LIMIT ")
+    }));
+}
+
+/// 7/path_epoch_order_pg: PostgreSQL bumps the project epoch before it reads
+/// the frontier and before `paths::mark`; a trigger pair pins both order
+/// constraints.
+#[cfg(target_os = "linux")]
+#[test]
+fn path_epoch_order_pg() {
+    let Some(url) = url() else {
+        println!("NOT_RUN[7/path_epoch_order_pg]: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let schema = Schema::new(url, "sweep_epoch_order");
+    let handles = schema.create(&binding("sweep_epoch_order"), CURSOR);
+    let (project_id, branch, _) = project(&handles.history, 4);
+    handles
+        .history
+        .gc_register(&dead_mount(project_id, branch, 41))
+        .unwrap();
+    let mut admin = schema.admin();
+    admin
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION lfs814_bumped() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM set_config('lfs814.bumped','1',true); \
+                   UPDATE history_meta SET next_history_serial = next_history_serial + 1 WHERE id=1; \
+                   RETURN NEW; END $$; \
+             CREATE TRIGGER lfs814_bumped AFTER UPDATE ON project_epoch \
+               FOR EACH ROW EXECUTE FUNCTION lfs814_bumped(); \
+             CREATE OR REPLACE FUNCTION lfs814_marker() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF current_setting('lfs814.bumped', true) IS DISTINCT FROM '1' THEN \
+                 RAISE EXCEPTION 'lfs814: marker written before the epoch bump'; \
+               END IF; \
+               IF NEW.frontier_serial <> (SELECT next_history_serial - 1 FROM history_meta WHERE id=1) THEN \
+                 RAISE EXCEPTION 'lfs814: frontier read before the epoch bump'; \
+               END IF; \
+               RETURN NEW; END $$; \
+             CREATE TRIGGER lfs814_marker BEFORE INSERT ON path_removed \
+               FOR EACH ROW EXECUTE FUNCTION lfs814_marker();",
+        )
+        .unwrap();
+    let outcome = handles
+        .history
+        .gc_remove_path(&path_request(project_id), &removal(project_id, 42))
+        .expect("the shipped order satisfies both triggers");
+    assert_eq!(outcome.kind, PathRemovalKind::Removed);
+    let frontier: i64 = admin
+        .query_one("SELECT frontier_serial FROM path_removed", &[])
+        .unwrap()
+        .get(0);
+    let next: i64 = admin
+        .query_one(
+            "SELECT next_history_serial FROM history_meta WHERE id=1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(frontier, next - 1);
+    assert!(handles
+        .history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap()
+        .is_empty());
 }

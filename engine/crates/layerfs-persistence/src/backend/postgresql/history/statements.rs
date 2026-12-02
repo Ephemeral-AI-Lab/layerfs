@@ -36,6 +36,27 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "gc_advisory_holder" => Ok(include_str!(
             "../../../../sql/postgresql/gc/advisory_holder.sql"
         )),
+        "gc_intent_release_tuple" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent/release_tuple.sql"
+        )),
+        "gc_intent_ops_branch_locked" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent_scope/ops_branch_locked.sql"
+        )),
+        "gc_intent_ops_project_locked" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent_scope/ops_project_locked.sql"
+        )),
+        "gc_intent_ops_store_locked" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent_scope/ops_store_locked.sql"
+        )),
+        "gc_intent_all_branch_locked" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent_scope/all_branch_locked.sql"
+        )),
+        "gc_intent_all_project_locked" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent_scope/all_project_locked.sql"
+        )),
+        "gc_intent_all_store_locked" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent_scope/all_store_locked.sql"
+        )),
         other => crate::backend::sqlite::history::history(other),
     }
 }

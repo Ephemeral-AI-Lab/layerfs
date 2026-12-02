@@ -897,6 +897,59 @@ pub trait HistoryCatalog: Send + Sync {
         ))
     }
 
+    /// The kind-5 name key of Sandbox `sandbox` (design D, #848 §6.5): the
+    /// shared key every named registration takes before it re-reads its own
+    /// side's record and inserts, the exclusive one the sweep takes across
+    /// its record check, fresh read, phase marker and deletes.
+    ///
+    /// The key is `hash(catalog, sandbox)`: the framing names the Sandbox
+    /// only, never the machine or the generation, so a placed and a
+    /// place-less registration of the same name take the same key. Every take
+    /// is a try: meeting the opposite mode is [`HistoryError::Busy`], never a
+    /// wait. The default holds nothing, for a catalog that keeps no admission
+    /// keys (test doubles and one-shot readers); a Store that keeps intents
+    /// implements the real key.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::HistoryError::Busy`] when the opposite mode is held,
+    /// or the backend's own failure.
+    fn gc_name_key(
+        &self,
+        _sandbox: &str,
+        _exclusive: bool,
+    ) -> HistoryResult<Box<dyn crate::GcNameKey>> {
+        Ok(Box::new(crate::Unlocked))
+    }
+
+    /// The live intents recorded at `machine`, whatever their scope (the
+    /// Store-side read the #848 sweep performs inside the exclusive name
+    /// key). Rows without a place are returned as they are, so the caller
+    /// classifies them; the sweep counts the ones it cannot attribute to
+    /// `(machine, sandbox) + generation` as place-less. A read; it changes
+    /// nothing.
+    ///
+    /// The default refuses: a provider that keeps no admission has none.
+    fn gc_machine_intents(&self, _machine: &str) -> HistoryResult<Vec<GcIntent>> {
+        Err(crate::error::HistoryError::Unsupported(
+            crate::error::NO_ADMISSION,
+        ))
+    }
+
+    /// The live intents of Sandbox `sandbox` at `machine`: the same rows
+    /// [`Self::gc_machine_intents`] returns, narrowed to the name, plus the
+    /// rows of that name that record no machine. Design D's fresh
+    /// per-generation read (#848 §7.12) uses it inside the exclusive kind-5
+    /// name key; a row it cannot attribute to `(machine, sandbox) +
+    /// generation` is place-less and blocks the delete. A read; it changes
+    /// nothing. The default refuses: a provider that keeps no admission has
+    /// none.
+    fn gc_sandbox_intents(&self, _machine: &str, _sandbox: &str) -> HistoryResult<Vec<GcIntent>> {
+        Err(crate::error::HistoryError::Unsupported(
+            crate::error::NO_ADMISSION,
+        ))
+    }
+
     /// What admission would say of each of `intents` now, in order: the
     /// owner evidence first, then the place view the caller installed for
     /// this thread, exactly as an admitting removal judges a conflicting

@@ -28,6 +28,7 @@ pub use admission::authority::{
     PlaceView, SandboxPlace, ORDERED_TOKEN_PREFIX,
 };
 pub use admission::holder::MountHolderView;
+pub use admission::name::{GcNameKey, Unlocked};
 
 pub use catalog::{
     ChainRow, ContextTarget, HistoryCatalog, HistoryCatalogConfig, MountMarkers, NamedSnapshot,

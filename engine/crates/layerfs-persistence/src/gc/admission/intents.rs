@@ -77,12 +77,21 @@ pub(super) const ALL_BRANCH: &str = "gc_intent_all_branch";
 pub(super) const ALL_PROJECT: &str = "gc_intent_all_project";
 const ALL_STORE: &str = "gc_intent_all_store";
 pub(super) const MACHINE_INTENTS: &str = "gc_intent_list_machine";
+
+/// The live intents of one Sandbox at `machine`, including the rows that name
+/// no machine (a partial place): design D's fresh per-generation read
+/// (#848 §7.12) must see a row it cannot attribute, or it would read an empty
+/// set and delete the record of a live intent.
+pub(super) const SANDBOX_INTENTS: &str = "gc_intent_list_name";
 const DONE: &str = "gc_intent_done";
 const DONE_BRANCH: &str = "gc_intent_done_branch";
 pub(super) const DONE_CAP: &str = "gc_intent_done_cap";
 pub(super) const DONE_NEWEST: &str = "gc_intent_done_newest";
 
 const EPOCH_LOCK: &str = "gc_epoch_lock";
+
+/// Design D's name key kind (`hash(catalog, sandbox)`, #848 §6.5).
+pub(super) const NAME_KIND: u8 = 5;
 const LOCK_XACT_SHARED: &str = "gc_lock_xact_shared";
 const LOCK_XACT_EXCLUSIVE: &str = "gc_lock_xact_exclusive";
 
@@ -153,7 +162,7 @@ fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32]>> {
 /// Decodes the fifteen columns every intent query returns, in order: op_id,
 /// kind, scope_kind, scope_id, workspace, sandbox, machine, project, branch,
 /// owner_runtime, owner_boot, state, uncertain, phase, evidence (place tokens).
-fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<GcIntent> {
+pub(super) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<GcIntent> {
     let op_id: Vec<u8> = cell(row, 0)?;
     let op_id: [u8; 16] = op_id
         .as_slice()
@@ -456,6 +465,15 @@ pub(super) fn conflicts_for(
     intent: &GcIntent,
 ) -> HistoryResult<Vec<GcIntent>> {
     let mut found = scope_conflicts(tx, intent)?;
+    prune_merges(intent, &mut found);
+    Ok(found)
+}
+
+/// The conflict-set pruning every merge admission applies: a merge into
+/// another Branch is not a conflict and is left to the next mount, removal or
+/// compaction.  The failure-path sweep applies the same rule, so it judges the
+/// rows the admission judged.
+pub(super) fn prune_merges(intent: &GcIntent, found: &mut Vec<GcIntent>) {
     if intent.kind == GcIntentKind::Merge && intent.branch.is_some() {
         found.retain(|other| {
             other.kind != GcIntentKind::Merge
@@ -463,19 +481,19 @@ pub(super) fn conflicts_for(
                 || other.branch == intent.branch
         });
     }
-    Ok(found)
 }
 
-fn scope_conflicts(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<Vec<GcIntent>> {
+/// The statement key and bound parameters of the admission's own conflict
+/// scan.  The failure-path sweep is handed this pair, never a second
+/// derivation from the intent (#814 §6.2 item 1).
+pub(crate) fn conflict_pair(intent: &GcIntent) -> (&'static str, Vec<Param>) {
     let shared = intent.kind.shared();
     match intent.scope_kind {
-        GcScopeKind::Store => query(
-            tx,
+        GcScopeKind::Store => (
             if shared { OPS_STORE } else { ALL_STORE },
             params![intent.op_id.to_vec()],
         ),
-        GcScopeKind::Project => query(
-            tx,
+        GcScopeKind::Project => (
             if shared { OPS_PROJECT } else { ALL_PROJECT },
             params![
                 intent.scope_id.clone(),
@@ -483,8 +501,7 @@ fn scope_conflicts(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<Vec
                 intent.op_id.to_vec()
             ],
         ),
-        GcScopeKind::Branch => query(
-            tx,
+        GcScopeKind::Branch => (
             if shared { OPS_BRANCH } else { ALL_BRANCH },
             params![
                 intent.project_id.clone(),
@@ -495,13 +512,32 @@ fn scope_conflicts(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<Vec
     }
 }
 
-pub(super) fn validate_mount(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<()> {
-    if intent.kind != GcIntentKind::Mount {
-        return Ok(());
-    }
+fn scope_conflicts(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<Vec<GcIntent>> {
+    let (key, params) = conflict_pair(intent);
+    query(tx, key, params)
+}
+
+/// The pre-admission scope check: the records an intent names must exist
+/// before it can settle anything.
+///
+/// Project scope keeps the shipped rule (only a Mount requires the stack, so
+/// `project.delete`'s retry on a retired stack still reaches `Retired`/
+/// `Absent`).  Branch scope (#814 fix A) requires the filtered
+/// `branch::branch` lookup *and* its live `layer_stack`, before
+/// [`settle_dead`]: a missing or retired Branch is `Missing(Branch)` (the
+/// filtered lookup also hides a Branch whose stack carries
+/// `layer_stack_retired`), and a visible Branch whose stack row is absent is
+/// `Missing(LayerStack)`.  This closes the writer-reachable detached-row race
+/// (`branch.remove` reading the Branch, a concurrent `project.delete`
+/// retiring the stack, then the registration landing after compaction removed
+/// the Branch row).
+pub(super) fn validate_scope(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<()> {
     match intent.scope_kind {
         GcScopeKind::Store => Ok(()),
         GcScopeKind::Project => {
+            if intent.kind != GcIntentKind::Mount {
+                return Ok(());
+            }
             let stack = LayerStackId::from_slice(&intent.scope_id)
                 .map_err(|_| HistoryError::InvalidInput("GC project scope"))?;
             if layerstack::layer_stack(tx, stack)?.is_none() {
@@ -512,8 +548,11 @@ pub(super) fn validate_mount(tx: &Transaction<'_>, intent: &GcIntent) -> History
         GcScopeKind::Branch => {
             let branch = BranchId::from_slice(&intent.scope_id)
                 .map_err(|_| HistoryError::InvalidInput("GC Branch scope"))?;
-            if branch::branch(tx, branch)?.is_none() {
+            let Some(record) = branch::branch(tx, branch)? else {
                 return Err(HistoryError::Missing(Missing::Branch));
+            };
+            if layerstack::layer_stack(tx, record.stack)?.is_none() {
+                return Err(HistoryError::Missing(Missing::LayerStack));
             }
             Ok(())
         }
@@ -521,15 +560,22 @@ pub(super) fn validate_mount(tx: &Transaction<'_>, intent: &GcIntent) -> History
 }
 
 /// One registration inside the caller's write transaction.
+///
+/// `admit_ran` is the failure-path sweep's gate (#814 I5): it stays false
+/// when [`validate_scope`] refuses, so a refusal that reached no admission
+/// settles nothing; it turns true only after the validation passed and the
+/// conflict scan/settle is about to run.
 pub(crate) fn register_in(
     tx: &Transaction<'_>,
     intent: &GcIntent,
     postgres: bool,
+    admit_ran: &mut bool,
 ) -> HistoryResult<()> {
     if !postgres && super::mount::try_sqlite_mount_insert(tx, intent)? {
         return Ok(());
     }
-    validate_mount(tx, intent)?;
+    validate_scope(tx, intent)?;
+    *admit_ran = true;
     let owners = OwnerView::now();
     // The admitted call carries the current records it read, so admission
     // compares a conflicting intent's recorded place with those values.
@@ -586,7 +632,7 @@ pub(crate) fn register_in(
 /// A Branch-scoped removal keeps the project key shared and takes only the
 /// Branch key exclusively; a project-scoped one takes the project key
 /// exclusively.
-pub(super) fn advisory_keys(catalog: CatalogId, intent: &GcIntent) -> Vec<(u8, Vec<u8>, bool)> {
+pub(crate) fn advisory_keys(catalog: CatalogId, intent: &GcIntent) -> Vec<(u8, Vec<u8>, bool)> {
     let scope_shared = intent.kind.shared();
     let store_shared = intent.scope_kind != GcScopeKind::Store || scope_shared;
     let mut keys = vec![(1u8, catalog.as_slice().to_vec(), store_shared)];
@@ -601,8 +647,39 @@ pub(super) fn advisory_keys(catalog: CatalogId, intent: &GcIntent) -> Vec<(u8, V
             keys.push((3, intent.scope_id.clone(), scope_shared));
         }
     }
+    // Design D's kind 5 (#848 §6.5), last, after the scope keys 1-3: every
+    // registration that names a Sandbox takes the one name-only key shared,
+    // so the sweep's exclusive take meets every named registration of that
+    // name. The id is the Sandbox name alone (no machine, no generation):
+    // a placed and a place-less registration of one name share it. No kind 4
+    // exists in D, so the lock order is only scope keys then this one.
+    if let Some(sandbox) = &intent.sandbox {
+        keys.push((NAME_KIND, sandbox.as_bytes().to_vec(), true));
+    }
     keys
 }
+/// The live intents recorded at `machine`, whatever their scope, in one read
+/// transaction: the Store-side read the #848 sweep performs inside the
+/// exclusive name key. Rows with no place are returned as read; the caller
+/// classifies them (a named row with no generation is place-less).
+pub(crate) fn machine_intents(
+    provider: &HistoryProvider,
+    machine: &str,
+) -> HistoryResult<Vec<GcIntent>> {
+    provider.read(|tx| query(tx, MACHINE_INTENTS, params![machine]))
+}
+
+/// The live intents of Sandbox `sandbox` at `machine` (design D's fresh read):
+/// one snapshot, no pages, and the rows that do not name a machine too, so a
+/// partial place is seen by the caller instead of silently omitted.
+pub(crate) fn sandbox_intents(
+    provider: &HistoryProvider,
+    machine: &str,
+    sandbox: &str,
+) -> HistoryResult<Vec<GcIntent>> {
+    provider.read(|tx| query(tx, SANDBOX_INTENTS, params![sandbox, machine]))
+}
+
 /// The Store-wide GC advisory key of `catalog`: compaction takes it
 /// exclusively, every mount and other intent shared, so a transaction-level
 /// exclusive take succeeds only while no GC op uses the Store (#804 §5.2).

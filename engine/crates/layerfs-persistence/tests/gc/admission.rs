@@ -13,7 +13,7 @@ use layerfs_history::{
     PlaceView,
 };
 use layerfs_persistence::{
-    with_place_view, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
+    internals, with_place_view, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
 };
 use support::{branch_id, name, root, stack, Temp};
 
@@ -1042,4 +1042,348 @@ fn sqlite_mount_register_fast_path_counts_and_fallbacks() {
         .gc_register(&mount(project_id, branch, 6))
         .unwrap_err();
     assert!(matches!(err, HistoryError::Conflict(_)), "{err:?}");
+
+}
+// --- #814: the failure-path sweep -----------------------------------------
+
+/// Strip SQL line comments and collapse whitespace; the parity comparison.
+fn normalised(sql: &str) -> String {
+    let mut text = String::new();
+    for line in sql.lines() {
+        let line = line.split("--").next().unwrap_or("");
+        text.push_str(line);
+        text.push(' ');
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A `_locked` text with the three additions removed, ready to compare with
+/// its plain text (`evidence, updated_ms` collapses back to `evidence`).
+fn locked_to_plain(sql: &str) -> String {
+    normalised(sql)
+        .replace(" ORDER BY op_id", "")
+        .replace(&format!(" LIMIT {}", internals::sweep_batch_size()), "")
+        .replace(" FOR UPDATE", "")
+        .replace("evidence, updated_ms", "evidence")
+        .replace(" ;", ";")
+}
+
+/// 8a/text_parity: every generated `_locked` text strips to its own plain
+/// text, keeps the locking clauses, and keeps the plain three binds.
+#[test]
+fn text_parity() {
+    for name in [
+        "ops_branch",
+        "ops_project",
+        "ops_store",
+        "all_branch",
+        "all_project",
+        "all_store",
+    ] {
+        let plain = internals::sweep_plain_text(&format!("gc_intent_{name}")).unwrap();
+        let locked = internals::sweep_locked_text(&format!("gc_intent_{name}")).unwrap();
+        assert_eq!(
+            locked_to_plain(locked),
+            normalised(plain),
+            "{name}: locked text does not strip to its plain text"
+        );
+        assert!(locked.contains("ORDER BY op_id"), "{name}");
+        assert!(
+            locked.contains(&format!("LIMIT {}", internals::sweep_batch_size())),
+            "{name}"
+        );
+        assert!(locked.contains("FOR UPDATE"), "{name}");
+        assert!(!locked.contains("$4"), "{name}: the scan keeps three binds");
+        assert!(!locked.contains("RETURNING"), "{name}");
+    }
+
+    // The SQLite tuple delete carries the guard, the four-member tuple and
+    // the counted-write `RETURNING`; the PostgreSQL text is a different text
+    // and is pinned by 8a/release_tuple_pg.
+    let sqlite = internals::sqlite_release_tuple_text();
+    let tuple_sql = normalised(sqlite);
+    assert!(
+        tuple_sql.contains("state <> 'done' AND uncertain = 0"),
+        "{tuple_sql}"
+    );
+    assert!(tuple_sql.contains("owner_runtime IS $2"));
+    assert!(tuple_sql.contains("evidence IS $4"));
+    assert!(tuple_sql.contains("RETURNING op_id"));
+    assert!(sqlite.contains("$4") && !sqlite.contains("$5"));
+    assert!(!sqlite.contains("updated_ms"));
+}
+
+/// 8a/cross_variant: the six `_locked` texts are the generated family, each
+/// byte-identical to what the resolver returns for its key; no second copy
+/// exists in the tree.
+#[test]
+fn cross_variant() {
+    let rendered = internals::sweep_rendered_texts();
+    assert_eq!(rendered.len(), 6);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pg_dir = root.join("sql/postgresql/gc/intent_scope");
+    let sqlite_dir = root.join("sql/sqlite/gc/intent_scope");
+
+    let mut seen = Vec::new();
+    for entry in std::fs::read_dir(&pg_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name.ends_with("_locked.sql") {
+            seen.push(name);
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            "all_branch_locked.sql",
+            "all_project_locked.sql",
+            "all_store_locked.sql",
+            "ops_branch_locked.sql",
+            "ops_project_locked.sql",
+            "ops_store_locked.sql",
+        ],
+        "exactly the six generated texts live under sql/**"
+    );
+
+    for (key, text) in &rendered {
+        let stem = key
+            .strip_prefix("gc_intent_")
+            .and_then(|rest| rest.strip_suffix("_locked"))
+            .unwrap();
+        let file = pg_dir.join(format!("{stem}_locked.sql"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            *text,
+            "{file:?} drifted from the resolver"
+        );
+        // Each rendering still strips to its own plain text.
+        let plain = internals::sweep_plain_text(&format!("gc_intent_{stem}")).unwrap();
+        assert_eq!(locked_to_plain(text), normalised(plain), "{stem}");
+    }
+
+    for entry in std::fs::read_dir(&sqlite_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with("_locked.sql"),
+            "no locked body belongs under sql/sqlite/**"
+        );
+    }
+    for file in [
+        "src/backend/postgresql/history/statements.rs",
+        "src/internals.rs",
+        "src/gc/admission/sweep.rs",
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(
+            !text.contains("FROM gc_intent"),
+            "{file} carries a second copy of a locked body"
+        );
+    }
+}
+
+/// 14/bounded_scan_sqlite: N = 3 x batch dead rows beside the live foreign
+/// holder; the refusal cleans all of them in bounded batches (each at most
+/// one batch), and the live holder survives.
+#[cfg(target_os = "linux")]
+#[test]
+fn bounded_scan_sqlite() {
+    let temp = Temp::new("sweep-bounded");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    // The live foreign-namespace mount is the holder the refusal reports; it
+    // also consumes a scan slot, so it is inserted first.
+    history
+        .gc_register(&placed_mount(
+            project_id,
+            branch,
+            200,
+            4_000_000_000,
+            this_boot(),
+        ))
+        .unwrap();
+    let dead = internals::sweep_batch_size() * 3;
+    for tag in 1..=u8::try_from(dead).unwrap() {
+        history
+            .gc_register(&dead_mount(project_id, branch, tag))
+            .unwrap();
+    }
+    let trace = internals::sweep_trace_start();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 250))
+        .expect_err("the live holder refuses");
+    let trace = trace.finish();
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    let listed = history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap();
+    assert_eq!(listed.len(), 1, "the dead rows are gone");
+    assert_eq!(listed[0].op_id, op(200));
+
+    assert_eq!(trace.released, dead, "{trace:?}");
+    assert!(trace.reason.is_none(), "{trace:?}");
+    assert!(trace.batches.len() >= 3, "the scan was batched: {trace:?}");
+    assert!(trace
+        .batches
+        .iter()
+        .all(|batch| batch.examined <= internals::sweep_batch_size()));
+    assert!(trace
+        .batches
+        .iter()
+        .all(|batch| !batch.statement.contains("FOR UPDATE")));
+}
+
+fn debt_samples(metrics: &layerfs_persistence::gc::metrics::CompactMetrics) -> Vec<(String, u64)> {
+    metrics
+        .samples()
+        .into_iter()
+        .filter(|sample| sample.name == "gc_debt_rows")
+        .map(|sample| {
+            (
+                sample.label("reason").unwrap_or("").to_owned(),
+                sample.value,
+            )
+        })
+        .collect()
+}
+
+/// 15/debt_metric_sqlite: a sweep that releases everything records no debt,
+/// a cap-truncated sweep records exactly the rows it left with `too-many`,
+/// and the closed reason set stays closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn debt_metric_sqlite() {
+    use layerfs_persistence::gc::metrics::{CompactMetricsCapture, GcDebtReason};
+
+    // (i) Every candidate is released: no sample.
+    let temp = Temp::new("sweep-debt-clear");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    history
+        .gc_register(&placed_mount(
+            project_id,
+            branch,
+            200,
+            4_000_000_000,
+            this_boot(),
+        ))
+        .unwrap();
+    history
+        .gc_register(&dead_mount(project_id, branch, 1))
+        .unwrap();
+    let capture = CompactMetricsCapture::start();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 201))
+        .expect_err("the live holder refuses");
+    let metrics = capture.finish();
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    let listed = history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(
+        debt_samples(&metrics).is_empty(),
+        "{:?}",
+        debt_samples(&metrics)
+    );
+
+    // (ii) Above the cap: the sweep stops at the cap, releases the rest only
+    // up to it, and records exactly the rows it left.
+    let temp = Temp::new("sweep-debt-cap");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    history
+        .gc_register(&placed_mount(
+            project_id,
+            branch,
+            200,
+            4_000_000_000,
+            this_boot(),
+        ))
+        .unwrap();
+    let cap = internals::sweep_candidate_cap();
+    let dead = cap + 8;
+    for tag in 1..=u8::try_from(dead).unwrap() {
+        history
+            .gc_register(&dead_mount(project_id, branch, tag))
+            .unwrap();
+    }
+    let capture = CompactMetricsCapture::start();
+    let capped = history
+        .gc_remove_branch(branch, 2_000, &removal(project_id, 201))
+        .expect_err("the live holder refuses");
+    let metrics = capture.finish();
+    assert!(
+        matches!(capped, HistoryError::MountsActive(_)),
+        "{capped:?}"
+    );
+    let left = dead + 1 - cap;
+    let debt = debt_samples(&metrics);
+    assert_eq!(debt, vec![("too-many".to_owned(), left as u64)], "{debt:?}");
+    let listed = history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap();
+    assert_eq!(listed.len(), 1 + left);
+
+    // (iii) The label set is closed.
+    assert_eq!(
+        [
+            GcDebtReason::Busy.as_str(),
+            GcDebtReason::Unknown.as_str(),
+            GcDebtReason::TooMany.as_str(),
+            GcDebtReason::RowChanged.as_str(),
+        ],
+        ["busy", "unknown", "too-many", "row-changed"]
+    );
+}
+
+/// 7/path_epoch_conflict: the SQLite marker writes `path_removed` and then
+/// refuses on the epoch bump; the whole-marker sweep still persists the
+/// admission's adoption and I2/I4 hold.
+#[cfg(target_os = "linux")]
+#[test]
+fn path_epoch_conflict() {
+    let temp = Temp::new("sweep-path-epoch");
+    let path = temp.join("store.sqlite");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    history
+        .gc_register(&dead_mount(project_id, branch, 60))
+        .unwrap();
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "DELETE FROM project_epoch WHERE layer_stack_id = ?1",
+            [project_id.as_slice()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let refusal = history
+        .gc_remove_path(&path_request(project_id), &removal(project_id, 61))
+        .expect_err("the missing epoch row refuses the marker");
+    assert!(
+        matches!(refusal, HistoryError::Conflict("project epoch")),
+        "{refusal:?}"
+    );
+    assert!(history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap()
+        .is_empty());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let count = |table: &str| -> i64 {
+        connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count("path_removed"), 0, "I2: no marker survives");
+    assert_eq!(count("project_epoch"), 0, "I4: no epoch row recreated");
 }
