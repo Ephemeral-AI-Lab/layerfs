@@ -268,11 +268,12 @@ the SDK's request schema (`-32603`). The call does not run.
 - stdio only: no HTTP/SSE transport, no authentication (it runs as the user
   who launched it), no resources, prompts or sampling.
 - One home and one fixed scope per process; no `init`/`open`/`close` tool.
-- Each call runs on a thread of its own in the addon
+- Ordinary calls run on threads of their own in the addon
   ([Bindings](bindings.md#layerfs-node)), not on Node's worker pool
-  (`UV_THREADPOOL_SIZE` 4): long calls starve neither each other nor the
-  server's own `fs`, and `workspace_cancel` is served while `workspace_exec`
-  calls run (layerfs-project#210). The server does not raise the pool size.
+  (`UV_THREADPOOL_SIZE` 4): long calls leave the server's own `fs` runnable.
+  A reserved cancellation worker serves `workspace_cancel` while
+  `workspace_exec` calls run (layerfs-project#210).
+  The server does not raise the pool size.
 - No batching or automatic paging: `limit` and `cursor` pass through, and
   `next_cursor` comes back as the call gives it.
 

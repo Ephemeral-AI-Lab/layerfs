@@ -9,9 +9,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 
-const entry = fileURLToPath(new URL("../../src/index.js", import.meta.url));
+const entry = new URL("../../src/index.js", import.meta.url).href;
 const LONG = 8;
 
 const scenario = `
@@ -85,4 +84,79 @@ test("eight blocked calls leave a fast call and fs.readFile runnable", { timeout
   });
   const { ms } = JSON.parse(child);
   assert.ok(ms < 5_000, `the fast call and the file read took ${ms} ms`);
+});
+
+const teardown = `
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
+import { client } from ${JSON.stringify(entry)};
+
+const dir = mkdtempSync(join(tmpdir(), "layerfs-worker-close-"));
+const roots = [];
+const writers = [];
+let worker;
+try {
+  const { home } = await client({ root: dir }).home.init();
+  const marker = readFileSync(join(home, "layerfs.json"));
+  for (let index = 0; index < ${LONG}; index += 1) {
+    const root = mkdtempSync(join(dir, "blocked-"));
+    chmodSync(root, 0o700);
+    execFileSync("mkfifo", [join(root, "layerfs.json")]);
+    roots.push(root);
+  }
+  const script = ${JSON.stringify(`
+    import { parentPort, workerData } from "node:worker_threads";
+    import { client } from ${JSON.stringify(entry)};
+    const pending = workerData.map((root) => client({ root }).home.get());
+    parentPort.postMessage("started");
+    await Promise.all(pending);
+  `)};
+  worker = new Worker(new URL("data:text/javascript," + encodeURIComponent(script)), { workerData: roots });
+  assert.deepEqual(await once(worker, "message"), ["started"]);
+  for (const root of roots) {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      try {
+        writers.push(openSync(join(root, "layerfs.json"), constants.O_WRONLY | constants.O_NONBLOCK));
+        break;
+      } catch (error) {
+        if (error.code !== "ENXIO" || Date.now() >= deadline) throw error;
+        await setTimeout(10);
+      }
+    }
+  }
+
+  const closing = worker.terminate();
+  while (writers.length) {
+    const writer = writers.pop();
+    try { writeSync(writer, marker); } finally { closeSync(writer); }
+  }
+  await closing;
+  assert.equal((await client({ root: dir }).home.get()).state, "ready");
+} finally {
+  for (const writer of writers) closeSync(writer);
+  await worker?.terminate();
+  rmSync(dir, { recursive: true, force: true });
+}
+`;
+
+test("Node Worker teardown can overlap native call completion", { timeout: 30_000, skip: !mkfifo && "NOT_RUN: mkfifo" }, async () => {
+  await new Promise((resolve, reject) => {
+    execFile(
+      process.execPath,
+      ["--input-type=module", "--eval", teardown],
+      { timeout: 20_000, killSignal: "SIGKILL" },
+      (error, _, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${stderr}`));
+        else if (stderr) reject(new Error(stderr));
+        else resolve();
+      },
+    );
+  });
 });

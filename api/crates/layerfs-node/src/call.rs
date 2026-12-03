@@ -1,20 +1,22 @@
-//! The binding's functions and the thread that runs one call.
+//! The binding's functions, per-environment delivery and per-call threads.
 use napi::threadsafe_function::{
     ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
-use napi::{Env, JsFunction, JsObject, Status};
+use napi::{Env, JsFunction, Status};
 use napi_derive::napi;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    mpsc::{self, Sender},
+    Arc, Mutex,
 };
 use std::thread::Builder;
 
 /// The call table as JSON text.
 #[napi]
 pub fn table() -> String {
-    layerfs_api::table_json()
+    crate::table_json()
 }
 
 /// Cancellation shared by one JavaScript call and its native task.
@@ -35,72 +37,163 @@ impl Cancellation {
     }
 }
 
-/// Runs the call `name` once with JSON `args`, in the home found in the
-/// LayerFS root `root` (else the library's default) and under `scope` (JSON `{ project, folder, branch? }`),
-/// each event sent to `on_event` as JSON text. The call runs on a thread
-/// of its own, so long calls leave Node's worker pool to its other work;
-/// `cancellation` is the flag the thread reads. Resolves to JSON text
-/// `{ events, answer }`: `events` counts the events
-/// queued to `on_event`, which arrive on their own handle and may come
-/// after the resolve, so the package waits for that many before it
-/// settles. `on_event` must not throw: the package catches every error of
-/// its handlers. A panic in the call is the library's own refusal
-/// (`Unknown`); a call with no thread for it is refused `Unavailable`
-/// here, before anything ran.
+#[napi(object)]
+pub struct Message {
+    pub id: String,
+    pub event: bool,
+    pub text: String,
+}
+
+#[napi(object)]
+pub struct CallRequest {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+    pub root: Option<String>,
+    pub scope: Option<String>,
+    pub events: bool,
+}
+
+type Wake = ThreadsafeFunction<(), ErrorStrategy::Fatal>;
+type CancelJob = Box<dyn FnOnce() + Send>;
+const DELIVERY_BATCH: usize = 64;
+
+#[derive(Default)]
+struct Delivery {
+    wake: Option<Wake>,
+    messages: VecDeque<Message>,
+    cancels: Option<Sender<CancelJob>>,
+}
+
+impl Delivery {
+    fn send(&mut self, id: &str, event: bool, text: String) {
+        let Some(wake) = &self.wake else { return };
+        // Node owns only the wake. The payloads stay here and shutdown can
+        // discard them even when Node cannot run the callback.
+        if self.messages.is_empty()
+            && wake.call((), ThreadsafeFunctionCallMode::NonBlocking) != Status::Ok
+        {
+            return;
+        }
+        self.messages.push_back(Message {
+            id: id.into(),
+            event,
+            text,
+        });
+    }
+
+    fn take_batch(&mut self) -> Vec<Message> {
+        let count = self.messages.len().min(DELIVERY_BATCH);
+        let batch = self.messages.drain(..count).collect();
+        if !self.messages.is_empty() {
+            if let Some(wake) = &self.wake {
+                wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+            }
+        }
+        batch
+    }
+}
+
+/// One delivery queue per package environment. A wake delivers one batch
+/// in order, so a call's events precede its answer.
 #[napi]
-pub fn call(
-    env: Env,
-    name: String,
-    args: String,
-    root: Option<String>,
-    scope: Option<String>,
-    on_event: Option<JsFunction>,
-    cancellation: Option<&Cancellation>,
-) -> napi::Result<JsObject> {
-    let events: Option<ThreadsafeFunction<String, ErrorStrategy::Fatal>> = match on_event {
-        Some(function) => Some(
-            function.create_threadsafe_function(0, |context: ThreadSafeCallContext<String>| {
-                Ok(vec![context.value])
-            })?,
-        ),
-        None => None,
-    };
-    let cancel = cancellation.map(|cancel| Arc::clone(&cancel.0));
-    let root = root.map(PathBuf::from);
-    // shared with the thread, and kept for a thread that could not start
-    let args = Arc::new(args);
-    let thread_args = Arc::clone(&args);
-    // the promise is settled from the call's thread through the resolving
-    // function, held as a threadsafe one; a copy stays here for a thread
-    // that could not start
-    let promise_ctor: JsObject = env
-        .get_global()?
-        .get_named_property::<JsFunction>("Promise")?
-        .into_unknown()
-        .coerce_to_object()?;
-    let resolvers: JsObject = promise_ctor
-        .get_named_property::<JsFunction>("withResolvers")?
-        .call_without_args(Some(&promise_ctor))?
-        .try_into()?;
-    let promise: JsObject = resolvers.get_named_property("promise")?;
-    let resolve: JsFunction = resolvers.get_named_property("resolve")?;
-    let settle: ThreadsafeFunction<String, ErrorStrategy::Fatal> = resolve
-        .create_threadsafe_function(0, |context: ThreadSafeCallContext<String>| {
-            Ok(vec![context.value])
+pub struct Calls(Arc<Mutex<Delivery>>);
+
+#[napi]
+impl Calls {
+    #[napi(constructor)]
+    pub fn new(mut env: Env, on_batch: JsFunction) -> napi::Result<Self> {
+        let delivery = Arc::new(Mutex::new(Delivery::default()));
+        let from_callback = Arc::downgrade(&delivery);
+        let mut wake: Wake =
+            on_batch.create_threadsafe_function(0, move |_: ThreadSafeCallContext<()>| {
+                let messages = from_callback
+                    .upgrade()
+                    .map(|delivery| delivery.lock().unwrap().take_batch())
+                    .unwrap_or_default();
+                Ok(vec![messages])
+            })?;
+        wake.unref(&env)?;
+        delivery.lock().unwrap().wake = Some(wake);
+
+        // Node runs cleanup hooks in reverse registration order. Take the
+        // only native handle under the send lock before Node closes it.
+        // Detached calls can finish after this without entering Node-API.
+        env.add_env_cleanup_hook(Arc::clone(&delivery), |delivery| {
+            let mut delivery = delivery.lock().unwrap();
+            drop(delivery.cancels.take());
+            delivery.messages.clear();
+            drop(delivery.wake.take());
         })?;
-    let thread_settle = settle.clone();
-    let spawned = Builder::new()
-        .name("layerfs-call".to_owned())
-        .spawn(move || {
-            let mut queued = 0u64;
-            let mut send = |event: String| {
-                if let Some(events) = &events {
-                    if events.call(event, ThreadsafeFunctionCallMode::Blocking) == Status::Ok {
-                        queued += 1;
+
+        // Reserve a worker before accepting ordinary calls. Cancelling an
+        // exec already in flight does not need a new OS thread.
+        let (cancels, queued) = mpsc::channel::<CancelJob>();
+        let from_worker = Arc::downgrade(&delivery);
+        Builder::new()
+            .name("layerfs-cancel".into())
+            .spawn(move || {
+                for job in queued {
+                    let Some(delivery) = from_worker.upgrade() else {
+                        break;
+                    };
+                    if delivery.lock().unwrap().wake.is_none() {
+                        break;
                     }
+                    job();
+                }
+            })
+            .map_err(|error| {
+                napi::Error::from_reason(format!(
+                    "could not reserve a LayerFS cancellation worker ({error})"
+                ))
+            })?;
+        delivery.lock().unwrap().cancels = Some(cancels);
+        Ok(Self(delivery))
+    }
+
+    /// Keep the environment alive until its last outstanding call settles.
+    #[napi]
+    pub fn active(&self, env: Env, active: bool) -> napi::Result<()> {
+        if let Some(wake) = &mut self.0.lock().unwrap().wake {
+            if active {
+                wake.refer(&env)?;
+            } else {
+                wake.unref(&env)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the named call once. Workspace cancellation uses the reserved
+    /// worker. Other calls start a thread, or refuse before dispatch.
+    #[napi]
+    pub fn start(
+        &self,
+        request: CallRequest,
+        cancellation: Option<&Cancellation>,
+    ) -> Option<String> {
+        let CallRequest {
+            id,
+            name,
+            args,
+            root,
+            scope,
+            events,
+        } = request;
+        let cancel = cancellation.map(|cancel| Arc::clone(&cancel.0));
+        let root = root.map(PathBuf::from);
+        let args = Arc::new(args);
+        let thread_args = Arc::clone(&args);
+        let delivery = Arc::clone(&self.0);
+        let is_cancel = name == "workspace.cancel";
+        let run = move || {
+            let mut send = |event| {
+                if events {
+                    delivery.lock().unwrap().send(&id, true, event);
                 }
             };
-            let answer = layerfs_api::call_json_cancellable(
+            let answer = crate::call_json_cancellable(
                 root.as_deref(),
                 scope.as_deref(),
                 &name,
@@ -109,27 +202,27 @@ pub fn call(
                 layerfs_api::Client::Node,
                 cancel,
             );
-            // the event function is released with the call; events already
-            // queued are still delivered
-            drop(events);
-            thread_settle.call(reply(queued, &answer), ThreadsafeFunctionCallMode::Blocking);
-        });
-    if let Err(error) = spawned {
-        let detail = layerfs_api::json::parse(args.as_str())
-            .is_ok_and(|args| layerfs_api::asks_detail(&args));
-        let answer = layerfs_api::dispatch::not_run(
-            "Unavailable",
-            &format!("no thread for the call ({error})"),
-            detail,
-        );
-        settle.call(reply(0, &answer), ThreadsafeFunctionCallMode::Blocking);
+            delivery.lock().unwrap().send(&id, false, answer);
+        };
+        let error = if is_cancel {
+            let delivery = self.0.lock().unwrap();
+            match &delivery.cancels {
+                Some(cancels) if cancels.send(Box::new(run)).is_ok() => None,
+                _ => Some("the LayerFS cancellation worker is unavailable".to_owned()),
+            }
+        } else {
+            Builder::new()
+                .name("layerfs-call".into())
+                .spawn(run)
+                .err()
+                .map(|error| format!("no thread for the call ({error})"))
+        };
+        error.map(|message| {
+            let detail = layerfs_api::json::parse(args.as_str())
+                .is_ok_and(|args| layerfs_api::asks_detail(&args));
+            layerfs_api::dispatch::not_run("Unavailable", &message, detail)
+        })
     }
-    Ok(promise)
-}
-
-/// The package's reply: how many events the call queued, and its answer.
-fn reply(queued: u64, answer: &str) -> String {
-    format!("{{\"events\":{queued},\"answer\":{answer}}}")
 }
 
 /// Closes every Store this process holds open with no call running, which
