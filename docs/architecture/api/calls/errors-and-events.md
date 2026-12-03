@@ -223,10 +223,11 @@ any front end. Rate: `project.export` coalesces to at most one `export`
 event per 200 ms (`PROGRESS_INTERVAL`); backups send at most one byte update
 per 250 ms ([`bucket/progress.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/progress.rs)
 `INTERVAL`); the other calls send every event, bounded by structure (phases,
-8 MiB chunks, checked things), never per file. The Node addon queues events in an
-unbounded thread-safe function (`create_threadsafe_function(0, …)`,
-`Blocking`), so a slow Node handler does not slow the call; a full CLI stderr pipe does.
-Node has no cancellation.
+8 MiB chunks, checked things), never per file. The Node addon queues events,
+unbounded, in the delivery queue of its Node environment
+([Bindings](../front-ends/bindings.md#layerfs-node)) and wakes JavaScript
+without blocking, so a slow Node handler does not slow the call; a full CLI
+stderr pipe does. Node has no cancellation.
 
 ### What completion means
 
