@@ -23,7 +23,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long an unused Store stays open.
@@ -48,7 +48,6 @@ pub(super) struct Cached {
 
 pub(super) type Cache = BTreeMap<PathBuf, Cached>;
 pub(super) static OPEN: Mutex<Cache> = Mutex::new(BTreeMap::new());
-pub(super) static REAPER: Once = Once::new();
 /// Idle checkpoints and capacity waiters share these state notifications.
 pub(super) static CHANGED: Condvar = Condvar::new();
 
@@ -232,6 +231,9 @@ pub(super) fn opened(
 ) -> Result<(), SdkRefusal> {
     direct::transition(
         || {
+            // Establish idle cleanup before taking ownership or charging
+            // calls. The transition removes this opening slot on refusal.
+            reaper()?;
             let lease = claim()?;
             if let Err(refusal) = direct::acquire(args, owner) {
                 return Err(match release_lease(lease, owner, args) {
@@ -265,7 +267,5 @@ pub(super) fn opened(
             CHANGED.notify_all();
             pending.finish(result)
         },
-    )?;
-    reaper();
-    Ok(())
+    )
 }

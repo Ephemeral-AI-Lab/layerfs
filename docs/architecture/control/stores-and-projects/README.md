@@ -148,7 +148,7 @@ of the recorded worker. It never sends the previous close again.
 | Live / dead uncertain `op` | `Busy` / `Unresolved` | `record.rs` `unblocked` |
 | Store lock held | `Unavailable` after 120 s | [Home](../home/README.md#locks-and-leases) |
 | Leased or used by a Sandbox (move, remove, disconnect, restore) | `InUse`, `detail.related` lists `{kind: "lease", name: <pid>}` and `{kind: "sandbox", name}` | [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle` |
-| Open-Store idle close | 60 s (`IDLE`); a Store with a call running is never closed (`close` refuses `InUse`) | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs) |
+| Open-Store idle close | 60 s (`IDLE`); `close` refuses `InUse` while a call is active. The idle reaper starts before the first cached open. If its thread cannot start, the open returns `Unavailable` and releases its cache reservation | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs), [`close.rs`](../../../../control/crates/layerfs-store/src/admin/open/close.rs) |
 | Store kernel guard | `Unsupported`, naming the directory requirement (`0700` owned by this user, not missing/symlink) or filesystem | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | Store file missing | `NoStore` | [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs) |
 
