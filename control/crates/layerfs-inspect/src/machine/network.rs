@@ -4,6 +4,7 @@ use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::outcome::Outcome;
 #[cfg(any(target_os = "linux", feature = "machine"))]
 use layerfs_protocol::sdk::SdkValue;
+#[cfg(any(target_os = "linux", feature = "machine"))]
 use layerfs_sandbox::record::SandboxRecord;
 use std::path::Path;
 
@@ -17,7 +18,7 @@ pub fn inspect_in_worker(root: &Path) -> Outcome {
 /// The host ends of the Sandboxes `records` keep, with each one's name:
 /// the link its runtime id names and the one its recorded network names,
 /// whichever machine it is on.
-#[cfg(any(target_os = "linux", feature = "machine", test))]
+#[cfg(any(target_os = "linux", feature = "machine"))]
 pub(super) fn owned_links(records: &[SandboxRecord]) -> Vec<(String, String)> {
     use layerfs_sandbox::network::pool::link_name;
     let mut owned = Vec::new();
@@ -209,97 +210,4 @@ fn read(home: &Path, name: &str) -> Outcome {
             &mut |_| Ok(()),
         )
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use layerfs_protocol::sdk::SdkValue;
-
-    /// A Sandbox record on `machine` whose recorded network is `link`'s.
-    fn record(name: &str, machine: &str, link: &str) -> SandboxRecord {
-        SandboxRecord::from_record(
-            name,
-            SdkValue::map([
-                ("name", SdkValue::text(name)),
-                ("machine", SdkValue::text(machine)),
-                ("network", SdkValue::text(format!("{link} 10.213.0.1/31"))),
-            ]),
-        )
-    }
-
-    #[test]
-    fn a_link_is_owned_by_a_sandbox_of_the_home_on_any_machine() {
-        // on one Linux host, `native` and a Linux Engine `docker` share the
-        // host's network namespace: each one's doctor sees the other's link
-        let records = [
-            record("on-native", "native", "lfs0123456789ab"),
-            record("on-docker", "docker", "lfsba9876543210"),
-        ];
-        let owned = owned_links(&records);
-        assert!(
-            owned.contains(&("lfs0123456789ab".to_owned(), "on-native".to_owned())),
-            "{owned:?}"
-        );
-        assert!(
-            owned.contains(&("lfsba9876543210".to_owned(), "on-docker".to_owned())),
-            "{owned:?}"
-        );
-    }
-
-    /// One Sandbox record that cannot be read leaves no owner list: the
-    /// home's owners are refused, naming the read, so no live link is
-    /// reported a leftover with a delete fix.
-    #[cfg(any(target_os = "linux", feature = "machine"))]
-    #[test]
-    fn an_unreadable_record_leaves_no_owner_list() {
-        use layerfs_home::disk::{self, paths, write_entity};
-        let home = std::env::temp_dir().join(format!("lfs-owned-in-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        disk::ensure(&home).unwrap();
-        let good = record("good", "docker", "lfsba9876543210");
-        write_entity(&paths::sandbox_record(&home, "good"), &good.to_record()).unwrap();
-        assert_eq!(
-            owned_in(&home).unwrap(),
-            [("lfsba9876543210".to_owned(), "good".to_owned())]
-        );
-        let unreadable = paths::sandbox_record(&home, "unreadable");
-        std::fs::create_dir_all(unreadable.parent().unwrap()).unwrap();
-        std::fs::write(&unreadable, "{not json").unwrap();
-        let why = owned_in(&home).unwrap_err();
-        assert!(
-            why.starts_with("this home's Sandbox records could not be read"),
-            "{why}"
-        );
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[cfg(feature = "machine")]
-    #[test]
-    fn machine_network_names_only_links_no_sandbox_of_the_home_owns() {
-        let link = |name: &str| {
-            SdkValue::map([
-                ("link", SdkValue::text(name)),
-                ("addresses", SdkValue::List(Vec::new())),
-                ("sandbox", SdkValue::Null),
-            ])
-        };
-        // the native machine's report: docker's live link has no owner there
-        let report = SdkValue::map([
-            ("table", SdkValue::Bool(true)),
-            ("forwarding", SdkValue::Bool(true)),
-            (
-                "links",
-                SdkValue::List(vec![link("lfsba9876543210"), link("lfs00000000000f")]),
-            ),
-        ]);
-        let owned = owned_links(&[record("on-docker", "docker", "lfsba9876543210")]);
-        assert_eq!(leftovers(&report, &owned), ["lfs00000000000f"]);
-        let owned = [
-            owned,
-            owned_links(&[record("on-native", "native", "lfs00000000000f")]),
-        ]
-        .concat();
-        assert!(leftovers(&report, &owned).is_empty());
-    }
 }

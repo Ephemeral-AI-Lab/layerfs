@@ -1,7 +1,5 @@
 //! Secrets (#536 §9.2): worker secrets in `worker.json` and Sandbox daemon
-//! keys in `control.json`. A PostgreSQL login is put into a Store's URL by
-//! `layerfs_store::backend::postgresql::address::with_login`, which reads the URL
-//! with the PostgreSQL client itself.
+//! keys in `control.json`.
 use crate::disk::{paths, read_record, write_record};
 use crate::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

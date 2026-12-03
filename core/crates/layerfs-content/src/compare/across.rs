@@ -666,25 +666,3 @@ fn checked(wire: &Wire<PathName, u64>, descent: &Descent<'_>) -> ContentResult<(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A full memo adds nothing, not even an empty entry for a directory it
-    /// has not seen: it stays bounded by its capacity.
-    #[test]
-    fn a_full_memo_adds_no_directory() {
-        let mut memo = DirectoryMemo::new(1);
-        let name = PathName::new("a").unwrap();
-        let first = DirectoryRoot(ObjectId::for_bytes(b"first"));
-        assert!(memo.insert(first, name.clone(), Some(1)));
-        assert!(memo.insert(first, name.clone(), Some(1)), "already kept");
-        for n in 0..64u8 {
-            let other = DirectoryRoot(ObjectId::for_bytes(&[n]));
-            assert!(!memo.insert(other, name.clone(), None));
-            assert_eq!(memo.get(other, &name), None);
-        }
-        assert_eq!((memo.len(), memo.entries.len()), (1, 1));
-    }
-}

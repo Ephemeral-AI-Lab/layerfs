@@ -275,9 +275,7 @@ esac"#,
 #[test]
 fn docker_volumes_are_bounded_and_other_platforms_have_none() {
     use std::time::Instant;
-    // the listing parser itself is a unit test in `docker/unix.rs`; here the
-    // call's shape: a platform whose data is not a Docker volume has none to
-    // list, and the deadline stops the command before it starts
+    // A platform whose data is not a Docker volume has none to list.
     let scratch = Scratch::new("docker-volumes");
     // the tool is found; the deadline stops it before it runs
     scratch.tool("docker", "exit 0");
@@ -288,6 +286,28 @@ fn docker_volumes_are_bounded_and_other_platforms_have_none() {
         machine::volumes_within(&scratch.spec(Platform::Docker), Instant::now()).unwrap_err();
     assert_eq!(error.code, Code::Unknown);
     assert_eq!(scratch.log(), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_docker_volume_listing_line_is_a_name_and_its_two_labels() {
+    let scratch = Scratch::new("docker-volume-listing");
+    let home = "0123456789abcdef0123456789abcdef";
+    let spec = scratch.spec(Platform::Docker);
+    scratch.tool(
+        "docker",
+        &format!("[ \"$3 $4\" = 'volume ls' ] || exit 71; printf 'lfs-dev-data\\t{home}\\tdev\\nstray-data\\t\\t\\n'"),
+    );
+    let volumes = machine::volumes(&spec).unwrap();
+    assert_eq!(volumes.len(), 2, "{volumes:?}");
+    assert_eq!(volumes[0].name, "lfs-dev-data");
+    assert_eq!(volumes[0].label("layerfs.home"), Some(home));
+    assert_eq!(volumes[0].label("layerfs.machine"), Some("dev"));
+    assert_eq!(volumes[1].name, "stray-data");
+    assert_eq!(volumes[1].label("layerfs.home"), None);
+    assert_eq!(volumes[1].label("layerfs.machine"), None);
+    scratch.tool("docker", "[ \"$3 $4\" = 'volume ls' ] || exit 71");
+    assert!(machine::volumes(&spec).unwrap().is_empty());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

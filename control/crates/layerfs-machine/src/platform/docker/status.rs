@@ -142,22 +142,3 @@ fn volumes_from(said: &str) -> Vec<Volume> {
         .filter(|volume| !volume.name.is_empty())
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::volumes_from;
-
-    #[test]
-    fn a_listing_line_is_a_name_and_its_two_labels() {
-        let home = "0123456789abcdef0123456789abcdef";
-        let volumes = volumes_from(&format!("lfs-dev-data\t{home}\tdev\nstray-data\t\t\n"));
-        assert_eq!(volumes.len(), 2, "{volumes:?}");
-        assert_eq!(volumes[0].name, "lfs-dev-data");
-        assert_eq!(volumes[0].label("layerfs.home"), Some(home));
-        assert_eq!(volumes[0].label("layerfs.machine"), Some("dev"));
-        assert_eq!(volumes[1].name, "stray-data");
-        assert_eq!(volumes[1].label("layerfs.home"), None);
-        assert_eq!(volumes[1].label("layerfs.machine"), None);
-        assert!(volumes_from("").is_empty());
-    }
-}
