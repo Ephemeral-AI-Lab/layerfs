@@ -106,7 +106,7 @@ pub enum Recorded {
         labels: Vec<(String, String)>,
     },
     #[cfg(target_os = "linux")]
-    Namespaces(crate::Runtime, ContainerId, SandboxRecord),
+    Namespaces(crate::Runtime, ContainerId, Box<SandboxRecord>),
 }
 /// Reads Sandbox `id`'s record's runtime.
 /// The record alone decides (#529): a caller's deployment backend is not
@@ -239,8 +239,7 @@ fn local_record_of(host: &Host, id: &str, value: &DaemonRecord) -> Result<(PathB
         Err(_) => String::new(),
     };
     let named = name == given || (!legacy.is_empty() && name == legacy);
-    let expected =
-        crate::lifecycle::boot::directory(host.deploy(), id, name, directory.parent())?;
+    let expected = crate::lifecycle::boot::directory(host.deploy(), id, name, directory.parent())?;
     if !named || directory != expected {
         let refusal = refused(
             "InvalidInput",
@@ -369,7 +368,7 @@ fn namespaces(
     Ok(Recorded::Namespaces(
         crate::Runtime::Namespaces(provider),
         ContainerId::parse(container(value)?).map_err(failed)?,
-        SandboxRecord::Namespaces(record),
+        Box::new(SandboxRecord::Namespaces(record)),
     ))
 }
 
