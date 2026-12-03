@@ -42,7 +42,7 @@ type Sent = Arc<Mutex<Vec<&'static str>>>;
 
 /// What the stand-in answers a Status probe with, and what it does with a
 /// ForceUnmount.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Mode {
     missing: bool,
     unattached: bool,
@@ -53,18 +53,6 @@ struct Mode {
     /// Drop the connection without processing the request: nothing was
     /// teardown'd, so only the prior record may come back.
     drop: bool,
-}
-
-impl Default for Mode {
-    fn default() -> Self {
-        Self {
-            missing: false,
-            unattached: false,
-            process_then_drop: false,
-            retire_failure: false,
-            drop: false,
-        }
-    }
 }
 
 fn token() -> WorkspaceToken {
