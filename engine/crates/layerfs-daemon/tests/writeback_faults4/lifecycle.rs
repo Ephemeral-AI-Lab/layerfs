@@ -4,14 +4,84 @@
 //! merge, a normal unmount that resolves the custody and a remount, and a
 //! discarding unmount while the merge base is pending.
 use crate::{
-    append, bounded_commit, bounded_unmount, check, clean, commit_through, conflict_of, count, del,
-    force_commit, head_tree, late_append, line1, live_conflict, ordinary_changes, outcome,
-    refusal_text, ren, rig::root, scratch, set, setup, view_tree, B_APPEND, MERGED_LATE,
+    append, base, bounded_commit, bounded_unmount, check, clean, commit_ok, commit_through,
+    conflict_of, count, del, force_commit, head_tree, late_append, line1, live_conflict,
+    ordinary_changes, outcome, refusal_text, ren, rig, rig::root, scratch, set, setup, view_tree,
+    Deferred, B_APPEND, MERGED_LATE,
 };
-use layerfs_protocol::daemon::{Activity, Reply};
-use std::{fs, io::Write};
+use layerfs_protocol::daemon::{Activity, CommitControl, ReadyMount, Reply, Request};
+use layerfs_store_service::telemetry::{mark_phases, Recording};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    sync::mpsc,
+    time::Duration,
+};
 
 const RESOLVED: &[u8] = b"l1\nl2\nl3\nB-append\nA-late\n";
+
+fn setup_conflicting_append() -> (rig::Rig, ReadyMount, Deferred) {
+    let rig = rig::Rig::built("wb4-conflict-between", base);
+    let a = rig.mount_writeback(10);
+    let b = rig.mount(2);
+    scratch(root(&a), 0);
+    let name = "race/f000".to_owned();
+    append(&root(&b).join(&name));
+    commit_ok(&rig, b.token, "B publishes the append");
+
+    let target = root(&a).join(&name);
+    let late_target = target.clone();
+    let service = rig.harness.service.clone();
+    let token = a.token;
+    let (opened, descriptor) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _recording = Recording::start();
+        mark_phases(Some(Box::new(move |phase, end| {
+            // Publication is complete. Keep the descriptor through the
+            // install's second check of live references.
+            if phase == "install" && !end {
+                let fd = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(&late_target)
+                    .expect("open the merge-changed file before install");
+                let _ = opened.send(fd);
+            }
+        })));
+        let done = service.execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }));
+        mark_phases(None);
+        let _ = finished.send(done);
+    });
+    let done = result
+        .recv_timeout(Duration::from_secs(30))
+        .expect("A's Commit did not return");
+    assert_eq!(
+        live_conflict(&done),
+        Some(true),
+        "A must publish but defer installation: {}",
+        outcome(&done)
+    );
+    let fd = descriptor
+        .try_recv()
+        .expect("install opened the late descriptor");
+    (
+        rig,
+        b,
+        Deferred {
+            a,
+            fd,
+            target,
+            name,
+            round: 0,
+        },
+    )
+}
 
 /// Fold-back that conflicts (the merge appended to `f`, so did A's late
 /// descriptor); another Workspace X publishes between the Conflict and the
@@ -19,7 +89,7 @@ const RESOLVED: &[u8] = b"l1\nl2\nl3\nB-append\nA-late\n";
 /// the deferral + A's changes + `f` resolved + X's changes.
 #[test]
 fn conflict_other_publishes_then_resolve() {
-    let (rig, b, d) = setup("wb4-conflict-between", &scratch, &append);
+    let (rig, b, d) = setup_conflicting_append();
     let mut problems = Vec::new();
     let mut model = head_tree(&rig);
     if model[&d.name].1 != B_APPEND {
