@@ -318,6 +318,52 @@ fn an_edit_through_one_link_meets_the_removal_of_the_other() {
     fixture.cleanup();
 }
 
+#[test]
+fn repeated_lww_include_matches_the_inlined_merge_decision() {
+    for (label, rules) in [
+        ("lww-inline", "result.txt\n!result.txt\nresult.txt\n"),
+        (
+            "lww-include-again",
+            "%include rules.txt\n!result.txt\n%include rules.txt\n",
+        ),
+    ] {
+        let fixture = Fixture::new(label, |source| {
+            fs::write(source.join(".lww"), rules).unwrap();
+            fs::write(source.join("rules.txt"), b"result.txt\n").unwrap();
+            fs::write(source.join("result.txt"), b"base\n").unwrap();
+            3
+        });
+        for (branch, bytes, modified, token) in [
+            ("l", b"left\n".as_slice(), 100, 1),
+            ("r", b"right\n".as_slice(), 200, 2),
+        ] {
+            fixture.fork(branch);
+            fixture.workspace_commit(
+                branch,
+                &[
+                    Change::Write("/result.txt", bytes),
+                    Change::Mtime("/result.txt", modified),
+                ],
+                token,
+                || {},
+            );
+        }
+        let merged = fixture.try_call(
+            "branch.merge",
+            vec![
+                ("branch", text("l")),
+                ("with", text("r")),
+                ("name", text("m")),
+            ],
+        );
+        let payload = merged.is_ok().then(|| read(&fixture, "/result.txt"));
+        fixture.cleanup();
+        let merged = merged.unwrap_or_else(|refusal| panic!("{label}: {refusal:?}"));
+        assert_eq!(lww_paths(&merged), ["/result.txt"], "{label}");
+        assert_eq!(payload.flatten().as_deref(), Some("right\n"), "{label}");
+    }
+}
+
 /// A file new on one side with a second link (as cargo links each crate's
 /// `.rmeta` into its new incremental session directory) loses its first name
 /// to the other side's newer file by a `.lww` rule: the link the merge keeps
