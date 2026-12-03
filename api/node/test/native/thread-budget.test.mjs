@@ -2,12 +2,61 @@
 // actually fails while calls are held open.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, constants, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+import { client, LayerFSError } from "../../src/index.js";
 
 const entry = new URL("../../src/index.js", import.meta.url).href;
+
+async function cancelMissing(sdk) {
+  try {
+    await sdk.workspace.cancel("missing-sandbox:missing-workspace");
+  } catch (error) {
+    if (error instanceof LayerFSError) return error.code;
+    throw error;
+  }
+  assert.fail("missing Workspace should be refused");
+}
+
+test("a blocked cancellation leaves another home runnable", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "layerfs-parallel-cancel-"));
+  let writer;
+  let first;
+  let marker;
+  try {
+    const sdk = client({ root });
+    const { home } = await sdk.home.init();
+    marker = readFileSync(join(home, "layerfs.json"));
+    const blockedRoot = mkdtempSync(join(root, "blocked-"));
+    const fifo = join(blockedRoot, "layerfs.json");
+    execFileSync("mkfifo", [fifo]);
+    first = cancelMissing(client({ root: blockedRoot }));
+    const deadline = Date.now() + 5_000;
+    while (writer === undefined) {
+      try {
+        writer = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
+      } catch (error) {
+        if (error.code !== "ENXIO" || Date.now() >= deadline) throw error;
+        await setTimeout(10);
+      }
+    }
+    // The blocked call can read its marker again during refusal logging.
+    // Its open FIFO stays blocked until the writer below releases it.
+    unlinkSync(fifo);
+    writeFileSync(fifo, marker, { mode: 0o600 });
+    const answer = await Promise.race([cancelMissing(sdk), setTimeout(2_000, "timed out", { ref: false })]);
+    assert.equal(answer, "NotFound");
+  } finally {
+    if (writer !== undefined) {
+      try { writeSync(writer, marker); } finally { closeSync(writer); }
+      await first;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("workspace cancellation reaches dispatch when ordinary threads cannot start", {
   skip: !process.env.LAYERFS_TEST_THREAD_LIMIT && "NOT_RUN: needs a Linux container PIDs limit",
@@ -29,7 +78,7 @@ test("workspace cancellation reaches dispatch when ordinary threads cannot start
       const marker = readFileSync(join(home, "layerfs.json"));
       async function cancelCode() {
         try {
-          await sdk.workspace.cancel("missing-workspace");
+          await sdk.workspace.cancel("missing-sandbox:missing-workspace");
         } catch (error) {
           if (error instanceof LayerFSError) return error.code;
           throw error;
@@ -37,7 +86,7 @@ test("workspace cancellation reaches dispatch when ordinary threads cannot start
         assert.fail("missing Workspace should be refused");
       }
       const dispatchRefusal = await cancelCode();
-      assert.notEqual(dispatchRefusal, "Unavailable");
+      assert.equal(dispatchRefusal, "NotFound");
 
       const paths = Array.from({ length: 64 }, () => {
         const dir = mkdtempSync(join(root, "blocked-"));

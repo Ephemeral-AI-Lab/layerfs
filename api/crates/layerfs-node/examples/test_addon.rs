@@ -2,6 +2,8 @@
 //! bridge as the package and links it to a private SDK family.
 #[path = "../src/call.rs"]
 mod call;
+#[path = "../src/control.rs"]
+mod control;
 
 use layerfs_api::dispatch::table::{a, call as entry, PROGRESS};
 use layerfs_api::{dispatch, Call, Calls, Client, Family, Kind};

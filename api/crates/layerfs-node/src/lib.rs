@@ -5,6 +5,7 @@
 //! cross as JSON text. Each call's events arrive in order before its answer.
 //! Nothing is retried here.
 mod call;
+mod control;
 
 use layerfs_api::{call_json_cancellable, table_json};
 

@@ -1,4 +1,5 @@
 //! The binding's functions, per-environment delivery and per-call threads.
+use crate::control::Control;
 use napi::threadsafe_function::{
     ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -8,7 +9,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Sender},
     Arc, Mutex,
 };
 use std::thread::Builder;
@@ -55,14 +55,12 @@ pub struct CallRequest {
 }
 
 type Wake = ThreadsafeFunction<(), ErrorStrategy::Fatal>;
-type CancelJob = Box<dyn FnOnce() + Send>;
 const DELIVERY_BATCH: usize = 64;
 
 #[derive(Default)]
 struct Delivery {
     wake: Option<Wake>,
     messages: VecDeque<Message>,
-    cancels: Option<Sender<CancelJob>>,
 }
 
 impl Delivery {
@@ -97,7 +95,10 @@ impl Delivery {
 /// One delivery queue per package environment. A wake delivers one batch
 /// in order, so a call's events precede its answer.
 #[napi]
-pub struct Calls(Arc<Mutex<Delivery>>);
+pub struct Calls {
+    delivery: Arc<Mutex<Delivery>>,
+    control: Arc<Control>,
+}
 
 #[napi]
 impl Calls {
@@ -115,47 +116,35 @@ impl Calls {
             })?;
         wake.unref(&env)?;
         delivery.lock().unwrap().wake = Some(wake);
+        let control = Arc::new(Control::default());
 
         // Node runs cleanup hooks in reverse registration order. Take the
         // only native handle under the send lock before Node closes it.
         // Detached calls can finish after this without entering Node-API.
-        env.add_env_cleanup_hook(Arc::clone(&delivery), |delivery| {
-            let mut delivery = delivery.lock().unwrap();
-            drop(delivery.cancels.take());
-            delivery.messages.clear();
-            drop(delivery.wake.take());
-        })?;
+        env.add_env_cleanup_hook(
+            (Arc::clone(&delivery), Arc::clone(&control)),
+            |(delivery, control)| {
+                control.close();
+                let mut delivery = delivery.lock().unwrap();
+                delivery.messages.clear();
+                drop(delivery.wake.take());
+            },
+        )?;
 
         // Reserve a worker before accepting ordinary calls. Cancelling an
         // exec already in flight does not need a new OS thread.
-        let (cancels, queued) = mpsc::channel::<CancelJob>();
-        let from_worker = Arc::downgrade(&delivery);
-        Builder::new()
-            .name("layerfs-cancel".into())
-            .spawn(move || {
-                for job in queued {
-                    let Some(delivery) = from_worker.upgrade() else {
-                        break;
-                    };
-                    if delivery.lock().unwrap().wake.is_none() {
-                        break;
-                    }
-                    job();
-                }
-            })
-            .map_err(|error| {
-                napi::Error::from_reason(format!(
-                    "could not reserve a LayerFS cancellation worker ({error})"
-                ))
-            })?;
-        delivery.lock().unwrap().cancels = Some(cancels);
-        Ok(Self(delivery))
+        control.reserve().map_err(|error| {
+            napi::Error::from_reason(format!(
+                "could not reserve a LayerFS cancellation worker ({error})"
+            ))
+        })?;
+        Ok(Self { delivery, control })
     }
 
     /// Keep the environment alive until its last outstanding call settles.
     #[napi]
     pub fn active(&self, env: Env, active: bool) -> napi::Result<()> {
-        if let Some(wake) = &mut self.0.lock().unwrap().wake {
+        if let Some(wake) = &mut self.delivery.lock().unwrap().wake {
             if active {
                 wake.refer(&env)?;
             } else {
@@ -185,7 +174,7 @@ impl Calls {
         let root = root.map(PathBuf::from);
         let args = Arc::new(args);
         let thread_args = Arc::clone(&args);
-        let delivery = Arc::clone(&self.0);
+        let delivery = Arc::clone(&self.delivery);
         let is_cancel = name == "workspace.cancel";
         let run = move || {
             let mut send = |event| {
@@ -205,11 +194,8 @@ impl Calls {
             delivery.lock().unwrap().send(&id, false, answer);
         };
         let error = if is_cancel {
-            let delivery = self.0.lock().unwrap();
-            match &delivery.cancels {
-                Some(cancels) if cancels.send(Box::new(run)).is_ok() => None,
-                _ => Some("the LayerFS cancellation worker is unavailable".to_owned()),
-            }
+            (!self.control.submit(run))
+                .then(|| "the LayerFS cancellation queue is closed".to_owned())
         } else {
             Builder::new()
                 .name("layerfs-call".into())
