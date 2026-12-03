@@ -10,7 +10,7 @@
 //   await layerfs.store.create("shop");
 //   await layerfs.project.init("shop/api", "/src/api", { on_progress: console.log });
 //   const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/api", folder: "/web", branch: "agent" } });
-import { native } from "./native.js";
+import { callNative, native } from "./native.js";
 import { encode, decode, isPlain } from "./values.js";
 import { LayerFSError } from "./errors.js";
 
@@ -66,11 +66,8 @@ function bind(client, spec) {
       on.stdout ??= (bytes) => process.stdout.write(bytes);
       on.stderr ??= (bytes) => process.stderr.write(bytes);
     }
-    // Events arrive on their own handle: count them, and settle only once
-    // every event the call queued has been passed on. A handler that
-    // throws does not stop the call: its error is reported as a warning.
-    let received = 0;
-    let settle = null;
+    // The native queue delivers events before the answer. A handler that
+    // throws does not stop delivery: its error is reported as a warning.
     const onEvent = Object.keys(on).length === 0 ? undefined : (text) => {
       try {
         const event = decode(text);
@@ -78,10 +75,13 @@ function bind(client, spec) {
         else if (event.stream === "stdout") on.stdout?.(event.bytes);
         else if (event.stream === "stderr") on.stderr?.(event.bytes);
       } catch (error) {
-        process.emitWarning(`${name}: an event handler threw: ${error?.stack ?? error}`, "LayerFSHandlerWarning");
-      } finally {
-        received += 1;
-        settle?.();
+        let description;
+        try {
+          description = String(error?.stack ?? error);
+        } catch {
+          description = "the thrown value could not be formatted";
+        }
+        process.emitWarning(`${name}: an event handler threw: ${description}`, "LayerFSHandlerWarning");
       }
     };
     const signal = options.signal;
@@ -94,25 +94,19 @@ function bind(client, spec) {
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
     }
-    let reply;
+    let answer;
     try {
-      reply = decode(await native.call(
+      answer = decode(await callNative(
         name,
         encode(args),
-        client.root ?? null,
-        client.scope ? encode(client.scope) : null,
+        client.root ?? undefined,
+        client.scope ? encode(client.scope) : undefined,
         onEvent,
         cancel,
       ));
     } finally {
       signal?.removeEventListener("abort", abort);
     }
-    if (received < reply.events) {
-      await new Promise((resolve) => {
-        settle = () => { if (received >= reply.events) resolve(); };
-      });
-    }
-    const answer = reply.answer;
     if (answer.refused) throw LayerFSError.from(answer.refused);
     return answer.value;
   };

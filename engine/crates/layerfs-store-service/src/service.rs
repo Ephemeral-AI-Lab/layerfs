@@ -47,8 +47,8 @@ pub enum NamedBindFailure {
     },
 }
 
-/// Private Workspaces one process's Store calls may hold at once: one per
-/// libuv worker thread of the SDK binding.
+/// Private Workspaces one open Store's calls may bind at once: the admission
+/// of the SDK binding, whose Node front end runs a thread per call.
 pub const CALLS: usize = 64;
 /// The Store's shared immutable-object cache, as a daemon's.
 const CACHE_BYTES: usize = 64 * 1024;

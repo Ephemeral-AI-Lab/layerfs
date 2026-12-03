@@ -429,8 +429,8 @@ fn run_kind(
             format!("every PostgreSQL session of Store {store} is in use; nothing was run"),
         )
     })?;
+    crate::admin::open::close::reaper()?;
     let mut lent = checkout(home, store, reservation, revision, dial, open)?;
-    crate::admin::open::close::reaper();
     layerfs_home::log::trace::step("store_open");
     let outcome = match lent.service.as_ref().and_then(|held| held.service.as_ref()) {
         Some(service) => call(service),

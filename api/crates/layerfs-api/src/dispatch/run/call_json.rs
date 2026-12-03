@@ -85,3 +85,15 @@ pub(crate) fn call_json_controlled(
     };
     json::print(&answer)
 }
+
+/// [`call_json`]'s answer for a call that never ran: refused with `code`
+/// and `message`, in the form `detail` asks. For a front end whose own
+/// machinery stopped the call before the library saw it (the Node binding,
+/// with no thread for it); nothing is logged, as no call was made.
+pub fn not_run(code: &str, message: &str, detail: bool) -> String {
+    let refusal = refused(code, message);
+    json::print(&SdkValue::map([(
+        "refused",
+        crate::dispatch::answer::refusal::value(&refusal, detail),
+    )]))
+}

@@ -76,7 +76,6 @@ mod held {
     }
 
     fn insert(id: Key, handles: Arc<PostgresHandles>) {
-        crate::admin::open::close::reaper();
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         held.insert(
             id,
@@ -110,6 +109,7 @@ mod held {
             }
             HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
+        crate::admin::open::close::reaper()?;
         let Some(handles) = open(record, postgresql)? else {
             return Ok(None);
         };

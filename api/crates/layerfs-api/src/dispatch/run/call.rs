@@ -18,7 +18,9 @@
 //! `detail` (the long form) and `with` (the sections to add). A migrated
 //! call's result is shaped by [`shape`](crate::dispatch::answer::shape) into the form asked;
 //! a refusal leaves with one of the thirteen public codes
-//! ([`refusal`](crate::dispatch::answer::refusal)).
+//! ([`refusal`](crate::dispatch::answer::refusal)). A panic in a call ends
+//! at the dispatcher: the call is refused `Unknown`, as what it changed is
+//! not known, and logged like any refusal (layerfs-project#210).
 use super::call_log;
 use crate::dispatch::answer::form::Asked;
 use crate::dispatch::answer::{refusal, shape};
@@ -27,6 +29,7 @@ use crate::dispatch::table::Call;
 use crate::dispatch::{table, table::Family, Context, Scope};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
@@ -212,7 +215,17 @@ fn call_from(
         ))
         && HOST_ROUTE.contains(&name);
     let outcome = layerfs_home::log::trace::stepped(name, || {
-        scoped(families, home_path, scope, name, args, delivery, &mut log)
+        // caught inside the step trace, so the trace and the log line
+        // complete as for any refusal; a panic's own message went to stderr
+        catch_unwind(AssertUnwindSafe(|| {
+            scoped(families, home_path, scope, name, args, delivery, &mut log)
+        }))
+        .unwrap_or_else(|_| {
+            Err(refused(
+                "Unknown",
+                format!("{name} panicked; whether it changed anything is not known"),
+            ))
+        })
     });
     // a call refused for a nameless machine names the chain of what is on
     // it, read on the refusal path alone (UI2-8); a build without the
