@@ -49,13 +49,17 @@ impl Read for Input<'_> {
 }
 pub(super) fn run(
     view: &dyn View,
+    stack: Option<layerfs_history::LayerStackId>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     let (mut after, mut checked, mut failed, mut incomplete) = (Vec::new(), 0u64, 0u64, false);
     loop {
         options.check()?;
-        let rows=view.query("SELECT commit_id,blob_length(lww) FROM \"commit\" WHERE blob_length(commit_id)=33 AND commit_id>?1 ORDER BY commit_id LIMIT 64",vec![Param::Bytes(after.clone())])?;
+        let (filter, mut parameters) =
+            super::super::verify::scope_parameters(stack, "layer_stack_id=?2");
+        parameters.insert(0, Param::Bytes(after.clone()));
+        let rows=view.query(&format!("SELECT commit_id,blob_length(lww) FROM \"commit\" WHERE blob_length(commit_id)=33 AND commit_id>?1{filter} ORDER BY commit_id LIMIT 64"),parameters)?;
         if rows.is_empty() {
             break;
         }

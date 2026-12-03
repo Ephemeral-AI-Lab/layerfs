@@ -44,6 +44,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 | [`store.compact`](#storecompact) | both | `{ freed_bytes }` | `admin` |
 | [`store.upgrade`](#storeupgrade) | both | `{ outcome }` | `admin` |
 | [`store.doctor`](#storedoctor) | both | the doctor report | `admin` |
+| [`store.verify`](#storeverify) | both | the data audit report | `admin` |
 
 A sqlite Store is opened with the Normal profile (WAL,
 `synchronous=NORMAL`), the only SQLite Store profile; its record carries the
@@ -856,6 +857,20 @@ Source: [`store.doctor`](../../../../api/crates/layerfs-api/src/families/store/s
 | `Unavailable` | a stopped machine; a machine whose record has no `vm_name` or whose VM is gone, with `blocked_by {machine, reason: outdated | missing}` and the machine's fix (LF10, LF14); a server that does not answer | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`postgresql/open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |
 | `Unsupported` | new work on a removed platform's machine | [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`guard/platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | `Unknown` | a step's answer was lost; an uncertain move or remove appends to `log/uncertain.jsonl`, and nothing is cleaned up on a guess | [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs) |
+
+### store.verify
+
+Audits one Store’s physical integrity, schema, history and every stored object, including objects retained outside all live heads.
+
+```js
+const report = await layerfs.store.verify("shop", {
+  on_progress: console.log,
+  signal: controller.signal,
+});
+```
+
+The result and cancellation rules are in [data verification](../../../versioned/2.0.0/calls.md#data-verification).
+Source: [`store.verify`](../../../../api/crates/layerfs-api/src/families/store/status/verify.rs).
 
 ## Related
 

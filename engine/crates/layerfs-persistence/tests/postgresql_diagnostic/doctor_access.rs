@@ -1,7 +1,7 @@
 //! Actual isolated PostgreSQL authority, privilege, transport and loss matrix.
 use crate::pg_doctor;
 use layerfs_persistence::{
-    diagnostic::{Options, Outcome},
+    diagnostic::{Options, Outcome, Update},
     PostgresHandles,
 };
 use pg_doctor::*;
@@ -196,7 +196,7 @@ fn namespace_phase_transport_loss_is_unknown_and_releases_its_snapshot() {
     )
     .unwrap();
     let mut out = Vec::new();
-    let result=reader.diagnose(Options{quick:false,deadline:Some(Instant::now()+Duration::from_secs(5)),cancelled:None},&mut|o|{if o.id=="store.history.summary"{let row=f.admin.query_one("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",&[&application]).unwrap();assert!(row.get::<_,bool>(0));}out.push(o)});
+    let result=reader.diagnose(Options{quick:false,deadline:Some(Instant::now()+Duration::from_secs(5)),cancelled:None},&mut|o|{if matches!(&o.update, Some(Update::Trees(1))){let row=f.admin.query_one("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",&[&application]).unwrap();assert!(row.get::<_,bool>(0));}out.push(o)});
     assert!(result.is_err());
     assert!(has(&out, "store.namespace", Outcome::Unknown), "{out:?}");
     no_corruption(&out);
@@ -272,7 +272,7 @@ fn permission_revocation_does_not_invalidate_admitted_snapshot_reads() {
             cancelled: None,
         },
         &mut |o| {
-            if o.id == "store.history.summary" && !revoked {
+            if matches!(&o.update, Some(Update::Trees(1))) && !revoked {
                 f.admin
                     .batch_execute(&format!(
                         "REVOKE SELECT ON {}.object_location FROM {role}",

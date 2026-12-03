@@ -108,7 +108,7 @@ that reports a breach.
 
 | Fact | Where it is |
 | --- | --- |
-| A project's or Store's data (missing or damaged objects) | `project verify` and `store verify`: planned, Ephemeral-AI-Lab/layerfs#897 |
+| A project's or Store's data (missing or damaged objects) | [`project verify` and `store verify`](../../../versioned/2.0.0/calls.md#data-verification) |
 | A bucket's write, read and delete | `backup test-write <bucket>`, which changes the bucket |
 | Leftover `lfs*` links, forwarding, the firewall table, Docker volume labels | `machine get --with live`: `network` and `volumes` ([`network.rs`](../../../../control/crates/layerfs-inspect/src/machine/network.rs), [`volumes.rs`](../../../../control/crates/layerfs-inspect/src/machine/volumes.rs)); the worker op `network.inspect` feeds it |
 | A SQLite Store's retained operator-audit rows | `store get --with live`: `gc_audit` |

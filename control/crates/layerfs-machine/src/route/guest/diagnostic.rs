@@ -6,7 +6,11 @@ use super::{
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 /// Allowlisted observational worker requests; ordinary host operations are excluded.
@@ -89,12 +93,35 @@ impl DiagnosticWorker {
         self.stream.deadline = response_deadline;
         self.diagnose(DiagnosticOperation::Store, args, events)
     }
+
+    /// Runs one full SQLite audit, with a one-byte cancellation request on
+    /// the already authenticated connection. The read half stays available
+    /// for the partial report.
+    pub fn verify_store(
+        mut self,
+        args: SdkValue,
+        cancelled: &AtomicBool,
+        events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
+    ) -> Outcome {
+        self.stream.deadline = None;
+        self.diagnose_inner(DiagnosticOperation::Store, args, Some(cancelled), events)
+    }
     /// Sends one allowlisted observational request with bounded event/result frames.
     /// A lost answer after attempting send remains Unknown, with no replay.
     pub fn diagnose(
+        self,
+        operation: DiagnosticOperation,
+        args: SdkValue,
+        events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
+    ) -> Outcome {
+        self.diagnose_inner(operation, args, None, events)
+    }
+
+    fn diagnose_inner(
         mut self,
         operation: DiagnosticOperation,
         args: SdkValue,
+        cancelled: Option<&AtomicBool>,
         events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
     ) -> Outcome {
         if let Some(refusal) = self.hello.mismatch(
@@ -120,6 +147,10 @@ impl DiagnosticWorker {
             }
             _ => frame_bytes(&SdkValue::map([("op", SdkValue::text(op)), ("args", args)]))?,
         };
+        let socket = cancelled
+            .map(|_| self.stream.socket.try_clone())
+            .transpose()
+            .map_err(io_refusal)?;
         if request.len() > maximum {
             return Err(refused(
                 "TooLarge",
@@ -132,6 +163,23 @@ impl DiagnosticWorker {
                 "diagnostic send failed after attempt; nothing resent",
             )
         })?;
+        if let Some((cancelled, socket)) = cancelled.zip(socket) {
+            return std::thread::scope(|scope| {
+                let (done, ended) = mpsc::channel();
+                scope.spawn(move || cancel_request(socket, cancelled, ended));
+                let result = self.read_answer(1024 * 1024, events);
+                drop(done);
+                result
+            });
+        }
+        self.read_answer(maximum, events)
+    }
+
+    fn read_answer(
+        &mut self,
+        maximum: usize,
+        events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
+    ) -> Outcome {
         loop {
             let frame = read_frame_within(&mut self.stream, maximum)
                 .map_err(|_| {
@@ -180,6 +228,29 @@ impl DiagnosticWorker {
             return Err(refusal_of(value));
         }
         Err(refused("Failed", "worker returned no ping result"))
+    }
+}
+
+fn cancel_request(mut socket: TcpStream, cancelled: &AtomicBool, ended: mpsc::Receiver<()>) {
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = socket.set_write_timeout(Some(Duration::from_millis(20)));
+            if socket.write_all(&[1]).is_err()
+                || matches!(
+                    ended.recv_timeout(Duration::from_millis(900)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                )
+            {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            return;
+        }
+        if !matches!(
+            ended.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return;
+        }
     }
 }
 

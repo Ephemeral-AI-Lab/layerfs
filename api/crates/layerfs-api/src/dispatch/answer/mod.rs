@@ -9,3 +9,4 @@ pub mod form;
 pub mod keys;
 pub mod refusal;
 pub mod shape;
+pub(crate) mod verify;

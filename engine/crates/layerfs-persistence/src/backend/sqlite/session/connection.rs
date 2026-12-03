@@ -202,9 +202,15 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 fn admit_open(
     path: &Path,
     ordinary_session: bool,
+    wait: bool,
 ) -> Result<(Option<Writer>, Option<FileIdentity>), BackendError> {
     let writer = if ordinary_session || !sidecar(path, "-shm").exists() {
-        Some(Writer::acquire(path)?)
+        let lane = if wait {
+            Writer::acquire(path)?
+        } else {
+            Writer::try_acquire(path)?.ok_or(BackendError::Busy)?
+        };
+        Some(lane)
     } else {
         None
     };
@@ -226,7 +232,23 @@ pub(crate) fn open_admitted_read_only(
     path: &Path,
     error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
 ) -> Result<(Connection, Option<Writer>, Option<FileIdentity>), BackendError> {
-    let (writer, before) = admit_open(path, false)?;
+    open_read_only(path, error, true)
+}
+
+/// Raw diagnostic open. A held lane is reported immediately.
+pub(crate) fn open_diagnostic_read_only(
+    path: &Path,
+    error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
+) -> Result<(Connection, Option<Writer>, Option<FileIdentity>), BackendError> {
+    open_read_only(path, error, false)
+}
+
+fn open_read_only(
+    path: &Path,
+    error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
+    wait: bool,
+) -> Result<(Connection, Option<Writer>, Option<FileIdentity>), BackendError> {
+    let (writer, before) = admit_open(path, false, wait)?;
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -248,6 +270,7 @@ pub(crate) fn open_admitted_read_only(
 enum OpenMode {
     Ordinary,
     Diagnostic,
+    Verify,
     Pinned(FileIdentity),
 }
 
@@ -287,7 +310,7 @@ impl Session {
             OpenMode::Pinned(identity),
         )
     }
-    pub(crate) fn connect_diagnostic(path: &Path) -> Result<Self, BackendError> {
+    pub(crate) fn connect_diagnostic(path: &Path, nowait: bool) -> Result<Self, BackendError> {
         Self::connect_mode(
             path,
             false,
@@ -295,7 +318,11 @@ impl Session {
             SqlitePersistenceProfile::Normal,
             crate::SqlitePackLayout::Monolithic,
             crate::SqliteAcquisitionSchema::Absent,
-            OpenMode::Diagnostic,
+            if nowait {
+                OpenMode::Verify
+            } else {
+                OpenMode::Diagnostic
+            },
         )
     }
     fn connect_mode(
@@ -313,8 +340,8 @@ impl Session {
         // First WAL access can occur while applying connection settings.
         // Admit the whole connection setup before attempting any SQLite work.
         // Ordinary sessions release the lane after setup and identity capture.
-        let diagnostic = matches!(mode, OpenMode::Diagnostic);
-        let (writer, before) = admit_open(path, !diagnostic)?;
+        let diagnostic = matches!(mode, OpenMode::Diagnostic | OpenMode::Verify);
+        let (writer, before) = admit_open(path, !diagnostic, !matches!(mode, OpenMode::Verify))?;
         if let OpenMode::Pinned(expected) = mode {
             if before != Some(expected) {
                 return Err(BackendError::Stale);

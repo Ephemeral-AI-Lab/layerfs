@@ -346,6 +346,7 @@ $ layerfs home clear-log --detail
 | `prune` | `project` | — | removes a project's home entry that has no record |
 | `hide_path` | `project`, `path` | — | hides one absolute path from the project's whole history; frees no bytes |
 | `doctor` | `project` | `on_progress` | checks one project: its record, its Store's own list and its manifest ([the doctors](#the-doctors)) |
+| `verify` | `project` | `on_progress`, Node `signal` | audits this project's history and live head closure ([data verification](#data-verification)) |
 
 A project's `state` is `ready`, `busy` (an Init or a delete of it runs:
 `op {name, phase, started_at}`, `name` being `init` or `delete`),
@@ -1644,6 +1645,7 @@ refusals, and
 | `upgrade` | `store` | `on_progress` | brings an older-format Store to the latest format, in place, in one transaction |
 | `repair_mount_holders` | `project`, `branch`, `action` | `op`, `legacy`, `force`, `operator`, `limit` (100), `cursor` | the operator's explicit repair of the admissions that hold one Branch: list, preview, settle, release, settle_legacy or audit; answers `status` and `operation` per row |
 | `doctor` | `store` | `machine`, `full`, `on_progress` | checks a Store and its projects; `--machine` one more reach of a PostgreSQL Store ([the doctors](#the-doctors)) |
+| `verify` | `store` | `on_progress`, Node `signal` | audits this Store's physical integrity, history and every stored object ([data verification](#data-verification)) |
 | `tree` | `store` | `full` | lists a Store's projects from records ([the doctors](#the-doctors)) |
 
 `store.doctor` is one of [the doctors](#the-doctors). `store.status` and `store.stats` are gone into
@@ -2049,6 +2051,43 @@ the Store.
   allowing reconciliation and cleanup of an attempted PUT.
 
 See [backups](machines-and-stores.md#backups).
+
+## Data verification
+
+Run `layerfs store verify <store> [--progress]` to audit a Store, or
+`layerfs project verify <store>/<project> [--progress]` to audit one project.
+The same calls are `store.verify` and `project.verify` in Node and
+`store_verify` and `project_verify` in MCP's `admin` profile. A Python
+program can call the CLI and decode its JSON report with
+`json.loads(subprocess.check_output(["layerfs", "store", "verify", "shop", "--json"]))`.
+
+- The Store audit checks physical integrity, schema and history, and all
+  stored objects, including retained objects outside live heads. SQLite
+  runs `integrity_check` and `foreign_key_check`. PostgreSQL uses the installed
+  `amcheck` extension for supported heap and B-tree checks. Missing
+  `amcheck` leaves the physical layer `not_checked`.
+- The project audit checks the selected project's history and the content
+  closure of main and each live Branch. The project report marks the
+  physical layer `not_checked` with `reason: project_scope`.
+- The audit reads one snapshot without a Store lease or repair. A SQLite
+  Store is audited on its own kernel, through its worker when remote.
+
+Both calls report `store`, `engine`, `status`, `scanned` (objects, trees
+and heads), `layers`, `problems` and `problems_count`. The project call
+also names the qualified `project`. A confirmed inconsistency gives status
+`error`. An incomplete check gives `not_checked`. The first 64 problems
+carry their layer, check code, message and object identity when known.
+`reached_by` lists up to eight live heads as `{project, branch}`, and
+`reached_by_count` gives the number found. An empty list with
+`live: false` means no live head reaches the object. A null answer means
+attribution was unavailable or interrupted.
+
+Progress events carry `{phase, done, total}`. The first Ctrl-C or SIGTERM
+returns the findings so far, marking unfinished layers `not_checked`
+with `reason: cancelled`. A second signal exits immediately. In Node pass
+an `AbortSignal` as `signal` to request the same clean stop. A completed
+CLI report, including a partial report, exits 0. Check the report's
+`status` when scripting.
 
 ## The doctors
 

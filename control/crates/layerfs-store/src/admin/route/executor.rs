@@ -201,6 +201,23 @@ impl Worker {
             .diagnose(operation, request, events)
     }
 
+    /// Runs the full read-only Store audit without a total deadline. Once the
+    /// worker is authenticated, a caller cancellation is forwarded in band.
+    pub fn verify(
+        &mut self,
+        request: SdkValue,
+        cancelled: &std::sync::atomic::AtomicBool,
+        events: &mut EventSink<'_>,
+    ) -> Outcome {
+        self.ready()?;
+        let endpoint = self.endpoint.as_ref().expect("ready supplies an endpoint");
+        layerfs_machine::route::diagnostic_connect(
+            endpoint,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )?
+        .verify_store(request, cancelled, events)
+    }
+
     /// [`Worker::call`] whose `events` may refuse one: the connection then
     /// closes, the worker stops at its next event, and the call's outcome
     /// is that refusal (`project.export`'s local writer failed).

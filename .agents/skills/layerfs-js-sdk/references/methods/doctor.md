@@ -28,7 +28,8 @@ A doctor asks, per node, whether it can be reached and is usable: one probe
 per node in bounded time, never a data scan. It changes nothing. Without
 `full` it checks the node and its direct children; with `full`, every level
 below. A tree lists the same nodes without probing them. Data audits
-(`store.verify`, `project.verify`) are planned (Ephemeral-AI-Lab/layerfs#897);
+are `store.verify(store, { on_progress, signal })` and
+`project.verify(project, { on_progress, signal })`.
 `project.doctor` and `backup.doctor` take no `full`.
 
 ## Nodes

@@ -111,23 +111,35 @@ impl Transaction<'_> {
         self.admit()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
-        let statement = self.checked(state.statement(sql))?;
-        let result = state.client.query(&statement, &[&oid]);
+        self.checked(state.client.batch_execute("SAVEPOINT verify_relation"))?;
+        let result = state
+            .client
+            .prepare(sql)
+            .and_then(|statement| state.client.query(&statement, &[&oid]));
         state.work.statements += 1;
         state.work.round_trips += 1;
         state.work.bound_bytes += 8;
         state.work.statement_ns += start.elapsed().as_nanos() as u64;
-        if result
-            .as_ref()
-            .err()
-            .and_then(|e| e.code())
-            .is_some_and(|code| matches!(code.code(), "XX001" | "XX002"))
-        {
-            *corrupt = true;
-            return Err(BackendError::Integrity);
+        if let Err(error) = result {
+            if let Some(code) = error.code() {
+                *corrupt = matches!(code.code(), "XX001" | "XX002");
+                self.checked(state.client.batch_execute(
+                    "ROLLBACK TO SAVEPOINT verify_relation; RELEASE SAVEPOINT verify_relation",
+                ))?;
+                return Err(if *corrupt {
+                    BackendError::Integrity
+                } else {
+                    error.backend()
+                });
+            }
+            return self.checked(Err(error));
         }
-        self.checked(result)
-            .and_then(|rows| rows.iter().map(rows::record).collect())
+        self.checked(
+            state
+                .client
+                .batch_execute("RELEASE SAVEPOINT verify_relation"),
+        )?;
+        self.checked(result)?.iter().map(rows::record).collect()
     }
     fn checked<T>(&self, result: Result<T, super::driver::Error>) -> Result<T, BackendError> {
         result.map_err(|e| {

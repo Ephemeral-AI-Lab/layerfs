@@ -156,6 +156,11 @@ export interface ProjectDoctorOptions extends CallOptions {
   on_progress?: ProgressHandler;
 }
 
+/** Options of `project.verify`; an unknown option is refused. */
+export interface ProjectVerifyOptions extends CallOptions {
+  on_progress?: ProgressHandler;
+}
+
 /** Options of `project.export`; an unknown option is refused. */
 export interface ProjectExportOptions extends CallOptions {
   branch?: string;
@@ -601,6 +606,11 @@ export interface StoreDoctorOptions extends CallOptions {
   on_progress?: ProgressHandler;
 }
 
+/** Options of `store.verify`; an unknown option is refused. */
+export interface StoreVerifyOptions extends CallOptions {
+  on_progress?: ProgressHandler;
+}
+
 /** Options of `backup.connect`; an unknown option is refused. */
 export interface BackupConnectOptions extends CallOptions {
   access_key: string;
@@ -649,6 +659,8 @@ export interface ProjectFamily {
   stats(project: string, options?: ProjectStatsOptions): Promise<Result>;
   /** check one project: its record, its Store's list and its manifest */
   doctor(project: string, options?: ProjectDoctorOptions): Promise<Result>;
+  /** audit the project's history and the objects its live heads reach */
+  verify(project: string, options?: ProjectVerifyOptions): Promise<Result>;
   /** export a Branch's committed tree to a folder on this computer */
   export(project: string, destination: string, options?: ProjectExportOptions): Promise<Result>;
   /** retire one project in its Store and remove its home entry */
@@ -820,6 +832,8 @@ export interface StoreFamily {
   tree(store: string, options?: StoreTreeOptions): Promise<Result>;
   /** check a Store, then each of its projects; with --full, every level below */
   doctor(store: string, options?: StoreDoctorOptions): Promise<Result>;
+  /** audit the Store's physical integrity, history and every stored object */
+  verify(store: string, options?: StoreVerifyOptions): Promise<Result>;
 }
 
 export interface BackupFamily {

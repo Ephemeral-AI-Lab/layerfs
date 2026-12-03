@@ -169,8 +169,8 @@ worst counted: an unchecked Workspace makes its Sandbox's rollup
 
 Worker, daemon and `store_reach` nodes are reached through their parent's
 `--full` (and `store doctor --machine` for one reach). The bucket write test
-is `backup test-write <bucket>`; data audits are `store verify` and
-`project verify` (planned, Ephemeral-AI-Lab/layerfs#897).
+is `backup test-write <bucket>`. Data audits use [`store verify` and
+`project verify`](../../../versioned/2.0.0/calls.md#data-verification).
 
 ## Source layout
 

@@ -860,6 +860,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "project.get",
         "project.stats",
         "project.doctor",
+        "project.verify",
         "project.export",
         "project.delete",
         "project.hide_path",
@@ -900,6 +901,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "store.repair_mount_holders",
         "store.tree",
         "store.doctor",
+        "store.verify",
     ];
     let after = [
         "backup.connect",
@@ -1041,7 +1043,7 @@ fn a_guest_build_refuses_a_machine_call_naming_it() {
 /// Workspace's doctor after the other Workspace calls, and `backup
 /// test-write` after the doctor whose `--full` it replaces.
 #[test]
-fn the_tree_and_doctor_calls_are_in_help_order() {
+fn the_tree_doctor_and_verify_calls_are_in_help_order() {
     let order = |family: &str| -> Vec<&'static str> {
         (families().iter())
             .find(|f| f.name == family)
@@ -1051,11 +1053,16 @@ fn the_tree_and_doctor_calls_are_in_help_order() {
             .map(|call| call.call)
             .collect()
     };
-    for family in ["machine", "sandbox", "store"] {
+    for family in ["machine", "sandbox"] {
         let calls = order(family);
         let tail = &calls[calls.len() - 2..];
         assert_eq!(tail, ["tree", "doctor"], "{family}: {calls:?}");
     }
+    let store = order("store");
+    assert_eq!(&store[store.len() - 3..], ["tree", "doctor", "verify"]);
+    let project = order("project");
+    let doctor = project.iter().position(|call| *call == "doctor").unwrap();
+    assert_eq!(project[doctor + 1], "verify");
     assert_eq!(order("workspace").last(), Some(&"doctor"));
     let backup = order("backup");
     assert_eq!(&backup[backup.len() - 2..], ["doctor", "test_write"]);

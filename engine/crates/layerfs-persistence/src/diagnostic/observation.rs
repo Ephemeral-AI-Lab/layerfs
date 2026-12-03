@@ -48,6 +48,88 @@ pub struct Observation {
     pub outcome: Outcome,
     /// Checked entity identity, counts, or coverage explanation; never credentials.
     pub message: String,
+    /// Object involved in a content finding, when the check can identify it.
+    pub object: Option<layerfs_content::ObjectId>,
+    /// Original head label for a project finding, when one is known.
+    pub label: Option<String>,
+    /// Verify stage, counters or reach update carried by this observation.
+    pub update: Option<Update>,
+}
+
+/// A phase of a full data audit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Backend-provided consistency checks.
+    Physical,
+    /// LayerFS schema, identity, history and lineage checks.
+    Structural,
+    /// Pack, canonical object and namespace checks.
+    Content,
+}
+
+/// Live heads reaching an audited object.
+#[derive(Clone, Debug)]
+pub struct Reach {
+    /// The first eight project and Branch names in lexical order.
+    pub heads: Vec<(String, String)>,
+    /// The number of live heads that reach this object.
+    pub count: u64,
+}
+
+/// Progress and reach facts from the same view as the observations.
+#[derive(Clone, Debug)]
+pub enum Update {
+    /// Begin a phase, ahead of its first potentially blocking read.
+    Start(Phase),
+    /// The phase reached the end of its checks.
+    End(Phase),
+    /// Absolute audited object and namespace counts so far.
+    Scanned {
+        /// Canonical objects attempted.
+        objects: u64,
+        /// Distinct namespace checks attempted.
+        trees: u64,
+    },
+    /// Absolute object count from the Store inventory.
+    Objects(u64),
+    /// Absolute namespace count from historical root qualification.
+    Trees(u64),
+    /// Absolute live head count from the Store inventory.
+    Heads(u64),
+    /// Exact live head attribution for the identified object.
+    Reach(Reach),
+}
+
+impl Observation {
+    /// Constructs an observation that names a check and its outcome.
+    pub fn new(id: &'static str, outcome: Outcome, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            outcome,
+            message: message.into(),
+            object: None,
+            label: None,
+            update: None,
+        }
+    }
+
+    pub(crate) fn for_object(mut self, id: &[u8], label: Option<&str>) -> Self {
+        self.object = layerfs_content::ObjectId::from_bytes(id).ok();
+        self.label = label.map(str::to_owned);
+        self
+    }
+
+    pub(crate) fn update(
+        observer: &mut dyn FnMut(Self),
+        update: Update,
+        object: Option<layerfs_content::ObjectId>,
+    ) {
+        observer(Self {
+            update: Some(update),
+            object,
+            ..Self::new("store.audit.update", Outcome::Pass, "")
+        });
+    }
 }
 
 pub(crate) fn emit(
@@ -56,11 +138,7 @@ pub(crate) fn emit(
     outcome: Outcome,
     message: impl Into<String>,
 ) {
-    observer(Observation {
-        id,
-        outcome,
-        message: message.into(),
-    });
+    observer(Observation::new(id, outcome, message));
 }
 
 /// Bounded host resolution supplied by the network-owning control layer.

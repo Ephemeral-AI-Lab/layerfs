@@ -36,6 +36,7 @@ The `project` calls: import a folder on this computer into a Store as `<store>/<
 | [`project.delete`](#projectdelete) | `{ ok }`, or `{ home_entry_kept }` | `admin` |
 | [`project.hide_path`](#projecthide_path) | `{ ok }`, or `{ unchanged }` | `admin` |
 | [`project.doctor`](#projectdoctor) | the doctor report | `admin` |
+| [`project.verify`](#projectverify) | the data audit report | `admin` |
 
 A `project` argument is `<store>/<project>`: both parts 1 to 63 characters
 of `a-z 0-9 _ . -`, starting and ending with a letter or digit, not a
@@ -399,6 +400,20 @@ when the Store's worker is not recorded or not reached, with `fix: layerfs
 machine start <machine>`; nothing starts a machine
 ([`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs)). The
 catalog is in [errors and events](../calls/errors-and-events.md).
+
+### project.verify
+
+Audits the project’s history and the content of main and each live Branch. The physical layer reports `not_checked` with `reason: project_scope`.
+
+```js
+const report = await layerfs.project.verify("shop/web", {
+  on_progress: console.log,
+  signal: controller.signal,
+});
+```
+
+The result and cancellation rules are in [data verification](../../../versioned/2.0.0/calls.md#data-verification).
+Source: [`project.verify`](../../../../api/crates/layerfs-api/src/families/project/verify.rs).
 
 ## Related
 

@@ -68,6 +68,55 @@ pub fn doctor(answer: &SdkValue) -> ExitCode {
     print(&doctor_text(answer))
 }
 
+/// Formats the verification report as lines for a terminal.
+pub fn verify_text(answer: &SdkValue) -> String {
+    use std::fmt::Write as _;
+    let target = answer
+        .get_text("project")
+        .or_else(|| answer.get_text("store"))
+        .unwrap_or("");
+    let mut text = format!(
+        "{target}  {}  {}\n",
+        answer.get_text("engine").unwrap_or(""),
+        answer.get_text("status").unwrap_or("")
+    );
+    if let Some(SdkValue::List(layers)) = answer.get("layers") {
+        for layer in layers {
+            let _ = write!(
+                text,
+                "  {}  {}",
+                layer.get_text("layer").unwrap_or(""),
+                layer.get_text("status").unwrap_or("")
+            );
+            if let Some(reason) = layer.get_text("reason") {
+                let _ = write!(text, " ({reason})");
+            }
+            text.push('\n');
+        }
+    }
+    if let Some(SdkValue::List(problems)) = answer.get("problems") {
+        for problem in problems {
+            let _ = writeln!(
+                text,
+                "  {}  {}",
+                problem.get_text("check").unwrap_or(""),
+                problem.get_text("message").unwrap_or("")
+            );
+        }
+    }
+    if let Some(scanned) = answer.get("scanned") {
+        let _ = writeln!(
+            text,
+            "Scanned {} objects, {} trees, {} heads. {} problems.",
+            scanned.get_int("objects").unwrap_or(0),
+            scanned.get_int("trees").unwrap_or(0),
+            scanned.get_int("heads").unwrap_or(0),
+            answer.get_int("problems_count").unwrap_or(0)
+        );
+    }
+    text
+}
+
 /// Formats a doctor's long answer in the readable form (`--text`): one
 /// line per node that is not `ok`, worst first, with its id, status, check,
 /// message and fix; then the count of nodes per status.

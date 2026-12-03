@@ -13,43 +13,46 @@ use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
-/// Diagnoses the authoritative same-kernel SQLite file without modifying it.
-pub fn sqlite(
+/// Verifies the authoritative same-kernel SQLite file without modifying it.
+pub fn verify(
     path: &Path,
     identity: &Identity,
+    project: Option<&str>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
-) -> Result<(), SdkRefusal> {
+) -> Result<bool, SdkRefusal> {
     layerfs_store_service::store::kernel_guard::check(path)
         .map_err(|reason| refused("Unsupported", reason.0))?;
-    let handles = layerfs_persistence::SqliteHandles::open_diagnostic(
+    let handles = layerfs_persistence::SqliteHandles::open_verification(
         path,
         &identity.binding,
         identity.cursor_key,
     )
     .map_err(|error| {
-        // Schema/authority validation may encounter raw corruption before the
-        // ordinary audit begins. Probe the original SQLite file independently;
-        // only exact engine evidence can produce a structural failure.
-        let _ = layerfs_persistence::diagnostic::sqlite_structure(path, options, observer);
-        refused(
-            "Unavailable",
-            format!(
-                "diagnostic read-only Store open failed: {}",
-                crate::words::persistence(&error)
-            ),
-        )
+        if matches!(error, layerfs_storage::port::PersistenceError::Malformed)
+            && !options
+                .cancelled
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            observer(Observation::new(
+                "store.schema.admission",
+                Outcome::Fail,
+                "SQLite Store schema or saved authority failed validation",
+            ));
+        }
+        if project.is_none()
+            && !matches!(error, layerfs_storage::port::PersistenceError::Busy)
+            && !options
+                .cancelled
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            let _ = layerfs_persistence::diagnostic::sqlite_structure(path, options, observer);
+        }
+        open_refusal(error)
     })?;
-    handles.diagnose(options, observer).map_err(|error| {
-        let _ = layerfs_persistence::diagnostic::sqlite_structure(path, options, observer);
-        refused(
-            "Unavailable",
-            format!(
-                "Store audit did not complete: {}",
-                crate::words::persistence(&error)
-            ),
-        )
-    })
+    handles
+        .verify(project, options, observer)
+        .map_err(open_refusal)
 }
 
 /// The shallow cut of a sqlite Store (call surface 2.0, C14): its file at
@@ -94,46 +97,6 @@ fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
         _ => "Unavailable",
     };
     refused(code, crate::words::persistence(&error))
-}
-
-/// Audits one project's data (`project doctor --full`) in the same-kernel
-/// SQLite file at `path`, opened read-only as Store `identity`: problems
-/// stream to `observer`, `(done, total)` trees to `progress`.
-pub fn sqlite_project(
-    path: &Path,
-    identity: &Identity,
-    stack: LayerStackId,
-    options: Options,
-    observer: &mut dyn FnMut(Observation),
-    progress: &mut dyn FnMut(u64, u64),
-) -> Result<ProjectCoverage, SdkRefusal> {
-    layerfs_store_service::store::kernel_guard::check(path)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
-    let handles = layerfs_persistence::SqliteHandles::open_diagnostic(
-        path,
-        &identity.binding,
-        identity.cursor_key,
-    )
-    .map_err(|error| {
-        refused(
-            "Unavailable",
-            format!(
-                "read-only Store open failed: {}",
-                crate::words::persistence(&error)
-            ),
-        )
-    })?;
-    handles
-        .diagnose_project(stack, options, observer, progress)
-        .map_err(|error| {
-            refused(
-                "Unavailable",
-                format!(
-                    "the project's data was not read to the end: {}",
-                    crate::words::persistence(&error)
-                ),
-            )
-        })
 }
 
 /// A bounded diagnostic result suitable for forwarding from a worker.

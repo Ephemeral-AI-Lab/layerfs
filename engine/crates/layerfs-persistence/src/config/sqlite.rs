@@ -145,7 +145,25 @@ impl SqliteHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        let session = Arc::new(Session::connect_diagnostic(path)?);
+        Self::diagnostic(path, binding, cursor_key, false)
+    }
+
+    /// Opens for verification with a single nonblocking lane attempt.
+    pub fn open_verification(
+        path: &std::path::Path,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+    ) -> Result<Self, PersistenceError> {
+        Self::diagnostic(path, binding, cursor_key, true)
+    }
+
+    fn diagnostic(
+        path: &std::path::Path,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        nowait: bool,
+    ) -> Result<Self, PersistenceError> {
+        let session = Arc::new(Session::connect_diagnostic(path, nowait)?);
         Ok(Self::validated(
             session,
             path.parent().map(std::path::Path::to_path_buf),
@@ -159,7 +177,7 @@ impl SqliteHandles {
         path: &std::path::Path,
         binding: &[u8],
     ) -> Result<bool, PersistenceError> {
-        let session = Session::connect_diagnostic(path)?;
+        let session = Session::connect_diagnostic(path, false)?;
         let catalog_id = CatalogId::derive(binding).map_err(|_| PersistenceError::Malformed)?;
         Ok(session.identity_matches(catalog_id, binding)?)
     }

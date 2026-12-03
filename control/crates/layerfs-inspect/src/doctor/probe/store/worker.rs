@@ -1,16 +1,6 @@
-//! The worker op `store.diagnose` (layerfs-project#227 §7.1: one worker
-//! client per op, both sides here): the shallow cut of a sqlite Store that
-//! lives on a worker machine, `cut: schema`, made where its file is. It
-//! reaches the file and stops after its id and format, reading no data:
-//! `{ found, format, unsupported, busy, identity_error, outdated,
-//! schema_error, heads, heads_error, mount_holders, gc_audit }`
-//! ([`shallow`]); `gc_audit` is not the doctor's: `store get --with live`
-//! reads it through this cut on a worker machine. With
-//! `project`, it answers only that project's manifest as the Sandboxes on
-//! that machine read it, `{ manifest }` ([`manifest`],
-//! Ephemeral-AI-Lab/layerfs#749). Any other cut is refused: the data audits
-//! left the doctors (`project doctor --full` with its `project` cut is
-//! removed with no alias; S2 adds `verify`).
+//! The authenticated worker operation for a SQLite Store on its own kernel.
+//! The schema cut serves the doctor and bounded live status reads. The full
+//! verify cut delegates to the Store's audit.
 use crate::doctor::probe::Probe;
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -20,7 +10,7 @@ use layerfs_store::admin::record::identity::{self, Identity};
 use std::path::Path;
 use std::time::Duration;
 
-/// The one cut the op takes.
+/// The bounded schema cut used by the doctor and live status.
 pub const CUT: &str = "schema";
 
 /// Asks machine `machine`'s worker for the shallow cut of Store `store`,
@@ -57,26 +47,28 @@ pub fn ask(
 }
 
 /// The worker's `store.diagnose` of Store `store` under its fixed root
-/// (`cut: schema`; caller paths and leases are not used). Same signature
-/// as the op it replaces, so the worker's table switches by its re-export.
+/// (`schema` or `verify`). Caller paths and Store leases are absent.
 pub fn in_worker(
     root: &Path,
     args: SdkValue,
     events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
 ) -> Outcome {
-    let _ = events;
     let name = args
         .get_text("store")
         .ok_or_else(|| refused("InvalidInput", "store required"))?;
     layerfs_home::names::StoreName::parse(name)?;
-    if args.get_text("cut") != Some(CUT) {
+    use layerfs_store::admin::verify;
+    let cut = args.get_text("cut");
+    if !matches!(cut, Some(CUT | verify::CUT)) {
         return Err(refused(
             "InvalidInput",
-            "store.diagnose takes cut: schema (the shallow cut); the data audits left the doctors",
+            "store.diagnose takes cut: schema or verify",
         ));
     }
-    if let Some(project) = args.get_text("project") {
-        return Ok(SdkValue::map([("manifest", manifest(root, name, project))]));
+    if cut == Some(CUT) {
+        if let Some(project) = args.get_text("project") {
+            return Ok(SdkValue::map([("manifest", manifest(root, name, project))]));
+        }
     }
     let bytes = |key: &str| match args.get(key) {
         Some(SdkValue::Bytes(bytes)) => Ok(bytes.clone()),
@@ -89,6 +81,9 @@ pub fn in_worker(
             .try_into()
             .map_err(|_| refused("InvalidInput", "cursor width"))?,
     };
+    if cut == Some(verify::CUT) {
+        return verify::in_worker(root, &args, &identity, events);
+    }
     let heads = args.get("heads") == Some(&SdkValue::Bool(true));
     Ok(shallow(&paths::store_file(root, name), &identity, heads))
 }

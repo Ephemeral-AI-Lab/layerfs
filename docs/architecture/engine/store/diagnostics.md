@@ -25,7 +25,7 @@ Read-only audits of a [Store](README.md): one pinned snapshot, streamed observat
 
 | Part | Meaning | Source |
 | --- | --- | --- |
-| `Observation { id, outcome, message }` | One stage, such as `store.snapshot`, `store.identity`, `store.schema`, `store.database.structure`, `store.history.lineage` or `store.ordinal_blocks`; messages never carry credentials | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
+| `Observation { id, outcome, message, object, label, update }` | One stage, such as `store.snapshot`, `store.identity`, `store.schema`, `store.database.structure`, `store.history.lineage` or `store.ordinal_blocks`; messages never carry credentials | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
 | `Outcome` | `Pass`, `Fail` (a concrete inconsistency), `Skipped` (excluded on purpose), `Unknown` (coverage not established); unsupported coverage is never a pass | same |
 | `Options.quick` | Skip exhaustive pack, canonical object and namespace or content reads | same |
 | `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict | same |
@@ -39,16 +39,15 @@ schema and bounded admission views. Data scans use the engine audit.
 ## SQLite audit
 
 ```text
- diagnose: one read transaction (run(false)) on the original file
-   pin view: history_meta incarnation     --> store.snapshot (WAL included)
-   shipped schema objects vs actual       --> store.schema
-   catalog id, binding, incarnation       --> store.identity
-     == admitted authority?  else Fail; dependent checks blocked
-   declared storage classes per table     --> store.database.types
-   integrity_check(100) | quick_check(100) --> store.database.structure
-   foreign_key_check (streamed)           --> store.database.foreign_keys
-   scan::run: inventory and decoders      --> store.history.*, store.objects.*
- watcher thread: deadline or cancel -> interrupt the connection; joined
+ audit: one read transaction on the original file, including WAL
+   Store scope, physical:
+     integrity_check(100) | quick_check(100) --> store.database.structure
+     foreign_key_check (streamed)            --> store.database.foreign_keys
+   catalog id, binding and incarnation      --> store.identity
+   shipped schema and storage classes       --> store.schema, store.database.types
+   history and lineage                      --> store.history.*
+   content and head attribution              --> store.objects.*
+ watcher: deadline or cancel -> interrupt the connection; joined
 ```
 
 | Rule | Source |
@@ -66,10 +65,11 @@ intent; a failed read is `Unknown`, never a release.
 
 ## Structural fallback
 
-When read-only admission or the logical audit fails, `sqlite_structure`
+If the Store cannot open for verification, `sqlite_structure`
 opens the file `READ_ONLY` under the Store open rule (with no `-shm` beside
-it, it waits for the Store's lane and holds it through its first read, then
-releases it; see [SQLite: Session](sqlite.md#session)), with `query_only`,
+it, one nonblocking lane admission protects its first read; a held lane
+leaves coverage incomplete. See [SQLite: Session](sqlite.md#session)),
+with `query_only`,
 `busy_timeout=0`, and runs
 `integrity_check(100)` or `quick_check(100)` in one transaction. It is a
 separate observation, not the logical audit's snapshot, and it clears
@@ -88,11 +88,11 @@ authority, objects or history
    no overall deadline? one 10 s admission budget for both sessions
  open_diagnostic_admitted                          pinned session
    REPEATABLE READ READ ONLY; snapshot fingerprint   store.snapshot
+   full Store audit, one savepoint per relation:
+     verify_heapam / bt_index_check                  store.database.relations
    schema, catalog id, binding, incarnation again    store.schema/.identity
-   live required objects vs 210 signatures           store.schema.objects
-   inventory and decoders                            store.history.*, ...
- full mode only, after the snapshot ends:
-   per relation: verify_heapam / bt_index_check      store.database.relations
+   live required objects vs normalized signatures    store.schema.objects
+   inventory, decoders and live head attribution     store.history.*, ...
 ```
 
 | Rule | Source |
@@ -103,7 +103,7 @@ authority, objects or history
 | Heap tables, materialized views and sequences get `verify_heapam(check_toast, skip=none)`; ready, valid B-tree indexes get `bt_index_check(heapallindexed)`. Other relations are `Unknown` without a call. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 | Missing amcheck, a missing signature or denied execution is `Unknown`; SQLSTATE `XX001`/`XX002` or returned heap rows are a `Fail` for that relation. amcheck is never installed, `bt_index_parent_check` never called, offline checksums never claimed. Heap output is capped at 100 rows. | same |
 | Randomized multi-host admission is refused rather than changing the saved selection's meaning. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs) |
-| Cancellation is carried by a scoped, joined watcher; server cancel and `ROLLBACK` get up to one more second, and an unacknowledged release is reported. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+| Cancellation is carried by a scoped, joined watcher; server cancel and `ROLLBACK` get up to 750 ms, and an unacknowledged release is reported. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 
 Reads already admitted in the pinned transaction can stay valid after access
 is revoked; a later denied read leaves coverage incomplete. Losing the backend
@@ -142,7 +142,14 @@ same admission), writing nothing to the Store
 | Heads, the visited set and the queue live in the scratch temporary database outside the Store, removed when its connection closes; resident state is one batch of 64 identities and the Reader's caches. | [`scratch.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/scratch.rs) |
 | An object two trees of the project share is read once; each project's audit has its own visited set. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs) |
 | An object whose own check failed still has its children visited; a context failure a missing child explains is left to that child's `missing` finding. | same |
-| Every observation has id `project.data`; storage outcomes are classified as in the scan (`Unknown` for an unavailable read, never a corruption verdict). | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
+| Scoped history and lineage run first. Content observations use `project.data` and carry the object ID and original head label. An unavailable read leaves coverage incomplete. | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
+
+The audit attributes detailed content findings in the same pinned view
+([verify.rs](../../../../engine/crates/layerfs-persistence/src/diagnostic/verify.rs)).
+It inventories live heads and, when a finding names an object, builds one
+disk-backed graph from their roots. An indexed reverse traversal identifies
+the heads reaching each reported object. The scratch connection closes
+before the result is returned.
 
 ## Inventory and coverage
 

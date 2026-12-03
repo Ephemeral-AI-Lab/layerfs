@@ -181,7 +181,21 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
     let op = served.insert(op).as_str();
     #[cfg(feature = "worker-fault")]
     server.faults.before(op, &mut |event| wire.event(event));
-    let outcome = ops::run(op, args, server, &mut |event| wire.event(event));
+    let outcome = if op == "store.diagnose"
+        && args.get_text("cut") == Some(layerfs_store::admin::verify::CUT)
+    {
+        match wire.stream.try_clone() {
+            Ok(socket) => verify_until_cancelled(socket, || {
+                ops::run(op, args, server, &mut |event| wire.event(event))
+            }),
+            Err(_) => Err(refused(
+                "Unavailable",
+                "could not observe cancellation on the verify connection",
+            )),
+        }
+    } else {
+        ops::run(op, args, server, &mut |event| wire.event(event))
+    };
     let mut frame = match outcome {
         Ok(value) => SdkValue::map([("value", value)]),
         Err(refusal) => refusal_frame(refusal),
@@ -192,6 +206,51 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
         frame = layerfs_home::disk::with_field(frame, "steps", steps);
     }
     wire.answer(&frame, waits.close);
+}
+
+/// Monitors the request's read half while the operation sends progress.
+fn verify_until_cancelled(
+    mut socket: TcpStream,
+    run: impl FnOnce() -> layerfs_home::reply::outcome::Outcome,
+) -> layerfs_home::reply::outcome::Outcome {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let finished = AtomicBool::new(false);
+    socket
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .map_err(|_| refused("Unavailable", "could not set verify cancellation wait"))?;
+    std::thread::scope(|scope| {
+        struct Finish<'a>(&'a AtomicBool);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let watched = cancelled.clone();
+        let finished_ref = &finished;
+        scope.spawn(move || {
+            while !finished_ref.load(Ordering::Relaxed) {
+                match socket.read(&mut [0u8; 1]) {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    _ => {
+                        watched.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        });
+        let _finished = Finish(&finished);
+        layerfs_home::cancel::with_flag(cancelled, run)
+    })
 }
 
 /// A request's `op` and its `args` (moved out, not copied: they may hold a

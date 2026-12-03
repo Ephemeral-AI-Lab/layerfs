@@ -28,5 +28,6 @@ pub(crate) fn calls() -> Calls {
         maintenance::repair_mount_holders::CALL,
         status::tree::CALL,
         status::doctor::CALL,
+        status::verify::CALL,
     ]
 }

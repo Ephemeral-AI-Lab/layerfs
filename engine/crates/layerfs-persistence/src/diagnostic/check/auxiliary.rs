@@ -84,11 +84,13 @@ pub(super) fn run(
                 } else {
                     incomplete = true;
                 }
-                emit(
-                    observer,
-                    "store.advisory.file_digests",
-                    outcome,
-                    format!("file digest root {}: {error}", hex(&root)),
+                observer(
+                    Observation::new(
+                        "store.advisory.file_digests",
+                        outcome,
+                        format!("file digest root {}: {error}", hex(&root)),
+                    )
+                    .for_object(&root, None),
                 );
             }
         }

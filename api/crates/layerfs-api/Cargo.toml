@@ -49,10 +49,9 @@ layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
 layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 layerfs-project = { path = "../../../engine/crates/layerfs-project" }
 layerfs-store-service = { path = "../../../engine/crates/layerfs-store-service" }
-# project_doctor_full damages a throwaway Store's object table to check the
-# data walk's finding.
+# Project verification damages the object table of an isolated fixture.
 rusqlite = { version = "=0.40.2", features = ["cache", "limits", "blob"] }
-# project_doctor_full damages its own PostgreSQL Store database.
+# PostgreSQL tests use isolated Store schemas.
 postgres = "=0.19.14"
 # the store upgrade tests (#804) compare file contents with a fixture
 # manifest's sha256

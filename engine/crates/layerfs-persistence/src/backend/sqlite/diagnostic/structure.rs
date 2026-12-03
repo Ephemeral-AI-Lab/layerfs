@@ -1,7 +1,7 @@
 //! Raw engine evidence when schema/authority validation could not open handles.
 use crate::backend::{
     error::BackendError,
-    sqlite::session::{connection::open_admitted_read_only, rows},
+    sqlite::session::{connection::open_diagnostic_read_only, rows},
 };
 use crate::diagnostic::{emit, Observation, Options, Outcome};
 use layerfs_storage::port::PersistenceError;
@@ -19,16 +19,16 @@ pub fn sqlite_structure(
 ) -> Result<(), PersistenceError> {
     options.check()?;
     // The Store open rule: with no `-shm` (no connection holds the Store),
-    // the lane is waited for and held through the first read, which creates
-    // the sidecars, then released before the check runs.
+    // the lane is tried once and held through the first read. A held lane
+    // leaves coverage incomplete, while a successful first read can create sidecars.
     let (connection, writer, _) =
-        open_admitted_read_only(path, &mut |error| evidence(error, observer))?;
+        open_diagnostic_read_only(path, &mut |error| evidence(error, observer))?;
     if let Some(writer) = writer {
         writer.release().map_err(|_| BackendError::Unknown)?;
     }
     let interrupt = connection.get_interrupt_handle();
-    let (done, ended) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
+        let (done, ended) = std::sync::mpsc::channel::<()>();
         let watcher = (options.deadline.is_some() || options.cancelled.is_some()).then(|| {
             scope.spawn(move || loop {
                 if options.check().is_err() {
@@ -94,7 +94,7 @@ pub fn sqlite_structure(
             }
             Ok::<(), PersistenceError>(())
         })();
-        let _ = done.send(());
+        drop(done);
         if watcher.is_some_and(|thread| thread.join().is_err()) {
             return Err(PersistenceError::Uncertain);
         }

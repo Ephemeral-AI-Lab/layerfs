@@ -3,7 +3,7 @@ use super::{view::View, Options};
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
 use layerfs_storage::{
     encoding::{
-        delta::read::{BodyCaches, ChainCounters, Resolver},
+        delta::read::{stored_base, BodyCaches, ChainCounters, Resolver},
         pool::PoolReader,
         DecompressionWorkspace, GroupCache, PackCache,
     },
@@ -99,6 +99,16 @@ impl<'a> Reader<'a> {
             }),
         })
     }
+    pub fn delta_base(&self, location: &ObjectLocation) -> StorageResult<Option<ObjectId>> {
+        let State {
+            packs,
+            groups,
+            workspace,
+            ..
+        } = &mut *self.state.borrow_mut();
+        stored_base(&self.input, packs, groups, workspace, &mut 0, location)
+    }
+
     pub fn read(&self, id: ObjectId) -> StorageResult<Vec<u8>> {
         let State {
             packs,

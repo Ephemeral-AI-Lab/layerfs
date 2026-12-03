@@ -130,7 +130,7 @@ fn args(store: &str, binding: &[u8]) -> SdkValue {
 }
 
 #[test]
-fn a_worker_makes_the_schema_cut_and_refuses_any_other() {
+fn a_worker_makes_the_schema_cut_and_refuses_retired_cuts() {
     let f = Fixture::new();
     let writer = store_file(&paths::store_file(&f.root, "one"));
     let (_server, endpoint) = worker(&f.root);
@@ -168,6 +168,32 @@ fn a_worker_makes_the_schema_cut_and_refuses_any_other() {
         assert_eq!(refused.code, "InvalidInput", "{refused:?}");
     }
     drop(writer);
+}
+
+#[test]
+fn worker_verify_cut_returns_full_and_cancelled_reports() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = Fixture::new();
+    let _writer = store_file(&paths::store_file(&f.root, "one"));
+    let (_server, endpoint) = worker(&f.root);
+    let request = with_field(args("one", BINDING), "cut", SdkValue::text("verify"));
+    let complete = ask(&endpoint, request.clone()).unwrap();
+    assert_eq!(complete.get_text("status"), Some("ok"), "{complete:?}");
+    let flag = AtomicBool::new(true);
+    let start = Instant::now();
+    let partial = diagnostic_connect(&endpoint, start + Duration::from_secs(1))
+        .unwrap()
+        .verify_store(request, &flag, &mut |_| {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        partial.get_text("status"),
+        Some("not_checked"),
+        "{partial:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 /// Ephemeral-AI-Lab/layerfs#749: the manifest a worker's Sandboxes read is

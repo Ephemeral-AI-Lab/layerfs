@@ -1,4 +1,4 @@
-//! Ctrl-C and SIGTERM during doctors, bucket write tests and `store upgrade` (#804 §6).
+//! Ctrl-C and SIGTERM during doctors, verifies, bucket write tests and Store upgrades.
 //! SIGINT and SIGTERM are blocked on the main thread
 //! before any thread starts, so every thread the call starts inherits the
 //! mask and neither signal ends the process; one thread takes them with

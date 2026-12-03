@@ -38,7 +38,7 @@ check and proves a missing, renamed or extra call is reported.
 
 <!-- BEGIN GENERATED: api/scripts/coverage-doc.mjs -->
 
-90 calls in 10 families, counted from the Node table. Calls present: Node 90, CLI 90, MCP 90 (17 in `work`, 73 admin only).
+92 calls in 10 families, counted from the Node table. Calls present: Node 92, CLI 92, MCP 92 (17 in `work`, 75 admin only).
 
 Front-end problems: none.
 
@@ -55,6 +55,7 @@ Front-end problems: none.
 | `project.get` | project | - | yes | yes | admin |
 | `project.stats` | project | branch, at | yes | yes | admin |
 | `project.doctor` | project | on_progress() | yes | yes (--progress) | admin |
+| `project.verify` | project | on_progress() | yes | yes (--progress) | admin |
 | `project.export` | project, destination | branch, at, on_progress() | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | admin |
@@ -127,6 +128,7 @@ Front-end problems: none.
 | `store.repair_mount_holders` | project, branch, action | op, legacy, force, expect_dead, operator, limit, cursor | yes | yes | admin |
 | `store.tree` | store | full | yes | yes | admin |
 | `store.doctor` | store | machine, full, on_progress() | yes | yes (--progress) | admin |
+| `store.verify` | store | on_progress() | yes | yes (--progress) | admin |
 | `backup.connect` | name, url | access_key, secret_key | yes | yes | admin |
 | `backup.disconnect` | bucket | - | yes | yes | admin |
 | `backup.list` | - | bucket | yes | yes | admin |

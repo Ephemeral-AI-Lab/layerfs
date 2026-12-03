@@ -105,12 +105,12 @@ fn piped(call: &Call) -> bool {
 
 /// One option as the shell writes it: a value word as the call's row shows
 /// it ([`crate::words`]); a Commit message by its short flag, `-m msg`;
-/// none for an exec sink, which the shell does not take.
+/// none for SDK-only options such as command sinks and cancellation.
 fn option_word(call: &Call, arg: &Arg) -> Option<String> {
     Some(match (arg.shell, arg.name, arg.kind) {
         (Some(flag), _, _) => flag.to_owned(),
         (_, "on_progress", _) => "--progress".to_owned(),
-        (_, "stdout" | "stderr", _) => return None,
+        (_, _, Kind::Function) => return None,
         (_, "message", Kind::Text) => "-m msg".to_owned(),
         (_, "after_context", Kind::Int) => "-A N".to_owned(),
         (_, "before_context", Kind::Int) => "-B N".to_owned(),

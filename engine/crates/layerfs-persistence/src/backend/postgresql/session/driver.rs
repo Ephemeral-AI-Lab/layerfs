@@ -664,7 +664,7 @@ impl Diagnostic {
                 // a ROLLBACK reply before claiming source snapshot release.
                 let token = self.client.cancel_token();
                 let released = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(1), async {
+                    tokio::time::timeout(Duration::from_millis(750), async {
                         match &self.tls {
                             Some(tls) => token.cancel_query(tls.clone()).await?,
                             None => token.cancel_query(tokio_postgres::NoTls).await?,

@@ -161,6 +161,16 @@ of the recorded worker. It never sends the previous close again.
 | `layerfs-sandbox/tests/users/store_reads.rs` | `cargo +1.85.1 test --locked -p layerfs-sandbox --test users store_reads` | macOS, Linux | `store.list`, `get` take no lock and leave a stale lease as it was |
 | `layerfs-store/tests/kind_isolation.rs` | `cargo +1.85.1 test --locked -p layerfs-store --test sqlite kind_isolation` | any | `sqlite/` and `postgresql/` never import each other |
 
+## Data verification
+
+[`store.verify` and `project.verify`](../../../versioned/2.0.0/calls.md#data-verification)
+use [the Store's audit runner](../../../../control/crates/layerfs-store/src/admin/verify/run.rs).
+PostgreSQL runs in the caller. SQLite runs on its own kernel. A remote
+SQLite call uses the authenticated `store.diagnose` worker operation with
+the `verify` cut. The cancellation byte travels on the same connection
+as the progress and report. The separate `schema` cut serves the doctor
+and bounded live status reads.
+
 ## Pages
 
 | Page | What it covers |

@@ -3,3 +3,4 @@ pub(super) mod doctor;
 pub(super) mod get;
 pub(super) mod list;
 pub(super) mod tree;
+pub(super) mod verify;

@@ -8,3 +8,4 @@ mod postgres_url;
 mod root;
 mod state;
 mod stats;
+mod verify;

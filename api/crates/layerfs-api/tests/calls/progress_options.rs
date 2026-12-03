@@ -23,6 +23,7 @@ fn progress_and_exec_functions_are_declared_by_their_calls() {
             "home.doctor",
             "project.init",
             "project.doctor",
+            "project.verify",
             "project.export",
             "sandbox.create",
             "sandbox.remove",
@@ -39,6 +40,7 @@ fn progress_and_exec_functions_are_declared_by_their_calls() {
             "store.compact",
             "store.upgrade",
             "store.doctor",
+            "store.verify",
             "backup.create",
             "backup.restore"
         ]
@@ -55,7 +57,7 @@ fn progress_and_exec_functions_are_declared_by_their_calls() {
                 .count()
         })
         .sum();
-    assert_eq!(functions, 21 + 2);
+    assert_eq!(functions, 23 + 2);
 }
 
 #[test]

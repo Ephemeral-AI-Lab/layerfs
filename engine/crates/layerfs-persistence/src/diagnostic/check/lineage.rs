@@ -7,12 +7,13 @@ use rusqlite::{params, OptionalExtension};
 pub(super) fn run(
     view: &dyn View,
     scratch: &mut Scratch,
+    stack: Option<layerfs_history::LayerStackId>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     let db = &scratch.0;
     db.execute_batch("CREATE TABLE saved_commit(id BLOB PRIMARY KEY,run BLOB NOT NULL,depth INTEGER NOT NULL,newest INTEGER NOT NULL,merged BLOB) WITHOUT ROWID; CREATE TABLE saved_layer(id BLOB PRIMARY KEY,stack BLOB NOT NULL,height INTEGER NOT NULL,overwrote INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE saved_absorbed(run BLOB NOT NULL,depth INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(run,depth)) WITHOUT ROWID; CREATE TABLE saved_reach(k BLOB NOT NULL,x INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(k,x)) WITHOUT ROWID; CREATE TABLE absorption(id BLOB PRIMARY KEY,height INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE expected_reach(k BLOB NOT NULL,x INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(k,x)) WITHOUT ROWID; CREATE TABLE local_edges(child BLOB NOT NULL,parent BLOB NOT NULL,PRIMARY KEY(child,parent)) WITHOUT ROWID; INSERT INTO local_edges SELECT id,parent FROM nodes WHERE kind=1 AND parent IS NOT NULL; INSERT OR IGNORE INTO local_edges SELECT c.id,c.second FROM nodes c JOIN nodes p ON p.id=c.second WHERE c.kind=1 AND p.kind=1;").map_err(sql)?;
-    copy(view, db, options)?;
+    copy(view, db, stack, options)?;
     // Compute immutable facts in indexed batches. A run partition is not used
     // in these equations: depth and newest come only from actual graph edges.
     loop {
@@ -165,7 +166,12 @@ fn insert_frontier(
     .map_err(sql)?;
     Ok(())
 }
-fn copy(view: &dyn View, db: &rusqlite::Connection, options: Options) -> Result<(), BackendError> {
+fn copy(
+    view: &dyn View,
+    db: &rusqlite::Connection,
+    stack: Option<layerfs_history::LayerStackId>,
+    options: Options,
+) -> Result<(), BackendError> {
     for (table, key, columns, destination) in [
         (
             "commit_lineage",
@@ -196,9 +202,16 @@ fn copy(view: &dyn View, db: &rusqlite::Connection, options: Options) -> Result<
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let predicate = if table == "layer_lineage" {
+                "layer_stack_id=?2"
+            } else {
+                "EXISTS (SELECT 1 FROM \"commit\" c WHERE c.layer_stack_id=?2 AND c.commit_id=commit_lineage.commit_id)"
+            };
+            let (filter, mut parameters) = super::super::verify::scope_parameters(stack, predicate);
+            parameters.insert(0, Param::Bytes(after.clone()));
             let rows = view.query(
-                &format!("SELECT {projection} FROM {table} WHERE blob_length({key})=33 AND {key}>?1 ORDER BY {key} LIMIT 64"),
-                vec![Param::Bytes(after.clone())],
+                &format!("SELECT {projection} FROM {table} WHERE blob_length({key})=33 AND {key}>?1{filter} ORDER BY {key} LIMIT 64"),
+                parameters,
             )?;
             if rows.is_empty() {
                 break;
@@ -245,7 +258,14 @@ fn copy(view: &dyn View, db: &rusqlite::Connection, options: Options) -> Result<
         let (mut after, mut ordinal) = (Vec::new(), -1i64);
         loop {
             options.check()?;
-            let rows=view.query(&format!("SELECT {columns} FROM {table} WHERE blob_length({key}) IN (17,33) AND ({key}>?1 OR ({key}=?1 AND {number}>?2)) ORDER BY {key},{number} LIMIT 64"),vec![Param::Bytes(after.clone()),Param::I64(ordinal)])?;
+            let predicate = if table == "absorbed" {
+                "EXISTS (SELECT 1 FROM \"commit\" c WHERE c.layer_stack_id=?3 AND c.commit_id=absorbed.run)"
+            } else {
+                "(key=?3 OR EXISTS (SELECT 1 FROM \"commit\" c WHERE c.layer_stack_id=?3 AND c.commit_id=reach.key))"
+            };
+            let (filter, mut parameters) = super::super::verify::scope_parameters(stack, predicate);
+            parameters.splice(0..0, [Param::Bytes(after.clone()), Param::I64(ordinal)]);
+            let rows=view.query(&format!("SELECT {columns} FROM {table} WHERE blob_length({key}) IN (17,33) AND ({key}>?1 OR ({key}=?1 AND {number}>?2)){filter} ORDER BY {key},{number} LIMIT 64"),parameters)?;
             if rows.is_empty() {
                 break;
             }

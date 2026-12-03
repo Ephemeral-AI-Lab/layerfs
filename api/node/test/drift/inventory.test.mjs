@@ -11,8 +11,8 @@ const root = fileURLToPath(new URL("../../../../", import.meta.url));
 const command = process.env.LAYERFS_CLI ?? join(root, "target/debug/layerfs");
 const docs = join(root, "docs/architecture/api/sdk");
 
-test("the SDK pages name all 90 current calls, one `### family.call` heading each", () => {
-  assert.equal(table.length, 90);
+test("the SDK pages name all 92 current calls, one `### family.call` heading each", () => {
+  assert.equal(table.length, 92);
   const families = [...new Set(table.map((spec) => spec.family))];
   assert.equal(families.length, 10);
   const index = readFileSync(join(docs, "README.md"), "utf8");

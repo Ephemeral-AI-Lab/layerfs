@@ -1,4 +1,4 @@
-//! One project's data (call surface 2.0, `project doctor --full`): every
+//! One project's data (call surface 2.0, `project verify`): every
 //! object reachable from main's head and from the head of each of the
 //! project's live Branches, what a mount of any of them can reach, read once
 //! and checked in one pinned read view. Nothing is written to the Store.
@@ -17,7 +17,7 @@
 //! identities and the Reader's caches. An object two of the project's trees
 //! share is read once; a second project's check has its own visited set.
 use super::super::{
-    emit, reader::Reader, scratch::Scratch, view::View, Observation, Options, Outcome,
+    reader::Reader, scratch::Scratch, view::View, Observation, Options, Outcome, Update,
 };
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
@@ -77,8 +77,9 @@ pub(crate) fn run(
             observer,
             coverage: ProjectCoverage::default(),
         };
-        audit.run(ceiling, stack, progress)?;
-        Ok(audit.coverage)
+        let result = audit.run(ceiling, stack, progress);
+        audit.scanned();
+        result.map(|()| audit.coverage)
     })
 }
 
@@ -119,18 +120,41 @@ impl Audit<'_, '_> {
             self.options.check()?;
             self.tree(&reader, &found, &root, &label)?;
             self.coverage.trees += 1;
+            self.scanned();
             progress(self.coverage.trees, total);
             after = root;
         }
         Ok(())
     }
 
+    fn scanned(&mut self) {
+        Observation::update(
+            self.observer,
+            Update::Scanned {
+                objects: self.coverage.objects,
+                trees: self.coverage.trees,
+            },
+            None,
+        );
+    }
+
     fn report(&mut self, outcome: Outcome, message: String) {
-        match outcome {
+        self.coverage.incomplete = true;
+        self.report_observation(Observation::new("store.history.heads", outcome, message));
+    }
+
+    fn report_object(&mut self, outcome: Outcome, message: String, id: &[u8], label: &str) {
+        self.report_observation(
+            Observation::new(CHECK, outcome, message).for_object(id, Some(label)),
+        );
+    }
+
+    fn report_observation(&mut self, observation: Observation) {
+        match observation.outcome {
             Outcome::Fail => self.coverage.failed += 1,
             _ => self.coverage.incomplete = true,
         }
-        emit(self.observer, CHECK, outcome, message);
+        (self.observer)(observation);
     }
 
     /// Resolves the stack's heads into the scratch `heads` table: main's
@@ -161,10 +185,27 @@ impl Audit<'_, '_> {
             }
         };
         self.head(&id, "layer", &head, 0, "main")?;
+        let malformed = self.view.query(
+            "SELECT count(*) FROM branch b WHERE layer_stack_id=?1 AND b.name<>'main'
+             AND (blob_length(branch_id)!=17 OR byte_length(name)>63)
+             AND NOT EXISTS(SELECT 1 FROM branch_retired r WHERE r.branch_id=b.branch_id)",
+            vec![Param::Bytes(id.clone())],
+        )?;
+        if malformed
+            .first()
+            .ok_or(BackendError::Integrity)?
+            .get::<i64>(0)?
+            != 0
+        {
+            self.report(
+                Outcome::Fail,
+                "one or more live Branches have malformed identifiers or names".to_owned(),
+            );
+        }
         let mut after = Vec::<u8>::new();
         loop {
             self.options.check()?;
-            let rows = self.view.query("SELECT branch_id,name,CASE WHEN blob_length(base_layer_id)=33 THEN base_layer_id END,CASE WHEN blob_length(head_commit_id)=33 THEN head_commit_id END FROM branch b WHERE layer_stack_id=?1 AND blob_length(branch_id)=17 AND branch_id>?2 AND NOT EXISTS(SELECT 1 FROM branch_retired r WHERE r.branch_id=b.branch_id) AND NOT EXISTS(SELECT 1 FROM layer_stack_retired s WHERE s.layer_stack_id=b.layer_stack_id) ORDER BY branch_id LIMIT 64", vec![Param::Bytes(id.clone()), Param::Bytes(after.clone())])?;
+            let rows = self.view.query("SELECT branch_id,name,CASE WHEN blob_length(base_layer_id)=33 THEN base_layer_id END,CASE WHEN blob_length(head_commit_id)=33 THEN head_commit_id END,CASE WHEN head_commit_id IS NULL THEN 0 ELSE 1 END FROM branch b WHERE layer_stack_id=?1 AND b.name<>'main' AND blob_length(branch_id)=17 AND byte_length(name)<=63 AND branch_id>?2 AND NOT EXISTS(SELECT 1 FROM branch_retired r WHERE r.branch_id=b.branch_id) AND NOT EXISTS(SELECT 1 FROM layer_stack_retired s WHERE s.layer_stack_id=b.layer_stack_id) ORDER BY branch_id LIMIT 64", vec![Param::Bytes(id.clone()), Param::Bytes(after.clone())])?;
             if rows.is_empty() {
                 break;
             }
@@ -174,10 +215,14 @@ impl Audit<'_, '_> {
                 match (
                     row.get::<Option<Vec<u8>>>(3)?,
                     row.get::<Option<Vec<u8>>>(2)?,
+                    row.get::<i64>(4)? != 0,
                 ) {
-                    (Some(commit), _) => self.head(&id, "\"commit\"", &commit, 1, &name)?,
-                    (None, Some(layer)) => self.head(&id, "layer", &layer, 1, &name)?,
-                    (None, None) => {
+                    (Some(commit), _, _) => self.head(&id, "\"commit\"", &commit, 1, &name)?,
+                    (None, _, true) => {
+                        self.report(Outcome::Fail, format!("{name} names a malformed head"));
+                    }
+                    (None, Some(layer), false) => self.head(&id, "layer", &layer, 1, &name)?,
+                    (None, None, false) => {
                         self.report(Outcome::Fail, format!("{name} names no head and no base"))
                     }
                 }
@@ -279,9 +324,11 @@ impl Audit<'_, '_> {
         if let Err(error) = qualified {
             let outcome =
                 super::super::observation::storage_outcome(&StorageError::Content(error.clone()));
-            self.report(
+            self.report_object(
                 outcome,
                 format!("the tree of {label} (root {}): {error}", hex(root)),
+                root,
+                label,
             );
         }
         self.scratch.clear().map_err(|_| BackendError::Capacity)?;
@@ -313,15 +360,19 @@ impl Audit<'_, '_> {
             let mut reached = Vec::new();
             for (id, parent) in &batch {
                 self.options.check()?;
+                let inspected = visit(self.view, reader, policy, id);
+                self.options.check()?;
                 self.coverage.objects += 1;
-                match visit(self.view, reader, policy, id) {
+                match inspected {
                     Ok(Some((children, failed))) => {
                         reached.extend(children.into_iter().map(|c| (c, id)));
                         if let Some(error) = failed {
                             let outcome = super::super::observation::storage_outcome(&error);
-                            self.report(
+                            self.report_object(
                                 outcome,
                                 format!("object {}: {error} (tree of {label})", hex(id)),
+                                id,
+                                label,
                             );
                         }
                     }
@@ -330,20 +381,25 @@ impl Audit<'_, '_> {
                             || "it is the tree's root".to_owned(),
                             |parent| format!("object {} refers to it", hex(parent)),
                         );
-                        self.report(
+                        self.report_object(
                             Outcome::Fail,
                             format!("object {} is missing; {by} (tree of {label})", hex(id)),
+                            id,
+                            label,
                         );
                     }
                     Err(error) => {
                         let outcome = super::super::observation::storage_outcome(&error);
-                        self.report(
+                        self.report_object(
                             outcome,
                             format!("object {}: {error} (tree of {label})", hex(id)),
+                            id,
+                            label,
                         );
                     }
                 }
             }
+            self.scanned();
             let tx = self.scratch.0.transaction().map_err(sql)?;
             for (id, _) in &batch {
                 tx.execute("UPDATE visited SET done=1 WHERE id=?1", [id])
@@ -375,6 +431,43 @@ fn visit(
     let Some(location) = view.location(&id)? else {
         return Ok(None);
     };
+    let object = admit(reader, policy, id, &location)?;
+    let children = object.references().to_vec();
+    let failed = Timing::disabled("diagnostic.context", |timing| {
+        object.validate_stored_children(reader, policy, timing.child("context"))
+    })
+    .0;
+    let failed = match failed {
+        Ok(()) => None,
+        Err(error) => {
+            let mut missing = false;
+            for child in &children {
+                missing |= view.location(child)?.is_none();
+            }
+            (!missing).then_some(StorageError::Content(error))
+        }
+    };
+    Ok(Some((children, failed)))
+}
+
+/// Admits a namespace object and returns its logical outgoing references.
+pub(in crate::diagnostic) fn children(
+    reader: &Reader<'_>,
+    policy: layerfs_content::ConstructionPolicy,
+    location: &layerfs_storage::location::ObjectLocation,
+) -> StorageResult<Vec<ObjectId>> {
+    if !location.role.has_references() {
+        return Ok(Vec::new());
+    }
+    admit(reader, policy, location.object_id, location).map(|object| object.references().to_vec())
+}
+
+fn admit(
+    reader: &Reader<'_>,
+    policy: layerfs_content::ConstructionPolicy,
+    id: ObjectId,
+    location: &layerfs_storage::location::ObjectLocation,
+) -> StorageResult<FinalizedObject> {
     let canonical = reader.read(id)?;
     if canonical.len() != location.canonical_length {
         return Err(StorageError::Integrity("canonical length"));
@@ -384,28 +477,16 @@ fn visit(
     } else {
         InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
     };
-    Timing::disabled("diagnostic.admit", |timing| -> StorageResult<_> {
-        let object = FinalizedObject::admit(
+    Timing::disabled("diagnostic.admit", |timing| {
+        FinalizedObject::admit(
             id,
             location.role,
             canonical,
             policy,
             scope,
             timing.child("admit"),
-        )?;
-        let children = object.references().to_vec();
-        let failed = match object.validate_stored_children(reader, policy, timing.child("context"))
-        {
-            Ok(()) => None,
-            Err(error) => {
-                let mut missing = false;
-                for child in &children {
-                    missing |= view.location(child)?.is_none();
-                }
-                (!missing).then_some(StorageError::Content(error))
-            }
-        };
-        Ok(Some((children, failed)))
+        )
+        .map_err(StorageError::from)
     })
     .0
 }

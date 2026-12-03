@@ -6,7 +6,7 @@ use layerfs_content::{
 };
 use rusqlite::{Connection, OptionalExtension};
 
-pub(super) struct Scratch(pub Connection);
+pub(crate) struct Scratch(pub Connection);
 fn error(_: rusqlite::Error) -> ContentError {
     ContentError::ProviderFailure {
         what: "diagnostic scratch",
@@ -29,8 +29,8 @@ impl Scratch {
         run: impl FnOnce(&mut Self) -> Result<T, crate::backend::error::BackendError>,
     ) -> Result<T, crate::backend::error::BackendError> {
         let interrupt = self.0.get_interrupt_handle();
-        let (done, ended) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
+            let (done, ended) = std::sync::mpsc::channel::<()>();
             let watcher = (options.deadline.is_some() || options.cancelled.is_some()).then(|| {
                 scope.spawn(move || loop {
                     if options.check().is_err() {
@@ -52,7 +52,7 @@ impl Scratch {
                 })
             });
             let result = run(self);
-            let _ = done.send(());
+            drop(done);
             if watcher.is_some_and(|thread| thread.join().is_err()) {
                 return Err(crate::backend::error::BackendError::Cancelled);
             }

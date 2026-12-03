@@ -1,5 +1,7 @@
 //! Bounded keyset scans, including retained rows outside current branch heads.
-use super::super::{emit, reader::Reader, view::View, Observation, Options, Outcome};
+use super::super::{
+    emit, reader::Reader, view::View, Observation, Options, Outcome, Phase, Update,
+};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use layerfs_content::{
@@ -18,27 +20,27 @@ pub(crate) fn run(
     super::catalog::run(view, options, observer)?;
     super::acquisition::run(view, options, observer)?;
     self::blocks(view, options, observer)?;
+    let history = super::history::run(view, None, options, observer)?;
+    Observation::update(observer, Update::End(Phase::Structural), None);
+    Observation::update(observer, Update::Start(Phase::Content), None);
     if options.quick {
-        super::history::run(view, None, options, observer)?;
         super::auxiliary::run(view, None, options, observer)?;
-        emit(
-            observer,
-            "store.packs",
-            Outcome::Skipped,
-            "quick mode excludes complete pack-body authentication",
-        );
-        emit(
-            observer,
-            "store.objects",
-            Outcome::Skipped,
-            "quick mode excludes canonical object, dependency and complete content checks",
-        );
-        emit(
-            observer,
-            "store.namespace",
-            Outcome::Skipped,
-            "quick mode excludes whole-root topology qualification",
-        );
+        for (id, message) in [
+            (
+                "store.packs",
+                "quick mode excludes complete pack-body authentication",
+            ),
+            (
+                "store.objects",
+                "quick mode excludes canonical object, dependency and complete content checks",
+            ),
+            (
+                "store.namespace",
+                "quick mode excludes whole-root topology qualification",
+            ),
+        ] {
+            emit(observer, id, Outcome::Skipped, message);
+        }
         return Ok(());
     }
     packs(view, options, observer)?;
@@ -46,7 +48,7 @@ pub(crate) fn run(
     let reader = Reader::new(view, ceiling, options).map_err(|_| BackendError::Integrity)?;
     objects(view, &reader, options, observer)?;
     super::auxiliary::run(view, Some(&reader), options, observer)?;
-    super::history::run(view, Some(&reader), options, observer)?;
+    super::history::qualify(history, &reader, options, observer)?;
     Ok(())
 }
 
@@ -158,88 +160,98 @@ fn objects(
         .policy()
         .map_err(|_| BackendError::Integrity)?
         .construction();
-    loop {
-        options.check()?;
-        let rows=view.query("SELECT object_id,role,canonical_length FROM object_location WHERE blob_length(object_id)=32 AND object_id>?1 ORDER BY object_id LIMIT 64",vec![Param::Bytes(after.clone())])?;
-        if rows.is_empty() {
-            break;
-        }
-        emit(
-            observer,
-            "store.objects.progress",
-            Outcome::Pass,
-            "processing next bounded inventory window",
-        );
-        options.check()?;
-        for row in rows {
+    let ran = (|| -> Result<(), BackendError> {
+        loop {
             options.check()?;
-            after = row.get(0)?;
-            checked += 1;
-            let result = (|| -> StorageResult<()> {
-                let id = ObjectId::from_bytes(&after)?;
-                let role = ObjectRole::from_code(
-                    u8::try_from(
-                        row.get::<i64>(1)
-                            .map_err(|_| StorageError::Integrity("object role"))?,
-                    )
-                    .map_err(|_| StorageError::Integrity("object role"))?,
-                )?;
-                let canonical = reader.read(id)?;
-                if usize::try_from(
-                    row.get::<i64>(2)
-                        .map_err(|_| StorageError::Integrity("object length"))?,
-                )
-                .ok()
-                    != Some(canonical.len())
-                {
-                    return Err(StorageError::Integrity("canonical length"));
+            let rows=view.query("SELECT object_id,role,canonical_length FROM object_location WHERE blob_length(object_id)=32 AND object_id>?1 ORDER BY object_id LIMIT 64",vec![Param::Bytes(after.clone())])?;
+            if rows.is_empty() {
+                break;
+            }
+            emit(
+                observer,
+                "store.objects.progress",
+                Outcome::Pass,
+                "processing next bounded inventory window",
+            );
+            options.check()?;
+            for row in rows {
+                options.check()?;
+                after = row.get(0)?;
+                if checked % 64 == 0 {
+                    Observation::update(observer, Update::Objects(checked), None);
                 }
-                let scope = if role == ObjectRole::FilesystemRoot {
-                    FilesystemRoot::decode(&canonical)?.scope()
-                } else {
-                    InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
-                };
-                Timing::disabled("diagnostic.admit", |timing| -> Result<(), StorageError> {
-                    let object = FinalizedObject::admit(
-                        id,
-                        role,
-                        canonical,
-                        policy,
-                        scope,
-                        timing.child("admit"),
+                let result = (|| -> StorageResult<()> {
+                    let id = ObjectId::from_bytes(&after)?;
+                    let role = ObjectRole::from_code(
+                        u8::try_from(
+                            row.get::<i64>(1)
+                                .map_err(|_| StorageError::Integrity("object role"))?,
+                        )
+                        .map_err(|_| StorageError::Integrity("object role"))?,
                     )?;
-                    for child in object.references() {
-                        let mut found = Vec::new();
-                        view.locate(&[*child], &mut found)?;
-                        if found.len() != 1 || found[0].location.object_id != *child {
-                            return Err(StorageError::MissingDependency {
-                                object: id,
-                                reference: *child,
-                            });
-                        }
+                    let canonical = reader.read(id)?;
+                    if usize::try_from(
+                        row.get::<i64>(2)
+                            .map_err(|_| StorageError::Integrity("object length"))?,
+                    )
+                    .ok()
+                        != Some(canonical.len())
+                    {
+                        return Err(StorageError::Integrity("canonical length"));
                     }
-                    object.validate_stored_children(reader, policy, timing.child("context"))?;
-                    Ok(())
-                })
-                .0
-            })();
-            options.check()?;
-            if let Err(error) = result {
-                let outcome = classify(&error);
-                if outcome == Outcome::Fail {
-                    failed += 1;
-                } else {
-                    incomplete = true;
+                    let scope = if role == ObjectRole::FilesystemRoot {
+                        FilesystemRoot::decode(&canonical)?.scope()
+                    } else {
+                        InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
+                    };
+                    Timing::disabled("diagnostic.admit", |timing| -> Result<(), StorageError> {
+                        let object = FinalizedObject::admit(
+                            id,
+                            role,
+                            canonical,
+                            policy,
+                            scope,
+                            timing.child("admit"),
+                        )?;
+                        for child in object.references() {
+                            let mut found = Vec::new();
+                            view.locate(&[*child], &mut found)?;
+                            if found.len() != 1 || found[0].location.object_id != *child {
+                                return Err(StorageError::MissingDependency {
+                                    object: id,
+                                    reference: *child,
+                                });
+                            }
+                        }
+                        object.validate_stored_children(reader, policy, timing.child("context"))?;
+                        Ok(())
+                    })
+                    .0
+                })();
+                options.check()?;
+                checked += 1;
+                if let Err(error) = result {
+                    let outcome = classify(&error);
+                    if outcome == Outcome::Fail {
+                        failed += 1;
+                    } else {
+                        incomplete = true;
+                    }
+                    observer(
+                        Observation::new(
+                            "store.objects",
+                            outcome,
+                            format!("object {}: {error}", hex(&after)),
+                        )
+                        .for_object(&after, None),
+                    );
                 }
-                emit(
-                    observer,
-                    "store.objects",
-                    outcome,
-                    format!("object {}: {error}", hex(&after)),
-                );
             }
         }
-    }
+        Ok(())
+    })();
+    Observation::update(observer, Update::Objects(checked), None);
+    ran?;
     emit(observer,"store.objects.summary",if failed>0{Outcome::Fail}else if incomplete{Outcome::Unknown}else{Outcome::Pass},format!("{checked} winning stored objects authenticated, locally decoded and reference-checked, including retained unreachable rows; {failed} failed"));
     Ok(())
 }

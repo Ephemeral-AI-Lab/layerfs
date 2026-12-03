@@ -1,7 +1,7 @@
 {
- "version": 24,
+ "version": 25,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. This file is edited directly: build.py and families/*.json still describe version 23.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -1056,6 +1056,58 @@
       }
      ],
      "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3)."
+    },
+    {
+     "call": "project.verify",
+     "badge": "new",
+     "today": [],
+     "help": "audit the project's history and the objects its live heads reach",
+     "cli": "layerfs project verify <project> [--progress]",
+     "positionals": [
+      {
+       "name": "project",
+       "kind": "Project"
+      }
+     ],
+     "options": [],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": true,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "store",
+       "project",
+       "engine",
+       "status",
+       "scanned",
+       "layers",
+       "problems",
+       "problems_count"
+      ],
+      "sometimes": []
+     },
+     "long": [
+      "store",
+      "project",
+      "engine",
+      "status",
+      "scanned",
+      "layers",
+      "problems",
+      "problems_count"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"store\":\"shop\",\"project\":\"shop/web\",\"engine\":\"sqlite\",\"status\":\"ok\",\"scanned\":{\"objects\":64,\"trees\":1,\"heads\":1},\"layers\":[{\"layer\":\"physical\",\"status\":\"not_checked\",\"reason\":\"project_scope\"},{\"layer\":\"structural\",\"status\":\"ok\"},{\"layer\":\"content\",\"status\":\"ok\"}],\"problems\":[],\"problems_count\":0}"
+      ],
+      "long": "{\"store\":\"shop\",\"project\":\"shop/web\",\"engine\":\"sqlite\",\"status\":\"ok\",\"scanned\":{\"objects\":64,\"trees\":1,\"heads\":1},\"layers\":[{\"layer\":\"physical\",\"status\":\"not_checked\",\"reason\":\"project_scope\"},{\"layer\":\"structural\",\"status\":\"ok\"},{\"layer\":\"content\",\"status\":\"ok\"}],\"problems\":[],\"problems_count\":0}"
+     },
+     "dropped": [],
+     "new_work": "Read-only full audit in one snapshot. Ctrl-C or SDK cancellation returns the partial report. Findings include live head attribution when available."
     }
    ]
   },
@@ -8558,6 +8610,56 @@
        "why": "the global option, as on every call"
       }
      ]
+    },
+    {
+     "call": "store.verify",
+     "badge": "new",
+     "today": [],
+     "help": "audit the Store's physical integrity, history and every stored object",
+     "cli": "layerfs store verify <store> [--progress]",
+     "positionals": [
+      {
+       "name": "store",
+       "kind": "Name"
+      }
+     ],
+     "options": [],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": true,
+     "quiet": false,
+     "profile": "full",
+     "short": {
+      "always": [
+       "store",
+       "engine",
+       "status",
+       "scanned",
+       "layers",
+       "problems",
+       "problems_count"
+      ],
+      "sometimes": []
+     },
+     "long": [
+      "store",
+      "engine",
+      "status",
+      "scanned",
+      "layers",
+      "problems",
+      "problems_count"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"store\":\"shop\",\"engine\":\"sqlite\",\"status\":\"ok\",\"scanned\":{\"objects\":64,\"trees\":1,\"heads\":1},\"layers\":[{\"layer\":\"physical\",\"status\":\"ok\"},{\"layer\":\"structural\",\"status\":\"ok\"},{\"layer\":\"content\",\"status\":\"ok\"}],\"problems\":[],\"problems_count\":0}"
+      ],
+      "long": "{\"store\":\"shop\",\"engine\":\"sqlite\",\"status\":\"ok\",\"scanned\":{\"objects\":64,\"trees\":1,\"heads\":1},\"layers\":[{\"layer\":\"physical\",\"status\":\"ok\"},{\"layer\":\"structural\",\"status\":\"ok\"},{\"layer\":\"content\",\"status\":\"ok\"}],\"problems\":[],\"problems_count\":0}"
+     },
+     "dropped": [],
+     "new_work": "Read-only full audit in one snapshot. Ctrl-C or SDK cancellation returns the partial report. Findings include live head attribution when available."
     }
    ]
   },

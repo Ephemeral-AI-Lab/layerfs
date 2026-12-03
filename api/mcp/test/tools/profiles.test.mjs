@@ -13,10 +13,10 @@ const nameOf = (spec) => `${spec.family}.${spec.call}`;
 
 test("every call is in exactly one bucket, and admin adds the work bucket", () => {
   assert.deepEqual(check(table), []);
-  assert.equal(table.length, 84);
+  assert.equal(table.length, 92);
   const buckets = table.map(bucketOf);
   assert.equal(buckets.filter((bucket) => bucket === "work").length, 17);
-  assert.equal(buckets.filter((bucket) => bucket === "admin").length, 67);
+  assert.equal(buckets.filter((bucket) => bucket === "admin").length, 75);
   assert.ok(buckets.every((bucket) => bucket === "work" || bucket === "admin"));
   // every entry names its own profile (call surface 2.0); the monitoring calls
   // a UI polls (machine.stats, files, log) are `full` rows
@@ -24,7 +24,10 @@ test("every call is in exactly one bucket, and admin adds the work bucket", () =
   const work = tools(table, "work").map(nameOf);
   const admin = tools(table, "admin").map(nameOf);
   assert.equal(work.length, 17);
-  assert.equal(admin.length, 84);
+  assert.equal(admin.length, 92);
+  for (const name of ["store.verify", "project.verify"]) {
+    assert.ok(admin.includes(name) && !work.includes(name));
+  }
   for (const name of work) assert.ok(admin.includes(name), `${name} is in work but not admin`);
   assert.ok(!admin.some((name) => name.startsWith("doctor.")), "a doctor call is a tool");
   assert.throws(() => tools(table, "root"), /unknown profile/);
@@ -63,7 +66,7 @@ test("every generated tool is a valid MCP tool with the table's arguments and op
       // required positionals, then the options the table marks required
       [...spec.args.filter((arg) => !arg.optional), ...visible.filter((option) => option.required)].map((arg) => arg.name),
     );
-    for (const hidden of ["on_progress", "stdout", "stderr", "stream"]) {
+    for (const hidden of ["on_progress", "stdout", "stderr", "stream", "signal"]) {
       assert.ok(!properties.includes(hidden), `${tool.name} exposes ${hidden}`);
     }
     for (const property of Object.values(tool.inputSchema.properties)) {

@@ -1,7 +1,6 @@
 //! SQLite engine checks on the original file, including its committed WAL.
 use crate::backend::error::BackendError;
-use crate::backend::seam::Param;
-use crate::diagnostic::{check::store, emit, Observation, Options, Outcome};
+use crate::diagnostic::{emit, verify, Observation, Options, Outcome, Phase, Update};
 use crate::SqliteHandles;
 use layerfs_storage::port::PersistenceError;
 
@@ -46,65 +45,59 @@ impl SqliteHandles {
         observer: &mut dyn FnMut(Observation),
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<crate::diagnostic::ProjectCoverage, PersistenceError> {
-        self.storage
-            .session
-            .run::<_, BackendError>(false, |tx| {
-                options.check()?;
-                let ceiling = tx
-                    .query(
-                        "SELECT COALESCE(MAX(pack_id),0) FROM pack",
-                        Vec::<Param>::new(),
-                    )?
-                    .first()
-                    .ok_or(BackendError::Integrity)?
-                    .get(0)?;
-                crate::diagnostic::check::project::run(
-                    tx, ceiling, stack, options, observer, progress,
-                )
-            })
-            .map_err(Into::into)
+        self.observed(options, |tx| {
+            let ceiling = verify::ceiling(tx)?;
+            crate::diagnostic::check::project::run(tx, ceiling, stack, options, observer, progress)
+        })
     }
 
-    /// Audits the original Store in one read transaction. No source migration,
-    /// checkpoint, publication, repair or staging operation is performed.
-    /// Observations stream to the caller; expiration returns incomplete work.
+    /// Audits the original Store in one read transaction.
     pub fn diagnose(
         &self,
         options: Options,
         observer: &mut dyn FnMut(Observation),
     ) -> Result<(), PersistenceError> {
-        let interrupt = self
-            .storage
-            .session
-            .state
-            .lock()
-            .map_err(|_| PersistenceError::Uncertain)?
-            .connection
-            .get_interrupt_handle();
-        let (done, ended) = std::sync::mpsc::channel::<()>();
-        std::thread::scope(|scope| {
-            let watcher = (options.deadline.is_some() || options.cancelled.is_some()).then(|| {
-                scope.spawn(move || loop {
-                    if options.check().is_err() {
-                        interrupt.interrupt();
-                        break;
-                    }
-                    let wait =
-                        options
-                            .deadline
-                            .map_or(std::time::Duration::from_millis(20), |deadline| {
-                                deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .min(std::time::Duration::from_millis(20))
-                            });
-                    match ended.recv_timeout(wait) {
-                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                })
-            });
-            let result=self.storage.session.run::<_,BackendError>(false, |tx| {
+        self.verify(None, options, observer).map(drop)
+    }
+
+    /// Full Store audit or scoped project audit, in one read transaction. A
+    /// false result indicates that the pinned Store has no such live project.
+    pub fn verify(
+        &self,
+        project: Option<&str>,
+        options: Options,
+        observer: &mut dyn FnMut(Observation),
+    ) -> Result<bool, PersistenceError> {
+        self.observed(options, |tx| {
+            if project.is_none() {
+                Observation::update(observer, Update::Start(Phase::Physical), None);
+                options.check()?;
+            let pragma = if options.quick { "PRAGMA quick_check(100)" } else { "PRAGMA integrity_check(100)" };
+            let rows = tx.query(pragma, vec![])?;
+            let mut errors = 0;
+            for row in rows {
+                let message:String = row.get(0)?;
+                if message != "ok" { errors+=1; emit(observer,"store.database.structure",Outcome::Fail,message); }
+            }
+            if errors == 0 { emit(observer,"store.database.structure",Outcome::Pass,if options.quick { "SQLite quick_check completed; uniqueness and index/table equivalence excluded" } else { "SQLite integrity_check completed" }); }
+            else if errors >=100 { emit(observer,"store.database.structure.coverage",Outcome::Unknown,"SQLite engine error output reached limit 100; additional errors may exist"); }
             options.check()?;
+            // Stream rather than collecting every foreign-key violation.
+            let mut statement=tx.connection.prepare("PRAGMA foreign_key_check").map_err(crate::backend::sqlite::session::rows::error)?;
+            let mut rows=statement.query([]).map_err(crate::backend::sqlite::session::rows::error)?;
+            let mut violations=0u64;
+            while let Some(row)=rows.next().map_err(crate::backend::sqlite::session::rows::error)? {
+                options.check()?;
+                violations+=1;
+                let table:String=row.get(0).map_err(crate::backend::sqlite::session::rows::error)?;
+                let parent:String=row.get(2).map_err(crate::backend::sqlite::session::rows::error)?;
+                emit(observer,"store.database.foreign_keys",Outcome::Fail,format!("table {table} references absent row in {parent}"));
+            }
+            if violations==0 { emit(observer,"store.database.foreign_keys",Outcome::Pass,"SQLite foreign_key_check completed"); }
+            drop(rows); drop(statement);
+                Observation::update(observer, Update::End(Phase::Physical), None);
+            }
+            Observation::update(observer, Update::Start(Phase::Structural), None);
             // First data read pins the view before inventory and decoders run.
             let identity = tx.query("SELECT CASE WHEN typeof(catalog_incarnation)='integer' THEN catalog_incarnation END FROM history_meta WHERE id=1", vec![])?;
             let incarnation:i64 = match identity.first().ok_or(BackendError::Integrity).and_then(|row|row.get(0)) {
@@ -133,6 +126,7 @@ impl SqliteHandles {
             let schema=schema.first().ok_or(BackendError::Integrity)?;
             if schema.get::<String>(0)?!=crate::backend::sqlite::schema::source((tx.layout(),self.storage.session.acquisition))||schema.get::<String>(1)?!=crate::backend::sqlite::schema::definition(tx.connection,tx.work)?{return Err(BackendError::Integrity);}
             emit(observer,"store.schema",Outcome::Pass,format!("SQLite application ID, schema version {}, table set and frozen schema definition checked in audit view",tx.schema_version()));
+            if project.is_none() {
             for (table, sql) in crate::backend::sqlite::diagnostic::schema::type_checks(tx.layout(),self.storage.session.acquisition)? {
                 options.check()?;
                 emit(observer,"store.database.types.progress",Outcome::Pass,format!("checking declared storage classes in {table}"));
@@ -143,33 +137,53 @@ impl SqliteHandles {
                 }
             }
             emit(observer,"store.database.types",Outcome::Pass,"persisted column storage classes checked against shipped declarations before inventory extraction");
-            let pragma = if options.quick { "PRAGMA quick_check(100)" } else { "PRAGMA integrity_check(100)" };
-            let rows = tx.query(pragma, vec![])?;
-            let mut errors = 0;
-            for row in rows {
-                let message:String = row.get(0)?;
-                if message != "ok" { errors+=1; emit(observer,"store.database.structure",Outcome::Fail,message); }
             }
-            if errors == 0 { emit(observer,"store.database.structure",Outcome::Pass,if options.quick { "SQLite quick_check completed; uniqueness and index/table equivalence excluded" } else { "SQLite integrity_check completed" }); }
-            else if errors >=100 { emit(observer,"store.database.structure.coverage",Outcome::Unknown,"SQLite engine error output reached limit 100; additional errors may exist"); }
-            options.check()?;
-            // Stream rather than collecting every foreign-key violation.
-            let mut statement=tx.connection.prepare("PRAGMA foreign_key_check").map_err(crate::backend::sqlite::session::rows::error)?;
-            let mut rows=statement.query([]).map_err(crate::backend::sqlite::session::rows::error)?;
-            let mut violations=0u64;
-            while let Some(row)=rows.next().map_err(crate::backend::sqlite::session::rows::error)? {
+            verify::logical(tx, project, options, observer)
+        })
+    }
+
+    fn observed<T>(
+        &self,
+        options: Options,
+        body: impl FnOnce(
+            &crate::backend::sqlite::session::transaction::Transaction<'_>,
+        ) -> Result<T, BackendError>,
+    ) -> Result<T, PersistenceError> {
+        let interrupt = self
+            .storage
+            .session
+            .state
+            .lock()
+            .map_err(|_| PersistenceError::Uncertain)?
+            .connection
+            .get_interrupt_handle();
+        std::thread::scope(|scope| {
+            let (done, ended) = std::sync::mpsc::channel::<()>();
+            let watcher = (options.deadline.is_some() || options.cancelled.is_some()).then(|| {
+                scope.spawn(move || loop {
+                    if options.check().is_err() {
+                        interrupt.interrupt();
+                        break;
+                    }
+                    let wait =
+                        options
+                            .deadline
+                            .map_or(std::time::Duration::from_millis(20), |deadline| {
+                                deadline
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    .min(std::time::Duration::from_millis(20))
+                            });
+                    match ended.recv_timeout(wait) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                })
+            });
+            let result = self.storage.session.run::<_, BackendError>(false, |tx| {
                 options.check()?;
-                violations+=1;
-                let table:String=row.get(0).map_err(crate::backend::sqlite::session::rows::error)?;
-                let parent:String=row.get(2).map_err(crate::backend::sqlite::session::rows::error)?;
-                emit(observer,"store.database.foreign_keys",Outcome::Fail,format!("table {table} references absent row in {parent}"));
-            }
-            if violations==0 { emit(observer,"store.database.foreign_keys",Outcome::Pass,"SQLite foreign_key_check completed"); }
-            drop(rows); drop(statement);
-            let ceiling=tx.query("SELECT COALESCE(MAX(pack_id),0) FROM pack",Vec::<Param>::new())?.first().ok_or(BackendError::Integrity)?.get(0)?;
-            store::run(tx, ceiling, options, observer)
-        });
-            let _ = done.send(());
+                body(tx)
+            });
+            drop(done);
             if watcher.is_some_and(|thread| thread.join().is_err()) {
                 return Err(PersistenceError::Uncertain);
             }

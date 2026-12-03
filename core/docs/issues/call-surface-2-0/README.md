@@ -11,8 +11,8 @@
 > which a test compares with it), `--fail-on` gains `warning` and `not_checked`, and the
 > calls `machine.tree`, `sandbox.tree`, `store.tree`, `workspace.doctor` and
 > `backup.test_write` are added; `project.doctor --full` and `backup.doctor --full` are
-> removed with no alias. `store.verify` and `project.verify` follow with
-> Ephemeral-AI-Lab/layerfs#897.
+> removed with no alias. Version 25 adds the full, cancellable `store.verify`
+> and `project.verify` calls (Ephemeral-AI-Lab/layerfs#897).
 
 The public call table of LayerFS 2.0, reshaped: two-level `family.call` names, a
 short answer form for agents and a long form with `--detail` for the UI, one

@@ -11,32 +11,33 @@ use layerfs_content::{
     },
     ObjectId,
 };
-use layerfs_history::{CommitId, LayerId};
+use layerfs_history::{CommitId, LayerId, LayerStackId};
 use rusqlite::params;
 
-pub(super) fn run(
+pub(crate) fn run(
     view: &dyn View,
-    reader: Option<&Reader<'_>>,
+    stack: Option<LayerStackId>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
-) -> Result<(), BackendError> {
+) -> Result<Scratch, BackendError> {
     let mut scratch = Scratch::new().map_err(|_| BackendError::Capacity)?;
     scratch.observe(options, |scratch| {
-        inspect(view, scratch, reader, options, observer)
-    })
+        inspect(view, scratch, stack, options, observer)
+    })?;
+    Ok(scratch)
 }
 
 fn inspect(
     view: &dyn View,
     scratch: &mut Scratch,
-    reader: Option<&Reader<'_>>,
+    stack: Option<LayerStackId>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     scratch.0.execute_batch("CREATE TABLE nodes(id BLOB PRIMARY KEY,kind INTEGER NOT NULL,stack BLOB NOT NULL,root BLOB NOT NULL,parent BLOB,base BLOB,second BLOB,source BLOB,source_branch BLOB,done INTEGER NOT NULL DEFAULT 0,height INTEGER,depth INTEGER,newest INTEGER,run BLOB,overwrote INTEGER NOT NULL DEFAULT 0,branch BLOB) WITHOUT ROWID; CREATE TABLE edges(child BLOB NOT NULL,parent BLOB NOT NULL,PRIMARY KEY(child,parent)) WITHOUT ROWID; CREATE INDEX parent_edges ON edges(parent,child); CREATE TABLE stacks(id BLOB PRIMARY KEY,scope BLOB NOT NULL,profile BLOB NOT NULL,head BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE branches(id BLOB PRIMARY KEY,stack BLOB NOT NULL,base BLOB NOT NULL,head BLOB,fork BLOB) WITHOUT ROWID; CREATE TABLE contexts(root BLOB,scope BLOB,profile BLOB,PRIMARY KEY(root,scope,profile)) WITHOUT ROWID;").map_err(sql)?;
-    super::facts::run(view, options, observer)?;
+    super::facts::run(view, stack, options, observer)?;
     let mut failures = 0u64;
-    inventory(view, scratch, options, observer, &mut failures)?;
+    inventory(view, scratch, stack, options, observer, &mut failures)?;
     for (id,query,message) in [
         ("store.history.references","SELECT e.child,e.parent FROM edges e LEFT JOIN nodes p ON p.id=e.parent LEFT JOIN nodes c ON c.id=e.child WHERE p.id IS NULL OR p.stack!=c.stack","missing or cross-stack history dependency"),
         ("store.history.stacks","SELECT n.id,n.stack FROM nodes n LEFT JOIN stacks s ON s.id=n.stack WHERE s.id IS NULL","history node references absent stack"),
@@ -87,11 +88,8 @@ fn inspect(
         );
     }
     emit(observer,"store.history.summary",if failures==0{Outcome::Pass}else{Outcome::Fail},format!("all stored history records, identities, references, stack membership and graph checked; {failures} findings"));
-    if let Some(reader) = reader {
-        qualify(scratch, reader, options, observer)?;
-    }
     if failures == 0 {
-        super::lineage::run(view, scratch, options, observer)?;
+        super::lineage::run(view, scratch, stack, options, observer)?;
     } else {
         emit(
             observer,
@@ -106,6 +104,7 @@ fn inspect(
 fn inventory(
     view: &dyn View,
     scratch: &mut Scratch,
+    stack: Option<LayerStackId>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
     failures: &mut u64,
@@ -127,15 +126,22 @@ fn inventory(
             if let Some((_,width))=widths.iter().find(|(name,_)|*name==field){Some(format!("({field} IS NOT NULL AND blob_length({field})!={width})"))}
             else if field=="name"{Some("byte_length(name)>63".to_owned())}else if field=="message"{Some("byte_length(message)>4096".to_owned())}else{None}
         }).collect::<Vec<_>>().join(" OR ");
-        let malformed_count=super::catalog::count(view,&format!("SELECT count(*) FROM {table} WHERE {malformed}"))?;
+        let (scope_sql, scope_parameters) = super::super::verify::scope_parameters(stack, "layer_stack_id=?1");
+        let scoped_count = |predicate: &str| -> Result<i64, BackendError> {
+            view.query(&format!("SELECT count(*) FROM {table} WHERE ({predicate}){scope_sql}"), scope_parameters.clone())?
+                .first().ok_or(BackendError::Integrity)?.get(0)
+        };
+        let malformed_count=scoped_count(&malformed)?;
         if malformed_count!=0{*failures+=malformed_count as u64;emit(observer,"store.history.record",Outcome::Fail,format!("{table}: {malformed_count} malformed field widths; bounded projection retained"));}
         let key_width=if kind==0||kind==3{17}else{33};
-        let count=super::catalog::count(view,&format!("SELECT count(*) FROM {table} WHERE blob_length({key})!={key_width}"))?;
+        let count=scoped_count(&format!("blob_length({key})!={key_width}"))?;
         if count!=0{*failures+=count as u64;emit(observer,"store.history.record",Outcome::Fail,format!("{table}: {count} malformed identity-key widths; rejected before extraction"));}
         let mut after=Vec::<u8>::new();
         loop {
             options.check()?;
-            let rows=view.query(&format!("SELECT {selected} FROM {table} WHERE blob_length({key})={key_width} AND {key}>?1 ORDER BY {key} LIMIT 64"),vec![Param::Bytes(after.clone())])?;
+            let (filter, mut parameters) = super::super::verify::scope_parameters(stack, "layer_stack_id=?2");
+            parameters.insert(0, Param::Bytes(after.clone()));
+            let rows=view.query(&format!("SELECT {selected} FROM {table} WHERE blob_length({key})={key_width} AND {key}>?1{filter} ORDER BY {key} LIMIT 64"),parameters)?;
             if rows.is_empty(){break;}
             for row in rows{
                 after=row.get(0)?;
@@ -158,7 +164,18 @@ fn inventory(
     Ok(())
 }
 
-fn qualify(
+pub(super) fn qualify(
+    mut scratch: Scratch,
+    reader: &Reader<'_>,
+    options: Options,
+    observer: &mut dyn FnMut(Observation),
+) -> Result<(), BackendError> {
+    scratch.observe(options, |scratch| {
+        qualify_roots(scratch, reader, options, observer)
+    })
+}
+
+fn qualify_roots(
     scratch: &mut Scratch,
     reader: &Reader<'_>,
     options: Options,
@@ -189,6 +206,7 @@ fn qualify(
             options.check()?;
             after = [root.as_slice(), scope.as_slice(), profile.as_slice()].concat();
             checked += 1;
+            Observation::update(observer, super::super::Update::Trees(checked), None);
             scratch.clear().map_err(|_| BackendError::Capacity)?;
             let result = (|| {
                 let context = RootContext {
@@ -209,16 +227,18 @@ fn qualify(
                 } else {
                     incomplete = true;
                 }
-                emit(
-                    observer,
-                    "store.namespace",
-                    outcome,
-                    format!(
-                        "root {} scope {} profile {}: {error}",
-                        hex(&root),
-                        hex(&scope),
-                        hex(&profile)
-                    ),
+                observer(
+                    Observation::new(
+                        "store.namespace",
+                        outcome,
+                        format!(
+                            "root {} scope {} profile {}: {error}",
+                            hex(&root),
+                            hex(&scope),
+                            hex(&profile)
+                        ),
+                    )
+                    .for_object(&root, None),
                 );
             }
         }
