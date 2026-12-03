@@ -308,6 +308,7 @@ impl Service {
         });
         if installed.is_err() {
             return Err(Failure::After {
+                phase: "control settlement",
                 cause: Box::new(Failure::Poisoned),
                 original: Box::new(success),
             });
@@ -404,12 +405,14 @@ impl Service {
                 success.commit = Some(commit);
                 if let Err(cause) = update.and(invalidated) {
                     return Err(Failure::After {
+                        phase: "control settlement",
                         cause: Box::new(cause),
                         original: Box::new(success),
                     });
                 }
                 if unreleased {
                     return Err(Failure::After {
+                        phase: "control settlement",
                         cause: Box::new(Failure::Rejected(
                             ControlCode::Unknown,
                             "captured namespace custody retained after Commit",

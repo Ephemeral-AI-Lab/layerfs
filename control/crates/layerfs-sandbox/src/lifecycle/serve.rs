@@ -397,7 +397,7 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
         let Ok(state) = crate::lifecycle::registry::daemon_live(host, store) else {
             continue;
         };
-        let recoverable = crate::record::unmount_guard::check_all(&state)?;
+        let (recoverable, dialable) = crate::record::unmount_guard::check_all(&state)?;
         if !force {
             // A daemon that refuses all control connections must refuse
             // this close with its exact cause in bounded time, not hold the
@@ -413,11 +413,31 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             .collect::<Vec<_>>();
         bound.push((store.clone(), bound_mounts(&state, &paths)?));
         mounted.extend(paths.into_iter().map(|path| (store.clone(), path)));
+        // A record a later call may still dial keeps its custody, even when
+        // the daemon reports no mount row for it: a non-force close must
+        // report it instead of stopping the runtime and deleting the
+        // Sandbox (#538).
+        for path in dialable {
+            if !mounted.iter().any(|(_, known)| known == &path) {
+                mounted.push((String::new(), path));
+            }
+        }
     }
-    // a caller that keeps Workspace records sends the paths it holds
+    // A caller that keeps Workspace records sends the paths it holds; each
+    // record decides one: a pending attempt refuses the close, a terminal
+    // one is skipped, and anything still dialable (or with no record at all)
+    // stays mounted (#538).
     for path in held {
-        if !mounted.iter().any(|(_, known)| known == path) {
-            mounted.push((String::new(), path.to_owned()));
+        if mounted.iter().any(|(_, known)| known == path) {
+            continue;
+        }
+        match crate::record::unmount_guard::held(&directory, path)? {
+            crate::record::unmount_guard::Held::Refuse(refusal) => return Err(refusal),
+            crate::record::unmount_guard::Held::Terminal => {}
+            crate::record::unmount_guard::Held::Dialable
+            | crate::record::unmount_guard::Held::Mounted => {
+                mounted.push((String::new(), path.to_owned()));
+            }
         }
     }
     if !mounted.is_empty() && !force {
@@ -795,7 +815,13 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             .delete()
             .map_err(refusal::wire)?;
     }
+    // Every record that names a mount this daemon lost goes: the Workspace
+    // record and the unmount record beside it, so a path with no daemon left
+    // to dial is not replayed as `Retained` by the next mount of the same
+    // Store (#538).
     for path in records {
+        let unmount = path.with_extension("unmount");
+        let _ = std::fs::remove_file(&unmount);
         let _ = std::fs::remove_file(path);
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;

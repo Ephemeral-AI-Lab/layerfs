@@ -50,6 +50,7 @@ pub enum Failure {
     Retained(Box<layerfs_protocol::daemon::TeardownCustody>),
     Poisoned,
     After {
+        phase: &'static str,
         cause: Box<Failure>,
         original: Box<Success>,
     },

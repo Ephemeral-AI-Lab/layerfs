@@ -123,9 +123,10 @@ Unmount { token, discard }
      still stopped ---> Retained(Join | Abort | ...)
   job: kernel_revoke(mount) --- fails ------------> Retained(Revoke)
   BoundWorkspace::close(): overlay, Store reader, mount intent
-     fails after detach --------------------------> Retained(Close)
+     fails after detach --------------------------> failure, terminal mount record
   depart: entry removed; retire_namespace:
      checked overlay close, file unlinked --------> reply Unmounted
+     owner retirement fails ----------------------> failure, terminal mount record
 ```
 
 | Rule | Source |
@@ -134,6 +135,7 @@ Unmount { token, discard }
 | Only a known detach is terminal; after it every stop keeps the exact owner | same |
 | A connection that outlived its mount (another mount namespace holds a copy) is ended by the same one abort write a forced unmount makes | same |
 | A forced teardown kept at `Detach` with `abort: Written` and `detach: Busy` (`Kept::retryable`) is asked for its detach again, before the dirty check (that force already dropped the changes): a fresh local drain and one plain detach, never a second abort. Refused again, the same custody stays with this attempt's facts; detached, it goes through Revoke and Close and replies `Unmounted` (#538) | [`detach_retry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/detach_retry.rs), [`dispatcher.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/dispatcher.rs) |
+| A refused Close after known detach, or an owner retirement failure after the registry entry has departed, reports `force:detached` to the caller together with the cause. The caller records terminal mount ownership. A later call sees that terminal record and sends no second teardown. | [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs), [`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs) |
 | An Unattached Workspace's Unmount is the logical Close alone | [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs) |
 | Once the overlay owner has closed, the mount intent is released (or marked uncertain) even when the Store reader's close then fails, and the reader's failure is the answer: no later unmount passes the closed owner again, so nothing else would release the row (#776 G5) | [`bind/operation.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/operation.rs) |
 

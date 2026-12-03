@@ -145,9 +145,13 @@ impl Failure {
                     failed.published.clone(),
                 )
             }
-            Self::After { cause, original } => {
+            Self::After {
+                phase,
+                cause,
+                original,
+            } => {
                 let mut refusal = cause.wire();
-                refusal.phase = "control settlement".into();
+                refusal.phase = (*phase).into();
                 refusal.published = original
                     .commit
                     .as_ref()
