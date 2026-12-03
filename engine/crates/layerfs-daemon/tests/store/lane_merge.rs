@@ -487,6 +487,23 @@ fn a_conflict_landing_before_the_lane_follows_the_conflict_rules() {
 }
 
 #[test]
+fn a_conflict_landing_before_the_lane_reports_a_directory_chmod() {
+    let fixture = fixture("lane-merge-conflict-chmod");
+    let token = mounted_write(&fixture, 86, "seed.txt", b"workspace\n");
+    let held = commit_held(&fixture, token, || {
+        fixture.sdk.chmod(LANE, "/", 0o700);
+        write(&fixture, "/seed.txt", "head\n");
+    });
+    let Ok(Reply::Conflict(report)) = held.reply else {
+        panic!("expected conflict: {:?}", held.reply);
+    };
+    assert_eq!(fixture.store.save_counters().merge.lane_steps, 1);
+    assert_eq!(report.written, ["/", "/seed.txt"]);
+    assert!(!report.truncated);
+    fixture.sdk.cleanup();
+}
+
+#[test]
 fn more_than_the_lane_bound_is_refused_and_counted() {
     let fixture = fixture("lane-merge-refused");
     let token = mounted_write(&fixture, 83, "a.txt", b"a\n");

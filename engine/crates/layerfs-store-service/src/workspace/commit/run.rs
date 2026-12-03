@@ -547,7 +547,7 @@ impl BoundWorkspace {
                     .is_some_and(|report: &MergeReport| !report.conflicts.is_empty());
                 // Taking the lane also checks, in the same round trip where
                 // the provider can, that the head is still `current` (#768).
-                let (lane, unmoved) = if conflicted || fused_published {
+                let (mut lane, unmoved) = if conflicted || fused_published {
                     (None, false)
                 } else {
                     let (lane, unmoved) = phase(timing, "lane", || match force {
@@ -585,7 +585,7 @@ impl BoundWorkspace {
                         // The in-lane step has its own Save; its count and
                         // hints cover only what it changed in the result.
                         let step_save = storage.begin_save().map_err(CommitError::Storage)?;
-                        let (stepped, step) = phase(timing, "merge.lane", || {
+                        let (stepped, mut step) = phase(timing, "merge.lane", || {
                             self.merge_in_lane(&step_save, &current, &now, root, candidate)
                         })?;
                         let step_saved = phase(timing, "finish.lane", || {
@@ -616,6 +616,15 @@ impl BoundWorkspace {
                         let step_changed = phase(timing, "merge.lane.changed", || {
                             super::live::changed_serials(&reader, root, stepped)
                         })?;
+                        if !step.conflicts.is_empty() {
+                            // The stepped root is saved and will not be published.
+                            // Its reply can name paths after releasing the writer.
+                            drop(lane.take());
+                            (step.written, step.written_truncated) =
+                                phase(timing, "merge.written", || {
+                                    super::merge::written_paths(&reader, candidate, stepped)
+                                })?;
+                        }
                         changed = super::live::union(&changed, &step_changed);
                         merge = Some(match merge.take() {
                             Some(first) => MergeReport {
