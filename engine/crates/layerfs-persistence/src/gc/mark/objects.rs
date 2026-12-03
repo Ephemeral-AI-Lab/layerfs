@@ -294,26 +294,37 @@ impl HistoryProvider {
     ) -> HistoryResult<(MarkResult, bool)> {
         let budget = self.mark_budget();
         match &self.engine {
-            crate::backend::Engine::Sqlite(session) => self
-                .sqlite_write_session(session)?
-                .run_decided(true, |backend| {
-                    let tx = Transaction::new(backend);
-                    super::super::admission::intents::register_in(&tx, intent, false)?;
-                    let sink = crate::backend::sqlite::compact::visit::VisitSink::create(scratch)?;
-                    let (mark, mut reach) = mark_recorded(&tx, false, budget)?;
-                    let keep = decide(&tx, &mark)?;
-                    let completion = if keep {
-                        // Only a rebuild reads the scratch, so only a rebuild
-                        // writes it; a `none` drops the sink and no file exists.
-                        sink.finish(&mark.objects.retained, |row| {
-                            reach.each(tx.mechanics(), row)
-                        })?;
-                        Completion::Commit
-                    } else {
-                        Completion::Rollback
-                    };
-                    Ok(((mark, keep), completion))
-                }),
+            crate::backend::Engine::Sqlite(session) => {
+                use super::super::admission::{intents, sweep};
+
+                let mut admit_ran = false;
+                let result = self
+                    .sqlite_write_session(session)?
+                    .run_decided(true, |backend| {
+                        let tx = Transaction::new(backend);
+                        intents::register_in(&tx, intent, false, &mut admit_ran)?;
+                        let sink =
+                            crate::backend::sqlite::compact::visit::VisitSink::create(scratch)?;
+                        let (mark, mut reach) = mark_recorded(&tx, false, budget)?;
+                        let keep = decide(&tx, &mark)?;
+                        let completion = if keep {
+                            // Only a rebuild reads the scratch, so only a rebuild
+                            // writes it; a `none` drops the sink and no file exists.
+                            sink.finish(&mark.objects.retained, |row| {
+                                reach.each(tx.mechanics(), row)
+                            })?;
+                            Completion::Commit
+                        } else {
+                            Completion::Rollback
+                        };
+                        Ok(((mark, keep), completion))
+                    });
+                if result.is_err() && admit_ran {
+                    let (key, params) = intents::conflict_pair(intent);
+                    sweep::sweep(self, intent, key, params, false);
+                }
+                result
+            }
             crate::backend::Engine::Postgres(_) => self.write_snapshot(|tx| {
                 let mark = mark(tx, budget)?;
                 let keep = decide(tx, &mark)?;

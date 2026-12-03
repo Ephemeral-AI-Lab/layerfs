@@ -695,3 +695,12 @@ Measured by `mount::round_trips` and `postgresql_gc::sessions`:
 | `Store::bind` Workspace reader | `47 / 4` (first), `42 / 4` (repeated) | ~36 statements (2 txs) are the fresh `open_read_only` profile/schema check plus 6 statements (2 txs) for the snapshot and removal markers (and 5 first-time content reads). SQLite intentionally keeps no idle Workspace reader, because an idle reader pins `-wal`/`-shm` open across compaction exclusion and last-close WAL checkpointing. |
 
 The publication lane (`Storage::publish`, `commit_branch`, fused Commit) never reads `gc_intent`, enforced by runtime and static contract tests.
+
+### GC admission refusal
+
+SQLite's single writer excludes a competing change between deciding that an
+intent is dead and deleting it. If a write rolls back after reaching GC
+admission, a separate bounded sweep re-reads the conflicts and can commit
+proven-dead intent deletions. This applies to a refused compaction mark, too.
+A successful `none` compaction still rolls back its mark without running the
+sweep. See [sweep.rs](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs).

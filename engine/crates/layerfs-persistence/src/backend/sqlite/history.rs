@@ -225,6 +225,9 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
             "../../../sql/sqlite/gc/intent/release_done.sql"
         )),
         "gc_intent_uncertain" => Ok(include_str!("../../../sql/sqlite/gc/intent/uncertain.sql")),
+        "gc_intent_release_tuple" => Ok(include_str!(
+            "../../../sql/sqlite/gc/intent/release_tuple.sql"
+        )),
         "gc_intent_list" => Ok(include_str!("../../../sql/sqlite/gc/intent/list.sql")),
         "gc_intent_ops_branch" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent_scope/ops_branch.sql"
