@@ -155,8 +155,8 @@ fn rows(rig: &rig::Rig, ready: &ReadyMount) -> u64 {
 #[test]
 fn a_normal_unmount_refuses_for_a_committed_file_a_full_overlay_did_not_take() {
     let (rig, ready, path) = committed_file("wbf-unreported-full");
-    let reserved = reserve(&root(&ready));
-    let made = fill(&root(&ready));
+    let reserved = reserve(root(&ready));
+    let made = fill(root(&ready));
     let full = rows(&rig, &ready);
     let held = rw(&path);
     put(&held, 0, &bytes_seeded(89, MIB));
@@ -197,7 +197,7 @@ fn a_normal_unmount_refuses_for_a_committed_file_a_full_overlay_did_not_take() {
 #[test]
 fn a_marked_committed_file_with_no_local_row_is_reported() {
     let (rig, ready, path) = committed_file("wbf-unreported-base");
-    fill(&root(&ready));
+    fill(root(&ready));
     let full = rows(&rig, &ready);
     let held = rw(&path);
     put(&held, 0, &bytes_seeded(90, MIB));

@@ -126,9 +126,9 @@ fn append_two_descriptors_interleaved() {
     let mut expected = b"debug line 1\n".to_vec();
     use std::io::Write;
     for n in 0..300usize {
-        let (handle, tag) = if n % 3 == 0 { (&a, 'a') } else { (&b, 'b') };
+        let (mut handle, tag) = if n % 3 == 0 { (&a, 'a') } else { (&b, 'b') };
         let record = format!("{tag}{n}:{}\n", "x".repeat(n % 97));
-        (&*handle).write_all(record.as_bytes()).unwrap();
+        handle.write_all(record.as_bytes()).unwrap();
         expected.extend_from_slice(record.as_bytes());
     }
     let one = commit_ok(&rig, ready.token, "two appenders open");
