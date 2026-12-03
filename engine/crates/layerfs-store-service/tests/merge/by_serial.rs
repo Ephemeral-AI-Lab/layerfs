@@ -1122,10 +1122,11 @@ fn a_conflict_at_one_link_of_a_new_file_leaves_its_other_link_alone() {
         assert_eq!(store.links(&local, path), 1, "{path}");
     }
     // Both sides added names at `/`, so both changed its mtime and the merge
-    // gave it the decided entry's (#352 F-052). Installing that root changes
-    // the Workspace's `/` mtime and nothing else about it, so `/` is written
-    // for its own metadata (#976). Of the file names, only the conflicted
-    // one is written; the other link keeps the Workspace's bytes.
+    // gave it the decided entry's, for a directory the head's (#352 F-052).
+    // Installing that root changes the Workspace's `/` mtime but not its
+    // mode, so `/` is written for its own metadata (#976). Of the file
+    // names, only the conflicted one is written; the other link keeps the
+    // Workspace's bytes.
     let root = |view: &[String]| line(view, "/").expect("root bound").to_owned();
     assert_eq!(root(&shown_view), root(&local_view));
     assert_ne!(
