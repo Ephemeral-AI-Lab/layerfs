@@ -281,38 +281,42 @@ fn a_read_only_open_of_an_unheld_store_waits_for_the_lane() {
 
 /// #776: the doctor's structure probe (`sqlite_structure`, the fallback when a
 /// diagnostic open fails) opens the Store raw. On a Store nobody holds its
-/// first read creates the sidecars and runs SQLite's WAL recovery, so it
-/// follows the open rule and waits for the lane, as a read-only open does.
+/// first read can create sidecars and run SQLite's WAL recovery. The probe
+/// must obtain the lane first, and a held lane makes it return `Busy`.
 #[test]
-fn the_structure_probe_of_an_unheld_store_waits_for_the_lane() {
+fn the_structure_probe_of_an_unheld_store_refuses_a_held_lane() {
     use layerfs_persistence::diagnostic::{sqlite_structure, Options, Outcome};
+    use layerfs_storage::port::PersistenceError;
     let temp = Temp::new("heads-structure-lane");
     let unheld = temp.join("a");
     drop(create(&unheld));
     let mut shm = unheld.as_os_str().to_os_string();
     shm.push("-shm");
-    assert!(
-        !std::path::Path::new(&shm).exists(),
-        "the closed Store keeps no -shm"
-    );
+    let shm = std::path::Path::new(&shm);
+    assert!(!shm.exists(), "the closed Store keeps no -shm");
     let other = create(&temp.join("b"));
     let lane = other.history.publish_lane().unwrap();
     let probing = unheld.clone();
     let finished = started(move || {
-        let mut failed = false;
-        let result = sqlite_structure(&probing, Options::default(), &mut |o| {
-            failed |= o.outcome == Outcome::Fail;
-        });
-        (result, failed)
+        let mut observations = Vec::new();
+        let result = sqlite_structure(&probing, Options::default(), &mut |o| observations.push(o));
+        (result, observations)
     });
-    assert!(
-        finished.recv_timeout(STILL_WAITING).is_err(),
-        "the structure probe created the sidecars while another holder had the lane"
-    );
-    drop(lane);
-    let (result, failed) = finished
+    let (result, observations) = finished
         .recv_timeout(BOUND)
-        .expect("the structure probe takes the lane once it is free");
-    result.unwrap();
-    assert!(!failed, "a sound Store has no structural failure");
+        .expect("the structure probe refuses while the lane is still held");
+    assert_eq!(result, Err(PersistenceError::Busy));
+    assert!(
+        observations.is_empty(),
+        "contention supplies no structural evidence"
+    );
+    assert!(!shm.exists(), "the refused probe leaves the sidecar absent");
+
+    drop(lane);
+    let mut outcomes = Vec::new();
+    sqlite_structure(&unheld, Options::default(), &mut |o| {
+        outcomes.push(o.outcome)
+    })
+    .unwrap();
+    assert_eq!(outcomes, [Outcome::Pass]);
 }
