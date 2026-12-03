@@ -4,6 +4,9 @@ use crate::support::{
     topology::{update_resident, Rowset, Shape, ROOT},
 };
 use layerfs_content::compare::text::MAXIMUM_TEXT_BYTES;
+use layerfs_content::compare::TreeTable;
+use layerfs_content::file::read_all_bounded;
+use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::{FilesystemResources, FilesystemRootId};
 use layerfs_content::merge::paths_with_markers;
 use layerfs_content::{construct_bytes, ConstructionPolicy, ContentError, ObjectRole};
@@ -104,11 +107,52 @@ fn small_conflict_markers_keep_the_whole_file_read_path() {
         disabled_scope(|scope| paths_with_markers(&store, root, &["/small".to_owned()], scope))
             .unwrap();
     assert_eq!(found, ["/small"]);
-    println!(
-        "small pending conflict: {} canonical object demands, {} waves",
-        store.demands(),
-        store.waves().len()
-    );
+    // The same Store work as the path lookup plus one bounded whole-file read.
+    let reference = CountingProvider::new(&tree.store);
+    let table = TreeTable::open(&reference, root).unwrap();
+    let name = PathName::new("small").unwrap();
+    let serial = table
+        .lookup(&reference, table.root_serial(), &name)
+        .unwrap()
+        .unwrap();
+    let value = table.value(&reference, serial).unwrap().unwrap();
+    let mut bytes = Vec::new();
+    disabled_scope(|scope| {
+        read_all_bounded(
+            &reference,
+            value.content_root,
+            MAXIMUM_TEXT_BYTES,
+            &mut bytes,
+            scope.child("read"),
+        )
+    })
+    .unwrap();
+    assert_eq!(bytes, BLOCK);
+    assert_eq!(store.waves(), reference.waves());
+    assert_eq!(store.demanded(), reference.demanded());
+}
+
+#[test]
+fn scanning_an_oversized_binary_file_stops_at_its_first_binary_window() {
+    let mut bytes = BLOCK.to_vec();
+    bytes.extend_from_slice(b"\n\0");
+    bytes.resize(3 * MAXIMUM_TEXT_BYTES as usize, b'x');
+    bytes.extend_from_slice(b"unique damaged tail");
+    let (mut tree, root) = save_files(&[("binary", &bytes)]);
+    let &(late_chunk, _) = tree
+        .store
+        .order()
+        .iter()
+        .rev()
+        .find(|(_, role)| *role == ObjectRole::Chunk)
+        .unwrap();
+    tree.store.overwrite(late_chunk, Vec::new());
+    // The damaged tail is never read: the NUL in the first window decides.
+    let found = disabled_scope(|scope| {
+        paths_with_markers(&tree.store, root, &["/binary".to_owned()], scope)
+    })
+    .unwrap();
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]

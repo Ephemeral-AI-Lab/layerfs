@@ -170,7 +170,9 @@ exceed that limit. A later Commit checks an oversized pending conflict in
 ascending 1 MiB read windows with a bounded mapping page cache, keeping
 only the marker state, a line prefix and any incomplete UTF-8 character
 between reads. The check validates the whole file and propagates read
-failures even after it finds a complete block.
+failures even after it finds a complete block. It stops after the window
+holding the first NUL or invalid UTF-8 byte, because such a file is not
+text and cannot hold a block.
 
 A merged or marker file takes the kind and metadata of the side it came
 from (`like`) and is constructed with `construct_bytes` into the merge's

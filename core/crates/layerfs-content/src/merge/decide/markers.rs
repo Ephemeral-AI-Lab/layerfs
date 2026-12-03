@@ -80,7 +80,8 @@ fn file_has_markers(
         let mut cursor = RangeCursor::new(reader, state, &mut pages, traverse)?;
         let mut scan = MarkerScan::default();
         let mut start = 0;
-        while start < len {
+        // A NUL or invalid UTF-8 byte settles the answer: stop after its window.
+        while start < len && !scan.binary {
             let end = start.saturating_add(SCAN_WINDOW_BYTES).min(len);
             cursor.read_segment(start..end, &mut scan, &mut pages)?;
             start = end;
@@ -89,8 +90,9 @@ fn file_has_markers(
     })
 }
 
-/// Validates the whole file as text and drains every range, including after
-/// a complete block or a binary byte, so a late provider error still refuses.
+/// Validates the file as text and drains every range after a complete block,
+/// so a late provider error still refuses. The caller stops at the first
+/// window with a NUL or invalid UTF-8 byte: no later byte can make it text.
 #[derive(Default)]
 struct MarkerScan {
     block: MarkerBlock,
