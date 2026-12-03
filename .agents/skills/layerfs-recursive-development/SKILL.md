@@ -16,6 +16,6 @@ pieces, the layout per stack and the rules), then the reference for the work:
 | --- | --- |
 | [setup.md](../../../docs/recursive_development/references/postgresql/setup.md) | Setting up a PostgreSQL Store shared by a macOS host and Docker |
 | [rust.md](../../../docs/recursive_development/references/postgresql/rust.md) | Rust: source and build output, Sandbox and macOS loops, two agents on one Branch |
-| [node.md](../../../docs/recursive_development/references/postgresql/node.md) | Node: one project with `node_modules` and `/.lww` |
+| [node.md](../../../docs/recursive_development/references/postgresql/node.md) | Node: one project with `node_modules` and `/.lww`; build output stays out of Commits |
 | [workflow.md](../../../docs/recursive_development/references/postgresql/workflow.md) | Syncing with GitHub, delivering, privileged tests, Store health, measured times |
 | [multi-repo.md](../../../docs/recursive_development/references/postgresql/multi-repo.md) | LayerFS and dsh-layerfs together, several agents |

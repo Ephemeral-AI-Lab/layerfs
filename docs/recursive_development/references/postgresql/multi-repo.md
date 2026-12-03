@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | `<store>` | `<store>/layerfs` | Rust source ([rust.md](rust.md)) |
 | `<build>`, a second Store | `<build>/layerfs-target` | Rust build output: `base`, `mac-base` ([rust.md](rust.md)) |
-| `<store>` | `<store>/dsh-layerfs` | Node, one project: source, `node_modules` and `lib/` with `/.lww` = `%include .gitignore` ([node.md](node.md)) |
+| `<store>` | `<store>/dsh-layerfs` | Node, one project: source and `node_modules`, with `/.lww` = `%include .gitignore`; `lib/` is rebuilt in each mount, never committed ([node.md](node.md)) |
 
 Do not give each repository its own Store:
 
@@ -144,9 +144,10 @@ from the start:
    Use a private folder and port, never the running app's.
 5. **Iterate against one build.** Change LayerFS, rebuild the CLI and daemon
    (a warm `mac-base` fork rebuilds a small change in seconds), rerun the
-   dsh-layerfs tests the change touches, and commit both Branches when
-   useful. The two Branch heads together record which LayerFS build the UI
-   was tested with.
+   dsh-layerfs tests the change touches. Source edits are already on both
+   Branches, since each `file` call is a Commit; unmount the build mounts
+   with `--discard` ([node.md](node.md#the-loop)). The two Branch heads
+   together record which LayerFS build the UI was tested with.
 6. **Deliver in order.** Publish the LayerFS task to `<store>/layerfs`
    `main` first (with its Linux mount proof when it touches mount code),
    then the dsh-layerfs one, which records the LayerFS commit it was tested

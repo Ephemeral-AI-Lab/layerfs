@@ -32,7 +32,7 @@ commands.
 | Stack | Layout | Why | Reference |
 | --- | --- | --- | --- |
 | **Rust** | One Store, **two projects**: source, and build output (`target/`) | Cargo writes everything to one folder that `CARGO_TARGET_DIR` can move anywhere; build output grows fast and only grows in history, so it gets its own history that can be reset without touching source | [rust.md](references/postgresql/rust.md) |
-| **Node** | One Store, **one project**: source, `node_modules` and build output together, with `/.lww` = `%include .gitignore` | Node finds `node_modules` by walking up from the importing file, so it must sit in the tree; it changes only when dependencies do, and it deduplicates across Branches | [node.md](references/postgresql/node.md) |
+| **Node** | One Store, **one project**: source and `node_modules` together, with `/.lww` = `%include .gitignore`; build output is rebuilt in each mount and never committed | Node finds `node_modules` by walking up from the importing file, so it must sit in the tree; it changes only when dependencies do, and it deduplicates across Branches | [node.md](references/postgresql/node.md) |
 | A new Rust project built from scratch inside LayerFS, merged often between Branches | One project, as quarry-v2 did, is also proven | Merges and publishes carry the warm build; costs source history size | [rust.md](references/postgresql/rust.md#one-project-instead) |
 
 Use **one Store** for a team's projects unless a cache must be reset as a
@@ -177,7 +177,7 @@ These assume a PostgreSQL Store shared by the host and a Docker machine.
 | --- | --- |
 | [setup.md](references/postgresql/setup.md) | PostgreSQL (yours, local or remote; a light local example), machines, the Store, projects, a development image |
 | [rust.md](references/postgresql/rust.md) | Source and build output in two projects; the Sandbox and macOS loops; measured costs |
-| [node.md](references/postgresql/node.md) | One project with `node_modules`; `/.lww`; when to split |
+| [node.md](references/postgresql/node.md) | One project with `node_modules`; measured costs; keeping build output out of Commits; `/.lww`; when to split |
 | [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, measured times |
 | [compaction.md](references/postgresql/compaction.md) | What each removal frees, removing softly during work, `store compact` in a quiet window, what compaction cannot reclaim |
 | [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests |
