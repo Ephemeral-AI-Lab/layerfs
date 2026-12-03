@@ -190,7 +190,9 @@ pub fn start_daemon(
             format!("no Sandbox {id} runs on this machine"),
         )
     })?;
-    let sandbox_name = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
+    // the environment's own recorded name: a home made before c2 keeps its
+    // 8-hex folder (#980)
+    let sandbox_name = crate::record::reopen::environment_name(host, id, &environment)?;
     let env_dir = runtime
         .native_paths(&sandbox_name)
         .map_err(failed)?

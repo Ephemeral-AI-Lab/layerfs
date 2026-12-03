@@ -99,8 +99,10 @@ pub const PREFIX: &str = "layerfs-";
 
 /// A new Sandbox `id`'s runtime name (its id is its name in the home), on
 /// every backend: `<prefix><id>`. The prefix is the deployment's
-/// (`layerfs-<home id8>-` from the home; `layerfs-` by default), so a
-/// Sandbox's directory says whose it is.
+/// (`layerfs-<home id16>-` from the home, layerfs-project#752 c2;
+/// `layerfs-` by default), so a Sandbox's directory says whose it is. A
+/// Sandbox a home made before c2 keeps its `layerfs-<home id8>-` name
+/// ([`crate::record::reopen::environment_name`], #980).
 pub fn sandbox_name(deploy: Option<&Deploy>, id: &str) -> Result<String, SdkRefusal> {
     let prefix = deploy
         .and_then(|d| d.container_prefix.as_deref())
