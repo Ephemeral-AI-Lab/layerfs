@@ -537,6 +537,79 @@ impl AuthenticatedObjects for CanonicalClient {
         Some(&self.cache.decoded)
     }
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.demand(ids, DEMAND_BYTES, |misses| {
+            self.source.read_canonical_batch(misses)
+        })
+    }
+
+    /// Cached objects' lengths without a copy; the misses asked of the
+    /// provider in one lookup (#272). A memory-only client has no answer.
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        if self.resident {
+            return Ok(None);
+        }
+        if ids.len() > DEMAND_IDS {
+            return Err(ContentError::BoundedCapacityExceeded {
+                what: "base demand ids",
+                limit: DEMAND_IDS as u64,
+                actual: ids.len() as u64,
+            });
+        }
+        let mut lengths = vec![0; ids.len()];
+        let mut misses = Vec::new();
+        {
+            let state = self.state()?;
+            for (index, id) in ids.iter().enumerate() {
+                match state.cache.canonical_len(*id) {
+                    Some(length) => lengths[index] = length,
+                    None => misses.push((index, *id)),
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(Some(lengths));
+        }
+        let demand: Vec<_> = misses.iter().map(|(_, id)| *id).collect();
+        let Some(found) = self.source.canonical_lengths(&demand)? else {
+            return Ok(None);
+        };
+        if found.len() != demand.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: demand.len(),
+                returned: found.len(),
+            });
+        }
+        for ((index, _), length) in misses.into_iter().zip(found) {
+            lengths[index] = length;
+        }
+        Ok(Some(lengths))
+    }
+
+    /// [`Self::read_canonical_batch`] within `bytes`: the misses are
+    /// demanded within what the hits left of it.
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        let limit = bytes.min(DEMAND_BYTES);
+        self.demand(ids, limit, |misses| {
+            self.source
+                .read_canonical_batch_within(misses, limit, scope)
+        })
+    }
+}
+
+impl CanonicalClient {
+    /// One demand: hits from the cache, misses from `upstream` in one
+    /// batch, the whole within `limit` canonical bytes.
+    fn demand(
+        &self,
+        ids: &[ObjectId],
+        limit: usize,
+        upstream: impl FnOnce(&[ObjectId]) -> ContentResult<Vec<Vec<u8>>>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
         if ids.len() > DEMAND_IDS {
             return Err(ContentError::BoundedCapacityExceeded {
                 what: "base demand ids",
@@ -559,7 +632,7 @@ impl AuthenticatedObjects for CanonicalClient {
                 if self.resident && !state.cache.within(*id, RESIDENT_BYTES) {
                     return Err(NOT_RESIDENT);
                 }
-                if let Some(value) = state.cache.get(*id, DEMAND_BYTES - cached_bytes)? {
+                if let Some(value) = state.cache.get(*id, limit.saturating_sub(cached_bytes))? {
                     cached_bytes += value.len();
                     values[index] = Some(value);
                     state.work.cache_hits = state.work.cache_hits.saturating_add(1);
@@ -575,7 +648,7 @@ impl AuthenticatedObjects for CanonicalClient {
         // No cache lock spans transport, provider service or authentication.
         if !misses.is_empty() {
             let demand: Vec<_> = misses.iter().map(|(_, id)| *id).collect();
-            let fetched = self.source.read_canonical_batch(&demand)?;
+            let fetched = upstream(&demand)?;
             if fetched.len() != misses.len() {
                 return Err(ContentError::BatchCardinality {
                     requested: misses.len(),
@@ -605,10 +678,10 @@ impl AuthenticatedObjects for CanonicalClient {
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(ContentError::LengthOverflow)?;
-            if bytes > DEMAND_BYTES {
+            if bytes > limit {
                 return Err(ContentError::BoundedCapacityExceeded {
                     what: "base demand bytes",
-                    limit: DEMAND_BYTES as u64,
+                    limit: limit as u64,
                     actual: bytes as u64,
                 });
             }

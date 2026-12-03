@@ -6,6 +6,7 @@ use std::str;
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::text::{has_markers, MarkerBlock};
+use crate::compare::memo::Memo;
 use crate::compare::text::{as_text, MAXIMUM_TEXT_BYTES};
 use crate::compare::tree::TreeTable;
 use crate::error::{ContentError, ContentResult};
@@ -27,17 +28,20 @@ pub fn paths_with_markers(
     paths: &[String],
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<Vec<String>> {
-    let tree = TreeTable::open(reader, root)?;
+    // Path lookups share their upper tree pages through one memo (#272);
+    // file payload is read past it, so it never holds file bytes.
+    let pages = Memo::new(reader);
+    let tree = TreeTable::open(&pages, root)?;
     let mut out = Vec::new();
     'paths: for path in paths {
         let mut serial = tree.root_serial();
         for name in path.split('/').filter(|name| !name.is_empty()) {
-            match tree.lookup(reader, serial, &PathName::new(name)?)? {
+            match tree.lookup(&pages, serial, &PathName::new(name)?)? {
                 Some(child) => serial = child,
                 None => continue 'paths,
             }
         }
-        let Some(value) = tree.value(reader, serial)? else {
+        let Some(value) = tree.value(&pages, serial)? else {
             continue;
         };
         if value.kind != InodeKind::RegularFile {
