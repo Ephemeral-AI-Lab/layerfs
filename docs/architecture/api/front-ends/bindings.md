@@ -83,6 +83,7 @@ links it and holds the build and type scripts.
 | [`package.test.mjs`](../../../../api/node/test/drift/package.test.mjs) | licence, file list, `engines`, and `index.d.ts` equal to what the table generates |
 | [`close.test.mjs`](../../../../api/node/test/calls/close.test.mjs) | `close()`, the one function outside the table |
 | [`concurrency.test.mjs`](../../../../api/node/test/calls/concurrency.test.mjs) | eight calls blocked in a read leave a fast call and `fs.readFile` runnable in a child Node with a pool of four; a Node Worker can shut down while its native calls complete and the parent can still make calls |
+| [`panic.test.mjs`](../../../../api/node/test/native/panic.test.mjs) | a panic refuses one Node call after its events while two calls in flight still settle, using the test-only addon (`cargo +1.85.1 build --offline --locked -p layerfs-node --example test_addon`) |
 | [`doctor.test.mjs`](../../../../api/node/test/calls/doctor.test.mjs) | `home.doctor` and its siblings as table calls that change nothing; `home.leftovers` and `home.prune` are gone |
 | [`coverage.test.mjs`](../../../../api/node/test/drift/coverage.test.mjs), [`front-ends.test.mjs`](../../../../api/node/test/contract/front-ends.test.mjs) | the [coverage matrix](../calls/coverage.md) and cross-front-end answers |
 

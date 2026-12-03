@@ -14,7 +14,7 @@ use std::thread::Builder;
 /// The call table as JSON text.
 #[napi]
 pub fn table() -> String {
-    layerfs_api::table_json()
+    crate::table_json()
 }
 
 /// Cancellation shared by one JavaScript call and its native task.
@@ -151,7 +151,7 @@ impl Calls {
                     delivery.lock().unwrap().send(&id, true, event);
                 }
             };
-            let answer = layerfs_api::call_json_cancellable(
+            let answer = crate::call_json_cancellable(
                 root.as_deref(),
                 scope.as_deref(),
                 &name,

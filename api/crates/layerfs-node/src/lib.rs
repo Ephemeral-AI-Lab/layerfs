@@ -6,4 +6,6 @@
 //! Nothing is retried here.
 mod call;
 
+use layerfs_api::{call_json_cancellable, table_json};
+
 pub use call::{close, table, Calls, Cancellation};
