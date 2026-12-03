@@ -87,9 +87,9 @@ struct Frontier {
 /// later range of one cursor, or by the pass that follows the one that read it -
 /// is served from here, so the provider demand (and the `nodes_read` charge that
 /// goes with it) happens once. The cache is bounded by
-/// [`READ_NAVIGATION_CACHE_PAGES`] and emptied wholesale when it overflows, which
-/// keeps a long operation's retained pages inside a declared ceiling instead of
-/// growing with the file.
+/// [`READ_NAVIGATION_CACHE_PAGES`]. On overflow a navigation wave preserves its
+/// active hits and releases all other cached pages, keeping retained pages
+/// inside a declared ceiling.
 #[derive(Default)]
 pub struct PageCache {
     pages: std::collections::HashMap<(ObjectId, bool), Vec<u8>>,
@@ -118,21 +118,24 @@ impl PageCache {
 
     /// Holds one page.
     ///
-    /// The bound is enforced by [`PageCache::make_room_for`] before a batch is
-    /// inserted, never here: a page this call has just been handed must stay
-    /// readable by the pass that is about to use it.
+    /// The bound is enforced before a batch is inserted. A page this call
+    /// has just been handed must stay readable by the pass about to use it.
     pub fn insert(&mut self, id: ObjectId, root: bool, canonical: Vec<u8>) {
         self.pages.insert((id, root), canonical);
     }
 
     /// Empties the cache when `incoming` more pages would exceed the bound.
     ///
-    /// The eviction is wholesale rather than per page: a page is only useful
-    /// through the traversal that reached it, so dropping all of them is the state
-    /// that keeps the bound honest without a replacement policy.
+    /// Use this when none of the existing pages are needed by the active read.
     pub fn make_room_for(&mut self, incoming: usize) {
         if self.pages.len() + incoming > self.limit {
             self.pages.clear();
+        }
+    }
+
+    fn make_room_for_wave(&mut self, incoming: usize, wanted: &[(ObjectId, bool)]) {
+        if self.pages.len() + incoming > self.limit {
+            self.pages.retain(|key, _| wanted.contains(key));
         }
     }
 
@@ -179,8 +182,8 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
     /// page this call read, and only the read ones are charged - the same order
     /// and the same grouping one uncached navigation wave produces. A page is
     /// cached as it is decoded, so a later range of the same cursor never asks
-    /// the provider for it again; the cache is emptied wholesale rather than
-    /// page by page once it would exceed [`READ_NAVIGATION_CACHE_PAGES`].
+    /// the provider for it again while it remains cached. Overflow releases
+    /// pages outside the active wave.
     fn pages(&mut self, nodes: &[&Frontier]) -> ContentResult<Vec<Vec<u8>>> {
         let mut wanted: Vec<(ObjectId, bool)> = Vec::new();
         for node in nodes {
@@ -196,7 +199,7 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
             }
         }
         if !missing.is_empty() {
-            self.cache.make_room_for(missing.len());
+            self.cache.make_room_for_wave(missing.len(), &wanted);
             let ids: Vec<ObjectId> = missing.iter().map(|(id, _)| *id).collect();
             let values = self
                 .reader

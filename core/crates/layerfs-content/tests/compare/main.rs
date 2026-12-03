@@ -1,6 +1,7 @@
 mod across;
 mod full_resume;
 mod large_text;
+mod markers;
 mod memo;
 mod read_ahead;
 mod root_changes;

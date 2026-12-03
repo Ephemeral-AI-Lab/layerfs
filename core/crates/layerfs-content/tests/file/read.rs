@@ -2,7 +2,10 @@
 
 use crate::support;
 
-use layerfs_content::file::mapping::{decode_file_state, emit_file_state, ExtentBuilder};
+use layerfs_content::file::mapping::{
+    decode_file_state, emit_file_state, ExtentBuilder, PageCache, RangeCursor, MAX_ENTRIES,
+    READ_NAVIGATION_CACHE_PAGES,
+};
 use layerfs_content::{read_all, read_range, ConstructionPolicy, ContentError, ObjectRole};
 use support::{
     build_file, disabled_scope, mapping_page_sizes, noise, patterned, read_back, repeat,
@@ -791,4 +794,39 @@ fn a_range_read_serves_a_tree_with_more_than_one_branch_level() {
             "range {range:?} is served byte-exactly"
         );
     }
+}
+
+#[test]
+fn range_cursor_keeps_active_wave_hits_when_the_page_cache_fills() {
+    let policy = ConstructionPolicy::frozen_default();
+    let mut store = MemoryStore::new();
+    let mut builder = ExtentBuilder::new(&policy.capacities());
+    let leaves = READ_NAVIGATION_CACHE_PAGES + 1;
+    let expected: Vec<u8> = (0..leaves * MAX_ENTRIES)
+        .map(|index| (index / MAX_ENTRIES) as u8)
+        .collect();
+    for byte in &expected {
+        builder
+            .push_chunk(std::slice::from_ref(byte), None, &mut store)
+            .unwrap();
+    }
+    let build = builder.finish(&mut store).unwrap();
+    let root = emit_file_state(&mut store, build.root.unwrap()).unwrap();
+    let state = decode_file_state(store.canonical(root).unwrap()).unwrap();
+    assert_eq!(state.tree_level, 1);
+    let mut pages = PageCache::new();
+    let mut out = Vec::new();
+    disabled_scope(|scope| {
+        let mut cursor = RangeCursor::new(&store, state, &mut pages, scope)?;
+        // The first range fills the cache with the root and 63 leaves. The
+        // next range starts in the last cached leaf and needs two new leaves.
+        let split = ((READ_NAVIGATION_CACHE_PAGES - 1) * MAX_ENTRIES - 1) as u64;
+        let initial = cursor.read_segment(0..split, &mut out, &mut pages)?;
+        assert_eq!(initial.nodes_read as usize, READ_NAVIGATION_CACHE_PAGES);
+        let complete = cursor.read_segment(split..state.logical_len, &mut out, &mut pages)?;
+        assert_eq!(complete.nodes_read as usize, leaves + 1);
+        Ok::<_, ContentError>(())
+    })
+    .unwrap();
+    assert_eq!(out, expected);
 }

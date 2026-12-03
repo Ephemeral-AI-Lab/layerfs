@@ -6,6 +6,7 @@
 mod bytes;
 mod changed_activity;
 mod commit;
+mod conflict_markers;
 mod failures;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

@@ -163,7 +163,14 @@ matched on both sides (`match_lines`) split the texts into chunks.
 | --- | --- | --- |
 | Labels | `branch.merge`: `<left>@<commit>` and `<right>@<commit>`; merge-on-commit: `workspace` and `<branch>@<head>` | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 | `has_markers` | true when a text holds an opening line, a later `=======` line and a later closing line | [`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs) |
-| `paths_with_markers` | named paths that are bounded text files with a complete block; merge-on-commit refuses a Commit while a conflicted path still has one | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
+| `paths_with_markers` | Reads the named regular files and returns the paths with a complete block in valid UTF-8 text without NUL bytes. Merge-on-commit checks only the pending conflict paths and refuses a Commit while one still has a block. | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
+
+The 1 MiB input limit applies to the three-way text merge. Its output can
+exceed that limit. A later Commit checks an oversized pending conflict in
+ascending 1 MiB read windows with a bounded mapping page cache, keeping
+only the marker state, a line prefix and any incomplete UTF-8 character
+between reads. The check validates the whole file and propagates read
+failures even after it finds a complete block.
 
 A merged or marker file takes the kind and metadata of the side it came
 from (`like`) and is constructed with `construct_bytes` into the merge's

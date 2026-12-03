@@ -201,6 +201,7 @@ lines to the newer version.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Largest file compared or merged line by line | `MAXIMUM_TEXT_BYTES` 1 MiB; larger is binary | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
+| Marker check above the text merge limit | Pending conflict paths are read in 1 MiB windows with bounded mapping and parser state | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
 | Line-diff table | `MAXIMUM_DIFF_CELLS` 2^20 cells, then unique-line matching | same |
 | Changed inodes a plan accepts | `MAXIMUM_CHANGED` 65,536; past it `Plan::make` is `None` and the caller walks fully | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
 | Comparison memo | `MEMO_PAGES` 256; a batch size mismatch is `BatchCardinality` | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
