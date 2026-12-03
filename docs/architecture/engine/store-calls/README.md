@@ -129,7 +129,7 @@ See [SQLite open](../store/sqlite.md) and
 
 | Field or constant | Meaning | Source |
 | --- | --- | --- |
-| `CALLS` = 64 | Private Workspaces one process holds at once (one per SDK binding worker thread); `bind` refuses `Capacity` at the limit. | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
+| `CALLS` = 64 | Private Workspaces one open Store binds at once (per `StoreService`, not per process): the admission of the SDK binding's concurrent Workspace binds (the Node front end runs a thread per call); `bind` refuses `Failed` with `Capacity: …` at the limit. | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
 | `CACHE_BYTES` = 64 KiB | The Store's shared immutable-object cache. | same |
 | `PAGER_KIB` = 4096 | Each private overlay's page cache, so one write window's transaction does not spill. | same |
 | `retained` | Private Workspaces whose Commit outcome is uncertain, kept with their failure until `close`. | same |

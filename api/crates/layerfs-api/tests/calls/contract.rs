@@ -887,6 +887,22 @@ fn the_codes_and_their_fold_are_the_specification_s() {
 }
 
 #[test]
+fn a_call_that_never_ran_is_refused_in_the_form_asked() {
+    use layerfs_api::dispatch::not_run;
+    assert_eq!(
+        not_run("Unavailable", "no thread for the call", false),
+        r#"{"refused":{"error":"Unavailable","message":"no thread for the call"}}"#
+    );
+    assert_eq!(
+        not_run("Unavailable", "no thread for the call", true),
+        concat!(
+            r#"{"refused":{"error":"Unavailable","message":"no thread for the call","#,
+            r#""fix":null,"detail":null}}"#
+        )
+    );
+}
+
+#[test]
 fn the_states_their_companions_and_the_progress_event_are_the_specification_s() {
     let spec = read(SPEC);
     assert_eq!(WORDS.to_vec(), texts(at(&spec, "states")));

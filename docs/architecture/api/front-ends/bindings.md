@@ -27,8 +27,10 @@ library.
 ```text
 api/crates/layerfs-node (cdylib, napi 2.16, napi4)
   call.rs  table()  -> layerfs_api::table_json()
-           call()   -> AsyncTask: call_json once; events -> threadsafe fn
-           close()  -> layerfs_api::close(): close_idle(0), end_idle_sessions(250 ms)
+           call()   -> a thread per call: call_json once; events and
+                       the answer -> threadsafe fns
+           close()  -> layerfs_api::close(): close_idle(0),
+                       end_idle_sessions(250 ms)
 api/node/src
   index.js    table, families, client(), bind(), close(),
               default export (all ten families) and named family exports
@@ -39,12 +41,13 @@ api/node/src
 ```
 
 ```text
-JS thread                           napi worker thread
+JS thread                           the call's own thread
 lfs.file.read(p, b, path, {..})
  | split positionals / options; functions kept in `on`
- +--- native.call(name, args, home, scope, onEvent) --->  call_json once
+ +--- native.call(name, args, home, scope, onEvent) --------->  spawn a thread;
+ |                                                         call_json once
  <-- onEvent(text) (own handle, counted) -------------- each event
- <-- '{"events":n,"answer":{...}}' ---------------------
+ <-- '{"events":n,"answer":{...}}' -------------------  resolve, a threadsafe fn
  | wait until n events delivered
  v answer.value, or throw LayerFSError
 ```
@@ -55,6 +58,7 @@ lfs.file.read(p, b, path, {..})
 | Options object | a trailing plain object is the options when there are more values than positionals, or when its slot is not a `json` positional, so an optional positional can be left off | `bind` |
 | `stream: true` | without `stdout`/`stderr` functions, output goes to `process.stdout`/`process.stderr` | `bind` |
 | Event order | the addon counts each event it queued; the call settles only after that many were delivered. Events wait in an unbounded queue (`create_threadsafe_function(0, …)`, `Blocking`), so a slow handler does not slow the call | [`call.rs`](../../../../api/crates/layerfs-node/src/call.rs) |
+| Thread | each call runs on a thread of its own (`layerfs-call`), started per call and left to end: Node's worker pool (`UV_THREADPOOL_SIZE` 4), which also serves `fs`, stays free, so long calls starve neither each other nor other work (layerfs-project#210); a call that would bind a private Workspace beyond the open Store's admission (`CALLS`, 64 at once per Store) is refused `Failed` with the bind's text (`Capacity: …`). The promise is settled through the `resolve` of `Promise.withResolvers()` as a threadsafe function; a call with no thread for it is refused `Unavailable` before anything ran, with no call-log line. A panic inside the call is caught by the library (`Unknown`, [Uncertain outcomes](../calls/errors-and-events.md#uncertain-outcomes)) before it could reach napi's `extern "C"` boundary, so the process lives | [`call.rs`](../../../../api/crates/layerfs-node/src/call.rs), [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) `CALLS` |
 | A throwing handler | a synchronous throw becomes `process.emitWarning(…, "LayerFSHandlerWarning")` and the call goes on; an `async` handler's rejection is not awaited | `bind` |
 | Values in | `bigint` as exact digits (the library refuses past signed 64 bits); `number` only when safe or a fraction; `NaN`, `±Infinity`, unsafe integers, `Map`, `Set`, `ArrayBuffer`, typed arrays other than `Uint8Array`, `DataView`, functions, symbols, cycles and lone surrogates refused `InvalidInput` before any call; `Uint8Array`/`Buffer` → `{ base64 }` | [`values.js`](../../../../api/node/src/values.js) |
 | Values out | a whole number as `number` when safe, else `bigint`; `{ base64 }` → `Buffer`, so exec output is a `string` or a `Buffer` per event. A map whose only key is `base64` with base64 text is bytes both ways | [`values.js`](../../../../api/node/src/values.js) |
@@ -78,6 +82,7 @@ links it and holds the build and type scripts.
 | [`native.test.mjs`](../../../../api/node/test/native/native.test.mjs) | a missing addon is one clear error; `LAYERFS_NATIVE` wins; no fallback is tried |
 | [`package.test.mjs`](../../../../api/node/test/drift/package.test.mjs) | licence, file list, `engines`, and `index.d.ts` equal to what the table generates |
 | [`close.test.mjs`](../../../../api/node/test/calls/close.test.mjs) | `close()`, the one function outside the table |
+| [`concurrency.test.mjs`](../../../../api/node/test/calls/concurrency.test.mjs) | eight calls blocked in a read leave a fast call and `fs.readFile` runnable, in a child Node with a pool of four |
 | [`doctor.test.mjs`](../../../../api/node/test/calls/doctor.test.mjs) | `home.doctor` and its siblings as table calls that change nothing; `home.leftovers` and `home.prune` are gone |
 | [`coverage.test.mjs`](../../../../api/node/test/drift/coverage.test.mjs), [`front-ends.test.mjs`](../../../../api/node/test/contract/front-ends.test.mjs) | the [coverage matrix](../calls/coverage.md) and cross-front-end answers |
 
