@@ -5,7 +5,7 @@
 use crate::common;
 use crate::harness;
 use common::name;
-use harness::{create, mkdir, Bench, T1, T2};
+use harness::{create, mkdir, rename, Bench, T1, T2};
 use layerfs_content::{
     filesystem::{
         update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects,
@@ -508,6 +508,87 @@ fn an_open_visit_decides_a_regular_file_and_records_its_descriptor_alone() {
     assert_eq!(remaining.3.kernel_entries, before.3.kernel_entries + 1);
     assert_eq!(remaining.3.file_custody, before.3.file_custody + 1);
     assert_eq!(remaining.3.file_handles, before.3.file_handles);
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
+#[test]
+fn writeback_rename_watches_the_inode_until_its_last_writable_handle_closes() {
+    let b = Bench::new("kernel-visit-watched-rename");
+    let mount = b.overlay.create_kernel_mount_named(1, true).unwrap();
+    reference(&b, mount, "file");
+    let facts = VisitFacts::default();
+    let make = |request, child, writable| {
+        let serial = b.workspace.next_serial(&b.allocator).unwrap();
+        let outcome = mutate(
+            &b,
+            resident(&b),
+            KernelVisitRequest {
+                open: writable,
+                ..named(mount, request, create(1, child), Some(serial), T1, &facts)
+            },
+        );
+        let Ok(JobOutcome::Applied { publication, .. }) = outcome.result else {
+            panic!("CREATE {child} failed: {outcome:?}");
+        };
+        b.overlay.reply_attempted(publication).unwrap();
+        (serial, outcome.file)
+    };
+    let (serial, first) = make(30, "watched", Some(true));
+    let first = first.unwrap();
+    let (other, _) = make(31, "unrelated", None);
+    let descriptor = |request, serial, writable| {
+        open(&b, empty(), mount, request, serial, writable, &facts)
+            .1
+            .unwrap()
+    };
+    let second = descriptor(32, serial, true);
+    let same_inode_reader = descriptor(33, serial, false);
+    let unrelated_readers: Vec<_> = (128..256)
+        .map(|request| descriptor(request, other, false))
+        .collect();
+    let close = |file: OpenFile| {
+        b.overlay
+            .kernel_close_file(mount, file.serial(), file.owner_id())
+            .unwrap();
+    };
+    let move_name = |request, from, to| {
+        let outcome = mutate(
+            &b,
+            resident(&b),
+            named(
+                mount,
+                request,
+                rename((1, from), (1, to), false, None),
+                None,
+                T2,
+                &facts,
+            ),
+        );
+        let Ok(JobOutcome::Applied { publication, .. }) = outcome.result else {
+            panic!("RENAME {from} to {to} failed: {outcome:?}");
+        };
+        b.overlay.reply_attempted(publication).unwrap();
+    };
+
+    assert_eq!(b.overlay.writable_kernel_files().unwrap(), vec![serial]);
+    close(first);
+    b.overlay.watch_renames().unwrap();
+    move_name(34, "watched", "renamed");
+    close(second);
+    assert!(matches!(
+        b.overlay.capture(),
+        Err(OverlayError::RenamedWhileOpen)
+    ));
+
+    b.overlay.watch_renames().unwrap();
+    assert!(b.overlay.writable_kernel_files().unwrap().is_empty());
+    move_name(35, "renamed", "safe");
+    assert!(b.overlay.capture().is_ok());
+
+    close(same_inode_reader);
+    for reader in unrelated_readers {
+        close(reader);
+    }
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 

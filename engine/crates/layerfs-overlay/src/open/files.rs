@@ -1,5 +1,29 @@
 //! Open-file reference counts.
-use crate::{OverlayError, OverlayResult, ReferenceKind};
+use super::OpenState;
+use crate::{OpenFile, OverlayError, OverlayResult, ReferenceKind};
+
+impl OpenState {
+    /// Changes the writeback index in the same job as the exact descriptor.
+    pub fn kernel_writer(&mut self, mount: u64, file: OpenFile, add: bool) -> OverlayResult<()> {
+        if !file.writable || self.naming.rows.get(&()) != Some(&mount) {
+            return Ok(());
+        }
+        let key = (mount, file.serial);
+        let held = self.kernel_writers.rows.get(&key).copied().unwrap_or(0);
+        let count = if add {
+            held.checked_add(1)
+        } else {
+            held.checked_sub(1)
+        }
+        .ok_or(OverlayError::Stale)?;
+        if count == 0 {
+            self.kernel_writers.remove(key);
+        } else {
+            self.kernel_writers.put(key, count);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FileReferences {

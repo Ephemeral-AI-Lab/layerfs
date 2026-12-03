@@ -85,15 +85,15 @@ impl<R: Ord + Copy, V: Copy> OwnerTable<R, V> {
         self.owners.put(owner, (value, request));
         Ok(())
     }
-    /// Removes the owner's value if `exact` accepts it; otherwise Stale.
-    pub fn remove(&mut self, owner: u64, exact: impl FnOnce(&V) -> bool) -> OverlayResult<()> {
+    /// Removes the owner's value if `exact` accepts it and returns its request.
+    pub fn remove(&mut self, owner: u64, exact: impl FnOnce(&V) -> bool) -> OverlayResult<R> {
         let (held, request) = self.get(owner).ok_or(OverlayError::Stale)?;
         if !exact(&held) {
             return Err(OverlayError::Stale);
         }
         self.owners.remove(owner);
         self.requests.remove(request);
-        Ok(())
+        Ok(request)
     }
     pub fn len(&self) -> usize {
         self.owners.rows.len()

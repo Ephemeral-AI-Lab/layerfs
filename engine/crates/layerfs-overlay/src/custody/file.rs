@@ -136,12 +136,10 @@ impl Overlay {
             serial,
             writable,
         };
-        self.open.borrow_mut().files.insert(
-            owner,
-            (mount, request),
-            file,
-            "duplicate open request",
-        )?;
+        let mut open = self.open.borrow_mut();
+        open.files
+            .insert(owner, (mount, request), file, "duplicate open request")?;
+        open.kernel_writer(mount, file, true)?;
         Ok(file)
     }
 
@@ -188,10 +186,11 @@ impl Overlay {
     }
     /// Closes a descriptor whose row and Workspace row this job has read.
     pub(crate) fn close_held_file(&self, file: OpenFile) -> OverlayResult<()> {
-        self.open
-            .borrow_mut()
-            .files
-            .remove(file.owner, |held| *held == file)?;
+        {
+            let mut open = self.open.borrow_mut();
+            let (mount, _) = open.files.remove(file.owner, |held| *held == file)?;
+            open.kernel_writer(mount, file, false)?;
+        }
         self.file_ref(integer(file.serial)?, ReferenceKind::File, false)?;
         Ok(())
     }

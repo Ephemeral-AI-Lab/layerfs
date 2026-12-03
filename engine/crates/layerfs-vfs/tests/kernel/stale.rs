@@ -17,7 +17,7 @@
 use crate::common;
 use crate::harness;
 use common::name;
-use harness::{rename, unlink, Bench, T1};
+use harness::{link, rename, unlink, Bench, T1};
 use layerfs_content::{
     filesystem::{
         limits::MAXIMUM_NAME_BYTES, update_filesystem, DirectoryUpdate, FilesystemInput,
@@ -25,7 +25,10 @@ use layerfs_content::{
     },
     ContentError,
 };
-use layerfs_overlay::{Inode, KernelDirectory, KernelMount, OpenFile, OverlayError};
+use layerfs_overlay::{
+    Binding, Changes, DirectoryEntryChange, Inode, KernelDirectory, KernelEffect, KernelMount,
+    OpenFile, OverlayError,
+};
 use layerfs_vfs::{
     CanonicalCache, CanonicalClient, JobOutcome, KernelDirectoryRead, KernelInput,
     KernelReadDecision, KernelReadOperation, KernelVisitRequest, Operation, Refusal, VisitFacts,
@@ -607,4 +610,113 @@ fn a_writeback_mount_records_the_kernel_names_of_the_files_it_references() {
     assert_eq!(value(&b, plain, 1, lookup(1, "store")).serial, 6);
     assert_eq!(value(&b, plain, 6, lookup(6, "moved")).serial, 2);
     assert!(b.overlay.kernel_names(&[2]).unwrap().is_empty());
+}
+
+#[test]
+fn writeback_aliases_remain_exact_after_duplicate_lookups_and_rollback() {
+    let b = Bench::new("kernel-writeback-many-aliases");
+    let mount = b.overlay.create_kernel_mount_named(1, true).unwrap();
+    let initial = value(&b, mount, 1, lookup(1, "file"));
+    assert_eq!(initial.serial, 2);
+    let release_entries = || {
+        let mut entries = b.overlay.kernel_release_entries(&[2]).unwrap().unwrap();
+        entries.sort();
+        entries
+    };
+    let failed_change = |mut inode: Inode, removed: Option<&str>| {
+        let mut directory_entries = Vec::new();
+        if let Some(removed) = removed {
+            directory_entries.push(DirectoryEntryChange {
+                parent: 1,
+                name: removed.as_bytes().to_vec(),
+                binding: Binding::Removed { inherited: false },
+            });
+        } else {
+            inode.nlink += 1;
+        }
+        directory_entries.push(DirectoryEntryChange {
+            parent: 1,
+            name: b"rolled-back".to_vec(),
+            binding: Binding::Bound {
+                serial: 2,
+                inherited: false,
+            },
+        });
+        let result = b.overlay.mutate_kernel_visit(mount, 1000, 1, None, |_, _| {
+            Ok(Some((
+                Changes {
+                    inodes: vec![inode],
+                    directory_entries,
+                    ..Changes::default()
+                },
+                // An invalid reply fails after the compound changed the names.
+                KernelEffect::Entry {
+                    serial: 2,
+                    parent: 1,
+                    directory: true,
+                },
+            )))
+        });
+        assert!(matches!(
+            result,
+            Err(OverlayError::Invalid("kernel entry final"))
+        ));
+    };
+
+    // Rolling back the first new alias restores the single recorded name.
+    failed_change(initial, None);
+    let mut expected = vec![(1, b"file".to_vec())];
+    assert_eq!(release_entries(), expected);
+
+    for request in [10, 12] {
+        assert!(matches!(
+            mutate(&b, mount, request, 1, link(2, 1, "temporary")),
+            Ok(JobOutcome::Applied { .. })
+        ));
+        let current = value(&b, mount, 1, lookup(1, "temporary"));
+        failed_change(current, Some("temporary"));
+        assert_eq!(
+            release_entries(),
+            vec![(1, b"file".to_vec()), (1, b"temporary".to_vec())]
+        );
+        assert!(matches!(
+            mutate(&b, mount, request + 1, 1, unlink(1, "temporary")),
+            Ok(JobOutcome::Applied { .. })
+        ));
+        assert_eq!(release_entries(), expected);
+    }
+
+    // Keep the same byte name in two parents and record it again by LOOKUP.
+    assert_eq!(value(&b, mount, 1, lookup(1, "cache")).serial, 6);
+    for number in 0..64 {
+        let alias = format!("hard-{number:03}");
+        assert!(matches!(
+            mutate(&b, mount, 20 + number, 1, link(2, 1, &alias)),
+            Ok(JobOutcome::Applied { .. })
+        ));
+        expected.push((1, alias.into_bytes()));
+    }
+    assert!(matches!(
+        mutate(&b, mount, 100, 6, link(2, 6, "hard-000")),
+        Ok(JobOutcome::Applied { .. })
+    ));
+    expected.push((6, b"hard-000".to_vec()));
+    let current = value(&b, mount, 6, lookup(6, "hard-000"));
+    assert_eq!(current.serial, 2);
+    expected.sort();
+    assert_eq!(release_entries(), expected);
+
+    // Rollback restores the deleted name and erases the inserted name.
+    failed_change(current, Some("hard-042"));
+    assert_eq!(release_entries(), expected);
+    // Removing a name only affects that parent and leaves its other alias.
+    assert!(matches!(
+        mutate(&b, mount, 101, 1, unlink(1, "hard-000")),
+        Ok(JobOutcome::Applied { .. })
+    ));
+    expected.retain(|(parent, name)| *parent != 1 || name != b"hard-000");
+    assert_eq!(release_entries(), expected);
+    assert!(b.overlay.kernel_names(&[2]).unwrap()[0]
+        .paths
+        .contains(&vec![b"cache".to_vec(), b"hard-000".to_vec()]));
 }
