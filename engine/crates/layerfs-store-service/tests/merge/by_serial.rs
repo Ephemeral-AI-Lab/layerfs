@@ -1062,7 +1062,8 @@ fn a_new_file_with_every_name_merged_keeps_none_of_its_own_bytes() {
 /// while another writer adds a different `/conflict.txt` to the Branch. The
 /// Commit conflicts at `/conflict.txt` alone and publishes nothing. The root
 /// it installs in the Workspace holds the markers at `/conflict.txt` and
-/// leaves `/clean_alias.txt` the bytes the Workspace wrote, as one link.
+/// leaves `/clean_alias.txt` the bytes the Workspace wrote, as one link. The
+/// reply names `/conflict.txt` and the root, whose merged mtime it installs.
 #[test]
 fn a_conflict_at_one_link_of_a_new_file_leaves_its_other_link_alone() {
     let fixture = Fixture::new("serial-link-conflict", |source| {
@@ -1120,8 +1121,19 @@ fn a_conflict_at_one_link_of_a_new_file_leaves_its_other_link_alone() {
         assert!(!found.contains(" link="), "{found}");
         assert_eq!(store.links(&local, path), 1, "{path}");
     }
-    // Only the conflicted name is reported as written into the Workspace.
-    assert_eq!(written, ["/conflict.txt"]);
+    // Both sides added names at `/`, so both changed its mtime and the merge
+    // gave it the decided entry's, for a directory the head's (#352 F-052).
+    // Installing that root changes the Workspace's `/` mtime but not its
+    // mode, so `/` is written for its own metadata (#976). Of the file
+    // names, only the conflicted one is written; the other link keeps the
+    // Workspace's bytes.
+    let root = |view: &[String]| line(view, "/").expect("root bound").to_owned();
+    assert_eq!(root(&shown_view), root(&local_view));
+    assert_ne!(
+        root(&store.view(&shown, true)),
+        root(&store.view(&local, true))
+    );
+    assert_eq!(written, ["/", "/conflict.txt"]);
     fixture.cleanup();
 }
 
