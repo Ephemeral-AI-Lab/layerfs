@@ -212,8 +212,10 @@ Node    await layerfs.project.stats(project, { branch, at })
 
 Counts files, folders and symlinks by a bounded walk of the tree at the
 Branch's head (`main` by default) or, with `--at`, at one Commit of its
-history. The pin is resolved once; uncommitted Workspace changes are not
-counted. The root folder is excluded, hard links count per path and
+history. A Commit pin on a named Branch must be on the current head's
+first-parent chain, and a Commit outside that chain returns `NotFound`.
+The counts describe the saved tree and exclude uncommitted Workspace changes.
+The root folder is excluded, hard links count per path and
 symlinks are not followed. `size` is the length the counted node records,
 less the files `project hide-path` hides. The walk shares the saved-read
 work bound; past it the counts are partial and `partial: true`, never a

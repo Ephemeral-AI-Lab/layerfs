@@ -178,9 +178,13 @@ fs.diff_files {left, right}          branch.diff_commits / diff_branches
 
 ## Tree statistics
 
-`project.stats` resolves a Branch-qualified pin once, then walks its tree
+`project.stats` resolves a Branch-qualified pin, then walks its tree
 counting files, directories and symlinks (root excluded, links never
-followed). The walk is bounded by `MAXIMUM_QUERY_WORK`; when it runs out the
+followed). A Commit pin on a named Branch must be on the current head's
+first-parent chain. The Store checks a historical Commit through the indexed
+first-parent runs as the start of a one-record history page
+([`project.rs`](../../../../engine/crates/layerfs-store-service/src/families/project.rs)).
+The tree walk is bounded by `MAXIMUM_QUERY_WORK`; when it runs out the
 answer says `complete: false` with a reason, while `logical` stays the
 pin's recorded total
 ([`stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).

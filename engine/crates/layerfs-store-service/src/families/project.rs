@@ -1,10 +1,16 @@
 //! `project.stats` and `project.hide_path`.
 use crate::families::args::{invalid, project, text, Answer};
-use crate::{history::resolve, lookup, store::Store, StoreService};
+use crate::{
+    history::{resolve, saved, MAIN},
+    lookup,
+    store::{PortError, Store},
+    StoreService,
+};
 use layerfs_content::compare::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{
-    LayerStackRecord, NodeId, PathRemovalKind, PathRemovalRequest, MAXIMUM_PAGE_RECORDS,
+    CommitHistoryRequest, HistoryError, LayerStackRecord, NodeId, PathRemovalKind,
+    PathRemovalRequest, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
@@ -15,13 +21,8 @@ use std::sync::Arc;
 /// Branch's history.
 pub fn stats(service: &StoreService, args: &SdkValue) -> Answer {
     let stack = project(service, args)?;
-    let branch = args.get_text("branch").unwrap_or("main");
-    let pin = match args.get_text("commit") {
-        Some(text) => Some(resolve::commit(&service.store, &stack, text)?.text()),
-        None => None,
-    };
-    let node =
-        crate::history::saved::resolve_context(&service.store, &stack, branch, pin.as_deref())?;
+    let branch = args.get_text("branch").unwrap_or(MAIN);
+    let node = stats_pin(&service.store, &stack, branch, args.get_text("commit"))?;
     let reader = crate::filesystem::root::reader(&service.store, &stack);
     let snap = crate::filesystem::root::resolve(
         &service.store,
@@ -35,6 +36,51 @@ pub fn stats(service: &StoreService, args: &SdkValue) -> Answer {
         &snap,
         crate::families::args::text(args, "project")?,
     )
+}
+
+fn stats_pin(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    branch: &str,
+    pin: Option<&str>,
+) -> Result<NodeId, SdkRefusal> {
+    let pin = pin
+        .map(|text| resolve::commit(store, stack, text))
+        .transpose()?;
+    let id = match pin {
+        Some(resolve::Saved::Commit(record)) if branch != MAIN => record.id,
+        other => {
+            let pin = other.map(|saved| saved.text());
+            return saved::resolve_context(store, stack, branch, pin.as_deref());
+        }
+    };
+    let branch = lookup::branch(store, stack, branch)?;
+    if branch.head_commit != Some(id) {
+        // A Commit's recorded Branch describes where it was written. The
+        // history start check validates it against the current first-parent
+        // chain in a read transaction, using the catalog's indexed runs.
+        let request = CommitHistoryRequest {
+            branch: branch.id,
+            start: Some(id),
+            cursor: None,
+            limit: 1,
+        };
+        store
+            .published(|history| history.commit_history(&request))
+            .map_err(|error| match error.as_ref() {
+                PortError::History(history)
+                    if matches!(history.cause(), HistoryError::NotInHistory(_)) =>
+                {
+                    lookup::refuse(
+                        "NoSuchCommit",
+                        "saved version is not in this branch history",
+                        SdkValue::Null,
+                    )
+                }
+                _ => lookup::published(error),
+            })?;
+    }
+    Ok(NodeId::Commit(id))
 }
 
 /// The roots of the trees a read of the project can see: main's head Layer
