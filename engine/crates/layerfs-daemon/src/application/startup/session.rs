@@ -1,12 +1,17 @@
 //! The Store session a Hello answers (layerfs-project#227 D11), copied from
 //! facts the daemon already holds: no Store call, no retry, no settlement.
+//! The startup facts are read under the Application state lock; the
+//! service's own reader and custody facts are read after it is released,
+//! since a reader lock can wait on a Workspace close that waits on a Store
+//! read, and the state lock must never wait on Store I/O.
 use super::lifecycle::{Application, State};
-use crate::workspace::{Failure, Success};
+use crate::workspace::{Failure, Service, Success};
 use layerfs_history::HistoryError;
 use layerfs_protocol::daemon::{DaemonPhase, Reply, StoreSession};
 use layerfs_protocol::provision::install::RefusalKind;
 use layerfs_store_service::store::{BindError, CommitError, PortError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// What control outcomes taught the daemon about its Store session.
 #[derive(Debug, Default)]
@@ -33,13 +38,32 @@ impl SessionFacts {
     }
 }
 
+/// The Store session as far as the state lock knows it: settled, or the
+/// service whose reader and custody facts decide it once the lock is gone.
+pub(super) enum SessionRead {
+    Known(StoreSession),
+    Service(Arc<Service>),
+}
+impl SessionRead {
+    /// The session; call it with the Application state lock released.
+    pub(super) fn finish(self) -> StoreSession {
+        match self {
+            SessionRead::Known(session) => session,
+            SessionRead::Service(service) => service.store_session(),
+        }
+    }
+}
+
 impl Application {
     /// The Store session this daemon has, as it knows it now. Worst first:
-    /// `Stale`, then `Quarantined`, `Uncertain`, `Open`.
-    pub(super) fn store_session(&self, state: &State) -> StoreSession {
+    /// `Stale`, then `Quarantined`, `Uncertain`, `Open`. Under the state
+    /// lock; [`SessionRead::finish`] completes it after the lock.
+    pub(super) fn store_session(&self, state: &State) -> SessionRead {
         let startup = &state.startup;
         match startup.phase {
-            DaemonPhase::InstallPending | DaemonPhase::Installing => return StoreSession::NotOpen,
+            DaemonPhase::InstallPending | DaemonPhase::Installing => {
+                return SessionRead::Known(StoreSession::NotOpen)
+            }
             // No Store serves; an install whose outcome is unknown keeps
             // its custody, anything else failed definitely before a session.
             DaemonPhase::Retained => {
@@ -47,21 +71,21 @@ impl Application {
                     .install_failure
                     .as_ref()
                     .is_some_and(|failure| failure.refusal().kind == RefusalKind::Unknown);
-                return if unknown {
+                return SessionRead::Known(if unknown {
                     StoreSession::Uncertain
                 } else {
                     StoreSession::NotOpen
-                };
+                });
             }
             DaemonPhase::ControlReady => {}
         }
         let Some(service) = startup.service.as_ref() else {
-            return StoreSession::NotOpen;
+            return SessionRead::Known(StoreSession::NotOpen);
         };
         if self.session.stale.load(Ordering::Relaxed) {
-            return StoreSession::Stale;
+            return SessionRead::Known(StoreSession::Stale);
         }
-        service.store_session()
+        SessionRead::Service(Arc::clone(service))
     }
 }
 

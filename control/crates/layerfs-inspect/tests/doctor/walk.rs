@@ -689,13 +689,48 @@ fn cancel_gives_partial_tree() {
         children(&report.root),
         ["sandbox:a", "sandbox:b", "sandbox:c"]
     );
-    assert_eq!(find(&report.root, "sandbox:a").verdict, Verdict::ok());
-    assert!(find(&report.root, "sandbox:a").children.is_empty());
+    // sandbox:a was probed before the cancel: its daemons were never
+    // listed, so they count as one not_checked below it
+    let a = find(&report.root, "sandbox:a");
+    assert_eq!(a.verdict, Verdict::ok());
+    assert!(a.children.is_empty());
+    assert_eq!(a.not_listed, [Kind::Daemon]);
+    assert_eq!(a.rollup.as_ref().unwrap().count(Status::NotChecked), 1);
     let cancelled = Verdict::unchecked(Reason::Cancelled, None);
     assert_eq!(find(&report.root, "sandbox:b").verdict, cancelled);
     assert_eq!(find(&report.root, "sandbox:c").verdict, cancelled);
-    assert_eq!(report.root.rollup.unwrap().count(Status::NotChecked), 2);
+    assert_eq!(
+        report
+            .root
+            .rollup
+            .as_ref()
+            .unwrap()
+            .count(Status::NotChecked),
+        3
+    );
+    assert_eq!(answer::status(&report), Status::NotChecked);
     assert_eq!(events.len(), 2, "cancelled nodes send no progress");
+}
+
+#[test]
+fn cancel_during_the_root_probe_is_not_ok() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut fake = Fake {
+        cancel_at: Some((id("sandbox:a"), Arc::clone(&flag))),
+        ..Fake::default()
+    };
+    fake.add(None, node("sandbox:a", &[]))
+        .add(Some("sandbox:a"), node("daemon:a/lab", &["sandbox:a"]));
+    let options = Options {
+        full: true,
+        cancel: Some(flag),
+        ..Options::default()
+    };
+    let (report, _) = walk_with(&fake, "sandbox:a", &options);
+    assert_eq!(fake.probed(), ["sandbox:a"]);
+    assert_eq!(report.root.verdict, Verdict::ok());
+    assert_eq!(report.root.not_listed, [Kind::Daemon]);
+    assert_eq!(answer::status(&report), Status::NotChecked);
 }
 
 #[test]

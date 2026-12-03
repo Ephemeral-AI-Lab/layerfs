@@ -8,7 +8,9 @@
 //! `doctor.sandbox` request. Every node with children gets a rollup.
 //! Progress `{ phase, done, total, node }` per finished node, in completion
 //! order; a cancel gives the partial tree with unfinished nodes
-//! `not_checked, reason: cancelled`.
+//! `not_checked, reason: cancelled`, and a node whose verdict came before
+//! the cancel names every kind below it in `not_listed` (each one
+//! `not_checked` in its rollup), so a cancelled walk never answers `ok`.
 //!
 //! Each node's verdict is made once per walk and kept by id. A dependency
 //! is walked before the node that needs it, wherever it is: a later
@@ -339,16 +341,20 @@ impl Walk<'_> {
 
     /// The nodes under `node`, when they are to be walked: not past
     /// `expand`, not under a blocked node, not under a Sandbox whose worker
-    /// gave no answer, not after a cancel.
+    /// gave no answer. After a cancel nothing is listed (listing a daemon
+    /// asks its worker): every kind below is `not_listed`, so each counts
+    /// as one `not_checked` and a cancelled walk never answers `ok`.
     fn list(&self, node: &Node, verdict: &Verdict, expand: Expand) -> Option<Children> {
         let silent = node.id.kind == Kind::Sandbox
             && matches!(self.answer(&node.id, &node.id), Some(Err(_)));
-        if expand == Expand::Node
-            || verdict.blocked_by.is_some()
-            || silent
-            || self.options.cancelled()
-        {
+        if expand == Expand::Node || verdict.blocked_by.is_some() || silent {
             return None;
+        }
+        if self.options.cancelled() {
+            return Some(Children {
+                nodes: Vec::new(),
+                not_listed: node.id.kind.children().to_vec(),
+            });
         }
         let mut children = self.seam.children(self.home, node);
         if node.id.kind == Kind::Store {

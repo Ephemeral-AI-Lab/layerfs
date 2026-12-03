@@ -123,7 +123,7 @@ Workspace found in its daemon's live registry whose record is missing.
 | Worker build | a worker that answers hello but is of another build is `worker: error, check: worker.build`, and its Sandboxes are `not_checked`, blocked by it | [`probe/worker.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/worker.rs) |
 | Rollup | every node with children: the worst status below it and itself, with counts | [`verdict.rs`](../../../../control/crates/layerfs-inspect/src/doctor/verdict.rs) `Rollup` |
 | Progress | `{ phase, done, total, node }` per finished node, in completion order; `phase` is the kind's list word | [`walk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/walk.rs) |
-| Cancel | Ctrl-C or an SDK abort (`Options.cancel`): the partial tree, unfinished nodes `not_checked, reason: cancelled` | same |
+| Cancel | Ctrl-C or an SDK abort (`Options.cancel`): the partial tree, unfinished nodes `not_checked, reason: cancelled`; a node probed before the cancel lists nothing more and names each kind below it as `<kind>_not_listed`, one `not_checked` each in its rollup, so a cancelled doctor never answers `ok` | same |
 
 `walk::Seam` is the fake-kind seam: tests hand `run_with` made-up nodes,
 children and verdicts; `Real` is the product's.

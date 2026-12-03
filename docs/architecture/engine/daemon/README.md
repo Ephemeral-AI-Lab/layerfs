@@ -128,6 +128,10 @@ never claims a kernel mount; that is `Attach`
 can use its Store, from facts it already holds: Hello sends no Store call and
 settles nothing
 ([`startup/session.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/session.rs)).
+The startup rows are read under the Application state lock; the service's
+reader and custody rows are read after it is released, because a reader lock
+can wait on a Workspace close that waits on a Store read, and the state lock
+(which every control operation takes) must never wait on Store I/O.
 The first row that holds decides:
 
 | `StoreSession` (wire byte) | When | Read from |

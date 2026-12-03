@@ -60,11 +60,20 @@ pub(super) fn probe(probe: &Probe<'_>, record: &StoreRecord, identity: &Identity
 }
 
 /// Records this computer's reach of `record` (spec v23 V23-9), with its
-/// latency and the server's version.
+/// latency and the server's version. The diagnostic has just reached the
+/// Store, so a second connection that only ran out of this probe's budget
+/// proves nothing about reach and records nothing: on a slow server it
+/// would otherwise show the Store as unreached.
 fn here(probe: &Probe<'_>, record: &StoreRecord) {
     use layerfs_store::backend::postgresql::{check, connect};
+    if probe.expired() {
+        return;
+    }
     let checked =
         connect::selection(record).and_then(|pg| check::check_before(record, &pg, probe.deadline));
+    if checked.is_err() && probe.expired() {
+        return;
+    }
     observed::record(probe.home, record.name(), None, &Reach::of(&checked));
 }
 
