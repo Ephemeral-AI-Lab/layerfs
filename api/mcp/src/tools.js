@@ -90,6 +90,9 @@ const EXEC_ENV = {
 /** The JSON Schema property of one argument or option. */
 export function propertyOf(spec, entry) {
   if (spec.family === "workspace" && spec.call === "exec" && entry.name === "env") return EXEC_ENV;
+  if (entry.kind === "text" && entry.repeat) {
+    return { oneOf: [COMMON.text, { type: "array", minItems: 1, items: COMMON.text }] };
+  }
   const schema = COMMON[entry.kind];
   if (!schema) throw new Error(`${spec.family}.${spec.call}: no schema for kind "${entry.kind}"`);
   return schema;

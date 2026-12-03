@@ -325,10 +325,23 @@ pub fn lines_bounded(
     prefix: usize,
     from: u64,
     budget: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<Scan, SdkRefusal> {
+    lines_in(reader, entry, None, prefix, from, budget, visit)
+}
+
+/// Scan a file whose root may already have been prefetched.
+pub(super) fn lines_in(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    prefix: usize,
+    from: u64,
+    budget: u64,
     mut visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<Scan, SdkRefusal> {
     let (mut open, mut stopped) = (Open::new(), false);
-    let scan = texts_bounded(reader, entry, None, budget, |text| {
+    let scan = texts_bounded(reader, entry, view, budget, |text| {
         let bytes = text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {

@@ -5,7 +5,7 @@ use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::table::Kind::{Bool, Name, Project, Text};
 use crate::dispatch::table::{a, call, opt, Call, MESSAGE};
 use crate::dispatch::{Context, Form, Policy};
-use layerfs_home::reply::outcome::Outcome;
+use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::file::{edit, FileEdit};
 
@@ -16,6 +16,8 @@ const FORM: Form = Form::of(
     &[
         "unchanged",
         "replaced",
+        "changed_lines",
+        "changed_lines_omitted",
         "merged",
         "overwritten",
         "overwritten_count",
@@ -24,6 +26,8 @@ const FORM: Form = Form::of(
         "commit",
         "unchanged",
         "replaced",
+        "changed_lines",
+        "changed_lines_omitted",
         "merged",
         "overwritten",
         "overwritten_count",
@@ -53,13 +57,13 @@ pub(crate) const CALL: Call = call(
         a("path", Text).redact_path(),
     ],
     &[
-        opt("old_string", Text).redact().required(),
-        opt("new_string", Text).redact().required(),
+        opt("old_string", Text).redact().required().repeat(),
+        opt("new_string", Text).redact().required().repeat(),
         opt("replace_all", Bool),
         EXPECTED,
         MESSAGE,
     ],
-    "replace a text in a file; one Commit",
+    "apply one or more replacement pairs in order; one Commit",
     run,
 )
 .scoped(Rule::File(&["path"]))
@@ -70,12 +74,29 @@ pub(crate) const CALL: Call = call(
 
 /// Runs `file.edit`; the table requires `--old-string` and `--new-string`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
+    let side = |name: &str| match args.get(name) {
+        Some(SdkValue::Text(text)) => vec![text.clone()],
+        Some(SdkValue::List(list)) => list
+            .iter()
+            .filter_map(|item| match item {
+                SdkValue::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (old, new) = (side("old_string"), side("new_string"));
+    if old.is_empty() || old.len() != new.len() {
+        return Err(refused(
+            "InvalidInput",
+            "give equally many --old-string and --new-string values",
+        ));
+    }
     let request = FileEdit {
         project: text(args, "project").unwrap_or_default(),
         branch: text(args, "branch").unwrap_or_default(),
         path: text(args, "path").unwrap_or_default(),
-        old_string: text(args, "old_string").unwrap_or_default(),
-        new_string: text(args, "new_string").unwrap_or_default(),
+        edits: old.into_iter().zip(new).collect(),
         replace_all: args.get_bool("replace_all"),
         guard: guard(args),
     };

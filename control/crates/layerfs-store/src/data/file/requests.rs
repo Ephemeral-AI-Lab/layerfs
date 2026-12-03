@@ -59,7 +59,7 @@ pub struct FileSearch {
     pub project: String,
     /// The Branch.
     pub branch: String,
-    /// The glob, or `file.grep`'s literal text.
+    /// The glob or grep expression.
     pub pattern: String,
     /// The folder searched; `/` when absent.
     pub path: Option<String>,
@@ -69,6 +69,18 @@ pub struct FileSearch {
     pub exclude: Option<String>,
     /// Letters of either case match (`file.grep`).
     pub ignore_case: bool,
+    /// Additional roots for grep.
+    pub paths: Vec<String>,
+    /// Match literal text instead of regular expressions.
+    pub fixed: bool,
+    /// Context lines before a match.
+    pub before: Option<i64>,
+    /// Context lines after a match.
+    pub after: Option<i64>,
+    /// Return one row per matching file.
+    pub files_only: bool,
+    /// Return one count per matching file.
+    pub count: bool,
     /// The Commit read instead of the Branch's head.
     pub at: Option<String>,
     /// The most rows in one page.
@@ -125,6 +137,8 @@ pub struct Guard {
     pub expected: Option<String>,
     /// The Commit message.
     pub message: Option<String>,
+    /// The lowest-level ancestor the caller may create.
+    pub parent_floor: Option<String>,
 }
 
 /// `file.write(project, branch, path, content, { mode, expected, message })`.
@@ -154,10 +168,8 @@ pub struct FileEdit {
     pub branch: String,
     /// The file.
     pub path: String,
-    /// The text replaced.
-    pub old_string: String,
-    /// Its replacement.
-    pub new_string: String,
+    /// Old and new text pairs, applied in this order.
+    pub edits: Vec<(String, String)>,
     /// Every occurrence instead of exactly one.
     pub replace_all: bool,
     /// The head guard and message.

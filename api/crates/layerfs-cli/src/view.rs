@@ -4,7 +4,6 @@
 //! page or window as the command line that reads it. Every other answer
 //! takes [`crate::output::readable`].
 use crate::output;
-use crate::style::paint;
 use layerfs_api::Call;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{self, Write};
@@ -12,30 +11,113 @@ use std::io::{self, Write};
 /// Prints `value`, the answer of `call` given as `words`, readably: the
 /// call's own view, else the generic one; then, on stderr, the command
 /// line of the next page (`next_cursor`) or line window (`next_line`).
-pub fn show(call: &Call, words: &[String], value: &SdkValue) -> io::Result<()> {
-    let hunks = |item: &SdkValue| item.get("hunks").is_some();
+pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io::Result<()> {
     let printed = match call.name().as_str() {
+        "file.read" if value.get_text("text").is_some() => numbered(value),
+        "file.grep" => grep(value),
+        "file.edit" | "file.apply" => changes(value, call),
         "file.blame" => blame(value),
-        "commit.diff" if items(value).iter().any(hunks) => diff(value),
+        "commit.diff" if patch => diff(value),
         _ => output::readable(&without(value, "next_cursor"), call.form),
     };
     output::write_stdout(&printed)?;
+    if call.name() == "file.read" && value.get_bool("line_truncated") {
+        output::diagnostic("layerfs: a line exceeded 48 KiB and was clipped");
+    }
     let next = |key: &str, flag: &str| {
         let at = match value.get(key)? {
             SdkValue::Text(text) => text.clone(),
             SdkValue::Int(n) => n.to_string(),
             _ => return None,
         };
-        Some(format!(
-            "more: {} {flag} {}",
-            again(call, words, flag),
-            quote(&at)
-        ))
+        let mut command = if flag == "--line" && call.name() == "file.read" {
+            let mut command = again(call, words, &[flag, "--at"]);
+            if let Some(commit) = value.get_text("commit") {
+                command.push_str(&format!(" --at {}", quote(commit)));
+            }
+            command
+        } else {
+            again(call, words, &[flag])
+        };
+        command.push_str(&format!(" {flag} {}", quote(&at)));
+        Some(format!("more: {command}"))
     };
     if let Some(line) = next("next_cursor", "--cursor").or_else(|| next("next_line", "--line")) {
         output::diagnostic(&line);
     }
     Ok(())
+}
+
+/// Show the head followed by the numbered lines of each applied operation.
+fn changes(value: &SdkValue, call: &Call) -> String {
+    use std::fmt::Write as _;
+    let mut summary = without(&without(value, "changed_lines"), "changed_lines_omitted");
+    if let SdkValue::Map(fields) = &mut summary {
+        fields.retain(|(key, _)| key != "commit");
+    }
+    let commit = value.get_text("commit").unwrap_or("-");
+    let mut out = format!("commit  {commit}\n");
+    if matches!(&summary, SdkValue::Map(fields) if !fields.is_empty()) {
+        out.push_str(&output::readable(&summary, call.form));
+    }
+    if let Some(SdkValue::List(rows)) = value.get("changed_lines") {
+        for row in rows {
+            let path = row.get_text("path").unwrap_or_default();
+            let line = row.get_int("line").unwrap_or(0);
+            let op = row.get_text("op").unwrap_or_default();
+            let text = row.get_text("text").unwrap_or_default();
+            let edit = row.get_int("edit").unwrap_or(0);
+            let _ = writeln!(out, "{path}:{line}:{op} {text} (edit {edit})");
+        }
+    }
+    if value.get_bool("changed_lines_omitted") {
+        out.push_str("Some changed lines did not fit in the answer.\n");
+    }
+    out
+}
+
+/// One readable grep record per match, context line, or file summary.
+fn grep(value: &SdkValue) -> String {
+    use std::fmt::Write as _;
+    let rows = items(value);
+    if rows.is_empty() {
+        return "0 matches\n".to_owned();
+    }
+    let mut out = String::new();
+    for row in rows {
+        let path = row.get_text("path").unwrap_or_default();
+        if let Some(line) = row.get_int("line") {
+            let sep = if row.get_bool("context") { '-' } else { ':' };
+            let text = row.get_text("text").unwrap_or_default();
+            let suffix = if row.get_bool("line_truncated") {
+                " [line clipped]"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "{path}{sep}{line}{sep}{text}{suffix}");
+        } else if let Some(count) = row.get_int("count") {
+            let _ = writeln!(out, "{path}:{count}");
+        } else {
+            let _ = writeln!(out, "{path}");
+        }
+    }
+    out
+}
+
+/// A read window, numbered from its actual first line.
+fn numbered(value: &SdkValue) -> String {
+    use std::fmt::Write as _;
+    let start = value.get_int("start_line").unwrap_or(1);
+    let mut out = String::new();
+    for (index, line) in value
+        .get_text("text")
+        .unwrap_or_default()
+        .lines()
+        .enumerate()
+    {
+        let _ = writeln!(out, "{:>6}\t{line}", start + index as i64);
+    }
+    out
 }
 
 /// `value` without its field `key`.
@@ -57,20 +139,29 @@ fn items(value: &SdkValue) -> &[SdkValue] {
 
 /// The command line given, without `flag` and its value, quoted for a
 /// shell: what reads the next page with `flag` added.
-fn again(call: &Call, words: &[String], flag: &str) -> String {
+fn again(call: &Call, words: &[String], flags: &[&str]) -> String {
     let mut line = vec![
         "layerfs".to_owned(),
         call.family.to_owned(),
         call.call.replace('_', "-"),
     ];
     let mut skip = false;
+    let mut literal = false;
     for word in words {
         if std::mem::take(&mut skip) {
             continue;
         }
-        if word == flag {
+        if std::mem::take(&mut literal) {
+            line.push(quote(word));
+        } else if word == "--" {
+            line.push(word.clone());
+            literal = true;
+        } else if flags.iter().any(|flag| word == flag) {
             skip = true;
-        } else if !word.starts_with(&format!("{flag}=")) {
+        } else if !word
+            .split_once('=')
+            .is_some_and(|(word, _)| flags.contains(&word))
+        {
             line.push(quote(word));
         }
     }
@@ -120,46 +211,75 @@ fn blame(value: &SdkValue) -> String {
     output::readable(&SdkValue::map([("items", SdkValue::List(rows))]), None)
 }
 
-/// `commit diff --with patch`: each path with its change as a letter, then
-/// its changed lines, `-` red and `+` green on a terminal. A file's last
-/// line ends in a newline, so the empty line after it is left out.
+/// Rebuild both text sides from the structured hunk rows. Their JSON form
+/// splits on LF and includes a final empty entry for a trailing newline.
 fn diff(value: &SdkValue) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for item in items(value) {
-        let letter = match item.get_text("change") {
-            Some("added") => "A",
-            Some("removed") => "D",
-            Some("modified") => "M",
-            Some(other) => other,
-            None => "?",
+        let path = item.get_text("path").unwrap_or_default();
+        let Some(SdkValue::List(hunks)) = item.get("hunks") else {
+            output::diagnostic(&format!("layerfs: no text diff for {path}"));
+            continue;
         };
-        let path = item.get_text("path").unwrap_or("");
-        out.push_str(&format!("{} {path}\n", paint(letter, "1")));
-        let empty = Vec::new();
-        let hunks = match item.get("hunks") {
-            Some(SdkValue::List(hunks)) => hunks,
-            _ => &empty,
-        };
-        let shown = match hunks.last() {
-            Some(last) if last.get_text("text") == Some("") => &hunks[..hunks.len() - 1],
-            _ => &hunks[..],
-        };
-        for hunk in shown {
-            let op = hunk.get_text("op").unwrap_or(" ");
-            let line = format!("  {op} {}", hunk.get_text("text").unwrap_or(""));
-            out.push_str(&match op {
-                "-" => paint(&line, "31"),
-                "+" => paint(&line, "32"),
-                _ => line,
-            });
-            out.push('\n');
+        if path.contains(['\t', '\r', '\n']) {
+            output::diagnostic(&format!(
+                "layerfs: cannot represent the path {path:?} in a patch"
+            ));
+            continue;
         }
-        if item
-            .get("hunks_omitted")
-            .is_some_and(|v| v != &SdkValue::Bool(false))
-        {
-            out.push_str("  (more lines than fit this page)\n");
-        }
+        let side = |skip| {
+            hunks
+                .iter()
+                .filter(|line| line.get_text("op") != Some(skip))
+                .filter_map(|line| line.get_text("text"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let old = side("+");
+        let new = side("-");
+        let left: Vec<_> = old.split_inclusive('\n').collect();
+        let right: Vec<_> = new.split_inclusive('\n').collect();
+        let old_path = format!("a{path}");
+        let new_path = format!("b{path}");
+        let (from, to) = match item.get_text("change") {
+            Some("added") => ("/dev/null", new_path.as_str()),
+            Some("removed") => (old_path.as_str(), "/dev/null"),
+            _ => (old_path.as_str(), new_path.as_str()),
+        };
+        let range = |size| {
+            if size == 0 {
+                "0,0".to_owned()
+            } else {
+                format!("1,{size}")
+            }
+        };
+        let _ = writeln!(
+            out,
+            "--- {from}\n+++ {to}\n@@ -{} +{} @@",
+            range(left.len()),
+            range(right.len())
+        );
+        let prefix = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
+        let suffix = left[prefix..]
+            .iter()
+            .rev()
+            .zip(right[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut emit = |op: char, lines: &[&str]| {
+            for line in lines {
+                out.push(op);
+                out.push_str(line);
+                if !line.ends_with('\n') {
+                    out.push_str("\n\\ No newline at end of file\n");
+                }
+            }
+        };
+        emit(' ', &left[..prefix]);
+        emit('-', &left[prefix..left.len() - suffix]);
+        emit('+', &right[prefix..right.len() - suffix]);
+        emit(' ', &left[left.len() - suffix..]);
     }
     out
 }

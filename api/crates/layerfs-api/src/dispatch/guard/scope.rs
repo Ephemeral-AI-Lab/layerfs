@@ -26,6 +26,9 @@ pub const NAMESPACE: &str = "namespace";
 /// project there, before any effect (records layout 4, D4).
 pub const IN_PROJECT: &str = "in_project";
 
+/// The minimum directory a scoped file write may create.
+pub const FILE_PARENT_FLOOR: &str = "file_parent_floor";
+
 /// What a folder scope does with one call; its table entry says which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
@@ -171,6 +174,30 @@ impl Scope {
         }
     }
 
+    /// A search cursor can restore a primary path and additional paths.
+    fn check_search_cursor(&self, call: &Call, args: &SdkValue) -> Result<bool, SdkRefusal> {
+        let Some(cursor) = args.get_text("cursor") else {
+            return Ok(false);
+        };
+        let cursor = layerfs_home::reply::cursor::resume(&call.name(), cursor, &[])?;
+        let additional = match cursor.get("paths") {
+            SdkValue::List(paths)
+                if paths
+                    .iter()
+                    .all(|path| matches!(path, SdkValue::Text(path) if self.inside(path))) =>
+            {
+                !paths.is_empty()
+            }
+            SdkValue::Null => false,
+            _ => return Err(out("path")),
+        };
+        match cursor.get("path") {
+            SdkValue::Text(path) if self.inside(&path) => Ok(true),
+            SdkValue::Null if additional || self.folder == "/" => Ok(true),
+            _ => Err(out("path")),
+        }
+    }
+
     /// The arguments of `call` under this scope, or its refusal.
     pub fn apply(&self, call: &Call, args: SdkValue) -> Result<SdkValue, SdkRefusal> {
         let mut args = args;
@@ -191,11 +218,28 @@ impl Scope {
                     Rule::File(paths) => paths,
                     _ => &[],
                 };
-                for field in paths {
+                let extra = match args.get("paths").filter(|_| paths.contains(&"paths")) {
+                    Some(SdkValue::List(extra)) => {
+                        if !extra
+                            .iter()
+                            .all(|path| matches!(path, SdkValue::Text(path) if self.inside(path)))
+                        {
+                            return Err(out("path"));
+                        }
+                        !extra.is_empty()
+                    }
+                    Some(SdkValue::Null) | None => false,
+                    Some(_) => return Err(out("path")),
+                };
+                let resumed = paths.contains(&"paths") && self.check_search_cursor(call, &args)?;
+                for field in paths.iter().filter(|field| **field != "paths") {
                     // an optional folder left off (`file glob`, `file
                     // grep`) is the scope's folder, not `/`
                     let optional = call.arg(field).is_some_and(|arg| arg.optional);
-                    if optional && args.get(field).is_none() {
+                    if optional && args.get(field).is_none_or(|value| *value == SdkValue::Null) {
+                        if extra || resumed {
+                            continue;
+                        }
                         set(&mut args, field, self.folder.clone());
                     }
                     if !self.inside(args.get_text(field).unwrap_or("")) {
@@ -203,6 +247,11 @@ impl Scope {
                     }
                 }
                 if call.scope == Rule::FileChanges {
+                    if let Some(patch) = args.get_text("changes") {
+                        let changes =
+                            layerfs_store_service::filesystem::change::patch::changes(patch)?;
+                        args = with_field(args, "changes", changes);
+                    }
                     let Some(SdkValue::List(changes)) = args.get("changes") else {
                         return Err(out("path"));
                     };
@@ -215,6 +264,9 @@ impl Scope {
                             }
                         }
                     }
+                }
+                if self.folder != "/" {
+                    set(&mut args, FILE_PARENT_FLOOR, self.folder.clone());
                 }
                 // `at` and `expected` name Commits and are never composed
                 if let Some(given) = args.get_text("branch").map(str::to_owned) {

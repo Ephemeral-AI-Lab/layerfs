@@ -4,7 +4,7 @@ use super::{
     super::{
         cache::{self, Cached},
         root::{answer, found, header, kind_name, size_in, Snap},
-        text::{search, window},
+        text::{grep, search, window},
     },
     visibility::Visibility,
     walk,
@@ -21,6 +21,7 @@ use layerfs_content::{
     object::inode_leaf::InodeKind,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const REPLY_BUDGET: usize = window::BYTES;
 
@@ -45,17 +46,16 @@ pub fn read(
     if end < start {
         return Err(invalid("endLine must be at least startLine"));
     }
-    let requested_end = end;
-    let end = end.min(start.saturating_add(window::LINES as u64 - 1));
+
     let (mut content, mut next, mut clipped) = (String::new(), None, false);
     // a line past the asked end is the next line, but the read is whole
     let (mut last, mut asked) = (None, false);
     let scanned = window::lines(cached, &entry, REPLY_BUDGET, start, |n, line| {
-        if n > requested_end {
+        if n > end {
             (next, asked) = (Some(n), true);
             return Ok(false);
         }
-        if n > end || (!content.is_empty() && content.len() + line.text.len() > REPLY_BUDGET) {
+        if !content.is_empty() && content.len() + line.text.len() > REPLY_BUDGET {
             next = Some(n);
             return Ok(false);
         }
@@ -226,10 +226,11 @@ pub fn grep<'a>(
     memo: Memo<'a>,
     snap: &'a Snap,
     pattern: &str,
-    path: &str,
-    entry: Option<EntryFacts>,
+    path: Option<&str>,
+    roots: BTreeMap<String, EntryFacts>,
     seen: &Visibility,
     filters: &search::Filters,
+    options: &grep::Options,
     limit: usize,
     pos: u64,
 ) -> Answer {
@@ -243,11 +244,11 @@ pub fn grep<'a>(
         more: false,
         skipped: 0,
         fold: filters.fold,
+        options,
     };
     let mut reuse = search::Reuse::default();
     // The walk and the file scans share one call's read caches; files are
     // scanned in walk order, a window of them at a time.
-    let top = found(snap, path, entry)?;
     let mut window = Vec::new();
     let excluded = |file: &str| filters.excluded(file);
     // Wide windows where a demand costs a round trip (#818 R6).
@@ -257,27 +258,43 @@ pub fn grep<'a>(
     } else {
         cache::ROOTS
     };
-    walk::walk_excluding(
-        memo,
-        snap,
-        path,
-        top,
-        None,
-        wide,
-        excluded,
-        |file, entry| {
-            if entry.value.kind == InodeKind::RegularFile
-                && seen.hidden(file).is_none()
-                && filters.included(file)
-            {
-                window.push((file.to_owned(), entry));
-            }
-            if window.len() == files {
-                page.scan(cached, &mut reuse, &mut window, files)?;
-            }
-            Ok(!page.more)
-        },
-    )?;
+    let mut walked = BTreeSet::new();
+    let mut first_memo = Some(memo);
+    for (root, entry) in roots {
+        if page.more {
+            break;
+        }
+        if walked.contains("/")
+            || root
+                .match_indices('/')
+                .skip(1)
+                .any(|(offset, _)| walked.contains(&root[..offset]))
+        {
+            continue;
+        }
+        walk::walk_excluding(
+            first_memo.take().unwrap_or_else(|| Memo::new(cached)),
+            snap,
+            &root,
+            entry,
+            None,
+            wide,
+            excluded,
+            |file, entry| {
+                if entry.value.kind == InodeKind::RegularFile
+                    && seen.hidden(file).is_none()
+                    && filters.included(file)
+                {
+                    window.push((file.to_owned(), entry));
+                }
+                if window.len() == files {
+                    page.scan(cached, &mut reuse, &mut window, files)?;
+                }
+                Ok(!page.more)
+            },
+        )?;
+        walked.insert(root);
+    }
     if !page.more {
         page.scan(cached, &mut reuse, &mut window, files)?;
     }
@@ -288,7 +305,7 @@ pub fn grep<'a>(
         ..
     } = page;
     let next = args::next_page(pos, items.len(), more);
-    let mut fields = header(snap, path);
+    let mut fields = header(snap, path.unwrap_or("/"));
     fields.extend([
         ("items", SdkValue::List(items)),
         ("skipped", SdkValue::Int(skipped)),
@@ -309,6 +326,7 @@ struct Page<'p> {
     more: bool,
     skipped: i64,
     fold: bool,
+    options: &'p grep::Options,
 }
 
 impl Page<'_> {
@@ -335,9 +353,37 @@ impl Page<'_> {
                 continue;
             }
             let view = views.remove(&entry.value.content_root);
-            let scan = reuse.matches(cached, &entry, view, 1024, pattern, fold, |n, line| {
-                Ok(self.line(&file, n, line))
-            });
+            let scan = if self.options.uses_literal_scan() {
+                reuse.matches(cached, &entry, view, 1024, pattern, fold, |n, line| {
+                    Ok(self.line(&file, n, line))
+                })
+            } else {
+                let mut count = 0;
+                let options = self.options;
+                let result = options.scan(cached, &entry, view, pattern, fold, |n, line| {
+                    if options.summary() {
+                        count += 1;
+                        !options.files_only
+                    } else {
+                        self.line(&file, n, line)
+                    }
+                });
+                if result.is_ok() && count > 0 {
+                    let mut item = vec![("path", SdkValue::text(&file))];
+                    if options.count {
+                        item.push(("count", SdkValue::Int(count)));
+                    }
+                    self.push(
+                        file.len() + 160,
+                        SdkValue::Map(
+                            item.into_iter()
+                                .map(|(key, value)| (key.to_owned(), value))
+                                .collect(),
+                        ),
+                    );
+                }
+                result
+            };
             match scan {
                 Err(e) if e.code == "Binary" => self.skipped += 1,
                 other => other?,
@@ -348,22 +394,30 @@ impl Page<'_> {
 
     /// Takes one matching line; false when the page is full.
     fn line(&mut self, file: &str, n: u64, line: window::Line) -> bool {
+        let cost = file.len() + line.text.len() + 160;
+        let mut fields = vec![
+            ("path".to_owned(), SdkValue::text(file)),
+            ("line".to_owned(), SdkValue::Int(n as i64)),
+            ("text".to_owned(), SdkValue::text(line.text)),
+            ("lineTruncated".to_owned(), SdkValue::Bool(line.truncated)),
+        ];
+        if !line.matched {
+            fields.push(("context".to_owned(), SdkValue::Bool(true)));
+        }
+        self.push(cost, SdkValue::Map(fields))
+    }
+
+    fn push(&mut self, cost: usize, item: SdkValue) -> bool {
         if self.found < self.pos {
             self.found += 1;
             return true;
         }
-        let cost = file.len() + line.text.len() + 160;
         if self.items.len() == self.limit || self.spent + cost > REPLY_BUDGET {
             self.more = true;
             return false;
         }
         self.spent += cost;
-        self.items.push(SdkValue::map([
-            ("path", SdkValue::text(file)),
-            ("line", SdkValue::Int(n as i64)),
-            ("text", SdkValue::text(line.text)),
-            ("lineTruncated", SdkValue::Bool(line.truncated)),
-        ]));
+        self.items.push(item);
         true
     }
 }

@@ -15,7 +15,11 @@ pub(super) fn search_filters(request: &FileSearch, grep: bool) -> Vec<(&'static 
         ("pattern", SdkValue::text(&request.pattern)),
         (
             "path",
-            SdkValue::text(request.path.as_deref().unwrap_or("/")),
+            if grep {
+                text(&request.path)
+            } else {
+                SdkValue::text(request.path.as_deref().unwrap_or("/"))
+            },
         ),
         ("exclude", text(&request.exclude)),
         ("given_at", text(&request.at)),
@@ -25,6 +29,42 @@ pub(super) fn search_filters(request: &FileSearch, grep: bool) -> Vec<(&'static 
         let fold = request.ignore_case.then_some(SdkValue::Bool(true));
         given.push(("include", text(&request.include)));
         given.push(("ignore_case", fold.unwrap_or_default()));
+        given.extend([
+            (
+                "paths",
+                if request.paths.is_empty() {
+                    SdkValue::Null
+                } else {
+                    SdkValue::List(request.paths.iter().map(SdkValue::text).collect())
+                },
+            ),
+            (
+                "fixed",
+                request
+                    .fixed
+                    .then_some(SdkValue::Bool(true))
+                    .unwrap_or_default(),
+            ),
+            (
+                "before",
+                request.before.map_or(SdkValue::Null, SdkValue::Int),
+            ),
+            ("after", request.after.map_or(SdkValue::Null, SdkValue::Int)),
+            (
+                "files_only",
+                request
+                    .files_only
+                    .then_some(SdkValue::Bool(true))
+                    .unwrap_or_default(),
+            ),
+            (
+                "count",
+                request
+                    .count
+                    .then_some(SdkValue::Bool(true))
+                    .unwrap_or_default(),
+            ),
+        ]);
     }
     given
 }
@@ -36,7 +76,7 @@ pub(super) fn search_args(page: &Page) -> Args {
         &page.text("branch").unwrap_or_default(),
         page.pin().as_deref(),
     )
-    .text("path", &page.text("path").unwrap_or_default())
+    .opt("path", page.text("path").as_deref())
     .text("pattern", &page.text("pattern").unwrap_or_default())
     .opt("exclude", page.text("exclude").as_deref())
     .opt("include", page.text("include").as_deref());

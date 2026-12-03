@@ -15,10 +15,10 @@ pub struct Usage(pub String);
 /// The front-end switches that are not call arguments.
 #[derive(Default)]
 pub struct Switches {
-    /// `--text`: the readable form, also when stdout is no terminal.
-    pub text: bool,
-    /// `--json`: one line of JSON, also when stdout is a terminal.
+    /// `--json`: choose one line of JSON instead of the default text.
     pub json: bool,
+    /// Help was requested in an option position.
+    pub help: bool,
     /// `--progress`: progress as JSON lines on stderr.
     pub progress: bool,
     /// `--stream` (`workspace exec`): the command's output passed through.
@@ -122,28 +122,51 @@ fn parse_with(
     let mut positionals: Vec<&str> = Vec::new();
     let mut fields: Vec<(String, SdkValue)> = Vec::new();
     let mut from: Option<String> = None;
+    let mut patch: Option<Option<String>> = None;
     let mut scope_folder: Option<String> = None;
     let mut scope_branch: Option<String> = None;
     let mut scope_project: Option<String> = None;
     let mut secret: Option<&Arg> = None;
     let mut i = 0;
     let mut only_positionals = false;
+    let mut literal_next = false;
     // the options given so far, to refuse one given twice
     let mut given: Vec<String> = Vec::new();
     while i < words.len() {
         let word = &words[i];
         i += 1;
-        if only_positionals || !word.starts_with('-') || word == "-" {
+        if only_positionals
+            || std::mem::take(&mut literal_next)
+            || !word.starts_with('-')
+            || word == "-"
+        {
             positionals.push(word);
             continue;
         }
         if word == "--" {
-            only_positionals = true;
+            if call.family == "file" {
+                literal_next = true;
+            } else {
+                only_positionals = true;
+            }
             continue;
         }
         let (flag, inline) = match word.split_once('=') {
             Some((flag, inline)) if flag.starts_with("--") => (flag, Some(inline.to_owned())),
             _ => (word.as_str(), None),
+        };
+        let (flag, inline) = match (call.name().as_str(), flag.as_bytes()) {
+            ("file.grep", [b'-', short @ (b'A' | b'B' | b'C'), rest @ ..]) => {
+                let flag = match short {
+                    b'A' => "--after-context",
+                    b'B' => "--before-context",
+                    _ => "--context",
+                };
+                let value =
+                    (!rest.is_empty()).then(|| word[2..].trim_start_matches('=').to_owned());
+                (flag, value)
+            }
+            _ => (flag, inline),
         };
         once(call, flag, &mut given)?;
         let take = |i: &mut usize| -> Result<String, Usage> {
@@ -157,8 +180,16 @@ fn parse_with(
             Ok(next.clone())
         };
         match flag {
-            "--text" => switches.text = true,
-            "--json" => switches.json = true,
+            "-h" | "--help" if inline.is_none() => {
+                switches.help = true;
+                return Ok(Parsed {
+                    args: SdkValue::Null,
+                    switches,
+                    input: None,
+                });
+            }
+            "--text" if inline.is_none() => {}
+            "--json" if inline.is_none() => switches.json = true,
             // `--fail-on` is the doctor's own switch, not a call option
             "--fail-on" if is_doctor(call) => {
                 let word = take(&mut i)?;
@@ -197,6 +228,13 @@ fn parse_with(
                 fields.push(("stream".to_owned(), SdkValue::Bool(true)));
             }
             "--from" if call.args.iter().any(piped) => from = Some(take(&mut i)?),
+            "--patch" if call.family == "file" && call.call == "apply" => {
+                let has_path = inline.is_some()
+                    || words
+                        .get(i)
+                        .is_some_and(|word| word == "-" || !word.starts_with('-'));
+                patch = Some(has_path.then(|| take(&mut i)).transpose()?);
+            }
             "--scope" => scope_folder = Some(take(&mut i)?),
             "--scope-branch" => scope_branch = Some(take(&mut i)?),
             "--scope-project" => scope_project = Some(take(&mut i)?),
@@ -206,6 +244,18 @@ fn parse_with(
             }
             _ => {
                 let fail = || {
+                    if flag == "--offset" && call.arg("line").is_some() {
+                        return usage(format!(
+                            "{}: unknown option --offset; did you mean `--line` (1-based)?",
+                            call.name()
+                        ));
+                    }
+                    if flag == "--path" && call.args.iter().any(|arg| arg.name == "path") {
+                        return usage(format!(
+                            "{}: give the absolute path as a positional argument",
+                            call.name()
+                        ));
+                    }
                     let mut accepted = Vec::new();
                     if call.options.iter().any(|a| a.name == "message") {
                         accepted.push("-m".to_owned());
@@ -263,7 +313,12 @@ fn parse_with(
                 if let Some(base) = name.strip_suffix("_from") {
                     if matches!(call.arg(base), Some(a) if a.optional && a.kind == Kind::Text) {
                         let bytes = read_file(&take(&mut i)?)?;
-                        fields.push((base.to_owned(), content(bytes)));
+                        let arg = call.arg(base).expect("checked option");
+                        if arg.repeat {
+                            push_text_option(&mut fields, base, content(bytes));
+                        } else {
+                            fields.push((base.to_owned(), content(bytes)));
+                        }
                         continue;
                     }
                 }
@@ -290,6 +345,10 @@ fn parse_with(
                     }
                     // a repeated option (`--env K=V`): one object of names
                     // to text
+                    Some(arg) if arg.repeat && arg.kind == Kind::Text => {
+                        let text = take(&mut i)?;
+                        push_text_option(&mut fields, &name, SdkValue::Text(text));
+                    }
                     Some(arg) if arg.repeat => {
                         let text = take(&mut i)?;
                         let Some((key, value)) = text.split_once('=') else {
@@ -317,9 +376,6 @@ fn parse_with(
             }
         }
     }
-    if switches.text && switches.json {
-        return Err(usage("--text and --json ask for two forms; give one"));
-    }
     if (scope_branch.is_some() || scope_project.is_some()) && scope_folder.is_none() {
         return Err(usage("--scope-branch and --scope-project need --scope"));
     }
@@ -346,7 +402,8 @@ fn parse_with(
             .collect();
         return Err(usage(format!("{named} is missing {}", missing.join(" "))));
     }
-    if positionals.len() > on_line.len() {
+    let variadic_paths = call.family == "file" && call.call == "grep";
+    if !variadic_paths && positionals.len() > on_line.len() {
         let extra: Vec<&str> = positionals[on_line.len()..].to_vec();
         let (many, verb) = match extra.len() {
             1 => ("one too many", "is"),
@@ -359,8 +416,35 @@ fn parse_with(
             extra.join(" ")
         )));
     }
+    let absolute = |path: &str| {
+        if path.starts_with('/') {
+            Ok(())
+        } else {
+            Err(usage(format!(
+                "{named}: paths are absolute; start {path:?} with /"
+            )))
+        }
+    };
     for (arg, word) in on_line.iter().zip(&positionals) {
+        if call.family == "file" && matches!(arg.name, "path" | "from" | "to") {
+            absolute(word)?;
+        }
         fields.push((arg.name.to_owned(), value(call, arg, word)?));
+    }
+    if variadic_paths && positionals.len() > on_line.len() {
+        let paths = &positionals[on_line.len()..];
+        for path in paths {
+            absolute(path)?;
+        }
+        if fields.iter().any(|(name, _)| name == "paths") {
+            return Err(usage(
+                "give extra paths positionally or with --paths, not both",
+            ));
+        }
+        fields.push((
+            "paths".to_owned(),
+            SdkValue::List(paths.iter().copied().map(SdkValue::text).collect()),
+        ));
     }
     if let Some(arg) = secret {
         if from.is_none() && call.args.iter().any(piped) {
@@ -391,6 +475,32 @@ fn parse_with(
                 flag_of(arg)
             )));
         }
+    }
+    if let Some(patch_path) = patch {
+        if patch_path.is_some() && from.is_some() {
+            return Err(usage(
+                "give the patch filename once, with --patch or --from",
+            ));
+        }
+        let path = patch_path.or(from);
+        let mut bytes = Vec::new();
+        const MAX_PATCH: u64 = 1024 * 1024;
+        let read = match path.as_deref() {
+            None | Some("-") => stdin.take(MAX_PATCH + 1).read_to_end(&mut bytes),
+            Some(path) => std::fs::File::open(path)
+                .and_then(|file| file.take(MAX_PATCH + 1).read_to_end(&mut bytes)),
+        };
+        read.map_err(|why| usage(format!("cannot read patch: {why}")))?;
+        if bytes.len() as u64 > MAX_PATCH {
+            return Err(usage("patch exceeds 1 MiB"));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| usage("patch is not UTF-8"))?;
+        fields.push(("changes".to_owned(), SdkValue::Text(text)));
+        return Ok(Parsed {
+            args: SdkValue::Map(fields),
+            switches,
+            input: None,
+        });
     }
     let mut input = None;
     for arg in call.args.iter().filter(|a| piped(a)) {
@@ -456,6 +566,15 @@ fn parse_with(
     })
 }
 
+/// Keep a single repeated text option's original SDK shape until it repeats.
+fn push_text_option(fields: &mut Vec<(String, SdkValue)>, name: &str, value: SdkValue) {
+    match fields.iter_mut().find(|(field, _)| field == name) {
+        Some((_, SdkValue::List(items))) => items.push(value),
+        Some((_, held)) => *held = SdkValue::List(vec![std::mem::take(held), value]),
+        None => fields.push((name.to_owned(), value)),
+    }
+}
+
 /// The shell flag that gives option `arg`: its stdin flag for a secret.
 fn flag_of(arg: &Arg) -> String {
     match arg.shell {
@@ -498,7 +617,11 @@ fn once(call: &Call, flag: &str, given: &mut Vec<String>) -> Result<(), Usage> {
     };
     let repeat = flag.strip_prefix("--").is_some_and(|name| {
         let name = name.replace('-', "_");
-        (call.options.iter()).any(|arg| arg.name == name && arg.repeat)
+        (call.options.iter()).any(|arg| {
+            arg.repeat
+                && (arg.name == name
+                    || (arg.kind == Kind::Text && name.strip_suffix("_from") == Some(arg.name)))
+        })
     });
     if flag == "--with" || repeat {
         return Ok(());

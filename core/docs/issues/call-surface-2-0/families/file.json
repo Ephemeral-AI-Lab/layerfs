@@ -19,7 +19,7 @@
         "file.read"
       ],
       "help": "read a text file, or a window of its lines",
-      "cli": "layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit 2000]",
+      "cli": "layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N]",
       "positionals": [
         {
           "name": "project",
@@ -50,8 +50,7 @@
         {
           "name": "limit",
           "kind": "Int",
-          "help": "the most lines, 1 to 2000",
-          "default": 2000
+          "help": "explicit window of 1 to 2000 lines; default: as much of the file as fits 48 KiB"
         }
       ],
       "stdin": null,
@@ -61,9 +60,12 @@
       "quiet": false,
       "profile": "agent",
       "short": {
-        "always": [],
+        "always": [
+          "text"
+        ],
         "sometimes": [
-          "text",
+          "start_line",
+          "commit",
           "next_line",
           "line_truncated",
           "binary",
@@ -85,7 +87,7 @@
       "item": null,
       "examples": {
         "short": [
-          "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45}",
+          "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45}",
           "binary: {\"binary\":true,\"size\":90112}"
         ],
         "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
@@ -398,12 +400,12 @@
     {
       "call": "file.grep",
       "badge": "extended",
-      "note": "the pattern is literal text, as the code searches today (its help said regular expression); pattern first; <code>path</code> defaults to <code>/</code>; files that are not text are skipped and counted in <code>skipped_binary</code>; a cursor carries the Commit the first page read and the call's filters: given with another pin or other filters, or to another call, it is refused <code>InvalidInput</code>; when its Commit is gone, <code>NotFound</code>",
+      "note": "searches one pinned snapshot with regular expressions or literal text, with optional context, matching file names or per-file counts",
       "today": [
         "file.grep"
       ],
-      "help": "lines under a folder that contain a literal text",
-      "cli": "layerfs file grep <project> <branch> <pattern> [path] [--include G] [--exclude G] [--ignore-case] [--at C] [--limit 100] [--cursor C]",
+      "help": "search files and folders for lines matching a regular expression or literal text",
+      "cli": "layerfs file grep <project> <branch> <pattern> [path ...] [--include G] [--exclude G] [--ignore-case] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--at C] [--limit 100] [--cursor C]",
       "positionals": [
         {
           "name": "project",
@@ -445,6 +447,42 @@
           "help": "match letters of either case"
         },
         {
+          "name": "fixed",
+          "kind": "Bool",
+          "help": "match literal text"
+        },
+        {
+          "name": "after_context",
+          "kind": "Int",
+          "help": "lines after each match (0 to 2000, -A)"
+        },
+        {
+          "name": "before_context",
+          "kind": "Int",
+          "help": "lines before each match (0 to 2000, -B)"
+        },
+        {
+          "name": "context",
+          "kind": "Int",
+          "help": "lines on both sides of each match (0 to 2000, -C)"
+        },
+        {
+          "name": "files_only",
+          "kind": "Bool",
+          "help": "list each matching path once"
+        },
+        {
+          "name": "count",
+          "kind": "Bool",
+          "help": "return a count of matching lines per matching path"
+        },
+        {
+          "name": "paths",
+          "kind": "Json",
+          "help": "additional absolute roots, given as extra positionals in the CLI",
+          "redact": true
+        },
+        {
           "name": "at",
           "kind": "Name",
           "help": "read as of this Commit: a full id, or a prefix of 8 or more characters"
@@ -458,7 +496,8 @@
         {
           "name": "cursor",
           "kind": "Text",
-          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters"
+          "help": "the `next_cursor` of the page before; it carries the pinned Commit and the filters",
+          "redact": true
         }
       ],
       "stdin": null,
@@ -487,18 +526,22 @@
         "short": {
           "always": [
             "path",
-            "line",
             "text"
           ],
           "sometimes": [
-            "line_truncated"
+            "line",
+            "line_truncated",
+            "context",
+            "count"
           ]
         },
         "long": [
           "path",
           "line",
           "text",
-          "line_truncated"
+          "line_truncated",
+          "context",
+          "count"
         ]
       },
       "examples": {
@@ -506,7 +549,7 @@
           "{\"items\":[{\"path\":\"/src/app.ts\",\"line\":42,\"text\":\"export function login(user) {\"}]}",
           "more pages: {\"items\":[{\"path\":\"/src/app.ts\",\"line\":42,\"text\":\"export function login(user) {\"}],\"next_cursor\":\"L3NyYy9hcHAudHM6NDI\"}"
         ],
-        "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"line\":42,\"text\":\"export function login(user) {\",\"line_truncated\":false}],\"next_cursor\":null,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src\",\"skipped_binary\":2}"
+        "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"line\":42,\"text\":\"export function login(user) {\",\"line_truncated\":false,\"context\":false,\"count\":null}],\"next_cursor\":null,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src\",\"skipped_binary\":2}"
       },
       "dropped": [
         {
@@ -530,7 +573,7 @@
           "why": "one paging convention"
         }
       ],
-      "new_work": "`--include`, `--exclude` and `--ignore-case` are new: today the search is case-sensitive over every text file under the folder. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50). The cursor must carry the Commit the first page read and the call's filters; one given with another pin or other filters, or to another call, is refused `InvalidInput`, and one whose Commit is gone `NotFound`. An id prefix for `--at` is new: today a read takes a full 66-character Commit or Layer id, and a shorter hex text is refused `InvalidInput`. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count."
+      "new_work": "`--include`, `--exclude` and `--ignore-case` are new: today the search is case-sensitive over every text file under the folder. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50). The cursor must carry the Commit the first page read and the call's filters; one given with another pin or other filters, or to another call, is refused `InvalidInput`, and one whose Commit is gone `NotFound`. An id prefix for `--at` is new: today a read takes a full 66-character Commit or Layer id, and a shorter hex text is refused `InvalidInput`. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. The default is regex. --fixed matches literal text. The CLI prints matching rows as path:line:text."
     },
     {
       "call": "file.history",
@@ -834,7 +877,7 @@
         "long": "{\"commit\":\"12d1c0ff\",\"unchanged\":false,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"message\":\"Apply filesystem changes\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
       },
       "dropped": [],
-      "new_work": "`--mode` as octal text (`0644`, four digits, `0000` to `7777`) is new: today it is a whole number, 0 to 4095 (420 for 0644). `--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count."
+      "new_work": "`--mode` as octal text (`0644`, four digits, `0000` to `7777`) is new: today it is a whole number, 0 to 4095 (420 for 0644). `--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. A write makes any missing parent folders in the same Commit."
     },
     {
       "call": "file.edit",
@@ -843,8 +886,8 @@
       "today": [
         "file.edit"
       ],
-      "help": "replace a text in a file; one Commit",
-      "cli": "layerfs file edit <project> <branch> <path> --old-string S --new-string S [--replace-all] [--expected C] [-m msg]",
+      "help": "apply one or more replacement pairs in order; one Commit",
+      "cli": "layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [-m msg]",
       "positionals": [
         {
           "name": "project",
@@ -864,14 +907,14 @@
         {
           "name": "old_string",
           "kind": "Text",
-          "help": "the text to replace",
+          "help": "the text to replace Repeat for an ordered batch. SDK callers may use a list of text.",
           "required": true,
           "redact": true
         },
         {
           "name": "new_string",
           "kind": "Text",
-          "help": "its replacement",
+          "help": "its replacement Repeat for an ordered batch. SDK callers may use a list of text.",
           "required": true,
           "redact": true
         },
@@ -906,6 +949,8 @@
         "sometimes": [
           "unchanged",
           "replaced",
+          "changed_lines",
+          "changed_lines_omitted",
           "merged",
           "overwritten",
           "overwritten_count"
@@ -915,6 +960,8 @@
         "commit",
         "unchanged",
         "replaced",
+        "changed_lines",
+        "changed_lines_omitted",
         "merged",
         "overwritten",
         "overwritten_count",
@@ -932,7 +979,7 @@
           "--replace-all: {\"commit\":\"12d1c0ff\",\"replaced\":3}",
           "the new text equals the old: {\"commit\":\"12d1c0ff\",\"unchanged\":true}"
         ],
-        "long": "{\"commit\":\"12d1c0ff\",\"unchanged\":false,\"replaced\":1,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"message\":\"Apply filesystem changes\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
+        "long": "{\"commit\":\"12d1c0ff\",\"unchanged\":false,\"replaced\":1,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"message\":\"Apply filesystem changes\",\"created_at\":\"2026-11-18T09:16:59Z\",\"changed_lines\":null,\"changed_lines_omitted\":null}"
       },
       "dropped": [
         {
@@ -946,7 +993,11 @@
           "why": "the name agents' edit tools use"
         }
       ],
-      "new_work": "`--replace-all` is new: today the old text must occur exactly once (`NoMatch` or `AmbiguousMatch` otherwise). Those two refusals fold into `NotFound` and `InvalidInput`; the count is in the refusal's detail today (`matches`), and the `fix` line is new. `replaced` is new in the answer (the edit already counts the matches). `--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count."
+      "new_work": "`--replace-all` is new: today the old text must occur exactly once (`NoMatch` or `AmbiguousMatch` otherwise). Those two refusals fold into `NotFound` and `InvalidInput`; the count is in the refusal's detail today (`matches`), and the `fix` line is new. `replaced` is new in the answer (the edit already counts the matches). `--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. One Commit may replace several pairs in order. The answer includes a bounded numbered preview by edit.",
+      "repeat": [
+        "old_string",
+        "new_string"
+      ]
     },
     {
       "call": "file.rm",
@@ -1317,7 +1368,7 @@
       "today": [
         "file.apply"
       ],
-      "help": "apply a list of changes; one Commit, all or none",
+      "help": "apply a unified diff or a list of changes; one Commit, all or none",
       "cli": "layerfs file apply <project> <branch> [--expected C] [-m msg] < changes.json",
       "positionals": [
         {
@@ -1362,7 +1413,9 @@
           "unchanged",
           "merged",
           "overwritten",
-          "overwritten_count"
+          "overwritten_count",
+          "changed_lines",
+          "changed_lines_omitted"
         ]
       },
       "long": [
@@ -1376,7 +1429,9 @@
         "parent",
         "root",
         "message",
-        "created_at"
+        "created_at",
+        "changed_lines",
+        "changed_lines_omitted"
       ],
       "item": null,
       "examples": {
@@ -1385,10 +1440,10 @@
           "nothing changed: {\"commit\":\"12d1c0ff\",\"unchanged\":true}",
           "the Branch had moved: {\"commit\":\"12d1c0ff\",\"merged\":true}"
         ],
-        "long": "{\"commit\":\"12d1c0ff\",\"unchanged\":false,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"message\":\"Apply filesystem changes\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
+        "long": "{\"commit\":\"12d1c0ff\",\"unchanged\":false,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"message\":\"Apply filesystem changes\",\"created_at\":\"2026-11-18T09:16:59Z\",\"changed_lines\":null,\"changed_lines_omitted\":null}"
       },
       "dropped": [],
-      "new_work": "A change's fields follow the single calls' new names (`from`, `to`, `old_string`, `new_string`, `replace_all`, `recursive`): today they are `from_path`, `to_path`, `old` and `new`, and `from` and `to` are refused. A folder scope checks a change's path fields by name, so its list of names moves with them. A change's `mode` is octal text, as `--mode` is; today it is a whole number. `--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count."
+      "new_work": "A change's fields follow the single calls' new names (`from`, `to`, `old_string`, `new_string`, `replace_all`, `recursive`): today they are `from_path`, `to_path`, `old` and `new`, and `from` and `to` are refused. A folder scope checks a change's path fields by name, so its list of names moves with them. A change's `mode` is octal text, as `--mode` is; today it is a whole number. `--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. Unified diff text is accepted as changes, or through --patch in the shell. Writes and patch additions create missing parent folders."
     }
   ]
 }

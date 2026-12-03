@@ -21,7 +21,7 @@ the command has `worker` (a machine's worker process), `help` and
 ## How a call is written
 
 ```
-layerfs <family> <call> <positionals> [--options] [--text | --json]
+layerfs <family> <call> <positionals> [--options] [--json]
 ```
 
 ```js
@@ -110,6 +110,11 @@ Every call answers in one form, described in the
 [call surface specification](../../../core/docs/issues/call-surface-2-0/README.md)
 (its rows are `calls.json`, which a contract test compares with the built
 table) and printed by `layerfs help --json` as each call's `form`.
+
+**Shell output.** Text is the default for every destination. Use `--json`
+explicitly for scripts that parse results or refusals. `--text` is accepted
+for compatibility. When replaying a transcript that shows a JSON result,
+add `--json` if the original command omitted it.
 
 **Short and long form.** A call answers its short form: the few
 keys an agent needs, with a key left out when it is null, false or empty.
@@ -737,27 +742,29 @@ leaves WAL frames from other openers in place.
 
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
-| `read` | `project`, `branch`, `path` | `at`, `line` (1), `limit` (2000) | read a text file, or a window of its lines |
+| `read` | `project`, `branch`, `path` | `at`, `line` (1), `limit` | read text to EOF or 48 KiB, or for an explicit window of up to 2,000 lines |
 | `stat` | `project`, `branch`, `path` | `at` | a path's type, size and mode |
 | `list` | `project`, `branch`, `path` | `at`, `limit` (100), `cursor` | a folder's entries |
 | `glob` | `project`, `branch`, `pattern`, `[path]` (`/`) | `exclude`, `at`, `limit` (100), `cursor` | paths under a folder that match a glob |
-| `grep` | `project`, `branch`, `pattern`, `[path]` (`/`) | `include`, `exclude`, `ignore_case`, `at`, `limit` (100), `cursor` | lines under a folder that contain a literal text |
+| `grep` | `project`, `branch`, `pattern`, `[path ...]` (`/`) | `include`, `exclude`, `ignore_case`, `fixed`, `before_context`, `after_context`, `context`, `files_only`, `count`, `at`, `limit` (100), `cursor` | search files or folders at one saved snapshot. SDKs can pass additional roots as `paths` |
 | `history` | `project`, `branch`, `path` | `at`, `traversal` (`provenance`), `limit` (100), `cursor` | the Commits that changed one path, newest first |
 | `blame` | `project`, `branch`, `path` | `at`, `line` (1), `limit` (2000) | the Commit that last changed each line of a text file |
 | `write` | `project`, `branch`, `path`, `content` | `mode`, `expected`, `message` | write a file; one Commit |
-| `edit` | `project`, `branch`, `path` | `old_string`, `new_string` (both required), `replace_all`, `expected`, `message` | replace a text in a file; one Commit |
+| `edit` | `project`, `branch`, `path` | `old_string`, `new_string` (repeatable, both required), `replace_all`, `expected`, `message` | apply replacement pairs in order in one Commit |
 | `rm` | `project`, `branch`, `path` | `recursive`, `expected`, `message` | remove a path; one Commit |
 | `mkdir` | `project`, `branch`, `path` | `mode`, `expected`, `message` | make a folder and its missing parents; one Commit |
 | `mv` | `project`, `branch`, `from`, `to` | `expected`, `message` | move a path; one Commit |
 | `cp` | `project`, `branch`, `from`, `to` | `expected`, `message` | copy a path, a folder with everything in it; one Commit |
-| `apply` | `project`, `branch`, `changes` (JSON) | `expected`, `message` | apply a list of changes; one Commit, all or none |
+| `apply` | `project`, `branch`, `changes` (list or unified diff text) | `expected`, `message` | apply one atomic change list or patch. Use `--patch` in the shell |
 
 - **Reads** read the Branch's head, or `--at C`: a full Commit id or a
   prefix of 8 or more of its characters (a prefix more than one Commit
   starts with is `InvalidInput` with `matches`, a count; a Branch name or
   a shorter prefix is `InvalidInput`, never read as a Branch). Every long form
   names the Commit read as `commit` (its full 66-character id), its `root`
-  and the `path`. `read` answers `text` (an empty file `""`), `next_line`
+  and the `path`. The CLI numbers each line of `file read` and prints a
+  pinned next command on stderr when there is another page. JSON answers
+  `text` (an empty file `""`), `start_line` and `next_line`
   while lines are left (none after a cut last line) and `line_truncated`
   when a long line was cut; a file that is not text answers `binary: true`
   and its `size` instead of `text` (the short form shows `size` only then;
@@ -777,8 +784,13 @@ leaves WAL frames from other openers in place.
   `{path, type}` (long: `inode`), a `glob` row a path, a `grep` row `{path,
   line, text}` (the line without its end) with `line_truncated`; the long forms add `skipped_hidden`
   (entries `project hide-path` hides) or, for `grep`, `skipped_binary` (the
-  files that are not text). `grep` searches literal text; `--ignore-case`
-  folds ASCII letters. `--include` and `--exclude` take a glob in the
+  files that are not text). `grep` searches a regular expression by default.
+  Pass `--fixed` to match literal text or `--ignore-case` for case-insensitive
+  matching. Use `-A N`, `-B N` or `-C N` for up to 2,000 context lines,
+  `--files-only` for matching paths, or `--count` for counts per matching
+  path. Matches print as `path:line:text`, context as `path-line-text`, and an
+  empty page says `0 matches`. Regex and context scans refuse lines beyond
+  1 MiB. `--include` and `--exclude` take a glob in the
   `.lww` rules syntax that matches a path or one of its folders, so
   `--exclude node_modules` leaves out every `node_modules` folder (and the
   walk does not enter it). A `history` row is `{commit, change}` with its
@@ -805,8 +817,16 @@ leaves WAL frames from other openers in place.
   form says how many as `replaced` (1 for a plain edit); the short form
   only when more than one. `rm` of a folder that is not empty needs
   `--recursive` (`InvalidInput` with a `fix` that adds it).
-- In the shell, `write` reads its content and `apply` its JSON from stdin,
-  or from `--from <file>`.
+- In the shell, `write` reads its content and `apply` its input from
+  stdin or `--from <file>`. Use `file apply --patch change.diff` or pipe
+  unified diff text to `file apply --patch -`. Patches modify, add or
+  delete UTF-8 regular files up to 1 MiB. Every hunk must match its original
+  position and context. Writes and patch additions create missing parent
+  folders in the same Commit.
+- Repeat `--old-string S --new-string S` for `file edit`. Each pair sees
+  the preceding replacements. A successful edit or patch answers the full
+  head and a bounded `changed_lines` list with path, operation number, sign,
+  line number and text.
 - `apply`'s changes are objects with an `op` and that single call's fields:
   `write` (`path`, `content` as text or bytes, `mode`), `mkdir` (`path`,
   `mode`), `chmod` (`path`, `mode`), `rm` (`path`, `recursive`), `cp` and
@@ -829,8 +849,8 @@ $ echo "# Shop API, agent" | layerfs file write shop/api agent /README.md -m "Up
 $ echo "# x" | layerfs file write shop/api agent /README.md --detail
 {"commit":"123bef1a…","unchanged":false,"merged":false,"overwritten":[],"overwritten_count":null,"outcome":"committed","branch":"agent","parent":"12c19c06…","root":"74647323…","message":"Apply filesystem changes","created_at":"2026-11-18T22:04:15Z"}
 $ layerfs file read shop/api agent /README.md
-{"text":"# x\n"}
-$ layerfs file read shop/api agent /docs/a.txt --line 2 --limit 1 --detail
+     1	# x
+$ layerfs file read shop/api agent /docs/a.txt --line 2 --limit 1 --detail --json
 {"text":"two\n","next_line":null,"line_truncated":false,"binary":false,"size":8,"commit":"123bef1a…","root":"74647323…","path":"/docs/a.txt","start_line":2,"end_line":2}
 $ layerfs file stat shop/api agent /docs/a.txt
 {"type":"file","size":8,"mode":"0644"}
@@ -840,8 +860,8 @@ PATH        TYPE
 /docs       dir
 $ layerfs file glob shop/api agent '**/*.txt'
 {"items":["/docs/a.txt"]}
-$ layerfs file grep shop/api agent two
-{"items":[{"path":"/docs/a.txt","line":2,"text":"two"}]}
+$ layerfs file grep shop/api agent 'two|three' /docs
+/docs/a.txt:2:two
 $ layerfs file edit shop/api agent /docs/a.txt --old-string two --new-string three -m "edit a"
 {"commit":"125470c8…"}
 $ layerfs file edit shop/api agent /docs/a.txt --old-string nope --new-string three
@@ -1233,15 +1253,16 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   changes a file the kernel still references is `Busy`. It is
   `Unsupported` where the daemon serves Workspaces over NFS (macOS
   `macos-host`, host mode included) or the kernel does not offer it.
-- `exec` answers `{exit_code}` and `stdout`, `stderr` when not empty; long:
+- `exec` answers `{exit_code, stdout, stderr}`. Empty streams are `""`. The
+  long form adds
   `stdout_file`, `stderr_file`, `cancelled`, `exec`, `stop` (`cgroup` on
   Linux kernels, `group` on macOS `macos-host`), `stdout_bytes`,
   `stderr_bytes`, `duration_ms`. A stream of at most 1 MiB is answered
   whole; a longer one answers its last 1 MiB and names the file that holds
   all of it, `<run folder>/exec/<workspace id>/<exec id>.stdout`, which
   `sandbox files` reads and `unmount` deletes. The shell exits with the
-  command's own code in every form and prints the result JSON on stdout; a
-  refusal exits 125. `--cwd` is a folder of the Workspace as a path from
+  command's own code in every form. It passes the command's streams through
+  by default or prints the structured result with `--json`. A refusal exits 125. `--cwd` is a folder of the Workspace as a path from
   its root; `--env K=V` repeats (Node and Python: one object). On a Linux
   machine the command starts from its Sandbox image's own environment
   (its `ENV` lines, as `docker run` gives them: `rust:1.85.1-bookworm`
@@ -1336,7 +1357,7 @@ $ layerfs workspace mount shop/api agent --sandbox tests
 $ layerfs workspace list
 {"items":[{"workspace":"tests:agent","branch":"agent"}]}
 $ layerfs workspace exec tests:agent 'echo hello > out.txt && uname -s'
-{"exit_code":0,"stdout":"Darwin\n"}
+{"exit_code":0,"stdout":"Darwin\n","stderr":""}
 $ layerfs workspace exec tests:agent 'exit 3'
 {"exit_code":3}
 $ echo $?
@@ -2147,10 +2168,10 @@ layerfs machine tree <machine> [--full]            # list, no probes; also sandb
 
 ## Results
 
-- **stdout** carries the call's result as one line of JSON when it is not
-  a terminal (a pipe, a file, a program), or with `--json`.
-- **On a terminal**, or with `--text`, it prints a readable form instead:
-  a file's text as it is; `done` for a result that only says it worked;
+- **stdout** carries the call's readable result on a terminal, in a pipe
+  or when redirected. With `--json` the result is one line of JSON.
+- **Readable output** includes numbered file reads and grep records.
+  It uses `done` for a result that only says it worked and
   aligned `label  value` lines (`memory_used_bytes` reads `memory used`,
   byte counts as sizes, a Commit id by its first 14 characters, which every
   lookup takes); a map as an indented block under its label; a list of
@@ -2163,12 +2184,11 @@ layerfs machine tree <machine> [--full]            # list, no probes; also sandb
   row leaves out shows `-`. A `*_not_listed` flag is a note under
   the table. The next page or line window is printed on stderr as the
   command line that reads it (`more: … --cursor <c>`, `--line <n>`).
-  Three calls read their own way: `workspace exec` writes the command's
-  stdout and stderr as they are; `file blame` is one row per range of
-  lines with its Commit and message; `commit diff --with patch` is each
-  path with its change as a letter (`A`, `M`, `D`) and its `-` and `+`
-  lines. Bold headings and red and green diff lines appear only on a
-  terminal without `NO_COLOR`.
+  `workspace exec` writes the command's stdout and stderr as they are.
+  `file blame` prints one row per range of lines with its Commit and
+  message. `commit diff --with patch` prints unified text diff sections
+  and reports paths without a text diff on stderr. Bold headings appear
+  only in terminals without `NO_COLOR`.
 - Every call answers its short form, or its long form with `--detail`
   ([the form of an answer](#the-form-of-an-answer)); its lists carry `items`
   and `next_cursor`, passed back as `cursor`. 1.x's `page`, `page_size`,
@@ -2187,9 +2207,9 @@ layerfs machine tree <machine> [--full]            # list, no probes; also sandb
 | 125 | LayerFS refused or failed the call; the refusal is on stderr, as JSON or readably, the form the result would take |
 
 `workspace exec` exits with the command's own code in every form (0 for a
-result with no exit code, 1 for a code outside 0 to 255) and prints its
-result JSON on stdout (readably, and with `--stream`, the command's own
-output instead); 125 still
+result with no exit code, 1 for a code outside 0 to 255). Its result is
+JSON on stdout with `--json`. In the default text form or with `--stream`,
+the command's streams go to stdout and stderr. Exit 125 still
 means LayerFS refused or failed, with the refusal on stderr and nothing on
 stdout. `layerfs help` and `layerfs --version` need no
 home.
@@ -2276,8 +2296,8 @@ the request was sent and no answer settled it, and its message says so
 
 | Switch | Calls | Does |
 | --- | --- | --- |
-| `--text` | all | the readable form, also when stdout is not a terminal |
-| `--json` | all | one line of JSON, also on a terminal; not with `--text` |
+| `--text` | all | accepted for compatibility. Text is already the default |
+| `--json` | all | explicitly selects one line of JSON |
 | `-h`, `--help` | all | help: after a family its calls, after a call its arguments, options, answer and an example |
 | `--detail` | all | the long form of the answer, and of a refusal ([the form of an answer](#the-form-of-an-answer)) |
 | `--with <a,b>` | `home get` (`platforms`, `tree`), `project list` (`stats`), `commit diff` (`patch`), `sandbox get` (`stats`), `machine list` and `machine get` (`live`), `machine images` (`docker`), `machine stats` (`space`), `store list` (`stats`, `format`), `store get` (`live`, `stats`, `format`) | adds the named sections to the answer; a name the call does not take is exit 2 |
@@ -2290,7 +2310,7 @@ the request was sent and no answer settled it, and its message says so
 | `--scope <folder>` | all | a folder scope (see below); needs `--scope-project` |
 | `--scope-project <store>/<project>` | all, with `--scope` | the one project the scope is bound to |
 | `--scope-branch <name>` | all, with `--scope` | the scope's Branch namespace |
-| `--` | all | every later word is a positional |
+| `--` | all | every later word is positional, except for `file` calls where it quotes the next word and options can follow it |
 
 `--option=value` works for every option. A bool option alone
 (`sandbox remove … --force`) is true; `--force=false` is false. An option

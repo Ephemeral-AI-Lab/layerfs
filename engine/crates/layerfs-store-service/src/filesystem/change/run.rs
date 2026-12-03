@@ -3,6 +3,7 @@
 //! close only that private overlay. An uncertain Commit keeps its Workspace in
 //! the StoreService with its failure.
 use super::mutation::Mutation;
+use super::preview::Preview;
 use crate::filesystem::{root, tree::visibility::Visibility};
 use crate::lookup::{self as args, Answer, Arg};
 use crate::service::NamedBindFailure;
@@ -74,6 +75,13 @@ pub enum Change<'a> {
         new: &'a str,
         all: bool,
     },
+    /// Apply a unified diff section at its original line positions.
+    Patch {
+        path: String,
+        action: super::patch::Action,
+        body: &'a str,
+        mode: Option<u32>,
+    },
     /// Create the directory and its missing parents. A created `path` gets
     /// `mode` (default 0o755); missing parents get 0o755, and an existing
     /// directory keeps its mode, as `mkdir -p -m` does.
@@ -88,6 +96,14 @@ pub enum Change<'a> {
     Mv { from: String, to: String },
 }
 
+pub struct WriteOptions<'a> {
+    pub message: Option<&'a str>,
+    pub expected: Option<&'a str>,
+    pub show_changes: bool,
+    pub parent_floor: Option<&'a str>,
+    pub create_parents: bool,
+}
+
 /// Applies `changes` in order to a private Workspace on Branch `branch` of
 /// `project` and commits them once, with `message` or the default one. A
 /// change the caller refused is refused at its index, after the changes
@@ -100,11 +116,10 @@ pub fn commit(
     project: &str,
     branch: Arg<&str>,
     changes: Changes<'_, '_>,
-    message: Option<&str>,
-    expected: Option<&str>,
+    options: WriteOptions<'_>,
 ) -> Answer {
     let store = &service.store;
-    let (branch_name, workspace) = match (branch, expected) {
+    let (branch_name, workspace) = match (branch, options.expected) {
         // #818 W2: the bind finds the project and Branch by name with its
         // snapshot, in one read.
         (Ok(name), None) if name != crate::history::MAIN => {
@@ -135,19 +150,25 @@ pub fn commit(
             (branch_name, workspace)
         }
     };
-    let result = crate::telemetry::timed("files.change", |_| change(&workspace, changes))?;
-    if result.as_ref().is_err_and(|e| e.code == "Unknown") {
-        return result.map(|_| SdkValue::Null);
-    }
-    let replaced = *result.as_ref().unwrap_or(&0);
-    if let Err(error) = result {
-        close(service, &workspace)?;
-        return Err(error);
-    }
+    let result =
+        crate::telemetry::timed("files.change", |_| change(&workspace, changes, &options))?;
+    let (replaced, preview) = match result {
+        Ok(result) => result,
+        Err(error) if error.code == "Unknown" => return Err(error),
+        Err(error) => {
+            close(service, &workspace)?;
+            return Err(error);
+        }
+    };
     let outcome = workspace.commit_captured_via(
         &crate::store::CommitOptions {
             force: false,
-            message: Some(message.unwrap_or("Apply filesystem changes").to_owned()),
+            message: Some(
+                options
+                    .message
+                    .unwrap_or("Apply filesystem changes")
+                    .to_owned(),
+            ),
             expected: None,
             writeback: false,
         },
@@ -225,7 +246,8 @@ pub fn commit(
             ]),
         ));
     };
-    Ok(match history {
+    let committed = matches!(&history, CommitOutcome::Committed { .. });
+    let mut answer = match history {
         CommitOutcome::Committed { record, .. } => SdkValue::map([
             ("kind", SdkValue::text("Committed")),
             ("branch", SdkValue::text(branch_name)),
@@ -243,7 +265,15 @@ pub fn commit(
             ("root", SdkValue::text(args::hex(root.as_bytes()))),
             ("replaced", SdkValue::Int(replaced as i64)),
         ]),
-    })
+    };
+    if let (Some(preview), SdkValue::Map(fields)) = (preview, &mut answer) {
+        if committed {
+            preview.into_fields(fields);
+        } else {
+            Preview::default().into_fields(fields);
+        }
+    }
+    Ok(answer)
 }
 
 /// The project and Branch by name on the control reader, with the call's
@@ -339,7 +369,8 @@ fn lookup_answer(
 fn change(
     workspace: &crate::store::BoundWorkspace,
     mut changes: Changes<'_, '_>,
-) -> Result<Result<u64, SdkRefusal>, SdkRefusal> {
+    options: &WriteOptions<'_>,
+) -> Result<Result<(u64, Option<Preview>), SdkRefusal>, SdkRefusal> {
     // The bound node's raw tree and markers: the private Workspace's overlay
     // already whiteouts a hidden path, so its absence there is ambiguous.
     // The base view distinguishes a hidden path (a `Removed` refusal for
@@ -383,7 +414,10 @@ fn change(
             .map(|frontier| Visibility::refusal(path, frontier)))
     };
     let mut mutation = Mutation::new(workspace)?;
+    mutation.parent_floor = options.parent_floor;
+    mutation.create_parents = options.create_parents;
     let (mut result, mut replaced) = (Ok(()), 0u64);
+    let mut preview = options.show_changes.then(Preview::default);
     for index in 0.. {
         // #818 W6: a listed call's next window of paths is planned before
         // its first change; a failed plan read refuses at that change. A
@@ -433,17 +467,39 @@ fn change(
                     old,
                     new,
                     all,
-                } => match mutation.edit(path, old, new, *all) {
-                    Ok(count) => {
-                        replaced += count;
-                        Ok(())
+                } => {
+                    let before = preview
+                        .as_ref()
+                        .and_then(|preview| preview.text(&mutation, path));
+                    match mutation.edit(path, old, new, *all) {
+                        Ok(count) => {
+                            replaced += count;
+                            if let Some(preview) = &mut preview {
+                                if old != new {
+                                    let after = preview.text(&mutation, path);
+                                    preview.record(
+                                        path,
+                                        index,
+                                        before.as_deref(),
+                                        after.as_deref(),
+                                    );
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(refusal) if refusal.code == "NoSuchPath" => match removed(path)? {
+                            Some(hidden) => Err(hidden),
+                            None => Err(refusal),
+                        },
+                        Err(refusal) => Err(refusal),
                     }
-                    Err(refusal) if refusal.code == "NoSuchPath" => match removed(path)? {
-                        Some(hidden) => Err(hidden),
-                        None => Err(refusal),
-                    },
-                    Err(refusal) => Err(refusal),
-                },
+                }
+                Change::Patch {
+                    path,
+                    action,
+                    body,
+                    mode,
+                } => mutation.patch(path, *action, body, *mode, index, preview.as_mut()),
                 Change::Mkdir { path, mode } => mutation.mkdir(path, *mode),
                 Change::Chmod { path, mode } => mutation.chmod(path, *mode),
                 // `rm` treats a hidden path as absent for the same reason.
@@ -473,10 +529,10 @@ fn change(
         }
     }
     if result.as_ref().is_err_and(|e| e.code == "Unknown") {
-        return Ok(result.map(|()| replaced));
+        return Ok(result.map(|()| (replaced, preview)));
     }
     mutation.finish()?;
-    Ok(result.map(|()| replaced))
+    Ok(result.map(|()| (replaced, preview)))
 }
 
 /// The bound node's raw tree on the control reader, for the hidden-path check.

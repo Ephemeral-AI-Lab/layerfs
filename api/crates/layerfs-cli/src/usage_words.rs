@@ -9,7 +9,6 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
     ("project.init", "timeout", "3600000"),
     ("project.list", "limit", "100"),
     ("file.read", "line", "1"),
-    ("file.read", "limit", "2000"),
     ("file.list", "limit", "100"),
     ("file.glob", "limit", "100"),
     ("file.grep", "limit", "100"),
@@ -89,6 +88,9 @@ const WORDS: &[(&str, &str)] = &[
 
 /// The value word option `option` of call `call` (`family.call`) shows.
 pub fn word(call: &str, option: &str) -> String {
+    if (call, option) == ("file.read", "limit") {
+        return "N".to_owned();
+    }
     let default = DEFAULTS
         .iter()
         .find(|(of, name, _)| *of == call && *name == option);

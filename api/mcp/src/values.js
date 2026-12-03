@@ -56,6 +56,12 @@ function content(at, value) {
 
 /** One argument or option as the Node package takes it. */
 function convert(spec, entry, at, value) {
+  if (entry.kind === "text" && entry.repeat && Array.isArray(value)) {
+    if (value.length === 0 || value.some((item) => typeof item !== "string")) {
+      refuse(at, "must be text or a nonempty list of text");
+    }
+    return value;
+  }
   switch (entry.kind) {
     case "project":
     case "name":

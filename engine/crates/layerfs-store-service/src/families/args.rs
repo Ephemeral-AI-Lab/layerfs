@@ -228,6 +228,12 @@ pub fn change(change: &SdkValue) -> Arg<Change<'_>> {
             new: text(change, "newText")?,
             all: flag(change, "replaceAll", false)?,
         },
+        "patch" => Change::Patch {
+            path: p("path")?,
+            action: crate::filesystem::change::patch::Action::parse(text(change, "action")?)?,
+            body: text(change, "patch")?,
+            mode: mode(change)?,
+        },
         "mkdir" => Change::Mkdir {
             path: p("path")?,
             mode: mode(change)?,
@@ -294,8 +300,13 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
         project,
         text(args, "branch"),
         changes,
-        args.get_text("message"),
-        args.get_text("expected"),
+        run::WriteOptions {
+            message: args.get_text("message"),
+            expected: args.get_text("expected"),
+            show_changes: args.get_bool("showChanges"),
+            parent_floor: args.get_text("parentFloor"),
+            create_parents: args.get_bool("createParents"),
+        },
     )
 }
 

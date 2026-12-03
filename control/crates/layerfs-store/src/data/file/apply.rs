@@ -9,7 +9,9 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The fields a change of `file.apply` may have.
-const CHANGE_FIELDS: [&str; 10] = [
+const CHANGE_FIELDS: [&str; 12] = [
+    "action",
+    "patch",
     "op",
     "path",
     "from",
@@ -89,6 +91,8 @@ pub fn apply(home: &Path, events: &mut Events<'_>, request: &FileApply) -> Outco
         .map(change)
         .collect::<Result<Vec<_>, _>>()?;
     let mut args = base(&request.branch, &request.guard);
-    args.put("changes", SdkValue::List(changes));
+    args.boolean("showChanges", Some(true))
+        .boolean("createParents", Some(true))
+        .put("changes", SdkValue::List(changes));
     commit(home, events, &request.project, "file.apply", args)
 }

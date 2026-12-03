@@ -32,6 +32,7 @@ pub use list::list;
 pub use mkdir::mkdir;
 pub use mv::mv;
 pub use read::read;
+pub(crate) use read::{MAX_LINES, MAX_SAFE};
 pub use requests::{Change, Content};
 pub use requests::{
     FileApply, FileBlame, FileCp, FileEdit, FileGlob, FileGrep, FileHistory, FileList, FileMkdir,

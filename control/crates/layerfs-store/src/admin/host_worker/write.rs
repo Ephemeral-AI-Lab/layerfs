@@ -355,10 +355,9 @@ fn valid_answer(value: &SdkValue) -> bool {
         && matches!(value.get("head"), Some(SdkValue::Null | SdkValue::Text(_)))
 }
 
-/// Checks one write request's header on the worker: its method, body,
-/// field names, and that every field value is a scalar (null, a boolean, a
-/// number or text), so a held header stays within its decoded bound. The
-/// engine checks every value as for a direct call.
+/// Checks the method, body and fields of one bounded worker request.
+/// File contents and apply lists arrive in body frames. Edit pairs fit
+/// in the bounded header and carry only their known scalar fields.
 ///
 /// A PostgreSQL Store's write also carries its non-empty `login_revision`
 /// and `password` (#819 P-B writes), and nothing else.
@@ -399,12 +398,27 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
             SdkValue::Null | SdkValue::Bool(_) | SdkValue::Int(_) | SdkValue::Text(_)
         )
     };
-    if body != expected
-        || !listed
-            .iter()
-            .all(|(name, value)| FIELDS.contains(&name.as_str()) && scalar(value))
-    {
+    let field = |(name, value): &(String, SdkValue)| match name.as_str() {
+        "parentFloor" => matches!(value, SdkValue::Text(_)),
+        "showChanges" if matches!(method, "file.edit" | "file.apply") => {
+            matches!(value, SdkValue::Bool(_))
+        }
+        "createParents" if method == "file.apply" => matches!(value, SdkValue::Bool(_)),
+        "edits" if method == "file.edit" => matches!(value, SdkValue::List(edits)
+            if !edits.is_empty() && edits.iter().all(edit_pair)),
+        name => FIELDS.contains(&name) && scalar(value),
+    };
+    if body != expected || !listed.iter().all(field) {
         return Err(invalid());
     }
     Ok((method, store, project, body, fields))
+}
+
+fn edit_pair(value: &SdkValue) -> bool {
+    matches!(value, SdkValue::Map(fields) if fields.len() == 5)
+        && value.get_text("op") == Some("edit")
+        && ["path", "oldText", "newText"]
+            .iter()
+            .all(|name| value.get_text(name).is_some())
+        && matches!(value.get("replaceAll"), Some(SdkValue::Bool(_)))
 }

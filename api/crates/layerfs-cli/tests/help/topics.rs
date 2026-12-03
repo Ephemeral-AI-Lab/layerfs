@@ -103,17 +103,17 @@ fn a_wrong_command_line_names_what_is_wrong_and_shows_the_usage() {
         err.contains("takes 3 arguments; `/b` is one too many"),
         "{err}"
     );
-    let err = wrong(&["home", "get", "--json", "--text"]);
-    assert!(err.contains("--text and --json ask for two forms"), "{err}");
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// A pipe gets JSON unless `--text` asks for the readable form; a refusal
-/// comes in the form the result would.
+/// Text is the default even on a pipe; --text is a no-op.
 #[test]
-fn a_pipe_gets_json_and_text_when_asked() {
+fn a_pipe_gets_text_unless_json_is_requested() {
     let home = tempdir("help-forms");
-    let out = run(&mut layerfs(&home, &["home", "get"]));
+    let default = run(&mut crate::common::bare_layerfs(&home, &["home", "get"]));
+    let text_form = run(&mut layerfs(&home, &["home", "get", "--text"]));
+    assert_eq!(default.stdout, text_form.stdout);
+    let out = run(&mut layerfs(&home, &["home", "get", "--json", "--text"]));
     assert!(
         text(&out.stdout).starts_with("{\"home\":"),
         "{}",

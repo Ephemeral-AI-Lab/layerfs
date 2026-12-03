@@ -12,8 +12,15 @@ use layerfs_store::data::file::{read, FileRead};
 /// that is not text (the short form shows `size` only then, the long form
 /// always); `next_line` while lines are left.
 const FORM: Form = Form::of(
-    &[],
-    &["text", "next_line", "line_truncated", "binary", "size"],
+    &["text"],
+    &[
+        "start_line",
+        "commit",
+        "next_line",
+        "line_truncated",
+        "binary",
+        "size",
+    ],
     &[
         "text",
         "next_line",
@@ -27,7 +34,13 @@ const FORM: Form = Form::of(
         "end_line",
     ],
 )
-.short_when(&[("size", binary)]);
+.short_when(&[("size", binary), ("commit", paged)]);
+
+fn paged(fields: &[(String, SdkValue)], _asked: &[&str]) -> bool {
+    fields
+        .iter()
+        .any(|(key, value)| key == "next_line" && matches!(value, SdkValue::Int(_)))
+}
 
 /// Whether the read file is not text.
 fn binary(fields: &[(String, SdkValue)], _asked: &[&str]) -> bool {

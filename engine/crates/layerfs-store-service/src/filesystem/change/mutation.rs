@@ -12,6 +12,8 @@ pub struct Mutation<'a> {
     pub view: SourceView,
     pub now: Time,
     serials: (u64, u64),
+    pub(super) parent_floor: Option<&'a str>,
+    pub(super) create_parents: bool,
 }
 /// A name of the caller's `path`; one the name grammar refuses (a `\` or
 /// more than 255 bytes) is invalid input, as on the read route.
@@ -135,6 +137,8 @@ impl<'a> Mutation<'a> {
                 nanoseconds: now.subsec_nanos(),
             },
             serials: (0, 0),
+            parent_floor: None,
+            create_parents: false,
         })
     }
     pub fn finish(self) -> Result<()> {
@@ -381,7 +385,7 @@ impl<'a> Mutation<'a> {
             }
             None => {
                 let mode = permitted(path, InodeKind::RegularFile, mode.unwrap_or(0o644))?;
-                let (parent, name) = self.parent(path)?;
+                let (parent, name) = self.write_parent(path)?;
                 let serial = self
                     .apply(Operation::Create { parent, name, mode })?
                     .ok_or_else(|| args::failed("created inode"))?
@@ -390,9 +394,26 @@ impl<'a> Mutation<'a> {
             }
         })
     }
+    /// The destination directory of a write, creating missing parents.
+    pub(super) fn write_parent(&mut self, path: &str) -> Result<(u64, PathName)> {
+        match self.parent(path) {
+            Err(error) if error.code == "NoSuchPath" => {
+                let (parent, _) = path
+                    .rsplit_once('/')
+                    .ok_or_else(|| args::invalid("paths are absolute"))?;
+                self.mkdir(parent, None)?;
+                self.parent(path)
+            }
+            result => result,
+        }
+    }
+
     /// Creates the directory `path` with `mode` (default 0o755) and its
     /// missing parents with 0o755; an existing directory keeps its mode.
     pub fn mkdir(&mut self, path: &str, mode: Option<u32>) -> Result<()> {
+        if let Some(floor) = self.parent_floor {
+            self.parent(floor)?;
+        }
         let mode = permitted(path, InodeKind::Directory, mode.unwrap_or(0o755))?;
         let mut at = String::new();
         let mut names = path.split('/').filter(|s| !s.is_empty()).peekable();

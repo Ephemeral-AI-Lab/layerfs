@@ -993,6 +993,7 @@ dependencies = [
  "layerfs-vfs",
  "nix",
  "postgres",
+ "regex",
  "rusqlite",
 ]
 

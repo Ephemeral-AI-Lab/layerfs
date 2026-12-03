@@ -49,5 +49,6 @@ fn guard(args: &SdkValue) -> Guard {
     Guard {
         expected: text(args, "expected"),
         message: text(args, "message"),
+        parent_floor: text(args, crate::dispatch::guard::scope::FILE_PARENT_FLOOR),
     }
 }

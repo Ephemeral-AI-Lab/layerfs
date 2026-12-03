@@ -15,14 +15,26 @@ pub const REFUSED: u8 = 125;
 pub fn main(words: Vec<String>) -> ExitCode {
     match words.first().map(String::as_str) {
         None | Some("help" | "-h" | "--help") => {
-            let topic: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
+            let topic: Vec<&str> = words
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .filter(|word| *word != "--text")
+                .collect();
             help::print(&topic)
         }
-        Some("--version") => match &words[1..] {
-            [] => output::print(&format!("layerfs {}\n", env!("CARGO_PKG_VERSION"))),
-            [flag] if flag == "--json" => crate::discovery::version(),
-            _ => wrong("use layerfs --version [--json]".to_owned()),
-        },
+        Some("--version") => {
+            let options: Vec<_> = words[1..]
+                .iter()
+                .map(String::as_str)
+                .filter(|word| *word != "--text")
+                .collect();
+            match options.as_slice() {
+                [] => output::print(&format!("layerfs {}\n", env!("CARGO_PKG_VERSION"))),
+                ["--json"] => crate::discovery::version(),
+                _ => wrong("use layerfs --version [--json]".to_owned()),
+            }
+        }
         #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
         Some("worker")
             if words.get(1).map(String::as_str) == Some("--host") && words.len() == 2 =>
@@ -36,9 +48,6 @@ pub fn main(words: Vec<String>) -> ExitCode {
             };
             if name == "-h" || name == "--help" {
                 return help::print(&[family]);
-            }
-            if words[2..].iter().any(|w| w == "-h" || w == "--help") {
-                return help::print(&[family, name]);
             }
             // a call's shell name has `-` for its `_` (`workspace exec-cancel`)
             match layerfs_api::find(&format!("{family}.{}", name.replace('-', "_"))) {
@@ -124,10 +133,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         Err(Usage(message)) => return wrong_call(call, message),
     };
     let switches = parsed.switches;
+    if switches.help {
+        return output::print(&help::call_help(call));
+    }
     let mut args = parsed.args;
-    // the readable form on a terminal, JSON for a pipe; --text and --json
-    // choose either anywhere
-    let text = switches.text || (!switches.json && std::io::stdout().is_terminal());
+    let text = !switches.json;
     // a doctor's readable form is made from its long form (layerfs-project#227
     // §3.2): one line per node that is not `ok`, then the counts
     if text && is_doctor(call) && !switches.detail {
@@ -153,6 +163,10 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             return output::refusal(&refusal, switches.detail, text);
         }
     }
+    let patch = call.name() == "commit.diff"
+        && args
+            .get_text(layerfs_api::WITH)
+            .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
     let (progress, stream) = (switches.progress, switches.stream);
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();
@@ -230,7 +244,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         (true, true, _) => stdout_error.map_or_else(|| std::io::stdout().flush(), Err),
         (true, false, true) => view::exec(&value),
         (false, _, true) if is_doctor(call) => output::write_stdout(&output::doctor_text(&value)),
-        (false, _, true) => view::show(call, words, &value),
+        (false, _, true) => view::show(call, words, &value, patch),
         (_, _, false) => output::write_result(&value, false, call.form),
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();

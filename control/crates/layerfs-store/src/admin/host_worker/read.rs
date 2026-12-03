@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use crate::admin::route::resolve::{self, Target};
+use crate::data::file::{MAX_LINES, MAX_SAFE};
 
 /// One native worker call asks for one Store method.
 pub const OP: &str = "store.call";
@@ -76,7 +77,8 @@ impl Method {
                 (Some(start), Some(end)) => {
                     start >= 1
                         && start <= end
-                        && end.saturating_sub(start) < 2000
+                        && (end == MAX_SAFE || end.saturating_sub(start) < MAX_LINES)
+                        && end <= MAX_SAFE
                         && args.get_bool("binary")
                 }
                 _ => false,

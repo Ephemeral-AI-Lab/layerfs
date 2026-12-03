@@ -32,7 +32,19 @@ pub fn check(call: &Call, args: SdkValue) -> Result<Vec<(String, SdkValue)>, Sdk
             }
             continue;
         }
-        let value = kind(call, arg.name, arg.kind, value)?;
+        let value = match &value {
+            SdkValue::List(items) if arg.repeat && arg.kind == Kind::Text => {
+                if items.is_empty() || !items.iter().all(|value| matches!(value, SdkValue::Text(_)))
+                {
+                    return Err(invalid(
+                        call,
+                        &format!("`{}` must be text or a nonempty list of text", arg.name),
+                    ));
+                }
+                value
+            }
+            _ => kind(call, arg.name, arg.kind, value)?,
+        };
         out.push((arg.name.to_owned(), value));
     }
     Ok(out)

@@ -48,7 +48,7 @@ const START: &[&str] = &[
 ];
 
 const OPTIONS: &[&str] = &[
-    "--text, --json   readable text (the default in a terminal) or one line of JSON (the default when piped)",
+    "--text, --json   readable text (default); pass --json for one line of JSON",
     "--detail         every key of the result",
     "--with a,b       add the sections a call lists",
     "-h, --help       help for a family or a call",
@@ -63,6 +63,9 @@ pub fn usage(call: &Call) -> String {
         }
         // as the rows write them: `<name>`, and `[name]` when optional
         let word = match arg.optional {
+            true if call.family == "file" && call.call == "grep" && arg.name == "path" => {
+                "[path ...]".to_owned()
+            }
             true => format!("[{}]", shell(arg.name)),
             false => format!("<{}>", shell(arg.name)),
         };
@@ -72,13 +75,16 @@ pub fn usage(call: &Call) -> String {
     for arg in call.options {
         if let Some(word) = option_word(call, arg) {
             match (arg.required, arg.repeat) {
-                (true, _) => line.push_str(&format!(" {word}")),
+                (true, true) => line.push_str(&format!(" {word} ...")),
+                (true, false) => line.push_str(&format!(" {word}")),
                 (false, true) => line.push_str(&format!(" [{word}]...")),
                 (false, false) => line.push_str(&format!(" [{word}]")),
             }
         }
     }
-    if piped(call) {
+    if call.family == "file" && call.call == "apply" {
+        line.push_str(" [--patch [<file>|-]] [--from <file>] (input from stdin by default)");
+    } else if piped(call) {
         line.push_str(" [--from <file>] (content from stdin)");
     }
     if !call.with.is_empty() {
@@ -106,6 +112,12 @@ fn option_word(call: &Call, arg: &Arg) -> Option<String> {
         (_, "on_progress", _) => "--progress".to_owned(),
         (_, "stdout" | "stderr", _) => return None,
         (_, "message", Kind::Text) => "-m msg".to_owned(),
+        (_, "after_context", Kind::Int) => "-A N".to_owned(),
+        (_, "before_context", Kind::Int) => "-B N".to_owned(),
+        (_, "context", Kind::Int) if call.family == "file" && call.call == "grep" => {
+            "-C N".to_owned()
+        }
+        (_, "paths", Kind::Json) if call.family == "file" && call.call == "grep" => return None,
         (_, name, Kind::Bool | Kind::Content) => format!("--{}", shell(name)),
         (_, name, Kind::Json) if arg.repeat => format!("--{} K=V", shell(name)),
         (_, name, _) => format!(

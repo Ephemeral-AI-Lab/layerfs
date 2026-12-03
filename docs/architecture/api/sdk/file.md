@@ -45,14 +45,19 @@ Each call file builds one request and calls
 [`layerfs_store::calls::file`](../../../../control/crates/layerfs-store/src/data/file)
 (`read.rs` for the reads, `write.rs` for the writes), which sends one
 `StoreOp::File` operation on the project's Store and maps its answer to the
-call's long form. Shared rules:
+call's long form. A native worker accepts byte-bounded default read
+windows as well as explicit line windows. Its write header checks the
+fields of each edit pair, while streamed file bodies and apply lists
+remain separate from the header.
+
+Shared rules:
 
 | Rule | Detail | Source |
 | --- | --- | --- |
 | Version | a read reads the Branch's head, or `--at C`: a full Commit id or a prefix of 8 or more characters (a prefix more than one Commit starts with is `InvalidInput` with `matches`; a Branch name or a shorter prefix is `InvalidInput`, never read as a Branch). Every long form names the Commit read as `commit` (its full id), its `root` and the `path`. Reads never see a live Workspace | [`filesystem/root.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/root.rs) |
 | Paths | absolute, starting with `/`, at most 4096 bytes, no NUL, no trailing `/`, no empty, `.` or `..` component | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Pages | `list`, `glob`, `grep` and `history` answer `items` and `next_cursor`; `limit` is 1 to 1000 (100 by default), and a page also ends early at the reply budget, with a cursor. The cursor carries the call's filters and the Commit its first page read, so a later page reads the same tree while the Branch moves on. A cursor given with other filters or another pin, or to another call, is `InvalidInput`; one whose Commit is gone, `NotFound` | [`read.rs`](../../../../control/crates/layerfs-store/src/data/file/read.rs), [`cursor.rs`](../../../../control/crates/layerfs-home/src/reply/cursor.rs) |
-| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (1 to 2000, default 2000) and answer `next_line` while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
+| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (1 to 2,000). With no line limit, a read returns up to 48 KiB and blame returns up to 2,000 lines. Both answer `next_line` while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
 | Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish` | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Write answer | `commit`, the new Commit's full id; `unchanged` when nothing changed (`commit` is then the head); `merged` when the Branch moved during the call and the change was merged; `overwritten` (the first 20, then `overwritten_count`) for the paths `.lww` rules took. The long form adds `outcome` (`committed`, `merged` or `unchanged`), `branch`, `parent`, `root`, `message` and `created_at` | [`write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
 | Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit` | same |
@@ -65,7 +70,7 @@ call's long form. Shared rules:
 Read a text file, or a window of its lines.
 
 ```text
-CLI     layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit 2000]
+CLI     layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N]
 Node    await layerfs.file.read(project, branch, path, { at, line, limit })
 ```
 
@@ -76,11 +81,11 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit })
 | `path` | text | an absolute path |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `line` option | int | the first line, 1-based; default `1` |
-| `limit` option | int | the most lines, 1 to 2000; default `2000` |
+| `limit` option | int | explicit window of 1 to 2,000 lines. The default window ends at EOF or 48 KiB |
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `text`, `next_line`, `line_truncated`, `binary`, `size` |
+| short | `text` for text files, including an empty string. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `line_truncated`, `binary`, `size` |
 | long | `text, next_line, line_truncated, binary, size, commit, root, path, start_line, end_line` |
 | call | a line window: `line` and `limit`; writes one call-log line; MCP `work` |
 
@@ -88,14 +93,16 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit })
 line to read next while lines are left; `line_truncated` says a long line
 was cut. A file that is not text answers `binary: true` and its `size`
 instead of `text` (the short form shows `size` only then; the long form
-always). `start_line` and `end_line` (long form) are the window read.
+always). The CLI numbers each displayed line and prints the pinned next
+command on stderr. In JSON, resume with `next_line` and the returned
+`commit` as `at`. The long form also includes `end_line`.
 
 Run on macOS (`macos-host`) with a debug build:
 
 ```console
 $ layerfs file read shop/api agent /README.md
-{"text":"# x\n"}
-$ layerfs file read shop/api agent /docs/a.txt --line 2 --limit 1 --detail
+     1	# x
+$ layerfs file read shop/api agent /docs/a.txt --line 2 --limit 1 --detail --json
 {"text":"two\n","next_line":null,"line_truncated":false,"binary":false,"size":8,"commit":"123bef1a0b054d1a99e54867b7d9aa77affb40ac0e6ebb9c2d55ca158db3bc19bd","root":"746473234fcd23a82857b1b05761ef2a9781d2076ad84d008d11e14562f2d2f2","path":"/docs/a.txt","start_line":2,"end_line":2}
 ```
 
@@ -202,19 +209,23 @@ $ layerfs file glob shop/api agent **/*.txt
 
 ### file.grep
 
-Lines under a folder that contain a literal text.
+Search one or more files or folders at a pinned snapshot.
 
 ```text
-CLI     layerfs file grep <project> <branch> <pattern> [path] [--include G] [--exclude G] [--ignore-case] [--at C] [--limit 100] [--cursor C]
-Node    await layerfs.file.grep(project, branch, pattern, path?, { include, exclude, ignore_case, at, limit, cursor })
+CLI     layerfs file grep <project> <branch> <pattern> [path ...] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--include G] [--exclude G] [--ignore-case] [--at C] [--limit 100] [--cursor C]
+Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed, before_context, after_context, context, files_only, count, include, exclude, ignore_case, at, limit, cursor })
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `project` | project | `<store>/<project>` |
 | `branch` | name | a Branch name |
-| `pattern` | text | the literal text searched for |
-| `path` | text | the folder searched; optional, default `/` |
+| `pattern` | text | a regular expression, or literal text with `fixed` |
+| `path` | text | an optional absolute file or folder. The default is `/` when no roots are given |
+| `paths` option | JSON | additional absolute files or folders. Repeat paths positionally in the CLI |
+| `fixed` option | bool | match literal text |
+| `before_context`, `after_context`, `context` | int | up to 2,000 surrounding lines. CLI flags are `-B`, `-A`, and `-C`, respectively |
+| `files_only`, `count` | bool | return matching paths or counts of matching lines per path |
 | `include` option | text | search only paths that match this glob, such as *.ts |
 | `exclude` option | text | a glob of paths to leave out, such as node_modules |
 | `ignore_case` option | bool | match letters of either case |
@@ -226,19 +237,19 @@ Node    await layerfs.file.grep(project, branch, pattern, path?, { include, excl
 | --- | --- |
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor, commit, root, path, skipped_binary` |
-| `items[]` short | `path`, `line`, `text`; when set: `line_truncated` |
-| `items[]` long | `path, line, text, line_truncated` |
+| `items[]` short | always `path`. Line rows add `line`, `text` and where applicable `context` or `line_truncated`. Count rows add `count` |
+| `items[]` long | `path, line, text, line_truncated, context, count` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
-Searches literal text, line by line; `--ignore-case` folds ASCII letters. A
-row is `{path, line, text}` (the line without its end), with
-`line_truncated` when a long line was cut. `--include` and `--exclude` take
-globs as `glob --exclude` does. The long answer adds `skipped_binary`, the
-files that are not text.
+Matching lines print as `path:line:text` and context lines as
+`path-line-text`. A line longer than the displayed prefix is marked
+`line_truncated`. Regex and context scans refuse lines beyond 1 MiB.
+`--include` and `--exclude` use the same globs as `file glob`. The long
+answer adds `skipped_binary`.
 
 ```console
-$ layerfs file grep shop/api agent two
-{"items":[{"path":"/docs/a.txt","line":2,"text":"two"}]}
+$ layerfs file grep shop/api agent 'two|three' /docs/a.txt /src
+/docs/a.txt:2:two
 ```
 
 ### file.history
@@ -351,7 +362,8 @@ Node    await layerfs.file.write(project, branch, path, content, { mode, expecte
 Creates or replaces a file's whole content. In the shell the content comes
 from stdin, or from `--from <file>`; a fourth positional is a wrong command
 line (exit 2). The file is written in pieces of at most 65,519 bytes, and a
-piece equal to what is there is not rewritten. A parent that is not a folder
+piece equal to what is there is not rewritten. Missing parents are created
+with mode `0755`. A parent that is not a folder
 or a folder at `path` is `InvalidInput`.
 
 Run on macOS (`macos-host`) with a debug build (content on stdin):
@@ -365,10 +377,16 @@ $ layerfs file write shop/api agent /README.md --detail
 
 ### file.edit
 
-Replace a text in a file; one Commit.
+Apply replacement pairs to a file in one Commit. Each pair sees earlier
+replacements. The SDK accepts text or matched lists of text for
+`old_string` and `new_string`. A failed pair leaves the Branch unchanged.
+The answer includes the head and a bounded `changed_lines` list with
+`path`, `edit` (1-based), `op`, `line` and `text`. Line numbers refer to
+each operation's before or after version. `changed_lines_omitted` indicates
+an incomplete preview.
 
 ```text
-CLI     layerfs file edit <project> <branch> <path> --old-string S --new-string S [--replace-all] [--expected C] [-m msg]
+CLI     layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [-m msg]
 Node    await layerfs.file.edit(project, branch, path, { old_string, new_string, replace_all, expected, message })
 ```
 
@@ -542,10 +560,10 @@ $ layerfs file cp shop/api agent /docs/a.txt /src/lib/a.txt
 
 ### file.apply
 
-Apply a list of changes; one Commit, all or none.
+Apply a unified diff or a list of changes as one Commit.
 
 ```text
-CLI     layerfs file apply <project> <branch> [--expected C] [-m msg] [--from <file>] (content from stdin)
+CLI     layerfs file apply <project> <branch> [--expected C] [-m msg] [--patch [<file>|-]] [--from <file>]
 Node    await layerfs.file.apply(project, branch, changes, { expected, message })
 ```
 
@@ -553,7 +571,7 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, message }
 | --- | --- | --- |
 | `project` | project | `<store>/<project>` |
 | `branch` | name | a Branch name |
-| `changes` | json | a JSON list of changes; the shell reads stdin or `--from <file>` |
+| `changes` | JSON | a list of changes or unified diff text. The CLI accepts the diff with `--patch <file>` or `--patch -` |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
@@ -567,7 +585,14 @@ A list of changes applied in order as one Commit: each change sees the ones
 before it, and the first refused change stops the call with nothing
 committed (the refusal keeps its own code and names the change by its
 index). An empty list commits nothing and answers `unchanged`. In the shell
-the JSON comes from stdin, or from `--from <file>`.
+the JSON comes from stdin, or from `--from <file>`. A unified diff can
+add, modify or delete UTF-8 regular files. The input and each target are
+limited to 1 MiB. Each original line and hunk position must match exactly.
+Use absolute project paths or standard Git `a/` and `b/` headers. Patch
+additions and destination records for writes, copies and moves create
+missing parents in the same Commit. A folder scope's ancestors must
+already exist. The result includes the
+same bounded numbered preview as `file.edit` for text edits and patches.
 
 | `op` | Fields | Effect |
 | --- | --- | --- |

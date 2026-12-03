@@ -2,6 +2,8 @@
 //! once and closed.
 pub mod edit;
 pub mod mutation;
+pub mod patch;
 pub mod plan;
+mod preview;
 pub mod recursive;
 pub mod run;

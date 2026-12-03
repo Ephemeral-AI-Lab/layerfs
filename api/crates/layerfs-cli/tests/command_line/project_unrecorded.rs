@@ -30,7 +30,10 @@ fn project_delete_removes_a_folder_with_no_record() {
     let orphan = paths::project_dir(&home, "shop", "orphan");
     private_dir(&orphan).unwrap();
     std::fs::write(orphan.join("leftover"), b"x").unwrap();
-    let out = layerfs(&home, &["project", "delete", "shop/orphan", "--detail"]);
+    let out = layerfs(
+        &home,
+        &["project", "delete", "shop/orphan", "--detail", "--json"],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.contains("\"outcome\":\"entry_removed\""), "{said}");

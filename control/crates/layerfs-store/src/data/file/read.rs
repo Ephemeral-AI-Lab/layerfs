@@ -15,7 +15,7 @@ use std::path::Path;
 /// The most lines one window of `file.read` or `file.blame` may ask for.
 pub const MAX_LINES: i64 = 2000;
 /// The largest line number the Store takes: 2^53 - 1.
-pub(super) const MAX_SAFE: i64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
 /// Runs the Store method `method` with `args` on `project`.
 pub(super) fn run(
@@ -172,7 +172,10 @@ pub(super) fn own_text(value: &SdkValue) -> Option<&str> {
 /// `file.read`: a window of a text file's lines; a file that is not text
 /// answers `binary` and its `size`.
 pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome {
-    let (start, end) = window("file.read", request.line, request.limit)?;
+    let (start, end) = match request.limit {
+        Some(limit) => window("file.read", request.line, Some(limit))?,
+        None => (window("file.read", request.line, Some(1))?.0, MAX_SAFE),
+    };
     let mut args = Args::default();
     args.at(&request.branch, request.at.as_deref())
         .text("path", &request.path)

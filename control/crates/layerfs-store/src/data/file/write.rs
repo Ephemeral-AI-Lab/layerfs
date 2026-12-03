@@ -78,6 +78,12 @@ pub(super) fn answer(value: &SdkValue, replaced: Option<SdkValue>) -> SdkValue {
         ("unchanged", SdkValue::Bool(!committed)),
     ];
     fields.extend(replaced.map(|replaced| ("replaced", replaced)));
+    if value.get("changedLines").is_some() {
+        fields.extend([
+            ("changed_lines", take(value, "changedLines")),
+            ("changed_lines_omitted", take(value, "changedLinesOmitted")),
+        ]);
+    }
     fields.extend([
         ("merged", SdkValue::Bool(merged)),
         ("overwritten_count", count),
@@ -97,7 +103,8 @@ pub(super) fn base(branch: &str, guard: &Guard) -> Args {
     let mut args = Args::default();
     args.text("branch", branch)
         .opt("message", guard.message.as_deref())
-        .opt("expected", guard.expected.as_deref());
+        .opt("expected", guard.expected.as_deref())
+        .opt("parentFloor", guard.parent_floor.as_deref());
     args
 }
 

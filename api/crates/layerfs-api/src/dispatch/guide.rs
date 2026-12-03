@@ -272,6 +272,13 @@ const ARGS: &[(&str, &str, &str)] = &[
         "search only paths that match this glob",
     ),
     ("file.grep", "ignore_case", "match letters of either case"),
+    ("file.grep", "fixed", "match literal text instead of an expression"),
+    ("file.grep", "before_context", "show N lines before a match"),
+    ("file.grep", "after_context", "show N lines after a match"),
+    ("file.grep", "context", "show N lines on both sides of a match"),
+    ("file.grep", "files_only", "show each matching path once"),
+    ("file.grep", "count", "count matching lines in each matching file"),
+    ("file.grep", "paths", "additional absolute paths, given positionally in the CLI"),
     (
         "file.history",
         "traversal",

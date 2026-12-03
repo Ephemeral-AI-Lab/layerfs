@@ -181,9 +181,14 @@ fn lost(refusal: SdkRefusal, ws: &str, id: &ExecId) -> SdkRefusal {
 /// The call's answer from the side's result `out` (`exec::run::exec`'s).
 fn answer(out: &SdkValue, cancelled: bool) -> SdkValue {
     let take = |name: &str| out.get(name).cloned().unwrap_or_default();
-    let stream = |name: &str, tail: &str| match out.get(name) {
-        Some(SdkValue::Null) | None => take(tail),
-        Some(value) => value.clone(),
+    let stream = |name: &str, tail: &str| {
+        [name, tail]
+            .into_iter()
+            .find_map(|key| match out.get(key) {
+                Some(value @ (SdkValue::Text(_) | SdkValue::Bytes(_))) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| SdkValue::text(""))
     };
     let exit = out.get_int("exit_code");
     let cancelled = out.get_bool("cancelled") || (cancelled && exit.is_some_and(|code| code > 128));

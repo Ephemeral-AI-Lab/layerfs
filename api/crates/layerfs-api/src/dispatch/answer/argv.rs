@@ -88,6 +88,12 @@ pub(crate) fn argv(families: Families, step: &Step) -> Option<Vec<String>> {
                     words.push(format!("{key}={}", word(inner)?));
                 }
             }
+            (Kind::Text, SdkValue::List(items)) if arg.repeat => {
+                for item in items {
+                    words.push(flag.clone());
+                    words.push(word(item)?);
+                }
+            }
             (Kind::Json, json) => {
                 words.push(flag);
                 words.push(crate::dispatch::json::print(json));

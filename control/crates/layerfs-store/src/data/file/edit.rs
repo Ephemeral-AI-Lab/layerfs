@@ -12,24 +12,35 @@ use std::path::Path;
 /// `replace_all` is refused with a `fix` that adds it.
 pub fn edit(home: &Path, events: &mut Events<'_>, request: &FileEdit) -> Outcome {
     let mut args = base(&request.branch, &request.guard);
-    args.text("path", &request.path)
-        .text("oldText", &request.old_string)
-        .text("newText", &request.new_string)
-        .boolean("replaceAll", Some(request.replace_all));
+    let edits = request
+        .edits
+        .iter()
+        .map(|(old, new)| {
+            SdkValue::map([
+                ("op", SdkValue::text("edit")),
+                ("path", SdkValue::text(&request.path)),
+                ("oldText", SdkValue::text(old)),
+                ("newText", SdkValue::text(new)),
+                ("replaceAll", SdkValue::Bool(request.replace_all)),
+            ])
+        })
+        .collect();
+    args.put("edits", SdkValue::List(edits))
+        .boolean("showChanges", Some(true));
     let value = run(home, events, &request.project, "file.edit", args).map_err(|refusal| {
         match refusal.code == "AmbiguousMatch" {
-            true => with_fix(
+            true if request.edits.len() == 1 && !request.replace_all => with_fix(
                 refusal,
                 format!(
                     "layerfs file edit {} {} {} --old-string {} --new-string {} --replace-all",
                     word(&request.project),
                     word(&request.branch),
                     word(&request.path),
-                    word(&request.old_string),
-                    word(&request.new_string),
+                    word(&request.edits[0].0),
+                    word(&request.edits[0].1),
                 ),
             ),
-            false => on_main(refusal, &request.project),
+            _ => on_main(refusal, &request.project),
         }
     })?;
     // without --replace-all exactly one occurrence was replaced

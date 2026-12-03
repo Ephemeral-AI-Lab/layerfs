@@ -70,6 +70,11 @@ pub fn help() -> ExitCode {
     };
     let mut switches = vec![
         switch("--text", all()),
+        switch("--json", all()),
+        switch("--patch", vec!["file.apply".to_owned()]),
+        switch("-A", vec!["file.grep".to_owned()]),
+        switch("-B", vec!["file.grep".to_owned()]),
+        switch("-C", vec!["file.grep".to_owned()]),
         switch("--detail", all()),
         switch("--with", selected(|c| !c.with.is_empty())),
         switch("-h", all()),

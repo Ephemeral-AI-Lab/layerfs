@@ -4,6 +4,7 @@ mod closed_streams;
 #[path = "../support/mod.rs"]
 mod common;
 mod exit_codes;
+mod file_tools;
 mod gc_calls;
 mod global_options;
 mod logs;

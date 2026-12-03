@@ -108,6 +108,20 @@ fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdo
     assert_eq!(two.status.code(), Some(2));
     let result = json::parse(text(&two.stdout).trim()).unwrap();
     assert_eq!(result.get_int("exit_code"), Some(2));
+    assert_eq!(result.get_text("stdout"), Some(""));
+    assert_eq!(result.get_text("stderr"), Some(""));
+    let raw = run(&mut common::bare_layerfs(
+        &home,
+        &[
+            "workspace",
+            "exec",
+            "s1:one",
+            "printf out; printf err >&2; exit 3",
+        ],
+    ));
+    assert_eq!(raw.status.code(), Some(3));
+    assert_eq!(raw.stdout, b"out");
+    assert_eq!(raw.stderr, b"err");
     // a cancel from another process ends a running command: its exec
     // answers `cancelled`, exiting with the signal's code
     let sleeping = layerfs(&home, &["workspace", "exec", "s1:one", "sleep 600"])

@@ -74,6 +74,9 @@ Commit, merge, and publish to `main`.
    shell flows, with their output, and the Workspace route, all run for this
    version of the manual.
 
+9. [File calls and shell output](file-tools-release-note.md): migration
+   notes for explicit JSON and regex search.
+
 ## Sources
 
 The code wins over every document below where they differ.

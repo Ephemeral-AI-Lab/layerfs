@@ -128,10 +128,9 @@ GLOBAL_OPTIONS = [
     {"name": "on_progress", "kind": "Function", "cli": "--progress", "node": "on_progress: fn", "python": "on_progress=fn",
      "help": "progress events; only on the calls whose row says progress"},
     {"name": "text", "kind": "Bool", "cli": "--text", "node": None, "python": None,
-     "help": "the readable form, the default when stdout is a terminal (V22); shell only"},
+     "help": "accepted for compatibility. Readable text is already the default. Shell only"},
     {"name": "json", "kind": "Bool", "cli": "--json", "node": None, "python": None,
-     "help": "one line of JSON, the default when stdout is a pipe, a file or a program, also on a terminal; "
-             "with --text it is exit 2 (V22); shell only"},
+     "help": "one line of JSON, requested explicitly in every environment. Shell only"},
     {"name": "log_tag", "kind": "Text", "cli": "LAYERFS_LOGS_TAG=tag (a setting)", "node": 'log_tag: "tag"',
      "python": 'log_tag="tag"',
      "help": "tags this call's line in the call log, as today; a setting of the caller, not call context"},
@@ -410,8 +409,8 @@ def parse_cli(cli):
     def option(text, bare=False):
         parts = text.split(None, 1)
         flag = parts[0]
-        if flag == "-m":
-            flag = "--message"
+        flag = {"-m": "--message", "-A": "--after-context",
+                "-B": "--before-context", "-C": "--context"}.get(flag, flag)
         name = flag[2:]
         if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
             raise ValueError(f"cannot read option `{text}`")
@@ -427,6 +426,8 @@ def parse_cli(cli):
             inner = tok[1:-1].strip()
             if inner.startswith("-"):
                 option(inner)
+            elif inner == "path ..." and shown["family"] == "file" and shown["call"] == "grep":
+                shown["positionals"].append(("path", True))
             elif re.fullmatch(r"[a-z][a-z0-9_-]*", inner):
                 shown["positionals"].append((inner.replace("-", "_"), True))
             else:
@@ -436,6 +437,8 @@ def parse_cli(cli):
             if not m:
                 raise ValueError(f"cannot read `{tok}`")
             shown["positionals"].append((m.group(1).replace("-", "_"), False))
+        elif tok == "...":
+            pass
         elif tok.startswith("-"):
             value = ""
             if i + 1 < len(tokens) and tokens[i + 1][0] not in "<[-":
@@ -818,6 +821,10 @@ def check_row(family, row, today, state):
             allowed.add("progress")
         required = {o["name"] for o in options if o.get("kind") != "Function"}
         every = required | {o["name"] for o in options}
+        if call == "file.grep":
+            required.discard("paths")  # additional CLI roots are positional
+        if call == "file.apply":
+            allowed.add("patch")  # selects the input format in the CLI
         cli_options = {shell_of.get(n, n) for n in shown["options"]}  # an option with `shell` shows that spelling
         shown["bare"] = [shell_of.get(n, n) for n in shown["bare"]]
         for name, real in shell_of.items():
@@ -956,13 +963,19 @@ def check_row(family, row, today, state):
             if key not in always and key not in sometimes and key not in own_sections and key not in top_keys:
                 err("examples.short", f"{tag} uses `{key}`, which is not a key of `short`")
         for key in always:
-            if key not in value:
+            if key not in value and not (call == "file.read" and key == "text" and value.get("binary")):
                 err("examples.short", f"{tag} lacks `{key}`, which is in short.always")
         if not value:
             err("examples.short", f"{tag} is empty; an answer with no news is {{\"ok\":true}}")
         if "ok" in value and value != {"ok": True}:
             err("examples.short", f"{tag}: `ok` appears only alone, as {{\"ok\":true}}; it is dropped when anything else remains")
         for path in empties(value):
+            if call == "workspace.exec" and path in ("stdout", "stderr") and value[path] == "":
+                continue
+            if call == "file.read" and path == "text" and value[path] == "":
+                continue
+            if call == "file.grep" and re.fullmatch(r"items\[\d+\]\.text", path):
+                continue
             err("examples.short", f"{tag}: `{path}` is null, false or empty; a short form leaves it out")
         if item is not None and isinstance(value.get("items"), list):
             for i, entry in enumerate(value["items"]):
@@ -977,7 +990,7 @@ def check_row(family, row, today, state):
                     if key not in item_always and key not in item_sometimes and key not in item_keys:
                         err("examples.short", f"{tag}: items[{i}] uses `{key}`, which is not a key of `item.short`")
                 for key in item_always:
-                    if key not in entry:
+                    if key not in entry and not (call == "file.grep" and key == "text" and "line" not in entry):
                         err("examples.short", f"{tag}: items[{i}] lacks `{key}`, which is in item.short.always")
         parsed.append(value)
         check_states(value, True, lambda what: err("state", f"short {tag}: {what}"))
@@ -1116,7 +1129,7 @@ def check_row(family, row, today, state):
     elif paging == "line":
         if "line" not in option_names or "limit" not in option_names:
             err("paging", "a line window takes --line and --limit")
-        if limit is not None and limit.get("default") != 2000:
+        if call != "file.read" and limit is not None and limit.get("default") != 2000:
             err("paging", f"--limit defaults to 2000 lines for a text window, not {limit.get('default')}")
         if "next_line" not in long:
             err("paging", "a line window answers `next_line`")

@@ -125,17 +125,20 @@ reference; these are the mistakes S1's agents made most.
 
 | Call | Shape | Watch for |
 | --- | --- | --- |
-| `file read` | `file read <project> <branch> <path> [--line N] [--limit N]` | Paths are absolute (`/core/…`). `--line`, not `--offset`. At most 2,000 lines per call; the answer says where to continue. The text is in the field `text` |
-| `file grep` | `file grep <project> <branch> <pattern> [folder] [--include G] [--exclude G] [--ignore-case]` | The pattern is literal text, not a regex: an alternation silently matches nothing. One folder per call, no context lines. Put options before `--`, and `--` before a pattern that starts with `-` |
-| `file glob` | `file glob <project> <branch> <pattern> [folder] [--exclude G]` | Answers paths as plain strings |
-| `file edit` | `file edit <project> <branch> <path> --old-string S --new-string S [--replace-all] [--expected C] -m msg` | One replacement, one Commit; the old text must occur exactly once |
-| `file write` | `file write <project> <branch> <path> --from <file> -m msg` (or stdin) | One Commit |
-| `file apply` | `file apply <project> <branch> --from <changes.json> -m msg` | Several changes, one Commit, all or none; a new folder needs its own `mkdir` change first |
+| Call | Shape | Watch for |
+| --- | --- | --- |
+| `file read` | `file read <project> <branch> <path> [--line N] [--limit N]` | Paths start with `/`. Numbered output reaches EOF or a 48 KiB page. Copy the `more:` command from stderr for the next page at the same Commit |
+| `file grep` | `file grep <project> <branch> <regex> [path ...] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count]` | Matches print `path:line:text`. Use `--fixed` for literal patterns and put `--` immediately before a pattern starting with `-` |
+| `file glob` | `file glob <project> <branch> <pattern> [folder] [--exclude G]` | One path per line |
+| `file edit` | `file edit <project> <branch> <path> --old-string S --new-string S [--replace-all] [--expected C] -m msg` | Repeat the old/new pair for an ordered batch. Every pair must match. The answer includes the full head and a numbered preview |
+| `file write` | `file write <project> <branch> <path> --from <file> -m msg` (or stdin) | Missing parents are created in the same Commit |
+| `file apply` | `file apply <project> <branch> --patch <file> -m msg` (or `--patch -` for stdin) | Unified diff or a JSON list with `--from`. All changes go into one Commit. New files get missing parents |
 
-Pass `--text` for readable answers (raw lines, tables, a `more:` hint for the
-next page). The command answers JSON when its output is not a terminal,
-which includes an agent's shell tool; [#899](https://github.com/Ephemeral-AI-Lab/layerfs/issues/899)
-makes text the default and fills the gaps above.
+Text is the default in terminals and pipes. Add `--json` when a script
+parses the answer. `workspace exec` prints the command's stdout and stderr
+on their respective streams. With `--json` both fields are present, even
+when empty.
+
 
 ## Where the code is (LayerFS)
 

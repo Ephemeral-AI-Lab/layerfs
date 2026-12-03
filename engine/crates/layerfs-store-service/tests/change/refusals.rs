@@ -180,12 +180,6 @@ fn a_write_refusal_is_a_plain_sentence() {
             "/dup.txt already exists",
         ),
         (
-            "file.write",
-            vec![("path", t("/x/y.txt")), ("content", t("x"))],
-            "NoSuchPath",
-            "/x does not exist",
-        ),
-        (
             "file.mkdir",
             vec![("path", t("/a.txt"))],
             "NotDirectory",

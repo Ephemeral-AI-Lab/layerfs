@@ -225,7 +225,7 @@
   {
    "call": "workspace.exec",
    "badge": "reshaped",
-   "note": "runs one bash command in the Workspace's directory and waits for it. Short: <code>exit_code</code>, and <code>stdout</code> and <code>stderr</code> only when not empty. A stream of at most 1 MiB is answered whole; a longer one answers its last 1 MiB and names the file that holds all of it (<code>stdout_file</code>, <code>stderr_file</code>: a path <code>sandbox files</code> reads, kept until the Workspace is unmounted). No total is capped. The shell exits with the command's own code and prints the result JSON on stdout; a refusal exits 125. A cancelled command answers <code>cancelled:true</code> and exit code 128 plus the signal. <code>--cwd</code> is a folder of the Workspace, as a path from its root; <code>--env K=V</code> repeats, and Node and Python pass one object; <code>--stdin</code> gives the command the caller's stdin, read whole before it starts (without it the command reads <code>/dev/null</code>); <code>--stream</code> writes the command's output to the caller's stdout and stderr and prints no result (Node and Python: the <code>stdout</code> and <code>stderr</code> functions), after the command ends, as today. <code>--progress</code> sends one event before the command starts, <code>{\"phase\":\"start\",\"done\":0,\"total\":1,\"exec\":\"exec-…\"}</code>: the id <code>workspace cancel --exec</code> takes. There is no timeout. A lost reply is the refusal <code>Unknown</code>, which carries <code>exec</code> and a <code>fix</code> naming <code>workspace cancel --exec</code>; the command is never run again. The shell's <code>--events</code> is gone",
+   "note": "runs one bash command in the Workspace's directory and waits for it. Short: <code>exit_code</code>, and <code>stdout</code> and <code>stderr</code> (empty strings when no output). A stream of at most 1 MiB is answered whole; a longer one answers its last 1 MiB and names the file that holds all of it (<code>stdout_file</code>, <code>stderr_file</code>: a path <code>sandbox files</code> reads, kept until the Workspace is unmounted). No total is capped. The shell exits with the command's own code and prints raw streams by default or a JSON result with <code>--json</code>; a refusal exits 125. A cancelled command answers <code>cancelled:true</code> and exit code 128 plus the signal. <code>--cwd</code> is a folder of the Workspace, as a path from its root; <code>--env K=V</code> repeats, and Node and Python pass one object; <code>--stdin</code> gives the command the caller's stdin, read whole before it starts (without it the command reads <code>/dev/null</code>); <code>--stream</code> writes the command's output to the caller's stdout and stderr and prints no result (Node and Python: the <code>stdout</code> and <code>stderr</code> functions), after the command ends, as today. <code>--progress</code> sends one event before the command starts, <code>{\"phase\":\"start\",\"done\":0,\"total\":1,\"exec\":\"exec-…\"}</code>: the id <code>workspace cancel --exec</code> takes. There is no timeout. A lost reply is the refusal <code>Unknown</code>, which carries <code>exec</code> and a <code>fix</code> naming <code>workspace cancel --exec</code>; the command is never run again. The shell's <code>--events</code> is gone",
    "today": [
     "workspace.exec"
    ],
@@ -285,11 +285,11 @@
    "profile": "agent",
    "short": {
     "always": [
-     "exit_code"
+     "exit_code",
+     "stdout",
+     "stderr"
     ],
     "sometimes": [
-     "stdout",
-     "stderr",
      "stdout_file",
      "stderr_file",
      "cancelled"
@@ -311,11 +311,11 @@
    "item": null,
    "examples": {
     "short": [
-     "{\"exit_code\":0,\"stdout\":\"42 passing\\n\"}",
-     "no output: {\"exit_code\":0}",
+     "{\"exit_code\":0,\"stdout\":\"42 passing\\n\",\"stderr\":\"\"}",
+     "no output: {\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\"}",
      "the command failed: {\"exit_code\":1,\"stdout\":\"41 passing\\n\",\"stderr\":\"1 failing: login rejects an empty user\\n\"}",
-     "more than 1 MiB of stdout: {\"exit_code\":0,\"stdout\":\"…\\nDone in 212.4s.\\n\",\"stdout_file\":\"/run/layerfs/tests/exec/exec-9c0f2a7b41d6e803.stdout\"}",
-     "cancelled: {\"exit_code\":143,\"stdout\":\"installing…\\n\",\"cancelled\":true}"
+     "more than 1 MiB of stdout: {\"exit_code\":0,\"stdout\":\"…\\nDone in 212.4s.\\n\",\"stderr\":\"\",\"stdout_file\":\"/run/layerfs/tests/exec/exec-9c0f2a7b41d6e803.stdout\"}",
+     "cancelled: {\"exit_code\":143,\"stdout\":\"installing…\\n\",\"stderr\":\"\",\"cancelled\":true}"
     ],
     "long": "{\"exit_code\":0,\"stdout\":\"42 passing\\n\",\"stderr\":\"\",\"stdout_file\":null,\"stderr_file\":null,\"cancelled\":false,\"exec\":\"exec-9c0f2a7b41d6e803\",\"stop\":\"cgroup\",\"stdout_bytes\":11,\"stderr_bytes\":0,\"duration_ms\":8120}"
    },

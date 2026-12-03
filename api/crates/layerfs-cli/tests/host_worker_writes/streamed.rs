@@ -50,6 +50,10 @@ fn every_write_streams_through_the_worker_as_one_commit() {
                 "--old-string",
                 "alpha",
                 "--new-string",
+                "between",
+                "--old-string",
+                "between",
+                "--new-string",
                 "beta",
             ],
             b"",
@@ -72,6 +76,12 @@ fn every_write_streams_through_the_worker_as_one_commit() {
     for (index, (words, stdin)) in calls.iter().enumerate() {
         let answer = ok(path, words, stdin);
         assert_eq!(answer.get_text("outcome"), Some("committed"), "{answer:?}");
+        if words[1] == "edit" {
+            assert_eq!(answer.get_int("replaced"), Some(2));
+            assert!(
+                matches!(answer.get("changed_lines"), Some(SdkValue::List(lines)) if lines.len() == 4)
+            );
+        }
         assert_eq!(routed(path), index + 1, "{words:?} was not routed");
     }
     assert_eq!(commits(path, "shop/api", "work"), before + calls.len());

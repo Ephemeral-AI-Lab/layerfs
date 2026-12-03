@@ -75,7 +75,7 @@ words against its entry:
 | Word | Becomes |
 | --- | --- |
 | a word not starting with `-` (or `-` itself) | the next positional, in table order; the count must lie between the required and the total, else exit 2 |
-| `--` | every later word is a positional |
+| `--` | every later word is positional, except in file calls where it quotes the next word and options can follow |
 | `--<name> <value>`, `--<name>=<value>` | option `<name>` with `-` read as `_`, parsed by its kind (`Int`, `Bool` `true`/`false`, `Json`, `Size` such as `8G`, else text) |
 | `--<bool-option>` alone | `true`; `--force=false` gives false |
 | `--<text-argument>-from <file>` | that optional `Text` option read from the file |
@@ -93,7 +93,8 @@ unknown call suggests the closest one in its family
 
 | Switch | Calls | Effect |
 | --- | --- | --- |
-| `--text` | all | readable output: a result's `text` field as is, a list of records as an aligned table, else `key  value` lines; timestamps (`created`, `modified`, `at`) as UTC dates and byte fields in binary units ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
+| default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
+| `--json` | all | explicitly requests one line of JSON regardless of stdout |
 | `--progress` | the 19 with `on_progress` | a status line on a terminal stderr, else one JSON line per event on stderr; `LAYERFS_PROGRESS_JSON` forces JSON lines |
 | `--stream` | `workspace exec` | output events to stdout and stderr; no result JSON. With or without it, `workspace exec` exits with the command's `exit_code` (1 when it does not fit 0 to 255, 0 when there is none) |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |

@@ -9,14 +9,8 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_workspace::exec::call::{exec, ExecRequest};
 
 const FORM: Form = Form::of(
-    &["exit_code"],
-    &[
-        "stdout",
-        "stderr",
-        "stdout_file",
-        "stderr_file",
-        "cancelled",
-    ],
+    &["exit_code", "stdout", "stderr"],
+    &["stdout_file", "stderr_file", "cancelled"],
     &[
         "exit_code",
         "stdout",

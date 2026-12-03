@@ -1,6 +1,5 @@
-//! What a call prints (S §2.6): the result as one line of JSON on stdout,
-//! or a readable form (`--text`, the default on a terminal); a refusal on
-//! stderr in the same form, exit 125.
+//! A call prints its readable answer on stdout, or one JSON line with
+//! `--json`. A refusal goes to stderr in the same form, with exit 125.
 use crate::run::REFUSED;
 use layerfs_api::{json, Form, NodeKind, Part, Status};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

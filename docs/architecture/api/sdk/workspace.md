@@ -34,7 +34,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | --- | --- | --- |
 | [`workspace.list`](#workspacelist) | `{ items: [{ workspace, branch }] }` | `work` |
 | [`workspace.mount`](#workspacemount) | `{ workspace, path }` | `admin` |
-| [`workspace.exec`](#workspaceexec) | `{ exit_code }` + `stdout`, `stderr` when not empty | `work` |
+| [`workspace.exec`](#workspaceexec) | `{ exit_code, stdout, stderr }` | `work` |
 | [`workspace.cancel`](#workspacecancel) | `{ signal }`, `{ already_ended }` or `{ unknown }` | `work` |
 | [`workspace.commit`](#workspacecommit) | `{ commit }` | `work` |
 | [`workspace.unmount`](#workspaceunmount) | `{ ok }` | `admin` |
@@ -262,7 +262,7 @@ Node    await layerfs.workspace.exec(workspace, command, { cwd, env, stdin, stre
 
 | Answer | Keys |
 | --- | --- |
-| short | `exit_code`; when set: `stdout`, `stderr`, `stdout_file`, `stderr_file`, `cancelled` |
+| short | `exit_code`, `stdout`, `stderr` (empty streams are `""`). When set: `stdout_file`, `stderr_file`, `cancelled` |
 | long | `exit_code, stdout, stderr, stdout_file, stderr_file, cancelled, exec, stop, stdout_bytes, stderr_bytes, duration_ms` |
 | call | sends progress; writes one call-log line; MCP `work` |
 
@@ -316,9 +316,9 @@ Run on macOS (`macos-host`) with a debug build:
 
 ```console
 $ layerfs workspace exec tests:agent 'echo hello > out.txt && uname -s'
-{"exit_code":0,"stdout":"Darwin\n"}
+{"exit_code":0,"stdout":"Darwin\n","stderr":""}
 $ layerfs workspace exec tests:agent 'exit 3'
-{"exit_code":3}
+{"exit_code":3,"stdout":"","stderr":""}
 ```
 
 The second exits 3.

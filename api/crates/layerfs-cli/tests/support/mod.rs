@@ -32,8 +32,26 @@ pub fn tempdir(tag: &str) -> PathBuf {
     dir
 }
 
-/// `layerfs <words>` on `home`, with stdin closed unless the test sets one.
+/// Most command tests assert the machine-readable answer; opt into it explicitly.
 pub fn layerfs<S: AsRef<std::ffi::OsStr>>(home: &Path, words: &[S]) -> Command {
+    let standard_call = words.first().is_some_and(|first| {
+        let first = first.as_ref();
+        !first.to_string_lossy().starts_with('-') && first != "help" && first != "worker"
+    }) && words.len() >= 2;
+    let chosen = words
+        .iter()
+        .any(|word| matches!(word.as_ref().to_str(), Some("--json" | "--text")));
+    if standard_call && !chosen {
+        let mut command = bare_layerfs(home, &words[..2]);
+        command.arg("--json").args(&words[2..]);
+        command
+    } else {
+        bare_layerfs(home, words)
+    }
+}
+
+/// Run with exactly the given words, including when testing default text.
+pub fn bare_layerfs<S: AsRef<std::ffi::OsStr>>(home: &Path, words: &[S]) -> Command {
     let mut command = Command::new(LAYERFS);
     command
         .args(words)

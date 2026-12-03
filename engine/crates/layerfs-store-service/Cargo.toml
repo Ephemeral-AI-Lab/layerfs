@@ -18,6 +18,7 @@ layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 layerfs-persistence = { path = "../layerfs-persistence" }
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "user"] }
 layerfs-os = { path = "../layerfs-os" }
+regex = "=1.13.1"
 
 [dev-dependencies]
 # Only the PostgreSQL tests use it directly (schema cleanup).

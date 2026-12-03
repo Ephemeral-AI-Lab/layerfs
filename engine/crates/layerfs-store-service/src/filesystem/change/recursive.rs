@@ -120,7 +120,11 @@ impl Mutation<'_> {
             return Err(exists(to));
         }
         let (parent, name) = self.parent(from)?;
-        let (new_parent, new_name) = self.parent(to)?;
+        let (new_parent, new_name) = if self.create_parents {
+            self.write_parent(to)?
+        } else {
+            self.parent(to)?
+        };
         let destination_path = Some(
             to.rsplit_once('/')
                 .expect("path")
@@ -147,6 +151,9 @@ impl Mutation<'_> {
             return Err(exists(to));
         }
         let top = self.resolve(from)?;
+        if self.create_parents {
+            self.write_parent(to)?;
+        }
         let owner = self
             .op
             .overlay()

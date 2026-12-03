@@ -244,6 +244,13 @@ export interface FileGrepOptions extends CallOptions {
   include?: string;
   exclude?: string;
   ignore_case?: boolean;
+  paths?: readonly string[];
+  fixed?: boolean;
+  before_context?: WholeNumber;
+  after_context?: WholeNumber;
+  context?: WholeNumber;
+  files_only?: boolean;
+  count?: boolean;
   at?: string;
   limit?: WholeNumber;
   cursor?: string;
@@ -273,8 +280,8 @@ export interface FileWriteOptions extends CallOptions {
 
 /** Options of `file.edit`; an unknown option is refused. */
 export interface FileEditOptions extends CallOptions {
-  old_string: string;
-  new_string: string;
+  old_string: string | readonly string[];
+  new_string: string | readonly string[];
   replace_all?: boolean;
   expected?: string;
   message?: string;
