@@ -1,5 +1,6 @@
-// LP53b: the real JS shell over a synthetic native table, without an addon.
-// Requires Node >=22.15 (registerHooks); no production module is rewritten.
+// LP53b: the real JS shell and its bridge (src/native.js) over a synthetic addon;
+// no built addon is needed. Requires Node >=22.15 (registerHooks); no production
+// module is rewritten.
 // node --test api/node/test/native/project-export.test.mjs
 // After LP53a: LP53_EXPORT_NATIVE=1 enables addon integration (fails if absent).
 // LAYERFS_EXPORT_CLI=/absolute/path/to/layerfs enables real CLI integration.
@@ -35,41 +36,60 @@ const progress = [
 ];
 let calls = [];
 let answer = { value: result };
+// The addon as `native.js` uses it: the table, and one queue per Node environment that hands
+// JavaScript a call's events before its answer.
 const stub = {
   table: () => JSON.stringify([spec]),
-  async call(name, args, root, scope, onEvent) {
-    calls.push({ name, args: JSON.parse(args), root, scope, onEvent });
-    // Deliberately resolve the native reply before the queued events arrive.
-    if (onEvent) setImmediate(() => {
-      for (const event of progress) onEvent(JSON.stringify({ progress: event }));
-    });
-    return JSON.stringify({ events: onEvent ? progress.length : 0, answer });
+  Cancellation: class { request() {} },
+  Calls: class {
+    constructor(onBatch) { this.onBatch = onBatch; }
+    active() {}
+    start({ id, name, args, root, scope, events }) {
+      calls.push({ name, args: JSON.parse(args), root, scope, events });
+      const messages = events
+        ? progress.map((event) => ({ id, event: true, text: JSON.stringify({ progress: event }) }))
+        : [];
+      messages.push({ id, event: false, text: JSON.stringify(answer) });
+      setImmediate(() => this.onBatch(messages));
+      return null;
+    }
   },
 };
 const key = Symbol.for("layerfs.lp53b.export.native");
-globalThis[key] = stub;
 const nativeUrl = new URL("../../src/native.js", import.meta.url).href;
+const stubIndex = new URL("../../src/index.js?lp53b-stub", import.meta.url).href;
+const addonDir = mkdtempSync(join(tmpdir(), "layerfs-lp53b-addon-"));
+const addon = join(addonDir, "stub.node");
+const savedNative = process.env.LAYERFS_NATIVE;
+globalThis[key] = stub;
+writeFileSync(addon, "");
+process.env.LAYERFS_NATIVE = addon;
 const hooks = registerHooks({
   resolve(url, context, next) {
-    if (new URL(url, context.parentURL).href === nativeUrl) {
-      return { url: "lp53b:export-native", shortCircuit: true };
+    // The stubbed shell gets a `native.js` of its own; the real one keeps the real addon.
+    if (context.parentURL === stubIndex && new URL(url, context.parentURL).href === nativeUrl) {
+      return next(`${nativeUrl}?lp53b-stub`, context);
     }
+    if (url === addon) return { url: "lp53b:export-native", shortCircuit: true };
     return next(url, context);
   },
   load(url, context, next) {
     if (url === "lp53b:export-native") return {
-      format: "module", shortCircuit: true,
-      source: 'export const native = globalThis[Symbol.for("layerfs.lp53b.export.native")];',
+      format: "commonjs", shortCircuit: true,
+      source: 'module.exports = globalThis[Symbol.for("layerfs.lp53b.export.native")];',
     };
     return next(url, context);
   },
 });
 let sdk;
 try {
-  sdk = await import("../../src/index.js?lp53b-stub");
+  sdk = await import(stubIndex);
 } finally {
   hooks.deregister();
   delete globalThis[key];
+  if (savedNative === undefined) delete process.env.LAYERFS_NATIVE;
+  else process.env.LAYERFS_NATIVE = savedNative;
+  rmSync(addonDir, { recursive: true, force: true });
 }
 
 function checkProgress(events, exported) {
@@ -103,8 +123,8 @@ test("export is generated; omission leaves the main default to the library", asy
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args, { project: "shop/api", destination: "/exports/api" });
   assert.equal(calls[0].name, "project.export");
-  assert.equal(calls[0].root, null);
-  assert.equal(calls[0].onEvent, undefined);
+  assert.equal(calls[0].root, undefined);
+  assert.equal(calls[0].events, false);
 });
 
 test("branch, root and scope are forwarded once; callbacks stay out of JSON", async () => {
