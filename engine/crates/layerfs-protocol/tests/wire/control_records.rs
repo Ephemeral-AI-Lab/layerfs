@@ -42,6 +42,29 @@ fn record() -> CommitRecord {
         meta: CommitMeta::new(CommitVia::Workspace),
     }
 }
+
+#[test]
+fn dirty_reply_flags_a_clipped_path() {
+    let path = format!("/{}", "a".repeat(4096));
+    let answer = Answer {
+        id: 1,
+        reply: Reply::Dirty(Box::new(DirtyReport {
+            token: token(),
+            paths: vec![path.clone()],
+            inodes: 1,
+            entries: 0,
+            pending_merge: false,
+            truncated: false,
+        })),
+    };
+    let decoded = Answer::decode(&answer.encode().unwrap()).unwrap();
+    let Reply::Dirty(report) = decoded.reply else {
+        panic!("expected a dirty reply");
+    };
+    assert!(report.truncated);
+    assert_eq!(report.paths, [&path[..4096]]);
+}
+
 #[test]
 fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let binding = binding();
