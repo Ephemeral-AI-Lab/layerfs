@@ -2,7 +2,10 @@
 //! blocks, checked as before, and a buffer-wide line scanner splits it.
 use crate::lookup as args;
 use layerfs_content::{
-    compare::EntryFacts, file::FileView, object::inode_leaf::InodeKind, AuthenticatedObjects,
+    compare::EntryFacts,
+    file::FileView,
+    object::{batch::ReadBudget, inode_leaf::InodeKind},
+    AuthenticatedObjects,
 };
 use layerfs_protocol::sdk::SdkRefusal;
 
@@ -154,9 +157,9 @@ pub(super) fn texts_bounded(
     };
     // The pass's time includes the scan of what it delivers.
     let read = crate::telemetry::timed("sdk.lines", |timing| {
-        timing
-            .child("content.read")
-            .run(|scope| view.read_range(reader, 0..end, &mut feed, scope))
+        timing.child("content.read").run(|scope| {
+            view.read_range_within(reader, 0..end, &mut feed, ReadBudget::SMALL, scope)
+        })
     });
     if let Some(result) = feed.end.take() {
         result.map_err(|error| scan_error(error, feed.received))?;

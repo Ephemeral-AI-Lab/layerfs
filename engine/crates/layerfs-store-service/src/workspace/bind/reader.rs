@@ -127,10 +127,13 @@ impl ReadSession {
             }
         })
     }
+    /// One object demand within `budget` canonical bytes, refused before
+    /// any fetch otherwise (#272; `usize::MAX` for the Store's own bound).
     pub fn objects(
         &self,
         ids: &[ObjectId],
         captured: Option<&Arc<CapturedLocators>>,
+        budget: usize,
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
         self.attempt(|handle, cache, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
@@ -138,11 +141,11 @@ impl ReadSession {
                 .object_ids
                 .fetch_add(ids.len() as u64, Ordering::Relaxed);
             self.cached(cache, |cache| match (cache, captured) {
-                (Some(cache), Some(locators)) => {
-                    handle.storage.read_captured_kept(cache, ids, locators)
-                }
-                (Some(cache), None) => handle.storage.read_kept(cache, ids),
-                (None, _) => handle.storage.reader()?.read_objects(ids),
+                (Some(cache), Some(locators)) => handle
+                    .storage
+                    .read_captured_kept(cache, ids, locators, budget),
+                (Some(cache), None) => handle.storage.read_kept(cache, ids, budget),
+                (None, _) => handle.storage.reader()?.read_objects_within(ids, budget),
             })
         })
     }
@@ -152,6 +155,7 @@ impl ReadSession {
         &self,
         cache: &mut ReadCache,
         ids: &[ObjectId],
+        budget: usize,
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
         self.attempt(|handle, _, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
@@ -160,7 +164,20 @@ impl ReadSession {
                 .fetch_add(ids.len() as u64, Ordering::Relaxed);
             handle
                 .storage
-                .read_with(cache, ids)
+                .read_with(cache, ids, budget)
+                .map_err(PortError::Storage)
+        })
+    }
+    /// Canonical lengths of `ids` from one authoritative locate, no body
+    /// fetched (#272); `None` when one is absent. It needs no kept cache.
+    pub fn canonical_lengths(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Option<Vec<usize>>, Arc<PortError>> {
+        self.attempt(|handle, _, _| {
+            handle
+                .storage
+                .canonical_lengths(ids)
                 .map_err(PortError::Storage)
         })
     }

@@ -32,16 +32,22 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   unchanged); `glob.large` 21 / 5 unchanged (one five-entry folder).
 ///   SQLite unchanged (307 / 266–267, 40 / 22). Peak resident size of the
 ///   PostgreSQL test process 242.24 → 242.22 MB (setup alone 238.93 MB).
+/// - #272 P1 (object batcher), measured once before and once after:
+///   `grep.large` SQLite cold 307 → 226, warm 266 → 186 statements;
+///   PostgreSQL cold 291 → 222, warm 255 → 185 round trips. The text
+///   window asks the big files' chunk lengths once per lookahead and cuts
+///   its fetches by exact bytes (256 KiB) instead of 32-object waves;
+///   `glob.large` reads no big file and is unchanged.
 const SQLITE: &[Pin] = &[
-    pin("grep.large.cold", NONE, [0, 0, 307, 5], NONE),
-    pin("grep.large.warm", NONE, [0, 0, 266, 5], NONE),
+    pin("grep.large.cold", NONE, [0, 0, 226, 5], NONE),
+    pin("grep.large.warm", NONE, [0, 0, 186, 5], NONE),
     pin("glob.large.cold", NONE, [0, 0, 40, 5], NONE),
     pin("glob.large.warm", NONE, [0, 0, 22, 5], NONE),
 ];
 
 const POSTGRESQL: &[Pin] = &[
-    pin("grep.large.cold", NONE, [1, 291, 286, 0], NONE),
-    pin("grep.large.warm", NONE, [0, 255, 255, 0], NONE),
+    pin("grep.large.cold", NONE, [1, 222, 217, 0], NONE),
+    pin("grep.large.warm", NONE, [0, 185, 185, 0], NONE),
     pin("glob.large.cold", NONE, [1, 21, 16, 0], NONE),
     pin("glob.large.warm", NONE, [0, 5, 5, 0], NONE),
 ];

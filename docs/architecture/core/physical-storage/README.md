@@ -142,7 +142,12 @@ keeps its Store open across Saves.
 ### Reads
 
 ```text
- read_objects(ids)      <= 4,096 ids, <= 32 MiB canonical
+ canonical_lengths(ids) <= 4,096 ids; begin_demand, then 1 locate, no body
+                        (a Save answers its pending, deferred, resolved and
+                        sealed objects from memory; it never seals or
+                        reserves for a lookup); an absent id is no answer
+ read_objects(ids)      <= 4,096 ids, <= 32 MiB canonical (read_objects_within:
+                        <= the caller's budget, checked before any fetch)
    1 locate     LocatorCache, then PackPersistence::locate_chains (<= 4,096 ids)
    2 cohorts    with chains: the roots one page covers, a page being one
                 read_groups call of <= 2 MiB returned for the roots' and their
@@ -259,7 +264,8 @@ proportional to the bytes requested.
 | Pack (ordinary, chunk, whole-file) / singleton | 256 KiB / 16 MiB + 4,096 | [`src/policy.rs`](../../../../core/crates/layerfs-storage/src/policy.rs) |
 | Groups per written pack / readable older pack; records per group | 16 / 256; 8,191 | [`pack/layout.rs`](../../../../core/crates/layerfs-storage/src/pack/layout.rs), [`src/policy.rs`](../../../../core/crates/layerfs-storage/src/policy.rs) |
 | Canonical object | 16 MiB, else `CapacityExceeded { what: "encoding.canonical_length" }` | [`delta/full.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/full.rs) |
-| Read demand | 4,096 ids and 32 MiB, else `CapacityExceeded { what: "storage.read_objects" / "storage.read_canonical_bytes" }`; unknown id `ObjectMissing` | [`read/objects.rs`](../../../../core/crates/layerfs-storage/src/read/objects.rs) |
+| Read demand | 4,096 ids and 32 MiB (or the caller's smaller budget, from located lengths before any fetch), else `CapacityExceeded { what: "storage.read_objects" / "storage.read_canonical_bytes" }`; unknown id `ObjectMissing` | [`read/objects.rs`](../../../../core/crates/layerfs-storage/src/read/objects.rs) |
+| Length lookup | 4,096 ids, else `CapacityExceeded { what: "storage.canonical_lengths" }`; an absent id answers `None`; a locate failure is the caller's, never retried | [`read/length.rs`](../../../../core/crates/layerfs-storage/src/read/length.rs) |
 | Pack above the read's visibility ceiling | `VisibilityCeiling` | [`delta/read.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/read.rs) |
 | Disk full | `Refused { status: "Capacity" }`; `is_capacity_refusal()` | [`src/error.rs`](../../../../core/crates/layerfs-storage/src/error.rs) |
 | A declared bound refused | `CapacityExceeded { what, limit, actual }`; also `is_capacity_refusal()`, and `ProviderFailure` (not absence) to a provider read, never disk exhaustion | [`src/error.rs`](../../../../core/crates/layerfs-storage/src/error.rs) |

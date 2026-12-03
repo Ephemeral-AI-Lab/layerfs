@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use layerfs_telemetry::timer::TimingScope;
 
 use crate::error::{ContentError, ContentResult};
-use crate::object::{AuthenticatedObjects, ObjectId};
+use crate::object::{lengths_known_or_asked, AuthenticatedObjects, ObjectId};
 
 /// Objects one comparison's memo holds before it empties.
 pub const MEMO_PAGES: usize = 256;
@@ -41,23 +41,38 @@ impl<'a> Memo<'a> {
         }
     }
 
+    /// Serves `ids` within `bytes` canonical bytes: hits from memory, the
+    /// misses from `read` in one call, given what the hits left of `bytes`.
     fn serve(
         &self,
         ids: &[ObjectId],
-        read: impl FnOnce(&[ObjectId]) -> ContentResult<Vec<Vec<u8>>>,
+        bytes: usize,
+        read: impl FnOnce(&[ObjectId], usize) -> ContentResult<Vec<Vec<u8>>>,
     ) -> ContentResult<Vec<Vec<u8>>> {
-        let mut misses: Vec<ObjectId> = {
+        let (mut misses, held) = {
             let pages = self.pages.borrow();
-            ids.iter()
-                .filter(|id| !pages.contains_key(id))
-                .copied()
-                .collect()
+            let mut held = 0_usize;
+            let mut misses = Vec::new();
+            for id in ids {
+                match pages.get(id) {
+                    Some((value, _)) => held = held.saturating_add(value.len()),
+                    None => misses.push(*id),
+                }
+            }
+            (misses, held)
         };
+        let over = |actual| ContentError::ObjectLimitExceeded {
+            limit: bytes,
+            actual,
+        };
+        if held > bytes {
+            return Err(over(held));
+        }
         misses.sort_unstable();
         misses.dedup();
         let mut fetched: HashMap<ObjectId, Vec<u8>> = HashMap::new();
         if !misses.is_empty() {
-            let values = read(&misses)?;
+            let values = read(&misses, bytes - held)?;
             if values.len() != misses.len() {
                 return Err(ContentError::BatchCardinality {
                     requested: misses.len(),
@@ -88,6 +103,13 @@ impl<'a> Memo<'a> {
                     }),
             })
             .collect::<ContentResult<Vec<_>>>()?;
+        // A repeated miss is fetched once and counted again here.
+        let total = out
+            .iter()
+            .fold(0_usize, |total, value| total.saturating_add(value.len()));
+        if total > bytes {
+            return Err(over(total));
+        }
         if fetched.len() <= MEMO_PAGES {
             let excess = (pages.len() + fetched.len()).saturating_sub(MEMO_PAGES);
             if excess > 0 {
@@ -106,7 +128,9 @@ impl<'a> Memo<'a> {
 
 impl AuthenticatedObjects for Memo<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        self.serve(ids, |misses| self.inner.read_canonical_batch(misses))
+        self.serve(ids, usize::MAX, |misses, _| {
+            self.inner.read_canonical_batch(misses)
+        })
     }
 
     fn read_canonical_batch_scoped(
@@ -114,8 +138,33 @@ impl AuthenticatedObjects for Memo<'_> {
         ids: &[ObjectId],
         scope: TimingScope<'_>,
     ) -> ContentResult<Vec<Vec<u8>>> {
-        self.serve(ids, |misses| {
+        self.serve(ids, usize::MAX, |misses, _| {
             self.inner.read_canonical_batch_scoped(misses, scope)
+        })
+    }
+
+    /// Held objects' lengths from memory; the rest asked of the provider
+    /// in one lookup, `None` when it has no answer.
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        let known = {
+            let pages = self.pages.borrow();
+            ids.iter()
+                .map(|id| pages.get(id).map(|(value, _)| value.len()))
+                .collect()
+        };
+        lengths_known_or_asked(ids, known, |misses| self.inner.canonical_lengths(misses))
+    }
+
+    /// Hits count against `bytes`; the misses are read within what they
+    /// left of it.
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.serve(ids, bytes, |misses, left| {
+            self.inner.read_canonical_batch_within(misses, left, scope)
         })
     }
 }

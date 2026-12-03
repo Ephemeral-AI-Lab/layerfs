@@ -71,6 +71,20 @@ impl Packer {
                 .flat_map(|queue| &queue.groups)
                 .any(|g| g.members.iter().any(|m| m.id == id))
     }
+    /// Canonical length of a member not sealed yet, read without sealing.
+    pub(crate) fn pending_length(&self, id: ObjectId) -> Option<usize> {
+        self.groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .chain(
+                self.queued
+                    .iter()
+                    .flat_map(|queue| &queue.groups)
+                    .flat_map(|g| &g.members),
+            )
+            .find(|m| m.id == id)
+            .map(|m| m.length)
+    }
     pub(crate) fn location(&self, id: ObjectId) -> Option<ObjectLocation> {
         self.ready
             .iter()

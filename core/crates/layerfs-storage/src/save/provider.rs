@@ -6,22 +6,44 @@ use crate::{
     read::{CapturedLocators, LocatorMode},
 };
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
+use layerfs_telemetry::timer::TimingScope;
 use std::sync::Arc;
 
 impl Save<'_> {
     /// Reads accepted pending objects or authenticated registered canonical bytes.
     pub fn read_objects(&self, ids: &[ObjectId]) -> StorageResult<Vec<Vec<u8>>> {
-        self.read_with_locators(ids, None)
+        self.read_with_locators(ids, None, usize::MAX)
     }
     fn read_with_locators(
         &self,
         ids: &[ObjectId],
         locators: Option<&Arc<CapturedLocators>>,
+        budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
         if self.terminal.get() {
             return Err(StorageError::Aborted);
         }
-        let result = self.read_inner(ids, locators);
+        let result = self.read_inner(ids, locators, budget.min(READ_CANONICAL_BYTES_LIMIT));
+        if result.is_err() {
+            self.terminal.set(true);
+        }
+        result
+    }
+    /// Canonical lengths of `ids` (#272): this Save's own pending, deferred,
+    /// resolved and sealed objects from memory, the rest from one
+    /// authoritative locate, no body fetched. Nothing is sealed or
+    /// reserved. `None` when one is absent; a failure makes the Save
+    /// terminal, as a failed read does.
+    pub fn canonical_lengths(&self, ids: &[ObjectId]) -> StorageResult<Option<Vec<usize>>> {
+        if self.terminal.get() {
+            return Err(StorageError::Aborted);
+        }
+        let result = {
+            let state = self.state.borrow();
+            let storage = state.storage;
+            let _published = storage.source.serving_published();
+            crate::read::canonical_lengths(storage, ids, false, |id| known_length(&state, id))
+        };
         if result.is_err() {
             self.terminal.set(true);
         }
@@ -31,6 +53,7 @@ impl Save<'_> {
         &self,
         ids: &[ObjectId],
         locators: Option<&Arc<CapturedLocators>>,
+        limit: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
         let mut state = self.state.borrow_mut();
         let storage = state.storage;
@@ -86,33 +109,23 @@ impl Save<'_> {
         }
         use crate::location::Source;
         let declared = ids.iter().try_fold(0usize, |bytes, id| {
-            let length = if let Some(value) = state
-                .pending
-                .pending_canonical(*id)
-                .or_else(|| state.deferred.canonical(*id))
-            {
-                value.len()
-            } else if let Some(length) = state.resolved.canonical_len(*id) {
-                length
-            } else {
-                match state.packer.location(*id) {
-                    Some(location) => location,
-                    None => state
-                        .storage
-                        .source
-                        .location(*id, i64::MAX)?
-                        .ok_or(StorageError::ObjectMissing(*id))?,
+            let length = match known_length(&state, *id) {
+                Some(length) => length,
+                None => {
+                    let stored = state.storage.source.location(*id, i64::MAX)?;
+                    stored
+                        .ok_or(StorageError::ObjectMissing(*id))?
+                        .canonical_length
                 }
-                .canonical_length
             };
             bytes
                 .checked_add(length)
                 .ok_or(StorageError::Integrity("read bytes"))
         })?;
-        if declared > READ_CANONICAL_BYTES_LIMIT {
+        if declared > limit {
             return Err(StorageError::CapacityExceeded {
                 what: "storage.read_canonical_bytes",
-                limit: READ_CANONICAL_BYTES_LIMIT as u64,
+                limit: limit as u64,
                 actual: declared as u64,
             });
         }
@@ -156,10 +169,10 @@ impl Save<'_> {
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(StorageError::Integrity("read bytes"))?;
-            if bytes > READ_CANONICAL_BYTES_LIMIT {
+            if bytes > limit {
                 return Err(StorageError::CapacityExceeded {
                     what: "storage.read_canonical_bytes",
-                    limit: READ_CANONICAL_BYTES_LIMIT as u64,
+                    limit: limit as u64,
                     actual: bytes as u64,
                 });
             }
@@ -170,21 +183,49 @@ impl Save<'_> {
 }
 impl Save<'_> {
     /// Canonical reads for the captured producer, using only positive
-    /// metadata from this attempt's exact Workspace reader on a complete hit.
+    /// metadata from this attempt's exact Workspace reader on a complete hit,
+    /// of objects whose declared canonical lengths add up to at most
+    /// `budget`, refused before any fetch otherwise (#272).
     pub fn read_captured_canonical_batch(
         &self,
         ids: &[ObjectId],
         locators: Option<&Arc<CapturedLocators>>,
+        budget: usize,
     ) -> ContentResult<Vec<Vec<u8>>> {
-        self.read_with_locators(ids, locators).map_err(|error| {
-            let mapped = crate::error::provider_error_ref(&error);
-            self.remember_failure(error);
-            mapped
-        })
+        self.read_with_locators(ids, locators, budget)
+            .map_err(|error| self.content_error(error))
     }
+    /// A failure's Content error; the Save keeps the original.
+    fn content_error(&self, error: StorageError) -> layerfs_content::ContentError {
+        let mapped = crate::error::provider_error_ref(&error);
+        self.remember_failure(error);
+        mapped
+    }
+}
+/// The canonical length of one of this Save's own objects, from memory.
+fn known_length(state: &State<'_>, id: ObjectId) -> Option<usize> {
+    state
+        .pending
+        .pending_canonical(id)
+        .or_else(|| state.deferred.canonical(id))
+        .map(<[u8]>::len)
+        .or_else(|| state.resolved.canonical_len(id))
+        .or_else(|| state.packer.pending_length(id))
+        .or_else(|| state.packer.location(id).map(|row| row.canonical_length))
 }
 impl AuthenticatedObjects for Save<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        self.read_captured_canonical_batch(ids, None)
+        self.read_captured_canonical_batch(ids, None, usize::MAX)
+    }
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        Save::canonical_lengths(self, ids).map_err(|error| self.content_error(error))
+    }
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.read_captured_canonical_batch(ids, None, bytes)
     }
 }

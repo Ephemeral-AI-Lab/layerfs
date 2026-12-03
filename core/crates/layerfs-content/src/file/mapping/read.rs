@@ -3,11 +3,14 @@
 //! Navigation is batched by level: every mapping page the requested range can
 //! reach at one level is demanded in one provider call, so a read issues one
 //! navigation call per bounded level wave instead of one point call per visited
-//! page. Payload reads are grouped the same way: every distinct payload demanded
-//! inside a bounded wave is acquired by one call, then each demand is served from
-//! the wave in logical order. A payload demanded more than once is read once and
-//! borrowed; it is never cloned per demand. The wave is released before the next
-//! one, so a long read never holds the whole file payload.
+//! page. Payload demands go through an [`ObjectBatcher`] (#272): a lookahead of
+//! extents is looked up by canonical length once and fetched in calls cut by
+//! exact bytes within the read's [`ReadBudget`]; a provider with no lengths is
+//! read in waves of [`READ_WAVE_OBJECTS`] payloads, as before. Each call's
+//! demands are then served in logical order. A payload demanded more than once
+//! in a call is read once and borrowed; it is never cloned per demand. A call is
+//! released before the next one, so a long read never holds the whole file
+//! payload.
 //!
 //! A caller that reads several ascending ranges of the same file - the retained
 //! runs of one known edit are the case this exists for - uses [`RangeCursor`]
@@ -25,10 +28,11 @@ use crate::error::{ContentError, ContentResult};
 use crate::file::cdc;
 use crate::file::mapping::codec::{decode_chunk_payload, decode_node_with_context};
 use crate::file::mapping::node::{ExtentNode, ExtentSlice, FileState};
+use crate::object::batch::{BatchCounters, ObjectBatcher, ReadBudget, Served};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
-/// Distinct payloads a single wave may hold.
-pub const READ_WAVE_OBJECTS: usize = 32;
+/// Distinct payloads a single wave may hold when no lengths are known.
+pub const READ_WAVE_OBJECTS: usize = crate::object::batch::WAVE_OBJECTS;
 /// Declared byte ceiling of one wave.
 ///
 /// Both halves of the wave are enforced, not just the count: the objects a wave
@@ -38,6 +42,11 @@ pub const READ_WAVE_OBJECTS: usize = 32;
 /// is therefore refused at the wave boundary instead of being copied through,
 /// which is what makes the object bound and the byte bound the same claim.
 pub const READ_WAVE_BYTES: usize = READ_WAVE_OBJECTS * cdc::MAXIMUM_CHUNK_BYTES;
+// A streaming call's canonical bytes are one wave of the largest chunks.
+const _: () = assert!(
+    ReadBudget::STREAM.bytes
+        == READ_WAVE_OBJECTS * crate::file::mapping::chunk_canonical_len(cdc::MAXIMUM_CHUNK_BYTES)
+);
 /// Navigation pages one level wave may hold at once.
 ///
 /// A level is demanded in waves of this many pages, so the pages themselves are
@@ -63,11 +72,29 @@ pub struct ReadCounters {
     pub max_payload_batch: u64,
     /// Payload bytes emitted to the sink.
     pub payload_bytes_read: u64,
+    /// Payload length lookups asked (#272), answered or not.
+    pub length_lookups: u64,
+    /// Payload objects those lookups named.
+    pub length_ids: u64,
+    /// Most canonical bytes one payload call returned.
+    pub max_payload_bytes: u64,
 }
 
-/// One ordered payload demand inside a wave.
+impl ReadCounters {
+    /// Takes a batcher's payload calls.
+    fn payload(&mut self, calls: BatchCounters) {
+        self.payload_batches_read = calls.calls;
+        self.payload_ids_read = calls.ids;
+        self.max_payload_batch = calls.max_ids;
+        self.length_lookups = calls.lookups;
+        self.length_ids = calls.looked_up;
+        self.max_payload_bytes = calls.max_bytes;
+    }
+}
+
+/// One ordered payload demand: the slice of its object a read emits.
+#[derive(Clone, Copy)]
 struct Demand {
-    id: ObjectId,
     source_offset: u32,
     length: u32,
 }
@@ -150,11 +177,10 @@ pub const READ_NAVIGATION_CACHE_PAGES: usize = 2 * READ_NAVIGATION_WAVE;
 
 struct Wave<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
-    sink: &'a mut dyn Write,
     scope: &'s TimingScope<'r, Active>,
     cache: &'a mut PageCache,
-    demands: Vec<Demand>,
-    distinct: Vec<ObjectId>,
+    batcher: ObjectBatcher<'a, Demand>,
+    emit: Emit<'a>,
     counters: ReadCounters,
 }
 
@@ -164,14 +190,17 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
         sink: &'a mut dyn Write,
         scope: &'s TimingScope<'r, Active>,
         cache: &'a mut PageCache,
+        budget: ReadBudget,
     ) -> Self {
         Self {
             reader,
-            sink,
             scope,
             cache,
-            demands: Vec::with_capacity(READ_WAVE_OBJECTS * 2),
-            distinct: Vec::with_capacity(READ_WAVE_OBJECTS),
+            batcher: ObjectBatcher::new(reader, budget),
+            emit: Emit {
+                sink,
+                payload_bytes_read: 0,
+            },
             counters: ReadCounters::default(),
         }
     }
@@ -229,43 +258,38 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
     }
 
     fn push(&mut self, id: ObjectId, source_offset: u32, length: u32) -> ContentResult<()> {
-        if !self.distinct.contains(&id) {
-            if self.distinct.len() >= READ_WAVE_OBJECTS {
-                self.flush()?;
-            }
-            self.distinct.push(id);
-        }
-        self.demands.push(Demand {
-            id,
+        let demand = Demand {
             source_offset,
             length,
-        });
-        if self.demands.len() >= READ_WAVE_OBJECTS * 4 {
-            self.flush()?;
-        }
-        Ok(())
+        };
+        self.batcher.push(id, demand, self.scope, &mut self.emit)
     }
 
-    fn flush(&mut self) -> ContentResult<()> {
-        if self.demands.is_empty() {
-            return Ok(());
-        }
-        let values = self
-            .reader
-            .read_canonical_batch_scoped(&self.distinct, self.scope.child("mapping.payload"))?;
-        if values.len() != self.distinct.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: self.distinct.len(),
-                returned: values.len(),
-            });
-        }
+    /// Serves every held demand and returns the read's counters.
+    fn finish(mut self) -> ContentResult<ReadCounters> {
+        self.batcher.finish(self.scope, &mut self.emit)?;
+        self.counters.payload(self.batcher.counters());
+        self.counters.payload_bytes_read = self.emit.payload_bytes_read;
+        Ok(self.counters)
+    }
+}
+
+/// The sink side of a read: decodes each call's payloads and emits its
+/// demands' slices in order.
+struct Emit<'a> {
+    sink: &'a mut dyn Write,
+    payload_bytes_read: u64,
+}
+
+impl Served<Demand> for Emit<'_> {
+    fn serve(&mut self, objects: &[Vec<u8>], demands: &[(usize, Demand)]) -> ContentResult<()> {
         // Every demanded object is a CHUNK; its role decoder owns the role
-        // check, and the wave owns the size check: an oversized payload is refused
-        // here rather than sliced, so `READ_WAVE_BYTES` is a bound on bytes this
-        // read actually acquired.
-        let mut payloads: Vec<&[u8]> = Vec::with_capacity(values.len());
+        // check, and the call owns the size check: an oversized payload is
+        // refused here rather than sliced, so `READ_WAVE_BYTES` is a bound on
+        // bytes this read actually acquired.
+        let mut payloads: Vec<&[u8]> = Vec::with_capacity(objects.len());
         let mut wave_bytes = 0_usize;
-        for value in &values {
+        for value in objects {
             let inner = crate::object::decode_bytes_object(value)?;
             let payload = decode_chunk_payload(inner)?;
             if payload.len() > cdc::MAXIMUM_CHUNK_BYTES {
@@ -283,22 +307,10 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
                 actual: wave_bytes,
             });
         }
-        self.counters.payload_batches_read = self.counters.payload_batches_read.saturating_add(1);
-        self.counters.payload_ids_read = self
-            .counters
-            .payload_ids_read
-            .saturating_add(self.distinct.len() as u64);
-        self.counters.max_payload_batch = self
-            .counters
-            .max_payload_batch
-            .max(self.distinct.len() as u64);
-        for demand in &self.demands {
-            let index = self
-                .distinct
-                .iter()
-                .position(|candidate| *candidate == demand.id)
+        for (index, demand) in demands {
+            let payload = payloads
+                .get(*index)
                 .ok_or(ContentError::InvalidRecord("demand index"))?;
-            let payload = payloads[index];
             let start = demand.source_offset as usize;
             let end = start
                 .checked_add(demand.length as usize)
@@ -307,13 +319,8 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
                 .get(start..end)
                 .ok_or(ContentError::InvalidRecord("extent outside payload"))?;
             self.sink.write_all(slice).map_err(|_| ContentError::Io)?;
-            self.counters.payload_bytes_read = self
-                .counters
-                .payload_bytes_read
-                .saturating_add(slice.len() as u64);
+            self.payload_bytes_read = self.payload_bytes_read.saturating_add(slice.len() as u64);
         }
-        self.demands.clear();
-        self.distinct.clear();
         Ok(())
     }
 }
@@ -332,6 +339,19 @@ pub fn read_range(
     sink: &mut dyn Write,
     scope: &TimingScope<'_, Active>,
 ) -> ContentResult<ReadCounters> {
+    read_range_within(reader, state, range, sink, ReadBudget::STREAM, scope)
+}
+
+/// [`read_range`] within `budget`: [`ReadBudget::SMALL`] for a reader that
+/// may stop before the range's end.
+pub fn read_range_within(
+    reader: &dyn AuthenticatedObjects,
+    state: FileState,
+    range: Range<u64>,
+    sink: &mut dyn Write,
+    budget: ReadBudget,
+    scope: &TimingScope<'_, Active>,
+) -> ContentResult<ReadCounters> {
     if range.start > range.end || range.end > state.logical_len {
         return Err(ContentError::InvalidRange {
             start: range.start,
@@ -344,13 +364,13 @@ pub fn read_range(
     }
     let requested = range.end - range.start;
     let mut cache = PageCache::new();
-    let mut wave = Wave::new(reader, sink, scope, &mut cache);
+    let mut wave = Wave::new(reader, sink, scope, &mut cache, budget);
     traverse(state, &range, &mut wave)?;
-    wave.flush()?;
-    if wave.counters.payload_bytes_read != requested {
+    let counters = wave.finish()?;
+    if counters.payload_bytes_read != requested {
         return Err(ContentError::InvalidRecord("mapping coverage"));
     }
-    Ok(wave.counters)
+    Ok(counters)
 }
 
 /// Ordered reader of ascending ranges of one chunked file.
@@ -418,10 +438,9 @@ impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
             return Ok(self.counters);
         }
         let requested = range.end - range.start;
-        let mut wave = Wave::new(self.reader, sink, self.scope, pages);
+        let mut wave = Wave::new(self.reader, sink, self.scope, pages, ReadBudget::STREAM);
         traverse(self.state, &range, &mut wave)?;
-        wave.flush()?;
-        let segment = wave.counters;
+        let segment = wave.finish()?;
         if segment.payload_bytes_read != requested {
             return Err(ContentError::InvalidRecord("mapping coverage"));
         }
@@ -445,6 +464,9 @@ fn merge(total: &mut ReadCounters, wave: ReadCounters) {
     total.payload_bytes_read = total
         .payload_bytes_read
         .saturating_add(wave.payload_bytes_read);
+    total.length_lookups = total.length_lookups.saturating_add(wave.length_lookups);
+    total.length_ids = total.length_ids.saturating_add(wave.length_ids);
+    total.max_payload_bytes = total.max_payload_bytes.max(wave.max_payload_bytes);
 }
 
 /// Walks the mapping tree one level per bounded navigation wave.

@@ -6,6 +6,50 @@ use crate::{
 };
 use layerfs_content::{file::mapping, policy::WHOLE_FILE_CANONICAL_OVERHEAD, ObjectId, ObjectRole};
 
+/// Canonical lengths of `ids` in request order (#272): one authoritative
+/// locate after `begin_demand`, so no hint-only length answers, and no body
+/// fetched. `known` answers the caller's own objects (a Save's pending and
+/// sealed ones) first, and only the rest are located. An absent id, or one
+/// whose pack a per-object demand recorded failed, is no answer (`None`):
+/// the read of it fails where it always did. The locate's own failure is
+/// the caller's error, never followed by a second attempt.
+pub(crate) fn canonical(
+    storage: &Storage,
+    ids: &[ObjectId],
+    bind: bool,
+    known: impl Fn(ObjectId) -> Option<usize>,
+) -> StorageResult<Option<Vec<usize>>> {
+    if ids.len() > storage.capacities().read_objects {
+        return Err(StorageError::CapacityExceeded {
+            what: "storage.canonical_lengths",
+            limit: storage.capacities().read_objects as u64,
+            actual: ids.len() as u64,
+        });
+    }
+    storage.source.begin_demand(bind);
+    let stored: Vec<ObjectId> = ids
+        .iter()
+        .copied()
+        .filter(|id| known(*id).is_none())
+        .collect();
+    storage.source.locate(&stored)?;
+    let mut lengths = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(length) = known(*id) {
+            lengths.push(length);
+            continue;
+        }
+        if storage.source.unpacked(*id).is_some() {
+            return Ok(None);
+        }
+        match storage.source.location(*id, i64::MAX)? {
+            Some(row) => lengths.push(row.canonical_length),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(lengths))
+}
+
 pub(super) fn read(
     storage: &Storage,
     ids: &[ObjectId],

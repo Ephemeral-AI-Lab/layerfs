@@ -28,6 +28,8 @@ struct Upstream {
     batches: Mutex<Vec<Vec<ObjectId>>>,
     wrong: Mutex<Option<ObjectId>>,
     lengths: Mutex<Vec<ObjectId>>,
+    /// Each canonical-length lookup's ids.
+    asked: Mutex<Vec<Vec<ObjectId>>>,
 }
 impl Upstream {
     /// A new object of `length` bytes, distinct for each `tag`.
@@ -62,6 +64,11 @@ impl AuthenticatedObjects for Upstream {
                 Ok(bytes)
             })
             .collect()
+    }
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        self.asked.lock().unwrap().push(ids.to_vec());
+        let objects = self.objects.lock().unwrap();
+        Ok(ids.iter().map(|id| objects.get(id).map(Vec::len)).collect())
     }
 }
 impl FileLengths for Upstream {
@@ -671,4 +678,39 @@ fn host_timing_of_a_hit_is_printed_and_not_asserted() {
             elapsed.as_nanos() / u128::from(hits)
         );
     }
+}
+
+/// Canonical lengths (#272): cached objects answer from the cache in their
+/// request positions, the misses are asked of the upstream once, each
+/// distinct id once; an id the upstream lacks is no answer; a memory-only
+/// client has none and asks nobody.
+#[test]
+fn canonical_lengths_merge_cached_and_asked_in_request_order() {
+    let upstream = Arc::new(Upstream::default());
+    let (held, one, two) = (
+        upstream.object(1, 300),
+        upstream.object(2, 400),
+        upstream.object(3, 500),
+    );
+    let cache = Arc::new(CanonicalCache::new(1 << 20));
+    let client = CanonicalClient::with_cache(upstream.clone(), None, cache.clone());
+    client.read_canonical(held).unwrap();
+    let lengths = client.canonical_lengths(&[two, held, one, two]).unwrap();
+    assert_eq!(lengths, Some(vec![500, 300, 400, 500]));
+    let mut misses = vec![one, two];
+    misses.sort_unstable();
+    assert_eq!(*upstream.asked.lock().unwrap(), vec![misses]);
+    // All held: nothing is asked.
+    upstream.asked.lock().unwrap().clear();
+    assert_eq!(client.canonical_lengths(&[held]).unwrap(), Some(vec![300]));
+    assert!(upstream.asked.lock().unwrap().is_empty());
+    // One absent id: no answer for any.
+    let absent = ObjectId::for_bytes(b"absent");
+    assert_eq!(client.canonical_lengths(&[held, absent]).unwrap(), None);
+    // A memory-only client has no answer, even for what it holds.
+    upstream.asked.lock().unwrap().clear();
+    let resident = CanonicalClient::resident(cache);
+    assert_eq!(resident.canonical_lengths(&[held]).unwrap(), None);
+    assert!(upstream.asked.lock().unwrap().is_empty());
+    assert_eq!(upstream.demanded(), vec![vec![held]]);
 }

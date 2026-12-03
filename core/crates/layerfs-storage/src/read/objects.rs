@@ -90,7 +90,10 @@ impl ReadState {
         source: &Fetch,
         capacities: &StorageCapacities,
         ids: &[ObjectId],
+        budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
+        // A caller's budget is checked here, before any fetch (#272).
+        let limit = budget.min(READ_CANONICAL_BYTES_LIMIT);
         if ids.len() > capacities.read_objects {
             return Err(StorageError::CapacityExceeded {
                 what: "storage.read_objects",
@@ -114,10 +117,10 @@ impl ReadState {
                 .checked_add(row.canonical_length)
                 .ok_or(StorageError::Integrity("read byte accounting"))
         })?;
-        if bytes > READ_CANONICAL_BYTES_LIMIT {
+        if bytes > limit {
             return Err(StorageError::CapacityExceeded {
                 what: "storage.read_canonical_bytes",
-                limit: READ_CANONICAL_BYTES_LIMIT as u64,
+                limit: limit as u64,
                 actual: bytes as u64,
             });
         }
