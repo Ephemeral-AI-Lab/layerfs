@@ -16,11 +16,13 @@ pub mod driver;
 pub mod error;
 pub mod limits;
 pub mod pieces;
+pub mod probe;
 pub mod progress;
 #[doc(hidden)]
 pub mod record;
 pub mod registry;
 pub mod secret;
+pub mod write_test;
 
 pub use auth::Credentials;
 pub use driver::{Driver, Listed, Metadata, Span, Stat};

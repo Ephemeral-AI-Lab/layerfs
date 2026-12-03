@@ -125,6 +125,7 @@ export interface HomeLogOptions extends CallOptions {
 
 /** Options of `home.doctor`; an unknown option is refused. */
 export interface HomeDoctorOptions extends CallOptions {
+  full?: boolean;
   on_progress?: ProgressHandler;
 }
 
@@ -150,7 +151,6 @@ export interface ProjectStatsOptions extends CallOptions {
 
 /** Options of `project.doctor`; an unknown option is refused. */
 export interface ProjectDoctorOptions extends CallOptions {
-  full?: boolean;
   on_progress?: ProgressHandler;
 }
 
@@ -353,8 +353,14 @@ export interface SandboxLogOptions extends CallOptions {
   cursor?: string;
 }
 
+/** Options of `sandbox.tree`; an unknown option is refused. */
+export interface SandboxTreeOptions extends CallOptions {
+  full?: boolean;
+}
+
 /** Options of `sandbox.doctor`; an unknown option is refused. */
 export interface SandboxDoctorOptions extends CallOptions {
+  full?: boolean;
   on_progress?: ProgressHandler;
 }
 
@@ -497,8 +503,14 @@ export interface MachineUpdateOptions extends CallOptions {
   workspaces?: WholeNumber;
 }
 
+/** Options of `machine.tree`; an unknown option is refused. */
+export interface MachineTreeOptions extends CallOptions {
+  full?: boolean;
+}
+
 /** Options of `machine.doctor`; an unknown option is refused. */
 export interface MachineDoctorOptions extends CallOptions {
+  full?: boolean;
   on_progress?: ProgressHandler;
 }
 
@@ -562,9 +574,15 @@ export interface StoreRepairMountHoldersOptions extends CallOptions {
   cursor?: string;
 }
 
+/** Options of `store.tree`; an unknown option is refused. */
+export interface StoreTreeOptions extends CallOptions {
+  full?: boolean;
+}
+
 /** Options of `store.doctor`; an unknown option is refused. */
 export interface StoreDoctorOptions extends CallOptions {
   machine?: string;
+  full?: boolean;
   on_progress?: ProgressHandler;
 }
 
@@ -590,11 +608,6 @@ export interface BackupRestoreOptions extends CallOptions {
   on_progress?: ProgressHandler;
 }
 
-/** Options of `backup.doctor`; an unknown option is refused. */
-export interface BackupDoctorOptions extends CallOptions {
-  full?: boolean;
-}
-
 export interface HomeFamily {
   /** create this home, or adopt one whose data is there but layerfs.json is missing; a current home is left as it is */
   init(options?: HomeInitOptions): Promise<Result>;
@@ -604,7 +617,7 @@ export interface HomeFamily {
   log(options?: HomeLogOptions): Promise<Result>;
   /** clear this home's call log */
   clear_log(options?: CallOptions): Promise<Result>;
-  /** check the home, then each machine, PostgreSQL Store and bucket, shallowly */
+  /** check the home, then each machine, Store and bucket; with --full, every level below */
   doctor(options?: HomeDoctorOptions): Promise<Result>;
   /** move this home into another folder on the same filesystem; client folders stay */
   move(to: string, options?: CallOptions): Promise<Result>;
@@ -619,7 +632,7 @@ export interface ProjectFamily {
   get(project: string, options?: CallOptions): Promise<Result>;
   /** entry counts and size of the tree at a Branch's head or a Commit */
   stats(project: string, options?: ProjectStatsOptions): Promise<Result>;
-  /** check one project's record; with --full, also read and check its data */
+  /** check one project: its record, its Store's list and its manifest */
   doctor(project: string, options?: ProjectDoctorOptions): Promise<Result>;
   /** export a Branch's committed tree to a folder on this computer */
   export(project: string, destination: string, options?: ProjectExportOptions): Promise<Result>;
@@ -701,7 +714,9 @@ export interface SandboxFamily {
   files(sandbox: string, path?: string | null, options?: SandboxFilesOptions): Promise<Result>;
   /** a Sandbox's daemon log: its last lines, or the lines before a cursor */
   log(sandbox: string, options?: SandboxLogOptions): Promise<Result>;
-  /** check one Sandbox: its record, runtime and daemon, then each of its Workspaces */
+  /** a Sandbox and its daemons, from the records; with --full, their Workspaces too */
+  tree(sandbox: string, options?: SandboxTreeOptions): Promise<Result>;
+  /** check one Sandbox, then each of its daemons; with --full, their Workspaces too */
   doctor(sandbox: string, options?: SandboxDoctorOptions): Promise<Result>;
 }
 
@@ -722,6 +737,8 @@ export interface WorkspaceFamily {
   status(workspace: string, options?: WorkspaceStatusOptions): Promise<Result>;
   /** every uncommitted change of a Workspace, one page at a time */
   changes(workspace: string, options?: WorkspaceChangesOptions): Promise<Result>;
+  /** check one Workspace: its daemon lists it, its root answers and no outcome is uncertain */
+  doctor(workspace: string, options?: CallOptions): Promise<Result>;
 }
 
 export interface MachineFamily {
@@ -753,7 +770,9 @@ export interface MachineFamily {
   remove(machine: string, options?: MachineRemoveOptions): Promise<Result>;
   /** set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon */
   update(machine: string, options?: MachineUpdateOptions): Promise<Result>;
-  /** check a machine, then each Store and Sandbox on it */
+  /** a machine and what is on it, from the records; with --full, every level below */
+  tree(machine: string, options?: MachineTreeOptions): Promise<Result>;
+  /** check a machine, then its worker, Sandboxes and Store reaches; with --full, every level below */
   doctor(machine: string, options?: MachineDoctorOptions): Promise<Result>;
 }
 
@@ -782,7 +801,9 @@ export interface StoreFamily {
   upgrade(store: string, options?: StoreUpgradeOptions): Promise<Result>;
   /** list, preview, settle, release, settle_legacy or audit a Branch's holders (operator) */
   repair_mount_holders(project: string, branch: string, action: string, options?: StoreRepairMountHoldersOptions): Promise<Result>;
-  /** check a Store, then each of its projects */
+  /** a Store and its projects, from the records */
+  tree(store: string, options?: StoreTreeOptions): Promise<Result>;
+  /** check a Store, then each of its projects; with --full, every level below */
   doctor(store: string, options?: StoreDoctorOptions): Promise<Result>;
 }
 
@@ -797,8 +818,10 @@ export interface BackupFamily {
   create(store: string, bucket: string, options?: BackupCreateOptions): Promise<Result>;
   /** restore a Store file from a bucket as a sqlite Store on this computer */
   restore(bucket: string, file: string, store: string, options?: BackupRestoreOptions): Promise<Result>;
-  /** check a bucket; --full also tests a write */
-  doctor(bucket: string, options?: BackupDoctorOptions): Promise<Result>;
+  /** check a bucket: it answers a signed request with its saved key */
+  doctor(bucket: string, options?: CallOptions): Promise<Result>;
+  /** write one small object to a bucket, read it back and delete it; changes the bucket */
+  test_write(bucket: string, options?: CallOptions): Promise<Result>;
 }
 
 export interface Client {

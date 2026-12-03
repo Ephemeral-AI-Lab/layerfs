@@ -376,51 +376,18 @@ $ layerfs project hide-path shop/api /x.txt
 
 ### project.doctor
 
-Check one project's record; with --full, also read and check its data.
-
 ```text
-CLI     layerfs project doctor <project> [--full] [--progress]
-Node    await layerfs.project.doctor(project, { full, on_progress })
+layerfs project doctor <store>/<project> [--progress]
+layerfs.project.doctor("store>/<project")
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `project` | project | `<store>/<project>` |
-| `full` option | bool | also read and check everything the project's Branches reach; can take minutes |
-| `on_progress` option | function |  |
+Check its record, Store listing and manifest.
 
-| Answer | Keys |
-| --- | --- |
-| short | each when set: `ok`, `findings`, `not_checked` |
-| long | `ok, findings, not_checked, status, counts, observed_at, tree` |
-| `findings[]` short | `<thing>`, `check`, `severity`, `message`; when set: `fix`, `from` |
-| `findings[]` long | `<thing>, check, severity, message, fix, from, evidence` |
-| `not_checked[]` short | `<thing>`; when set: `check`, `blocked_by`, `reason` |
-| `not_checked[]` long | `<thing>, check, blocked_by, reason` |
-| call | sends progress; writes one call-log line; MCP `admin` |
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
 
-One of [the doctors](../../control/doctor/README.md), with their one report
-shape. Its checks, in order: `project.record` (the home's record of the
-project and its folder read, and its Store on record), `project.listed` (the
-Store's own list holds the project, by its stack id, or by its name for a
-record without one; a record the Store does not list is a `notice` whose
-`fix` `layerfs project delete <project>` removes the entry) and, with
-`--full` only, `project.data`: everything main's head and each Branch's head
-reach (what a mount can reach) is read and checked where the Store's calls
-run. `--full` writes nothing to the Store: its visited set is a temporary
-database outside the Store, removed when the walk ends, so memory does not
-grow with the project. While it reads it sends `{phase: "data", done,
-total}` events counting trees, then the `self` event with the project's
-node.
-
-Run on macOS (`macos-host`) with a debug build:
-
-```console
-$ layerfs project doctor shop/api
-{"ok":true}
-$ layerfs project doctor shop/api --full --detail
-{"ok":true,"findings":[],"not_checked":[],"status":"ok","counts":{"ok":1,"notice":0,"warning":0,"error":0,"not_checked":0},"observed_at":"2026-11-18T22:05:32Z","tree":{"project":"shop/api","status":"ok","coverage":"full","checks":[{"check":"project.record","outcome":"pass","from":null},{"check":"project.listed","outcome":"pass","from":null},{"check":"project.data","outcome":"pass","from":null}],"blocked_by":null,"reason":null}}
-```
+Source: [`project.doctor`](../../../../api/crates/layerfs-api/src/families/project/doctor.rs).
 
 ## Family errors
 

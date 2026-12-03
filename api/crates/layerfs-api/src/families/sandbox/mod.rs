@@ -1,6 +1,6 @@
-//! The `sandbox` family: 7 calls, one file each (call surface 2.0;
-//! `sandbox.close` is `sandbox remove`, `logs.sandbox` is `sandbox log`, and
-//! `sandbox doctor` is the doctor family's). `get` also holds the small
+//! The `sandbox` family: 8 calls, one file each (call surface 2.0;
+//! `sandbox.close` is `sandbox remove`, `logs.sandbox` is `sandbox log`).
+//! `tree` and `doctor` walk the same nodes (layerfs-project#227 D2). `get` also holds the small
 //! helpers that answer a Sandbox's state and Workspaces under the rows'
 //! names.
 mod create;
@@ -10,6 +10,7 @@ mod get;
 mod list;
 pub(crate) mod log;
 mod remove;
+mod tree;
 
 use crate::dispatch::Calls;
 
@@ -22,6 +23,7 @@ pub(crate) fn calls() -> Calls {
         remove::CALL,
         files::CALL,
         log::CALL,
+        tree::CALL,
         doctor::CALL,
     ]
 }

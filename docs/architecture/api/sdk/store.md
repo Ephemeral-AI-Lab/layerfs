@@ -818,56 +818,32 @@ $ layerfs store upgrade shop
 (The console lines are the contract's shape; a run on this build is
 recorded at integration.)
 
-### store.doctor
-
-Check a Store, then each of its projects.
+### store.tree
 
 ```text
-CLI     layerfs store doctor <store> [--machine M] [--progress]
-Node    await layerfs.store.doctor(store, { machine, on_progress })
+layerfs store tree <store> [--full]
+layerfs.store.tree("store")
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `store` | name | a Store name |
-| `machine` option | name | check a PostgreSQL Store from this computer and this attached machine only |
-| `on_progress` option | function |  |
+List the Store and its recorded children. `--full` descends every level.
+See the [tree answer](../../control/doctor/README.md#tree-and-doctor) and the
+[`store.tree` call](../../../../api/crates/layerfs-api/src/families/store/status/tree.rs).
 
-| Answer | Keys |
-| --- | --- |
-| short | each when set: `ok`, `findings`, `not_checked` |
-| long | `ok, findings, not_checked, status, counts, observed_at, tree` |
-| `findings[]` short | `<thing>`, `check`, `severity`, `message`; when set: `fix`, `from` |
-| `findings[]` long | `<thing>, check, severity, message, fix, from, evidence` |
-| `not_checked[]` short | `<thing>`; when set: `check`, `blocked_by`, `reason` |
-| `not_checked[]` long | `<thing>, check, blocked_by, reason` |
-| call | sends progress; writes one call-log line; MCP `admin` |
+### store.doctor
 
-Checks a Store, then each of its projects shallowly. Its checks, in order:
-`store.record` (its record reads and names it), `store.operation` (an
-operation whose owner is gone with its outcome unknown is an error whose
-`fix` is the call that clears it; for a sqlite Store it also reads the
-compaction record beside the file through its machine), `store.connection`
-(a sqlite Store's file is where its record says, read through its machine; a
-PostgreSQL Store's server answers this computer with the saved login),
-`store.identity` (the Store's id is the recorded one), `store.schema` (its
-schema is this build's) and, for a sqlite Store, `store.backups` (a notice
-per bucket whose backup heads differ, `fix: layerfs backup create <store>
-<bucket>`). No Store data is scanned: `project doctor --full` reads a
-project's data. A PostgreSQL Store reached from this computer is then
-checked from every attached machine, or from `--machine` alone, each as one
-more `store.connection` row with `from`; when this computer cannot connect,
-no machine is checked (each would dial the same URL with the same login). A
-`--machine` that is not attached is refused `InvalidInput` with `store attach
-<store> --machine <machine>` as its fix; a sqlite Store refuses `--machine`. A Store whose machine
-is not ready shows `store.connection` as `not_checked` with `blocked_by`, and
-nothing after it is tried. It changes nothing and exits 0 once its report is
-made. It replaces the shell's `layerfs doctor store`, removed with no alias.
-
-```console
-$ layerfs store doctor shop
-{"ok":true}
+```text
+layerfs store doctor <store> [--machine M] [--full] [--progress]
+layerfs.store.doctor("store")
 ```
+
+Check the Store and its projects. `--machine M` adds a reach check for an attached PostgreSQL Store.
+The default checks one level of children. `--full` checks all descendants.
+
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
+
+Source: [`store.doctor`](../../../../api/crates/layerfs-api/src/families/store/status/doctor.rs).
 
 ## Family errors
 

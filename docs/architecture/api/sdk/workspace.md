@@ -595,6 +595,21 @@ listed is the change. Like `status`, it is answered while a `sandbox
 create` or `remove` holds the Sandbox and starts no machine; a worker of an
 older build answers one status read with no `next_cursor`.
 
+### workspace.doctor
+
+```text
+layerfs workspace doctor <sandbox>:<name>
+layerfs.workspace.doctor("sandbox>:<name")
+```
+
+Check whether the daemon lists the Workspace, whether its root is mounted and whether it retains an uncertain outcome or custody.
+
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
+
+Source: [`workspace.doctor`](../../../../api/crates/layerfs-api/src/families/workspace/doctor.rs).
+
 ## Family errors
 
 | Error | When | Source |

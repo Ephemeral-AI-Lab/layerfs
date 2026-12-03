@@ -124,6 +124,39 @@ leaves `InstallPending`/`Installing` (a readiness wait, not a retry). Hello
 never claims a kernel mount; that is `Attach`
 ([`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs)).
 
+`DaemonStatus.store_session` (layerfs-project#227 D11) says whether the daemon
+can use its Store, from facts it already holds: Hello sends no Store call and
+settles nothing
+([`startup/session.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/session.rs)).
+The startup rows are read under the Application state lock; the service's
+reader and custody rows are read after it is released, because a reader lock
+can wait on a Workspace close that waits on a Store read, and the state lock
+(which every control operation takes) must never wait on Store I/O.
+The first row that holds decides:
+
+| `StoreSession` (wire byte) | When | Read from |
+| --- | --- | --- |
+| `NotOpen` (1) | `InstallPending` or `Installing`; `Retained` after a definite install failure | the phase |
+| `Uncertain` (4) | `Retained` after an install whose outcome is unknown (`RefusalKind::Unknown`) | `InstallFailure::refusal` |
+| `Stale` (5) | `ControlReady`, and a control operation of this daemon met `StaleStore` (a bind, Commit or history refusal, or an SDK refusal coded `StaleStore`). Kept until the daemon ends: its session never moves to the Store's new generation | `SessionFacts::note` in `control_operation` |
+| `Quarantined` (3) | `ControlReady`, and a Store read session holds the cause of an outcome it could not settle, or the read set is poisoned (`Store::read_work`: `quarantined`, `poisoned`) | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
+| `Uncertain` (4) | `ControlReady`, and a bound Workspace is `Uncertain` while its kernel is not `Attaching` or `Retained` (a Commit or close whose Store outcome is unknown keeps custody), or the registry is poisoned | `Service::store_custody_uncertain` ([`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs)) |
+| `Open` (2) | `ControlReady` otherwise | |
+| `Unknown` (0) | never sent by this daemon; what a host reads from an older daemon | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
+
+Not observed: the PostgreSQL writer session's own quarantine. It reopens at
+its next call (`enable_reopen`); a reopen that fails answers that call, and
+a moved generation then shows as `Stale`.
+
+Compatibility: the value is one byte after the Store version, the last
+field of the answer. A host reads an answer that ends before it (an older
+daemon) as `Unknown` and refuses a byte above 5. An older host reads a
+newer daemon's answer as one trailing byte too many and refuses the whole
+Hello (`trailing control bytes`), as every control record refuses trailing
+bytes. A host talks to the daemon its own runtime started, so an older host
+meets a newer daemon only when one still runs after a downgrade, or after
+`machine update --daemon` named a newer executable.
+
 ### Connections
 
 | Behaviour | Detail | Source |

@@ -87,7 +87,7 @@ pub fn usage(call: &Call) -> String {
     }
     // the doctor's own switch, not a call option
     if crate::parse::is_doctor(call) {
-        line.push_str(" [--fail-on never|error]");
+        line.push_str(&format!(" [--fail-on {}]", crate::parse::fail_on_words()));
     }
     line
 }
@@ -173,9 +173,12 @@ fn top() -> String {
         bold("Options on every call"),
         indented(OPTIONS)
     ));
-    text.push_str("Doctors: --fail-on never|error exits 1 when a report has an error finding\n");
+    text.push_str(&format!(
+        "Doctors: --fail-on {} exits 1 when the answer's rollup reaches that status\n",
+        crate::parse::fail_on_words()
+    ));
     text.push_str(
-        "Exit 0 done · 1 a doctor --fail-on error found a problem · 2 wrong command line · \
+        "Exit 0 done · 1 a doctor's rollup reached its --fail-on status · 2 wrong command line · \
          125 refused, with the reason on stderr\n",
     );
     text.push_str(
@@ -252,7 +255,9 @@ pub fn call_help(call: &Call) -> String {
     if crate::parse::is_doctor(call) {
         options.push((
             "--fail-on <when>".to_owned(),
-            "exit 1 when the report has an error finding: never (the default) or error".to_owned(),
+            "exit 1 when the answer's rollup reaches this status: never (the default), \
+             error, warning (or worse) or not_checked (or worse)"
+                .to_owned(),
         ));
     }
     if !options.is_empty() {

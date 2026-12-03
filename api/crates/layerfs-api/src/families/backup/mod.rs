@@ -1,10 +1,12 @@
-//! The `backup` family: 5 calls, one file each.
+//! The `backup` family: 7 calls, one file each. `test_write` is the one
+//! that writes to a bucket to check it; `doctor` writes nothing.
 mod connect;
 mod create;
 mod disconnect;
 mod doctor;
 mod list;
 mod restore;
+mod test_write;
 
 use crate::dispatch::Calls;
 
@@ -17,5 +19,6 @@ pub(crate) fn calls() -> Calls {
         create::CALL,
         restore::CALL,
         doctor::CALL,
+        test_write::CALL,
     ]
 }

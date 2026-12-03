@@ -40,6 +40,31 @@ pub fn postgresql(
         .map_err(|_| refused("Unavailable", "PostgreSQL Store integrity diagnosis did not complete; credentials and driver error text omitted"))
 }
 
+/// Opens and validates a read-only Store with an absolute deadline that
+/// stays in effect for the catalog reads made through its handles.
+pub fn catalog_before(
+    record: &StoreRecord,
+    deadline: std::time::Instant,
+) -> Result<layerfs_persistence::PostgresHandles, SdkRefusal> {
+    let identity = crate::admin::record::identity::identity_in(record)?;
+    let pg = crate::backend::postgresql::connect::selection(record)?;
+    let selection =
+        crate::backend::postgresql::open::selection(pg.url()?, &pg.schema()?, &pg.setting()?);
+    layerfs_persistence::PostgresHandles::open_diagnostic(
+        &selection,
+        &identity.binding,
+        identity.cursor_key,
+        Some(deadline),
+        &mut layerfs_os::network::resolve_all_within,
+    )
+    .map_err(|_| {
+        refused(
+            "Unavailable",
+            "the PostgreSQL read-only catalog did not open",
+        )
+    })
+}
+
 /// The read-only, admitted open of the PostgreSQL Store `selection` names
 /// as Store `identity`: one connection and authority preflight, then the
 /// pinned open the audits read through.

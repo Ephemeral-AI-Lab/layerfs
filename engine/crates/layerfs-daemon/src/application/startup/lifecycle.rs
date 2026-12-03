@@ -2,6 +2,7 @@
 use super::super::connection::retained::{RetainedFailures, RetainedSnapshot};
 use super::super::connection::slots::{SlotClass, SlotCounts, Slots};
 use super::super::ApplicationError;
+use super::session::SessionRead;
 use crate::{
     bootstrap::{open_store_observed, OpenedStore},
     install::outcome::{InstallFailure, InstalledStore},
@@ -12,7 +13,7 @@ use layerfs_overlay::ProfileConfig;
 use layerfs_persistence::{
     PersistenceConfig, PostgresSelection, SqlitePersistenceProfile, SynchronousCommit,
 };
-use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest};
+use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest, StoreSession};
 use layerfs_protocol::{duplex as transport, provision::daemon_setup::DaemonSetup};
 use layerfs_storage::ReservationBlocks;
 use std::{
@@ -53,6 +54,8 @@ pub struct Application {
     /// an in-flight request (#547 slices 4-5). A generation key lets a stale
     /// worker's late `clear_fence` skip a newer worker's fence.
     pub(crate) fences: Mutex<Vec<Option<(u64, transport::CloseHandle)>>>,
+    /// What served control outcomes said about the Store session (D11).
+    pub(crate) session: super::session::SessionFacts,
 }
 
 impl Drop for Application {
@@ -63,6 +66,12 @@ impl Drop for Application {
             }
         }
     }
+}
+/// A status with its Store session completed; called with the Application
+/// state lock released (`session.rs`).
+fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
+    status.store_session = session.finish();
+    status
 }
 impl Application {
     pub(super) fn start(setup: DaemonSetup) -> Result<Arc<Self>, ApplicationError> {
@@ -229,14 +238,20 @@ impl Application {
             }),
             changed: Condvar::new(),
             fences: Mutex::new((0..count).map(|_| None).collect()),
+            session: super::session::SessionFacts::default(),
         }))
     }
-    /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready.
+    /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
+    /// the Store session is what the daemon already knows (`session.rs`).
     pub fn status(&self) -> Result<DaemonStatus, ApplicationError> {
         let state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
-        Ok(self.observation(&state))
+        let (status, session) = self.observation(&state);
+        drop(state);
+        Ok(finished(status, session))
     }
-    pub(super) fn observation(&self, state: &State) -> DaemonStatus {
+    /// The startup facts under the state lock, and the Store session as far
+    /// as the lock knows it; [`finished`] completes it after the lock.
+    pub(super) fn observation(&self, state: &State) -> (DaemonStatus, SessionRead) {
         let startup = &state.startup;
         let store_sqlite = startup
             .installed
@@ -250,12 +265,14 @@ impl Application {
                     .and_then(|f| f.opened.as_ref())
                     .map(|v| v.sqlite_version.clone())
             });
-        DaemonStatus {
+        let status = DaemonStatus {
             instance: self.instance,
             phase: startup.phase,
             overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
             store_sqlite,
-        }
+            store_session: StoreSession::Unknown,
+        };
+        (status, self.store_session(state))
     }
     pub(crate) fn hello(
         &self,
@@ -293,7 +310,9 @@ impl Application {
         {
             state = self.changed.wait(state).map_err(|_| Failure::Poisoned)?;
         }
-        Ok(self.observation(&state))
+        let (status, session) = self.observation(&state);
+        drop(state);
+        Ok(finished(status, session))
     }
     /// The bounded retained-failure store, pruned at this observation.
     pub fn retained_connection_failures(&self) -> Result<RetainedSnapshot, ApplicationError> {

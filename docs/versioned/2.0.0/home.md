@@ -138,10 +138,9 @@ worker's root:
   Files are 0600 and folders 0700. The run root `machine/<host>/run/` is
   0755. On Linux, where a Sandbox's commands run as another user, the
   folders above the run root (`machine/linux-host/`, `machine/` and the home)
-  also let others pass through, never list: 0701. `layerfs home doctor` accepts
-  0700 and 0701 for the home's folders, reports any group bit or any read
-  or write bit for others, and wants exactly 0700 for a Store's own folder
-  and 0600 for a record. Bytes are stored as `{"hex": "…"}`.
+  also let others pass through, never list: 0701. The home's folders are
+  0700 or 0701, with no group bit and no read or write bit for others; a
+  Store's own folder is exactly 0700 and a record 0600. Bytes are stored as `{"hex": "…"}`.
   Every machine, Store, project, bucket, Sandbox and Workspace record
   carries `"v": 1` as its first field; call results never show it.
 - **`layerfs.json`** holds `{"layout": 4, "id": "<32 hex digits>"}`. The id
@@ -154,8 +153,9 @@ worker's root:
   more than that two ids share their first 8 digits. `home.doctor`'s
   `home.layout` check compares the id with every machine's `vm_name` and
   every Sandbox's recorded daemon name, once the records scan is stable; a
-  record or an id that came from another home fails it as an error with no
-  fix (never `mv`: the record or marker, not the home, is what disagrees).
+  record or an id that came from another home fails it as an error with
+  no fix and a `no_fix_reason` (never `mv`: the record or marker, not the
+  home, is what disagrees).
   A folder that is not a home of this layout is not converted or written
   ([below](#an-older-home)).
 - **`layerfs.lock`** guards record writes and Sandbox-name uniqueness.
@@ -244,9 +244,9 @@ worker's root:
   `machine/linux-host/run/` in a home on Linux and
   `machine/linux-guest/run/` on a machine's data disk. A
   `machine/native/` that an earlier development build left is not read.
-  In a home, `layerfs home doctor` names it with the command that removes
-  it, or that first unmounts what is still mounted under it; doctor does
-  not check a machine's data disk.
+  It can be removed by hand once nothing is mounted under it; the doctor
+  gives a fix for it only once a test proves one, and does not check a
+  machine's data disk.
 - **Command records** (`sandbox/<name>/workspace/<id>/exec/<x>.json`)
   are written new when a command starts and removed when it ends, on the
   side that keeps the Workspace's record: here on the host machine and for a
@@ -317,7 +317,7 @@ worker's root:
   and no doctor lists or reports them.
 - **Leftovers.** What an interrupted call left in these folders (a run
   folder with no record, a staged snapshot, a folder copy, an image
-  temporary) is in no [doctor](calls.md#the-doctors)'s report: LayerFS
+  temporary) is in no [doctor](calls.md#the-doctors)'s answer: LayerFS
   removes it itself at fixed points in later calls, only where it can prove
   nothing owns it ([`home`](calls.md#home-6)).
 
@@ -423,7 +423,9 @@ $ layerfs home init --adopt
 ```
 
 `home get` answers it `broken` `missing` with the same fix and message, and
-the home doctor's `home.layout` fails with it, without a records check.
+the home doctor's `home.layout` fails without a records check, giving the
+adopt as its `fix` only once a test proves it (else `no_fix_reason` names
+it).
 
 `--adopt` takes the home lock, detects the folder again under it, writes
 `layerfs.json` (layout 3 and an id) and audits the home read only. It never
@@ -453,8 +455,9 @@ incompatible aggressively, no lfs, and fallback to old 2.0 or 1.x", and
 home and is not a home that lost its marker is never written: one whose
 `layerfs.json` names another layout, or one holding anything else with no
 `layerfs.json` (a stray file, a data name that is a file). Every call on it
-is refused `Unsupported`, `home get` answers it `broken` `outdated`, and
-the home doctor's `home.layout` check fails, each with the fix
+is refused `Unsupported` and `home get` answers it `broken` `outdated`,
+each with the fix (the home doctor's `home.layout` check fails too, and
+names it in `no_fix_reason` until a test proves it)
 
 ```console
 $ mv <home> <home>.old && layerfs home init
@@ -475,7 +478,7 @@ none of `trace/`, `backup/` or `layerfs.json`. Every call on it is refused
 `Unsupported`, "a machine's worker root, not a LayerFS home", with the fix
 `unset LAYERFS_HOME` (never `mv` or `layerfs home init`); `home get`
 answers it `broken` `unsupported`, and the home doctor's `home.layout`
-fails without a records check. The refusal comes before the home lock, so
+fails without reading the records. The refusal comes before the home lock, so
 nothing — not `layerfs.json`, not `layerfs.lock`, not the call log — is
 written there. A real home that lost its `layerfs.json` keeps `trace/` or
 `backup/`, which a worker's root never does, so it is `DataWithoutMarker`,

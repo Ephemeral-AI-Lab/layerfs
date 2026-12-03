@@ -1,19 +1,21 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+//! The host machine's doctor (layerfs-project#227 §3.2) beside its worker:
+//! it starts no worker and leaves the control socket and lifetime lock as
+//! they are, whether the worker is absent, ready, stale or owned; and a
+//! Store's doctor names only an exact live worker lease as the worker's
+//! (`store.mount_holders`). The host machine has no worker node (§1.1): the
+//! worker's own state is `machine get --with live`'s. Reaches the walk (S1
+//! piece C): built `--no-run` until integration.
 
 use crate::fixture;
 
 use fixture::Fixture;
-use layerfs_api::{
-    home::paths,
-    json,
-    worker::{write_host_frame, MAX_HELLO},
-};
+use layerfs_api::{home::paths, json};
 use layerfs_protocol::sdk::SdkValue;
 use std::fs;
-use std::io::{ErrorKind, Read};
-use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CLI: &str = env!("CARGO_BIN_EXE_layerfs");
 
@@ -42,6 +44,25 @@ fn machine(home: &Fixture) -> SdkValue {
     )
 }
 
+/// The host machine's doctor: its long form, rooted at the machine, with no
+/// worker under it.
+fn doctor(home: &Fixture) -> SdkValue {
+    let host = layerfs_api::names::HOST_MACHINE;
+    let report = cli(home, &["machine", "doctor", host]);
+    assert_eq!(report.get_text("machine"), Some(host), "{report:?}");
+    assert_eq!(
+        report.get_text("id"),
+        Some(format!("machine:{host}").as_str()),
+        "{report:?}"
+    );
+    assert!(report.get("status").is_some(), "{report:?}");
+    assert!(
+        !matches!(report.get("workers"), Some(SdkValue::List(workers)) if !workers.is_empty()),
+        "{report:?}"
+    );
+    report
+}
+
 fn list<'a>(value: &'a SdkValue, key: &str) -> &'a [SdkValue] {
     match value.get(key) {
         Some(SdkValue::List(rows)) => rows,
@@ -49,22 +70,23 @@ fn list<'a>(value: &'a SdkValue, key: &str) -> &'a [SdkValue] {
     }
 }
 
+fn health(home: &Fixture) -> String {
+    let live = machine(home);
+    let worker = live.get("live").unwrap().get("worker").unwrap();
+    worker.get_text("health").unwrap().to_owned()
+}
+
 #[test]
-fn live_and_doctor_observe_absent_ready_and_stale_without_starting() {
+fn the_doctor_observes_absent_ready_stale_and_owned_without_starting() {
     let home = Fixture::new();
     let before = machine(&home);
     let live = before.get("live").unwrap();
     assert_eq!(live.get_text("machine_state"), Some("enabled"));
-    assert_eq!(
-        live.get("worker").unwrap().get_text("health"),
-        Some("absent")
-    );
-    cli(
-        &home,
-        &["machine", "doctor", layerfs_api::names::HOST_MACHINE],
-    );
+    assert_eq!(health(&home), "absent");
+    doctor(&home);
     assert!(!home.paths.control.exists());
     assert!(!paths::host_worker_lock(&home.paths.home).exists());
+    assert_eq!(health(&home), "absent", "the doctor started a worker");
 
     let mut worker = home.start();
     let ping = home.ping();
@@ -79,144 +101,32 @@ fn live_and_doctor_observe_absent_ready_and_stale_without_starting() {
     assert_eq!(fact.get_int("queued"), Some(0));
     assert_eq!(fact.get_int("stores"), Some(0));
     assert_eq!(fact.get("last_close"), Some(&SdkValue::Null));
-    let report = cli(
-        &home,
-        &["machine", "doctor", layerfs_api::names::HOST_MACHINE],
-    );
-    let checks = list(report.get("tree").unwrap(), "checks");
-    let checked = checks
-        .iter()
-        .find(|row| row.get_text("check") == Some("machine.worker.ping"))
-        .unwrap();
-    assert_eq!(checked.get_text("outcome"), Some("pass"));
-    assert_eq!(
-        checked.get("evidence").unwrap().get_int("pid"),
-        Some(worker.pid())
-    );
+    doctor(&home);
 
     worker.kill();
     assert!(
         home.paths.control.exists(),
         "the killed worker left its socket"
     );
-    let stale = machine(&home);
-    assert_eq!(
-        stale
-            .get("live")
-            .unwrap()
-            .get("worker")
-            .unwrap()
-            .get_text("health"),
-        Some("stale"),
-    );
-    assert!(home.paths.control.exists(), "the probe changed the socket");
+    assert_eq!(health(&home), "stale");
+    doctor(&home);
+    assert!(home.paths.control.exists(), "the doctor changed the socket");
 
     // A worker killed between bind and chmod leaves a socket without its
-    // private mode; the next start replaces it, so doctor reports it stale.
+    // private mode; the next start replaces it, so it is stale.
     fs::set_permissions(&home.paths.control, fs::Permissions::from_mode(0o755)).unwrap();
-    let unready = machine(&home);
-    assert_eq!(
-        unready
-            .get("live")
-            .unwrap()
-            .get("worker")
-            .unwrap()
-            .get_text("health"),
-        Some("stale"),
-    );
-    let report = cli(
-        &home,
-        &["machine", "doctor", layerfs_api::names::HOST_MACHINE],
-    );
-    let checks = list(report.get("tree").unwrap(), "checks");
-    let endpoint = checks
-        .iter()
-        .find(|row| row.get_text("check") == Some("machine.worker.endpoint"))
-        .unwrap();
-    assert_eq!(endpoint.get_text("outcome"), Some("notice"), "{endpoint:?}");
-    assert!(home.paths.control.exists(), "the probe changed the socket");
+    assert_eq!(health(&home), "stale");
+    doctor(&home);
+    assert!(home.paths.control.exists(), "the doctor changed the socket");
 
     // The same socket while a worker holds the lifetime lock (here this
     // test, as a worker between bind and chmod would): nothing replaces it,
-    // so it is `owned`, not `stale`, and doctor names the lock holder.
+    // so it is `owned`, not `stale`, and the doctor waits on no lock.
     let guard = home.paths.try_hold().unwrap().unwrap();
-    let owned = machine(&home);
-    assert_eq!(
-        owned
-            .get("live")
-            .unwrap()
-            .get("worker")
-            .unwrap()
-            .get_text("health"),
-        Some("owned"),
-    );
-    let report = cli(
-        &home,
-        &["machine", "doctor", layerfs_api::names::HOST_MACHINE],
-    );
-    let warning = list(&report, "findings")
-        .iter()
-        .find(|finding| finding.get_text("check") == Some("machine.worker.endpoint"))
-        .unwrap();
-    assert_eq!(warning.get_text("severity"), Some("warning"), "{warning:?}");
-    let message = warning.get_text("message").unwrap();
-    assert!(message.contains("holds its lifetime lock"), "{message}");
-    assert!(!message.contains("the next start replaces it"), "{message}");
+    assert_eq!(health(&home), "owned");
+    doctor(&home);
     drop(guard);
-    assert!(home.paths.control.exists(), "the probe changed the socket");
-}
-
-#[test]
-fn incompatible_hello_is_a_notice_and_receives_no_ping() {
-    let home = Fixture::new();
-    let listener = UnixListener::bind(&home.paths.control).unwrap();
-    fs::set_permissions(&home.paths.control, fs::Permissions::from_mode(0o600)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let home_id = home.paths.home_id.clone();
-    let server = std::thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("the doctor did not connect: {error}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        let hello = SdkValue::map([
-            ("ready", SdkValue::Bool(true)),
-            ("kind", SdkValue::text("host")),
-            ("home_id", SdkValue::text(home_id)),
-            ("generation", SdkValue::text("00".repeat(16))),
-            ("build", SdkValue::text("other build")),
-            ("protocol", SdkValue::Int(1)),
-        ]);
-        write_host_frame(&stream, &hello, MAX_HELLO, end).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        assert_eq!(
-            stream.read(&mut [0; 1]).unwrap(),
-            0,
-            "diagnostic sent a request"
-        );
-    });
-    let report = cli(
-        &home,
-        &["machine", "doctor", layerfs_api::names::HOST_MACHINE],
-    );
-    server.join().unwrap();
-    let notice = list(&report, "findings")
-        .iter()
-        .find(|finding| finding.get_text("check") == Some("machine.worker.compatibility"))
-        .unwrap();
-    assert_eq!(notice.get_text("severity"), Some("notice"));
-    let evidence = notice.get("evidence").unwrap();
-    assert_eq!(evidence.get_text("build"), Some("other build"));
-    assert!(evidence.get_text("expected_build").is_some());
-    assert!(!paths::host_worker_lock(&home.paths.home).exists());
+    assert!(home.paths.control.exists(), "the doctor changed the socket");
 }
 
 #[test]
@@ -231,13 +141,13 @@ fn store_doctor_names_only_an_exact_live_worker_lease() {
     let other_pid = std::process::id();
     fs::write(dir.join(other_pid.to_string()), "1\n").unwrap();
     fs::write(&worker_file, "1\n").unwrap();
+    // the Store's own node names its mount holders (`store.mount_holders`)
     let find_holders = || {
         let report = cli(&home, &["store", "doctor", "sample"]);
-        let evidence = list(&report, "findings")
-            .iter()
-            .filter_map(|row| row.get("evidence"))
-            .find(|evidence| evidence.get("holders").is_some())
-            .unwrap();
+        assert_eq!(report.get_text("id"), Some("store:sample"), "{report:?}");
+        let evidence = report
+            .get("evidence")
+            .unwrap_or_else(|| panic!("{report:?}"));
         list(evidence, "holders").to_vec()
     };
     let partial = find_holders();

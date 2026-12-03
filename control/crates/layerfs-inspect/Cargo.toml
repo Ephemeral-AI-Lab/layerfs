@@ -15,8 +15,6 @@ layerfs-sandbox = { path = "../layerfs-sandbox" }
 layerfs-project = { path = "../../../engine/crates/layerfs-project" }
 layerfs-store-service = { path = "../../../engine/crates/layerfs-store-service" }
 # Store backup to a bucket (#535).
-# The Store format `store doctor` reports (#804).
-layerfs-persistence = { path = "../../../engine/crates/layerfs-persistence" }
 # The errno names of the worker's accept loop (constants only).
 libc = "=0.2.189"
 # Safe polling of the host worker’s Unix sockets.
@@ -33,6 +31,7 @@ tls = ["layerfs-store/tls"]
 machine = ["layerfs-machine/machine", "layerfs-sandbox/machine", "layerfs-store/machine", "dep:nix"]
 
 [dev-dependencies]
+layerfs-persistence = { path = "../../../engine/crates/layerfs-persistence" }
 layerfs-content = { path = "../../../core/crates/layerfs-content" }
 layerfs-history = { path = "../../../core/crates/layerfs-history" }
 layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
@@ -42,14 +41,6 @@ layerfs-daemon = { path = "../../../engine/crates/layerfs-daemon" }
 layerfs-fuse = { path = "../../../engine/crates/layerfs-fuse" }
 # The daemon fixtures bind private Workspaces.
 layerfs-overlay = { path = "../../../engine/crates/layerfs-overlay" }
-[[test]]
-name = "doctor_fixes_host_machine"
-path = "tests/standalone/doctor_fixes_host_machine.rs"
-
-[[test]]
-name = "doctor_machine_target"
-path = "tests/standalone/doctor_machine_target.rs"
-
 [[test]]
 name = "home_get"
 path = "tests/standalone/home_get.rs"
@@ -65,3 +56,23 @@ path = "tests/standalone/machine_stats.rs"
 [[test]]
 name = "inspect_admission"
 path = "tests/standalone/inspect_admission.rs"
+
+[[test]]
+name = "doctor_remedy_proofs"
+path = "tests/standalone/doctor_remedy_proofs.rs"
+
+[[test]]
+name = "doctor_747"
+path = "tests/standalone/doctor_747.rs"
+
+[[test]]
+name = "doctor_748"
+path = "tests/standalone/doctor_748.rs"
+
+[[test]]
+name = "doctor_749"
+path = "tests/standalone/doctor_749.rs"
+
+[[test]]
+name = "doctor_store_session"
+path = "tests/standalone/doctor_store_session.rs"

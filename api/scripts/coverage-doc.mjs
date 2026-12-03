@@ -100,7 +100,7 @@ function expectedCli(spec) {
   const options = spec.options.filter((o) => o.kind !== FUNCTION || o.name === "on_progress").map(flagOf);
   return {
     positionals: spec.args.filter((a) => !piped(a)).map((a) => ({ name: a.name, optional: a.optional })),
-    options,
+    options: spec.call === "doctor" ? [...options, "fail_on"] : options,
     from: spec.args.some(piped),
   };
 }

@@ -416,7 +416,7 @@ fn tables(tx: &Transaction<'_>) -> Result<bool, BackendError> {
 
 /// Whether `actual`, the schema's table names in order, is a Store's with
 /// the acquisition tables; refused when it is neither set.
-fn table_set(actual: &[String]) -> Result<bool, BackendError> {
+pub(crate) fn table_set(actual: &[String]) -> Result<bool, BackendError> {
     if actual == TABLES {
         return Ok(false);
     }

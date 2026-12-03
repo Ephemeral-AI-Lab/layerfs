@@ -5,6 +5,18 @@
 > **Update (#726).** PostgreSQL is built into every artifact now; only TLS
 > remains a build feature. The PostgreSQL/TLS gap in the table below and the
 > "default artifacts refuse it" note are the pre-#726 record they measured.
+>
+> **Update (S1, Ephemeral-AI-Lab/layerfs#896).** The doctors are table calls
+> of their families over one node tree, with `tree` calls beside them
+> (`machine.tree`, `sandbox.tree`, `store.tree`, `home.get --with tree`),
+> a new `workspace.doctor` and `backup.test_write`. A doctor answers one
+> verdict per node (`status`, `check`, `message`, a proven `fix` or
+> `no_fix_reason`), `--full` walks every level below, and the CLI's
+> `--fail-on` takes `never`, `error`, `warning` or `not_checked`; exit codes
+> stay 0, 2 and 125. `project doctor --full` and `backup doctor --full` are
+> removed with no alias. See [Doctor](../architecture/control/doctor/README.md)
+> and [the doctors](../versioned/2.0.0/calls.md#the-doctors). The doctor row
+> and the exit-code gap below are the record they measured, not rerun.
 
 What the 2.0.0 interface offers (the call table and its three front ends: Node,
 Python, the `layerfs` command), what changed from the earlier surfaces, what is

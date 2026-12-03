@@ -2,65 +2,48 @@
 //! machine's data volumes say whose they are, by their `layerfs.home` and
 //! `layerfs.machine` labels and their names. Read only: one bounded
 //! `docker volume ls`; nothing is removed or relabelled.
-use super::super::doctor::budget::{Budget, Checks};
-use layerfs_home::reply::outcome::shell_word;
-use layerfs_machine::platform::{Code, Platform, Spec};
+use layerfs_machine::platform::Platform;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// `machine.capacity`'s second half: the machine's data volumes say
-/// whose they are. A `docker` volume labelled with this home must name a
-/// machine record whose `vm_name` it is; a foreign home label, an orphan
-/// machine or a name its record does not match is an error, and an
-/// unlabelled volume no record explains is a warning. Only the `docker`
-/// machine has provider volumes this build lists; every other kind
-/// leaves this half to the disk room. The listing is bounded and
-/// read-only.
-pub(super) fn check(home: &Path, spec: &Spec, budget: &Budget, checks: &mut Checks) {
-    const ID: &str = "machine.capacity";
-    if spec.kind != Platform::Docker {
-        return;
-    }
-    let stop = Instant::now() + budget.limit(Duration::from_secs(10));
-    let volumes = match layerfs_machine::platform::volumes_within(spec, stop) {
-        Ok(volumes) => volumes,
-        Err(error) => {
-            let what = format!("its data volumes could not be listed: {}", error.message);
-            if budget.expired() {
-                checks.timeout(ID, what);
-            } else if matches!(error.code, Code::Unknown | Code::Unavailable) {
-                checks.lost(ID, what);
-            } else {
-                checks.unknown(ID, what);
+/// `machine get --with live`'s `volumes` section (layerfs-project#227 §5;
+/// it left the doctor): what a `docker` machine's data volumes' labels and
+/// names say, `{ errors, warnings, volumes }`, the problems as the doctor
+/// told them and the names of the volumes they concern (to inspect before
+/// any removal; nothing is removed or relabelled). One bounded
+/// `docker volume ls`, within 10 s. Null for any other kind of machine
+/// (only `docker` has provider volumes this build lists) and when the
+/// volumes could not be listed.
+pub fn section(home: &Path, name: &str) -> layerfs_protocol::sdk::SdkValue {
+    use layerfs_machine::record::machine::MachineRecord;
+    use layerfs_protocol::sdk::SdkValue;
+    let record = match MachineRecord::read(home, name) {
+        Ok(Some(record)) => record,
+        Ok(None) if layerfs_home::names::BUILT_IN.contains(&name) => {
+            match layerfs_home::disk::opened(home) {
+                Ok(file) => MachineRecord::built_in(name, &file.id),
+                Err(_) => return SdkValue::Null,
             }
-            return;
         }
+        _ => return SdkValue::Null,
     };
-    let (errors, warnings, inspect) = volume_problems(home, spec, &volumes);
-    let fix = || {
-        inspect
-            .iter()
-            .map(|name| format!("docker volume inspect {}", shell_word(name)))
-            .collect::<Vec<_>>()
-            .join(" && ")
+    let Ok(spec) = layerfs_machine::machine_provider_spec(home, &record) else {
+        return SdkValue::Null;
     };
-    if !errors.is_empty() {
-        let mut said = errors.join("; ");
-        if !warnings.is_empty() {
-            said.push_str("; also ");
-            said.push_str(&warnings.join("; "));
-        }
-        checks.fail(ID, said);
-        checks.fix(ID, fix());
-    } else if !warnings.is_empty() {
-        checks.warning(ID, warnings.join("; "));
-        checks.fix(ID, fix());
-    } else {
-        checks.pass(
-            ID,
-            "its data volumes are labelled for this home, or its records explain them",
-        );
+    if spec.kind != Platform::Docker {
+        return SdkValue::Null;
     }
+    let stop = Instant::now() + Duration::from_secs(10);
+    let Ok(volumes) = layerfs_machine::platform::volumes_within(&spec, stop) else {
+        return SdkValue::Null;
+    };
+    let (errors, warnings, named) = volume_problems(home, &spec, &volumes);
+    let list = |items: Vec<String>| SdkValue::List(items.into_iter().map(SdkValue::Text).collect());
+    SdkValue::map([
+        ("errors", list(errors)),
+        ("warnings", list(warnings)),
+        ("volumes", list(named)),
+    ])
 }
 
 /// Which of `volumes` may be this home's, and what its labels say: the

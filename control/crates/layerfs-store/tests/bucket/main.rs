@@ -8,3 +8,4 @@ mod outcomes;
 mod peer;
 mod progress_listing;
 mod span_words;
+mod write_test;

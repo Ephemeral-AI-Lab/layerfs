@@ -11,7 +11,7 @@ Read-only audits of a [Store](README.md): one pinned snapshot, streamed observat
 ## Observations
 
 ```text
- caller (control doctor)
+ caller (engine audit)
    Options { quick, deadline, cancelled }
    observer: FnMut(Observation)          <- streamed, caller keeps findings
         |
@@ -31,11 +31,10 @@ Read-only audits of a [Store](README.md): one pinned snapshot, streamed observat
 | `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict | same |
 | `Resolver` | Bounded host resolution supplied by the control layer for PostgreSQL | same |
 
-Control resolves the saved Store and its placement. A SQLite audit runs only
-in the kernel that holds the file; elsewhere control sends the worker
-operation `store.diagnose`
-([`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs);
-[Control: Doctor](../../control/doctor/README.md)).
+A SQLite audit runs in the kernel that holds the file. The control
+[doctor](../../control/doctor/README.md) uses the worker's `store.diagnose`
+schema cut for a SQLite Store on another machine. That cut reads identity,
+schema and bounded admission views. Data scans use the engine audit.
 
 ## SQLite audit
 
@@ -114,7 +113,7 @@ passwords, credential-bearing URLs and raw driver parameters.
 ## One project's data
 
 `SqliteHandles::diagnose_project` and `PostgresHandles::diagnose_project`
-(`project doctor --full`) check one project in one read view (a SQLite
+check one project in one read view (a SQLite
 read transaction; a PostgreSQL REPEATABLE READ READ ONLY view after the
 same admission), writing nothing to the Store
 ([`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs)).

@@ -5,7 +5,9 @@
 //! What it answers is the call surface's (2.0): the home's `state` with
 //! its `reason` and `fix`, the build's `version`, the home's `generation`,
 //! and, only when asked, the platforms this computer supports (a probe)
-//! and the tree of everything in the home ([`crate::home_tree`]).
+//! and the tree of everything in the home ([`crate::tree::build`], every
+//! level: the home's records plus, for each Sandbox on a worker machine,
+//! one inspect `workspaces` read of that worker's Workspace records).
 use layerfs_home::disk::layout::{detect, Layout};
 use layerfs_home::disk::{read_record, with_field};
 use layerfs_home::names::HOST_MACHINE;
@@ -48,7 +50,8 @@ pub(super) enum Found {
 pub struct With {
     /// `platforms`: what this computer supports, probed.
     pub platforms: bool,
-    /// `tree`: everything in the home, from its records.
+    /// `tree`: everything in the home, from its records (and a worker
+    /// machine's Workspace records, from its worker).
     pub tree: bool,
 }
 
@@ -165,7 +168,7 @@ pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
     }
     if with.tree {
         let tree = match ready {
-            true => crate::home::tree::tree(home)?,
+            true => crate::tree::build::tree(home, &crate::node::kind::Id::home(), true)?,
             false => SdkValue::Null,
         };
         value = with_field(value, "tree", tree);
@@ -361,7 +364,7 @@ pub fn native_start(home: &Path, build: Build<'_>, refusal: SdkRefusal) -> SdkRe
     let fix = match own_daemon(build) {
         Some(path) => format!(
             "layerfs machine update {HOST_MACHINE} --daemon {}",
-            crate::shell(&path)
+            layerfs_home::reply::outcome::shell_word(&path.display().to_string())
         ),
         None => "layerfs home doctor".to_owned(),
     };

@@ -3,6 +3,7 @@ mod capacity_model;
 mod control_records;
 mod daemon_setup_records;
 mod duplex;
+mod hello_status;
 mod install_records;
 mod merge_values;
 mod observed_records;

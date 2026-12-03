@@ -32,6 +32,12 @@ pub struct Form {
     /// whole map says so: `file.read`'s `size` only beside `binary`. The
     /// long form is not changed.
     pub when: &'static [(&'static str, ShortWhen)],
+    /// Whether the run function makes both forms itself and the shaper
+    /// passes its answer through ([`Form::made`]): the doctors, whose nodes
+    /// nest by kind (`layerfs_inspect::doctor::answer`), and the trees
+    /// (`layerfs_inspect::tree::build`). Its keys are the ones the answer
+    /// itself adds to a node: a node also holds its record's fields.
+    pub made: bool,
 }
 
 /// Whether the short form shows a key, from the whole map the run function
@@ -72,7 +78,14 @@ impl Form {
             usual: &[],
             things: &[],
             when: &[],
+            made: false,
         }
+    }
+
+    /// This form, its answer made by the run function in the form asked:
+    /// the shaper passes it through unchanged.
+    pub const fn made(self) -> Form {
+        Form { made: true, ..self }
     }
 
     /// This form, each of these `sometimes` keys shown in the short form

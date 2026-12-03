@@ -7,7 +7,7 @@
 //! itself (spec v20).
 mod clear_log;
 mod doctor;
-mod get;
+pub(crate) mod get;
 mod init;
 mod log;
 mod r#move;

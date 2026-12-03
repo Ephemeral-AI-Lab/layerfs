@@ -509,45 +509,32 @@ $ layerfs sandbox log tests --limit 2
 {"items":[{"text":"LAYERFS_DAEMON_LISTEN 127.0.0.1:62804"}]}
 ```
 
-### sandbox.doctor
-
-Check one Sandbox: its record, runtime and daemon, then each of its Workspaces.
+### sandbox.tree
 
 ```text
-CLI     layerfs sandbox doctor <sandbox> [--progress]
-Node    await layerfs.sandbox.doctor(sandbox, { on_progress })
+layerfs sandbox tree <sandbox> [--full]
+layerfs.sandbox.tree("sandbox")
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `sandbox` | name | a Sandbox name |
-| `on_progress` option | function |  |
+List the Sandbox and its recorded children. `--full` descends every level.
+See the [tree answer](../../control/doctor/README.md#tree-and-doctor) and the
+[`sandbox.tree` call](../../../../api/crates/layerfs-api/src/families/sandbox/tree.rs).
 
-| Answer | Keys |
-| --- | --- |
-| short | each when set: `ok`, `findings`, `not_checked` |
-| long | `ok, findings, not_checked, status, counts, observed_at, tree` |
-| `findings[]` short | `<thing>`, `check`, `severity`, `message`; when set: `fix`, `from` |
-| `findings[]` long | `<thing>, check, severity, message, fix, from, evidence` |
-| `not_checked[]` short | `<thing>`; when set: `check`, `blocked_by`, `reason` |
-| `not_checked[]` long | `<thing>, check, blocked_by, reason` |
-| call | sends progress; writes one call-log line; MCP `admin` |
+### sandbox.doctor
 
-Checks one Sandbox: its record, its runtime and its daemon, then each of its
-Workspaces. A Workspace has no doctor of its own: the Sandbox's daemon list
-is read once and each Workspace it lists or the home records is one node,
-`<sandbox>:<name>`, with `workspace.mounted` and `workspace.activity`; a
-failed or uncertain one is an error fixed by `layerfs workspace unmount
-<workspace> --discard --force`. Under a machine that is not ready nothing is
-tried: the Sandbox is `not_checked` with `blocked_by`. A daemon that is not
-ready leaves its Workspaces `not_checked`, blocked by the Sandbox. It
-changes nothing and exits 0 once its report is made. It replaces the shell's
-`layerfs doctor sandbox`, removed with no alias.
-
-```console
-$ layerfs sandbox doctor tests
-{"ok":true}
+```text
+layerfs sandbox doctor <sandbox> [--full] [--progress]
+layerfs.sandbox.doctor("sandbox")
 ```
+
+Check the Sandbox and its daemons. A full walk includes their Workspaces.
+The default checks one level of children. `--full` checks all descendants.
+
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
+
+Source: [`sandbox.doctor`](../../../../api/crates/layerfs-api/src/families/sandbox/doctor.rs).
 
 ## Family errors
 

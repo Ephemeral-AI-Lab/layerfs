@@ -1,9 +1,14 @@
-//! The doctors on the command line (call surface 2.0): `layerfs home
-//! doctor` prints the one report (JSON, or `--text`), exits 0 whatever it
-//! finds and changes nothing; `layerfs home leftovers` and `layerfs home
-//! prune` are gone (spec v20: LayerFS removes leftovers itself).
+//! The doctors on the command line (layerfs-project#227 §3.2): `layerfs
+//! home doctor` prints its node tree (JSON, or `--text`: one line per node
+//! that is not `ok`, then the counts), exits 0 whatever it finds and changes
+//! nothing; `--fail-on` exits 1 when the answer's rollup reaches the status
+//! it names; `layerfs home leftovers` and `layerfs home prune` are gone
+//! (spec v20: LayerFS removes leftovers itself). The calls reach the walk
+//! (S1 piece C): built `--no-run` until integration, except the pure
+//! `--fail-on` test.
 use layerfs_api::home::{self, paths, private_dir};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_api::{FailOn, Status};
+use layerfs_cli::output::doctor_status;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,60 +29,69 @@ fn layerfs(home: &Path, words: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+/// A home whose Store record `bad` does not parse: the home's
+/// `home.record` error.
+fn bad_record(home: &Path) {
+    home::open(home).unwrap();
+    let bad = paths::store_record(home, "bad");
+    private_dir(bad.parent().unwrap()).unwrap();
+    std::fs::write(&bad, "{not json").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 #[test]
 fn home_doctor_reports_an_absent_home_and_makes_none() {
     let home = home_path("clean");
     let out = layerfs(&home, &["home", "doctor", "--detail"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let report = layerfs_home::json::parse(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
-    let tree = report.get("tree").unwrap();
-    assert_eq!(tree.get_text("coverage"), Some("shallow"));
+    assert_eq!(report.get_text("id"), Some("home"), "{report:?}");
+    for key in ["status", "observed_at", "took_ms"] {
+        assert!(report.get(key).is_some(), "{key}: {report:?}");
+    }
     assert!(!home.exists(), "the doctor made the home");
     let text = layerfs(&home, &["home", "doctor", "--text"]);
     assert_eq!(text.status.code(), Some(0));
     let text = String::from_utf8(text.stdout).unwrap();
-    // the count line, or `ok` alone when nothing was found
-    assert!(
-        text.starts_with("ok") || text.contains(" error(s), "),
-        "{text}"
-    );
+    // the count line last
+    let last = text.lines().last().unwrap_or("");
+    assert!(last.contains("counts: "), "{text}");
     assert!(!home.exists(), "the doctor made the home");
 }
 
 #[test]
-fn home_doctor_text_names_each_finding_and_its_fix() {
+fn home_doctor_text_names_each_node_that_is_not_ok() {
     let home = home_path("bad");
-    home::open(&home).unwrap();
-    let bad = paths::store_record(&home, "bad");
-    private_dir(bad.parent().unwrap()).unwrap();
-    std::fs::write(&bad, "{not json").unwrap();
-    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    bad_record(&home);
     let out = layerfs(&home, &["home", "doctor", "--text"]);
     // a report, not a refusal: exit 0
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
-    // the home's records check names it, and so does the Store's own record
-    // check on its broken node (conformance R4 F5)
-    assert!(text.starts_with("2 error(s), "), "{text}");
-    assert!(text.contains("error    store bad home.records: "), "{text}");
-    assert!(text.contains("error    store bad store.record: "), "{text}");
-    // no shell line repairs a record that does not parse: no fix line under
-    // either. The host's own findings may carry one: a debug
-    // `layerfs-daemon` beside this program is offered to `home.host_daemon`.
-    assert!(text.contains("no call reads it"), "{text}");
+    // the home's record check names it (conformance R4 F5), worst first:
+    // the first line is an error
     let lines: Vec<&str> = text.lines().collect();
-    for pair in lines.windows(2) {
-        if pair[0].starts_with("error    store bad ") {
-            assert!(!pair[1].trim_start().starts_with("fix: "), "{text}");
-        }
-    }
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(lines[0])[1], "error", "{text}");
+    let home_line = (lines.iter())
+        .find(|line| words(line).first().map(String::as_str) == Some("home"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(words(home_line)[1], "error", "{text}");
+    assert_eq!(words(home_line)[2], "home.record:", "{text}");
+    assert!(home_line.contains("bad"), "{text}");
+    // no shell line repairs a record that does not parse: no fix
+    assert!(!home_line.contains("fix: "), "{text}");
+    assert!(lines.last().unwrap().contains("counts: "), "{text}");
+    assert!(lines.last().unwrap().contains("error"), "{text}");
+    // the JSON short form: the path to the home's error, no `ok`
     let json = layerfs(&home, &["home", "doctor"]);
-    let json = String::from_utf8_lossy(&json.stdout).into_owned();
-    assert!(json.starts_with(r#"{"findings":["#), "{json}");
-    assert!(
-        json.contains(r#"{"store":"bad","check":"home.records","severity":"error","#),
-        "{json}"
-    );
+    let json = layerfs_api::json::parse(String::from_utf8_lossy(&json.stdout).trim()).unwrap();
+    assert!(json.get("ok").is_none(), "{json:?}");
+    assert_eq!(json.get_text("status"), Some("error"), "{json:?}");
+    assert_eq!(json.get_text("check"), Some("home.record"), "{json:?}");
     assert_eq!(
         layerfs(&home, &["home", "doctor", "--all"]).status.code(),
         Some(2)
@@ -86,51 +100,41 @@ fn home_doctor_text_names_each_finding_and_its_fix() {
 }
 
 #[test]
-fn doctor_fail_on_error_gates_error_findings() {
+fn doctor_fail_on_gates_on_the_rollup() {
     let home = home_path("fail-on");
-    // the gate follows the report's error findings, whatever else it holds
-    for words in [
-        &["home", "doctor", "--json"][..],
-        &["home", "doctor", "--json", "--fail-on", "never"],
-        &["home", "doctor", "--json", "--fail-on", "error"],
-    ] {
-        let out = layerfs(&home, words);
+    // the gate follows the answer's worst status, whatever else it holds
+    for word in ["never", "error", "warning", "not_checked"] {
+        let out = layerfs(&home, &["home", "doctor", "--json", "--fail-on", word]);
         let report =
             layerfs_api::json::parse(String::from_utf8(out.stdout.clone()).unwrap().trim())
                 .unwrap();
-        let gated = words.contains(&"error") && layerfs_cli::output::doctor_failed(&report);
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(gated)),
-            "{words:?}: {out:?}"
-        );
+        let gated = FailOn::named(word).unwrap().fails(doctor_status(&report));
+        assert_eq!(out.status.code(), Some(i32::from(gated)), "{word}: {out:?}");
     }
-    // an error finding is reported on stdout and gates
-    home::open(&home).unwrap();
-    let bad = paths::store_record(&home, "bad");
-    private_dir(bad.parent().unwrap()).unwrap();
-    std::fs::write(&bad, "{not json").unwrap();
-    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // an error is reported on stdout and gates every word but `never`
+    bad_record(&home);
     let out = layerfs(&home, &["home", "doctor", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let out = layerfs(&home, &["home", "doctor", "--json", "--fail-on", "error"]);
+    for (word, code) in [
+        ("never", 0),
+        ("error", 1),
+        ("warning", 1),
+        ("not_checked", 1),
+    ] {
+        let out = layerfs(&home, &["home", "doctor", "--json", "--fail-on", word]);
+        assert_eq!(out.status.code(), Some(code), "{word}: {out:?}");
+        let report =
+            layerfs_api::json::parse(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+        assert_eq!(doctor_status(&report), Status::Error, "{report:?}");
+    }
+    // `--text` gates the same
+    let out = layerfs(&home, &["home", "doctor", "--text", "--fail-on", "error"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let report = layerfs_api::json::parse(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
-    let findings = match report.get("findings") {
-        Some(SdkValue::List(rows)) => rows.as_slice(),
-        _ => &[],
-    };
-    assert!(
-        findings
-            .iter()
-            .any(|finding| finding.get_text("severity") == Some("error")),
-        "{report:?}"
-    );
     // an unknown word is a wrong command line
     let out = layerfs(&home, &["home", "doctor", "--fail-on", "sometimes"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("never or error"), "{err}");
+    assert!(err.contains("never|error|warning|not_checked"), "{err}");
     // a refusal stays 125, whatever the gate
     assert_eq!(
         layerfs(
@@ -141,44 +145,14 @@ fn doctor_fail_on_error_gates_error_findings() {
         .code(),
         Some(125)
     );
-    // the switch belongs to a doctor, not to every call
-    assert_eq!(
-        layerfs(&home, &["store", "list", "--fail-on", "error"])
-            .status
-            .code(),
-        Some(2)
-    );
+    // the switch belongs to a doctor, not to every call (nor to a tree)
+    for words in [
+        &["store", "list", "--fail-on", "error"][..],
+        &["store", "tree", "bad", "--fail-on", "error"],
+    ] {
+        assert_eq!(layerfs(&home, words).status.code(), Some(2), "{words:?}");
+    }
     std::fs::remove_dir_all(home).unwrap();
-}
-
-/// `--fail-on error` reads the report's findings: an error finding fails
-/// it; a warning, a notice and a check that could not be made do not.
-#[test]
-fn fail_on_error_ignores_warnings_and_notices() {
-    let report = |findings: Vec<SdkValue>, not_checked: Vec<SdkValue>| {
-        SdkValue::map([
-            ("findings", SdkValue::List(findings)),
-            ("not_checked", SdkValue::List(not_checked)),
-        ])
-    };
-    let finding = |severity: &str| SdkValue::map([("severity", SdkValue::text(severity))]);
-    assert!(layerfs_cli::output::doctor_failed(&report(
-        vec![finding("error")],
-        vec![]
-    )));
-    assert!(!layerfs_cli::output::doctor_failed(&report(
-        vec![finding("warning")],
-        vec![]
-    )));
-    assert!(!layerfs_cli::output::doctor_failed(&report(
-        vec![finding("notice")],
-        vec![]
-    )));
-    let open = SdkValue::map([("reason", SdkValue::text("timeout"))]);
-    assert!(!layerfs_cli::output::doctor_failed(&report(
-        vec![],
-        vec![open]
-    )));
 }
 
 #[test]

@@ -1,5 +1,8 @@
 //! `machine.get`: a machine's record and state; with `--with live`, one
-//! probe of its provider and one hello to its worker.
+//! probe of its provider and one hello to its worker, and what left the
+//! doctor (layerfs-project#227 §5): its Sandbox network (`network`, read by
+//! its worker while it is ready) and its data volumes' labels (`volumes`,
+//! `docker` only).
 use crate::dispatch::table::Kind::Name;
 use crate::dispatch::table::{a, call, Call};
 #[cfg(feature = "machine")]
@@ -59,19 +62,41 @@ pub(crate) const CALL: Call = call(
 .form(&FORM)
 .with(&[Section::own(
     "live",
-    &["disk_free_bytes", "tool_version", "machine_state", "worker"],
+    &[
+        "disk_free_bytes",
+        "tool_version",
+        "machine_state",
+        "worker",
+        "network",
+        "volumes",
+    ],
 )]);
 
-/// Runs `machine.get`: the probe runs only with `--with live`.
+/// Runs `machine.get`: the probe runs only with `--with live`, which adds
+/// `network` (asked of a ready machine only, null otherwise) and `volumes`
+/// to the `live` section.
 #[cfg(feature = "machine")]
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
+    use layerfs_home::disk::with_field;
     let machine = MachineName::parse(args.get_text("machine").unwrap_or(""))?;
-    layerfs_machine::with_users::get(
+    let live = context.with("live");
+    let answer = layerfs_machine::with_users::get(
         &context.home,
         &machine,
-        context.with("live"),
+        live,
         &layerfs_sandbox::users::MACHINE,
-    )
+    )?;
+    if !live {
+        return Ok(answer);
+    }
+    let network = match answer.get_text("state") {
+        Some("ready") => layerfs_inspect::machine_network(&context.home, machine.as_str()),
+        _ => SdkValue::Null,
+    };
+    let volumes = layerfs_inspect::machine_volumes(&context.home, machine.as_str());
+    let section = answer.get("live").cloned().unwrap_or_default();
+    let section = with_field(with_field(section, "network", network), "volumes", volumes);
+    Ok(with_field(answer, "live", section))
 }
 
 // without the `machine` feature (the guest worker's build) it is

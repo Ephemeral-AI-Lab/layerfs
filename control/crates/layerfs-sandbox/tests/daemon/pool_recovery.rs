@@ -79,6 +79,7 @@ fn serve(stream: TcpStream) {
                 phase: DaemonPhase::ControlReady,
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
+                store_session: layerfs_protocol::daemon::StoreSession::Unknown,
             }),
             _ => continue,
         };

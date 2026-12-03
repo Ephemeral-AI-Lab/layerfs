@@ -776,55 +776,32 @@ $ layerfs machine update macos-host --daemon /opt/layerfs/layerfs-daemon
 {"ok":true}
 ```
 
-### machine.doctor
-
-Check a machine, then each Store and Sandbox on it.
+### machine.tree
 
 ```text
-CLI     layerfs machine doctor <machine> [--progress]
-Node    await layerfs.machine.doctor(machine, { on_progress })
+layerfs machine tree <machine> [--full]
+layerfs.machine.tree("machine")
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `machine` | name | a machine name |
-| `on_progress` option | function |  |
+List the Machine and its recorded children. `--full` descends every level.
+See the [tree answer](../../control/doctor/README.md#tree-and-doctor) and the
+[`machine.tree` call](../../../../api/crates/layerfs-api/src/families/machine/status/tree.rs).
 
-| Answer | Keys |
-| --- | --- |
-| short | each when set: `ok`, `findings`, `not_checked` |
-| long | `ok, findings, not_checked, status, counts, observed_at, tree` |
-| `findings[]` short | `<thing>`, `check`, `severity`, `message`; when set: `fix`, `from` |
-| `findings[]` long | `<thing>, check, severity, message, fix, from, evidence` |
-| `not_checked[]` short | `<thing>`; when set: `check`, `blocked_by`, `reason` |
-| `not_checked[]` long | `<thing>, check, blocked_by, reason` |
-| call | sends progress; writes one call-log line; MCP `admin` |
+### machine.doctor
 
-Checks a machine (`machine.record`, `machine.operation`,
-`machine.configuration`, `machine.provider`, `machine.state`, then its
-worker: `machine.worker.endpoint`, `machine.worker.auth`,
-`machine.worker.compatibility`, `machine.worker.ping` and the rest of its
-kind's list, `machine.capacity` and `machine.network`, its Sandboxes'
-network: forwarding, the firewall table and host ends of no recorded
-Sandbox, reported and never removed), then gives each sqlite Store and each Sandbox on it a shallow
-check; a check that does not apply is left out. A stopped machine gets no
-worker checks, and under a stopped machine, or one whose provider or worker
-failed its check, nothing on it is tried (`not_checked` with `blocked_by`).
-`machine.capacity`'s evidence adds `reclaimable_image_bytes` (what `machine
-prune --unused` frees); that prune is its fix only when there are such
-bytes. On `docker` the same check reads each provider volume's
-`layerfs.home` and `layerfs.machine` labels against the home's machine
-records: a volume labelled with this home must name a record whose
-`vm_name` it is (a foreign home, a name its record does not match, or a
-machine with no record is an error; an unlabelled volume no record explains
-is a warning), with `fix: docker volume inspect <name>`. It changes nothing
-and exits 0 once its report is made. It replaces
-the shell's `layerfs doctor machine`, removed with no alias.
-
-```console
-$ layerfs machine doctor macos-host
-{"ok":true}
+```text
+layerfs machine doctor <machine> [--full] [--progress]
+layerfs.machine.doctor("machine")
 ```
+
+Check the machine, its worker, Sandboxes and PostgreSQL Store reaches.
+The default checks one level of children. `--full` checks all descendants.
+
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
+
+Source: [`machine.doctor`](../../../../api/crates/layerfs-api/src/families/machine/status/doctor.rs).
 
 ## Family errors
 

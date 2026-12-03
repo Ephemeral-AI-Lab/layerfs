@@ -309,51 +309,19 @@ writes meanwhile lands before or after the clear and is never torn. A
 
 ### home.doctor
 
-Check the home, then each machine, PostgreSQL Store and bucket, shallowly.
-
 ```text
-CLI     layerfs home doctor [--progress]
-Node    await layerfs.home.doctor({ on_progress })
+layerfs home doctor [--full] [--progress]
+layerfs.home.doctor()
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `on_progress` option | function |  |
+Check the home and its machines, Stores and buckets.
+The default checks one level of children. `--full` checks all descendants.
 
-| Answer | Keys |
-| --- | --- |
-| short | each when set: `ok`, `findings`, `not_checked` |
-| long | `ok, findings, not_checked, status, counts, observed_at, tree` |
-| `findings[]` short | `<thing>`, `check`, `severity`, `message`; when set: `fix`, `from` |
-| `findings[]` long | `<thing>, check, severity, message, fix, from, evidence` |
-| `not_checked[]` short | `<thing>`; when set: `check`, `blocked_by`, `reason` |
-| `not_checked[]` long | `<thing>, check, blocked_by, reason` |
-| call | sends progress; writes one call-log line; MCP `admin` |
+The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
+remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
+sets which finding status exits 1.
 
-Checks the home itself, then gives each machine, PostgreSQL Store and bucket
-its own shallow check; a Store on a machine and a Sandbox are
-`machine doctor`'s. The home's checks, in order: `home.build`,
-`home.prerequisites`, `home.layout`, `home.records` (every record in the
-home: references between records, file modes, leases and half-finished
-operations; a finding names the thing it is about, at any depth),
-`home.bundle`, `home.host_daemon`, `home.artifacts`, `home.capacity`; a
-check that does not apply is left out. A stopped machine is not a problem:
-its record and state are checked, and the checks that need it running do not
-apply. No option changes what it checks and there is no timeout option: each
-thing has its own time budget, and a check still running when it ends is
-`not_checked` with `reason: timeout`. `--progress` sends one event per
-finished thing, `{phase, done, total, node}`, `phase` `self` then
-`machines`, `stores`, `buckets`. It changes nothing (no lock, no record, no
-lease removed, no machine started) and exits 0 once its report is made. The
-report shape is in [the doctors](../../control/doctor/README.md). There is
-no `layerfs doctor` command: it was removed with no alias.
-
-Run on macOS (`macos-host`) with a debug build:
-
-```console
-$ layerfs home doctor
-{"ok":true}
-```
+Source: [`home.doctor`](../../../../api/crates/layerfs-api/src/families/home/doctor.rs).
 
 ### home.move
 

@@ -44,7 +44,7 @@ the [contract](../../architecture/control/machines/platforms.md#removed-platform
   calls run, whether a PostgreSQL Sandbox runs here, `ready`, `missing`
   (such as `tool:limactl`), the tool's `version` and the options `machine
   create` takes; the same rows as `control/SUPPORT.json`. See
-  [`machine`](calls.md#machine-14) for every key.
+  [`machine`](calls.md#machine-15) for every key.
 - The host machine and `docker` are built in.
 - Every namespaces Sandbox's commands have a network of their own: two
   Sandboxes can both listen on `127.0.0.1:3000`, a Sandbox reaches the
@@ -190,8 +190,9 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   no default daemon, refuses a Sandbox on that machine `Unavailable` before
   any launch, naming `machine update <name> --daemon <path>`; its `fix` is
   that line with the daemon beside the `layerfs` you run, else the bundle
-  folder's, when one is there. `layerfs home doctor` (check
-  `home.host_daemon`) reports a missing recorded daemon as an error.
+  folder's, when one is there. `layerfs machine doctor <name>` (check
+  `machine.daemon`) reports a missing daemon as an error and one of another
+  build as a warning.
 - Resizing a VM with `machine update` is `Unsupported` ("not built yet");
   nothing is changed.
 
@@ -296,8 +297,9 @@ its owner exits. Direct PostgreSQL calls continue while the host is stopped.
   bundle in). `machine start` alone does not replace a running worker,
   whatever its build. A worker run from no sealed bundle (a development
   build) is checked by protocol alone. [`layerfs machine doctor`](calls.md#the-doctors)
-  reports a running worker of another build, with the fix `layerfs machine
-  stop <m> && layerfs machine start <m>`.
+  reports a running worker of another build as `worker.build`, an error on
+  the machine's worker that leaves its Sandboxes `not_checked`; the stop
+  and start is its `fix` once a test proves it.
 - A worker holds a Store's lease for as long as it keeps the Store open,
   and closes its own open copy before a move, retire or remove reads or
   deletes the file.
@@ -434,8 +436,7 @@ records close and checkpoint outcomes in
     `Unresolved` until that move, or `store remove`, clears it. A new move
     first deletes the copy left on whichever of the two machines the record
     does not name, then runs as usual. A partial `.incoming` copy a failed
-    move left is reported by `store doctor` and cleared by the next move or
-    remove.
+    move left is cleared by the next move or remove.
   - During `snapshot`, an idle Store whose crashed opener left a non-empty
     `-wal` is checkpointed under the move's exclusive lease before hashing.
     Every step runs once: a lost worker answer (`Unknown`) fails the move
@@ -451,7 +452,7 @@ records close and checkpoint outcomes in
   `--with live` reads the Store where it lives (its file through its
   machine) and settles an uncertain backup or restore whose owner is gone;
   `--with stats` opens it for its counters. See
-  [`store`](calls.md#store-13) for every key and the compaction phases.
+  [`store`](calls.md#store-14) for every key and the compaction phases.
 - A lease or `op` records its process's start time and boot, so one whose
   process id was reused by another process is stale. A process that ends
   with Stores open leaves their leases; taking a lease removes the Store's
@@ -478,7 +479,7 @@ records close and checkpoint outcomes in
 This computer is the one place a PostgreSQL Store's address and login are
 saved (owner, 2026-11-24). Machines are attached to the Store and dial with
 both; no machine has an address or a login of its own. The calls were run
-for this manual's [`store`](calls.md#store-13) section against a local
+for this manual's [`store`](calls.md#store-14) section against a local
 `postgres:17` on macOS (`connect`, `list`, `get`, `attach`, `doctor`,
 `detach`, `disconnect`). In short:
 
@@ -601,7 +602,7 @@ stopped host machine, other platforms, and SDK calls.
   records nothing (`outcome: "tested"`). A refused check names the
   `machine` and the connection `step` it stopped at (`configuration`,
   `transport`, `tls`, `authentication`, `database`, `schema`, `identity`,
-  the doctor's `store.connection.<step>`). The host machine is attached
+  the same words a refused connect gives). The host machine is attached
   like any other (`store connect` attaches nothing); its platform decides
   whether a loopback URL is allowed, and its reach is its own, apart from
   this computer's. `store detach <store> --machine M` removes it,
@@ -663,10 +664,13 @@ stopped host machine, other platforms, and SDK calls.
   the remove goes through. The login travels only in the one request. The
   server always runs off the machine; nothing installs PostgreSQL in a
   machine (D12).
-- `store doctor <store>` checks the Store from this computer and then from
-  every attached machine (`--machine M`: from `M` alone, which must be
-  attached), each as one `store.connection` row with `from`, and records
-  each reach; when this computer cannot connect, no machine is checked.
+- `store doctor <store>` checks the Store from this computer
+  (`store.connection`, its id, format and mount holders); `machine doctor
+  <m>` checks the machine's reach of each PostgreSQL Store attached to it as
+  a `store_reach` node (`store_reach.connection`), and `store doctor
+  <store> --machine M` adds one from `M`, which must be attached. A reach
+  depends on its machine and worker, and a daemon of the Store on that
+  machine depends on the reach.
 - Not built: backups of PostgreSQL Stores (back it up with PostgreSQL's own
   tools).
 
@@ -682,7 +686,8 @@ printf '%s' "$SECRET" | layerfs backup connect lab http://127.0.0.1:9000/layerfs
 layerfs backup create shop lab
 layerfs backup list --bucket lab --text
 layerfs backup restore lab shop shop
-layerfs backup doctor lab --full
+layerfs backup doctor lab
+layerfs backup test-write lab
 ```
 
 - **`backup connect <name> <url> --access-key K --key-stdin`.** The URL is
@@ -736,9 +741,10 @@ layerfs backup doctor lab --full
 - **`backup disconnect <bucket>`** forgets the bucket and this home's links
   to it (`unlinked` names the Stores). Its objects stay. LayerFS never
   deletes a bucket object.
-- **`backup doctor <bucket> [--full]`** checks the record, the key, the
-  transport and a listing; `--full` also writes, reads and deletes one test
-  object.
+- **`backup doctor <bucket>`** makes one signed request with the saved key
+  (`bucket.reach`, `bucket.credentials`). **`backup test-write <bucket>`**
+  writes, reads and deletes one test object, which needs versioning on and
+  changes the bucket; `backup doctor --full` is gone (exit 2).
 - MinIO tests cover create, the link states, `Conflict`, restore as a new
   Store, a Store behind a worker and concurrent restores. R2 was `NOT_RUN`
   (no credentials). Not run for this manual.
@@ -783,13 +789,8 @@ leftover socket is `stale` (the next start replaces it) only when no worker
 or start holds its locks, and `owned` while one does. Before a
 worker publishes its socket, the probe can observe only an absent endpoint.
 
-`layerfs machine doctor macos-host --detail` uses one authenticated probe and
-includes its evidence. An idle home passes the endpoint check. A worker
-of another build yields a compatibility notice before the ping. The
-diagnostic never starts or replaces a worker. `machine.worker.retained`
-passes when no write outcome is kept and is a notice that lists the kept
-records otherwise; it reads them from the home, so it answers with or
-without a running worker. `home doctor` checks the
-host-worker directory's ownership and permissions. `store doctor` shows
-an exact live worker lease beside other lease holders. Store operations
-perform stale lease cleanup under the Store lock.
+`layerfs machine get macos-host --with live` uses one authenticated probe
+and never starts or replaces a worker. The host machine's calls run in the
+caller, so `machine doctor macos-host` lists no worker node; kept write
+outcomes are the worker probe's `worker.retained` notice. Store
+operations perform stale lease cleanup under the Store lock.

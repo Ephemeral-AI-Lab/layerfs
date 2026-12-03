@@ -3,7 +3,7 @@ use super::{
     super::{registry::Entry, Service},
     list::activity,
 };
-use layerfs_protocol::daemon::Reply;
+use layerfs_protocol::daemon::{Activity, MountPhase, Reply, StoreSession};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -91,5 +91,35 @@ impl Service {
             ),
             ("workspaces", SdkValue::List(rows)),
         ]))
+    }
+    /// The ready Store's reader and custody state reported by Hello.
+    pub fn store_session(&self) -> StoreSession {
+        let reads = self.store.read_work();
+        if reads.poisoned || reads.quarantined > 0 {
+            return StoreSession::Quarantined;
+        }
+        match self.store_custody_uncertain() {
+            Some(false) => StoreSession::Open,
+            Some(true) | None => StoreSession::Uncertain,
+        }
+    }
+
+    /// Whether a bound Workspace keeps custody of an outcome it could not
+    /// settle (`Uncertain`) outside a kernel attach or teardown: a Commit
+    /// or close whose Store outcome is unknown. A kernel's own custody
+    /// (`Attaching`, `Retained`) is the Workspace's, not the Store
+    /// session's. None when the registry is poisoned.
+    fn store_custody_uncertain(&self) -> Option<bool> {
+        let entries = self.entries.lock().ok()?;
+        Some(entries.values().any(|entry| match entry {
+            Entry::Bound(binding) => {
+                binding.activity == Activity::Uncertain
+                    && !matches!(
+                        binding.kernel.block().phase,
+                        MountPhase::Attaching | MountPhase::Retained
+                    )
+            }
+            Entry::Binding => false,
+        }))
     }
 }

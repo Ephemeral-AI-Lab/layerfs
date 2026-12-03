@@ -1,5 +1,5 @@
 //! One command line, start to exit code.
-use crate::parse::{is_doctor, parse_cli, FailOn, Usage};
+use crate::parse::{is_doctor, parse_cli, Usage};
 use crate::{help, output, view, worker};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
@@ -124,19 +124,26 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         Err(Usage(message)) => return wrong_call(call, message),
     };
     let switches = parsed.switches;
+    let mut args = parsed.args;
     // the readable form on a terminal, JSON for a pipe; --text and --json
     // choose either anywhere
     let text = switches.text || (!switches.json && std::io::stdout().is_terminal());
+    // a doctor's readable form is made from its long form (layerfs-project#227
+    // §3.2): one line per node that is not `ok`, then the counts
+    if text && is_doctor(call) && !switches.detail {
+        if let SdkValue::Map(fields) = &mut args {
+            fields.push((layerfs_api::DETAIL.to_owned(), SdkValue::Bool(true)));
+        }
+    }
     let scope = match switches.scope.as_ref().map(Scope::parse).transpose() {
         Ok(scope) => scope,
         Err(refusal) => return output::refusal(&refusal, switches.detail, text),
     };
-    // `store upgrade` alone stops on Ctrl-C or SIGTERM (#804 §6): the mask
-    // goes on here, before the call starts any thread
-    let cancellable = call.name() == "store.upgrade";
-    if cancellable {
-        let store = parsed.args.get_text("store").unwrap_or("");
-        if let Err(error) = crate::signals::cancel_on_signal(store, switches.detail, text) {
+    // Install the mask before the call starts any thread.
+    let doctor = is_doctor(call);
+    let upgrade = (call.name() == "store.upgrade").then(|| args.get_text("store").unwrap_or(""));
+    if doctor || upgrade.is_some() {
+        if let Err(error) = crate::signals::cancel_on_signal(upgrade, switches.detail, text) {
             let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
                 code: "Failed".to_owned(),
                 message: format!("the signal handler could not start: {error}"),
@@ -194,16 +201,14 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             }
         }
     };
-    let outcome = layerfs_api::call_cli(
-        scope.as_ref(),
-        &call.name(),
-        parsed.args,
-        parsed.input,
-        &mut send,
-    );
+    let outcome =
+        layerfs_api::call_cli(scope.as_ref(), &call.name(), args, parsed.input, &mut send);
     // first thing after the call: a signal from now on changes nothing
     // (signals.rs names the residual window)
     crate::signals::answered();
+    if doctor {
+        layerfs_api::cancel::clear();
+    }
     if is_term && last_progress_len > 0 {
         let mut err = std::io::stderr().lock();
         let _ = write!(err, "\r{}\r", " ".repeat(last_progress_len));
@@ -232,7 +237,8 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     output::completed(printed, text, command_exit, fail)
 }
 
-/// Whether `--fail-on error` asks this doctor's report to exit 1.
-fn fails(value: &SdkValue, call: &layerfs_api::Call, fail_on: FailOn) -> bool {
-    is_doctor(call) && fail_on == FailOn::Error && output::doctor_failed(value)
+/// Whether `--fail-on` asks this doctor's answer to exit 1: its rollup
+/// reached the status the switch names.
+fn fails(value: &SdkValue, call: &layerfs_api::Call, fail_on: layerfs_api::FailOn) -> bool {
+    is_doctor(call) && fail_on.fails(output::doctor_status(value))
 }

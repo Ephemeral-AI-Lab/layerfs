@@ -1,8 +1,10 @@
 //! A sqlite Store whose file another process holds with an exclusive lock
-//! (UI pass 2, LF4 item d): `store doctor` reaches the file, and its id and
-//! schema are `not_checked` with reason `busy`, never a `store.schema` (or
-//! `store.identity`) error; once the lock goes they pass. Records only plus
-//! one real Store file on `native`; nothing is written to the Store.
+//! (UI pass 2, LF4 item d): `store doctor` reaches the file, and the Store's
+//! node is `not_checked` with reason `busy` (layerfs-project#227 §3.2),
+//! never a `store.format` (or `store.identity`) error; once the lock goes it
+//! is checked. Records only plus one real Store file on `native`; nothing
+//! is written to the Store. Reaches the walk (S1 piece C): built `--no-run`
+//! until integration.
 use layerfs_api::home::{self, paths, write_entity};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
@@ -16,13 +18,6 @@ fn tempdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("layerfs-sdb-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
-}
-
-fn list<'a>(value: &'a SdkValue, key: &str) -> &'a [SdkValue] {
-    match value.get(key) {
-        Some(SdkValue::List(items)) => items,
-        _ => &[],
-    }
 }
 
 fn doctor(home: &Path, detail: bool) -> SdkValue {
@@ -39,15 +34,9 @@ fn doctor(home: &Path, detail: bool) -> SdkValue {
     .unwrap_or_else(|r| panic!("{}: {}", r.code, r.message))
 }
 
-/// `(check, outcome)` of each row of the Store's node.
-fn rows(long: &SdkValue) -> Vec<(String, String)> {
-    list(long.get("tree").unwrap(), "checks")
-        .iter()
-        .map(|row| {
-            let text = |key: &str| row.get_text(key).unwrap_or("").to_owned();
-            (text("check"), text("outcome"))
-        })
-        .collect()
+/// The Store node's own status word (`ok` when the short form left it out).
+fn status(node: &SdkValue) -> &str {
+    node.get_text("status").unwrap_or("ok")
 }
 
 #[test]
@@ -93,36 +82,28 @@ fn a_store_another_writer_holds_is_busy_not_a_schema_error() {
         .unwrap();
     let long = doctor(&home, true);
     let short = doctor(&home, false);
-    let checks = rows(&long);
-    let outcome = |id: &str| {
-        (checks.iter())
-            .find(|(check, _)| check == id)
-            .map(|(_, outcome)| outcome.as_str())
-    };
-    assert_eq!(outcome("store.connection"), Some("pass"), "{long:?}");
-    for id in ["store.identity", "store.schema"] {
-        assert_ne!(outcome(id), Some("error"), "{id}: {long:?}");
-        let open = (list(&long, "not_checked").iter())
-            .find(|entry| entry.get_text("check") == Some(id))
-            .unwrap_or_else(|| panic!("{id} is not a not_checked entry: {long:?}"));
-        assert_eq!(open.get_text("reason"), Some("busy"), "{open:?}");
-        assert!(
-            (list(&short, "not_checked").iter()).any(|entry| entry.get_text("check") == Some(id)
-                && entry.get_text("reason") == Some("busy")),
-            "{short:?}"
+    for (form, answer) in [("long", &long), ("short", &short)] {
+        assert_eq!(answer.get_text("store"), Some("held"), "{form}: {answer:?}");
+        assert_eq!(status(answer), "not_checked", "{form}: {answer:?}");
+        assert_eq!(
+            answer.get_text("reason"),
+            Some("busy"),
+            "{form}: {answer:?}"
         );
+        // a busy file is no identity or format error
+        for check in ["store.identity", "store.format"] {
+            assert_ne!(answer.get_text("check"), Some(check), "{form}: {answer:?}");
+        }
     }
-    assert!(list(&long, "findings").is_empty(), "{long:?}");
+    assert_eq!(long.get_text("id"), Some("store:held"), "{long:?}");
 
-    // the lock goes: both pass
+    // the lock goes: the Store is checked, and not busy
     drop(holder);
     let long = doctor(&home, true);
-    let checks = rows(&long);
-    for id in ["store.identity", "store.schema"] {
-        assert!(
-            checks.contains(&(id.to_owned(), "pass".to_owned())),
-            "{id}: {long:?}"
-        );
+    assert_ne!(long.get_text("reason"), Some("busy"), "{long:?}");
+    assert_ne!(status(&long), "not_checked", "{long:?}");
+    for check in ["store.identity", "store.format"] {
+        assert_ne!(long.get_text("check"), Some(check), "{long:?}");
     }
     let _ = std::fs::remove_dir_all(home);
 }

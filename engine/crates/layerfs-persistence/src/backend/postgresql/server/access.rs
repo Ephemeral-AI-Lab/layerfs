@@ -8,9 +8,12 @@
 use crate::backend::error::BackendError;
 use crate::backend::postgresql::server::status::PostgresStatusError;
 use crate::backend::postgresql::session::connection::{Connector, Session};
+use crate::backend::postgresql::session::driver::Driver;
 use crate::backend::seam::Param;
 use crate::PostgresSelection;
 use layerfs_history::error::HistoryResult;
+use postgres::types::ToSql;
+use postgres::Row;
 use std::time::{Duration, Instant};
 
 /// What the server answered for a role and a schema.
@@ -118,18 +121,97 @@ pub fn access(url: &str, schema: &str) -> Result<PostgresAccess, PostgresStatusE
         .map_err(|_| crate::backend::postgresql::server::status::unparsed())?;
     let mut client = connector.connect_status()?;
     let failed = |error: postgres::Error| PostgresStatusError::Failed(error.to_string());
-    let started = Instant::now();
-    let server_version: String = client
-        .query_one("SHOW server_version", &[])
-        .map_err(failed)?
-        .try_get(0)
+    let result = read_access(schema, |sql, args| client.query(sql, args).map_err(failed));
+    let _ = client.close();
+    result
+}
+
+/// Reads the role and Store binding in one diagnostic connection bounded
+/// by the absolute deadline, including all query replies.
+pub fn access_before(
+    selection: &PostgresSelection,
+    deadline: Instant,
+    resolver: &mut crate::diagnostic::Resolver<'_>,
+) -> Result<(PostgresAccess, Option<Vec<u8>>), PostgresStatusError> {
+    use crate::diagnostic::ConnectionStep;
+    let mut client =
+        Driver::diagnostic(selection, Some(deadline), resolver, None).map_err(|err| {
+            let code = err.code().map(|code| code.code());
+            let step = ConnectionStep::of_refused_connection(code);
+            let message = format!("SQLSTATE {}", code.unwrap_or("unavailable"));
+            match step {
+                ConnectionStep::Authentication | ConnectionStep::Database => {
+                    PostgresStatusError::Denied(step, message)
+                }
+                _ => PostgresStatusError::Unreachable(step, message),
+            }
+        })?;
+    let failed = |_| PostgresStatusError::Failed("diagnostic query did not complete".into());
+    client
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .map_err(failed)?;
+    let mut query = |sql: &str, args: &[&(dyn ToSql + Sync)]| {
+        let statement = client.prepare(sql).map_err(failed)?;
+        client.query(&statement, args).map_err(failed)
+    };
+    let access = read_access(&selection.schema, &mut query)?;
+    let binding = if access.schema
+        && !access
+            .missing
+            .iter()
+            .any(|p| p.starts_with("USAGE on schema "))
+    {
+        let rows = query(
+            "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE' ORDER BY table_name",
+            &[&selection.schema],
+        )?;
+        let names = rows
+            .iter()
+            .map(|row| row.try_get(0).map_err(value_error))
+            .collect::<Result<Vec<String>, _>>()?;
+        crate::backend::postgresql::schema::table_set(&names).map_err(|_| {
+            PostgresStatusError::Failed("the database does not have the Store table set".into())
+        })?;
+        let table = format!("\"{}\".history_meta", selection.schema.replace('"', "\"\""));
+        let sql = format!("SELECT CASE WHEN octet_length(binding_key) BETWEEN 1 AND 128 THEN binding_key END FROM {table} WHERE id=1");
+        query(&sql, &[])?
+            .first()
+            .map(|row| row.try_get::<_, Option<Vec<u8>>>(0).map_err(value_error))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    client.batch_execute("COMMIT").map_err(failed)?;
+    let _ = client.close();
+    Ok((access, binding))
+}
+
+fn value_error(error: postgres::Error) -> PostgresStatusError {
+    PostgresStatusError::Failed(error.to_string())
+}
+
+fn single(mut rows: Vec<Row>) -> Result<Row, PostgresStatusError> {
+    if rows.len() != 1 {
+        return Err(PostgresStatusError::Failed("expected one row".into()));
+    }
+    Ok(rows.remove(0))
+}
+
+fn read_access(
+    schema: &str,
+    mut query: impl FnMut(&str, &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, PostgresStatusError>,
+) -> Result<PostgresAccess, PostgresStatusError> {
+    let started = Instant::now();
+    let server_version: String = single(query("SHOW server_version", &[])?)?
+        .try_get(0)
+        .map_err(value_error)?;
     let latency = started.elapsed();
-    let row = client.query_one(ROLE, &[&schema]).map_err(failed)?;
-    let role: String = row.try_get(0).map_err(failed)?;
-    let usage: Option<bool> = row.try_get(1).map_err(failed)?;
-    let create_schema: Option<bool> = row.try_get(2).map_err(failed)?;
-    let temp: bool = row.try_get(3).map_err(failed)?;
+    let row = single(query(ROLE, &[&schema])?)?;
+    let role: String = row.try_get(0).map_err(value_error)?;
+    let usage: Option<bool> = row.try_get(1).map_err(value_error)?;
+    let create_schema: Option<bool> = row.try_get(2).map_err(value_error)?;
+    let temp: bool = row.try_get(3).map_err(value_error)?;
     let mut missing = Vec::new();
     if usage == Some(false) {
         missing.push(format!("USAGE on schema {schema}"));
@@ -141,11 +223,10 @@ pub fn access(url: &str, schema: &str) -> Result<PostgresAccess, PostgresStatusE
         missing.push("TEMP on the database".to_owned());
     }
     if usage == Some(true) {
-        for row in client.query(MISSING, &[&schema]).map_err(failed)? {
-            missing.push(row.try_get(0).map_err(failed)?);
+        for row in query(MISSING, &[&schema])? {
+            missing.push(row.try_get(0).map_err(value_error)?);
         }
     }
-    let _ = client.close();
     Ok(PostgresAccess {
         server_version,
         latency,

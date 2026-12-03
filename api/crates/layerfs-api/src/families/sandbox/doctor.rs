@@ -1,11 +1,14 @@
-//! `sandbox.doctor`: one Sandbox's checks: its record, runtime and daemon.
-//! Under a machine that is not ready, nothing is tried.
-use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+//! `sandbox.doctor`: one Sandbox (its runtime and network), then each of
+//! its daemons; with `--full`, each daemon's Workspaces too
+//! (layerfs-project#227 D3). On a worker machine the Sandbox's subtree is
+//! probed inside the worker by one request. Under a machine or worker that
+//! is not usable, nothing is tried.
+use crate::dispatch::table::Kind::{Bool, Name};
+use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
 use crate::dispatch::Context;
-use crate::doctor::{self, FORM};
+use crate::doctor::{self, SANDBOX};
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_inspect::{Kind, Options};
+use layerfs_inspect::node::kind::{Id, Kind};
 use layerfs_protocol::sdk::SdkValue;
 
 /// Its table entry.
@@ -13,14 +16,15 @@ pub(crate) const CALL: Call = call(
     "sandbox",
     "doctor",
     &[a("sandbox", Name)],
-    &[PROGRESS],
-    "check one Sandbox: its record, runtime and daemon, then each of its Workspaces",
+    &[opt("full", Bool), PROGRESS],
+    "check one Sandbox, then each of its daemons; with --full, their Workspaces too",
     run,
 )
 .unopened()
-.form(&FORM);
+.form(&SANDBOX);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let sandbox = args.get_text("sandbox").unwrap_or("");
-    doctor::run(context, Kind::Sandbox, sandbox, Options::default())
+    let id = Id::new(Kind::Sandbox, sandbox);
+    doctor::run(context, id, doctor::options(args))
 }

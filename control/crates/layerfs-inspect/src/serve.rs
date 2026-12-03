@@ -23,11 +23,13 @@ pub fn in_worker(root: &std::path::Path, args: SdkValue) -> Outcome {
 /// One admitted request `{ kind, .. }` on `side`. A kind made of many
 /// units of work (a folder walk) is handed `budget` and checks it between
 /// them: a folder walk between entries (`machine_space`'s too),
-/// `machine_stats` between Stores and between Sandboxes. The other kinds
+/// `machine_stats` between Stores and between Sandboxes, `workspaces`
+/// between Workspace records. The other kinds
 /// each read one window or a few sizes.
 pub fn serve(side: &Side<'_>, request: &SdkValue, budget: &Budget) -> Outcome {
     use crate::files::{log, walk};
     use crate::machine::{files as machine, space, stats};
+    use crate::tree::workspaces;
     use layerfs_home::reply::outcome::refused;
     use layerfs_sandbox::status::overlay;
     match request.get_text("kind").unwrap_or("") {
@@ -39,6 +41,8 @@ pub fn serve(side: &Side<'_>, request: &SdkValue, budget: &Budget) -> Outcome {
         // layerfs-project#164
         stats::KIND => stats::serve(side, request, budget),
         space::KIND => space::serve(side, request, budget),
+        // layerfs-project#227 §1.3: a Sandbox's Workspace records
+        workspaces::KIND => workspaces::serve(side, request, budget),
         other => Err(refused(
             "InvalidInput",
             format!("this build has no inspect kind `{other}`"),

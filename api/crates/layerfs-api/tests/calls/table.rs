@@ -818,6 +818,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "machine.create",
         "machine.remove",
         "machine.update",
+        "machine.tree",
         "machine.doctor",
     ];
     let home = [
@@ -870,6 +871,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "sandbox.remove",
         "sandbox.files",
         "sandbox.log",
+        "sandbox.tree",
         "sandbox.doctor",
     ];
     let workspace = [
@@ -881,6 +883,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "workspace.unmount",
         "workspace.status",
         "workspace.changes",
+        "workspace.doctor",
     ];
     let store = [
         "store.list",
@@ -895,6 +898,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "store.compact",
         "store.upgrade",
         "store.repair_mount_holders",
+        "store.tree",
         "store.doctor",
     ];
     let after = [
@@ -904,6 +908,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "backup.create",
         "backup.restore",
         "backup.doctor",
+        "backup.test_write",
     ];
     // in family order: home, project, branch, commit, file, sandbox, …
     assert_eq!(
@@ -1028,5 +1033,209 @@ fn a_guest_build_refuses_a_machine_call_naming_it() {
             outcome.unwrap_err(),
             ("Unsupported".to_owned(), format!("{name} runs on the host"))
         );
+    }
+}
+
+/// The calls S1 adds (layerfs-project#227 §6) in help order: each family's
+/// `tree` right before its `doctor` (they walk the same nodes, D2), the
+/// Workspace's doctor after the other Workspace calls, and `backup
+/// test-write` after the doctor whose `--full` it replaces.
+#[test]
+fn the_tree_and_doctor_calls_are_in_help_order() {
+    let order = |family: &str| -> Vec<&'static str> {
+        (families().iter())
+            .find(|f| f.name == family)
+            .unwrap()
+            .calls()
+            .iter()
+            .map(|call| call.call)
+            .collect()
+    };
+    for family in ["machine", "sandbox", "store"] {
+        let calls = order(family);
+        let tail = &calls[calls.len() - 2..];
+        assert_eq!(tail, ["tree", "doctor"], "{family}: {calls:?}");
+    }
+    assert_eq!(order("workspace").last(), Some(&"doctor"));
+    let backup = order("backup");
+    assert_eq!(&backup[backup.len() - 2..], ["doctor", "test_write"]);
+    assert_eq!(
+        order("home"),
+        ["init", "get", "log", "clear_log", "doctor", "move"]
+    );
+    // the shell names them with `-` for `_`
+    let write = layerfs_api::find("backup.test_write").unwrap();
+    assert_eq!(
+        write.args.iter().map(|a| a.name).collect::<Vec<_>>(),
+        ["bucket"]
+    );
+    assert!(write.options.is_empty());
+}
+
+/// `--full` left `project doctor` and `backup doctor` with no alias: the
+/// library refuses it as an unknown argument before anything is read; the
+/// other doctors and the trees take it.
+#[test]
+fn the_full_that_left_two_doctors_is_refused_with_no_alias() {
+    for (name, word, value) in [
+        ("project.doctor", "project", "shop/web"),
+        ("backup.doctor", "bucket", "r2"),
+    ] {
+        let refused = code(
+            name,
+            map(&[(word, t(value)), ("full", SdkValue::Bool(true))]),
+        );
+        assert_eq!(
+            refused,
+            format!("InvalidInput: {name}: unknown argument `full`")
+        );
+    }
+    // a Workspace doctor names its Workspace as `<sandbox>:<name>`
+    let refused = code("workspace.doctor", map(&[("workspace", t("dev"))]));
+    assert!(
+        refused.starts_with("InvalidInput: workspace.doctor: "),
+        "{refused}"
+    );
+    let refused = code(
+        "workspace.doctor",
+        map(&[("workspace", t("dev:a")), ("full", SdkValue::Bool(true))]),
+    );
+    assert_eq!(
+        refused,
+        "InvalidInput: workspace.doctor: unknown argument `full`"
+    );
+}
+
+/// A remedy's shell words come from the call table as `layerfs help`
+/// prints the call: positionals in order, then each option; a step the
+/// shell cannot say has none.
+#[test]
+fn a_remedy_step_s_argv_is_the_call_table_s() {
+    use layerfs_inspect::doctor::remedy::{Safety, Step};
+    let step = |call: &'static str, args: &[(&str, SdkValue)]| Step {
+        call,
+        args: map(args),
+        safety: Safety::Disruptive,
+    };
+    // the Ephemeral-AI-Lab/layerfs#748 candidate, spelled either way
+    for call in ["store.repair-mount-holders", "store.repair_mount_holders"] {
+        let words = layerfs_api::argv(&step(
+            call,
+            &[
+                ("project", t("lab/app")),
+                ("branch", t("work")),
+                ("action", t("settle")),
+                ("op", t("00112233445566778899aabbccddeeff")),
+                ("force", SdkValue::Bool(true)),
+            ],
+        ));
+        assert_eq!(
+            words.unwrap(),
+            [
+                "layerfs",
+                "store",
+                "repair-mount-holders",
+                "lab/app",
+                "work",
+                "settle",
+                "--op",
+                "00112233445566778899aabbccddeeff",
+                "--force"
+            ]
+        );
+    }
+    // a false flag and a null value are left out; a number is its digits
+    let words = layerfs_api::argv(&step(
+        "sandbox.remove",
+        &[("sandbox", t("dev")), ("force", SdkValue::Bool(false))],
+    ));
+    assert_eq!(words.unwrap(), ["layerfs", "sandbox", "remove", "dev"]);
+    let words = layerfs_api::argv(&step(
+        "store.repair_mount_holders",
+        &[
+            ("project", t("lab/app")),
+            ("branch", t("work")),
+            ("action", t("list")),
+            ("limit", SdkValue::Int(10)),
+            ("cursor", SdkValue::Null),
+        ],
+    ));
+    assert_eq!(
+        words.unwrap(),
+        [
+            "layerfs",
+            "store",
+            "repair-mount-holders",
+            "lab/app",
+            "work",
+            "list",
+            "--limit",
+            "10"
+        ]
+    );
+    // a Commit message is `-m`
+    let words = layerfs_api::argv(&step(
+        "workspace.commit",
+        &[("workspace", t("dev:a")), ("message", t("save"))],
+    ));
+    assert_eq!(
+        words.unwrap(),
+        ["layerfs", "workspace", "commit", "dev:a", "-m", "save"]
+    );
+    // what the shell cannot say: no such call, an undeclared or missing
+    // argument, a secret read from stdin, content read from stdin
+    for (call, args) in [
+        ("store.nope", vec![("store", t("s"))]),
+        (
+            "sandbox.remove",
+            vec![("sandbox", t("dev")), ("bogus", t("x"))],
+        ),
+        ("sandbox.remove", vec![]),
+        (
+            "store.connect",
+            vec![
+                ("name", t("pg")),
+                ("url", t("postgresql://db/x")),
+                ("password", t("pw")),
+            ],
+        ),
+        (
+            "file.write",
+            vec![
+                ("project", t("s/p")),
+                ("branch", t("b")),
+                ("path", t("/a")),
+                ("content", t("x")),
+            ],
+        ),
+    ] {
+        assert_eq!(layerfs_api::argv(&step(call, &args)), None, "{call}");
+    }
+    // every call the table names is sayable with its required arguments
+    // only, when none is read from stdin
+    for entry in layerfs_api::calls() {
+        let needs_stdin = (entry.args.iter().chain(entry.options)).any(|arg| {
+            (!arg.optional || arg.required)
+                && (arg.shell.is_some() || matches!(arg.kind, Kind::Content | Kind::Json))
+        });
+        if needs_stdin {
+            continue;
+        }
+        let args: Vec<(&str, SdkValue)> = (entry.args.iter().filter(|arg| !arg.optional))
+            .chain(entry.options.iter().filter(|arg| arg.required))
+            .map(|arg| {
+                let value = match arg.kind {
+                    Kind::Int => SdkValue::Int(1),
+                    Kind::Bool => SdkValue::Bool(true),
+                    _ => t("x"),
+                };
+                (arg.name, value)
+            })
+            .collect();
+        let name: &'static str = Box::leak(entry.name().into_boxed_str());
+        let words =
+            layerfs_api::argv(&step(name, &args)).unwrap_or_else(|| panic!("{name}: no argv"));
+        let shell = format!("layerfs {} {}", entry.family, entry.call.replace('_', "-"));
+        assert!(words.join(" ").starts_with(&shell), "{name}: {words:?}");
     }
 }

@@ -15,8 +15,8 @@
 use crate::host;
 
 use layerfs_protocol::daemon::{
-    Answer, Call, CapacityModel, ControlCode, DaemonPhase, HelloRequest, Reply, Request, OPERATION,
-    RECLAIM,
+    Answer, Call, CapacityModel, ControlCode, DaemonPhase, HelloRequest, Reply, Request,
+    StoreSession, OPERATION, RECLAIM,
 };
 use layerfs_protocol::{
     duplex::{self, ChannelError, Connection},
@@ -184,7 +184,11 @@ fn hello(address: SocketAddr) -> Connection {
         .unwrap()
         .reply
     {
-        Reply::Hello(status) => assert_eq!(status.phase, DaemonPhase::InstallPending),
+        Reply::Hello(status) => {
+            assert_eq!(status.phase, DaemonPhase::InstallPending);
+            // No Store is installed yet, so no Store session exists (D11).
+            assert_eq!(status.store_session, StoreSession::NotOpen);
+        }
         other => panic!("unexpected Hello reply: {other:?}"),
     }
     connection

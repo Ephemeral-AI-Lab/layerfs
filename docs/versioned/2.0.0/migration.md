@@ -130,8 +130,8 @@ short form; `detail: true` asks the long form
 | background processes (`process.*` of the backend facade) | none | **Removed** with the backend facade (O25). [Limitations](limitations.md#not-built-refused-as-unsupported) |
 
 Calls with no counterpart in the 1.1.0 method table above: the `home`
-family, `project.delete`, `project.hide_path`, `project.export`, the six
-doctors, `commit.get`, `workspace.cancel`, and the `machine`, `store` and
+family, `project.delete`, `project.hide_path`, `project.export`, the
+doctors and trees, `commit.get`, `workspace.cancel`, and the `machine`, `store` and
 `backup` families, plus the command `layerfs worker`
 ([coverage](../../architecture/api/calls/coverage.md)).
 
@@ -162,7 +162,7 @@ calls:
 | `store.status`, `store.stats` | `store.get --with live`, `store.get --with stats` |
 | `store.push`, `store.pull` | `store.move <store> <machine>` (to or from this computer) |
 | `doctor.fix` | none: LayerFS removes leftovers itself (v20) |
-| `layerfs doctor` (outside the table), Node `doctor()`, Python `layerfs.doctor()` | the six doctors `home.doctor`, `project.doctor`, `sandbox.doctor`, `machine.doctor`, `store.doctor`, `backup.doctor` |
+| `layerfs doctor` (outside the table), Node `doctor()`, Python `layerfs.doctor()` | the doctors `home.doctor`, `machine.doctor`, `store.doctor`, `sandbox.doctor`, `workspace.doctor`, `project.doctor`, `backup.doctor` |
 
 Every call of the table, its shell line and what it was:
 
@@ -175,7 +175,7 @@ Every call of the table, its shell line and what it was:
 | `project.export` | `layerfs project export <project> <destination> [--branch B] [--at C]` | same name |
 | `project.delete` | `layerfs project delete <project>` | same name |
 | `project.hide_path` | `layerfs project hide-path <project> <path>` | `project.remove_file` |
-| `project.doctor` | `layerfs project doctor <project> [--full]` | new |
+| `project.doctor` | `layerfs project doctor <project>` | new |
 | `file.read` | `layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit 2000]` | same name |
 | `file.stat` | `layerfs file stat <project> <branch> <path> [--at C]` | same name |
 | `file.list` | `layerfs file list <project> <branch> <path> [--at C] [--limit 100] [--cursor C]` | same name |
@@ -196,7 +196,8 @@ Every call of the table, its shell line and what it was:
 | `sandbox.remove` | `layerfs sandbox remove <sandbox> [--force]` | `sandbox.close` |
 | `sandbox.files` | `layerfs sandbox files <sandbox> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]` | same name |
 | `sandbox.log` | `layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]` | `logs.sandbox` |
-| `sandbox.doctor` | `layerfs sandbox doctor <sandbox>` | new |
+| `sandbox.doctor` | `layerfs sandbox doctor <sandbox> [--full]` | new |
+| `sandbox.tree` | `layerfs sandbox tree <sandbox> [--full]` | new |
 | `workspace.list` | `layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]` | new |
 | `workspace.mount` | `layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]` | same name |
 | `workspace.exec` | `layerfs workspace exec <workspace> <command> [--cwd D] [--env K=V] [--stdin] [--stream]` | same name |
@@ -204,6 +205,7 @@ Every call of the table, its shell line and what it was:
 | `workspace.commit` | `layerfs workspace commit <workspace> [-m msg] [--expected C] [--force]` | same name |
 | `workspace.unmount` | `layerfs workspace unmount <workspace> [--discard] [--force]` | same name |
 | `workspace.status` | `layerfs workspace status <workspace> [--path P]` | same name |
+| `workspace.doctor` | `layerfs workspace doctor <workspace>` | new |
 | `branch.list` | `layerfs branch list <project> [--prefix P] [--exclude-prefix P] [--limit 100] [--cursor C]` | same name |
 | `branch.get` | `layerfs branch get <project> <branch>` | same name |
 | `branch.fork` | `layerfs branch fork <project> <name> [from] [--at C]` | same name |
@@ -217,7 +219,7 @@ Every call of the table, its shell line and what it was:
 | `home.get` | `layerfs home get [--with platforms,tree]` | `home.get`, `machine.platforms` |
 | `home.log` | `layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--since T] [--limit 200] [--cursor C]` | `logs.list` |
 | `home.clear_log` | `layerfs home clear-log` | `logs.reset` |
-| `home.doctor` | `layerfs home doctor` | new |
+| `home.doctor` | `layerfs home doctor [--full]` | new |
 | `machine.list` | `layerfs machine list [--with live]` | same name |
 | `machine.get` | `layerfs machine get <machine> [--with live]` | `machine.get`, `machine.status` |
 | `machine.images` | `layerfs machine images <machine> [--with docker]` | same name |
@@ -231,7 +233,8 @@ Every call of the table, its shell line and what it was:
 | `machine.create` | `layerfs machine create <name> <platform> [--cpus 2] [--memory 4G] [--disk 20G] [--image I] [--os-image I]` | same name |
 | `machine.remove` | `layerfs machine remove <machine>` | same name |
 | `machine.update` | `layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P]` | same name |
-| `machine.doctor` | `layerfs machine doctor <machine>` | new |
+| `machine.doctor` | `layerfs machine doctor <machine> [--full]` | new |
+| `machine.tree` | `layerfs machine tree <machine> [--full]` | new |
 | `store.list` | `layerfs store list [--machine M] [--with stats]` | same name |
 | `store.get` | `layerfs store get <store> [--with live,stats]` | `store.get`, `store.status`, `store.stats` |
 | `store.create` | `layerfs store create <name> [--machine M]` | same name |
@@ -242,13 +245,15 @@ Every call of the table, its shell line and what it was:
 | `store.move` | `layerfs store move <store> <machine>` | `store.push`, `store.pull` |
 | `store.remove` | `layerfs store remove <store>` | same name |
 | `store.compact` | `layerfs store compact <store>` | same name |
-| `store.doctor` | `layerfs store doctor <store> [--machine M]` | new |
+| `store.doctor` | `layerfs store doctor <store> [--machine M] [--full]` | new |
+| `store.tree` | `layerfs store tree <store> [--full]` | new |
 | `backup.connect` | `layerfs backup connect <name> <url> --access-key K --key-stdin` | same name |
 | `backup.disconnect` | `layerfs backup disconnect <bucket>` | same name |
 | `backup.list` | `layerfs backup list [--bucket B]` | same name |
 | `backup.create` | `layerfs backup create <store> <bucket> [--file F]` | same name |
 | `backup.restore` | `layerfs backup restore <bucket> <file> <store>` | same name |
-| `backup.doctor` | `layerfs backup doctor <bucket> [--full]` | new |
+| `backup.doctor` | `layerfs backup doctor <bucket>` | new |
+| `backup.test_write` | `layerfs backup test-write <bucket>` | new |
 
 Every argument the table renamed or dropped, from the frozen rows
 (`calls.json` `dropped`):
@@ -298,7 +303,7 @@ Every argument the table renamed or dropped, from the frozen rows
 | `sandbox.files` | `--offset` | `--byte-offset` | a byte window says bytes |
 | `sandbox.files` | `--length` | `--byte-length` | a byte window says bytes |
 | `sandbox.log` | `--before` | `--cursor` | one paging convention: the cursor reads the lines before a page; today's `--cursor` read the lines after it |
-| `sandbox.doctor` | `--timeout (layerfs doctor sandbox)` | gone | each thing has its own time budget (30 s for the whole call today) |
+| `sandbox.doctor` | `--timeout (layerfs doctor sandbox)` | gone | each node has its own time budget (2 s for a Sandbox, 5 s for a daemon or Workspace) |
 | `sandbox.doctor` | `--text (layerfs doctor sandbox)` | `--text` | the global option, as on every call |
 | `workspace.exec` | `<ws>` | `<workspace>` | a thing goes by its own word; the handle is always `sandbox:name` |
 | `workspace.exec` | `--message` | gone | it was only echoed back in the result |
@@ -336,9 +341,9 @@ Every argument the table renamed or dropped, from the frozen rows
 | `commit.diff` | `<left_path> · <right_path>` | `--path P` | one path on both sides; comparing two different paths is dropped |
 | `commit.diff` | `--allow-missing` | `(dropped)` | a path present on one side only is a row with change added or removed |
 | `home.log` | `--op` | `--call` | `op` is only ever the state companion; a log row names its call |
-| `home.doctor` | `--timeout (layerfs doctor host)` | gone | each thing has its own time budget (30 s for a whole call today, 10 s for a connection check) |
-| `home.doctor` | `--quick (layerfs doctor store integrity)` | gone | the whole-Store scan leaves the doctors; `store doctor` stops after the schema check |
-| `home.doctor` | `--write-test (layerfs doctor backup connection)` | `backup doctor --full` | R5 |
+| `home.doctor` | `--timeout (layerfs doctor host)` | gone | each node has its own time budget (5 s; 2 s for a Sandbox or project) |
+| `home.doctor` | `--quick (layerfs doctor store integrity)` | gone | the whole-Store scan leaves the doctors: `store verify`, planned (Ephemeral-AI-Lab/layerfs#897) |
+| `home.doctor` | `--write-test (layerfs doctor backup connection)` | `backup test-write <bucket>` | the write test changes the bucket, so it is a call of its own |
 | `home.doctor` | `--text (layerfs doctor)` | `--text` | the global option, as on every call |
 | `machine.get` | `<name> (machine.get, machine.status)` | `<machine>` | an existing thing is named by its own word, never `name` |
 | `machine.images` | `<name>` | `<machine>` | an existing thing is named by its own word, never `name` |
@@ -352,7 +357,7 @@ Every argument the table renamed or dropped, from the frozen rows
 | `machine.remove` | `<name>` | `<machine>` | an existing thing is named by its own word, never `name` |
 | `machine.update` | `<name>` | `<machine>` | an existing thing is named by its own word, never `name` |
 | `store.get` | `<name> (store.get, store.status, store.stats)` | `<store>` | an existing thing is named by its own word, never `name` |
-| `store.get` | `--machine (store.status)` | `store doctor <store> --machine M` | whether one machine reaches a Store is a check, and the doctor makes it |
+| `store.get` | `--machine (store.status)` | `store doctor <store> --machine M` | whether one machine reaches a Store is a check, and the doctor makes it (a `store_reach` node) |
 | `store.connect` | `<name>` | `<store>` | an existing thing is named by its own word, never `name` |
 | `store.connect` | `--password` | `--user · --password-stdin` | secrets come only on stdin; this computer is the one place a Store's login is saved (owner, 2026-11-24) |
 | `store.disconnect` | `<name>` | `<store>` | an existing thing is named by its own word, never `name` |
@@ -450,7 +455,7 @@ and the public code each now leaves under, is in
 | --- | --- | --- |
 | `events.subscribe` / `poll` / `unsubscribe`, SSE and NDJSON streams (#521); the trace subscription of `@layerfs/backend` (1.1.0) | none | **Removed** (O26). Trace files are the feed: `<home>/trace/calls.jsonl` holds one line per call, read with `home.log` (#659); `LAYERFS_TRACE` records worker connections and step times ([home and records](../../architecture/control/home/README.md#traces-and-the-call-log)) |
 | job registry: `start_init` / `get_init` / `subscribe_init` | one `on_progress` stream on the call itself | **Removed** (O22). Another process cannot watch a call it did not start; a running operation is the `busy` state with its `op` (`store get`, `machine get`, `sandbox get`) |
-| progress of any call | `on_progress` on the 19 calls whose row says progress (the long-running calls and the five doctors that check children); the shell form is `--progress` (JSON lines on stderr) | **Changed.** One event shape, `{ phase, done, total }`; a doctor adds `node`, `workspace.exec` adds `exec`. [Shell switches](calls.md#shell-switches), [Events](../../architecture/api/calls/errors-and-events.md#progress-events) |
+| progress of any call | `on_progress` on the 19 calls whose row says progress (the long-running calls and the doctors that walk nodes); the shell form is `--progress` (JSON lines on stderr) | **Changed.** One event shape, `{ phase, done, total }`; a doctor adds `node` (the finished node), `workspace.exec` adds `exec`. [Shell switches](calls.md#shell-switches), [Events](../../architecture/api/calls/errors-and-events.md#progress-events) |
 | `exec` output | `{ exit_code, stdout, stderr }` in the answer; `stdout` / `stderr` functions, `stream: true`, `--stream` | **Changed.** Output is delivered after the command ends, never live. A stream of at most 1 MiB is answered whole; a longer one answers its last 1 MiB and names the file that holds all of it (`stdout_file`, read with `sandbox files`). Run for this page on macOS `macos-host` ([quickstart](quickstart.md#4-a-sandbox-a-workspace-and-a-commit)) |
 | exit code | `layerfs workspace exec` exits with the command's own code in every form; 125 still means refused, with nothing on stdout | A command that exits 2 or 125 looks like a usage error or a refusal; stderr tells them apart ([CLI: Streams](../../architecture/api/front-ends/README.md#the-layerfs-command)) |
 
@@ -467,16 +472,17 @@ not the native call.
 | --- | --- | --- |
 | `client.results(after?)`, a ring of per-call results (#521) | none | **Not restored** (owner decision, [#31](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/31#issuecomment-6657201351)) |
 | the call trace and operator reads of `@layerfs/backend` | the home's call log: one line per call in `<home>/trace/calls.jsonl` (CLI words with redacted values, outcome, time, client, an optional tag), read with `home.log` and cleared with `home.clear_log`; `LAYERFS_TRACE=<file>` appends one `worker.connection` line per connection to a machine's worker | **Changed** (#659). [home and records](../../architecture/control/home/README.md#traces-and-the-call-log) |
-| a health check (`layerfs doctor` of the 2.0 previews, Node `doctor()`, Python `layerfs.doctor()`) | six table calls: `home.doctor`, `project.doctor` (`--full` reads the data), `sandbox.doctor`, `machine.doctor`, `store.doctor`, `backup.doctor` (`--full` tests a write). Each checks its own thing, then each thing on it shallowly, and changes nothing | **Replaced**, with no alias (R1). [The doctors](calls.md#the-doctors) |
+| a health check (`layerfs doctor` of the 2.0 previews, Node `doctor()`, Python `layerfs.doctor()`) | table calls over one node tree: `home.doctor`, `machine.doctor`, `store.doctor`, `sandbox.doctor` (each `--full` for every level below), `workspace.doctor`, `project.doctor`, `backup.doctor`, and the trees `machine.tree`, `sandbox.tree`, `store.tree`, `home.get --with tree`. Each node answers `status` and, when not `ok`, a `check` code, `message` and a proven `fix` or `no_fix_reason`; nothing is changed. `project doctor --full` (now `project verify`, planned) and `backup doctor --full` (now `backup test-write`) are gone with no alias | **Replaced**, with no alias (R1). [The doctors](calls.md#the-doctors) |
 | leftovers in the doctor's report, `doctor.fix` | none: LayerFS removes what interrupted operations left itself, at fixed points in later calls and only where it can prove nothing owns it; each removal is a line of `log/sweep.jsonl` ([`home`](calls.md#home-6)). The 2.0 previews' `home.leftovers` and `home.prune` were removed in spec v20 (owner 2026-11-19) with no alias; both exit 2 | **Removed** (v20) |
 | `close()` | `close()` closes idle Stores; the command does it after every call | **Changed** (section 2) |
 
-A doctor **exits 0 once its report is made**, whatever it found; the short
-form is `{"ok": true}` alone when nothing was found and every check was
-made. It is 125 when the thing is not in the home (`NotFound`), and 2 for a
-wrong command line. Run for this page: `layerfs home doctor`, `machine
-doctor macos-host`, `store doctor shop` and `project doctor shop/api --full` on a
-scratch home ([the calls](calls.md#project-8)).
+A doctor **exits 0 once its report is made**, whatever it found, unless
+`--fail-on error`, `warning` or `not_checked` (CLI only) makes it exit 1
+when the rollup reaches that status; the short form is `{"ok": true}` when
+every node is `ok` or `notice`. It is 125 when the node is not in the home
+(`NotFound`), and 2 for a wrong command line. The answers of this section
+are written from the S1 contract (Ephemeral-AI-Lab/layerfs#896) and were
+not run for this page ([the doctors](calls.md#the-doctors)).
 
 ## 9. The Workspace flow
 
@@ -536,7 +542,7 @@ scratch homes: the four [examples](examples/README.md) and the
 [quickstart](quickstart.md) (shell, Node and Python, a Sandbox and a
 Workspace on the host machine included), `layerfs sandbox close x` and `layerfs
 doctor` (both exit 2, no such call), Node `layerfs.sandbox.close` (not a
-function), the doctors of section 8, and the folder scope refusals in
+function), and the folder scope refusals in
 [the calls](calls.md#folder-scope). The install steps of section 1 were
 run on Linux x64 for the earlier version of this
 page (tree pinned in the
@@ -547,7 +553,7 @@ The Sandbox and Workspace rows above (records layout 4, host mode) were
 run again on 2026-11-30 with the debug builds of `c0df3f4046` (rerun at `2855e15c4b`, the same answers apart from ids, ports and times) on macOS
 arm64: the [quickstart](quickstart.md) sections 4 to 7 (shell, Node and
 Python, a Sandbox and the host environment), and the runs in
-[the calls](calls.md#sandbox-7).
+[the calls](calls.md#sandbox-8).
 
 **NOT RUN for this version:** the installed artifacts; Linux, Lima, Apple
 Container, Windows; PostgreSQL through Node or Python; Python 3.10 to 3.13
@@ -564,8 +570,8 @@ by an intermediate build has neither, and the first `sandbox create` then refuse
 This build detects that state: a local sqlite project's record is `broken` `failed` when
 its `manifest` is missing or does not decode, or its `installed` manifest is missing or
 does not decode. `project get` and `project list` answer `reason: failed` with
-`fix: layerfs project delete <store>/<project>`; `project doctor` fails `project.record`
-with the same fix; `sandbox create` refuses `Failed` (not `NotFound`) and keeps that fix
+`fix: layerfs project delete <store>/<project>`; `project doctor` fails `project.manifest`
+(with `no_fix_reason` until a test proves a fix); `sandbox create` refuses `Failed` (not `NotFound`) and keeps that fix
 instead of naming the machine doctor. The record exists, so `project delete` retires the
 project in its Store as well as removing the entry. A PostgreSQL
 project's record carries its `stack` and no manifest, and a sqlite project placed on a

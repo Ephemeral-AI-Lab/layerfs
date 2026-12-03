@@ -321,6 +321,10 @@ fn fp27_a_quarantined_workspace_reader_is_never_reopened_or_borrowed_by_its_sibl
     assert_eq!(failures.len(), 1);
     let first = failures[0].1.clone();
     assert_eq!(failures[0].0, QUARANTINED);
+    assert_eq!(
+        fx.harness.service.store_session(),
+        layerfs_protocol::daemon::StoreSession::Quarantined,
+    );
     assert!(matches!(first.as_ref(), PortError::Storage(error) if error.is_unknown_outcome()));
     let stopped_at = fx.readers.lock().unwrap()[QUARANTINED]
         .diagnostics()

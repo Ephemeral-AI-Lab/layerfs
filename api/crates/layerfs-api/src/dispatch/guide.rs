@@ -164,9 +164,24 @@ const ARGS: &[(&str, &str, &str)] = &[
         "export this Commit instead of the Branch's head",
     ),
     (
-        "project.doctor",
+        "*",
         "full",
-        "also read and check everything its Branches reach; can take minutes",
+        "every level below, each node with its own check; else the node and its direct children",
+    ),
+    (
+        "machine.tree",
+        "full",
+        "every level below; else the machine and what is directly on it",
+    ),
+    (
+        "sandbox.tree",
+        "full",
+        "every level below; else the Sandbox and its daemons",
+    ),
+    (
+        "store.tree",
+        "full",
+        "every level below: a project has nothing under it, so the same nodes",
     ),
     (
         "branch.list",
@@ -606,11 +621,6 @@ const ARGS: &[(&str, &str, &str)] = &[
         "store",
         "the sqlite Store it becomes on this computer",
     ),
-    (
-        "backup.doctor",
-        "full",
-        "also write one small object, read it back and delete it",
-    ),
 ];
 
 /// One example command line of each call.
@@ -640,7 +650,7 @@ const EXAMPLES: &[(&str, &str)] = &[
         "project.hide_path",
         "layerfs project hide-path shop/web /secrets.env",
     ),
-    ("project.doctor", "layerfs project doctor shop/web --full"),
+    ("project.doctor", "layerfs project doctor shop/web"),
     (
         "branch.list",
         "layerfs branch list shop/web --prefix agent-",
@@ -712,7 +722,8 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("sandbox.remove", "layerfs sandbox remove box"),
     ("sandbox.files", "layerfs sandbox files box"),
     ("sandbox.log", "layerfs sandbox log box --limit 50"),
-    ("sandbox.doctor", "layerfs sandbox doctor box"),
+    ("sandbox.tree", "layerfs sandbox tree box --full"),
+    ("sandbox.doctor", "layerfs sandbox doctor box --full"),
     ("workspace.list", "layerfs workspace list --sandbox box"),
     (
         "workspace.mount",
@@ -729,6 +740,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("workspace.unmount", "layerfs workspace unmount box:work"),
     ("workspace.status", "layerfs workspace status box:work"),
+    ("workspace.doctor", "layerfs workspace doctor box:work"),
     ("machine.list", "layerfs machine list --with live"),
     ("machine.get", "layerfs machine get docker --with live"),
     ("machine.images", "layerfs machine images docker"),
@@ -748,7 +760,8 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("machine.remove", "layerfs machine remove dev"),
     ("machine.update", "layerfs machine update dev --cpus 8"),
-    ("machine.doctor", "layerfs machine doctor docker"),
+    ("machine.tree", "layerfs machine tree docker"),
+    ("machine.doctor", "layerfs machine doctor docker --full --fail-on error"),
     ("store.list", "layerfs store list --with stats"),
     ("store.get", "layerfs store get shop --with stats"),
     ("store.create", "layerfs store create shop"),
@@ -767,6 +780,7 @@ const EXAMPLES: &[(&str, &str)] = &[
         "store.repair_mount_holders",
         "layerfs store repair-mount-holders shop/api main preview",
     ),
+    ("store.tree", "layerfs store tree shop"),
     ("store.doctor", "layerfs store doctor shop"),
     (
         "backup.connect",
@@ -779,7 +793,8 @@ const EXAMPLES: &[(&str, &str)] = &[
         "backup.restore",
         "layerfs backup restore r2 shop shop-restored",
     ),
-    ("backup.doctor", "layerfs backup doctor r2 --full"),
+    ("backup.doctor", "layerfs backup doctor r2"),
+    ("backup.test_write", "layerfs backup test-write r2"),
 ];
 
 /// One line on family `family`.

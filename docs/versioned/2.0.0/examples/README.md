@@ -9,7 +9,7 @@ project, files, Branches, a diff, a merge into a new Branch, a publication,
 history and refusals. Each was **run for this manual** and the output below
 is what it printed. The [Workspace route](#the-workspace-route) at the end
 was run too, in Node and Python (the shell run is in
-[the calls](../calls.md#workspace-8)).
+[the calls](../calls.md#workspace-9)).
 
 | File | Front end |
 | --- | --- |

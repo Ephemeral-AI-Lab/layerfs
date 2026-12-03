@@ -148,6 +148,7 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
                 phase: DaemonPhase::ControlReady,
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
+                store_session: layerfs_protocol::daemon::StoreSession::Unknown,
             }),
             Request::EndSession => {
                 seen.ended.store(true, Ordering::SeqCst);
