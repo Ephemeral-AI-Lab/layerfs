@@ -11,6 +11,7 @@ mod fault_kill;
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
 mod large;
+mod marker_scan;
 #[allow(dead_code)]
 #[path = "../support/fault/read_sweep.rs"]
 mod read_sweep_rh;

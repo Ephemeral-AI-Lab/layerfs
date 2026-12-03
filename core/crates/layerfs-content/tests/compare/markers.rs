@@ -4,7 +4,7 @@ use crate::support::{
     topology::{update_resident, Rowset, Shape, ROOT},
 };
 use layerfs_content::compare::text::MAXIMUM_TEXT_BYTES;
-use layerfs_content::compare::TreeTable;
+use layerfs_content::compare::{Memo, TreeTable};
 use layerfs_content::file::read_all_bounded;
 use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::{FilesystemResources, FilesystemRootId};
@@ -107,15 +107,17 @@ fn small_conflict_markers_keep_the_whole_file_read_path() {
         disabled_scope(|scope| paths_with_markers(&store, root, &["/small".to_owned()], scope))
             .unwrap();
     assert_eq!(found, ["/small"]);
-    // The same Store work as the path lookup plus one bounded whole-file read.
+    // The same Store work as the path lookup, its pages shared through one
+    // memo (#272), plus one bounded whole-file read.
     let reference = CountingProvider::new(&tree.store);
-    let table = TreeTable::open(&reference, root).unwrap();
+    let pages = Memo::new(&reference);
+    let table = TreeTable::open(&pages, root).unwrap();
     let name = PathName::new("small").unwrap();
     let serial = table
-        .lookup(&reference, table.root_serial(), &name)
+        .lookup(&pages, table.root_serial(), &name)
         .unwrap()
         .unwrap();
-    let value = table.value(&reference, serial).unwrap().unwrap();
+    let value = table.value(&pages, serial).unwrap().unwrap();
     let mut bytes = Vec::new();
     disabled_scope(|scope| {
         read_all_bounded(

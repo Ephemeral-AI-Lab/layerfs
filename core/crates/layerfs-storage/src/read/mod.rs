@@ -6,6 +6,7 @@ pub(crate) mod prefetch;
 mod provider;
 pub(crate) mod source;
 
+pub(crate) use length::canonical as canonical_lengths;
 pub use objects::call_failure;
 pub(crate) use prefetch::chains as prefetch_chains;
 pub use provider::{KeptReads, ReadCache, Reader};

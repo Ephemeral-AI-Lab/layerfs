@@ -38,7 +38,7 @@ content-defined chunking, complete-file construction and bounded reads.
  |  --> caller's FinalizedConsumer, children before parents          |
  +-------------------------------------------------------------------+
  | Reads: caller's AuthenticatedObjects --> classify root -->        |
- |  navigation waves (32 pages) --> payload waves (32 chunks, 1 MiB) |
+ |  navigation waves (32 pages) --> payload calls (by length, 1 MiB) |
  |  --> sink, in logical order                                       |
  +-------------------------------------------------------------------+
 ```
@@ -137,15 +137,25 @@ writes into one pre-sized object.
    read root once --> WholeFile: slice the payload
                   --> FileState: check range, root page agrees with state
    navigation wave: up to 32 pages per provider call, level by level
-   payload waves:   at most 32 distinct chunks and 1 MiB each
-   write slices in logical order, release the wave, next wave
+   payload calls:   ObjectBatcher over a lookahead of <= 1,024 chunks
+                    > 32 chunks: one canonical_lengths lookup, then calls
+                      cut by exact bytes <= 32 x 32,789 B (a longer
+                      object is refused before any call; the provider
+                      refuses an over-budget call before it fetches; each
+                      object's length is checked after)
+                    no lengths, or <= 32 chunks: waves of <= 32 chunks and
+                      128 demands, cut where a wave read cuts them
+   write slices in logical order, release the call, next call
    bytes written == end - start ?   else InvalidRecord("mapping coverage")
 ```
 
 | Function or type | What it does | Source |
 | --- | --- | --- |
 | `read_all`, `read_all_bounded(max)` | whole file; the bounded form refuses a longer file with `BoundedCapacityExceeded { what: "read.logical_length" }` | [`read.rs`](../../../../core/crates/layerfs-content/src/file/read.rs) |
-| `read_range` | exactly `start..end` or refused, never partly served under `Ok`; returns `ReadCounters` | same |
+| `read_range` | exactly `start..end` or refused, never partly served under `Ok`; returns `ReadCounters` (with `length_lookups`, `length_ids`, `max_payload_bytes`) | same |
+| `mapping::read_range_within`, `FileView::read_range_within` | the same read within a `ReadBudget`; `SMALL` for a reader that may stop early (`text/window.rs`'s scan) | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs), [`view.rs`](../../../../core/crates/layerfs-content/src/file/view.rs) |
+| `ObjectBatcher`, `ReadBudget`, `Served` | ordered demands grouped into bounded calls; knows nothing of chunks: decoding and its checks are the consumer's | [`object/batch.rs`](../../../../core/crates/layerfs-content/src/object/batch.rs) |
+| `AuthenticatedObjects::canonical_lengths`, `read_canonical_batch_within` | lengths in request order without bodies, all or nothing, `None` when the provider has no answer (the default); a fetch within a byte budget, checked after the fetch by default | [`object/access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
 | `inspect`, `classify` | `FileContent::WholeFile { logical_len }` or `Chunked(FileState)` | [`construction/bytes.rs`](../../../../core/crates/layerfs-content/src/file/construction/bytes.rs) |
 | `FileView` | one base root read and classified once per operation (`open`, or `from_canonical` for a root already read) | [`view.rs`](../../../../core/crates/layerfs-content/src/file/view.rs) |
 | `RangeCursor` + `PageCache` | several ascending ranges of one file; a shared page is read once; a range starting before the previous end is refused | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
@@ -154,11 +164,14 @@ writes into one pre-sized object.
 | Read window | Value | Source |
 | --- | --- | --- |
 | `READ_NAVIGATION_WAVE` | 32 pages per provider call | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
-| `READ_WAVE_OBJECTS`, `READ_WAVE_BYTES` | 32 chunks, 32 × 32 KiB = 1 MiB per payload wave; demands served per wave at most 128 | same |
+| `READ_WAVE_OBJECTS`, `READ_WAVE_BYTES` | 32 chunks, 32 × 32 KiB = 1 MiB per payload wave when no lengths are known; demands served per wave at most 128; every call's payload stays within `READ_WAVE_BYTES` | same |
+| `ReadBudget::STREAM` | lookahead of 1,024 chunks and 4,096 demands; calls of at most 32 × 32,789 B canonical (one wave of the largest chunks) | [`object/batch.rs`](../../../../core/crates/layerfs-content/src/object/batch.rs) |
+| `ReadBudget::SMALL` | lookahead of 256 chunks and 1,024 demands; calls of at most 256 KiB | same |
 | `READ_NAVIGATION_CACHE_PAGES` | 64 pages per default `PageCache`. On overflow, navigation keeps the current wave's hits and evicts the other pages. | same |
 
-A chunk demanded several times in one wave is read once. No bound grows with
-file length: a long read is a sequence of bounded waves.
+A chunk demanded several times in one call is read once; demanded again
+after its call, it is read again by a later call. No bound grows with file
+length: a long read is a sequence of bounded lookaheads and calls.
 
 ## Invariants
 
@@ -196,6 +209,7 @@ of at most 120 s.
 | --- | --- | --- | --- |
 | [`complete.rs`](../../../../core/crates/layerfs-content/tests/file/complete.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file complete` | any | Representation boundaries (0, 1, cutoff − 1, cutoff), the frozen chunk partition, slice and stream agreeing, an `Io` failure after early chunks |
 | [`read.rs`](../../../../core/crates/layerfs-content/tests/file/read.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file read` | any | Ranges across pages, invalid ranges, one provider call per navigation level, wave ceilings, refused non-canonical pages |
+| [`batch.rs`](../../../../core/crates/layerfs-content/tests/file/batch.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file batch` | any | Without lengths a read's calls equal a wave read's (a model of the wave rule); with lengths, calls cut by bytes within the budget, a wrong length, a failed lookup or an object longer than the budget refused; a lookahead budget below one wave still ends |
 | [`cdc_zeros.rs`](../../../../core/crates/layerfs-content/tests/file/cdc_zeros.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file cdc_zeros` | any | A zero stream is cut into full 32 KiB chunks: the period the zero-run path relies on |
 | [`edit_timing_c1.rs`](../../../../core/crates/layerfs-content/examples/edit_timing_c1.rs) | `cargo +1.85.1 run --release --locked -p layerfs-content --example edit_timing_c1 -- --case shrink` | any | One edit on a 3.3 MB chunked base: elapsed time, root and objects demanded and written (diagnostic, not a measurement) |
 

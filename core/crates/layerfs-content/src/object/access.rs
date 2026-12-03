@@ -61,6 +61,33 @@ pub trait AuthenticatedObjects {
         Ok(ids.iter().map(|_| None).collect())
     }
 
+    /// Canonical lengths of `ids`, in request order with duplicates kept,
+    /// from the provider's authoritative records and without fetching a
+    /// body (#272); all or nothing. `None` is no answer: the provider keeps
+    /// no lengths, or one of `ids` is absent or refused there, and a read of
+    /// them meets that where it always did. An error is a failure of the
+    /// lookup itself (its session, transport or bound) and is the caller's;
+    /// it is never followed by a second attempt.
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        let _ = ids;
+        Ok(None)
+    }
+
+    /// [`Self::read_canonical_batch_scoped`] of objects whose canonical
+    /// lengths add up to at most `bytes`, refused when they do not. A
+    /// provider that knows its lengths before it fetches refuses there;
+    /// this default checks what was returned.
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        let values = self.read_canonical_batch_scoped(ids, scope)?;
+        within(&values, bytes)?;
+        Ok(values)
+    }
+
     /// Reads one object; a point read is a one-ID batch.
     fn read_canonical(&self, id: ObjectId) -> ContentResult<Vec<u8>> {
         let mut values = self.read_canonical_batch(std::slice::from_ref(&id))?;
@@ -123,4 +150,19 @@ pub trait AuthenticatedObjects {
             returned: 0,
         })
     }
+}
+
+/// Refuses `values` whose canonical bytes add up to more than `bytes`.
+fn within(values: &[Vec<u8>], bytes: usize) -> ContentResult<()> {
+    let total = values
+        .iter()
+        .try_fold(0_usize, |total, value| total.checked_add(value.len()))
+        .ok_or(ContentError::LengthOverflow)?;
+    if total > bytes {
+        return Err(ContentError::ObjectLimitExceeded {
+            limit: bytes,
+            actual: total,
+        });
+    }
+    Ok(())
 }

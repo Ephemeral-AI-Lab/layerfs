@@ -412,4 +412,39 @@ impl AuthenticatedObjects for Cached<'_> {
     fn reads_each_at_once(&self) -> bool {
         self.ports.reads_each_at_once()
     }
+
+    /// Held roots' lengths from their bytes; otherwise one Store lookup. An
+    /// object recorded failed is no answer: its read refuses as before.
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        if self.recorded(ids).is_some() {
+            return Ok(None);
+        }
+        {
+            let held = self.held.borrow();
+            let lengths: Option<Vec<usize>> =
+                ids.iter().map(|id| held.0.get(id).map(Vec::len)).collect();
+            if lengths.is_some() && !ids.is_empty() {
+                return Ok(lengths);
+            }
+        }
+        self.ports
+            .canonical_lengths(ids)
+            .map_err(|error| error.object_demand())
+    }
+
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        if let Some(error) = self.recorded(ids) {
+            return Err(error);
+        }
+        if let Some(held) = self.held(ids) {
+            return Ok(held);
+        }
+        self.with(|cache| self.ports.objects_within(cache, ids, bytes))
+            .map_err(|error| error.object_demand())
+    }
 }

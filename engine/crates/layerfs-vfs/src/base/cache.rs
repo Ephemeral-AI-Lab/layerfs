@@ -380,6 +380,11 @@ impl Cache {
         self.ages.insert((*age, OBJECT, id), ());
         Ok(Some(value.clone()))
     }
+    /// A cached object's canonical length, without a copy or a recency
+    /// update (#272).
+    pub(crate) fn canonical_len(&self, id: ObjectId) -> Option<usize> {
+        self.objects.get(&id).map(|(value, _)| value.len())
+    }
     /// Whether the object is cached and no longer than `limit`.
     pub(crate) fn within(&self, id: ObjectId, limit: usize) -> bool {
         self.objects

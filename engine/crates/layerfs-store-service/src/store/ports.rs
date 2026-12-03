@@ -235,7 +235,25 @@ impl StorePorts {
         cache: &mut layerfs_storage::ReadCache,
         ids: &[ObjectId],
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
-        self.attempt(|| self.reader()?.objects_with(cache, ids))
+        self.objects_within(cache, ids, usize::MAX)
+    }
+    /// [`Self::objects_with`] within `budget` canonical bytes, refused
+    /// before any fetch otherwise (#272).
+    pub fn objects_within(
+        &self,
+        cache: &mut layerfs_storage::ReadCache,
+        ids: &[ObjectId],
+        budget: usize,
+    ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
+        self.attempt(|| self.reader()?.objects_with(cache, ids, budget))
+    }
+    /// Canonical lengths of `ids`, no body fetched (#272); `None` when one
+    /// is absent. A failure is this operation's, as a demand's is.
+    pub fn canonical_lengths(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Option<Vec<usize>>, Arc<PortError>> {
+        self.attempt(|| self.reader()?.canonical_lengths(ids))
     }
     /// Each object's own result, in request order (#818 H5), in one demand
     /// (`Storage::read_each_with`, the batched read's calls): an object's own
@@ -301,13 +319,29 @@ fn each<T>(
         })
         .collect()
 }
-impl AuthenticatedObjects for StorePorts {
-    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+impl StorePorts {
+    fn objects(&self, ids: &[ObjectId], budget: usize) -> ContentResult<Vec<Vec<u8>>> {
         self.attempt(|| {
             let reader = self.reader()?;
-            reader.objects(ids, self.captured_reads.as_ref())
+            reader.objects(ids, self.captured_reads.as_ref(), budget)
         })
         .map_err(|error| error.object_demand())
+    }
+}
+impl AuthenticatedObjects for StorePorts {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.objects(ids, usize::MAX)
+    }
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        StorePorts::canonical_lengths(self, ids).map_err(|error| error.object_demand())
+    }
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.objects(ids, bytes)
     }
 }
 impl FileLengths for StorePorts {

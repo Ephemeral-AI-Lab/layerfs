@@ -118,4 +118,53 @@ impl AuthenticatedObjects for Memo<'_> {
             self.inner.read_canonical_batch_scoped(misses, scope)
         })
     }
+
+    /// Held objects' lengths from memory; the rest asked of the provider
+    /// in one lookup, `None` when it has no answer.
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        let (mut misses, held): (Vec<ObjectId>, HashMap<ObjectId, usize>) = {
+            let pages = self.pages.borrow();
+            let held = ids
+                .iter()
+                .filter_map(|id| pages.get(id).map(|(bytes, _)| (*id, bytes.len())))
+                .collect::<HashMap<_, _>>();
+            let misses = ids.iter().filter(|id| !held.contains_key(id)).copied();
+            (misses.collect(), held)
+        };
+        misses.sort_unstable();
+        misses.dedup();
+        let mut asked = HashMap::new();
+        if !misses.is_empty() {
+            let Some(lengths) = self.inner.canonical_lengths(&misses)? else {
+                return Ok(None);
+            };
+            if lengths.len() != misses.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: misses.len(),
+                    returned: lengths.len(),
+                });
+            }
+            asked = misses.into_iter().zip(lengths).collect();
+        }
+        ids.iter()
+            .map(|id| {
+                held.get(id)
+                    .or_else(|| asked.get(id))
+                    .copied()
+                    .ok_or(ContentError::MissingObject)
+            })
+            .collect::<ContentResult<Vec<_>>>()
+            .map(Some)
+    }
+
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.serve(ids, |misses| {
+            self.inner.read_canonical_batch_within(misses, bytes, scope)
+        })
+    }
 }

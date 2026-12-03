@@ -2,6 +2,7 @@
 //!
 //! Entry module: declarations and re-exports only.
 
+pub mod batch;
 pub mod codec;
 pub mod inode_leaf;
 
