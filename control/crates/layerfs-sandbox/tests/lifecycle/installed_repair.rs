@@ -55,12 +55,11 @@ fn the_store_open_repairs_an_incomplete_sqlite_project_record() {
     )
     .write(&home)
     .unwrap();
-    assert_eq!(
-        discovery::project(Some(&home), Some("shop"), Some("api"))
-            .err()
-            .map(|r| r.code),
-        Some("NoSuchProject".to_owned())
-    );
+    let refusal = discovery::project(Some(&home), Some("shop"), Some("api"))
+        .err()
+        .expect("the incomplete project record is refused");
+    assert_eq!(refusal.code, "Failed");
+    assert_eq!(refusal.message, "no complete project manifest");
 
     let sandbox = if cfg!(target_os = "linux") {
         "namespaces"
@@ -85,12 +84,8 @@ fn the_store_open_repairs_an_incomplete_sqlite_project_record() {
         others: Vec::new(),
     };
     // the repair happens in the open, before any launch
-    if let Err(err) = serve::opened(&host) {
-        assert_ne!(
-            err.code, "NoSuchProject",
-            "must heal manifest instead of failing NoSuchProject: {err:?}"
-        );
-    }
+    let opened = serve::opened(&host).expect("Store open repairs the project record");
+    assert!(matches!(opened, serve::OpenedStore::File(_)));
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     let repaired = ProjectRecord::read(&home, "shop", "api").unwrap().unwrap();
     assert_eq!(repaired.created(), Some(&SdkValue::Int(55)));
