@@ -8,13 +8,13 @@
 //! clears the match. A path both sides changed that a rule matches takes the
 //! side with the newer modification time, ours on a tie, instead of merging.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::error::ContentResult;
 
 /// Path of the rules file.
 pub const RULES_FILE: &str = "/.lww";
-/// Rules files one load may read, the included ones counted.
+/// Distinct rules paths one load may read, including `/.lww`.
 pub const MAXIMUM_RULE_FILES: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,8 +53,14 @@ impl Rules {
         read: &mut dyn FnMut(&str) -> ContentResult<Option<String>>,
     ) -> ContentResult<Self> {
         let mut rules = Self::default();
-        let mut seen = BTreeSet::new();
-        rules.read_file(RULES_FILE, read, &mut seen)?;
+        let Some(text) = read(RULES_FILE)? else {
+            return Ok(rules);
+        };
+        let root = RULES_FILE.trim_start_matches('/');
+        let mut files = BTreeMap::new();
+        Self::discover(root, text, read, &mut files)?;
+        rules.append_latest_first(root, &mut files);
+        rules.rules.reverse();
         Ok(rules)
     }
 
@@ -72,50 +78,61 @@ impl Rules {
         self.rules.is_empty()
     }
 
-    fn read_file(
-        &mut self,
-        path: &str,
+    /// Reads files once, in forward include order, to preserve admission and
+    /// errors. A missing file consumes one slot and contributes no rules.
+    fn discover(
+        name: &str,
+        text: String,
         read: &mut dyn FnMut(&str) -> ContentResult<Option<String>>,
-        seen: &mut BTreeSet<String>,
+        files: &mut BTreeMap<String, String>,
     ) -> ContentResult<()> {
-        if seen.len() >= MAXIMUM_RULE_FILES || !seen.insert(path.to_owned()) {
-            return Ok(());
+        files.insert(name.to_owned(), String::new());
+        for include in text.split('\n').map(str::trim).filter_map(include_name) {
+            if files.len() < MAXIMUM_RULE_FILES && !files.contains_key(include) {
+                let text = read(&format!("/{include}"))?.unwrap_or_default();
+                Self::discover(include, text, read, files)?;
+            }
         }
-        let Some(text) = read(path)? else {
-            return Ok(());
+        files.insert(name.to_owned(), text);
+        Ok(())
+    }
+
+    /// In reverse expansion order the first visit supplies each rule's
+    /// deciding occurrence. A repeated visit can only reach already visited
+    /// files or an active ancestor that the include cycle would skip.
+    fn append_latest_first(&mut self, name: &str, files: &mut BTreeMap<String, String>) {
+        let Some(text) = files.remove(name) else {
+            return;
         };
-        for line in text.split('\n') {
-            let line = line.trim();
+        for line in text.rsplit('\n').map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("%include") {
-                let include = rest.trim();
-                if rest.starts_with(char::is_whitespace)
-                    && !include.is_empty()
-                    && !include.contains(char::is_whitespace)
-                {
-                    let path = format!("/{}", include.trim_start_matches('/'));
-                    self.read_file(&path, read, seen)?;
-                    continue;
-                }
+            if let Some(include) = include_name(line) {
+                self.append_latest_first(include, files);
+            } else {
+                self.rules.push(parse(line));
             }
-            self.rules.push(parse(line));
         }
-        Ok(())
     }
 
     /// The deciding rule for an absolute path, if any.
     pub fn matching(&self, path: &str) -> Option<&Rule> {
         let path: Vec<char> = path.trim_start_matches('/').chars().collect();
-        let mut hit = None;
-        for rule in &self.rules {
-            if rule.matches(&path, false) {
-                hit = (!rule.negated).then_some(rule);
-            }
-        }
-        hit
+        self.rules
+            .iter()
+            .rfind(|rule| rule.matches(&path, false))
+            .filter(|rule| !rule.negated)
     }
+}
+
+fn include_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("%include")?;
+    let include = rest.trim();
+    (rest.starts_with(char::is_whitespace)
+        && !include.is_empty()
+        && !include.contains(char::is_whitespace))
+    .then(|| include.trim_start_matches('/'))
 }
 
 fn parse(line: &str) -> Rule {

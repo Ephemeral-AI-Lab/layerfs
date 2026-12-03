@@ -71,11 +71,17 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 | pattern containing `/` | anchored at the root |
 | `*`, `?` | within one name |
 | `**` | spans names; `**/` at a name boundary is zero or more directories |
-| `%include <file>` | reads another file of the same tree in place, at most 16 files |
+| `%include <file>` | applies another file of the same tree in place at each occurrence. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
 
 The last matching rule decides. A path both sides changed that a rule matches
 takes the side whose entry has the newer modification time, ours on a tie. A
 deleted path takes the time of its nearest surviving parent directory.
+
+The loader reads each admitted path once. It visits those files in reverse
+include order to keep the last occurrence of each source rule, so nested
+repeats avoid expanding the full rule list. Matching starts with the highest
+priority rule and stops at the first match, including a negation.
+[`Rules::load` and `matching`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs)
 
 ## Places and names
 
