@@ -79,6 +79,7 @@ fn interrupted(
     f: &Fixture,
     (family, name): (&str, &str),
     phase: &str,
+    min_done: i64,
     wait_for_read: impl FnOnce(),
 ) -> SdkValue {
     let child = f
@@ -103,7 +104,8 @@ fn interrupted(
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|e| panic!("no {phase} progress: {e}"));
         let event = json::parse(&line).unwrap();
-        if event.get_text("phase") == Some(phase) {
+        if event.get_text("phase") == Some(phase) && event.get_int("done").unwrap_or(0) >= min_done
+        {
             break;
         }
     }
@@ -145,14 +147,10 @@ fn interrupted(
     report
 }
 
-#[test]
-fn sqlite_sigint_returns_a_partial_report_in_each_phase() {
-    let f = Fixture::new("verify-sigint-sqlite", 4096);
-    // Fill enough real pack pages that the signal meets integrity_check
-    // while it is stepping, even on a warm local SQLite file.
+fn add_payloads(f: &Fixture, files: usize, bytes_per_file: usize) {
     let mut word = 1u32;
-    let mut bytes = vec![0u8; 1024 * 1024];
-    for index in 0..64 {
+    let mut bytes = vec![0u8; bytes_per_file];
+    for index in 0..files {
         for chunk in bytes.chunks_exact_mut(4) {
             word ^= word << 13;
             word ^= word >> 17;
@@ -161,13 +159,22 @@ fn sqlite_sigint_returns_a_partial_report_in_each_phase() {
         }
         std::fs::write(f.0.join("source").join(format!("pack-{index}")), &bytes).unwrap();
     }
+}
+
+#[test]
+fn sqlite_sigint_returns_a_partial_report_in_each_phase() {
+    let f = Fixture::new("verify-sigint-sqlite", 4096);
+    // Fill enough real pack pages that the signal meets integrity_check
+    // while it is stepping, even on a warm local SQLite file.
+    add_payloads(&f, 64, 1024 * 1024);
     f.run(&["store", "create", "shop"]);
     f.init();
     for phase in ["physical", "structural", "content"] {
-        interrupted(&f, ("store", "shop"), phase, || {
+        interrupted(&f, ("store", "shop"), phase, 0, || {
             std::thread::sleep(Duration::from_millis(2));
         });
     }
+    interrupted(&f, ("project", "shop/app"), "content", 257, || {});
     let out = support::run(&mut f.command(&["project", "verify", "shop/app", "--text"]));
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
@@ -186,10 +193,11 @@ fn postgres_sigint_cancels_a_server_query_in_each_phase() {
         return;
     };
     let password = std::env::var("LAYERFS_VERIFY_TEST_POSTGRES_PASSWORD").unwrap();
-    let f = Fixture::new("verify-sigint-postgres", 512);
-    let mut admin = postgres::Config::from_str(&url).unwrap();
-    admin.user("postgres").password(&password);
-    let mut admin = admin.connect(postgres::NoTls).unwrap();
+    let f = Fixture::new("verify-sigint-postgres", 4096);
+    add_payloads(&f, 64, 2 * 1024 * 1024);
+    let mut config = postgres::Config::from_str(&url).unwrap();
+    config.user("postgres").password(&password);
+    let mut admin = config.connect(postgres::NoTls).unwrap();
     admin
         .batch_execute("CREATE EXTENSION IF NOT EXISTS amcheck")
         .unwrap();
@@ -250,7 +258,7 @@ fn postgres_sigint_cancels_a_server_query_in_each_phase() {
                 .unwrap()
                 .get(0)
         };
-        interrupted(&f, (family, name), phase, || {
+        interrupted(&f, (family, name), phase, 0, || {
             let until = Instant::now() + Duration::from_secs(3);
             while waiter(&mut lock) == 0 {
                 assert!(
@@ -269,47 +277,89 @@ fn postgres_sigint_cancels_a_server_query_in_each_phase() {
         let active: i64 = admin
             .query_one(
                 "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-                AND pid<>pg_backend_pid() AND (state='active' OR backend_xmin IS NOT NULL)",
+                AND backend_type='client backend' AND pid<>pg_backend_pid() AND (state='active' OR backend_xmin IS NOT NULL)",
                 &[],
             )
             .unwrap()
             .get(0);
         assert_eq!(active, 0, "{phase}: backend query or snapshot left running");
     }
-    interrupted(&f, ("project", "shop/app"), "content", || {
-        let until = Instant::now() + Duration::from_secs(3);
-        loop {
-            let active: bool = admin
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-                 AND pid<>pg_backend_pid() AND state='active' AND query<>'COMMIT'
-                 AND query NOT LIKE 'ROLLBACK%')",
-                    &[],
-                )
-                .unwrap()
-                .get(0);
-            if active {
-                break;
+
+    for (family, name) in [("project", "shop/app"), ("store", "shop")] {
+        let mut barrier = None;
+        interrupted(&f, (family, name), "content", 0, || {
+            if family == "project" {
+                // Poll inside PostgreSQL to observe overlap even when both
+                // queries finish between two client/server round trips.
+                admin.batch_execute(
+                    "DO $observe$
+                     DECLARE until timestamptz := clock_timestamp() + interval '20 seconds';
+                     BEGIN
+                        LOOP
+                            PERFORM pg_stat_clear_snapshot();
+                            IF (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                                AND application_name='layerfs verify reader' AND state='active'
+                                AND query LIKE 'SELECT%') >= 2 THEN
+                                RETURN;
+                            END IF;
+                            IF clock_timestamp() >= until THEN
+                                RAISE EXCEPTION 'no overlapping project reader queries';
+                            END IF;
+                            PERFORM pg_sleep(0.001);
+                        END LOOP;
+                     END
+                     $observe$"
+                ).unwrap();
+                return;
             }
-            assert!(
-                Instant::now() < until,
-                "no content query observed on the server"
-            );
-            std::thread::sleep(Duration::from_millis(2));
+            {
+                let endpoint = config.clone();
+                let schema = schema.clone();
+                // The exporter already holds a read lock on pack. Queue
+                // an exclusive request behind it so new reader queries
+                // queue in turn, while the exporter can finish planning.
+                barrier = Some(std::thread::spawn(move || {
+                    endpoint.connect(postgres::NoTls).unwrap().batch_execute(&format!(
+                        "BEGIN; SET LOCAL statement_timeout='8s'; LOCK TABLE \"{schema}\".pack IN ACCESS EXCLUSIVE MODE; ROLLBACK"
+                    )).unwrap();
+                }));
+            }
+            let until = Instant::now() + Duration::from_secs(12);
+            loop {
+                let parallel: bool = admin
+                    .query_one(
+                        "SELECT count(*) FILTER (WHERE backend_xmin IS NOT NULL)>=2
+                         AND count(*) FILTER (WHERE state='active' AND query LIKE 'SELECT%'
+                             AND wait_event_type='Lock')>=2
+                         FROM pg_stat_activity WHERE datname=current_database()
+                         AND application_name='layerfs verify reader'",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0);
+                if parallel {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "{family}: no overlapping imported reader queries observed"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        if let Some(barrier) = barrier {
+            barrier.join().unwrap();
         }
-    });
-    let active: i64 = admin
-        .query_one(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-         AND pid<>pg_backend_pid() AND (state='active' OR backend_xmin IS NOT NULL)",
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        active, 0,
-        "content: server query or snapshot survived the call"
-    );
+        let active: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+             AND backend_type='client backend' AND pid<>pg_backend_pid() AND (state='active' OR backend_xmin IS NOT NULL)",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(active, 0, "{family}: query or snapshot survived the audit");
+    }
 }
 
 use std::str::FromStr;

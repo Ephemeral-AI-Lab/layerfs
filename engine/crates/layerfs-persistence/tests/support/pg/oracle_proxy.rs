@@ -25,37 +25,27 @@ impl Proxy {
         let ended = done.clone();
         let bytes = received.clone();
         let thread = std::thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(5);
-            let client = loop {
-                match listener.accept() {
-                    Ok((s, _)) => break s,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if ended.load(Ordering::Relaxed) || Instant::now() >= until {
-                            return;
+            std::thread::scope(|scope| {
+                let first_deadline = Instant::now() + Duration::from_secs(5);
+                let mut accepted = false;
+                while !ended.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            accepted = true;
+                            let ended = ended.clone();
+                            let received = bytes.clone();
+                            scope.spawn(move || forward(client, port, ended, received));
                         }
-                        std::thread::sleep(Duration::from_millis(1));
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if !accepted && Instant::now() >= first_deadline {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("owned proxy accept: {e}"),
                     }
-                    Err(e) => panic!("owned proxy accept: {e}"),
                 }
-            };
-            client.set_nonblocking(false).unwrap();
-            let server =
-                TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))
-                    .unwrap();
-            for socket in [&client, &server] {
-                socket
-                    .set_read_timeout(Some(Duration::from_millis(100)))
-                    .unwrap();
-                socket
-                    .set_write_timeout(Some(Duration::from_millis(100)))
-                    .unwrap();
-            }
-            let source = client.try_clone().unwrap();
-            let target = server.try_clone().unwrap();
-            let end = ended.clone();
-            let forward = std::thread::spawn(move || copy(source, target, end, None));
-            copy(server, client, ended, Some(bytes));
-            forward.join().unwrap();
+            });
         });
         Self {
             port: own_port,
@@ -68,18 +58,40 @@ impl Proxy {
         self.received.load(Ordering::Relaxed)
     }
 }
+fn forward(client: TcpStream, port: u16, ended: Arc<AtomicBool>, bytes: Arc<AtomicUsize>) {
+    client.set_nonblocking(false).unwrap();
+    let server =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).unwrap();
+    for socket in [&client, &server] {
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+    }
+    let source = client.try_clone().unwrap();
+    let target = server.try_clone().unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| copy(source, target, &ended, &done, None));
+        copy(server, client, &ended, &done, Some(&bytes));
+    });
+}
+
 fn copy(
     mut source: TcpStream,
     mut target: TcpStream,
-    done: Arc<AtomicBool>,
-    count: Option<Arc<AtomicUsize>>,
+    ended: &AtomicBool,
+    done: &AtomicBool,
+    count: Option<&AtomicUsize>,
 ) {
     let mut buf = [0; 16384];
-    while !done.load(Ordering::Relaxed) {
+    while !ended.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
         match source.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Some(count) = &count {
+                if let Some(count) = count {
                     count.fetch_add(n, Ordering::Relaxed);
                 }
                 if target.write_all(&buf[..n]).is_err() {

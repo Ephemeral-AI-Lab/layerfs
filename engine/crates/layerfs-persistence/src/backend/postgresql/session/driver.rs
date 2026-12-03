@@ -117,6 +117,17 @@ pub(crate) struct Diagnostic {
     tls: Option<MakeTlsConnector>,
     released: std::cell::Cell<Option<bool>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cleanup_until: std::sync::Arc<std::sync::OnceLock<Instant>>,
+    stopped: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    peer_config: Option<tokio_postgres::Config>,
+}
+
+/// One admitted endpoint and the exporter's cancellation signal. Never logged.
+#[derive(Clone)]
+pub(crate) struct PeerDial {
+    config: tokio_postgres::Config,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cleanup_until: std::sync::Arc<std::sync::OnceLock<Instant>>,
 }
 
 impl Driver {
@@ -222,11 +233,67 @@ impl Driver {
         Err(last)
     }
     fn diagnostic_config(
-        mut config: tokio_postgres::Config,
+        config: tokio_postgres::Config,
         deadline: Option<Instant>,
         connect_deadline: Instant,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self, Error> {
+        Self::diagnostic_config_inner(config, deadline, connect_deadline, cancelled, None)
+    }
+
+    pub(crate) fn diagnostic_peer(&self) -> Option<PeerDial> {
+        let Self::Diagnostic(client) = self else {
+            return None;
+        };
+        Some(PeerDial {
+            config: client.peer_config.clone()?,
+            cancelled: client.cancelled.clone(),
+            cleanup_until: client.cleanup_until.clone(),
+        })
+    }
+
+    pub(crate) fn connect_peer(
+        dial: PeerDial,
+        deadline: Option<Instant>,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, BackendError> {
+        let limit = Instant::now() + super::connection::HANDSHAKE;
+        let admission = deadline.map_or(limit, |deadline| deadline.min(limit));
+        let mut config = dial.config;
+        config.application_name("layerfs verify reader");
+        let mut driver = Self::diagnostic_config_inner(
+            config,
+            deadline,
+            admission,
+            Some(&dial.cancelled),
+            Some(stopped),
+        )
+        .map_err(|error| error.backend())?;
+        if let Self::Diagnostic(client) = &mut driver {
+            client.cancelled = dial.cancelled;
+            client.cleanup_until = dial.cleanup_until;
+        }
+        Ok(driver)
+    }
+
+    fn diagnostic_config_inner(
+        mut config: tokio_postgres::Config,
+        deadline: Option<Instant>,
+        connect_deadline: Instant,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        stopped: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self, Error> {
+        // Only open peers against the admitted, concrete endpoint. Never
+        // rediscover hosts, select a new address, or fail over during import.
+        let single_address = config.get_hostaddrs().len() == 1
+            && config.get_hosts().len() <= 1
+            && config.get_ports().len() <= 1;
+        #[cfg(unix)]
+        let single_address = single_address
+            || (config.get_hostaddrs().is_empty()
+                && matches!(config.get_hosts(), [tokio_postgres::config::Host::Unix(_)])
+                && config.get_ports().len() <= 1);
+        let peer_config = (single_address && stopped.is_none()).then(|| config.clone());
         let remaining = connect_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(BackendError::Cancelled.into());
@@ -263,6 +330,7 @@ impl Driver {
                     &runtime,
                     Some(connect_deadline),
                     cancelled,
+                    stopped.as_deref(),
                     config.connect(tls.clone()),
                 )?;
                 let connection = runtime.spawn(async move {
@@ -275,6 +343,7 @@ impl Driver {
                     &runtime,
                     Some(connect_deadline),
                     cancelled,
+                    stopped.as_deref(),
                     config.connect(tokio_postgres::NoTls),
                 )?;
                 let connection = runtime.spawn(async move {
@@ -291,6 +360,9 @@ impl Driver {
             tls,
             released: std::cell::Cell::new(None),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stopped,
+            cleanup_until: Default::default(),
+            peer_config,
         }))
     }
     pub(crate) fn set_diagnostic_deadline(&mut self, deadline: Option<Instant>) {
@@ -641,6 +713,10 @@ impl Diagnostic {
             let mut future = std::pin::pin!(future);
             loop {
                 if self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                    || self
+                        .stopped
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
                     || self.deadline.is_some_and(|d| Instant::now() >= d)
                 {
                     break Err(());
@@ -664,7 +740,10 @@ impl Diagnostic {
                 // a ROLLBACK reply before claiming source snapshot release.
                 let token = self.client.cancel_token();
                 let released = self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_millis(750), async {
+                    let until = *self
+                        .cleanup_until
+                        .get_or_init(|| Instant::now() + Duration::from_millis(750));
+                    tokio::time::timeout_at(until.into(), async {
                         match &self.tls {
                             Some(tls) => token.cancel_query(tls.clone()).await?,
                             None => token.cancel_query(tokio_postgres::NoTls).await?,
@@ -689,12 +768,14 @@ fn connect<T>(
     runtime: &tokio::runtime::Runtime,
     deadline: Option<Instant>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    stopped: Option<&std::sync::atomic::AtomicBool>,
     future: impl Future<Output = Result<T, postgres::Error>>,
 ) -> Result<T, Error> {
     runtime.block_on(async {
         let mut future = std::pin::pin!(future);
         loop {
             if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                || stopped.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
                 || deadline.is_some_and(|until| Instant::now() >= until)
             {
                 return Err(Error::Deadline { released: true });

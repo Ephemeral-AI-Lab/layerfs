@@ -103,7 +103,7 @@ authority, objects or history
 | Heap tables, materialized views and sequences get `verify_heapam(check_toast, skip=none)`; ready, valid B-tree indexes get `bt_index_check(heapallindexed)`. Other relations are `Unknown` without a call. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 | Missing amcheck, a missing signature or denied execution is `Unknown`; SQLSTATE `XX001`/`XX002` or returned heap rows are a `Fail` for that relation. amcheck is never installed, `bt_index_parent_check` never called, offline checksums never claimed. Heap output is capped at 100 rows. | same |
 | Randomized multi-host admission is refused rather than changing the saved selection's meaning. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs) |
-| Cancellation is carried by a scoped, joined watcher; server cancel and `ROLLBACK` get up to 750 ms, and an unacknowledged release is reported. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+| Cancellation is carried by a scoped, joined watcher. The exporting session and its readers share up to 750 ms for server cancellation and `ROLLBACK`, and unacknowledged release leaves coverage incomplete. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 
 Reads already admitted in the pinned transaction can stay valid after access
 is revoked; a later denied read leaves coverage incomplete. Losing the backend
@@ -145,7 +145,7 @@ same admission), writing nothing to the Store
 | Rule | Source |
 | --- | --- |
 | The object checks are the whole-Store scan's; only the set differs: the closure of the project's heads instead of every `object_location` row. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs), [`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs) |
-| Heads, the visited set and the queue live in the scratch temporary database outside the Store, removed when its connection closes; resident state is one batch of 64 identities and the Reader's caches. | [`scratch.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/scratch.rs) |
+| Heads, the visited set and the queue live in the scratch temporary database outside the Store, removed when its connection closes; resident state is bounded content windows and operation-owned reader caches. | [`scratch.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/scratch.rs) |
 | An object two trees of the project share is read once; each project's audit has its own visited set. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs) |
 | An object whose own check failed still has its children visited; a context failure a missing child explains is left to that child's `missing` finding. | same |
 | Scoped history and lineage run first. Content observations use `project.data` and carry the object ID and original head label. An unavailable read leaves coverage incomplete. | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
@@ -156,6 +156,16 @@ It inventories live heads and, when a finding names an object, builds one
 disk-backed graph from their roots. An indexed reverse traversal identifies
 the heads reaching each reported object. The scratch connection closes
 before the result is returned.
+
+## Content windows
+
+A full Store audit reads locator inventory in 4,096-row pages and indexes it in private scratch by pack and identity. The pack sweep brings whole bodies in increasing pack order, checks each body's digest and records, and uses those bytes to reconstruct the associated winning objects. Dependencies outside the current window use the same snapshot and bounded reader caches. The exporter retains a bounded set of already-read locators for subsequent namespace checks. A lookup retains one locator and a duplicate flag. Two winning locator rows for an identity are a content error, and the Store inventory still counts each physical row. Non-positive, missing, and malformed pack links still reach the catalog and object checks.
+
+Content windows carry up to 1,024 identities and 8 MiB of staged encoded bodies, with one larger supported singleton allowed alone. Project scope takes frontiers of up to 1,024 identities from its visited table and admits smaller windows in pack order. Findings and progress retire in window order.
+
+SQLite keeps the read transaction on its owner thread. The owner fetches the next window while a checker reconstructs and validates the current one. Cache misses that need SQL go back to the owner. PostgreSQL uses three read-only reader sessions on the admitted endpoint. Each imports the exporter's repeatable-read snapshot before querying the Store. The exporter stays open for structural checks, topology and attribution and outlives every reader. If the admitted driver has no single pinned endpoint for peers, the exporter serves the same bounded pipeline.
+
+The first cancellation stops new windows and interrupts the owner's SQL and each active reader. PostgreSQL readers share a cancellation cleanup deadline, roll back before return, and are joined with the checkers. SQLite closes its private scratch connections before the partial answer is returned. See [pipeline.rs](../../../../engine/crates/layerfs-persistence/src/diagnostic/pipeline.rs), [inventory.rs](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/inventory.rs), and [readers.rs](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/readers.rs).
 
 ## Inventory and coverage
 

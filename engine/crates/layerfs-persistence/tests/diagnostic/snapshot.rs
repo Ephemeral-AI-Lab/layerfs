@@ -30,12 +30,22 @@ fn reader(path: &std::path::Path) -> SqliteHandles {
     SqliteHandles::open_diagnostic(path, &a.binding_key, a.cursor_key).unwrap()
 }
 fn put(writer: &SqliteHandles, n: usize) {
+    // More than one 8 MiB content window, even though this fixture's
+    // object count fits in the larger locator batch.
+    let mut random = n as u32 + 1;
+    let mut bytes = vec![0; 126 * 1024];
+    for chunk in bytes.chunks_exact_mut(4) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        chunk.copy_from_slice(&random.to_le_bytes());
+    }
     let storage = Storage::new(writer.storage.clone()).unwrap();
     let save = storage.begin_save().unwrap();
     save.accept(
         FinalizedObject::new(
             ObjectRole::WholeFile,
-            encode_whole_file_payload(format!("distinct retained object {n}").as_bytes()).unwrap(),
+            encode_whole_file_payload(&bytes).unwrap(),
         )
         .unwrap(),
     )

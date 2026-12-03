@@ -1,6 +1,7 @@
 //! Observational Store audits over one caller-owned database snapshot.
 pub use check::project::{ProjectCoverage, CHECK as PROJECT_CHECK};
-mod reader;
+pub(crate) mod pipeline;
+pub(crate) mod reader;
 mod scratch;
 pub(crate) mod verify;
 pub use super::backend::postgresql::server::reach::ConnectionStep;

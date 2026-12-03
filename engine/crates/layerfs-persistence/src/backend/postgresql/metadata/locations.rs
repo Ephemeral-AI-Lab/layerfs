@@ -22,6 +22,38 @@ pub(crate) fn locate(
     ids: &[ObjectId],
     out: &mut Vec<LocatedObject>,
 ) -> Result<(), PersistenceError> {
+    for row in locate_rows(tx, ids, LOCATE)? {
+        out.push(location(&super::super::session::rows::record(&row)?)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn diagnostic_rows(
+    tx: &Transaction<'_>,
+    ids: &[ObjectId],
+) -> crate::diagnostic::reader::LocationRows {
+    // Verification only needs the first locator and whether another
+    // exists. A missing pack cannot hide a locator. The independent
+    // inventory cursor still visits all rows.
+    let sql = LOCATE
+        .replace("OFFSET 0", "LIMIT 2")
+        .replace("o JOIN {schema}.pack p", "o LEFT JOIN {schema}.pack p");
+    locate_rows(tx, ids, &sql)?
+        .into_iter()
+        .map(|row| {
+            let row = super::super::session::rows::record(&row)?;
+            let id = ObjectId::from_bytes(&row.get::<Vec<u8>>(0)?)
+                .map_err(|_| PersistenceError::Malformed)?;
+            Ok((id, location(&row).map_err(Into::into)))
+        })
+        .collect()
+}
+
+fn locate_rows(
+    tx: &Transaction<'_>,
+    ids: &[ObjectId],
+    sql: &str,
+) -> Result<Vec<postgres::Row>, PersistenceError> {
     let ids: Vec<Vec<u8>> = ids
         .iter()
         .copied()
@@ -37,13 +69,9 @@ pub(crate) fn locate(
     // Each id finds its rows through the prefix index, then the full id is
     // compared (#90); `OFFSET 0` keeps that a probe per id rather than a hash
     // of the whole table.
-    let sql = LOCATE.replace("{schema}", tx.schema);
-    let rows = tx.typed(&sql, &[&ids, &keys], ids.len() as u64 * 40)?;
-    for row in rows {
-        let r = super::super::session::rows::record(&row)?;
-        out.push(location(&r)?);
-    }
-    Ok(())
+    let sql = sql.replace("{schema}", tx.schema);
+    tx.typed(&sql, &[&ids, &keys], ids.len() as u64 * 40)
+        .map_err(Into::into)
 }
 
 fn location(r: &Record) -> Result<LocatedObject, BackendError> {

@@ -86,6 +86,20 @@ fn deadline_driver_reads_one_view_and_ordinary_sync_writes_still_work() {
         save.finish().unwrap();
     };
     put(b"original PostgreSQL saved payload");
+    let mut mutation = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // Bypass immutable-row triggers only on the disposable test connection.
+    mutation
+        .batch_execute("SET session_replication_role=replica")
+        .unwrap();
+    let (pack, digest): (i64, Vec<u8>) = {
+        let row = mutation
+            .query_one(&format!("SELECT pack_id,digest FROM {schema}.pack"), &[])
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    let mut damaged = digest.clone();
+    damaged[0] ^= 1;
+    let update = format!("UPDATE {schema}.pack SET digest=$2 WHERE pack_id=$1");
     let deadline = Instant::now() + Duration::from_secs(10);
     let reader = PostgresHandles::open_diagnostic(
         &selection,
@@ -106,6 +120,9 @@ fn deadline_driver_reads_one_view_and_ordinary_sync_writes_still_work() {
             &mut |o| {
                 if o.id == "store.snapshot" {
                     put(b"published after diagnostic snapshot");
+                    // Readers that begin their own snapshot would see and
+                    // reject the corrupt body for the already-indexed pack.
+                    assert_eq!(mutation.execute(&update, &[&pack, &damaged]).unwrap(), 1);
                 }
                 observations.push(o);
             },
@@ -133,7 +150,45 @@ fn deadline_driver_reads_one_view_and_ordinary_sync_writes_still_work() {
     assert_eq!(after.write_transactions, before.write_transactions);
     assert_eq!(after.write_commits, before.write_commits);
     drop(reader);
+    assert_eq!(mutation.execute(&update, &[&pack, &digest]).unwrap(), 1);
     put(b"ordinary synchronous writer after diagnostics");
+    // A duplicate physical locator's invalid record position must reach the
+    // content checks even when it has the same pack and object ID.
+    let duplicate = format!(
+        "INSERT INTO {schema}.object_location(pack_id,canonical_length,role,group_number,record_number,object_id,ancestors)
+         SELECT pack_id,canonical_length,role,group_number,record_number+(copies.n=4096)::integer,object_id,ancestors
+         FROM {schema}.object_location CROSS JOIN generate_series(1,4096) copies(n) WHERE pack_id=$1"
+    );
+    assert_eq!(mutation.execute(&duplicate, &[&pack]).unwrap(), 4096);
+    let duplicate_view = PostgresHandles::open_diagnostic(
+        &selection,
+        &authority.binding_key,
+        authority.cursor_key,
+        None,
+        &mut fixture_resolver,
+    )
+    .unwrap();
+    let mut duplicate_observations = Vec::new();
+    duplicate_view
+        .diagnose(Options::default(), &mut |observation| {
+            duplicate_observations.push(observation)
+        })
+        .unwrap();
+    assert!(
+        duplicate_observations
+            .iter()
+            .any(|o| o.id == "store.objects"
+                && o.outcome == Outcome::Fail
+                && o.message.contains("duplicate object locator")),
+        "{duplicate_observations:?}"
+    );
+    assert!(
+        duplicate_observations
+            .iter()
+            .any(|o| o.id == "store.objects.summary" && o.message.starts_with("4099 winning")),
+        "{duplicate_observations:?}"
+    );
+    drop(duplicate_view);
     let mut connection = Vec::new();
     diagnostic::postgresql_connection(
         &selection,
@@ -388,4 +443,88 @@ fn denied_signature_read_is_unknown_instead_of_corruption() {
     admin
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {role}"))
         .unwrap();
+}
+
+#[test]
+fn parallel_reader_connection_limit_keeps_the_busy_refusal() {
+    let Some(mut f) = crate::pg_doctor::Fixture::new("reader_limit") else {
+        return;
+    };
+    let storage = Storage::new(f.writer.as_ref().unwrap().storage.clone()).unwrap();
+    let save = storage.begin_save().unwrap();
+    save.accept(
+        FinalizedObject::new(
+            ObjectRole::WholeFile,
+            encode_whole_file_payload(b"limited reader payload").unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    save.finish().unwrap();
+    let role = f.role();
+    let password = "parallel-reader-fixture-only";
+    f.admin
+        .batch_execute(&format!(
+            "ALTER ROLE {role} LOGIN CONNECTION LIMIT 1 PASSWORD '{password}'"
+        ))
+        .unwrap();
+    let mut selection = f.selection.clone();
+    selection.url = conninfo::with_option(&selection.url, "user", &role);
+    selection.url = conninfo::with_option(&selection.url, "password", password);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reader = PostgresHandles::open_diagnostic(
+        &selection,
+        crate::pg_doctor::BINDING,
+        [71; 32],
+        Some(deadline),
+        &mut fixture_resolver,
+    )
+    .unwrap();
+    let result = reader.diagnose(
+        Options {
+            deadline: Some(deadline),
+            ..Options::default()
+        },
+        &mut |_| {},
+    );
+    assert_eq!(result, Err(layerfs_storage::port::PersistenceError::Busy));
+}
+
+#[test]
+fn diagnostic_reports_a_duplicate_locator_whose_pack_is_missing() {
+    let Some(mut f) = crate::pg_doctor::Fixture::new("orphan_locator") else {
+        return;
+    };
+    let storage = Storage::new(f.writer.as_ref().unwrap().storage.clone()).unwrap();
+    let save = storage.begin_save().unwrap();
+    save.accept(
+        FinalizedObject::new(
+            ObjectRole::WholeFile,
+            encode_whole_file_payload(b"retained orphan locator fixture").unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    save.finish().unwrap();
+    let schema = &f.selection.schema;
+    // In the isolated fixture, retain the valid row and add a duplicate
+    // with a positive pack ID that the inventory can never resolve.
+    let mut mutation = f.admin.transaction().unwrap();
+    mutation
+        .batch_execute("SET LOCAL session_replication_role=replica")
+        .unwrap();
+    let insert = format!(
+        "INSERT INTO {schema}.object_location(pack_id,canonical_length,role,group_number,record_number,object_id,ancestors)
+         SELECT 9223372036854775807,canonical_length,role,group_number,record_number,object_id,ancestors
+         FROM {schema}.object_location"
+    );
+    assert_eq!(mutation.execute(&insert, &[]).unwrap(), 1);
+    mutation.commit().unwrap();
+    let reader = f.reader();
+    let (result, observations) = crate::pg_doctor::audit(&reader, false);
+    result.unwrap();
+    assert!(
+        crate::pg_doctor::has(&observations, "store.objects", Outcome::Fail),
+        "{observations:?}"
+    );
 }

@@ -56,6 +56,21 @@ pub(crate) struct LostBackend {
 }
 
 impl State {
+    pub(super) fn diagnostic(client: super::driver::Driver) -> Self {
+        Self {
+            client,
+            statements: HashMap::new(),
+            quarantined: false,
+            work: SqlWork {
+                connects: 1,
+                ..SqlWork::default()
+            },
+            backend: None,
+            lost: Vec::new(),
+            closed: 0,
+        }
+    }
+
     /// Quarantines the session after an uncertain outcome. An ordinary
     /// connection is closed (finding #3), so the server ends its backend.
     /// Kept open, that backend stayed until this process exited: a
@@ -511,18 +526,7 @@ impl Session {
         .map_err(|error| error.backend())?;
         Ok(Self {
             admission: Admission::default(),
-            state: Mutex::new(State {
-                client,
-                statements: HashMap::new(),
-                quarantined: false,
-                work: SqlWork {
-                    connects: 1,
-                    ..SqlWork::default()
-                },
-                backend: None,
-                lost: Vec::new(),
-                closed: 0,
-            }),
+            state: Mutex::new(State::diagnostic(client)),
             lane: Mutex::new(None),
             writable: false,
             paired_immutable_reads: false,

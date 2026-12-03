@@ -3,7 +3,7 @@
 //! project's live Branches, what a mount of any of them can reach, read once
 //! and checked in one pinned read view. Nothing is written to the Store.
 //!
-//! The checks are the whole-Store scan's ([`super::scan`]), on a smaller
+//! The checks are the whole-Store scan's ([`super::store`]), on a smaller
 //! set: each tree's namespace is qualified ([`qualify_root`]) and each
 //! object is located, reconstructed by the shared [`Reader`], admitted and
 //! its stored children's context checked, as the scan checks every stored
@@ -13,11 +13,15 @@
 //! Memory does not follow the project's size: the heads, the visited set
 //! and the queue of objects still to read live in the private SQLite
 //! temporary database of [`Scratch`], outside the Store, removed when the
-//! check's connection closes; resident state is one bounded batch of
-//! identities and the Reader's caches. An object two of the project's trees
+//! check's connection closes; resident state is bounded windows of
+//! identities and the Readers' caches. An object two of the project's trees
 //! share is read once; a second project's check has its own visited set.
 use super::super::{
-    reader::Reader, scratch::Scratch, view::View, Observation, Options, Outcome, Update,
+    pipeline::{Pipeline, Window},
+    reader::{Locations, Reader, OBJECTS},
+    scratch::Scratch,
+    view::View,
+    Observation, Options, Outcome, Update,
 };
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
@@ -35,9 +39,6 @@ use rusqlite::{params, OptionalExtension};
 
 /// The check id every observation of this audit carries.
 pub const CHECK: &str = "project.data";
-
-/// Objects read between two cancellation points and scratch writes.
-const BATCH: usize = 64;
 
 /// What one project's audit covered.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -115,16 +116,19 @@ impl Audit<'_, '_> {
             .map_err(sql)?;
         let total = u64::try_from(total).unwrap_or(0);
         progress(0, total);
-        let mut after = Vec::<u8>::new();
-        while let Some((root, label)) = self.next_tree(&after)? {
-            self.options.check()?;
-            self.tree(&reader, &found, &root, &label)?;
-            self.coverage.trees += 1;
-            self.scanned();
-            progress(self.coverage.trees, total);
-            after = root;
-        }
-        Ok(())
+        let view = self.view;
+        view.pipeline(ceiling, self.options, &mut |pipeline| {
+            let mut after = Vec::<u8>::new();
+            while let Some((root, label)) = self.next_tree(&after)? {
+                self.options.check()?;
+                self.tree(&reader, pipeline, &found, &root, &label)?;
+                self.coverage.trees += 1;
+                self.scanned();
+                progress(self.coverage.trees, total);
+                after = root;
+            }
+            Ok(())
+        })
     }
 
     fn scanned(&mut self) {
@@ -301,6 +305,7 @@ impl Audit<'_, '_> {
     fn tree(
         &mut self,
         reader: &Reader<'_>,
+        pipeline: &mut Pipeline<'_>,
         stack: &Stack,
         root: &[u8],
         label: &str,
@@ -345,51 +350,97 @@ impl Audit<'_, '_> {
             .construction();
         loop {
             self.options.check()?;
-            let batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+            let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
                 let mut statement = (self.scratch.0)
                     .prepare("SELECT id,parent FROM visited WHERE done=0 ORDER BY id LIMIT ?1")
                     .map_err(sql)?;
                 let rows = statement
-                    .query_map([BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map([OBJECTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(sql)?;
                 rows.collect::<Result<_, _>>().map_err(sql)?
             };
             if batch.is_empty() {
                 return Ok(());
             }
-            let mut reached = Vec::new();
-            for (id, parent) in &batch {
+            // SQLite acquires the frontier on one connection. Group that
+            // frontier by physical pack before cutting the checker windows,
+            // so neighboring chunk IDs share one acquisition.
+            let mut locations = Locations::default();
+            if pipeline.feeds_local_checker() {
+                let ids = batch
+                    .iter()
+                    .map(|(id, _)| ObjectId::from_bytes(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| BackendError::Integrity)?;
+                locations.fetch(self.view.content(), &ids, self.options);
                 self.options.check()?;
-                let inspected = visit(self.view, reader, policy, id);
-                self.options.check()?;
-                self.coverage.objects += 1;
-                match inspected {
-                    Ok(Some((children, failed))) => {
-                        reached.extend(children.into_iter().map(|c| (c, id)));
-                        if let Some(error) = failed {
-                            let outcome = super::super::observation::storage_outcome(&error);
-                            self.report_object(
-                                outcome,
-                                format!("object {}: {error} (tree of {label})", hex(id)),
-                                id,
-                                label,
-                            );
+                batch.sort_by_key(|(id, _)| {
+                    ObjectId::from_bytes(id)
+                        .ok()
+                        .and_then(|id| locations.pack_id(&id))
+                });
+            }
+            let mut pending = std::collections::VecDeque::new();
+            for chunk in batch.chunks(256) {
+                let items = chunk.to_vec();
+                let ids = items
+                    .iter()
+                    .map(|(id, _)| ObjectId::from_bytes(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| BackendError::Integrity)?;
+                let window = Window {
+                    locations: pipeline.feeds_local_checker().then(|| locations.take(&ids)),
+                    ids,
+                    packs: Vec::new(),
+                };
+                pending.push_back(pipeline.submit(window, move |reader, input, options| {
+                    let mut ordered = items.into_iter().enumerate().collect::<Vec<_>>();
+                    ordered.sort_by_key(|(_, (id, _))| {
+                        ObjectId::from_bytes(id)
+                            .ok()
+                            .and_then(|id| input.pack_id(&id))
+                    });
+                    input.install(reader);
+                    let mut checked = Vec::with_capacity(ordered.len());
+                    for cohort in ordered.chunks(48) {
+                        let ids = cohort
+                            .iter()
+                            .map(|(_, (id, _))| ObjectId::from_bytes(id))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|_| BackendError::Integrity)?;
+                        options.check()?;
+                        reader.child_packs(&ids);
+                        for (index, (id, parent)) in cohort {
+                            options.check()?;
+                            let visited = visit(reader, policy, id);
+                            options.check()?;
+                            checked.push((*index, (id.clone(), parent.clone(), visited)));
                         }
                     }
-                    Ok(None) => {
-                        let by = parent.as_deref().map_or_else(
-                            || "it is the tree's root".to_owned(),
-                            |parent| format!("object {} refers to it", hex(parent)),
-                        );
-                        self.report_object(
-                            Outcome::Fail,
-                            format!("object {} is missing; {by} (tree of {label})", hex(id)),
-                            id,
-                            label,
-                        );
-                    }
-                    Err(error) => {
-                        let outcome = super::super::observation::storage_outcome(&error);
+                    checked.sort_by_key(|(index, _)| *index);
+                    Ok(checked.into_iter().map(|(_, result)| result).collect())
+                })?);
+                if pending.len() == pipeline.width() {
+                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
+                    self.retire(pipeline.receive(ticket)?, label)?;
+                }
+            }
+            for ticket in pending {
+                self.retire(pipeline.receive(ticket)?, label)?;
+            }
+        }
+    }
+
+    fn retire(&mut self, batch: Vec<Checked>, label: &str) -> Result<(), BackendError> {
+        let mut reached = Vec::new();
+        for (id, parent, inspected) in &batch {
+            self.options.check()?;
+            self.coverage.objects += 1;
+            match inspected {
+                Ok(Some((children, failed))) => {
+                    reached.extend(children.iter().map(|child| (child, id)));
+                    if let Some(error) = failed {
+                        let outcome = super::super::observation::storage_outcome(error);
                         self.report_object(
                             outcome,
                             format!("object {}: {error} (tree of {label})", hex(id)),
@@ -398,37 +449,65 @@ impl Audit<'_, '_> {
                         );
                     }
                 }
+                Ok(None) => {
+                    let by = parent.as_deref().map_or_else(
+                        || "it is the tree's root".to_owned(),
+                        |parent| format!("object {} refers to it", hex(parent)),
+                    );
+                    self.report_object(
+                        Outcome::Fail,
+                        format!("object {} is missing; {by} (tree of {label})", hex(id)),
+                        id,
+                        label,
+                    );
+                }
+                Err(error) => {
+                    let outcome = super::super::observation::storage_outcome(error);
+                    self.report_object(
+                        outcome,
+                        format!("object {}: {error} (tree of {label})", hex(id)),
+                        id,
+                        label,
+                    );
+                }
             }
-            self.scanned();
-            let tx = self.scratch.0.transaction().map_err(sql)?;
-            for (id, _) in &batch {
-                tx.execute("UPDATE visited SET done=1 WHERE id=?1", [id])
+        }
+        self.scanned();
+        let tx = self.scratch.0.transaction().map_err(sql)?;
+        {
+            let mut mark = tx
+                .prepare("UPDATE visited SET done=1 WHERE id=?1")
+                .map_err(sql)?;
+            for (id, _, _) in &batch {
+                mark.execute([id]).map_err(sql)?;
+            }
+            let mut visit = tx
+                .prepare("INSERT OR IGNORE INTO visited(id,parent) VALUES(?1,?2)")
+                .map_err(sql)?;
+            for (child, parent) in reached {
+                self.options.check()?;
+                visit
+                    .execute(params![child.as_bytes().as_slice(), parent])
                     .map_err(sql)?;
             }
-            for (child, parent) in reached {
-                tx.execute(
-                    "INSERT OR IGNORE INTO visited(id,parent) VALUES(?1,?2)",
-                    params![child.as_bytes().as_slice(), parent],
-                )
-                .map_err(sql)?;
-            }
-            tx.commit().map_err(sql)?;
         }
+        tx.commit().map_err(sql)
     }
 }
+
+type Checked = (Vec<u8>, Option<Vec<u8>>, StorageResult<Option<Visited>>);
 
 /// Reads and checks one object as the whole-Store scan does: `None` when
 /// the Store does not hold it; else its children, which are visited even
 /// when its own check failed, and that failure. A failure of its children's
 /// context check that a missing child explains is left to that child.
 fn visit(
-    view: &dyn View,
     reader: &Reader<'_>,
     policy: layerfs_content::ConstructionPolicy,
     id: &[u8],
 ) -> StorageResult<Option<Visited>> {
     let id = ObjectId::from_bytes(id)?;
-    let Some(location) = view.location(&id)? else {
+    let Some(location) = reader.location(id)? else {
         return Ok(None);
     };
     let object = admit(reader, policy, id, &location)?;
@@ -441,8 +520,9 @@ fn visit(
         Ok(()) => None,
         Err(error) => {
             let mut missing = false;
+            reader.locations(&children);
             for child in &children {
-                missing |= view.location(child)?.is_none();
+                missing |= reader.location(*child)?.is_none();
             }
             (!missing).then_some(StorageError::Content(error))
         }

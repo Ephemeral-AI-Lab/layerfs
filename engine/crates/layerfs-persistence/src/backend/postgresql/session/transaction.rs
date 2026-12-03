@@ -83,6 +83,55 @@ pub(crate) struct Transaction<'a> {
 }
 
 impl Transaction<'_> {
+    pub(crate) fn diagnostic_peer(&self) -> Option<super::driver::PeerDial> {
+        self.state.borrow().client.diagnostic_peer()
+    }
+
+    /// A dedicated reader has no generation fence or session custody. Its
+    /// first data snapshot is imported from the parent audit transaction.
+    pub(crate) fn imported<T>(
+        client: super::driver::Driver,
+        schema: &str,
+        begin: &str,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let mut state = State::diagnostic(client);
+        let begin = state
+            .client
+            .batch_execute(begin)
+            .map_err(|error| error.backend());
+        let result = begin.and_then(|()| {
+            let tx = Transaction {
+                diagnostic: true,
+                state: RefCell::new(&mut state),
+                uncertain: Cell::new(false),
+                refused: Cell::new(None),
+                single: None,
+                lane: Cell::new(false),
+                fence: None,
+                schema,
+                packs: RefCell::default(),
+                values: RefCell::default(),
+                located: RefCell::default(),
+            };
+            body(&tx)
+        });
+        // The diagnostic driver already attempted and recorded rollback on
+        // interruption. Do not start another cancellation grace period.
+        let released = match state.client.released() {
+            Some(released) => released,
+            None => match state.client.batch_execute("ROLLBACK") {
+                Ok(()) => true,
+                Err(_) => state.client.released() == Some(true),
+            },
+        };
+        if released {
+            result
+        } else {
+            Err(BackendError::Unknown)
+        }
+    }
+
     /// Whether statements run as written, with no generation fence wrapped
     /// around them: true inside a transaction.
     pub(crate) fn unfenced(&self) -> bool {

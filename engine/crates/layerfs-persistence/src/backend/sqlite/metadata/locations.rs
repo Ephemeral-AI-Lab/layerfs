@@ -55,6 +55,60 @@ pub(crate) fn read(
         out.extend(found);
         return Ok(());
     }
+    locate_rows(tx, ids, |row| {
+        out.push(locate_row(&row, row_id(&row)?)?);
+        Ok(())
+    })
+}
+
+pub(crate) fn diagnostic_rows(
+    tx: &Transaction<'_>,
+    ids: &[ObjectId],
+) -> crate::diagnostic::reader::LocationRows {
+    let mut found = Vec::new();
+    locate_rows(tx, ids, |row| {
+        let id = row_id(&row)?;
+        found.push((id, locate_row(&row, id)));
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn row_id(row: &Record) -> Result<ObjectId, PersistenceError> {
+    ObjectId::from_bytes(&row.get::<Vec<u8>>(0)?).map_err(|_| PersistenceError::Malformed)
+}
+
+fn locate_row(r: &Record, object_id: ObjectId) -> Result<LocatedObject, PersistenceError> {
+    let pack = info(r, 5)?;
+    let role =
+        ObjectRole::from_code(u8::try_from(r.get::<i64>(1)?).map_err(|_| BackendError::Integrity)?)
+            .map_err(|_| PersistenceError::Malformed)?;
+    let canonical_length =
+        usize::try_from(r.get::<i64>(2)?).map_err(|_| BackendError::Integrity)?;
+    let group_number = usize::try_from(r.get::<i64>(3)?).map_err(|_| BackendError::Integrity)?;
+    let record_number = usize::try_from(r.get::<i64>(4)?).map_err(|_| BackendError::Integrity)?;
+    Ok(LocatedObject {
+        location: ObjectLocation {
+            object_id,
+            role,
+            canonical_length,
+            pack_id: pack.pack_id,
+            group_number,
+            record_number,
+            base: None,
+        },
+        pack,
+    })
+}
+
+fn locate_rows(
+    tx: &Transaction<'_>,
+    ids: &[ObjectId],
+    mut row: impl FnMut(Record) -> Result<(), PersistenceError>,
+) -> Result<(), PersistenceError> {
+    if ids.len() > policy::READ_OBJECT_LIMIT {
+        return Err(PersistenceError::Malformed);
+    }
     let ids: Vec<_> = ids
         .iter()
         .copied()
@@ -63,37 +117,13 @@ pub(crate) fn read(
         .collect();
     for page in ids.chunks(tx.input_limit(1, 256, 2)?) {
         let sql = locate_sql(page.len());
-        for r in tx.query(
+        for found in tx.query(
             &sql,
             page.iter()
                 .map(|id| Param::Bytes(id.as_bytes().to_vec()))
                 .collect(),
         )? {
-            let object_id = ObjectId::from_bytes(&r.get::<Vec<u8>>(0)?)
-                .map_err(|_| PersistenceError::Malformed)?;
-            let pack = info(&r, 5)?;
-            let role = ObjectRole::from_code(
-                u8::try_from(r.get::<i64>(1)?).map_err(|_| BackendError::Integrity)?,
-            )
-            .map_err(|_| PersistenceError::Malformed)?;
-            let canonical_length =
-                usize::try_from(r.get::<i64>(2)?).map_err(|_| BackendError::Integrity)?;
-            let group_number =
-                usize::try_from(r.get::<i64>(3)?).map_err(|_| BackendError::Integrity)?;
-            let record_number =
-                usize::try_from(r.get::<i64>(4)?).map_err(|_| BackendError::Integrity)?;
-            out.push(LocatedObject {
-                location: ObjectLocation {
-                    object_id,
-                    role,
-                    canonical_length,
-                    pack_id: pack.pack_id,
-                    group_number,
-                    record_number,
-                    base: None,
-                },
-                pack,
-            });
+            row(found)?;
         }
     }
     Ok(())
