@@ -599,6 +599,13 @@ pub struct RootChanges {
     pub work: DifferenceWork,
 }
 
+#[derive(Default)]
+struct PathSides {
+    left: Option<EntryFacts>,
+    right: Option<EntryFacts>,
+    directory_metadata: bool,
+}
+
 /// Path-level comparison of two roots, at most `limit` entries.
 pub fn root_changes(
     reader: &dyn AuthenticatedObjects,
@@ -635,7 +642,8 @@ pub fn root_changes(
     }
     let paths = locate(reader, &r, &wanted, limit)?;
     out.truncated |= paths.len() < wanted.len();
-    let mut entries: BTreeMap<String, PathChange> = BTreeMap::new();
+    let mut entries = BTreeMap::new();
+    let mut metadata = crate::filesystem::tree::attribute::AttributeReadWork::default();
     for (serial, (before, after)) in &changed {
         if entries.len() >= limit {
             out.truncated = true;
@@ -648,6 +656,35 @@ pub fn root_changes(
             continue;
         };
         if before.kind == InodeKind::Directory && after.kind == InodeKind::Directory {
+            // When the content roots agree, inode_changes already compared
+            // the portable metadata. Binding changes take precedence at a
+            // path where the directory was moved or replaced.
+            if before.metadata_root != after.metadata_root
+                && !entries.contains_key(path)
+                && (before.content_root == after.content_root
+                    || !same_metadata(
+                        reader,
+                        InodeKind::Directory,
+                        before.metadata_root,
+                        after.metadata_root,
+                        &mut metadata,
+                    )?)
+            {
+                entries.insert(
+                    path.clone(),
+                    PathSides {
+                        left: Some(EntryFacts {
+                            serial: *serial,
+                            value: *before,
+                        }),
+                        right: Some(EntryFacts {
+                            serial: *serial,
+                            value: *after,
+                        }),
+                        directory_metadata: true,
+                    },
+                );
+            }
             let mut bindings = Vec::new();
             binding_changes(
                 reader,
@@ -705,18 +742,27 @@ pub fn root_changes(
             );
         }
     }
-    let mut metadata = crate::filesystem::tree::attribute::AttributeReadWork::default();
     let mut kept = Vec::new();
-    for entry in entries.into_values() {
-        let keep = match (entry.left, entry.right) {
+    for (path, entry) in entries {
+        let kind = match (entry.left, entry.right) {
             (Some(a), Some(b)) => {
-                a.serial != b.serial || !same_inode(reader, &a.value, &b.value, &mut metadata)?
+                if !entry.directory_metadata
+                    && a.serial == b.serial
+                    && same_inode(reader, &a.value, &b.value, &mut metadata)?
+                {
+                    continue;
+                }
+                ChangeKind::Modified
             }
-            _ => true,
+            (Some(_), None) => ChangeKind::Removed,
+            _ => ChangeKind::Added,
         };
-        if keep {
-            kept.push(entry);
-        }
+        kept.push(PathChange {
+            path,
+            kind,
+            left: entry.left,
+            right: entry.right,
+        });
     }
     out.entries = kept.into_iter().take(limit).collect();
     if out.entries.len() >= limit {
@@ -727,24 +773,17 @@ pub fn root_changes(
 
 /// Records one side of a path; both sides make the path Modified.
 fn record(
-    entries: &mut BTreeMap<String, PathChange>,
+    entries: &mut BTreeMap<String, PathSides>,
     path: String,
     kind: ChangeKind,
     facts: EntryFacts,
 ) {
-    let entry = entries.entry(path.clone()).or_insert(PathChange {
-        path,
-        kind,
-        left: None,
-        right: None,
-    });
+    let entry = entries.entry(path).or_default();
+    if entry.directory_metadata {
+        *entry = PathSides::default();
+    }
     match kind {
         ChangeKind::Removed => entry.left = Some(facts),
         _ => entry.right = Some(facts),
     }
-    entry.kind = match (entry.left, entry.right) {
-        (Some(_), Some(_)) => ChangeKind::Modified,
-        (Some(_), None) => ChangeKind::Removed,
-        _ => ChangeKind::Added,
-    };
 }

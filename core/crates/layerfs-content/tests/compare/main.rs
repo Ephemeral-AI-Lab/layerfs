@@ -3,5 +3,6 @@ mod full_resume;
 mod large_text;
 mod memo;
 mod read_ahead;
+mod root_changes;
 #[path = "../support/mod.rs"]
 mod support;

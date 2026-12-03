@@ -4,6 +4,7 @@
 //! is complete and `truncated` is false.
 use crate::sdk::support;
 
+use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
@@ -80,6 +81,23 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
     sdk.fork(LANE);
     let service = Service::new(sdk.service.store.clone(), &sdk.owner);
     let token = mounted(&service, id);
+    let root_metadata = || -> PortableMetadata {
+        let operation = service.operation(token).unwrap();
+        let route = operation.workspace().route();
+        let source = operation
+            .overlay()
+            .acquire_diagnostic_source(route)
+            .unwrap();
+        let view = operation.workspace().view_for_source(source).unwrap();
+        let stat = view.stat(operation.overlay(), view.root_serial()).unwrap();
+        drop(view);
+        operation
+            .overlay()
+            .release_base_source(route, source)
+            .unwrap();
+        stat.metadata
+    };
+    let before = root_metadata();
     let mut changes = vec![support::write("/x.txt", "theirs\n")];
     changes.extend((0..count).map(|n| support::write(&format!("/f{n:05}"), "x\n")));
     sdk.apply(LANE, changes);
@@ -92,6 +110,12 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
         }))
         .unwrap()
         .reply;
+    let after = root_metadata();
+    assert_eq!(before.mode, after.mode);
+    assert_ne!(
+        (before.mtime_seconds, before.mtime_nanoseconds),
+        (after.mtime_seconds, after.mtime_nanoseconds),
+    );
     service
         .execute_control(&Request::Unmount(UnmountControl {
             token,
@@ -112,9 +136,11 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
 fn a_written_list_below_its_bound_is_complete() {
     let (written, truncated) = conflicted_commit("merge-report-small", 61, 10);
     assert!(!truncated);
-    assert_eq!(written.len(), 11, "{written:?}");
-    assert!(written.iter().any(|path| path == "/x.txt"));
-    assert!(written.iter().any(|path| path == "/f00009"));
+    let expected = std::iter::once("/".to_owned())
+        .chain((0..10).map(|n| format!("/f{n:05}")))
+        .chain(std::iter::once("/x.txt".to_owned()))
+        .collect::<Vec<_>>();
+    assert_eq!(written, expected);
 }
 
 #[test]

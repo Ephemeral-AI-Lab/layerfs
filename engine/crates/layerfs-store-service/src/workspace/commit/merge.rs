@@ -3,13 +3,13 @@
 //! Workspace is refused while its marker blocks remain.
 use crate::store::{BoundWorkspace, CommitError, MergeReport};
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_content::ObjectId;
 use layerfs_content::{
     compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
     filesystem::FilesystemRootId,
     merge::{merge_roots, paths_with_markers, MergeInput, RulesFrom, Side},
     ContentError, ContentResult,
 };
+use layerfs_content::{AuthenticatedObjects, ObjectId};
 use layerfs_history::BranchSnapshot;
 use layerfs_storage::Save;
 use layerfs_vfs::{InodeSerials, WorkspaceError};
@@ -22,6 +22,17 @@ const WRITTEN_PATHS: usize = 4096;
 /// the lane's bound on merging what landed after the merge, so its hold
 /// stays short and grows with that change, never with the tree.
 pub const LANE_MERGE_PATHS: usize = 1024;
+
+/// Compares what the Workspace showed with the root a conflict will install.
+pub(super) fn written_paths(
+    reader: &dyn AuthenticatedObjects,
+    shown: FilesystemRootId,
+    installed: FilesystemRootId,
+) -> Result<(Vec<String>, bool), CommitError> {
+    let changes = root_changes(reader, shown, installed, WRITTEN_PATHS).map_err(content)?;
+    let paths = changes.entries.into_iter().map(|change| change.path);
+    Ok((paths.collect(), changes.truncated))
+}
 
 /// A Workspace whose local base or next merge base is not its history
 /// binding's root. A conflicted Workspace: its local base is the merge with
@@ -285,12 +296,10 @@ impl BoundWorkspace {
                 })
             }
         };
-        let (written, written_truncated) = if merged.clean() {
+        let (written, written_truncated) = if merged.clean() || lane.is_some() {
             (Vec::new(), false)
         } else {
-            let changes = root_changes(save, shown, merged.root, WRITTEN_PATHS).map_err(content)?;
-            let paths = changes.entries.into_iter().map(|change| change.path);
-            (paths.collect(), changes.truncated)
+            written_paths(save, shown, merged.root)?
         };
         Ok((
             merged.root,
