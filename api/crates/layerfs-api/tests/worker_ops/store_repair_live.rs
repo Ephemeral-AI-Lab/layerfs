@@ -228,6 +228,7 @@ fn repair(
         op: op.map(op_hex),
         legacy,
         force: action == "settle",
+        expect_dead: false,
         operator: Some("alice".to_owned()),
         limit: None,
         cursor: None,

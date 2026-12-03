@@ -142,7 +142,8 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
     let upgrade = (call.name() == "store.upgrade").then(|| args.get_text("store").unwrap_or(""));
-    if doctor || upgrade.is_some() {
+    let write_test = call.name() == "backup.test_write";
+    if doctor || write_test || upgrade.is_some() {
         if let Err(error) = crate::signals::cancel_on_signal(upgrade, switches.detail, text) {
             let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
                 code: "Failed".to_owned(),
@@ -206,7 +207,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // first thing after the call: a signal from now on changes nothing
     // (signals.rs names the residual window)
     crate::signals::answered();
-    if doctor {
+    if doctor || write_test {
         layerfs_api::cancel::clear();
     }
     if is_term && last_progress_len > 0 {
@@ -237,8 +238,9 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     output::completed(printed, text, command_exit, fail)
 }
 
-/// Whether `--fail-on` asks this doctor's answer to exit 1: its rollup
-/// reached the status the switch names.
+/// Whether the doctor's rollup matches `--fail-on` or the bucket write
+/// test reported a failed step or retained object.
 fn fails(value: &SdkValue, call: &layerfs_api::Call, fail_on: layerfs_api::FailOn) -> bool {
-    is_doctor(call) && fail_on.fails(output::doctor_status(value))
+    (is_doctor(call) && fail_on.fails(output::doctor_status(value)))
+        || (call.name() == "backup.test_write" && value.get("ok") == Some(&SdkValue::Bool(false)))
 }

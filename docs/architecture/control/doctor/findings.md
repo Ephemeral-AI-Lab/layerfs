@@ -76,6 +76,7 @@ line comes from the call table in `layerfs-api` (`Argv`), above inspect.
 | 1 | `--fail-on` is not `never` and the root's rollup reaches that status |
 | 2 | wrong command line (`project doctor --full`, `backup doctor --full` included) |
 | 125 | refused or failed (`NotFound` for a node not in the home) |
+| 130 or 143 | a second SIGINT or SIGTERM, respectively, stopped the call |
 
 | `--fail-on` | Exits 1 when the rollup is |
 | --- | --- |
@@ -93,7 +94,7 @@ does not fail on an unchecked node and `--fail-on not_checked` does
 A remedy is a declared entry, never free text.
 
 ```text
- Remedy { id, steps: [ Step { call, args, argv, safety } ], impact, proven_by }
+ Remedy { id, steps: [ Step { call, args, argv, safety } ], safety, impact, proven_by }
 ```
 
 | Field | Meaning |
@@ -101,7 +102,8 @@ A remedy is a declared entry, never free text.
 | `id` | the remedy's key in the proof table `PROOFS` |
 | `steps[].call`, `steps[].args` | the call, `<family>.<verb>` as `calls.json` names it, and its arguments keyed as the call table declares them; primary for SDKs |
 | `steps[].argv` | the shell words, derived from the call table; the short form's `fix` joins them |
-| `steps[].safety` | `read`, `safe`, `disruptive`, `destructive`; the remedy's safety is its worst step's |
+| `steps[].safety` | `read`, `safe`, `disruptive` or `destructive` |
+| `safety` | the highest safety class of the remedy's steps |
 | `impact` | what is lost or interrupted, filled from the evidence (`removes Sandbox dev and the uncommitted changes of 2 Workspaces`) |
 | `proven_by` | the test that proves it, `<path>::<function>` |
 
@@ -131,10 +133,12 @@ A remedy is a declared entry, never free text.
 | `project.manifest`: a missing manifest (Ephemeral-AI-Lab/layerfs#749) | no call restores it |
 | `daemon.store_session` | `sandbox remove` of that Sandbox leaves its mount holder, which the `store.mount_holders` remedy then settles |
 
-The `store.mount_holders` remedy candidate (Ephemeral-AI-Lab/layerfs#748) is
-the call `store repair-mount-holders <store>/<project> <branch> settle --op
-<op>`, then `release`, safety `disruptive` (it ends that admission). It is
-emitted once its proof test is in `PROOFS`.
+The `store.mount_holders` remedy runs `store repair-mount-holders
+<store>/<project> <branch> settle --op <op> --expect-dead`, then `release`
+with the same option. Each step uses the current admission evidence and
+refuses `Conflict` if the holder can no longer be proved dead. Its safety
+is `disruptive` because it ends the admission. `PROOFS` names the privileged
+test that runs the remedy and exercises loss of evidence between steps.
 
 ## Invariants
 

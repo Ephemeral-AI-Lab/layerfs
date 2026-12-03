@@ -102,6 +102,32 @@ fn saved_authority_schema_authentication_tls_and_transport_are_distinct() {
     assert_eq!(before, f.fingerprint(), "Doctor source rows unchanged");
 }
 #[test]
+fn reach_reports_missing_table_privileges_with_schema_usage() {
+    let Some(mut f) = Fixture::new("reach_privilege") else {
+        return;
+    };
+    let role = f.role();
+    let restricted = f.restricted(&role);
+    f.admin
+        .batch_execute(&format!(
+            "REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM {role}",
+            f.selection.schema,
+        ))
+        .unwrap();
+    let (access, binding) = layerfs_persistence::postgresql_access_before(
+        &restricted,
+        Instant::now() + Duration::from_secs(5),
+        &mut resolver,
+    )
+    .unwrap();
+    assert!(access.schema);
+    assert!(access
+        .missing
+        .contains(&format!("SELECT on {}.history_meta", f.selection.schema)));
+    assert_eq!(binding, None);
+}
+
+#[test]
 fn reach_deadline_bounds_queries_after_authentication() {
     let Some(mut f) = Fixture::new("reach_deadline") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
@@ -130,7 +156,10 @@ fn reach_deadline_bounds_queries_after_authentication() {
     );
     let elapsed = start.elapsed();
     f.admin.batch_execute("ROLLBACK").unwrap();
-    assert!(result.is_err(), "{result:?}");
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("diagnostic query deadline exceeded"));
     assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
 

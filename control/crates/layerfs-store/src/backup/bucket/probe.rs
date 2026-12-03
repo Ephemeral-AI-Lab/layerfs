@@ -181,6 +181,7 @@ pub fn evidence(error: &RemoteError) -> SdkValue {
     let (cause, status) = match error {
         RemoteError::Refused { status, .. } => ("refused", SdkValue::Int(i64::from(*status))),
         RemoteError::Unavailable(_) => ("unavailable_before_send", SdkValue::Null),
+        RemoteError::Cancelled => ("cancelled", SdkValue::Null),
         RemoteError::Uncertain(_) => ("uncertain_after_send", SdkValue::Null),
         RemoteError::Unsupported(_) => ("unsupported", SdkValue::Null),
         RemoteError::Integrity(_) => ("integrity", SdkValue::Null),
@@ -192,6 +193,7 @@ pub fn evidence(error: &RemoteError) -> SdkValue {
         RemoteError::Unavailable(why) if why.starts_with("TLS") => "tls",
         RemoteError::Unavailable(_) => "connection_before_send",
         RemoteError::Uncertain(_) => "exchange_after_send",
+        RemoteError::Cancelled => "before_send",
         RemoteError::Refused { .. } => "http_response",
         _ => "local_or_validation",
     };

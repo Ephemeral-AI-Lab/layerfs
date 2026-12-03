@@ -28,6 +28,22 @@ test("home.doctor reports a home without making it, as a table call", async () =
   rmSync(parent, { recursive: true, force: true });
 });
 
+test("an SDK abort reaches doctor without cancelling the next call", async () => {
+  const root = mkdtempSync(join(tmpdir(), "layerfs-node-doctor-abort-"));
+  try {
+    const lfs = layerfs.client({ root });
+    const controller = new AbortController();
+    controller.abort();
+    const cancelled = await lfs.home.doctor({ detail: true, signal: controller.signal });
+    assert.equal(cancelled.status, "not_checked");
+    assert.equal(cancelled.reason, "cancelled");
+    const next = await lfs.home.doctor({ detail: true });
+    assert.notEqual(next.reason, "cancelled");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("home.doctor names a record that does not parse, with no fix", async () => {
   const root = mkdtempSync(join(tmpdir(), "layerfs-node-doctor-"));
   chmodSync(root, 0o700);

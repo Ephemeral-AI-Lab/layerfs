@@ -5,7 +5,7 @@
 //! When its daemon, Sandbox or machine is not usable it is `not_checked`
 //! with `blocked_by`. A Workspace has nothing under it: no `--full`.
 use crate::dispatch::table::Kind::Text;
-use crate::dispatch::table::{a, call, Call};
+use crate::dispatch::table::{a, call, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, WORKSPACE};
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -18,7 +18,7 @@ pub(crate) const CALL: Call = call(
     "workspace",
     "doctor",
     &[a("workspace", Text)],
-    &[],
+    &[PROGRESS],
     "check one Workspace: its daemon lists it, its root answers and no outcome is uncertain",
     run,
 )

@@ -2019,9 +2019,11 @@ the Store.
   bucket takes a write: with versioning `Enabled`, one single-part PUT
   with `If-None-Match: *` under the bucket's prefix, then a GET and a
   DELETE of the version it owns; after a PUT whose reply was lost, a GET
-  of that key instead of a resend. It changes the bucket, and a DELETE
-  that fails leaves `possible_retained_key` and `owned_version` in the
-  answer.
+  of that key instead of a resend. It changes the bucket. The report's
+  `retained` field names the key and version (when known) if cleanup could
+  not be confirmed. The CLI exits 1 for `ok: false` after printing the report.
+  A first Ctrl-C or SIGTERM stops before the next ordinary step while
+  allowing reconciliation and cleanup of an attempted PUT.
 
 See [backups](machines-and-stores.md#backups).
 
@@ -2040,7 +2042,7 @@ layerfs home doctor [--full]                       # the home; its machines, Sto
 layerfs machine doctor <machine> [--full]          # a machine; its worker, Sandboxes and Store reaches
 layerfs store doctor <store> [--machine M] [--full]  # a Store; its projects
 layerfs sandbox doctor <sandbox> [--full]          # a Sandbox; its daemons
-layerfs workspace doctor <sandbox>:<workspace>     # one Workspace
+layerfs workspace doctor <sandbox>:<workspace> [--progress]  # one Workspace
 layerfs project doctor <project>                   # one project: record, listed, manifest
 layerfs backup doctor <bucket>                     # one signed request to the bucket
 layerfs machine tree <machine> [--full]            # list, no probes; also sandbox tree, store tree

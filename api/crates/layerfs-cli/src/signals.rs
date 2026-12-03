@@ -1,4 +1,4 @@
-//! Ctrl-C and SIGTERM during doctors and `store upgrade` (#804 §6).
+//! Ctrl-C and SIGTERM during doctors, bucket write tests and `store upgrade` (#804 §6).
 //! SIGINT and SIGTERM are blocked on the main thread
 //! before any thread starts, so every thread the call starts inherits the
 //! mask and neither signal ends the process; one thread takes them with
@@ -47,8 +47,8 @@ const WRITE_WAIT: Duration = Duration::from_millis(500);
 
 /// Blocks SIGINT and SIGTERM in this thread and starts the thread that
 /// takes them. For an upgrade, `store` names the Store in the second
-/// signal's refusal. For a doctor, a second signal ends the walk immediately. Call it before any
-/// other thread starts.
+/// signal's refusal. For a doctor or bucket write test, a second signal
+/// ends the call with 128 plus its signal number. Call this before any other thread starts.
 pub fn cancel_on_signal(store: Option<&str>, detail: bool, text: bool) -> std::io::Result<()> {
     let mut signals = SigSet::empty();
     signals.add(Signal::SIGINT);
@@ -80,14 +80,16 @@ fn quiet_panics_here() {
 
 /// Waits for the next signal; a failed wait has taken one too (see the
 /// module's words), so every return is one signal taken.
-fn next(signals: &SigSet) {
-    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| signals.wait()));
+fn next(signals: &SigSet) -> Option<Signal> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| signals.wait()))
+        .ok()
+        .and_then(Result::ok)
 }
 
 fn wait(signals: SigSet, store: Option<&str>, detail: bool, text: bool) {
     let mut seen = 0;
     loop {
-        next(&signals);
+        let signal = next(&signals);
         if ANSWERED.load(Ordering::SeqCst) {
             continue;
         }
@@ -97,7 +99,7 @@ fn wait(signals: SigSet, store: Option<&str>, detail: bool, text: bool) {
             continue;
         }
         let Some(store) = store else {
-            std::process::exit(128 + Signal::SIGINT as i32);
+            std::process::exit(128 + signal.unwrap_or(Signal::SIGINT) as i32);
         };
         let refusal = SdkRefusal {
             code: "Unknown".to_owned(),

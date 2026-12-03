@@ -301,6 +301,11 @@ This call changes the bucket. With object versioning enabled, it writes a
 small object, reads it back, then deletes its exact version. The answer
 contains `ok`, the attempted `steps` with their outcomes and evidence, and
 `retained` with the key and version when cleanup could not be confirmed.
+The CLI prints this report and exits 1 when `ok` is false. Ctrl-C, SIGTERM
+and a Node `AbortSignal` stop the probe at a step boundary. The skipped
+step has outcome `cancelled`. If the PUT may
+have created a version, reconciliation and cleanup still run once, within
+their own deadlines, and the report names anything potentially retained.
 
 Source: [`backup.test_write`](../../../../api/crates/layerfs-api/src/families/backup/test_write.rs).
 

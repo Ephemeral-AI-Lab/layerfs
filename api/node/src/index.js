@@ -51,6 +51,7 @@ function bind(client, spec) {
     });
     const on = {};
     for (const [key, value] of Object.entries(options)) {
+      if (key === "signal") continue;
       if (!known.has(key) && !GLOBAL.has(key)) throw invalid(`${name}: unknown option "${key}"`);
       if (handlers.includes(key)) {
         if (typeof value !== "function") throw invalid(`${name}: ${key} must be a function`);
@@ -83,13 +84,29 @@ function bind(client, spec) {
         settle?.();
       }
     };
-    const reply = decode(await native.call(
-      name,
-      encode(args),
-      client.root ?? null,
-      client.scope ? encode(client.scope) : null,
-      onEvent,
-    ));
+    const signal = options.signal;
+    let cancel;
+    let abort;
+    if (signal !== undefined) {
+      if (!(signal instanceof AbortSignal)) throw invalid(`${name}: signal must be an AbortSignal`);
+      cancel = new native.Cancellation();
+      abort = () => cancel.request();
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    }
+    let reply;
+    try {
+      reply = decode(await native.call(
+        name,
+        encode(args),
+        client.root ?? null,
+        client.scope ? encode(client.scope) : null,
+        onEvent,
+        cancel,
+      ));
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
     if (received < reply.events) {
       await new Promise((resolve) => {
         settle = () => { if (received >= reply.events) resolve(); };

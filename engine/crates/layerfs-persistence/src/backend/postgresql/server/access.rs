@@ -8,7 +8,7 @@
 use crate::backend::error::BackendError;
 use crate::backend::postgresql::server::status::PostgresStatusError;
 use crate::backend::postgresql::session::connection::{Connector, Session};
-use crate::backend::postgresql::session::driver::Driver;
+use crate::backend::postgresql::session::driver::{Driver, Error};
 use crate::backend::seam::Param;
 use crate::PostgresSelection;
 use layerfs_history::error::HistoryResult;
@@ -146,7 +146,19 @@ pub fn access_before(
                 _ => PostgresStatusError::Unreachable(step, message),
             }
         })?;
-    let failed = |_| PostgresStatusError::Failed("diagnostic query did not complete".into());
+    let failed = |error: Error| {
+        let message = match &error {
+            Error::Deadline { .. } => "diagnostic query deadline exceeded".to_owned(),
+            Error::Database(error) if error.is_closed() => {
+                "diagnostic query connection closed".to_owned()
+            }
+            _ => error.code().map_or_else(
+                || "diagnostic query failed without a SQLSTATE".to_owned(),
+                |code| format!("diagnostic query returned SQLSTATE {}", code.code()),
+            ),
+        };
+        PostgresStatusError::Failed(message)
+    };
     client
         .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .map_err(failed)?;
@@ -155,12 +167,9 @@ pub fn access_before(
         client.query(&statement, args).map_err(failed)
     };
     let access = read_access(&selection.schema, &mut query)?;
-    let binding = if access.schema
-        && !access
-            .missing
-            .iter()
-            .any(|p| p.starts_with("USAGE on schema "))
-    {
+    // information_schema hides relations the role cannot access. Preserve
+    // the privilege finding instead of interpreting that view as the table set.
+    let binding = if access.schema && access.missing.is_empty() {
         let rows = query(
             "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE' ORDER BY table_name",
             &[&selection.schema],

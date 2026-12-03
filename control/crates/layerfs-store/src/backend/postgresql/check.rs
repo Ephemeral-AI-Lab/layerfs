@@ -172,7 +172,27 @@ pub fn check_before(
         };
         at_step(refused(code, error.to_string()), error.step())
     })?;
+    if access.schema {
+        // With schema USAGE but no table SELECT, name a hidden table explicitly.
+        let missing = access
+            .missing
+            .iter()
+            .find(|p| p.starts_with("SELECT on "))
+            .or_else(|| access.missing.first());
+        if let Some(privilege) = missing {
+            return Err(denied(&access, privilege));
+        }
+    }
     check_access(record, &access, || Ok(binding))
+}
+
+fn denied(access: &PostgresAccess, privilege: &str) -> SdkRefusal {
+    let message = format!(
+        "role {} lacks {privilege} ({} privilege(s) missing in all)",
+        access.role,
+        access.missing.len()
+    );
+    at_step(refused("Denied", message), ConnectionStep::Schema)
 }
 
 fn check_access(
@@ -180,27 +200,18 @@ fn check_access(
     access: &PostgresAccess,
     binding: impl FnOnce() -> Result<Option<Vec<u8>>>,
 ) -> Result<SdkValue> {
-    let denied = |first: &str| {
-        let message = format!(
-            "role {} lacks {first} ({} privilege(s) missing in all)",
-            access.role,
-            access.missing.len()
-        );
-        at_step(refused("Denied", message), ConnectionStep::Schema)
-    };
     if !access.schema {
         return Err(another(record, ConnectionStep::Schema));
     }
-    // a role that may not use the schema cannot read its binding either
     if let Some(first) = access.missing.first().filter(|m| m.contains(" on schema ")) {
-        return Err(denied(first));
+        return Err(denied(access, first));
     }
     let binding = binding()?;
     if record.binding() != binding.as_deref() {
         return Err(another(record, ConnectionStep::Identity));
     }
     if let Some(first) = access.missing.first() {
-        return Err(denied(first));
+        return Err(denied(access, first));
     }
     Ok(reached(access))
 }

@@ -147,3 +147,47 @@ pub fn call_json(
 ) -> String {
     machinery::call_json(families(), root, scope, name, args, events, client)
 }
+
+/// Runs one call with a caller-owned cancellation flag. Doctors return the
+/// partial report and bucket write tests keep custody of any attempted PUT.
+pub fn call_scoped_cancellable(
+    root: Option<&Path>,
+    scope: Option<&Scope>,
+    name: &str,
+    args: SdkValue,
+    events: &mut dyn FnMut(SdkValue),
+    client: Client,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Outcome {
+    machinery::run::call::call_scoped_controlled(
+        families(),
+        root,
+        scope,
+        name,
+        args,
+        events,
+        (client, Some(cancel)),
+    )
+}
+
+/// The Node binding's JSON call with a cancellation flag.
+#[doc(hidden)]
+pub fn call_json_cancellable(
+    root: Option<&Path>,
+    scope: Option<&str>,
+    name: &str,
+    args: &str,
+    events: &mut dyn FnMut(String),
+    client: Client,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> String {
+    machinery::run::call_json::call_json_controlled(
+        families(),
+        root,
+        scope,
+        name,
+        args,
+        events,
+        (client, cancel),
+    )
+}

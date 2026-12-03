@@ -119,11 +119,11 @@ Workspace found in its daemon's live registry whose record is missing.
 | Parallel | machines are walked in parallel, at most 4; inside a machine, in order | same |
 | Worker machine | one `doctor.sandbox` request per Sandbox probes the Sandbox, its daemons and Workspaces inside the worker, with a deadline, and answers node verdicts in the same form; timed-out nodes come back `not_checked, reason: timeout`; an answer that cannot be read leaves that Sandbox `not_checked, reason: lost` | [`probe/remote.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/remote.rs) |
 | PostgreSQL reads | The reach and catalog reads use the probe deadline for handshake and queries. A worker reach carries its remaining budget to the worker. | [Store diagnostics](../../engine/store/diagnostics.md) |
-| Workspace records on a worker | inspect kind `workspaces` `{ sandbox }`, served by a `serve.rs` arm under the inspect admission (2 permits, 6 s hard limit, 8 s caller wait): no lock, no Store opened, no daemon call. `Busy` or `Unavailable` leaves that daemon `workspaces_not_listed: true`, never an error | [`tree/workspaces.rs`](../../../../control/crates/layerfs-inspect/src/tree/workspaces.rs), [`serve.rs`](../../../../control/crates/layerfs-inspect/src/serve.rs) |
+| Workspace records on a worker | inspect kind `workspaces` `{ sandbox }`, served by a `serve.rs` arm under the inspect admission (2 permits, 6 s hard limit, 8 s caller wait): no lock, no Store opened, no daemon call. `Busy` or `Unavailable` marks the list incomplete unless the daemon's `doctor.sandbox` reply supplied the complete list | [`tree/workspaces.rs`](../../../../control/crates/layerfs-inspect/src/tree/workspaces.rs), [`serve.rs`](../../../../control/crates/layerfs-inspect/src/serve.rs) |
 | Worker build | a worker that answers hello but is of another build is `worker: error, check: worker.build`, and its Sandboxes are `not_checked`, blocked by it | [`probe/worker.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/worker.rs) |
 | Rollup | every node with children: the worst status below it and itself, with counts | [`verdict.rs`](../../../../control/crates/layerfs-inspect/src/doctor/verdict.rs) `Rollup` |
 | Progress | `{ phase, done, total, node }` per finished node, in completion order; `phase` is the kind's list word | [`walk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/walk.rs) |
-| Cancel | Ctrl-C or an SDK abort (`Options.cancel`): the partial tree, unfinished nodes `not_checked, reason: cancelled`; a node probed before the cancel lists nothing more and names each kind below it as `<kind>_not_listed`, one `not_checked` each in its rollup, so a cancelled doctor never answers `ok` | same |
+| Cancel | Ctrl-C, SIGTERM, a Node `AbortSignal` or an MCP request cancellation (`Options.cancel`): the partial tree, unfinished nodes `not_checked, reason: cancelled`; a node probed before the cancel lists nothing more and names each kind below it as `<kind>_not_listed`, one `not_checked` each in its rollup, so a cancelled doctor never answers `ok` | same |
 
 `walk::Seam` is the fake-kind seam: tests hand `run_with` made-up nodes,
 children and verdicts; `Real` is the product's.
@@ -163,7 +163,7 @@ worst counted: an unchecked Workspace makes its Sandbox's rollup
 | `machine.doctor`, `machine.tree` | `machine:<m>` | `--full`; `--progress` (doctor) |
 | `store.doctor`, `store.tree` | `store:<s>` | `--full`, `--machine M` (doctor, a PostgreSQL Store: one `store_reach`); `--progress` (doctor) |
 | `sandbox.doctor`, `sandbox.tree` | `sandbox:<s>` | `--full`; `--progress` (doctor) |
-| `workspace.doctor` | `workspace:<s>:<w>` | — |
+| `workspace.doctor` | `workspace:<s>:<w>` | `--progress` |
 | `project.doctor` | `project:<store>/<p>` | `--progress`; a project has no children |
 | `backup.doctor` | `bucket:<b>` | — |
 

@@ -15,8 +15,8 @@ fn declaring(option: &str) -> Vec<String> {
 }
 
 #[test]
-fn twenty_calls_declare_on_progress_and_one_declares_the_exec_sinks() {
-    // five of them doctors: each finished thing is one event
+fn progress_and_exec_functions_are_declared_by_their_calls() {
+    // six of them doctors: each finished thing is one event
     assert_eq!(
         declaring("on_progress"),
         [
@@ -28,6 +28,7 @@ fn twenty_calls_declare_on_progress_and_one_declares_the_exec_sinks() {
             "sandbox.remove",
             "sandbox.doctor",
             "workspace.exec",
+            "workspace.doctor",
             "machine.load_image",
             "machine.start",
             "machine.stop",
@@ -54,7 +55,7 @@ fn twenty_calls_declare_on_progress_and_one_declares_the_exec_sinks() {
                 .count()
         })
         .sum();
-    assert_eq!(functions, 20 + 2);
+    assert_eq!(functions, 21 + 2);
 }
 
 #[test]

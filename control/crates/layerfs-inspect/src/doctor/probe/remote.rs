@@ -341,7 +341,7 @@ fn daemon_subtree(
             .collect(),
         Err(_) => Vec::new(),
     };
-    if gate.is_none() && !matches!(listed, Some(Ok(_))) {
+    if recorded.is_err() || (gate.is_none() && !matches!(listed, Some(Ok(_)))) {
         node.fields
             .push(("workspaces_not_listed".to_owned(), SdkValue::Bool(true)));
     }

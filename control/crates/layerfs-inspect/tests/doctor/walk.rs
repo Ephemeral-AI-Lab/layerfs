@@ -660,6 +660,32 @@ fn remote_answer_gives_the_sandbox_subtree() {
     assert!(!fake.listed().contains(&"sandbox:sc".to_owned()));
 }
 
+#[test]
+fn a_complete_remote_workspace_list_clears_the_failed_record_list() {
+    let mut fake = Fake::default();
+    let sandbox = node("sandbox:sb", &[]);
+    let daemon = node("daemon:sb/lab", &["sandbox:sb"]);
+    let workspace = node("workspace:sb:w1", &["daemon:sb/lab"]);
+    fake.add(None, sandbox.clone())
+        .add(Some("sandbox:sb"), daemon.clone());
+    fake.not_listed
+        .insert(daemon.id.clone(), vec![Kind::Workspace]);
+    fake.remote.insert(
+        sandbox.id.clone(),
+        Ok(vec![
+            (sandbox, Verdict::ok()),
+            (daemon, Verdict::ok()),
+            (workspace, Verdict::ok()),
+        ]),
+    );
+
+    let (report, _) = walk(&fake, "sandbox:sb", true);
+    let daemon = find(&report.root, "daemon:sb/lab");
+    assert_eq!(children(daemon), ["workspace:sb:w1"]);
+    assert!(daemon.not_listed.is_empty());
+    assert!(!FailOn::NotChecked.fails(answer::status(&report)));
+}
+
 // ---- cancel and progress ----
 
 #[test]

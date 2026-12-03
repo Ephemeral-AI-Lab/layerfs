@@ -123,6 +123,7 @@ fn request(action: &str, op: Option<u8>, legacy: bool) -> RepairRequest {
         op: op.map(|op| hex(&[op; 16])),
         legacy,
         force: false,
+        expect_dead: false,
         operator: Some("alice".to_owned()),
         limit: None,
         cursor: None,

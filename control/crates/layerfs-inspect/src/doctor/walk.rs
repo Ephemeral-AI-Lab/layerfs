@@ -379,11 +379,11 @@ impl Walk<'_> {
         let observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(Ok(nodes)) = observed.get(&daemon.id).or_else(|| observed.get(&sandbox)) {
             for (node, _) in nodes {
-                if node.id == daemon.id
-                    && node.field("workspaces_not_listed") == Some(&SdkValue::Bool(true))
-                    && !children.not_listed.contains(&Kind::Workspace)
-                {
-                    children.not_listed.push(Kind::Workspace);
+                if node.id == daemon.id {
+                    children.not_listed.retain(|kind| *kind != Kind::Workspace);
+                    if node.field("workspaces_not_listed") == Some(&SdkValue::Bool(true)) {
+                        children.not_listed.push(Kind::Workspace);
+                    }
                 }
                 if node.id.kind == Kind::Workspace
                     && node.depends.contains(&daemon.id)

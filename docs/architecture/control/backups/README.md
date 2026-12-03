@@ -62,6 +62,15 @@ A PostgreSQL Store is not backed up here.
 | Library `push` and `pull` | The same sequences in one process (`push` adds a `statvfs` room check and a 16 MiB manifest bound). Only tests call them; the calls above use the stage step, `pieces::upload` and `load`. | [`object.rs`](../../../../control/crates/layerfs-store/src/backup/copy/object.rs), [`load.rs`](../../../../control/crates/layerfs-store/src/backup/copy/load.rs) |
 | Providers | `Provider` (MinIO, R2) builds every driver from the bucket's record; each Store's remote file is `<store>/store.sqlite` under the bucket's prefix (`store_object`). No 1.1.0 link file (`remotes`, `remote-state/<store>`) is read. | [`registry.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/registry.rs) |
 
+### `backup.test_write`
+
+The explicit write test checks versioning, creates one object conditionally,
+reads its owned version and attempts to delete only that version. Each
+request has a fresh deadline. Cancellation can stop before the PUT or skip
+the read after it. An uncertain PUT still gets one reconciliation read, and
+a known owned version still gets one cleanup attempt. The answer carries
+the key and version, when known, if cleanup remains unconfirmed.
+
 ### `backup.create`
 
 | # | Step | Source |

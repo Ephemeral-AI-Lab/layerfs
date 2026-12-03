@@ -28,6 +28,7 @@ use crate::dispatch::{table, table::Family, Context, Scope};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
 /// Which front end made a call, as its call log line names it (#659 L8).
@@ -95,13 +96,33 @@ pub fn call_scoped(
     events: &mut dyn FnMut(SdkValue),
     client: Client,
 ) -> Outcome {
-    call_from(
+    call_scoped_controlled(
         families,
         home_path,
         scope,
         name,
         args,
         events,
+        (client, None),
+    )
+}
+
+pub(crate) fn call_scoped_controlled(
+    families: &'static [Family],
+    home_path: Option<&Path>,
+    scope: Option<&Scope>,
+    name: &str,
+    args: SdkValue,
+    events: &mut dyn FnMut(SdkValue),
+    (client, cancel): (Client, Option<Arc<AtomicBool>>),
+) -> Outcome {
+    call_from(
+        families,
+        home_path,
+        scope,
+        name,
+        args,
+        Delivery { events, cancel },
         FrontEnd::Library(client),
     )
 }
@@ -118,7 +139,18 @@ pub fn call_cli(
 ) -> Outcome {
     let front = FrontEnd::Cli;
     layerfs_store::admin::host_worker::write::with_input(input, || {
-        call_from(families, None, scope, name, args, events, front)
+        call_from(
+            families,
+            None,
+            scope,
+            name,
+            args,
+            Delivery {
+                events,
+                cancel: None,
+            },
+            front,
+        )
     })
 }
 
@@ -133,6 +165,11 @@ pub fn cli_defers(name: &str, project: &str) -> bool {
     )) && matches!(name, "file.write" | "file.apply")
         && home(None)
             .is_ok_and(|home| layerfs_store::admin::host_worker::write::likely(&home, project))
+}
+
+struct Delivery<'a> {
+    events: &'a mut dyn FnMut(SdkValue),
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 enum FrontEnd {
@@ -160,7 +197,7 @@ fn call_from(
     scope: Option<&Scope>,
     name: &str,
     mut args: SdkValue,
-    events: &mut dyn FnMut(SdkValue),
+    delivery: Delivery<'_>,
     origin: FrontEnd,
 ) -> Outcome {
     let client = match origin {
@@ -175,7 +212,7 @@ fn call_from(
         ))
         && HOST_ROUTE.contains(&name);
     let outcome = layerfs_home::log::trace::stepped(name, || {
-        scoped(families, home_path, scope, name, args, events, &mut log)
+        scoped(families, home_path, scope, name, args, delivery, &mut log)
     });
     // a call refused for a nameless machine names the chain of what is on
     // it, read on the refusal path alone (UI2-8); a build without the
@@ -349,7 +386,7 @@ fn scoped(
     scope: Option<&Scope>,
     name: &str,
     args: SdkValue,
-    events: &mut dyn FnMut(SdkValue),
+    delivery: Delivery<'_>,
     log: &mut Log<'_>,
 ) -> Outcome {
     let spec = table::find(families, name)
@@ -377,7 +414,8 @@ fn scoped(
         scope.owns(&home, spec, &args)?;
     }
     layerfs_home::log::trace::step("dispatch");
-    let mut context = Context::new(home, log.tag.clone(), asked.clone(), events);
+    let mut context = Context::new(home, log.tag.clone(), asked.clone(), delivery.events);
+    context.cancel = delivery.cancel;
     let value =
         layerfs_store::admin::open::cache::with_one_shot(log.client == Client::Cli, || {
             layerfs_store::admin::host_worker::read::with_cli(log.host_reads, || {

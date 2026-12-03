@@ -6,11 +6,33 @@ use napi::threadsafe_function::{
 use napi::{Env, JsFunction, Status, Task};
 use napi_derive::napi;
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 /// The call table as JSON text.
 #[napi]
 pub fn table() -> String {
     layerfs_api::table_json()
+}
+
+/// Cancellation shared by one JavaScript call and its native task.
+#[napi]
+#[derive(Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+#[napi]
+impl Cancellation {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Runs the call `name` once with JSON `args`, in the home found in the
@@ -27,6 +49,7 @@ pub fn call(
     root: Option<String>,
     scope: Option<String>,
     on_event: Option<JsFunction>,
+    cancellation: Option<&Cancellation>,
 ) -> napi::Result<AsyncTask<Call>> {
     let events = match on_event {
         Some(function) => Some(
@@ -42,6 +65,7 @@ pub fn call(
         root: root.map(PathBuf::from),
         scope,
         events,
+        cancel: cancellation.map(|cancel| Arc::clone(&cancel.0)),
     }))
 }
 
@@ -62,6 +86,7 @@ pub struct Call {
     root: Option<PathBuf>,
     scope: Option<String>,
     events: Option<ThreadsafeFunction<String, ErrorStrategy::Fatal>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Task for Call {
@@ -80,13 +105,14 @@ impl Task for Call {
                 }
             }
         };
-        let answer = layerfs_api::call_json(
+        let answer = layerfs_api::call_json_cancellable(
             self.root.as_deref(),
             self.scope.as_deref(),
             &self.name,
             &self.args,
             &mut send,
             layerfs_api::Client::Node,
+            self.cancel.take(),
         );
         drop(events);
         Ok(format!("{{\"events\":{queued},\"answer\":{answer}}}"))

@@ -5,14 +5,15 @@
 //! every front end answers it (`{ error, message, fix }` and the fields the
 //! next call needs; `detail` when the call asked for the long form).
 //! Nothing is retried here.
-use super::call::{asks_detail, refuse_early, Client};
-use crate::dispatch::{call_scoped, json, Family, Scope};
+use super::call::{asks_detail, call_scoped_controlled, refuse_early, Client};
+use crate::dispatch::{json, Family, Scope};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 /// One call's outcome, and whether it asked for the long form.
 type Ran = (Outcome, bool);
 use std::path::Path;
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn run(
     families: &'static [Family],
@@ -21,7 +22,7 @@ fn run(
     name: &str,
     args: &str,
     events: &mut dyn FnMut(String),
-    client: Client,
+    (client, cancel): (Client, Option<Arc<AtomicBool>>),
 ) -> Ran {
     let parse = |text: &str| json::parse(text).map_err(|why| refused("InvalidInput", why.0));
     let read = || -> Result<_, SdkRefusal> {
@@ -38,14 +39,14 @@ fn run(
     };
     let detail = asks_detail(&args);
     let mut send = |event: SdkValue| events(json::print(&event));
-    let outcome = call_scoped(
+    let outcome = call_scoped_controlled(
         families,
         home,
         scope.as_ref(),
         name,
         args,
         &mut send,
-        client,
+        (client, cancel),
     );
     (outcome, detail)
 }
@@ -63,7 +64,19 @@ pub fn call_json(
     events: &mut dyn FnMut(String),
     client: Client,
 ) -> String {
-    let answer = match run(families, home, scope, name, args, events, client) {
+    call_json_controlled(families, home, scope, name, args, events, (client, None))
+}
+
+pub(crate) fn call_json_controlled(
+    families: &'static [Family],
+    home: Option<&Path>,
+    scope: Option<&str>,
+    name: &str,
+    args: &str,
+    events: &mut dyn FnMut(String),
+    control: (Client, Option<Arc<AtomicBool>>),
+) -> String {
+    let answer = match run(families, home, scope, name, args, events, control) {
         (Ok(value), _) => SdkValue::map([("value", value)]),
         (Err(refusal), detail) => SdkValue::map([(
             "refused",

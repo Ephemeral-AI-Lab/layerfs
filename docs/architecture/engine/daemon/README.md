@@ -138,7 +138,7 @@ The first row that holds decides:
 | --- | --- | --- |
 | `NotOpen` (1) | `InstallPending` or `Installing`; `Retained` after a definite install failure | the phase |
 | `Uncertain` (4) | `Retained` after an install whose outcome is unknown (`RefusalKind::Unknown`) | `InstallFailure::refusal` |
-| `Stale` (5) | `ControlReady`, and a control operation of this daemon met `StaleStore` (a bind, Commit or history refusal, or an SDK refusal coded `StaleStore`). Kept until the daemon ends: its session never moves to the Store's new generation | `SessionFacts::note` in `control_operation` |
+| `Stale` (5) | `ControlReady`, and a control operation of this daemon met `StaleStore` (including nested Workspace and owner errors, a failed observation retained with a successful reply, or an SDK refusal coded `StaleStore`). Kept until the daemon ends: its session never moves to the Store's new generation | `SessionFacts::note` in `control_operation` |
 | `Quarantined` (3) | `ControlReady`, and a Store read session holds the cause of an outcome it could not settle, or the read set is poisoned (`Store::read_work`: `quarantined`, `poisoned`) | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
 | `Uncertain` (4) | `ControlReady`, and a bound Workspace is `Uncertain` while its kernel is not `Attaching` or `Retained` (a Commit or close whose Store outcome is unknown keeps custody), or the registry is poisoned | `Service::store_custody_uncertain` ([`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs)) |
 | `Open` (2) | `ControlReady` otherwise | |
@@ -150,12 +150,18 @@ a moved generation then shows as `Stale`.
 
 Compatibility: the value is one byte after the Store version, the last
 field of the answer. A host reads an answer that ends before it (an older
-daemon) as `Unknown` and refuses a byte above 5. An older host reads a
+daemon) as `Unknown`. The decoder also accepts an explicit zero as
+`Unknown`, and refuses a byte above 5. An older host reads a
 newer daemon's answer as one trailing byte too many and refuses the whole
 Hello (`trailing control bytes`), as every control record refuses trailing
-bytes. A host talks to the daemon its own runtime started, so an older host
-meets a newer daemon only when one still runs after a downgrade, or after
-`machine update --daemon` named a newer executable.
+bytes. In a shared Sandbox, any authorized caller reusing a daemon is part
+of that daemon's deployment. Upgrade the callers and the shared daemon as
+one group. Quiesce the Sandbox and move all participating older callers off
+it before replacing the daemon. A caller upgrade alone can still read a
+running older daemon, with `Unknown` for this field. The wire magic is
+unchanged, so older callers diagnose the incompatible direction only when
+decoding Hello. Mixed-version sharing across this boundary requires a wire
+compatibility decision.
 
 ### Connections
 

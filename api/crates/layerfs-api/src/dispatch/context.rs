@@ -5,6 +5,10 @@ use super::answer::form::Asked;
 use layerfs_home::reply::events::Events;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 /// What one running call can reach: its home and its event stream.
 pub struct Context<'a> {
@@ -15,6 +19,7 @@ pub struct Context<'a> {
     /// record.
     pub tag: Option<String>,
     asked: Asked,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
     events: Events<'a>,
 }
 
@@ -31,6 +36,7 @@ impl<'a> Context<'a> {
             home,
             tag,
             asked,
+            cancel: None,
             events: Events::new(events),
         }
     }
@@ -45,6 +51,13 @@ impl<'a> Context<'a> {
     /// makes both forms itself (the doctors) answers that one.
     pub fn detail(&self) -> bool {
         self.asked.detail
+    }
+
+    /// Whether this SDK caller requested cancellation.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// The home and the event stream at once, for an entity function that

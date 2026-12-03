@@ -45,7 +45,7 @@ call to list or remove it. `home.doctor` is one of
 | [`home.get`](#homeget) | `{ home, state, version }` + `generation`, `reason`, `fix` when news | `{ home, state, version, generation, reason, fix, message, layout, mode, bundle, daemon, cache }` |
 | [`home.log`](#homelog) | `{ items }` + `next_cursor` when there is a next page | `{ items, next_cursor, skipped }` |
 | [`home.clear_log`](#homeclear_log) | `{ ok: true }` | `{ ok, outcome: "cleared", line_count }` |
-| [`home.doctor`](#homedoctor) | `{ ok: true }`, or `findings` and `not_checked` | `{ ok, findings, not_checked, status, counts, observed_at, tree }` |
+| [`home.doctor`](#homedoctor) | `{ ok: true }` or `{ id: "home", … }` with paths to findings | `{ id: "home", status, observed_at, took_ms, … }` with all walked nodes |
 | [`home.move`](#homemove) | `{ home }` + `left` when anything stayed | `{ home, from, outcome: "moved", moved, left, rewritten }` |
 
 All six are `admin` in the MCP server.
@@ -310,16 +310,20 @@ writes meanwhile lands before or after the clear and is never torn. A
 ### home.doctor
 
 ```text
-layerfs home doctor [--full] [--progress]
-layerfs.home.doctor()
+layerfs home doctor [--full] [--progress] [--detail] [--fail-on STATUS]
+layerfs.home.doctor({ full: true, detail: true, signal })
 ```
 
 Check the home and its machines, Stores and buckets.
 The default checks one level of children. `--full` checks all descendants.
 
-The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
-remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
-sets which finding status exits 1.
+The short answer is `{"ok":true}` when every node is `ok` or `notice`.
+Otherwise it includes the paths to findings. The root is identified by
+`"id":"home"`. A detailed answer includes every walked node, a rollup where
+children were walked or a list could not be read, and the root's observation
+time and duration. Child lists appear when they contain entries. In the CLI,
+`--fail-on` chooses the finding status that exits 1. An SDK abort returns
+the partial report. See the [finding contract](../../control/doctor/findings.md).
 
 Source: [`home.doctor`](../../../../api/crates/layerfs-api/src/families/home/doctor.rs).
 

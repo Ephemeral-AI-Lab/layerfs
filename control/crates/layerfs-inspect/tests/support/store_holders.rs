@@ -141,6 +141,17 @@ pub fn opened(home: &Path, store: &str) -> (StoreRecord, OpenArgs) {
 /// `machine`, the Sandbox's `generation`; no owner tokens, so only its
 /// place decides its liveness.
 pub fn hold(home: &Path, store: &str, op: u8, (sandbox, machine): (&str, &str), generation: &str) {
+    hold_owned(home, store, op, (sandbox, machine), generation, None);
+}
+
+pub fn hold_owned(
+    home: &Path,
+    store: &str,
+    op: u8,
+    (sandbox, machine): (&str, &str),
+    generation: &str,
+    owner: Option<(&str, &str)>,
+) {
     let (_, open) = opened(home, store);
     let branch = layerfs_store::data::branch::branch_named(&open, PROJECT, BRANCH).unwrap();
     with_service(&open, |service| {
@@ -158,6 +169,10 @@ pub fn hold(home: &Path, store: &str, op: u8, (sandbox, machine): (&str, &str), 
             machine_incarnation: None,
             sandbox_generation: Some(generation.to_owned()),
         });
+        let intent = match owner {
+            Some((runtime, boot)) => intent.owned(Some(runtime), Some(boot)),
+            None => intent,
+        };
         let history = service.store.history();
         history.gc_register(&intent).map_err(|e| failed(&e))?;
         Ok(())
@@ -241,6 +256,13 @@ pub fn holders(verdict: &Verdict) -> Vec<SdkValue> {
 /// Runs remedy step `step` as an SDK runs `store.repair_mount_holders`
 /// (the call's `run`: its arguments into one repair request); its answer.
 pub fn run_step(home: &Path, step: &layerfs_inspect::doctor::remedy::Step) -> SdkValue {
+    try_step(home, step).unwrap_or_else(|refusal| panic!("{step:?}: {refusal:?}"))
+}
+
+pub fn try_step(
+    home: &Path,
+    step: &layerfs_inspect::doctor::remedy::Step,
+) -> Result<SdkValue, SdkRefusal> {
     use layerfs_store::admin::with_users::{repair, RepairRequest};
     assert_eq!(step.call, "store.repair_mount_holders", "{step:?}");
     let text = |name: &str| step.args.get_text(name).map(str::to_owned);
@@ -249,9 +271,10 @@ pub fn run_step(home: &Path, step: &layerfs_inspect::doctor::remedy::Step) -> Sd
         branch: text("branch").unwrap_or_default(),
         action: text("action").unwrap_or_default(),
         op: text("op"),
+        expect_dead: step.args.get_bool("expect_dead"),
         ..RepairRequest::default()
     };
-    let answer = repair(home, &request).unwrap_or_else(|refusal| panic!("{step:?}: {refusal:?}"));
+    let answer = repair(home, &request);
     layerfs_store::admin::open::close::close_idle(Duration::ZERO);
     answer
 }

@@ -10,6 +10,7 @@ use layerfs_history::HistoryError;
 use layerfs_protocol::daemon::{DaemonPhase, Reply, StoreSession};
 use layerfs_protocol::provision::install::RefusalKind;
 use layerfs_store_service::store::{BindError, CommitError, PortError};
+use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -26,10 +27,7 @@ impl SessionFacts {
     /// Records what one served control outcome says about the session.
     pub(crate) fn note(&self, outcome: &Result<Success, Failure>) {
         let stale = match outcome {
-            Ok(success) => matches!(
-                &success.reply,
-                Reply::SdkRefused(refusal) if refusal.code == "StaleStore"
-            ),
+            Ok(success) => success_stale(success),
             Err(failure) => failed_stale(failure),
         };
         if stale {
@@ -89,7 +87,15 @@ impl Application {
     }
 }
 
-/// Whether a refused control operation met a `StaleStore` refusal.
+fn success_stale(success: &Success) -> bool {
+    matches!(&success.reply, Reply::SdkRefused(refusal) if refusal.code == "StaleStore")
+        || success
+            .observation_failure
+            .as_deref()
+            .is_some_and(failed_stale)
+}
+
+/// Whether a control operation met a `StaleStore` refusal.
 fn failed_stale(failure: &Failure) -> bool {
     match failure {
         Failure::History(error) => stale(error),
@@ -100,15 +106,42 @@ fn failed_stale(failure: &Failure) -> bool {
                 provider: Some(cause),
                 ..
             } => port_stale(cause),
+            BindError::Owner(error) => caused_by_stale(error),
             _ => false,
         },
-        Failure::Commit(failed) => {
-            matches!(&failed.error, CommitError::History(error) if stale(error))
-        }
-        Failure::After { cause, .. } => failed_stale(cause),
+        Failure::Commit(failed) => match &failed.error {
+            CommitError::History(error) => stale(error),
+            CommitError::Workspace(error) => caused_by_stale(error),
+            CommitError::Owner(error) => caused_by_stale(error),
+            CommitError::Content {
+                provider: Some(error),
+                ..
+            } => port_stale(error),
+            _ => false,
+        },
+        Failure::Workspace(error) => caused_by_stale(error),
+        Failure::Owner(error) => caused_by_stale(error),
+        Failure::After { cause, original } => failed_stale(cause) || success_stale(original),
         _ => false,
     }
 }
+fn caused_by_stale(mut error: &(dyn Error + 'static)) -> bool {
+    loop {
+        if error.downcast_ref::<HistoryError>().is_some_and(stale)
+            || error.downcast_ref::<PortError>().is_some_and(port_stale)
+            || error
+                .downcast_ref::<Arc<PortError>>()
+                .is_some_and(|error| port_stale(error))
+        {
+            return true;
+        }
+        let Some(cause) = error.source() else {
+            return false;
+        };
+        error = cause;
+    }
+}
+
 fn port_stale(error: &PortError) -> bool {
     matches!(error, PortError::History(error) if stale(error))
 }

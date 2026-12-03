@@ -54,6 +54,8 @@ API_MOUNT_TARGETS = {"kernel_mount_routes", "kernel_application", "observed_appl
 
 # (package, test target): run seconds on the macOS host, 2026-10-23.
 SLOW = {
+    # The diagnostic GET consumes its 10 s window before version-specific cleanup.
+    ("layerfs-store", "bucket", "write_test"): 10.21,
     # Native CLI forwarded cancellation, phase 1 verification, 2026-11-09.
     ("layerfs-cli", "exec_cancel_forwarded"): 6.09,
     # Independent overwrite closure and interruption fixture (4096 Commits).

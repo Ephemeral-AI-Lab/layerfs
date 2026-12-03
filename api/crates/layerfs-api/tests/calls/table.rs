@@ -1144,6 +1144,31 @@ fn a_remedy_step_s_argv_is_the_call_table_s() {
             ]
         );
     }
+    let words = layerfs_api::argv(&step(
+        "store.repair_mount_holders",
+        &[
+            ("project", t("lab/app")),
+            ("branch", t("--force")),
+            ("action", t("settle")),
+            ("op", t("00112233445566778899aabbccddeeff")),
+            ("expect_dead", SdkValue::Bool(true)),
+        ],
+    ));
+    assert_eq!(
+        words.unwrap(),
+        [
+            "layerfs",
+            "store",
+            "repair-mount-holders",
+            "--op",
+            "00112233445566778899aabbccddeeff",
+            "--expect-dead",
+            "--",
+            "lab/app",
+            "--force",
+            "settle",
+        ],
+    );
     // a false flag and a null value are left out; a number is its digits
     let words = layerfs_api::argv(&step(
         "sandbox.remove",

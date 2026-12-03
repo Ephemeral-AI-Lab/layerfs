@@ -59,6 +59,8 @@ export interface CallOptions {
   detail?: boolean;
   with?: readonly string[];
   log_tag?: string;
+  /** Requests cancellation for doctor calls and bucket write tests. */
+  signal?: AbortSignal;
 }
 
 export interface ClientOptions {
@@ -421,6 +423,11 @@ export interface WorkspaceChangesOptions extends CallOptions {
   cursor?: string;
 }
 
+/** Options of `workspace.doctor`; an unknown option is refused. */
+export interface WorkspaceDoctorOptions extends CallOptions {
+  on_progress?: ProgressHandler;
+}
+
 /** Options of `machine.list`; an unknown option is refused. */
 export interface MachineListOptions extends CallOptions {
   with?: readonly ("live")[];
@@ -569,6 +576,7 @@ export interface StoreRepairMountHoldersOptions extends CallOptions {
   op?: string;
   legacy?: boolean;
   force?: boolean;
+  expect_dead?: boolean;
   operator?: string;
   limit?: WholeNumber;
   cursor?: string;
@@ -738,7 +746,7 @@ export interface WorkspaceFamily {
   /** every uncommitted change of a Workspace, one page at a time */
   changes(workspace: string, options?: WorkspaceChangesOptions): Promise<Result>;
   /** check one Workspace: its daemon lists it, its root answers and no outcome is uncertain */
-  doctor(workspace: string, options?: CallOptions): Promise<Result>;
+  doctor(workspace: string, options?: WorkspaceDoctorOptions): Promise<Result>;
 }
 
 export interface MachineFamily {

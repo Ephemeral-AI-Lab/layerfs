@@ -13,7 +13,7 @@
 //! person can remove exactly it.
 use super::probe::{client, evidence};
 use super::RemoteError;
-use crate::backup::s3_api::{DiagnosticObject, S3Client};
+use crate::backup::s3_api::S3Client;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -66,7 +66,7 @@ impl WriteTest {
 
     /// `{ ok, steps: [{ step, outcome, evidence }], retained: { key,
     /// version } | null }`: `outcome` is `ok`, `refused`, `uncertain`,
-    /// `unsupported`, `integrity`, `unavailable` or `failed`; `evidence`
+    /// `unsupported`, `integrity`, `unavailable`, `cancelled` or `failed`; `evidence`
     /// is [`super::probe::evidence`] for a failed step. No secret.
     pub fn to_sdk(&self) -> SdkValue {
         let steps = self.steps.iter().map(|step| {
@@ -102,6 +102,7 @@ fn outcome(error: &RemoteError) -> &'static str {
         RemoteError::Unsupported(_) => "unsupported",
         RemoteError::Integrity(_) => "integrity",
         RemoteError::Unavailable(_) => "unavailable",
+        RemoteError::Cancelled => "cancelled",
         _ => "failed",
     }
 }
@@ -116,12 +117,31 @@ pub fn write_test(
     name: &str,
     until: Option<Instant>,
 ) -> Result<WriteTest, SdkRefusal> {
+    write_test_cancellable(home, name, until, &|| false)
+}
+
+/// Runs the write test with cooperative cancellation. Once a PUT is
+/// attempted, reconciliation and version-specific cleanup keep their budgets.
+pub fn write_test_cancellable(
+    home: &Path,
+    name: &str,
+    until: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WriteTest, SdkRefusal> {
     let client = client(home, name).map_err(|unsent| unsent.refusal())?;
-    run(&client, until)
+    run_cancellable(&client, until, cancelled)
 }
 
 /// [`write_test`] with `client`.
 pub fn run(client: &S3Client, until: Option<Instant>) -> Result<WriteTest, SdkRefusal> {
+    run_cancellable(client, until, &|| false)
+}
+
+fn run_cancellable(
+    client: &S3Client,
+    until: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WriteTest, SdkRefusal> {
     // the token first: a test that cannot name its object sends nothing
     let token = layerfs_home::record::token::random()
         .map(|bytes| layerfs_protocol::sdk::hex(&bytes))
@@ -136,7 +156,11 @@ pub fn run(client: &S3Client, until: Option<Instant>) -> Result<WriteTest, SdkRe
             outcome: outcome.clone(),
         })
     };
-    let versioning = client.diagnostic_versioning(window(until, STEP_WINDOW));
+    let versioning = if cancelled() {
+        Err(RemoteError::Cancelled)
+    } else {
+        client.diagnostic_versioning(window(until, STEP_WINDOW))
+    };
     record("versioning", &versioning);
     if versioning.is_err() {
         return Ok(WriteTest {
@@ -144,7 +168,12 @@ pub fn run(client: &S3Client, until: Option<Instant>) -> Result<WriteTest, SdkRe
             retained: None,
         });
     }
-    let object = match client.diagnostic_create(&token, window(until, PUT_WINDOW)) {
+    let put = if cancelled() {
+        Err(RemoteError::Cancelled)
+    } else {
+        client.diagnostic_create(&token, window(until, PUT_WINDOW))
+    };
+    let object = match put {
         Ok(object) => {
             record("put", &Ok(()));
             object
@@ -171,28 +200,19 @@ pub fn run(client: &S3Client, until: Option<Instant>) -> Result<WriteTest, SdkRe
             });
         }
     };
-    let ended = owned(client, &object, window(until, STEP_WINDOW));
-    for (step, outcome) in ended {
-        record(step, &outcome);
-    }
-    let deleted = steps.last().is_some_and(|step| step.outcome.is_ok());
-    let retained = (!deleted).then(|| Retained {
+    let read = if cancelled() {
+        Err(RemoteError::Cancelled)
+    } else {
+        client.diagnostic_read(&object, window(until, STEP_WINDOW))
+    };
+    record("get", &read);
+    let delete = client.diagnostic_delete(&object, window(until, STEP_WINDOW));
+    record("delete", &delete);
+    let retained = delete.is_err().then(|| Retained {
         key,
         version: Some(object.version().to_owned()),
     });
     Ok(WriteTest { steps, retained })
-}
-
-/// The read and the delete of the owned version: the delete is tried
-/// whatever the read found, so a corrupt read never hides a cleanup.
-fn owned(
-    client: &S3Client,
-    object: &DiagnosticObject,
-    until: Instant,
-) -> [(&'static str, Result<(), RemoteError>); 2] {
-    let read = client.diagnostic_read(object, until);
-    let delete = client.diagnostic_delete(object, until);
-    [("get", read), ("delete", delete)]
 }
 
 /// The deadline of one step: a fresh window of `maximum`, never past

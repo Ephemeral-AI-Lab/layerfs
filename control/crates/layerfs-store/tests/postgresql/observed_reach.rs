@@ -318,6 +318,64 @@ fn only_a_dial_no_server_answered_is_not_connected() {
     }
 }
 
+#[test]
+fn doctor_reach_names_a_table_privilege_when_schema_usage_is_granted() {
+    use layerfs_persistence::{PostgresHandles, PostgresSelection};
+    use layerfs_store::admin::open::args::PgSelection;
+    use layerfs_store::backend::postgresql::check::check_before;
+    use std::time::{Duration, Instant};
+
+    let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let name = format!("lfs_reach_privilege_{}", std::process::id());
+    let binding = b"doctor-reach-privilege".to_vec();
+    let selection = PostgresSelection::new(&url, &name);
+    let handles = PostgresHandles::create(
+        &selection,
+        layerfs_storage::StoragePolicy::frozen_default(),
+        &layerfs_history::HistoryCatalogConfig {
+            binding_key: binding.clone(),
+            cursor_key: [76; 32],
+            incarnation: 1,
+        },
+    )
+    .unwrap();
+    drop(handles);
+
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {name}; GRANT USAGE ON SCHEMA {name} TO {name}"
+        ))
+        .unwrap();
+    let role = if url.contains("://") {
+        let join = if url.contains('?') { "&" } else { "?" };
+        format!("{url}{join}options=-c%20role%3D{name}")
+    } else {
+        format!("{url} options='-c role={name}'")
+    };
+    let result = check_before(
+        &StoreRecord::from_record("s", SdkValue::map([("binding", SdkValue::Bytes(binding))])),
+        &PgSelection {
+            url: Some(role),
+            schema: Some(name.clone()),
+            synchronous_commit: Some("local".to_owned()),
+        },
+        Instant::now() + Duration::from_secs(5),
+    );
+    admin
+        .batch_execute(&format!("DROP SCHEMA {name} CASCADE; DROP ROLE {name}"))
+        .unwrap();
+    let denied = result.unwrap_err();
+    assert_eq!(denied.code, "Denied", "{denied:?}");
+    assert!(
+        denied.message.contains(&format!("lacks SELECT on {name}.")),
+        "{denied:?}"
+    );
+}
+
 /// A password holding `@` (M1 of the 3cf2cfc246 review). The daemon's
 /// client reads a URL's user part up to its first `@` anywhere. A URL
 /// holding an `@`, or a login key, is hidden whole and never rewritten

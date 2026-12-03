@@ -620,7 +620,7 @@ reports the same rows without releasing them, and no action deletes a live
 row.
 
 ```text
-CLI     layerfs store repair-mount-holders <project> <branch> <action> [--op HEX] [--legacy] [--force] [--operator NAME] [--limit 100] [--cursor C]
+CLI     layerfs store repair-mount-holders <project> <branch> <action> [--op HEX] [--legacy] [--force] [--expect-dead] [--operator NAME] [--limit 100] [--cursor C]
 ```
 
 | Argument | Kind | Rule |
@@ -631,6 +631,7 @@ CLI     layerfs store repair-mount-holders <project> <branch> <action> [--op HEX
 | `op` option | text | the holder `settle` and `release` act on: 16 bytes of hex |
 | `legacy` option | bool | `settle` only a mount row without owner or place evidence |
 | `force` option | bool | `settle` a holder that still looks `live` |
+| `expect_dead` option | bool | on `settle` or `release`, require current liveness `dead` or refuse `Conflict`. Incompatible with `force` and `legacy` |
 | `operator` option | text | the label a release records: at most 128 characters, no control characters; empty is `local`; not an authenticated principal |
 | `limit` option | int | rows of one page (`list`, `preview`, `audit`): 1 to 1000, default 100 |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the project, Branch and action, and the place the page ended (the last holder op, or for `audit` the last row's `updated_ms` and op) |

@@ -19,6 +19,7 @@ pub struct Mode {
     pub signature_failure: bool,
     pub region_failure: bool,
     pub stall_get: bool,
+    pub get_stall: Option<Duration>,
     pub versioning_denied: bool,
     pub unversioned: bool,
     pub put_denied: bool,
@@ -264,7 +265,8 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
             let head=format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nx-amz-version-id: owned-v1\r\nx-amz-meta-layerfs-doctor: {}\r\n\r\n",body.len(),state.token);
             stream.write_all(head.as_bytes()).unwrap();
             stream.write_all(&body[..1]).unwrap();
-            std::thread::sleep(Duration::from_millis(600));
+            drop(state);
+            std::thread::sleep(mode.get_stall.unwrap_or(Duration::from_millis(600)));
             return;
         }
         reply(

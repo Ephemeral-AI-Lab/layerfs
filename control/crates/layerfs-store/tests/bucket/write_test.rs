@@ -243,6 +243,51 @@ fn a_corrupt_read_does_not_hide_a_failed_cleanup() {
 }
 
 #[test]
+fn a_get_using_its_entire_window_still_allows_owned_cleanup() {
+    use layerfs_store::backup::bucket::write_test::{run, STEP_WINDOW};
+    use layerfs_store::backup::s3_api::S3Client;
+
+    let f = Fixture::new(Mode {
+        stall_get: true,
+        get_stall: Some(STEP_WINDOW + Duration::from_millis(200)),
+        ..Mode::default()
+    });
+    let mut config = f.server.config();
+    config.io_timeout = STEP_WINDOW + Duration::from_secs(2);
+    let client = S3Client::new(config).unwrap();
+    let report = run(&client, None).unwrap();
+    assert_ne!(step(&report, "get").as_deref(), Some("ok"));
+    assert_eq!(step(&report, "delete").as_deref(), Some("ok"));
+    assert_eq!(report.retained, None);
+    assert_eq!((f.methods("PUT"), f.methods("DELETE")), (1, 1));
+}
+
+#[test]
+fn cancellation_after_create_skips_get_and_reports_retained_if_delete_fails() {
+    use layerfs_store::backup::bucket::write_test::write_test_cancellable;
+
+    let f = Fixture::new(Mode {
+        denied_delete: true,
+        ..Mode::default()
+    });
+    let report = write_test_cancellable(&f.home, "production", Some(until()), &|| {
+        f.methods("PUT") == 1
+    })
+    .unwrap();
+    assert_eq!(step(&report, "put").as_deref(), Some("ok"));
+    assert_eq!(step(&report, "get").as_deref(), Some("cancelled"));
+    assert_eq!(step(&report, "delete").as_deref(), Some("refused"));
+    assert_eq!(
+        report.retained.unwrap().version.as_deref(),
+        Some("owned-v1")
+    );
+    assert_eq!(
+        (f.methods("GET"), f.methods("PUT"), f.methods("DELETE")),
+        (1, 1, 1)
+    );
+}
+
+#[test]
 fn each_step_gets_a_fresh_window_capped_by_the_whole_test() {
     let first = window(None, Duration::from_secs(10));
     std::thread::sleep(Duration::from_millis(5));

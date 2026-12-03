@@ -107,6 +107,8 @@ export interface CallOptions {
   detail?: boolean;
   with?: readonly string[];
   log_tag?: string;
+  /** Requests cancellation for doctor calls and bucket write tests. */
+  signal?: AbortSignal;
 }
 
 export interface ClientOptions {

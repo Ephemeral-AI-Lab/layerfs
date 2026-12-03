@@ -88,6 +88,11 @@ Build the addon first; run one file at a time, for example
 with `tsc --noEmit --strict` outside the repository (TypeScript is not a
 dependency).
 
+Doctors and `backup.test_write` accept an `AbortSignal` in the options.
+Cancellation belongs to that invocation. Doctors answer a partial report,
+and a cancelled bucket write test reports the outcome of any attempted PUT
+and its cleanup.
+
 ## Related
 
 - [Front ends](README.md): the command and packaging.

@@ -151,6 +151,8 @@ pub struct RepairRequest {
     pub legacy: bool,
     /// `settle` a holder that still looks live.
     pub force: bool,
+    /// Recheck that the holder is dead before settling or releasing it.
+    pub expect_dead: bool,
     /// The operator label a release records.
     pub operator: Option<String>,
     /// The rows of one page (`list`, `preview`, `audit`).
@@ -190,6 +192,7 @@ pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
         op: crate::admin::maintenance::repair_mount_holders::op_of(request.op.as_deref())?,
         legacy: request.legacy,
         force: request.force,
+        expect_dead: request.expect_dead,
         operator: request.operator.clone().unwrap_or_default(),
         after: carried.as_ref().map(|carried| carried.place().clone()),
         limit: limit as u32,

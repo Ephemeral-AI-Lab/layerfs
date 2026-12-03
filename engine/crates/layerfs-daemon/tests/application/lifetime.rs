@@ -155,6 +155,60 @@ fn exchange(connection: &mut Connection, id: u64, request: Request) -> Reply {
         .unwrap()
         .reply
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
+    let folder = directory("stale-store");
+    let (mut setup, _) = idle_setup(&folder, "stale-store", 1000);
+    setup.idle_exit = None;
+    if setup.command_uid == 0 {
+        setup.command_uid = 65534;
+    }
+    if setup.command_gid == 0 {
+        setup.command_gid = 65534;
+    }
+    let DaemonStore::Sqlite {
+        install: Some(manifest),
+        locator,
+    } = &setup.store
+    else {
+        panic!("missing SQLite fixture");
+    };
+    let file = PathBuf::from(locator);
+    let branch = BranchId::from_bytes(manifest.branch).unwrap();
+    let launched = launch(folder, &setup, &[], false, true);
+    let mut connection = control(launched.address.unwrap());
+    let workspace = WorkspaceId::from_authority([51; 32]).unwrap();
+    let bound = exchange(&mut connection, 2, Request::Mount { workspace, branch });
+    let Reply::Bound { token, .. } = bound else {
+        panic!("mount: {bound:?}");
+    };
+
+    let copy = file.with_extension("replacement");
+    fs::copy(&file, &copy).unwrap();
+    fs::rename(&copy, &file).unwrap();
+    let stale = exchange(
+        &mut connection,
+        3,
+        Request::Mount {
+            workspace: WorkspaceId::from_authority([52; 32]).unwrap(),
+            branch,
+        },
+    );
+    assert!(matches!(stale, Reply::Refused(_)), "{stale:?}");
+    let local = exchange(&mut connection, 4, Request::Status(token));
+    assert!(matches!(local, Reply::Status(_)), "{local:?}");
+    let hello = exchange(
+        &mut connection,
+        5,
+        Request::Hello(HelloRequest {
+            expected_instance: None,
+            wait_for_store: false,
+        }),
+    );
+    assert!(matches!(hello, Reply::Hello(status) if status.store_session == StoreSession::Stale));
+}
+
 fn marked(launched: &Launched) -> bool {
     fs::read_to_string(&launched.stderr)
         .unwrap_or_default()

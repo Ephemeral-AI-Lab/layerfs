@@ -2,11 +2,34 @@
 //! (layerfs-project#227 §6): their help, a wrong command line and a node
 //! that is not there never make a home, and each doctor answers without
 //! making one. The home doctor's answer reaches the walk (S1 piece C).
+#[path = "../../../../../control/crates/layerfs-store/tests/support/doctor_s3.rs"]
+mod peer;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 const CLI: &str = env!("CARGO_BIN_EXE_layerfs");
 fn home(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("layerfs-cli-target-{tag}-{}", std::process::id()))
+}
+
+fn setup_bucket(root: &std::path::Path, endpoint: &str) {
+    use layerfs_home::disk::{self, paths, write_entity};
+    use layerfs_protocol::sdk::SdkValue;
+    disk::ensure(root).unwrap();
+    layerfs_store::backup::secret::write(root, "mock", "mock-secret-key").unwrap();
+    write_entity(
+        &paths::bucket_record(root, "mock"),
+        &SdkValue::map([
+            ("name", SdkValue::text("mock")),
+            ("provider", SdkValue::text("minio")),
+            ("endpoint", SdkValue::text(endpoint)),
+            ("bucket", SdkValue::text("bucket")),
+            ("prefix", SdkValue::text("saved/prefix")),
+            ("region", SdkValue::text("us-east-1")),
+            ("access_key", SdkValue::text("mock-access-key")),
+        ]),
+    )
+    .unwrap();
 }
 
 fn layerfs(root: &PathBuf, args: &[&str]) -> Output {
@@ -15,6 +38,85 @@ fn layerfs(root: &PathBuf, args: &[&str]) -> Output {
         .env("LAYERFS_ROOT", crate::root::root_of(root))
         .output()
         .unwrap()
+}
+
+#[test]
+fn bucket_write_test_exits_one_and_reports_the_retained_version() {
+    let root = home("retained");
+    let bucket = peer::Server::new(peer::Mode {
+        denied_delete: true,
+        ..peer::Mode::default()
+    });
+    setup_bucket(&root, &bucket.endpoint);
+    let out = layerfs(&root, &["backup", "test-write", "mock", "--json"]);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = layerfs_home::json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert!(!report.get_bool("ok"));
+    let retained = report.get("retained").unwrap();
+    assert_eq!(retained.get_text("version"), Some("owned-v1"));
+    assert!(retained
+        .get_text("key")
+        .unwrap()
+        .starts_with("saved/prefix/_layerfs_doctor/"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_sigterm_exits_with_the_signal_number() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::time::{Duration, Instant};
+
+    let root = home("double-signal");
+    let bucket = peer::Server::new(peer::Mode {
+        stall_get: true,
+        get_stall: Some(Duration::from_secs(1)),
+        ..peer::Mode::default()
+    });
+    setup_bucket(&root, &bucket.endpoint);
+    let mut child = Command::new(CLI)
+        .args(["backup", "test-write", "mock", "--json"])
+        .env("LAYERFS_ROOT", crate::root::root_of(&root))
+        .spawn()
+        .unwrap();
+    let stage = Instant::now() + Duration::from_secs(2);
+    let reading = loop {
+        if bucket
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|request| request.method == "GET" && request.target.contains("versionId"))
+        {
+            break true;
+        }
+        if Instant::now() >= stage {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    if reading {
+        let pid = Pid::from_raw(child.id() as i32);
+        kill(pid, Signal::SIGINT).unwrap();
+        kill(pid, Signal::SIGTERM).unwrap();
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(reading, "the write test never reached the stalled read");
+    assert_eq!(status.and_then(|status| status.code()), Some(143));
 }
 
 #[test]
@@ -48,7 +150,7 @@ fn each_doctor_s_help_is_home_free() {
         ),
         (
             &["workspace", "doctor", "--help"],
-            "layerfs workspace doctor <workspace>",
+            "layerfs workspace doctor <workspace> [--progress]",
         ),
         (
             &["backup", "doctor", "--help"],

@@ -13,7 +13,6 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
-  CancelledNotificationSchema,
   ErrorCode,
   ListToolsRequestSchema,
   McpError,
@@ -186,6 +185,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   if (reporter && tool.spec.options.some((option) => option.name === "on_progress")) {
     read.options.on_progress = (event) => reporter.on_progress(event);
   }
+  read.options.signal = extra.signal;
   const started = Date.now();
   let running;
   try {
@@ -213,11 +213,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   }
 });
 
-server.setNotificationHandler(CancelledNotificationSchema, (notification) => {
-  const id = notification.params?.requestId;
-  log(`cancel of request ${id ?? "(unnamed)"}: the native call cannot be cancelled and runs to its end; nothing is retried`);
-});
-
 const transport = new StdioServerTransport();
 transport.onerror = (error) => log(`transport error: ${error?.message ?? error}`);
 
@@ -231,7 +226,7 @@ async function stop(reason) {
   const deadline = Date.now() + GRACE_MS;
   while (inflight.size > 0 && Date.now() < deadline) await sleep(25);
   if (inflight.size > 0) {
-    log(`${inflight.size} call(s) still running: a native call cannot be cancelled; this process ends and cuts the call off; its outcome is unknown; read state before acting again; nothing was retried`);
+    log(`${inflight.size} call(s) still running: this process ends and cuts them off; their outcomes are unknown; read state before acting again; nothing was retried`);
   }
   try {
     const closed = layerfs.close();

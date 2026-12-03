@@ -13,7 +13,8 @@
 //! its row `status` (`live`, `uncertain`) and the `liveness` admission would
 //! give it now (`live`, `uncertain`, `dead`). `settle` marks one op uncertain
 //! and refuses a holder that still looks `live` unless forced; `release`
-//! retains a settled row as the durable `done` audit; `settle_legacy` marks
+//! retains a settled row as the durable `done` audit. `--expect-dead`
+//! requires current proof of death before either step. `settle_legacy` marks
 //! only mount rows without owner or place evidence; `audit` reads one page of
 //! the Branch's retained rows. Nothing is automatic.
 use crate::admin::open::args::OpenArgs;
@@ -54,6 +55,8 @@ pub struct Repair {
     pub legacy: bool,
     /// `settle` a holder that still looks `live`.
     pub force: bool,
+    /// Recheck that the holder is dead before settling or releasing it.
+    pub expect_dead: bool,
     /// The operator label a release records (empty: `local`).
     pub operator: String,
     /// Where the page starts, from the caller's cursor: the last holder op
@@ -79,6 +82,7 @@ impl Repair {
             ),
             ("legacy".to_owned(), SdkValue::Bool(self.legacy)),
             ("force".to_owned(), SdkValue::Bool(self.force)),
+            ("expect_dead".to_owned(), SdkValue::Bool(self.expect_dead)),
             ("operator".to_owned(), text(&self.operator)),
             ("after".to_owned(), self.after.clone().unwrap_or_default()),
             ("limit".to_owned(), SdkValue::Int(i64::from(self.limit))),
@@ -100,6 +104,7 @@ impl Repair {
             op: op_of(args.get_text("op"))?,
             legacy: args.get_bool("legacy"),
             force: args.get_bool("force"),
+            expect_dead: args.get_bool("expect_dead"),
             operator: args.get_text("operator").unwrap_or("").to_owned(),
             after: args.get("after").filter(|v| **v != SdkValue::Null).cloned(),
             limit: (args.get_int("limit"))
@@ -130,6 +135,16 @@ pub fn repair_at(open: &OpenArgs, request: &Repair) -> Result<SdkValue> {
         return Err(refused(
             "InvalidInput",
             format!("action must be one of {}", ACTIONS.join(", ")),
+        ));
+    }
+    if request.expect_dead
+        && (!matches!(request.action.as_str(), "settle" | "release")
+            || request.force
+            || request.legacy)
+    {
+        return Err(refused(
+            "InvalidInput",
+            "--expect-dead applies to settle and release and cannot be combined with --force or --legacy",
         ));
     }
     if request.action == "audit" {
@@ -265,6 +280,16 @@ fn holders(
         )
     })?;
     let noun = found.kind.as_str();
+    if request.expect_dead {
+        let judged =
+            gc_admission::liveness(catalog, std::slice::from_ref(found)).map_err(failed)?;
+        if judged.first() != Some(&Liveness::Dead) {
+            return Err(refused(
+                "Conflict",
+                format!("{noun} holder {shown} is no longer proven dead"),
+            ));
+        }
+    }
     let state = match action {
         "settle" => {
             settle(catalog, found, request)?;
@@ -312,7 +337,7 @@ fn settle(
             "this holder is not a legacy mount row; --legacy settles only those",
         ));
     }
-    if !(request.force || request.legacy) {
+    if !(request.force || request.legacy || request.expect_dead) {
         let judged =
             gc_admission::liveness(catalog, std::slice::from_ref(found)).map_err(failed)?;
         if judged.first() == Some(&Liveness::Live) {

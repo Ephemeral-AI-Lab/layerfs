@@ -75,6 +75,7 @@ pub(crate) fn run(context: &mut Context<'_>, id: Id, options: Options) -> Outcom
     let detail = context.detail();
     let options = Options {
         build: crate::families::home::build(),
+        cancel: context.cancel.clone(),
         ..options
     };
     let (home, events) = context.parts();

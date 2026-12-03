@@ -9,6 +9,8 @@ pub enum RemoteError {
     Invalid(String),
     /// The provider could not be reached; no request byte was sent.
     Unavailable(String),
+    /// A cancelled operation did not send this request.
+    Cancelled,
     /// The provider answered with a failure status and error code.
     Refused { status: u16, code: String },
     /// The named file is absent from the remote.
@@ -37,6 +39,7 @@ impl fmt::Display for RemoteError {
         match self {
             Self::Invalid(why) => write!(f, "invalid remote request: {why}"),
             Self::Unavailable(why) => write!(f, "remote unavailable (nothing sent): {why}"),
+            Self::Cancelled => f.write_str("remote request cancelled before send"),
             Self::Refused { status, code } => write!(f, "remote refused: HTTP {status} {code}"),
             Self::Missing => f.write_str("remote file missing"),
             Self::TooLarge { bytes, max } => {

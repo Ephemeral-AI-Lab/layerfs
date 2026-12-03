@@ -76,7 +76,7 @@
  ],
  "exit_codes": {
   "0": "done; a doctor exits 0 once its report is made, whatever it found, unless --fail-on says otherwise",
-  "1": "a doctor's --fail-on <status>: the answer's rollup reached that status (error; warning or worse; not_checked or worse); shell only",
+  "1": "a doctor's --fail-on <status> matched the rollup, or backup test-write answered ok: false; shell only",
   "2": "wrong command line; nothing was called",
   "125": "refused or failed; the refusal is on stderr, one line of JSON when stdout gets JSON, else readable error: and fix: lines (V22)",
   "command": "workspace exec exits with the command's own code (0 when it has none, 1 for a code outside 0 to 255) and prints its result JSON on stdout; a refusal still exits 125 with {\"error\",...} on stderr and nothing on stdout"
@@ -316,6 +316,7 @@
   "remedy": [
    "id",
    "steps",
+   "safety",
    "impact",
    "proven_by"
   ],
@@ -1045,7 +1046,7 @@
        "{\"ok\":true}",
        "its manifest is missing (Ephemeral-AI-Lab/layerfs#749): {\"project\":\"shop/web\",\"status\":\"error\",\"check\":\"project.manifest\",\"message\":\"its manifest is missing\"}"
       ],
-      "long": "{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1},\"check\":\"project.manifest\",\"message\":\"its manifest is missing\",\"evidence\":{\"store\":\"shop\"},\"remedy\":null,\"no_fix_reason\":\"no call restores a project's manifest\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+      "long": "{\"project\":\"shop/web\",\"id\":\"project:shop/web\",\"status\":\"error\",\"check\":\"project.manifest\",\"message\":\"its manifest is missing\",\"evidence\":{\"store\":\"shop\"},\"remedy\":null,\"no_fix_reason\":\"no call restores a project's manifest\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
      "dropped": [
       {
@@ -4152,7 +4153,7 @@
      "badge": "new",
      "today": [],
      "help": "check one Workspace: its daemon lists it, its root answers and no outcome is uncertain",
-     "cli": "layerfs workspace doctor <workspace>",
+     "cli": "layerfs workspace doctor <workspace> [--progress]",
      "positionals": [
       {
        "name": "workspace",
@@ -4163,7 +4164,7 @@
      "stdin": null,
      "with": {},
      "paging": null,
-     "progress": false,
+     "progress": true,
      "quiet": false,
      "profile": "full",
      "short": {
@@ -4204,7 +4205,7 @@
        "an uncertain outcome (Ephemeral-AI-Lab/layerfs#747): {\"workspace\":\"dev:agent\",\"status\":\"error\",\"check\":\"workspace.activity\",\"message\":\"an outcome of its writes is uncertain\"}",
        "its daemon does not answer: {\"workspace\":\"dev:agent\",\"status\":\"not_checked\",\"blocked_by\":{\"daemon\":\"dev/lab\",\"status\":\"error\"}}"
       ],
-      "long": "{\"workspace\":\"dev:agent\",\"id\":\"workspace:dev:agent\",\"status\":\"ok\",\"rollup\":{\"status\":\"ok\",\"ok\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+      "long": "{\"workspace\":\"dev:agent\",\"id\":\"workspace:dev:agent\",\"status\":\"ok\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
      "dropped": [],
      "new_work": "Ephemeral-AI-Lab/layerfs#829, built in S1 (Ephemeral-AI-Lab/layerfs#896): the Workspace node `sandbox doctor --full` gives, on its own: workspace.listed, workspace.root, workspace.activity; not_checked with blocked_by when its daemon, Sandbox or machine is not usable. No --full."
@@ -5778,9 +5779,9 @@
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "the Docker Engine does not answer: {\"home\":\"\",\"machines\":[{\"machine\":\"docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\"}]}"
+       "the Docker Engine does not answer: {\"id\":\"home\",\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\"}]}"
       ],
-      "long": "{\"home\":\"\",\"id\":\"home\",\"status\":\"ok\",\"rollup\":{\"status\":\"notice\",\"ok\":3,\"notice\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"notice\",\"check\":\"machine.provider\",\"message\":\"stopped\",\"evidence\":{\"state\":\"stopped\"}},{\"machine\":\"macos-host\",\"id\":\"machine:macos-host\",\"status\":\"ok\"}],\"stores\":[{\"store\":\"shop\",\"id\":\"store:shop\",\"status\":\"ok\"}],\"buckets\":[]}"
+      "long": "{\"id\":\"home\",\"status\":\"ok\",\"rollup\":{\"status\":\"notice\",\"ok\":3,\"notice\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"machines\":[{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"notice\",\"check\":\"machine.provider\",\"message\":\"stopped\",\"evidence\":{\"state\":\"stopped\"}},{\"machine\":\"macos-host\",\"id\":\"machine:macos-host\",\"status\":\"ok\"}],\"stores\":[{\"store\":\"shop\",\"id\":\"store:shop\",\"status\":\"ok\"}]}"
      },
      "dropped": [
       {
@@ -5795,7 +5796,7 @@
       },
       {
        "today": "--write-test (layerfs doctor backup connection)",
-       "now": "backup doctor --full",
+       "now": "backup test-write <bucket>",
        "why": "R5"
       },
       {
@@ -7209,7 +7210,7 @@
        "{\"ok\":true}",
        "the Docker Engine does not answer: {\"machine\":\"docker\",\"status\":\"error\",\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"sandboxes\":[{\"sandbox\":\"dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}]}"
       ],
-      "long": "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1,\"not_checked\":2},\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"evidence\":{\"platform\":\"docker\"},\"remedy\":null,\"no_fix_reason\":\"starting the Docker Engine is outside LayerFS\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"sandboxes\":[{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"store_reaches\":[]}"
+      "long": "{\"machine\":\"docker\",\"id\":\"machine:docker\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"error\":1,\"not_checked\":2},\"check\":\"machine.provider\",\"message\":\"the Docker Engine does not answer\",\"evidence\":{\"platform\":\"docker\"},\"remedy\":null,\"no_fix_reason\":\"starting the Docker Engine is outside LayerFS\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"workers\":[{\"worker\":\"docker\",\"id\":\"worker:docker\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}],\"sandboxes\":[{\"sandbox\":\"dev\",\"id\":\"sandbox:dev\",\"status\":\"not_checked\",\"blocked_by\":{\"machine\":\"docker\",\"status\":\"error\"}}]}"
      },
      "dropped": [],
      "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
@@ -8155,7 +8156,7 @@
      "badge": "new",
      "today": [],
      "help": "list, preview, settle, release, settle_legacy or audit a Branch's holders (operator)",
-     "cli": "layerfs store repair-mount-holders <project> <branch> <action> [--op HEX] [--legacy] [--force] [--operator NAME] [--limit 100] [--cursor C]",
+     "cli": "layerfs store repair-mount-holders <project> <branch> <action> [--op HEX] [--legacy] [--force] [--expect-dead] [--operator NAME] [--limit 100] [--cursor C]",
      "positionals": [
       {
        "name": "project",
@@ -8185,6 +8186,11 @@
        "name": "force",
        "kind": "Bool",
        "help": "`settle` a holder that still looks live"
+      },
+      {
+       "name": "expect_dead",
+       "kind": "Bool",
+       "help": "settle or release only when the holder is still proven dead"
       },
       {
        "name": "operator",
@@ -8470,9 +8476,9 @@
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "an orphan mount holder (Ephemeral-AI-Lab/layerfs#748): {\"store\":\"lab\",\"status\":\"error\",\"check\":\"store.mount_holders\",\"message\":\"1 mount holder of this home is not live\"}"
+       "an uncertain mount holder: {\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"check\":\"store.mount_holders\",\"message\":\"mount holder 77777777777777777777777777777777 of Sandbox dev on docker may still be active\"}"
       ],
-      "long": "{\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":\"store.mount_holders\",\"message\":\"1 mount holder of this home is not live\",\"evidence\":{\"holders\":[{\"project\":\"lab/app\",\"branch\":\"work\",\"sandbox\":\"dev\",\"liveness\":\"orphan\"}]},\"remedy\":null,\"no_fix_reason\":\"no settle and release of this holder is proven yet\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"store_reaches\":[],\"projects\":[{\"project\":\"lab/app\",\"id\":\"project:lab/app\",\"status\":\"ok\"}]}"
+      "long": "{\"store\":\"lab\",\"id\":\"store:lab\",\"status\":\"error\",\"rollup\":{\"status\":\"error\",\"ok\":1,\"error\":1},\"check\":\"store.mount_holders\",\"message\":\"mount holder 77777777777777777777777777777777 of Sandbox dev on docker may still be active\",\"evidence\":{\"holders\":[{\"operation\":\"77777777777777777777777777777777\",\"project\":\"app\",\"branch\":\"work\",\"workspace\":null,\"sandbox\":\"dev\",\"machine\":\"docker\",\"status\":\"live\",\"liveness\":\"uncertain\"}],\"holder_count\":1},\"remedy\":null,\"no_fix_reason\":\"the holder's custody is uncertain; releasing it may remove protection from a live Workspace\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96,\"projects\":[{\"project\":\"lab/app\",\"id\":\"project:lab/app\",\"status\":\"ok\"}]}"
      },
      "dropped": [],
      "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, 2026-12-03): one walk over the node tree that `tree` lists. Short: {\"ok\":true} when every node is ok or notice, else the nested path to each node that is not, with status, check, message and fix (one shell line, from the call table). Long (--detail): every walked node with status, rollup, check, message, evidence, remedy or no_fix_reason, blocked_by or reason; observed_at and took_ms at the root. Check codes are doctor.checks. --full walks every level below (D3).",
@@ -8905,7 +8911,7 @@
        "{\"ok\":true}",
        "the bucket refuses its key: {\"bucket\":\"r2\",\"status\":\"error\",\"check\":\"bucket.credentials\",\"message\":\"the bucket refuses the saved key (HTTP 403)\"}"
       ],
-      "long": "{\"bucket\":\"r2\",\"id\":\"bucket:r2\",\"status\":\"ok\",\"rollup\":{\"status\":\"ok\",\"ok\":1},\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
+      "long": "{\"bucket\":\"r2\",\"id\":\"bucket:r2\",\"status\":\"ok\",\"observed_at\":\"2026-12-03T10:15:02Z\",\"took_ms\":96}"
      },
      "dropped": [
       {

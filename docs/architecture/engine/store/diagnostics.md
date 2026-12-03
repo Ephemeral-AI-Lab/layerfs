@@ -110,6 +110,12 @@ is revoked; a later denied read leaves coverage incomplete. Losing the backend
 during a check is a provider failure, never invented corruption. Reports omit
 passwords, credential-bearing URLs and raw driver parameters.
 
+The doctor's machine reach check uses a separate read-only connection to
+report missing privileges before checking the Store binding, because
+`information_schema.tables` filters out relations the role cannot access.
+Query deadline and connection closure are reported separately from SQLSTATE
+errors. See [`access.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/server/access.rs).
+
 ## One project's data
 
 `SqliteHandles::diagnose_project` and `PostgresHandles::diagnose_project`

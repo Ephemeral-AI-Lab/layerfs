@@ -312,6 +312,7 @@ fn remedy(store: &str, orphans: &[&Holder]) -> Option<Remedy> {
                 ("branch", SdkValue::text(&branch)),
                 ("action", SdkValue::text(action)),
                 ("op", SdkValue::text(op)),
+                ("expect_dead", SdkValue::Bool(true)),
             ]);
             steps.push(Step {
                 call: CALL,

@@ -30,7 +30,11 @@ pub(crate) const CALL: Call = call(
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let bucket = args.get_text("bucket").unwrap_or("");
-    let result =
-        layerfs_store::backup::bucket::write_test::write_test(&context.home, bucket, None)?;
+    let result = layerfs_store::backup::bucket::write_test::write_test_cancellable(
+        &context.home,
+        bucket,
+        None,
+        &|| layerfs_home::cancel::requested() || context.cancelled(),
+    )?;
     Ok(result.to_sdk())
 }

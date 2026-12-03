@@ -97,7 +97,7 @@ Front-end problems: none.
 | `workspace.unmount` | workspace | discard, force | yes | yes | admin |
 | `workspace.status` | workspace | path | yes | yes | yes |
 | `workspace.changes` | workspace | path, limit, cursor | yes | yes | admin |
-| `workspace.doctor` | workspace | - | yes | yes | admin |
+| `workspace.doctor` | workspace | on_progress() | yes | yes (--progress) | admin |
 | `machine.list` | - | - | yes | yes | admin |
 | `machine.get` | machine | - | yes | yes | admin |
 | `machine.images` | machine | - | yes | yes | admin |
@@ -124,7 +124,7 @@ Front-end problems: none.
 | `store.remove` | store | - | yes | yes | admin |
 | `store.compact` | store | on_progress() | yes | yes (--progress) | admin |
 | `store.upgrade` | store | on_progress() | yes | yes (--progress) | admin |
-| `store.repair_mount_holders` | project, branch, action | op, legacy, force, operator, limit, cursor | yes | yes | admin |
+| `store.repair_mount_holders` | project, branch, action | op, legacy, force, expect_dead, operator, limit, cursor | yes | yes | admin |
 | `store.tree` | store | full | yes | yes | admin |
 | `store.doctor` | store | machine, full, on_progress() | yes | yes (--progress) | admin |
 | `backup.connect` | name, url | access_key, secret_key | yes | yes | admin |

@@ -2,7 +2,8 @@
 //! the call table as `layerfs help` prints the call: `layerfs <family>
 //! <call>`, its positionals in the table's order, then each option given as
 //! `--<name> <value>` (a true flag alone, a Commit message as `-m`, a
-//! repeated option once per `K=V`). A step the shell cannot say is None,
+//! repeated option once per `K=V`). When a positional starts with a dash,
+//! options come first, then `--` and all positionals. A step the shell cannot say is None,
 //! and the doctor then shows no `fix` for it: a call that is not in the
 //! table, an argument it does not declare, a required one left out, a
 //! value read from stdin (content, JSON or a secret) or a function.
@@ -52,13 +53,20 @@ pub(crate) fn argv(families: Families, step: &Step) -> Option<Vec<String>> {
     // positionals in order; an optional one left out ends them (only
     // optional ones follow it)
     let mut ended = false;
+    let mut positionals = Vec::new();
     for arg in entry.args {
         match value(arg.name) {
             Some(_) if ended || unsayable(arg) || arg.kind == Kind::Json => return None,
-            Some(given) => words.push(word(given)?),
+            Some(given) => positionals.push(word(given)?),
             None if arg.optional => ended = true,
             None => return None,
         }
+    }
+    let needs_end = positionals
+        .iter()
+        .any(|word| word.starts_with('-') && word != "-");
+    if !needs_end {
+        words.append(&mut positionals);
     }
     for arg in entry.options {
         let Some(given) = value(arg.name) else {
@@ -93,6 +101,10 @@ pub(crate) fn argv(families: Families, step: &Step) -> Option<Vec<String>> {
                 words.push(word(given)?);
             }
         }
+    }
+    if needs_end {
+        words.push("--".to_owned());
+        words.append(&mut positionals);
     }
     Some(words)
 }
