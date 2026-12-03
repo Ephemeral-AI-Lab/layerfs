@@ -83,6 +83,12 @@ layerfs store attach <store> --machine docker
 If the address changes anyway, run `store connect` again with the new URL;
 attachments stay.
 
+For Rust, connect a second Store for build output the same way
+([rust.md](rust.md#why-target-gets-its-own-project-and-its-own-store)): a
+second database on the same server (`docker exec <pg container> psql -U
+postgres -c 'create database <build database>'`), connected as `<build>` and
+attached to the same machines. It needs no backup.
+
 ## 5. Projects
 
 Import each repository once from a clean folder (a fresh clone, with no build
@@ -92,13 +98,14 @@ output in it):
 layerfs project init <store>/<repo> <clone folder>          # the LayerFS repository: 1.9 s
 ```
 
-For Rust, add the build-output project and its `base` Branch
-([rust.md](rust.md)): import a folder holding only a short README, fork
-`base`, mount it with the source in a Sandbox, build, and commit.
+For Rust, add the build-output project and its `base` Branch in the build
+Store ([rust.md](rust.md)): import a folder holding only a short README, fork
+`base`, mount it with the source in a Sandbox, build with the
+[build settings](rust.md#build-settings), and commit.
 
 ```sh
-layerfs project init <store>/<repo>-target <folder with a README>
-layerfs branch fork <store>/<repo>-target base main
+layerfs project init <build>/<repo>-target <folder with a README>
+layerfs branch fork <build>/<repo>-target base main
 ```
 
 For Node, add `.gitignore` and `/.lww` (`%include .gitignore`) in the first
@@ -118,7 +125,7 @@ RUN rustup component add rustfmt clippy \
  && apt-get -o Acquire::Retries=5 install -y --no-install-recommends fuse3 jq ripgrep \
  && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /layerfs/home && chmod 1777 /layerfs/home
-ENV TMPDIR=/layerfs/home CARGO_HOME=/layerfs/home/cargo-home CARGO_INCREMENTAL=0
+ENV TMPDIR=/layerfs/home CARGO_HOME=/layerfs/home/cargo-home CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_LTO=off
 ```
 
 - A Sandbox's `/tmp` is a small tmpfs, which SQLite refuses; `TMPDIR` under

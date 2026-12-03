@@ -82,10 +82,12 @@ it.
    Branch already has just to keep it out of a commit (the commit records
    the deletion). Throwaway output can also go to Sandbox-local disk outside
    the mount (`/layerfs/home/<agent>-*`).
-7. **Turn off churn the Store cannot share**: Cargo incremental compilation
-   (`CARGO_INCREMENTAL=0`, as quarry-v2 did); keep mount paths out of
-   compiler flags. Dropping debug info (`debug = 0`) shrinks every build
-   further when no debugger is needed.
+7. **Build with the base's settings, and keep churn out of commits**:
+   `CARGO_INCREMENTAL=1` and `CARGO_PROFILE_TEST_LTO=off` for the base and
+   every fork of it ([rust.md](references/postgresql/rust.md#build-settings)).
+   The incremental cache churns, so do not commit build output between edit
+   rebuilds. Keep mount paths out of compiler flags. Dropping debug info
+   (`debug = 0`) shrinks every build further when no debugger is needed.
 8. **Sync the Workspace after a Branch merge and reuse its warm target.**
    A merge Commit gives new and content-changed files the merge time.
    Unchanged files keep their time. With an older LayerFS runtime, or when

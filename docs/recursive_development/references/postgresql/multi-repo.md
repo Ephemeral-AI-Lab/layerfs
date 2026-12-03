@@ -12,7 +12,7 @@
 | Store | Project | Layout |
 | --- | --- | --- |
 | `<store>` | `<store>/layerfs` | Rust source ([rust.md](rust.md)) |
-| `<store>` (a second Store only if its history grows too large) | `<store>/layerfs-target` | Rust build output: `base`, `mac-base` |
+| `<build>`, a second Store | `<build>/layerfs-target` | Rust build output: `base`, `mac-base` ([rust.md](rust.md)) |
 | `<store>` | `<store>/dsh-layerfs` | Node, one project: source, `node_modules` and `lib/` with `/.lww` = `%include .gitignore` ([node.md](node.md)) |
 
 Do not give each repository its own Store:
@@ -21,8 +21,9 @@ Do not give each repository its own Store:
   it; projects in one Store share one daemon.
 - A Node repository's `node_modules` changes only with its dependencies and
   deduplicates across Branches, so it needs no separate history or reset.
-- Only Rust build output grows with every build. If its history becomes a
-  burden, move that one project to a second Store.
+- Rust build output is the exception: it grows with every build and is
+  mounted most of the time, so it gets a second Store from the start
+  ([rust.md](rust.md#why-target-gets-its-own-project-and-its-own-store)).
 
 Import each repository once from a fresh clone (`project init`). For a Node
 repository, add `/.lww` in one Commit and list `.lww` in the clone's
@@ -119,8 +120,8 @@ from the start:
 
    ```text
    layerfs branch fork <store>/layerfs        <task> main
-   layerfs branch fork <store>/layerfs-target <task> base
-   layerfs branch fork <store>/layerfs-target <task>-mac mac-base
+   layerfs branch fork <build>/layerfs-target <task> base
+   layerfs branch fork <build>/layerfs-target <task>-mac mac-base
    layerfs branch fork <store>/dsh-layerfs    <task> main
    ```
 

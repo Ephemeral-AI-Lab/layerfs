@@ -1,12 +1,12 @@
-# Rust: source and build output in two projects
+# Rust: source and build output in two Stores
 
 > **Status:** Current general guide. Part of the
 > [`layerfs-recursive-development`](../../SKILL.md) skill. Measured while
-> developing LayerFS inside LayerFS 2.0 (#887, 2026-12-02) with Cargo
-> 1.85.1, `cargo build --locked -p layerfs-cli`, on one macOS host with
-> Docker Desktop (a 7.75 GiB, 8-CPU VM). Observations, not benchmarks.
+> developing LayerFS inside LayerFS 2.0 (#887, 2026-12-02 to 2026-12-04) with
+> Cargo 1.85.1 on one macOS host with Docker Desktop (a 7.75 GiB, 8-CPU VM).
+> Observations, not benchmarks: one sample per row.
 
-## Why `target/` can live in its own project
+## Why `target/` gets its own project and its own Store
 
 Cargo writes all build state into one folder, and `CARGO_TARGET_DIR` puts
 that folder anywhere. Nothing looks for `target/` beside the source at run
@@ -14,17 +14,57 @@ time, and for workspace crates Cargo records source paths relative to the
 workspace, so a build stays valid when the same paths are mounted again.
 `CARGO_HOME` moves Cargo's registry and download cache the same way.
 
-So a Rust repository gets two projects in one Store:
+So a Rust repository gets two projects, and the build output goes to a Store
+(database) of its own:
 
-| Project | Holds | Commits |
-| --- | --- | --- |
-| `<store>/<repo>` | the source tree (and `.git`) | as often as you like |
-| `<store>/<repo>-target` | build output; a Branch `base` = the debug build of `main` | whenever useful |
+| Store | Project | Holds | Commits |
+| --- | --- | --- | --- |
+| `<store>` | `<store>/<repo>` | the source tree (and `.git`) | as often as you like |
+| `<build>` | `<build>/<repo>-target` | build output; Branches `base` (Linux) and `mac-base` (macOS) = debug builds of `main` | for a handoff or a refreshed base |
 
-Usually each task forks `base`, builds, and is removed, and `base` is
-refreshed from a fresh build, so the source history never carries build
-churn. Build output can also merge: when two agents co-develop one Branch,
-see [Two agents on one Branch](#two-agents-on-one-branch).
+Why a separate Store:
+
+- **Compaction.** `store compact` runs only while nothing of that Store is
+  mounted. Build Workspaces are mounted most of the time; in their own Store
+  they never hold up compaction of the source Store, and the build Store can
+  be compacted whenever its builds are done.
+- **Disposable.** Build output can always be rebuilt: the build Store needs
+  no backup, and recreating it drops every old build at once.
+- **Cost:** a Sandbox runs one daemon per Store it mounts from (90–270 MB
+  each).
+
+Each task forks `base`, builds, and discards its build Workspace; `base` is
+refreshed from a fresh build. The source history never carries build churn.
+Build output can also merge: when two agents co-develop one Branch, see
+[Two agents on one Branch](#two-agents-on-one-branch).
+
+## Build settings
+
+Build `base`, `mac-base` and every fork of them with:
+
+```text
+CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_LTO=off
+```
+
+Both values are part of Cargo's fingerprints, so a build with other values
+rebuilds what the base holds: an incremental-off build on an incremental-on
+base recompiled 23 crates (135 s).
+
+- **Test LTO off.** At `opt-level=1` rustc otherwise writes an LLVM bitcode
+  file beside every object file for local ThinLTO. Measured on the Linux base
+  (incremental on):
+
+  | | Default LTO | Test LTO off |
+  | --- | --- | --- |
+  | Cold test-profile workspace libraries | 178 s | 146 s |
+  | First test build on the base (22 crates) | 89 s | 76 s |
+  | Rebuild after a core-crate edit (20 crates) | 124 s | 94 s |
+  | `base` stored / logical | 1.40 / 4.99 GB | 0.88 / 4.59 GB |
+
+- **Incremental on.** On LayerFS it still beats incremental off (default LTO:
+  core-crate edit 124 vs 130 s, one-crate edit 19 vs 29 s). Its cost is
+  churn: a 20-crate rebuild changed 5,728 incremental files, and committing it
+  stored 318 MB. So commit build output rarely (below).
 
 ## In a Sandbox
 
@@ -40,26 +80,37 @@ dependencies stay Fresh.
 ```text
 layerfs sandbox create <sandbox> --machine docker --image <image with the toolchain>   # once, shared
 layerfs branch fork <store>/<repo> <task> main
-layerfs branch fork <store>/<repo>-target <task> base
+layerfs branch fork <build>/<repo>-target <task> base
 layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <agent>-src
-layerfs workspace mount <store>/<repo>-target <task> --sandbox <sandbox> --name <agent>-target --writeback
+layerfs workspace mount <build>/<repo>-target <task> --sandbox <sandbox> --name <agent>-target --writeback
 
 layerfs workspace exec <sandbox>:<agent>-src 'cargo test --locked -p <crate> --no-run -j 4' \
-  --env CARGO_TARGET_DIR=/layerfs/workspaces/<agent>-target/cargo --env CARGO_INCREMENTAL=0
-layerfs workspace commit <sandbox>:<agent>-target -m 'build'   # a build a later step starts from
-layerfs workspace exec <sandbox>:<agent>-src 'cargo test …; cargo clippy …' --env …   # verification
-layerfs workspace unmount <sandbox>:<agent>-target --discard   # drop the test and lint output
+  --env CARGO_TARGET_DIR=/layerfs/workspaces/<agent>-target/cargo \
+  --env CARGO_INCREMENTAL=1 --env CARGO_PROFILE_TEST_LTO=off
+layerfs workspace unmount <sandbox>:<agent>-target --discard   # after the build
+layerfs workspace commit <sandbox>:<agent>-target -m 'build'   # instead, only when a later step starts from it
 ```
 
+**Mount a build Workspace per build, then discard it.** A mounted Workspace
+does not follow newer Commits on its Branch made elsewhere (it sees them only
+through its own next commit, which merges them in), and it cannot switch to
+another Branch. So a long-lived build Workspace drifts from the Branch it
+tracks.
+
 Commit build output only when a later step starts from it: a handoff,
-continuing on the Branch, a refreshed base. In S1 (#896) every piece built at
-its own new paths, and a first commit with test binaries stored 114–637 MB
-(piece A: the whole daemon test suite plus clippy, 637 MB), while a 3-file
-change afterwards stored 13.6 MB. Test programs are rebuilt whenever their
-crate or a crate it uses changes, so committing them rarely saves later work; the dependencies'
+continuing on the Branch, a refreshed base. Avoid committing between edit
+rebuilds, for two reasons:
+
+- each commit stores the churned incremental cache (above);
+- the next incremental rebuild ran 3–8× slower than local disk, against
+  1.5–2× with no commit before it (table below).
+
+In S1 (#896), a first commit with test binaries at new paths stored
+114–637 MB. Test programs are rebuilt whenever their crate or a crate it uses
+changes, so committing them rarely saves later work; the dependencies'
 compiled libraries are the part a later build reuses. A build folder that
 keeps being committed also keeps Cargo's outdated copies, which Cargo never
-deletes (piece E's held four builds of most crates: build, check, clippy,
+deletes (one S1 piece held four builds of most crates: build, check, clippy,
 test).
 
 Cargo reads source from one mount and writes build output to the other as
@@ -68,15 +119,34 @@ output tolerates. If the Sandbox does not apply the image's `Env` (Sandboxes
 made before #892), pass `PATH`, `RUSTUP_HOME`, `CARGO_HOME` and `TMPDIR` with
 `--env` too.
 
-Measured (trial 3, one Sandbox per agent with the names `src` and `target`):
+### Measured against Sandbox-local disk
 
-| | Build output in LayerFS | Separate plain folders |
-| --- | --- | --- |
-| Build time | +2.6% | baseline |
-| First commit of the build (538 MB in the Store) | 9.6 s | |
-| Five task builds forked from `base` | 451.5 MB in the Store | 8.55 GB |
-| A fork of `base`, no change | 140 of 141 crates Fresh | |
-| Refreshing `base` after six merged PRs (19 crates) | 86 s; commit 3.9 s, +96 MB | |
+Same Sandbox, `-j 4`, `CARGO_INCREMENTAL=1`, `CARGO_PROFILE_TEST_LTO=off`
+(2026-12-04, #887). The edit rows append one function to one file and
+rebuild; the LayerFS arm committed the build Workspace before each of them.
+
+| Step | LayerFS | Local disk | Ratio |
+| --- | --- | --- | --- |
+| Cold: dev CLI, 145 crates | 67.1 s | 60.9 s | 1.10× |
+| Cold: test-profile workspace libraries, 174 crates | 146.5 s | 139.8 s | 1.05× |
+| A fork of `base`, no change | 1.2–2.1 s, 0 crates | | |
+| First test build on the base, 22 crates | 75.6 s | 70.4 s | 1.07× |
+| Leaf-crate edit, after a commit | 27.7 s | 9.0 s | 3.1× |
+| Mid-crate edit, after a commit | 15.4 s | 4.1 s | 3.7× |
+| Core-crate edit (20 crates), after a commit | 94.4 s | 11.9 s | 7.9× |
+| Mid-crate edit, no commit before | 6.2–8.1 s | 4.1 s | 1.5–2.0× |
+| Storage, 5 parallel tasks on one `base` | about 2.5–4.7 GB in the Store | about 28.6 GB | |
+
+Cold builds are CPU-bound, so LayerFS costs 5–10% there. Incremental
+rebuilds are mostly file work, so the file-system cost shows. Its cause is
+not settled yet: per-call FUSE cost is
+[#982](https://github.com/Ephemeral-AI-Lab/layerfs/issues/982), and reading
+committed build output back from the Store is the other candidate (#887).
+
+An earlier trial (trial 3, incremental off, one Sandbox per agent) measured
++2.6% build time, 9.6 s for a first commit of the build (538 MB stored), and
+451.5 MB in the Store for five task builds forked from `base` against
+8.55 GB in separate plain folders.
 
 ## On a macOS host mount
 
@@ -85,22 +155,27 @@ uses the same two folders and stays warm; a parallel task at its own folders
 pays a small rebuild.
 
 ```text
-layerfs branch fork <store>/<repo>-target <task>-mac mac-base
+layerfs branch fork <build>/<repo>-target <task>-mac mac-base
 layerfs workspace mount <store>/<repo> <task> --host --path <dir>/mac-src --name <task>
-layerfs workspace mount <store>/<repo>-target <task>-mac --host --path <dir>/mac-target --name <task>-mac
-(cd <dir>/mac-src && CARGO_TARGET_DIR=$PWD/../mac-target/cargo CARGO_INCREMENTAL=0 \
-   cargo test --locked -p <crate> --no-run)
-layerfs workspace commit host:<task>-mac -m 'build'
+layerfs workspace mount <build>/<repo>-target <task>-mac --host --path <dir>/mac-target --name <task>-mac
+(cd <dir>/mac-src && CARGO_TARGET_DIR=$PWD/../mac-target/cargo \
+   CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_LTO=off cargo test --locked -p <crate> --no-run)
+layerfs workspace unmount host:<task>-mac --discard             # or commit, only for a handoff
 ```
 
 **Do not run several builds at once on a host mount.** In S1, parallel
 `cargo check` runs on host-mounted forks failed with `E0463 can't find crate`
 for files that exist and `failed to link or copy … build-script-build`, and a
-rerun failed on other crates (#887; not yet reduced). Single builds work.
-Until that is fixed, build Linux in a Sandbox and keep the Mac to one build
-at a time.
+rerun failed on other crates (#887; not yet reduced; seen again on
+2026-12-04). Single builds usually work. When one fails this way, build in a
+plain folder outside every mount and copy the result into the mounted target
+with `cp -Rp`, which keeps file times, so the copy stays Fresh. `mac-base`
+was made this way on 2026-12-04: dev CLI and daemon 28 s, test-profile
+workspace libraries 46 s, the 4.1 GB copy 52 s, then a no-change build in the
+mount compiled 0 crates; its commit stored 1.17 GB (4.35 GB logical).
 
-Measured with build output on the NFS host mount against local disk (the
+Measured with build output on the NFS host mount against local disk
+(2026-12-02, incremental off, `cargo build --locked -p layerfs-cli`; the
 source on the host mount in both):
 
 | | LayerFS | Local disk |
@@ -115,11 +190,8 @@ source on the host mount in both):
 
 ## Keep it small and warm
 
-- `CARGO_INCREMENTAL=0`. Incremental files churn on every build, deduplicate
-  poorly, and were half of every plain build folder (1.8 of 3.7 GB). With it
-  off, frequent commits of build output stay cheap: quarry-v2 (below) ran
-  this way and committed after every bash call. Turning it on during work
-  is untested; if you do, delete `debug/incremental` before each commit.
+- Use the [build settings](#build-settings) everywhere, and build `base`
+  with the same settings agents use.
 - Optional: `[profile.dev] debug = 0` and `[profile.dev.package."*"] debug =
   false`, as quarry-v2 set, shrink every build further when no debugger is
   needed.
@@ -129,9 +201,9 @@ source on the host mount in both):
   namespaces, overlay) compiles only on Linux; macOS-only code only on macOS.
 - Memory: rustc takes 0.5–1.2 GB per crate; a `-j 4` build peaked near
   2.6 GiB. Four parallel builds in a 7.75 GiB VM were OOM-killed.
-- Build the test targets agents use into `base` (`cargo test --no-run` for
-  the crates being worked on, plus `cargo clippy`), so a task's first build
-  adds only what its change touches instead of hundreds of MB.
+- Build the targets agents use into `base` (the test-profile workspace
+  libraries, or `cargo test --no-run` for the crates being worked on), so a
+  task's first build adds only what its change touches.
 - After a `branch merge`, commit an already mounted Workspace to see the
   new head, then build with the same warm target. New and content-changed
   files get the merge Commit's time. Unchanged files in that Commit keep their
@@ -151,16 +223,16 @@ source on the host mount in both):
 ## Growth and reset
 
 Per-task build Branches cost only until they are removed: content no other
-Branch holds is reclaimed by `store compact` after `branch remove`. When pieces'
-build Branches are not merged (S1 rebuilt once on the task Branch), their
-builds stay reclaimable; merging them is possible too
+Branch holds is reclaimed by `store compact <build>` after `branch remove`.
+In their own Store that compaction needs only the build Workspaces
+unmounted. When pieces' build Branches are not merged (S1 rebuilt once on
+the task Branch), their builds stay reclaimable; merging them is possible too
 ([below](#two-agents-on-one-branch)) and keeps their bytes as history.
 
 A refreshed `base` keeps every earlier build as Branch history, which
 `store compact` cannot reclaim (it reclaims removed Branches only). To drop
-old builds, rebuild into a new Branch name and remove the old one, or keep
-the build-output project in its own Store (database) and recreate that Store;
-a second Store costs one more daemon in every Sandbox that mounts it.
+old builds, rebuild into a new Branch name and remove the old one, or
+recreate the build Store.
 
 ## Two agents on one Branch
 
@@ -206,7 +278,7 @@ committed them with the source:
   nearly all of it build output, all of it live history.
 
 It suits a project built from scratch inside LayerFS with frequent merges.
-The two-project layout suits a repository kept in step with GitHub, where
+The two-Store layout suits a repository kept in step with GitHub, where
 build output should never enter the source history. The older
 [Cargo rule](../../../../.agents/skills/layerfs-js-sdk/references/rules/cargo.md)
 (1.1.0 era) describes the one-project layout.
