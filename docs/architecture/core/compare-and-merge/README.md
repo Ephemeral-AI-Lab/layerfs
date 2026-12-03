@@ -225,7 +225,7 @@ Each command gets a wall timeout of at most 120 s.
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`full_resume.rs`](../../../../core/crates/layerfs-content/tests/compare/full_resume.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare full_resume` | any | A resumed full walk lists the same pairs as an uninterrupted one; reads before the first pair do not grow with the cursor |
-| [`memo.rs`](../../../../core/crates/layerfs-content/tests/compare/memo.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare memo` | any | Past 256 objects, shared upper pages are still read once |
+| [`memo.rs`](../../../../core/crates/layerfs-content/tests/compare/memo.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare memo` | any | Past 256 objects, shared upper pages are still read once; a budgeted read counts the hits and gives the provider what they left (#272) |
 | [`across.rs`](../../../../core/crates/layerfs-content/tests/compare/across.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare across` | any | Each version's answer equals walking it alone on seeded random histories; per-window demands on depth-12, 10k-entry, symlink, hardlink, created-path and kind-change histories |
 | [`merge_units.rs`](../../../../core/crates/layerfs-content/tests/merge_units.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test merge_units` | any | Unit admission and coverage; a relink is no change; ours wins a tie |
 | [`units.rs`](../../../../engine/crates/layerfs-store-service/tests/merge/units.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test merge units` | any | `branch.merge` with `units`: a unit both sides changed comes whole from the later side |

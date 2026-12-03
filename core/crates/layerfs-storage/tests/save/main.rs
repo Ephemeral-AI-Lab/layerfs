@@ -1,3 +1,4 @@
+mod canonical_lengths;
 mod captured_payload_retention;
 #[path = "../support/chain_provider.rs"]
 mod chains;

@@ -1,7 +1,8 @@
 //! #818 M3 review: a call's per-object reads ([`Cached`]'s
 //! `read_canonical_each`) read each object once however often a demand
 //! names it, give each object its own result, and keep their failure record
-//! bounded: a demand that could overfill it is not made. SQLite (the
+//! bounded: a demand that could overfill it is not made; and (#272) held
+//! roots answer their lengths and keep a budgeted read's budget. SQLite (the
 //! per-object demand is the storage reader's on both backends).
 use crate::rt;
 
@@ -11,6 +12,7 @@ use layerfs_store_service::filesystem::{
     cache::{Cached, FULL, MEMO},
     root,
 };
+use layerfs_telemetry::timer::Timing;
 use rt::Store;
 
 /// An object no Store holds.
@@ -65,5 +67,48 @@ fn each_object_is_read_once_with_its_own_result_and_the_record_is_bounded() {
     ));
     // Recorded objects are still served from the record.
     assert_eq!(cached.read_canonical_each(&[a]).unwrap().len(), 1);
+    opened.stop();
+}
+
+/// #272: held roots answer their lengths from their bytes, in request
+/// order; an absent object is no answer; a budgeted read of held roots alone
+/// is refused past its budget, as one that goes to the Store is.
+#[test]
+fn held_roots_answer_lengths_and_a_held_read_keeps_its_budget() {
+    let mut store = Store::sqlite("cached-lengths-rh");
+    let source = store.dir.join("source");
+    rt::build_tree(&source);
+    store.init(&source, &mut |_, _| {});
+    let opened = store.open("lengths");
+    let service = &opened.service;
+    let stack = service
+        .store
+        .published(|history| history.layer_stack_named(&HistoryName::new(rt::PROJECT).unwrap()))
+        .unwrap()
+        .expect("the project");
+    let (reader, snap) = root::open(&service.store, &stack, "main").unwrap();
+    let cached = Cached::new(&reader).unwrap();
+    let root = cached.read_canonical(snap.root).unwrap();
+    cached.hold_each(&[snap.root]).unwrap();
+    let len = root.len();
+    assert_eq!(
+        cached.canonical_lengths(&[snap.root, snap.root]).unwrap(),
+        Some(vec![len, len])
+    );
+    assert_eq!(
+        cached.canonical_lengths(&[snap.root, absent(0)]).unwrap(),
+        None
+    );
+    let within = |bytes| {
+        Timing::disabled("test.read", |scope| {
+            cached.read_canonical_batch_within(&[snap.root], bytes, scope.child("read"))
+        })
+        .0
+    };
+    assert!(matches!(
+        within(len - 1),
+        Err(ContentError::ObjectLimitExceeded { limit, actual }) if limit == len - 1 && actual == len
+    ));
+    assert_eq!(within(len).unwrap(), vec![root]);
     opened.stop();
 }

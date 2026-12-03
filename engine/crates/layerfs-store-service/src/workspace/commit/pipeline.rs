@@ -43,8 +43,9 @@ type Reply = ContentResult<Vec<Vec<u8>>>;
 enum Message {
     /// Objects in emission order.
     Objects(Vec<FinalizedObject>),
-    /// A same-Save read, answered once on its own channel.
-    Read(Vec<ObjectId>, mpsc::SyncSender<Reply>),
+    /// A same-Save read within a byte budget, answered once on its own
+    /// channel.
+    Read(Vec<ObjectId>, usize, mpsc::SyncSender<Reply>),
 }
 
 /// What the calling thread observed while the producer ran.
@@ -102,12 +103,30 @@ impl Pipe {
         Ok(())
     }
 }
-impl AuthenticatedObjects for Pipe {
-    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+impl Pipe {
+    /// Hands the pending batch over, then asks the Save side and waits.
+    fn ask<T>(&self, message: impl FnOnce(mpsc::SyncSender<T>) -> Message) -> ContentResult<T> {
         self.flush()?;
         let (reply, answer) = mpsc::sync_channel(1);
-        self.send(Message::Read(ids.to_vec(), reply))?;
-        next(&answer).ok_or(ContentError::OutputRejected)?
+        self.send(message(reply))?;
+        next(&answer).ok_or(ContentError::OutputRejected)
+    }
+}
+/// No length lookup crosses the pipe (#272): the pipe answers none, so a
+/// read through it is served in today's waves. Construction reads a chunked
+/// base through the base's `CanonicalClient`, which asks its own lengths;
+/// the merge marker scan asks the Save on the calling thread.
+impl AuthenticatedObjects for Pipe {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.ask(|reply| Message::Read(ids.to_vec(), usize::MAX, reply))?
+    }
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.ask(|reply| Message::Read(ids.to_vec(), bytes, reply))?
     }
 }
 /// The producer's consumer: each object joins the pending batch.
@@ -179,8 +198,8 @@ pub(super) fn construct<T: Send>(
                     }
                 }
                 // The Save keeps a failed read's original error, as before.
-                Message::Read(ids, reply) => {
-                    let _ = reply.send(save.read_captured_canonical_batch(&ids, locators));
+                Message::Read(ids, budget, reply) => {
+                    let _ = reply.send(save.read_captured_canonical_batch(&ids, locators, budget));
                 }
             }
             accept += started.elapsed();

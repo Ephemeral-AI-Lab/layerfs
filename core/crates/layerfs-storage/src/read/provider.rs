@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{error::StorageResult, storage::Storage};
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
+use layerfs_telemetry::timer::TimingScope;
 use std::{cell::RefCell, sync::Arc};
 
 /// One operation's decode arena and bounded group/pooled-value caches.
@@ -29,6 +30,15 @@ impl<'a> Reader<'a> {
     }
     /// Reconstructs and authenticates a bounded demand, in demand order.
     pub fn read_objects(&self, ids: &[ObjectId]) -> StorageResult<Vec<Vec<u8>>> {
+        self.read_objects_within(ids, usize::MAX)
+    }
+    /// [`Self::read_objects`] of objects whose located canonical lengths
+    /// add up to at most `budget`, refused before any fetch otherwise (#272).
+    pub fn read_objects_within(
+        &self,
+        ids: &[ObjectId],
+        budget: usize,
+    ) -> StorageResult<Vec<Vec<u8>>> {
         let _serve = self
             .after_save
             .then(|| self.storage.source.serving_published());
@@ -38,7 +48,16 @@ impl<'a> Reader<'a> {
             &self.storage.source,
             &self.storage.capacities(),
             ids,
+            budget,
         )
+    }
+    /// Canonical lengths of `ids` from one authoritative locate, no body
+    /// fetched (#272); `None` when one is absent here.
+    pub fn canonical_lengths(&self, ids: &[ObjectId]) -> StorageResult<Option<Vec<usize>>> {
+        let _serve = self
+            .after_save
+            .then(|| self.storage.source.serving_published());
+        super::length::canonical(self.storage, ids, true, |_| None)
     }
     /// Reads a bounded window of saved regular-file lengths in demand order.
     ///
@@ -114,26 +133,44 @@ impl Default for KeptReads {
     }
 }
 impl Storage {
-    /// [`Reader::read_objects`] through caller-kept caches.
+    /// [`Reader::read_objects_within`] through caller-kept caches.
     pub fn read_with(
         &self,
         cache: &mut ReadCache,
         ids: &[ObjectId],
+        budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
         let ReadCache(workspace, kept) = cache;
         kept.0
-            .read(workspace, &self.source, &self.capacities(), ids)
+            .read(workspace, &self.source, &self.capacities(), ids, budget)
+    }
+    /// [`Reader::canonical_lengths`] for any reader of this Storage: it
+    /// keeps no caches of its own.
+    pub fn canonical_lengths(&self, ids: &[ObjectId]) -> StorageResult<Option<Vec<usize>>> {
+        super::length::canonical(self, ids, true, |_| None)
     }
     /// [`Reader::file_lengths`] through caller-kept caches, so a length's
     /// state object can come from a pack the caller's demands already hold.
     pub fn lengths_with(&self, cache: &mut ReadCache, ids: &[ObjectId]) -> StorageResult<Vec<u64>> {
-        super::length::read(self, ids, |states| self.read_with(cache, states))
+        super::length::read(self, ids, |states| {
+            self.read_with(cache, states, usize::MAX)
+        })
     }
-    /// [`Reader::read_objects`] through kept caches and a fresh arena.
-    pub fn read_kept(&self, kept: &mut KeptReads, ids: &[ObjectId]) -> StorageResult<Vec<Vec<u8>>> {
+    /// [`Reader::read_objects_within`] through kept caches and a fresh arena.
+    pub fn read_kept(
+        &self,
+        kept: &mut KeptReads,
+        ids: &[ObjectId],
+        budget: usize,
+    ) -> StorageResult<Vec<Vec<u8>>> {
         let mut workspace = Decoder::new()?;
-        kept.0
-            .read(&mut workspace, &self.source, &self.capacities(), ids)
+        kept.0.read(
+            &mut workspace,
+            &self.source,
+            &self.capacities(),
+            ids,
+            budget,
+        )
     }
     /// A captured construction demand can pair two ready, bounded ordinal
     /// reads through its existing read-only Store session.
@@ -142,16 +179,17 @@ impl Storage {
         kept: &mut KeptReads,
         ids: &[ObjectId],
         locators: &Arc<CapturedLocators>,
+        budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
         let _paired = self.source.pairing_inode_values(true);
         let _locators = self
             .source
             .scoped_locators(Some(LocatorMode::Record(locators.clone())));
-        self.read_kept(kept, ids)
+        self.read_kept(kept, ids, budget)
     }
     /// [`Reader::file_lengths`] through kept caches and a fresh arena.
     pub fn lengths_kept(&self, kept: &mut KeptReads, ids: &[ObjectId]) -> StorageResult<Vec<u64>> {
-        super::length::read(self, ids, |states| self.read_kept(kept, states))
+        super::length::read(self, ids, |states| self.read_kept(kept, states, usize::MAX))
     }
 }
 impl Storage {
@@ -187,6 +225,18 @@ impl Storage {
 impl AuthenticatedObjects for Reader<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.read_objects(ids).map_err(crate::error::provider_error)
+    }
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        Reader::canonical_lengths(self, ids).map_err(crate::error::provider_error)
+    }
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.read_objects_within(ids, bytes)
+            .map_err(crate::error::provider_error)
     }
     fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         let each = self

@@ -1,3 +1,4 @@
+mod batch;
 mod cdc_zeros;
 mod chunk_predecessor;
 mod complete;

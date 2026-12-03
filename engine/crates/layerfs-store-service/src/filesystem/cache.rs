@@ -346,7 +346,7 @@ impl AuthenticatedObjects for Cached<'_> {
         if let Some(held) = self.held(ids) {
             return Ok(held);
         }
-        self.with(|cache| self.ports.objects_with(cache, ids))
+        self.with(|cache| self.ports.objects_with(cache, ids, usize::MAX))
             .map_err(|error| error.object_demand())
     }
 
@@ -411,5 +411,47 @@ impl AuthenticatedObjects for Cached<'_> {
 
     fn reads_each_at_once(&self) -> bool {
         self.ports.reads_each_at_once()
+    }
+
+    /// Held roots' lengths from their bytes, the rest from one Store lookup. An
+    /// object recorded failed is no answer: its read refuses as before.
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        if self.recorded(ids).is_some() {
+            return Ok(None);
+        }
+        let known = {
+            let held = self.held.borrow();
+            ids.iter().map(|id| held.0.get(id).map(Vec::len)).collect()
+        };
+        layerfs_content::object::lengths_known_or_asked(ids, known, |misses| {
+            self.ports
+                .canonical_lengths(misses)
+                .map_err(|error| error.object_demand())
+        })
+    }
+
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        if let Some(error) = self.recorded(ids) {
+            return Err(error);
+        }
+        if let Some(held) = self.held(ids) {
+            let actual = held
+                .iter()
+                .fold(0_usize, |sum, value| sum.saturating_add(value.len()));
+            if actual > bytes {
+                return Err(ContentError::ObjectLimitExceeded {
+                    limit: bytes,
+                    actual,
+                });
+            }
+            return Ok(held);
+        }
+        self.with(|cache| self.ports.objects_with(cache, ids, bytes))
+            .map_err(|error| error.object_demand())
     }
 }

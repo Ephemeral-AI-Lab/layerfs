@@ -167,12 +167,14 @@ matched on both sides (`match_lines`) split the texts into chunks.
 
 The 1 MiB input limit applies to the three-way text merge. Its output can
 exceed that limit. A later Commit checks an oversized pending conflict in
-ascending 1 MiB read windows with a bounded mapping page cache, keeping
+ascending 1 MiB read windows with a bounded mapping page cache (each
+window's payload in calls cut by exact canonical lengths, #272), keeping
 only the marker state, a line prefix and any incomplete UTF-8 character
 between reads. The check validates the whole file and propagates read
 failures even after it finds a complete block. It stops after the window
 holding the first NUL or invalid UTF-8 byte, because such a file is not
-text and cannot hold a block.
+text and cannot hold a block. The path lookups of one check share their
+tree pages through one `compare::Memo`; file payload is read past it.
 
 A merged or marker file takes the kind and metadata of the side it came
 from (`like`) and is constructed with `construct_bytes` into the merge's
