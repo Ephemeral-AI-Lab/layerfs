@@ -67,10 +67,9 @@ fn nospace_writeout_reported_then_cleared() {
     rig.finish();
 }
 
-/// A refused write-out whose file is kept (not removed) after the report:
-/// the Commit after the report proceeds; the committed bytes are what the
-/// daemon accepted. The kernel's view of the same file is printed beside
-/// them (divergence after a reported failure is expected, not asserted).
+/// A refused write-out whose file and accepted prefix are retained.
+/// Once the failed writes are settled, one Commit reports the write-out
+/// and the next publishes the retained prefix.
 #[test]
 fn nospace_kept_file_after_report() {
     let rig = rig::Rig::profiled("wbf-nospace-kept", quota(48), rig::base_tree);
@@ -78,34 +77,36 @@ fn nospace_kept_file_after_report() {
     let mount = root(&ready);
     let path = mount.join("kept.bin");
     let big = rw(&path);
-    put(&big, 0, &bytes_seeded(78, 4 << 20));
-    let closed = big.sync_all();
-    assert!(closed.is_err(), "fsync must report the refused write-out");
+    let prefix = bytes_seeded(78, 1000);
+    put(&big, 0, &prefix);
+    big.sync_all().expect("the retained prefix fits");
+    // Start the faulting tail on a different kernel page from the prefix.
+    let page_size = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
+        .expect("read the kernel page size")
+        .expect("kernel page size is available");
+    put(&big, page_size as u64, &bytes_seeded(79, 4 << 20));
+    let synced = big.sync_all();
+    assert!(synced.is_err(), "fsync must report the refused write-out");
+
+    // A failed fsync can return before outstanding FUSE WRITEs finish.
+    // Truncate outside the saved prefix before the first Commit: Linux
+    // waits for in-flight writes and discards the dirty tail past EOF.
+    big.set_len(prefix.len() as u64).unwrap();
     drop(big);
     let first = refusal(
         bounded_commit(&rig, ready.token, "kept: first"),
         "kept: first",
     );
-    assert!(first.contains("kept.bin"), "{first}");
-    // Shrink it so the capture fits.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(1000)
-        .unwrap();
+    assert!(
+        first.contains("Failed")
+            && first.contains("commit:writeback")
+            && first.contains("kept.bin"),
+        "{first}"
+    );
     let second = bounded_commit(&rig, ready.token, "kept: second");
     let done = second.unwrap_or_else(|f| panic!("second Commit must proceed: {f:?}"));
     let tree = crate::tree_of(&rig, &done, "kept");
-    let committed = file(&tree, "kept.bin");
-    let view = fs::read(&path).unwrap();
-    println!(
-        "WB_FAULT nospace kept: committed {} bytes, kernel view {} bytes, equal={}",
-        committed.len(),
-        view.len(),
-        committed == view.as_slice()
-    );
-    assert_eq!(committed.len(), 1000);
+    crate::same_bytes(file(&tree, "kept.bin"), &prefix, "kept prefix");
     rig.harness.unmount(&ready);
     rig.finish();
 }

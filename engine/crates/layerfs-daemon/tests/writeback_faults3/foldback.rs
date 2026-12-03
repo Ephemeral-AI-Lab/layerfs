@@ -7,14 +7,15 @@
 //! changes: every byte present, nothing duplicated beyond a reported
 //! Conflict, nothing resurrected or lost.
 use crate::{
-    bounded_commit, commit_through, conflict_of, defer, del, diff, head_tree, outcome, put, quota,
-    refusal_text, ren, rig, rig::root, rw, set, view_tree, Deferred, Tree, RACE, RACE_BASE,
+    bounded_commit, commit_ok, commit_through, conflict_of, del, diff, head_tree, live_conflict,
+    outcome, put, quota, refusal_text, ren, rig, rig::root, rw, set, view_tree, Tree,
 };
-use layerfs_protocol::daemon::ReadyMount;
+use layerfs_protocol::daemon::{CommitControl, ReadyMount, Request};
+use layerfs_store_service::telemetry::{mark_phases, Recording};
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
@@ -22,46 +23,95 @@ use std::{
     time::Duration,
 };
 
-const BUDGET: Duration = Duration::from_secs(55);
+const TARGET: &str = "race/f";
 const B_LINE1: &[u8] = b"L1-B\nl2\nl3\n";
 const B_APPEND: &[u8] = b"l1\nl2\nl3\nB-append\n";
+
+struct Deferred {
+    a: ReadyMount,
+    fd: File,
+    target: PathBuf,
+}
 
 fn base(source: &Path) {
     for directory in ["race", "keep", "own", "cdir"] {
         fs::create_dir(source.join(directory)).unwrap();
     }
-    for n in 0..RACE {
-        fs::write(source.join(format!("race/f{n:03}")), RACE_BASE).unwrap();
-    }
+    fs::write(source.join(TARGET), b"l1\nl2\nl3\n").unwrap();
     fs::write(source.join("keep/del.txt"), b"del\n").unwrap();
     fs::write(source.join("keep/ren.txt"), b"ren\n").unwrap();
     fs::write(source.join("keep/stay.txt"), b"stay\n").unwrap();
     fs::write(source.join("cdir/seed"), b"seed\n").unwrap();
 }
-fn scratch(root: &Path, n: usize) {
-    fs::write(root.join(format!("own/scratch{n:03}")), format!("s{n}\n")).unwrap();
+fn scratch(root: &Path) {
+    fs::write(root.join("own/scratch"), b"scratch\n").unwrap();
 }
 fn line1(path: &Path) {
     fs::write(path, B_LINE1).unwrap();
 }
 fn append(path: &Path) {
-    let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let mut f = OpenOptions::new().append(true).open(path).unwrap();
     f.write_all(b"B-append\n").unwrap();
 }
 fn setup(
     label: &str,
     profile: Option<layerfs_overlay::ProfileConfig>,
-    prepare: &dyn Fn(&Path, usize),
+    prepare: &dyn Fn(&Path),
     change: &dyn Fn(&Path),
 ) -> (rig::Rig, ReadyMount, Deferred) {
     let rig = match profile {
         Some(profile) => rig::Rig::profiled(label, profile, base),
         None => rig::Rig::built(label, base),
     };
+    let a = rig.mount_writeback(10);
     let b = rig.mount(2);
-    let deferred = defer(&rig, &b, BUDGET, prepare, change)
-        .unwrap_or_else(|| panic!("NOT_REACHED: no published-not-installed round"));
-    (rig, b, deferred)
+    prepare(root(&a));
+    change(&root(&b).join(TARGET));
+    commit_ok(&rig, b.token, "B publishes the change to the target");
+
+    let target = root(&a).join(TARGET);
+    let service = rig.harness.service.clone();
+    let token = a.token;
+    let late_target = target.clone();
+    let (opened, descriptor) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _recording = Recording::start();
+        mark_phases(Some(Box::new(move |phase, end| {
+            // Publication is complete. The install checks references again
+            // while mutations are held, but opening without truncation is
+            // still allowed. Keep the descriptor through that check.
+            if phase == "install" && !end {
+                let fd = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(&late_target)
+                    .expect("open the merge-changed file before install");
+                let _ = opened.send(fd);
+            }
+        })));
+        let done = service.execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }));
+        mark_phases(None);
+        let _ = finished.send(done);
+    });
+    let done = result
+        .recv_timeout(Duration::from_secs(30))
+        .expect("A's Commit did not return");
+    assert_eq!(
+        live_conflict(&done),
+        Some(true),
+        "A must publish but defer installation: {}",
+        outcome(&done)
+    );
+    let fd = descriptor
+        .try_recv()
+        .expect("install opened the late descriptor");
+    (rig, b, Deferred { a, fd, target })
 }
 /// The new file, deletion and rename every fold-back test makes after the
 /// deferral, applied to the mount and to the model.
@@ -89,18 +139,17 @@ fn report(what: &str, lines: &[String]) {
 fn foldback_clean_model() {
     let (rig, b, d) = setup("wb3-fold-clean", None, &scratch, &line1);
     let mut model = head_tree(&rig);
-    assert_eq!(model[&d.name].1, B_LINE1, "head holds the merge's change");
-    assert!(model.contains_key(&format!("own/scratch{:03}", d.round)));
+    assert_eq!(model[TARGET].1, B_LINE1, "head holds the merge's change");
+    assert!(model.contains_key("own/scratch"));
     println!(
-        "WB3 fold_clean: A view of {} after deferral {:?}",
-        d.name,
+        "WB3 fold_clean: A view of {TARGET} after deferral {:?}",
         String::from_utf8_lossy(&fs::read(&d.target).unwrap())
     );
     ordinary_changes(&d.a, &mut model);
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_clean");
     println!("WB3 fold_clean: answers {answers:?}");
     let conflict = conflict_of(&done);
@@ -130,7 +179,7 @@ fn foldback_clean_model() {
 fn foldback_conflict_then_resolve() {
     let (rig, b, d) = setup("wb3-fold-conflict", None, &scratch, &append);
     let mut model = head_tree(&rig);
-    assert_eq!(model[&d.name].1, B_APPEND);
+    assert_eq!(model[TARGET].1, B_APPEND);
     ordinary_changes(&d.a, &mut model);
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
@@ -141,7 +190,7 @@ fn foldback_conflict_then_resolve() {
     let mut problems = Vec::new();
     match &conflict {
         Some(paths) => {
-            if !paths.contains(&d.name) || paths.matches("\", \"").count() > 1 {
+            if !paths.contains(TARGET) || paths.matches("\", \"").count() > 1 {
                 problems.push(format!("conflict paths {paths}"));
             }
             let view = fs::read(&d.target).unwrap();
@@ -160,7 +209,7 @@ fn foldback_conflict_then_resolve() {
     // Resolve and commit.
     let resolved = b"l1\nl2\nl3\nB-append\nA-late\n";
     fs::write(&d.target, resolved).unwrap();
-    set(&mut model, &d.name, resolved);
+    set(&mut model, TARGET, resolved);
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_conflict resolved");
     println!("WB3 fold_conflict: resolved answers {answers:?}");
     if done.is_ok() && conflict_of(&done).is_none() {
@@ -186,35 +235,30 @@ fn foldback_conflict_then_resolve() {
 /// file back, keep the renamed one under both names, or lose the rewrite.
 #[test]
 fn foldback_own_published_files() {
-    let prepare = |root: &Path, n: usize| {
+    let prepare = |root: &Path| {
         for (name, body) in [("x", "x\n"), ("y", "y\n"), ("z", "z\n")] {
-            fs::write(root.join(format!("own/{name}{n:03}")), body).unwrap();
+            fs::write(root.join(format!("own/{name}")), body).unwrap();
         }
     };
     let (rig, b, d) = setup("wb3-fold-own", None, &prepare, &line1);
-    let n = d.round;
     let mut model = head_tree(&rig);
     for name in ["x", "y", "z"] {
         assert!(
-            model.contains_key(&format!("own/{name}{n:03}")),
+            model.contains_key(&format!("own/{name}")),
             "the published capture holds own/{name}"
         );
     }
     let mount = root(&d.a).to_path_buf();
-    fs::remove_file(mount.join(format!("own/x{n:03}"))).unwrap();
-    fs::rename(
-        mount.join(format!("own/y{n:03}")),
-        mount.join("own/y-moved"),
-    )
-    .unwrap();
-    fs::write(mount.join(format!("own/z{n:03}")), b"z2\n").unwrap();
-    del(&mut model, &format!("own/x{n:03}"));
-    ren(&mut model, &format!("own/y{n:03}"), "own/y-moved");
-    set(&mut model, &format!("own/z{n:03}"), b"z2\n");
+    fs::remove_file(mount.join("own/x")).unwrap();
+    fs::rename(mount.join("own/y"), mount.join("own/y-moved")).unwrap();
+    fs::write(mount.join("own/z"), b"z2\n").unwrap();
+    del(&mut model, "own/x");
+    ren(&mut model, "own/y", "own/y-moved");
+    set(&mut model, "own/z", b"z2\n");
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_own");
     let conflict = conflict_of(&done);
     println!("WB3 fold_own: answers {answers:?} conflict {conflict:?}");
@@ -224,7 +268,7 @@ fn foldback_own_published_files() {
             "content Conflict against its own publication: {paths}"
         ));
         // Resolve as the model says and commit again, to see the tree.
-        fs::write(mount.join(format!("own/z{n:03}")), b"z2\n").unwrap();
+        fs::write(mount.join("own/z"), b"z2\n").unwrap();
         fs::write(&d.target, b"L1-B\nl2\nl3\nA-late\n").unwrap();
         let (again, answers) = commit_through(&rig, d.a.token, 3, "fold_own resolved");
         println!("WB3 fold_own: resolved answers {answers:?}");
@@ -257,7 +301,7 @@ fn foldback_while_head_moves() {
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let stop = Arc::new(AtomicBool::new(false));
     let published = Arc::new(AtomicUsize::new(0));
     let (finished, joined) = mpsc::channel();
@@ -355,7 +399,7 @@ fn nospace_during_foldback() {
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let first = bounded_commit(&rig, d.a.token, "fold_nospace: resolving Commit");
     let text = refusal_text(&first);
     println!("WB3 fold_nospace: first {text}");
@@ -402,7 +446,7 @@ fn nospace_during_foldback() {
 /// hold it, and the Workspace must not be told it conflicts with itself.
 #[test]
 fn foldback_capture_modified_then_deleted() {
-    let prepare = |root: &Path, _n: usize| {
+    let prepare = |root: &Path| {
         fs::write(root.join("keep/stay.txt"), b"stay-A\n").unwrap();
     };
     let (rig, b, d) = setup("wb3-fold-moddel", None, &prepare, &line1);
@@ -416,7 +460,7 @@ fn foldback_capture_modified_then_deleted() {
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_moddel");
     let conflict = conflict_of(&done);
     println!("WB3 fold_moddel: answers {answers:?} conflict {conflict:?}");
@@ -459,31 +503,30 @@ fn foldback_capture_modified_then_deleted() {
 /// keeps X's delete and revert, with no Conflict, and W's late append.
 #[test]
 fn foldback_keeps_another_workspaces_delete_and_revert() {
-    let prepare = |root: &Path, n: usize| {
-        fs::write(root.join(format!("own/c{n:03}")), b"c\n").unwrap();
+    let prepare = |root: &Path| {
+        fs::write(root.join("own/c"), b"c\n").unwrap();
         fs::write(root.join("keep/stay.txt"), b"stay-A\n").unwrap();
     };
     let (rig, b, d) = setup("wb3-fold-other", None, &prepare, &line1);
-    let n = d.round;
-    let created = format!("own/c{n:03}");
+    let created = "own/c";
     let published = head_tree(&rig);
-    assert!(published.contains_key(&created), "the capture is published");
+    assert!(published.contains_key(created), "the capture is published");
     assert_eq!(published["keep/stay.txt"].1, b"stay-A\n");
     // X binds at the head with W's publication, deletes and reverts.
     let x = rig.mount(3);
-    fs::remove_file(root(&x).join(&created)).unwrap();
+    fs::remove_file(root(&x).join(created)).unwrap();
     fs::write(root(&x).join("keep/stay.txt"), b"stay\n").unwrap();
     let pushed = bounded_commit(&rig, x.token, "fold_other: X publishes");
     println!("WB3 fold_other: X {}", outcome(&pushed));
     let mut model = head_tree(&rig);
     let mut problems = Vec::new();
-    if model.contains_key(&created) || model["keep/stay.txt"].1 != b"stay\n" {
+    if model.contains_key(created) || model["keep/stay.txt"].1 != b"stay\n" {
         problems.push("X's Commit did not publish its delete and revert".to_owned());
     }
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_other");
     let conflict = conflict_of(&done);
     println!("WB3 fold_other: answers {answers:?} conflict {conflict:?}");
@@ -539,7 +582,7 @@ fn foldback_unsynced_late_bytes_are_drained_before_the_resolution() {
         problems.push(format!("custody still retained: {activity}"));
     }
     drop(fd);
-    set(&mut model, &d.name, b"L1-B\nl2\nl3\nA-late\n");
+    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_unsynced: closed");
     let conflict = conflict_of(&done);
     println!("WB3 fold_unsynced: answers {answers:?} conflict {conflict:?}");
