@@ -406,7 +406,8 @@ fn plant_mount(home: &Path, sandbox: &str) {
 /// `sandbox remove` forgot without stopping its daemon) is not ended by
 /// anything that cannot prove its owner gone (RV5 FAIL-1): `store compact`
 /// and `branch remove` stay `InUse` (mounts active). The Store doctor reports
-/// it as the `store.mount_holders` warning of the lean doctor, never as a
+/// it as a `store.mount_holders` notice when the host machine can be probed.
+/// Worker-only builds report the blocked probe. Neither treats it as a
 /// leftover it releases itself (V20-4).
 #[test]
 fn a_live_mount_intent_of_a_forgotten_sandbox_keeps_holding_the_store() {
@@ -417,14 +418,29 @@ fn a_live_mount_intent_of_a_forgotten_sandbox_keeps_holding_the_store() {
         "store.doctor",
         &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
     );
-    assert_eq!(doctor.get_text("status"), Some("notice"), "{doctor:?}");
-    assert_eq!(
-        doctor.get_text("check"),
-        Some("store.mount_holders"),
-        "{doctor:?}"
-    );
     let reported = format!("{doctor:?}");
-    assert!(reported.contains("store.mount_holders"), "{doctor:?}");
+    #[cfg(feature = "machine")]
+    {
+        assert_eq!(doctor.get_text("status"), Some("notice"), "{doctor:?}");
+        assert_eq!(
+            doctor.get_text("check"),
+            Some("store.mount_holders"),
+            "{doctor:?}"
+        );
+        assert!(reported.contains("store.mount_holders"), "{doctor:?}");
+    }
+    #[cfg(not(feature = "machine"))]
+    {
+        assert_eq!(doctor.get_text("status"), Some("not_checked"), "{doctor:?}");
+        assert_eq!(
+            doctor.get("blocked_by"),
+            Some(&map(&[
+                ("machine", t(layerfs_home::names::HOST_MACHINE)),
+                ("status", t("error")),
+            ])),
+            "{doctor:?}"
+        );
+    }
     assert!(!reported.contains("leftovers"), "{doctor:?}");
     for _ in 0..2 {
         let (code, message) = refused(&home, "store.compact", &[("store", t("shop"))]);

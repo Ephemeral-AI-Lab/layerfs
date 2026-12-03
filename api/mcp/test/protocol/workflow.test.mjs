@@ -127,7 +127,8 @@ test("a real workflow, refusals, progress, scope and the two profiles", async ()
     assert.deepEqual(Object.keys(await run("home_get", {})), ["home", "state", "version", "generation"]);
     const long = await run("home_get", { detail: true, with: ["tree"] });
     assert.deepEqual(Object.keys(long).slice(-4), ["bundle", "daemon", "cache", "tree"]);
-    assert.ok(long.tree.machines.some((machine) => machine.machine === hostMachine && machine.stores.some((held) => held.store === "shop")));
+    assert.ok(long.tree.machines.some((machine) => machine.machine === hostMachine));
+    assert.ok(long.tree.stores.some((store) => store.store === "shop" && store.machine === hostMachine));
     // a section the entry does not list is the library's refusal, in its shape
     const unlisted = (await call(server.client, "home_get", { with: ["live"] })).result;
     assert.equal(unlisted.isError, true);
