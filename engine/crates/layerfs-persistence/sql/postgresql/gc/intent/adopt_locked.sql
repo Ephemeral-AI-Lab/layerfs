@@ -1,0 +1,5 @@
+SELECT op_id, kind, scope_kind, scope_id, workspace, sandbox, machine, project, branch,
+       owner_runtime, owner_boot, state, uncertain, phase, evidence, updated_ms
+FROM gc_intent
+WHERE op_id = $1 AND state <> 'done'
+FOR UPDATE;

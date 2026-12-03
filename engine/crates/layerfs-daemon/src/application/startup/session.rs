@@ -121,7 +121,9 @@ fn failed_stale(failure: &Failure) -> bool {
         },
         Failure::Workspace(error) => caused_by_stale(error),
         Failure::Owner(error) => caused_by_stale(error),
-        Failure::After { cause, original } => failed_stale(cause) || success_stale(original),
+        Failure::After {
+            cause, original, ..
+        } => failed_stale(cause) || success_stale(original),
         _ => false,
     }
 }

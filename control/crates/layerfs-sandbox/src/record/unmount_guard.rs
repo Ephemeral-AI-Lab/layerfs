@@ -23,8 +23,13 @@
 //! that detail says a forced abort was written and its detach refused
 //! `Busy` at `Detach`, the record is [`retryable`]: a later unmount or force
 //! is sent again rather than answered from the record (#538).
+//!
+//! The machine unmount refreshes before its first `find` and, when the
+//! daemon no longer owns the entry, writes a detached terminal under the
+//! exclusive `.unmount-lock` ([`terminalize_missing`]); `inspect`/`find`
+//! stay non-dialing readers.
 use crate::lifecycle::registry::SandboxState;
-use crate::record::discovery;
+use crate::record::{discovery, WorkspaceRecord};
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::daemon::WorkspaceToken;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -105,7 +110,7 @@ fn result(value: &SdkValue) -> Outcome {
         detail,
     })
 }
-fn progress(value: &SdkValue, active: bool) -> SdkRefusal {
+pub(crate) fn progress(value: &SdkValue, active: bool) -> SdkRefusal {
     let elapsed = millis()
         .saturating_sub(value.get_int("startedMs").unwrap_or(millis()))
         .max(0);
@@ -125,7 +130,7 @@ fn progress(value: &SdkValue, active: bool) -> SdkRefusal {
         ]),
     }
 }
-fn observed(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
+pub(crate) fn observed(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
     match layerfs_store::data::project::record::discovery::load(path) {
         Ok(value) => Ok(Some(value)),
         Err(_) if !path.exists() => Ok(None),
@@ -232,29 +237,176 @@ pub fn find_in(directory: &std::path::Path, path: &str) -> Result<Option<SdkValu
     }
     Ok(None)
 }
-/// Closing a running Sandbox may not race a registered terminal operation.
-pub fn check_all(state: &SandboxState) -> Result<Vec<String>, SdkRefusal> {
-    let mut recoverable = Vec::new();
+/// The machine's terminal write for a Workspace the refresh found
+/// `EntryPresence::Missing` (#538 item 3): hold the exclusive
+/// `.unmount-lock`, re-read the record, and publish
+/// `{state:Unmounted, detail:{detached:true}}`; the terminal path removes
+/// `workspace/<id>.json`. Read-only when another attempt holds the lease,
+/// the record names another path or Store, or it is already terminal.
+pub fn terminalize_missing(state: &SandboxState, path: &str) -> Result<bool, SdkRefusal> {
     for entry in unmounts(state)? {
         let entry = entry.map_err(failed)?;
-        if entry.path().extension().is_some_and(|ext| ext == "unmount") {
-            // Even a published result may still be cleaning its Workspace
-            // record. Close must not delete/reuse the Sandbox directory in
-            // that short interval while the original lease is held.
-            let probe = lease(&entry.path().with_extension("unmount-lock"), false)?;
-            if probe.is_none() {
-                if let Some(value) = observed(&entry.path())? {
-                    return Err(progress(&value, true));
-                }
-            }
-            if let Some(value) = inspect(&entry.path())? {
-                if value.get_text("state") == Some("Retained") {
-                    recoverable.push(layerfs_home::reply::values::text(&value, "path")?.to_owned());
+        if entry.path().extension().is_none_or(|ext| ext != "unmount") {
+            continue;
+        }
+        let Some(found) = observed(&entry.path())? else {
+            continue;
+        };
+        if found.get_text("path") != Some(path) {
+            continue;
+        }
+        let file = entry.path();
+        let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
+            // Another attempt is publishing it; `find` answers its progress.
+            continue;
+        };
+        // Re-read under the lease: the record may have changed while the
+        // refresh ran, and only the record read here is written.
+        let Some(value) = observed(&file)? else {
+            continue;
+        };
+        if value.get_text("path") != Some(path) {
+            continue;
+        }
+        let json = file.with_extension("json");
+        // A record of another Store's Workspace is not this daemon's entry.
+        if json.exists() {
+            if let Some(record) = WorkspaceRecord::read(&json)? {
+                if record.store() != Some(state.store.as_str()) {
+                    continue;
                 }
             }
         }
+        if value.get_text("state") != Some("Unmounted") {
+            let started = value.get_int("startedMs").unwrap_or_else(millis);
+            let forced = value
+                .get("forced")
+                .cloned()
+                .unwrap_or(SdkValue::Bool(false));
+            let version = value.get("v").cloned().unwrap_or(SdkValue::Int(VERSION));
+            layerfs_store::data::project::record::discovery::save(
+                &file,
+                SdkValue::map([
+                    ("v", version),
+                    ("state", SdkValue::text("Unmounted")),
+                    ("startedMs", SdkValue::Int(started)),
+                    ("path", SdkValue::text(path)),
+                    ("forced", forced),
+                    (
+                        "detail",
+                        SdkValue::map([("detached", SdkValue::Bool(true))]),
+                    ),
+                ]),
+            )?;
+        }
+        remove_workspace_json(&json)?;
+        return Ok(true);
     }
-    Ok(recoverable)
+    Ok(false)
+}
+/// Remove the `workspace/<id>.json` of a terminal record, moving the folder's
+/// generation the way a successful unmount does.
+fn remove_workspace_json(json: &std::path::Path) -> Result<(), SdkRefusal> {
+    match std::fs::remove_file(json) {
+        Ok(()) => {
+            layerfs_home::record::generation::moved_above(json);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(failed(error)),
+    }
+}
+/// Closing a running Sandbox may not race a registered terminal operation.
+///
+/// The paths split by what a non-force close may do with them: `recoverable`
+/// holds the terminal records only (nothing can dial them again, so their
+/// custody may go with the Sandbox); `dialable` holds the records a later
+/// call still sends (`admits(.., true)`), which the close unions into the
+/// mounts it reports so their custody is not deleted (#538).
+pub fn check_all(state: &SandboxState) -> Result<(Vec<String>, Vec<String>), SdkRefusal> {
+    let mut recoverable = Vec::new();
+    let mut dialable = Vec::new();
+    for entry in unmounts(state)? {
+        let entry = entry.map_err(failed)?;
+        if entry.path().extension().is_none_or(|ext| ext != "unmount") {
+            continue;
+        }
+        // The raw record first: a crashed attempt (`Unmounting`, its lease
+        // released) must never be read through `inspect`, which would
+        // synthesize a terminal `Retained` shape and let the close delete a
+        // pending unmount.
+        let Some(value) = observed(&entry.path())? else {
+            continue;
+        };
+        // The lease is probed for every record, whatever its state: even a
+        // published result may still be cleaning its Workspace record, and
+        // Close must not delete/reuse the Sandbox directory in that short
+        // interval while the original lease is held.
+        if !lease_free(&entry.path())? {
+            return Err(progress(&value, true));
+        }
+        if value.get_text("state") == Some("Unmounting") {
+            return Err(progress(&value, false));
+        }
+        if value.get_text("state") != Some("Retained") {
+            continue;
+        }
+        let path = layerfs_home::reply::values::text(&value, "path")?.to_owned();
+        if admits(&value, true) {
+            dialable.push(path);
+        } else {
+            recoverable.push(path);
+        }
+    }
+    Ok((recoverable, dialable))
+}
+
+/// What one caller-recorded Workspace path is to a close (#538): it may
+/// refuse the close, be terminal (nothing left to keep), still be dialable
+/// (its custody must survive), or have no unmount record at all (a live
+/// mount, which cannot be proven terminal).
+#[derive(Debug)]
+pub(crate) enum Held {
+    /// The record refuses the close with its own progress answer.
+    Refuse(SdkRefusal),
+    /// A terminal record: no custody can be dialed again.
+    Terminal,
+    /// A record a later call may still dial.
+    Dialable,
+    /// No unmount record names it.
+    Mounted,
+}
+/// What `path` is for a close, read from its raw record and lease without
+/// `find_in`/`inspect`: a crashed attempt's `Unmounting` is never mistaken
+/// for a terminal one, and a live mount with no record is kept.
+pub(crate) fn held(directory: &std::path::Path, path: &str) -> Result<Held, SdkRefusal> {
+    for entry in unmounts_in(directory)? {
+        let entry = entry.map_err(failed)?;
+        if entry.path().extension().is_none_or(|ext| ext != "unmount") {
+            continue;
+        }
+        let Some(value) = observed(&entry.path())? else {
+            continue;
+        };
+        if value.get_text("path") != Some(path) {
+            continue;
+        }
+        let free = lease_free(&entry.path())?;
+        if !free || value.get_text("state") == Some("Unmounting") {
+            return Ok(Held::Refuse(progress(&value, !free)));
+        }
+        return Ok(if admits(&value, true) {
+            Held::Dialable
+        } else {
+            Held::Terminal
+        });
+    }
+    Ok(Held::Mounted)
+}
+/// Whether the record at `record` (a `workspace/<id>.unmount`) holds no
+/// lease: a free one has no attempt in progress.
+pub(crate) fn lease_free(record: &std::path::Path) -> Result<bool, SdkRefusal> {
+    Ok(lease(&record.with_extension("unmount-lock"), false)?.is_some())
 }
 pub fn forceable(value: &SdkValue) -> bool {
     // Only a record the daemon itself answered `Retained` at `Detach` may be
@@ -348,14 +500,22 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
 /// The daemon's phases of a refusal before any teardown effect: a writeback
 /// mount's drain or its unreported write-out failure, an operation not
 /// admitted (`admission`, which includes retained Commit custody its one
-/// resolution did not settle), and a forced unmount refused for that custody.
-/// The Workspace still serves, and the next call must reach the daemon, whose
-/// own guards decide it.
-const BEFORE_EFFECT: [&str; 4] = [
+/// resolution did not settle), a forced unmount refused for that custody or
+/// before its admission/capability, a logical Close the caller can still
+/// retry (`force:close`, only a pre-detach entry), and the registry lock
+/// itself (`registry`, a poison after the status probe). The Workspace
+/// still serves, and the next call must reach the daemon, whose own guards
+/// decide it. `force:detached` is post-detach and deliberately absent: the
+/// record becomes the detached terminal instead.
+const BEFORE_EFFECT: [&str; 8] = [
     "unmount:drain",
     "unmount:writeback",
     "admission",
+    "force:admission",
+    "force:capability",
     "force:custody",
+    "force:close",
+    "registry",
 ];
 /// An answer that left the Workspace as it was.
 fn unchanged(error: &SdkRefusal) -> bool {
@@ -365,44 +525,91 @@ fn unchanged(error: &SdkRefusal) -> bool {
             .get_text("phase")
             .is_some_and(|phase| BEFORE_EFFECT.contains(&phase))
 }
+/// Write the detached terminal a call that already left the kernel's
+/// ownership ends in: `{state:Unmounted, detail:{detached:true}}`.
+fn terminal(attempt: &Attempt, path: &str) -> Result<(), SdkRefusal> {
+    layerfs_store::data::project::record::discovery::save(
+        &attempt.path,
+        SdkValue::map([
+            ("v", SdkValue::Int(VERSION)),
+            ("state", SdkValue::text("Unmounted")),
+            ("startedMs", SdkValue::Int(attempt.started)),
+            ("path", SdkValue::text(path)),
+            ("forced", SdkValue::Bool(attempt.forced)),
+            (
+                "detail",
+                SdkValue::map([("detached", SdkValue::Bool(true))]),
+            ),
+        ]),
+    )
+}
 /// Publish while the Workspace lease prevents another terminal request.
 /// No Sandbox guard is needed to replace this attempt's own result file.
-pub fn finish(attempt: &Attempt, path: &str, outcome: &Outcome) -> Result<(), SdkRefusal> {
-    match outcome {
-        Err(error) if unchanged(error) => restore(attempt)?,
-        _ => {
-            let (state, code, message, detail) = match outcome {
-                Ok(_) => ("Unmounted", "", "", SdkValue::Null),
-                Err(error) => (
-                    "Retained",
-                    error.code.as_str(),
-                    error.message.as_str(),
-                    error.detail.clone(),
-                ),
-            };
-            // The daemon's own retained stage, when it answered one; `Null`
-            // for a failure that never got that answer (see [`forceable`]).
-            let stage = match outcome {
-                Ok(_) => SdkValue::Null,
-                Err(error) => error.detail.get("stage").cloned().unwrap_or(SdkValue::Null),
-            };
-            layerfs_store::data::project::record::discovery::save(
-                &attempt.path,
-                SdkValue::map([
-                    ("v", SdkValue::Int(VERSION)),
-                    ("state", SdkValue::text(state)),
-                    ("startedMs", SdkValue::Int(attempt.started)),
-                    ("path", SdkValue::text(path)),
-                    ("forced", SdkValue::Bool(attempt.forced)),
-                    ("stage", stage),
-                    ("code", SdkValue::text(code)),
-                    ("message", SdkValue::text(message)),
-                    ("detail", detail),
-                ]),
-            )?;
+///
+/// `unanswered` marks an exchange the daemon never answered (`Send`,
+/// `Validate` or `Receive` after the request was attempted); `detached` says
+/// the attempt had already left the kernel's ownership (the daemon entry is
+/// gone). Only a pre-depart attempt without an answer restores the record it
+/// replaced; a post-depart one, or a daemon phase `force:detached`, writes
+/// the detached terminal and returns `true`, so the caller removes the
+/// `<id>.json` witness like a successful teardown.
+pub fn finish(
+    attempt: &Attempt,
+    path: &str,
+    outcome: &Outcome,
+    unanswered: bool,
+    detached: bool,
+) -> Result<bool, SdkRefusal> {
+    if let Err(error) = outcome {
+        // A post-detach Close/depart failure is not a restore: the kernel
+        // ownership is already gone (phase `force:detached`, outside
+        // `BEFORE_EFFECT`).
+        if error.detail.get_text("phase") == Some("force:detached") {
+            terminal(attempt, path)?;
+            return Ok(true);
+        }
+        // A refusal before any effect, or an unanswered pre-depart attempt,
+        // leaves the Workspace as it was: its prior record (with its
+        // retryable facts, when it had them) answers the next call.
+        if unchanged(error) || (unanswered && !detached) {
+            restore(attempt)?;
+            return Ok(false);
+        }
+        if unanswered {
+            terminal(attempt, path)?;
+            return Ok(true);
         }
     }
-    Ok(())
+    let (state, code, message, detail) = match outcome {
+        Ok(_) => ("Unmounted", "", "", SdkValue::Null),
+        Err(error) => (
+            "Retained",
+            error.code.as_str(),
+            error.message.as_str(),
+            error.detail.clone(),
+        ),
+    };
+    // The daemon's own retained stage, when it answered one; `Null` for a
+    // failure that never got that answer (see [`forceable`]).
+    let stage = match outcome {
+        Ok(_) => SdkValue::Null,
+        Err(error) => error.detail.get("stage").cloned().unwrap_or(SdkValue::Null),
+    };
+    layerfs_store::data::project::record::discovery::save(
+        &attempt.path,
+        SdkValue::map([
+            ("v", SdkValue::Int(VERSION)),
+            ("state", SdkValue::text(state)),
+            ("startedMs", SdkValue::Int(attempt.started)),
+            ("path", SdkValue::text(path)),
+            ("forced", SdkValue::Bool(attempt.forced)),
+            ("stage", stage),
+            ("code", SdkValue::text(code)),
+            ("message", SdkValue::text(message)),
+            ("detail", detail),
+        ]),
+    )?;
+    Ok(false)
 }
 pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
     restore(attempt)

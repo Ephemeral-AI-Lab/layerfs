@@ -145,14 +145,14 @@ pub(crate) fn one_message(
 
 /// Whether the statement-by-statement registration's own checks refuse
 /// `intent` before it settles anything: its Branch is missing or retired,
-/// or a live operation conflicts in its scope (`validate_mount`,
+/// or a live operation conflicts in its scope (`validate_scope`,
 /// `conflicts_for`), read in one transaction.
 pub(crate) fn separately_refuses(
     provider: &HistoryProvider,
     intent: &GcIntent,
 ) -> HistoryResult<bool> {
     provider.read(|tx| {
-        if validate_mount(tx, intent).is_err() {
+        if validate_scope(tx, intent).is_err() {
             return Ok(true);
         }
         Ok(!conflicts_for(tx, intent)?.is_empty())
@@ -177,9 +177,12 @@ pub(super) fn mount_peer_for(
 
 /// SQLite clean-mount fast path (#862): combines the Branch check, the
 /// scope-conflict scan and the insert into one statement (3 statements / 1 tx
-/// instead of 5 / 1). Returns `Ok(false)` whenever the Branch is missing or
-/// retired, any live operation conflicts, or `op_id` already exists, so
-/// `register_in` falls through inside the same `BEGIN IMMEDIATE` transaction.
+/// instead of 5 / 1). The Branch check also carries #814 fix A's rule (a live
+/// `layer_stack` row, a stack not retired), so the fast path admits exactly
+/// what `validate_scope` admits. Returns `Ok(false)` whenever the Branch is
+/// missing or retired, its stack row is gone, any live operation conflicts,
+/// or `op_id` already exists, so `register_in` falls through inside the same
+/// `BEGIN IMMEDIATE` transaction.
 pub(super) fn try_sqlite_mount_insert(
     tx: &Transaction<'_>,
     intent: &GcIntent,
@@ -249,7 +252,15 @@ pub(crate) fn register_separately(
     intent: &GcIntent,
 ) -> HistoryResult<()> {
     match &provider.engine {
-        Engine::Sqlite(_) => provider.write(|tx| register_in(tx, intent, false)),
+        Engine::Sqlite(_) => {
+            let mut admit_ran = false;
+            let result = provider.write(|tx| register_in(tx, intent, false, &mut admit_ran));
+            if result.is_err() && admit_ran {
+                let (key, params) = conflict_pair(intent);
+                super::sweep::sweep(provider, intent, key, params, true);
+            }
+            result
+        }
         Engine::Postgres(session) => {
             let owned = mount_peer_for(session, intent)?;
             let session = owned.as_ref().unwrap_or(session);
@@ -267,10 +278,13 @@ pub(crate) fn register_separately(
             // held, or a mount whose outcome is unknown recorded as an
             // orphan, before the turn ends, so no reopen comes in between.
             let mut earlier = None;
+            let mut admit_ran = false;
             let result = session.run_turn(
                 mode,
                 Some(epoch),
-                |statements| register_in(&Transaction::new(statements), intent, true),
+                |statements| {
+                    register_in(&Transaction::new(statements), intent, true, &mut admit_ran)
+                },
                 |state, result| match result {
                     Ok(()) => earlier = session.hold_op(intent.op_id, keys.clone()),
                     Err(_) if state.quarantined && intent.kind == GcIntentKind::Mount => {
@@ -279,6 +293,13 @@ pub(crate) fn register_separately(
                     Err(_) => {}
                 },
             );
+            // The failure-path sweep runs before the keys are released and
+            // never on a `validate_scope` refusal (fix A).  Its own
+            // transaction is `Mode::Admit`, so it adds no lane wait.
+            if result.is_err() && admit_ran {
+                let (key, params) = conflict_pair(intent);
+                super::sweep::sweep(provider, intent, key, params, true);
+            }
             match &result {
                 // A second registration of a held op keeps one level per key.
                 Ok(()) => {

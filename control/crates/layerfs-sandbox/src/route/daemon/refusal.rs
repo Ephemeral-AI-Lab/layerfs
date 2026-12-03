@@ -39,7 +39,7 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
             Some(SdkRefusal {
                 code: "Failed".to_owned(),
                 message: if busy && custody.stage == TeardownStage::Detach {
-                    "aborted; a process still holds the mount, so the kernel refused its detach; unmount again once it exits".to_owned()
+                    "aborted; a process still holds the mount, so the kernel refused its detach; unmount again with `--force` once it exits".to_owned()
                 } else {
                     format!(
                         "teardown custody retained at {}; do not resend",

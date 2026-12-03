@@ -761,6 +761,15 @@ and decides each refusal that message cannot report exactly
 [`authority.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/authority.rs) `release`,
 [`advisory.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/advisory.rs)):
 
+When admission can prove a conflicting intent's owner dead, it locks that row
+by `op_id` and re-reads it before a guarded delete. A changed row refuses
+admission with `Busy` and stays recorded. The ordinary clean-mount flight has
+no adoption step. If a transaction that reached admission refuses, a separate
+bounded sweep can commit the deletion of proven-dead rows without changing the
+original refusal. PostgreSQL locks those sweep candidates in `op_id` order.
+Both deletes require the observed owner, evidence and timestamp to match and
+keep uncertain or completed rows. See [sweep.rs](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs).
+
 ```text
  register_separately (a mount's         round trips
    fallback; other intents on the lane)

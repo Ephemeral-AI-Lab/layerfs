@@ -147,6 +147,38 @@ impl CompactStatusState {
     }
 }
 
+/// Why one failed admission's sweep left candidate rows behind (#814).
+///
+/// The label set is closed so no Store name, pid or op id becomes a label:
+/// `busy` is a row-lock `lock_timeout`/`40P01` deferral, `unknown` a lost
+/// reply, `too-many` the batch loop's cap, and `row-changed` a tuple the
+/// delete could no longer match (a retry, an operator settle, an uncertain
+/// mark, or a benign stamp bump: 0 released, row left).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum GcDebtReason {
+    /// The sweep's own transaction was refused (`Busy`).
+    Busy,
+    /// The sweep's transaction outcome is unknown (`Unknown`).
+    Unknown,
+    /// The candidate cap stopped the sweep before the rest.
+    TooMany,
+    /// The tuple moved between the scan and the delete; the row is kept.
+    RowChanged,
+}
+
+impl GcDebtReason {
+    /// The bounded `reason` label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Unknown => "unknown",
+            Self::TooMany => "too-many",
+            Self::RowChanged => "row-changed",
+        }
+    }
+}
+
 /// An SLO objective one finished run evaluates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum CompactSloObjective {
@@ -283,6 +315,7 @@ pub struct CompactMetrics {
     settles: BTreeMap<&'static str, u64>,
     retries: BTreeMap<&'static str, u64>,
     statuses: BTreeMap<&'static str, u64>,
+    gc_debt: BTreeMap<&'static str, u64>,
     slo: BTreeMap<(&'static str, &'static str), u64>,
     phases: BTreeMap<&'static str, DurationStat>,
     duration: DurationStat,
@@ -362,6 +395,12 @@ impl CompactMetrics {
         increment(&mut self.statuses, state.as_str());
     }
 
+    /// Adds the rows one sweep left, under its closed reason.
+    fn observe_gc_debt(&mut self, rows: u64, reason: GcDebtReason) {
+        let value = self.gc_debt.entry(reason.as_str()).or_insert(0);
+        *value = value.saturating_add(rows);
+    }
+
     /// Every sample this process or capture holds, in stable order.
     ///
     /// Counters are cumulative since the process started (or the capture
@@ -388,6 +427,9 @@ impl CompactMetrics {
         }
         for (state, value) in &self.statuses {
             samples.push(sample("compact.status", &[("state", *state)], *value));
+        }
+        for (reason, value) in &self.gc_debt {
+            samples.push(sample("gc_debt_rows", &[("reason", *reason)], *value));
         }
         for ((objective, result), value) in &self.slo {
             samples.push(sample(
@@ -540,6 +582,27 @@ pub fn record_status(state: CompactStatusState) {
     CAPTURE.with_borrow_mut(|capture| {
         if let Some(metrics) = capture.as_mut() {
             metrics.observe_status(state);
+        }
+    });
+}
+
+/// Records the candidate rows one failed admission's sweep left behind, with
+/// its closed reason (#814 item 15).
+///
+/// A sweep that released everything records nothing.  The record never
+/// changes the call's refusal, exactly as [`record_run`] never changes a
+/// compaction's result.
+pub fn record_gc_debt(rows: u64, reason: GcDebtReason) {
+    if rows == 0 {
+        return;
+    }
+    registry()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .observe_gc_debt(rows, reason);
+    CAPTURE.with_borrow_mut(|capture| {
+        if let Some(metrics) = capture.as_mut() {
+            metrics.observe_gc_debt(rows, reason);
         }
     });
 }

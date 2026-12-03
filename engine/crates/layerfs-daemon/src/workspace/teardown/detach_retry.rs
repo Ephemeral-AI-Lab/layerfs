@@ -113,6 +113,8 @@ impl Service {
         } = retried;
         facts.detach = layerfs_protocol::daemon::DetachDisposition::Detached;
         let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
-        self.close(token, &workspace, Some(drained))
+        // The retried facts go on: a Close failure keeps the original Commit
+        // custody instead of recomputing it as Absent (#538).
+        self.close(token, &workspace, Some(drained), Some(facts), true)
     }
 }

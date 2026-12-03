@@ -111,6 +111,25 @@ const ALLOWED: &[Allow] = &[
                  same retired-Branch coverage",
     },
     Allow {
+        file: "gc/intent_scope/all_project_locked.sql",
+        markers: &[],
+        returns_state: false,
+        reason: "§6.2/§6.3 #814: the PostgreSQL locking sibling of \
+                 gc_intent_all_project, generated from the same plain text; it collects \
+                 every open intent for a project (retired Branches included) under \
+                 `FOR UPDATE`, so a refused admission's sweep judges the rows its \
+                 admission judged",
+    },
+    Allow {
+        file: "gc/intent_scope/ops_project_locked.sql",
+        markers: &[],
+        returns_state: false,
+        reason: "§6.2/§6.3 #814: the PostgreSQL locking sibling of \
+                 gc_intent_ops_project, generated from the same plain text; it is the \
+                 operation subset with the same retired-Branch coverage, under \
+                 `FOR UPDATE`",
+    },
+    Allow {
         file: "gc/unreachable_removal/reach.sql",
         markers: &[],
         returns_state: false,

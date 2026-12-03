@@ -269,7 +269,9 @@ impl SandboxState {
             {
                 return Ok(value)
             }
-            _ => crate::record::discovery::refresh(self)?,
+            _ => {
+                crate::record::discovery::refresh(self)?;
+            }
         }
         lock(&self.mounts)?
             .get(path)

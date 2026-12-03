@@ -637,41 +637,14 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
     );
     let (token, binding) = mount(&mut client, last, branch);
     let before = status(&mut client, token);
-    // Over the wire, with and without the relinquish flag: the typed phase.
-    for relinquish_unknown in [false, true] {
-        match client
-            .call(Request::ForceUnmount {
-                token,
-                relinquish_unknown,
-            })
-            .unwrap()
-        {
-            Reply::Refused(value) => {
-                assert_eq!(value.code, ControlCode::Invalid);
-                assert_eq!(value.phase, "force:admission");
-                assert!(value.published.is_none());
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-    // The SDK operation carries the same refusal.
-    assert!(
-        matches!(layerfs_sandbox::internal::workspace(&mut client).unmount(token, true).unwrap_err().cause, OperationCause::Remote(value) if value.code == ControlCode::Invalid && value.phase == "force:admission")
-    );
-    // At the control owner: the original typed failure, and the ordinary
-    // token refusals ahead of it.
+    // The token refusals come first and leave the binding alone: a stale
+    // namespace, then an absent Workspace.
     let force = |token| {
         f.service.execute_control(&Request::ForceUnmount {
             token,
             relinquish_unknown: false,
         })
     };
-    assert!(matches!(
-        force(token),
-        Err(Failure::Kernel(value)) if value.code == ControlCode::Invalid
-            && value.phase == "force:admission"
-
-    ));
     assert!(matches!(
         force(WorkspaceToken {
             namespace: token.namespace + 1,
@@ -686,18 +659,53 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
         }),
         Err(Failure::Rejected(ControlCode::Missing, _))
     ));
-    // No effect: the same idle binding at the same epoch, and a normal close.
+    // No effect: the same idle binding at the same epoch.
     let after = status(&mut client, token);
     assert_eq!(after.activity, Activity::Idle);
     assert_eq!(after.epoch, before.epoch);
     assert_eq!(after.binding, binding);
+    // A binding with no kernel connection is closed logically: the daemon
+    // answers `Unmounted`, departs the entry, and the same token then reads
+    // `Missing`. The first success removes the binding, so the second flag
+    // needs a new one (mounting over a live incarnation is `Busy`).
+    for relinquish_unknown in [false, true] {
+        let held = match relinquish_unknown {
+            false => token,
+            true => mount(&mut client, last, branch).0,
+        };
+        match client
+            .call(Request::ForceUnmount {
+                token: held,
+                relinquish_unknown,
+            })
+            .unwrap()
+        {
+            Reply::Unmounted(answered) => assert_eq!(answered, held),
+            other => panic!("{other:?}"),
+        }
+        match client.call(Request::Status(held)).unwrap() {
+            Reply::Refused(value) => {
+                assert_eq!(value.code, ControlCode::Missing, "{value:?}");
+                assert_eq!(value.phase, "admission");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // The SDK operation on a live binding carries the same logical success.
+    let (live, _binding) = mount(&mut client, last, branch);
+    assert!(layerfs_sandbox::internal::workspace(&mut client)
+        .unmount(live, true)
+        .unwrap()
+        .is_none());
+    // A last live binding closes normally to end the worker loop.
+    let (final_token, _snapshot) = mount(&mut client, last, branch);
+    close(&mut client, final_token);
+    let served = worker.join();
     println!(
-        "CONTROL_FORCE_UNATTACHED code=Invalid phase=force:admission relinquish_unknown=both stale_namespace=Invalid absent=Missing epoch_unchanged={} activity={:?}",
+        "CONTROL_FORCE_UNATTACHED relinquish_unknown=both reply=Unmounted reused_status=Missing stale_namespace=Invalid absent=Missing refusals_unchanged={} activity={:?} served={served}",
         after.epoch == before.epoch,
         after.activity
     );
-    close(&mut client, token);
-    assert_eq!(worker.join(), 7);
     f.cleanup();
 }
 #[test]
@@ -726,7 +734,9 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
                 Err(CommitError::Storage(layerfs_storage::StorageError::Busy))
             })
             .unwrap();
-        for _ in 0..2 {
+        // The status probe and one ForceUnmount per relinquish flag: neither
+        // enters a constructor, and both are refused before any effect.
+        for _ in 0..3 {
             drop(
                 service
                     .serve_one(connection, |_, _, _| {
@@ -765,10 +775,25 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
     assert!(observed.published.is_none());
-    // With no connection Force has no exit either, flag or not (plan D10).
-    assert!(
-        matches!(client.call(Request::ForceUnmount { token, relinquish_unknown: true }).unwrap(), Reply::Refused(value) if value.code == ControlCode::Invalid && value.phase == "force:admission")
-    );
+    // With no connection Force has no exit either, flag or not (plan D10):
+    // the logical Close cannot carry unknown Commit custody, so both flags
+    // are refused at the custody gate before any effect.
+    for relinquish_unknown in [false, true] {
+        match client
+            .call(Request::ForceUnmount {
+                token,
+                relinquish_unknown,
+            })
+            .unwrap()
+        {
+            Reply::Refused(value) => {
+                assert_eq!(value.code, ControlCode::Unknown, "{value:?}");
+                assert_eq!(value.phase, "force:custody");
+                assert!(value.published.is_none() && value.moved.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
     let original = worker.join();
     let failed = match &original.outcome {
         Err(Failure::Commit(failed)) => failed,
@@ -782,7 +807,7 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     assert!(!failed.locally_settled && failed.published.is_none());
     assert!(failed.capture.is_some() && failed.namespace.is_none());
     println!(
-        "CONTROL_UNRESOLVED original_error={:?} locally_settled={} local_done={} local_error={:?} published=None reply_code={:?} reply_phase={} registry={:?} force_unattached=Invalid",
+        "CONTROL_UNRESOLVED original_error={:?} locally_settled={} local_done={} local_error={:?} published=None reply_code={:?} reply_phase={} registry={:?} force_unattached=Unknown/force:custody",
         failed.error,
         failed.locally_settled,
         failed.locally_settled,

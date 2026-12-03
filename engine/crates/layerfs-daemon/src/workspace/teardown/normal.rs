@@ -20,6 +20,14 @@ pub(super) enum Departure {
     /// NFS route: the export and the client mount of it.
     Export(Box<super::super::nfs::export::Exported>),
 }
+/// Where a Close failure left the mount from the caller's point of view.
+fn close_phase(detached: bool) -> &'static str {
+    if detached {
+        "force:detached"
+    } else {
+        "force:close"
+    }
+}
 impl Service {
     /// Refuses uncommitted changes with their paths unless `discard`.
     pub(crate) fn unmount(&self, control: UnmountControl) -> Result<Success, Failure> {
@@ -75,7 +83,7 @@ impl Service {
                 return self.unmount_kernel(token, workspace, *attached, prior)
             }
         };
-        self.close(token, &workspace, None)
+        self.close(token, &workspace, None, None, false)
     }
     fn hold_maintenance(
         &self,
@@ -147,14 +155,22 @@ impl Service {
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
         kernel: Receipt,
+        carried: Option<ForcedFacts>,
+        detached: bool,
     ) -> Result<Success, Failure> {
+        // A retry that already carried facts (a forced teardown's, through
+        // `unmount_retried`) keeps them: its Commit custody is the original
+        // one, never recomputed as Absent (#538).
         #[cfg(target_os = "linux")]
-        let forced = super::kernel_detach::detached_abort_facts(
-            kernel.as_ref().and_then(|done| done.forced),
-        );
+        let forced = carried.or_else(|| {
+            super::kernel_detach::detached_abort_facts(kernel.as_ref().and_then(|done| done.forced))
+        });
         #[cfg(not(target_os = "linux"))]
-        let forced = None;
-        let kernel = self.closed(token, workspace, kernel, forced)?;
+        let forced = {
+            let _ = carried;
+            None
+        };
+        let kernel = self.closed(token, workspace, kernel, forced, detached)?;
         self.depart(
             token,
             Success {
@@ -163,6 +179,7 @@ impl Service {
                 observation_failure: None,
                 kernel,
             },
+            detached,
         )
     }
     /// The one logical Close. Acknowledged, it hands back its completion with
@@ -173,6 +190,7 @@ impl Service {
         workspace: &BoundWorkspace,
         kernel: Receipt,
         forced: Option<ForcedFacts>,
+        detached: bool,
     ) -> Result<Receipt, Failure> {
         match workspace.close() {
             Ok(()) => Ok(kernel),
@@ -184,7 +202,7 @@ impl Service {
                         Failure::Workspace(layerfs_vfs::WorkspaceError::Service(Box::new(cause)))
                     }
                 };
-                Err(self.unclosed(token, failure, kernel, forced))
+                Err(self.unclosed(token, failure, kernel, forced, detached))
             }
         }
     }
@@ -193,6 +211,7 @@ impl Service {
         &self,
         token: WorkspaceToken,
         success: Success,
+        detached: bool,
     ) -> Result<Success, Failure> {
         if self
             .entries
@@ -200,14 +219,21 @@ impl Service {
             .map(|mut entries| entries.remove(&token.workspace))
             .is_err()
         {
+            // The entry is past the kernel teardown when `detached` says so;
+            // the poison itself is still the deciding failure, but its phase
+            // must not make the machine restore a record it cannot dial.
             return Err(Failure::After {
+                phase: close_phase(detached),
                 cause: Box::new(Failure::Poisoned),
                 original: Box::new(success),
             });
         }
         self.changes.bump();
         if let Err(cause) = self.owner.retire_namespace(token.namespace) {
+            // The entry has departed. Report the owner failure while the
+            // caller records a terminal mount and keeps the original receipt.
             return Err(Failure::After {
+                phase: close_phase(true),
                 cause: Box::new(Failure::Owner(cause)),
                 original: Box::new(success),
             });
@@ -222,6 +248,7 @@ impl Service {
         failure: Failure,
         kernel: Receipt,
         forced: Option<ForcedFacts>,
+        detached: bool,
     ) -> Failure {
         #[cfg(target_os = "linux")]
         if kernel.is_some() {
@@ -250,7 +277,12 @@ impl Service {
                 binding.epoch = binding.epoch.saturating_add(1);
             }
         }
-        failure
+        // Pre-detach (`Unattached`) a Close failure leaves a Workspace the
+        // next call can reach; post-detach it is past the kernel's ownership,
+        // and only a detached terminal may be written.
+        let mut refusal = failure.wire();
+        refusal.phase = close_phase(detached).into();
+        Failure::Custody(Box::new(refusal))
     }
     /// FUSE Attach is a Linux capability; elsewhere only NFS serving attaches.
     #[cfg(not(target_os = "linux"))]
