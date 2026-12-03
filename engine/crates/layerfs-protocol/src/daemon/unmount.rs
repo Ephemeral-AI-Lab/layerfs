@@ -35,7 +35,7 @@ pub struct DirtyReport {
     pub entries: u64,
     /// True when an unpublished merge with conflict markers is installed.
     pub pending_merge: bool,
-    /// True when some paths were not named.
+    /// True when some paths were omitted or clipped.
     pub truncated: bool,
 }
 

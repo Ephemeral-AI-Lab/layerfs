@@ -1,8 +1,8 @@
 //! Commit options, merged Commits and conflict reports on the control wire.
 //!
-//! A conflict report is bounded by the control record: conflicts and hunk
-//! lines are written while they fit and `truncated` says that some were left
-//! out. Paths and lines are never cut in the middle.
+//! A conflict report is bounded by the control record. Conflicts and hunk
+//! lines are written while they fit. Text fields are cut at UTF-8 boundaries,
+//! and omitted hunk lines or clipped hunk text set `truncated`.
 use crate::{
     daemon::history::{
         boolean, head, node, outcome, put_head, put_node, put_outcome, put_token, token,
@@ -198,10 +198,12 @@ pub(crate) fn put_lines(out: &mut Writer, lines: &[String]) -> Result<bool, Cont
         .take_while(|size| fits(out, *size))
         .count();
     out.put(&(kept as u16).to_be_bytes())?;
+    let mut truncated = kept < lines.len();
     for line in &lines[..kept] {
+        truncated |= line.len() > TEXT_FIELD_LIMIT;
         put_text(out, &clip(line))?;
     }
-    Ok(kept < lines.len())
+    Ok(truncated)
 }
 
 pub(crate) fn lines(input: &mut Reader<'_>) -> Result<Vec<String>, ControlError> {

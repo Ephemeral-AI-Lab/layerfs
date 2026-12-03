@@ -1,7 +1,7 @@
 //! Cargo-sized merge diagnostics must use the normal bounded control encoder.
-use layerfs_content::merge::{Conflict, ConflictKind, LwwDecision};
+use layerfs_content::merge::{Conflict, ConflictKind, Hunk, LwwDecision};
 use layerfs_protocol::{
-    daemon::{Answer, Reply},
+    daemon::{Answer, ConflictReport, Reply},
     sdk::{conflicts, conflicts_truncated, lww, lww_truncated, SdkValue},
 };
 
@@ -62,7 +62,6 @@ fn many_multibyte_conflict_paths_fit_beside_generated_decisions() {
 
 #[test]
 fn oversized_hunks_are_explicit_and_small_conflicts_keep_exact_text() {
-    use layerfs_content::merge::Hunk;
     let values = [Conflict {
         path: "/src/界.rs".into(),
         kind: ConflictKind::Content,
@@ -102,4 +101,53 @@ fn oversized_hunks_are_explicit_and_small_conflicts_keep_exact_text() {
     };
     assert_eq!(Answer::decode(&answer.encode().unwrap()).unwrap(), answer);
     assert!(!lww_truncated(&[]));
+}
+
+#[test]
+fn conflict_reply_flags_clipped_hunk_lines() {
+    let ascii = "a".repeat(4096);
+    let utf8_prefix = "a".repeat(4095);
+    for (ours, theirs, expected, truncated) in [
+        (ascii.clone(), ascii.clone(), ascii.as_str(), false),
+        (
+            format!("{ascii}a"),
+            format!("{ascii}b"),
+            ascii.as_str(),
+            true,
+        ),
+        (
+            format!("{utf8_prefix}é"),
+            format!("{utf8_prefix}ê"),
+            utf8_prefix.as_str(),
+            true,
+        ),
+    ] {
+        let answer = Answer {
+            id: 2,
+            reply: Reply::Conflict(Box::new(ConflictReport {
+                head: None,
+                base: None,
+                markers: false,
+                conflicts: vec![Conflict {
+                    path: "/src/file.txt".into(),
+                    kind: ConflictKind::Content,
+                    hunks: vec![Hunk {
+                        line: 1,
+                        ours: vec![ours],
+                        theirs: vec![theirs],
+                    }],
+                }],
+                lww: Vec::new(),
+                written: Vec::new(),
+                truncated: false,
+            })),
+        };
+        let decoded = Answer::decode(&answer.encode().unwrap()).unwrap();
+        let Reply::Conflict(report) = decoded.reply else {
+            panic!("expected a conflict reply");
+        };
+        assert_eq!(report.truncated, truncated);
+        assert_eq!(report.conflicts[0].hunks[0].ours, [expected]);
+        assert_eq!(report.conflicts[0].hunks[0].theirs, [expected]);
+    }
 }
