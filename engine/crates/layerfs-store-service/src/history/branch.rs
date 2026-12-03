@@ -1,9 +1,9 @@
 //! Branch history: list, fork, list Commits, merge and publish, typed.
 //!
 //! A merge of `a` and `b` into `name` creates Branch `name` and never changes `a` or
-//! `b`. When one side contains the other it is a fast-forward to the newer
-//! node; otherwise the sides are merged against their merge base in one Save,
-//! with `a`'s `/.lww`, and a clean result becomes one Commit with two parents.
+//! `b`. An advance to a descendant can reuse its node when no file contents
+//! need a new time. Divergent sides merge against their merge base with `a`'s
+//! `/.lww`. A saved merge stamps changed file contents relative to `a`.
 //! A conflict creates nothing. Publishing is a compare-and-swap on main's
 //! head by default, and reports the main Layers a forced publication skipped.
 use super::resolve::{self, Named};
@@ -14,7 +14,7 @@ use crate::lookup::{
 use crate::store::{CommitError, Store};
 use layerfs_content::{
     filesystem::FilesystemRootId,
-    merge::{merge_roots, MergeInput, MergeUnit, RulesFrom, Units},
+    merge::{merge_roots, stamp_branch_merge, MergeInput, MergeUnit, RulesFrom, Units},
 };
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
@@ -246,7 +246,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     let existing = merge.into.is_none();
     let name = args::name(name)?;
     let (left_side, ln, left_branch) = side(store, stack, left)?;
-    let (right_side, rn, _) = side(store, stack, right)?;
+    let (right_side, rn, right_branch) = side(store, stack, right)?;
     resolve::expect(store, stack, merge.expected, left, ln)?;
     let sources = SdkValue::List(vec![
         SdkValue::map([
@@ -281,17 +281,14 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         true => catalog.merge_into_branch(request),
         false => catalog.merge_branch(request),
     };
-    if let Some((newer, older)) = newer {
-        // `left` already holds `right`: nothing moves
-        let unchanged = existing && newer == ln;
-        let (head, root) = match unchanged {
-            true => (ln, root(store, ln)?),
-            false => {
-                let snapshot = write(&request(MergeHead::Node(newer))).map_err(history)?;
-                (branch_node(&snapshot.branch), snapshot.effective_root)
-            }
+    let reuse = |node, base, unchanged| -> Answer {
+        let (head, root) = if unchanged {
+            (ln, root(store, ln)?)
+        } else {
+            let snapshot = write(&request(MergeHead::Node(node))).map_err(history)?;
+            (branch_node(&snapshot.branch), snapshot.effective_root)
         };
-        return Ok(SdkValue::map([
+        Ok(SdkValue::map([
             ("kind", SdkValue::text("Merged")),
             ("fastForward", SdkValue::Bool(!unchanged)),
             ("unchanged", SdkValue::Bool(unchanged)),
@@ -305,24 +302,27 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             ),
             ("commit", SdkValue::text(node_text(head))),
             ("root", SdkValue::text(hex(root.as_bytes()))),
-            ("sources", sources),
-            ("mergeBase", SdkValue::text(node_text(older))),
+            ("sources", sources.clone()),
+            ("mergeBase", SdkValue::text(node_text(base))),
             ("conflicts", SdkValue::List(Vec::new())),
             ("lww", SdkValue::List(Vec::new())),
             ("conflictsTruncated", SdkValue::Bool(false)),
             ("lwwTruncated", SdkValue::Bool(false)),
             ("units", SdkValue::List(Vec::new())),
             ("unitsTruncated", SdkValue::Bool(false)),
-        ]));
+        ]))
+    };
+    if let Some((node, base)) = newer.filter(|(node, _)| *node == ln) {
+        return reuse(node, base, existing);
     }
-    let base_node = catalog
-        .merge_base(ln, rn)
-        .map_err(history)?
-        .ok_or_else(|| refuse("NoMergeBase", "the sides share no history", SdkValue::Null))?;
-    let labels = [
-        format!("{left}@{}", short(ln)),
-        format!("{right}@{}", short(rn)),
-    ];
+    let base_node = if let Some((_, base)) = newer {
+        base
+    } else {
+        catalog
+            .merge_base(ln, rn)
+            .map_err(history)?
+            .ok_or_else(|| refuse("NoMergeBase", "the sides share no history", SdkValue::Null))?
+    };
     let storage = store.producer().map_err(args::failed)?;
     let save = storage.begin_save().map_err(args::failed)?;
     let ports = store.ports(stack.scope);
@@ -350,102 +350,144 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         crate::history::whiteout::derive_root(store, stack.id, &*reader, &save, node, root)
             .map_err(crate::history::whiteout::refusal)
     };
-    let base_root = derive(base_node, FilesystemRootId(root(store, base_node)?))?;
-    let ours = derive(ln, FilesystemRootId(root(store, ln)?))?;
+    let left_root = FilesystemRootId(root(store, ln)?);
+    let ours = derive(ln, left_root)?;
     let theirs = derive(rn, FilesystemRootId(root(store, rn)?))?;
-    let mut sides = super::merge_units::Sides {
-        base: base_root,
-        ours,
-        theirs,
-        policy,
-        capacities: &capacities,
-    };
     let mut decided = Vec::new();
-    if !admitted.is_empty() {
-        let units = crate::telemetry::timed("branch.merge.units", |timing| {
-            super::merge_units::decide(store, &save, &hints, &admitted, &sides, &mut fresh, timing)
+    let (candidate, decisions) = if newer.is_some() {
+        (theirs, Vec::new())
+    } else {
+        let base_root = derive(base_node, FilesystemRootId(root(store, base_node)?))?;
+        let labels = [
+            format!("{left}@{}", short(ln)),
+            format!("{right}@{}", short(rn)),
+        ];
+        let mut sides = super::merge_units::Sides {
+            base: base_root,
+            ours,
+            theirs,
+            policy,
+            capacities: &capacities,
+        };
+        if !admitted.is_empty() {
+            let units = crate::telemetry::timed("branch.merge.units", |timing| {
+                super::merge_units::decide(
+                    store, &save, &hints, &admitted, &sides, &mut fresh, timing,
+                )
+            })?;
+            (sides.ours, sides.theirs, decided) = (units.ours, units.theirs, units.reports);
+        }
+        let input = MergeInput {
+            base: base_root,
+            ours: sides.ours,
+            theirs: sides.theirs,
+            labels: [&labels[0], &labels[1]],
+            rules_from: RulesFrom::Ours,
+            policy,
+            capacities: &capacities,
+            hints: Some(&hints),
+            decide_from: layerfs_content::merge::Side::Ours,
+            bound: None,
+        };
+        let merged = crate::telemetry::timed("branch.merge", |timing| {
+            store.merge_records(|records| {
+                merge_roots(
+                    &save,
+                    &mut save.sink(),
+                    &input,
+                    &mut fresh,
+                    Some(records),
+                    timing,
+                )
+            })
+        });
+        let (merged, scratch) = merged.map_err(args::failed)?;
+        let merged = merged.map_err(|error| match (hints.failure.take(), scratch) {
+            (Some(failure), _) => history(failure),
+            (None, Some(failure)) => args::failed(failure),
+            (None, None) => args::content(error),
         })?;
-        (sides.ours, sides.theirs, decided) = (units.ours, units.theirs, units.reports);
-    }
-    let input = MergeInput {
-        base: base_root,
-        ours: sides.ours,
-        theirs: sides.theirs,
-        labels: [&labels[0], &labels[1]],
-        rules_from: RulesFrom::Ours,
-        policy,
-        capacities: &capacities,
-        hints: Some(&hints),
-        decide_from: layerfs_content::merge::Side::Ours,
-        bound: None,
+        store.note_merge(&merged);
+        let lww = layerfs_protocol::sdk::lww(&merged.lww);
+        if !merged.clean() {
+            // Nothing is created: the unfinished Save is dropped.
+            drop(save);
+            return Err(refuse(
+                "Conflict",
+                format!(
+                    "{left} + {right} conflict in {} file(s); nothing changed",
+                    merged.conflicts.len()
+                ),
+                SdkValue::map([
+                    ("sources", sources),
+                    ("mergeBase", SdkValue::text(node_text(base_node))),
+                    (
+                        "conflicts",
+                        layerfs_protocol::sdk::conflicts(&merged.conflicts),
+                    ),
+                    (
+                        "paths",
+                        SdkValue::List(
+                            (merged.conflicts.iter().take(CONFLICT_PATHS))
+                                .map(|conflict| SdkValue::text(&conflict.path))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "total",
+                        SdkValue::Int(i64::try_from(merged.conflicts.len()).unwrap_or(i64::MAX)),
+                    ),
+                    ("lww", lww),
+                    (
+                        "conflictsTruncated",
+                        SdkValue::Bool(layerfs_protocol::sdk::conflicts_truncated(
+                            &merged.conflicts,
+                        )),
+                    ),
+                    (
+                        "lwwTruncated",
+                        SdkValue::Bool(layerfs_protocol::sdk::lww_truncated(&merged.lww)),
+                    ),
+                    ("units", layerfs_protocol::sdk::units(&decided)),
+                    (
+                        "unitsTruncated",
+                        SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
+                    ),
+                ]),
+            ));
+        }
+        (merged.root, merged.lww)
     };
-    let merged = crate::telemetry::timed("branch.merge", |timing| {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(args::failed)?;
+    let time_ms = i64::try_from(now.as_millis()).map_err(args::failed)?;
+    let time = (time_ms / 1000, now.subsec_nanos());
+    let (stamped, scratch) = crate::telemetry::timed("branch.merge.time", |timing| {
         store.merge_records(|records| {
-            merge_roots(
+            stamp_branch_merge(
                 &save,
                 &mut save.sink(),
-                &input,
-                &mut fresh,
-                Some(records),
+                ours,
+                candidate,
+                time,
+                records,
                 timing,
             )
         })
-    });
-    let (merged, scratch) = merged.map_err(args::failed)?;
-    let merged = merged.map_err(|error| match (hints.failure.take(), scratch) {
-        (Some(failure), _) => history(failure),
-        (None, Some(failure)) => args::failed(failure),
-        (None, None) => args::content(error),
+    })
+    .map_err(args::failed)?;
+    let stamped = stamped.map_err(|error| match scratch {
+        Some(failure) => args::failed(failure),
+        None => args::content(error),
     })?;
-    store.note_merge(&merged);
-    let lww = layerfs_protocol::sdk::lww(&merged.lww);
-    if !merged.clean() {
-        // Nothing is created: the unfinished Save is dropped.
+    if newer.is_some() && !stamped.content_changed {
         drop(save);
-        return Err(refuse(
-            "Conflict",
-            format!(
-                "{left} + {right} conflict in {} file(s); nothing changed",
-                merged.conflicts.len()
-            ),
-            SdkValue::map([
-                ("sources", sources),
-                ("mergeBase", SdkValue::text(node_text(base_node))),
-                (
-                    "conflicts",
-                    layerfs_protocol::sdk::conflicts(&merged.conflicts),
-                ),
-                (
-                    "paths",
-                    SdkValue::List(
-                        (merged.conflicts.iter().take(CONFLICT_PATHS))
-                            .map(|conflict| SdkValue::text(&conflict.path))
-                            .collect(),
-                    ),
-                ),
-                (
-                    "total",
-                    SdkValue::Int(i64::try_from(merged.conflicts.len()).unwrap_or(i64::MAX)),
-                ),
-                ("lww", lww),
-                (
-                    "conflictsTruncated",
-                    SdkValue::Bool(layerfs_protocol::sdk::conflicts_truncated(
-                        &merged.conflicts,
-                    )),
-                ),
-                (
-                    "lwwTruncated",
-                    SdkValue::Bool(layerfs_protocol::sdk::lww_truncated(&merged.lww)),
-                ),
-                ("units", layerfs_protocol::sdk::units(&decided)),
-                (
-                    "unitsTruncated",
-                    SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
-                ),
-            ]),
-        ));
+        return reuse(rn, ln, false);
     }
+    let merged_root = stamped.root;
+    let lww = layerfs_protocol::sdk::lww(&decisions);
+    let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
     let known = store.logical_size(ln).map_err(history)?;
     let saved = save.finish().map_err(args::failed)?;
     store.note_save(&saved);
@@ -456,8 +498,8 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     let mut refused = None;
     let logical = layerfs_content::filesystem::construction::statistics::logical_size_after_with(
         &reader,
-        ours,
-        merged.root,
+        left_root,
+        merged_root,
         known,
         &mut |roots| {
             reader.file_lengths(roots).map_err(|error| {
@@ -470,7 +512,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         Some(error) => args::failed(error),
         None => args::content(error),
     })?;
-    crate::store::record_new_bindings(&reader, catalog, Some(ours), merged.root).map_err(
+    crate::store::record_new_bindings(&reader, catalog, Some(left_root), merged_root).map_err(
         |error| match error {
             CommitError::History(error) => history(error),
             CommitError::Content { error, .. } => args::content(error),
@@ -483,6 +525,9 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             NodeId::Commit(_) => return Err(invalid("main is a Layer")),
         },
         (_, MergeSide::Main, NodeId::Layer(layer)) => layer,
+        (_, _, _) if newer.is_some() => right_branch
+            .as_ref()
+            .map_or(stack.head_layer, |branch| branch.base_layer),
         _ => left_branch
             .as_ref()
             .map_or(stack.head_layer, |b| b.base_layer),
@@ -494,12 +539,13 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             NodeId::Layer(_) => None,
         },
         second_parent: rn,
-        root: merged.root.0,
+        root: merged_root.0,
+        time_ms: Some(time_ms),
         meta: CommitMeta {
             message: Some(
                 message.map_or_else(|| format!("Merge {left} and {right}"), str::to_owned),
             ),
-            lww: merged.lww.clone(),
+            lww: decisions,
             units: units.to_vec(),
             statistics: layerfs_history::CommitStatistics {
                 logical,
@@ -526,16 +572,13 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             "commit",
             SdkValue::text(node_text(branch_node(&snapshot.branch))),
         ),
-        ("root", SdkValue::text(hex(merged.root.0.as_bytes()))),
+        ("root", SdkValue::text(hex(merged_root.0.as_bytes()))),
         ("sources", sources),
         ("mergeBase", SdkValue::text(node_text(base_node))),
         ("conflicts", SdkValue::List(Vec::new())),
         ("lww", lww),
         ("conflictsTruncated", SdkValue::Bool(false)),
-        (
-            "lwwTruncated",
-            SdkValue::Bool(layerfs_protocol::sdk::lww_truncated(&merged.lww)),
-        ),
+        ("lwwTruncated", SdkValue::Bool(lww_truncated)),
         ("units", layerfs_protocol::sdk::units(&decided)),
         (
             "unitsTruncated",

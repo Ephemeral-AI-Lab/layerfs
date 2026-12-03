@@ -198,13 +198,16 @@ Node    await layerfs.branch.merge(project, branch, from, { into, units, expecte
 | long | `commit, unchanged, fast_forward, overwritten, overwritten_count, outcome, branch, parent, second_parent, merge_base, root, units, units_count` |
 | call | writes one call-log line; MCP `admin` |
 
-Merges `from` into `branch`. When `branch` holds nothing `from` lacks, the
-merge is a fast-forward (`fast_forward`) and no Commit is made; when
-`branch` already holds `from`, nothing changes and the answer says
-`unchanged`; otherwise one merge Commit is made on `branch`, `parent` being
-`branch`'s head and `second_parent` `from`'s. `--into NEW` writes the result
-to a new Branch and changes neither side. `main` takes changes only by
-`publish`: merging into it without `--into` is `InvalidInput`.
+Merges `from` into `branch`. An advance to a descendant reuses its node
+(`fast_forward`) when the destination gains no new or changed file contents.
+That preserves the incoming node's metadata, including any explicit mtime
+changes. If `branch` already holds `from`, merging in place answers `unchanged`.
+A divergent merge or an advance that brings in file contents writes one
+merge Commit, with `branch`'s head as `parent` when it is a Commit and
+`from`'s head as `second_parent`. In a merge Commit, new and content-changed
+files take the merge time, and unchanged files keep the destination's time. `--into NEW`
+writes the result to a new Branch and changes neither side. `main` takes
+changes through `publish`. Merging into it without `--into` is `InvalidInput`.
 
 The `/.lww` rules of `branch` decide paths both sides changed:
 `overwritten` lists the paths a newer-write-wins rule took (the first 20,

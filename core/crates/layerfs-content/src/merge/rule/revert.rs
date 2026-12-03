@@ -218,9 +218,15 @@ pub fn revert_units(
         fresh,
         timing,
     };
-    let root = timing
-        .child("merge.units")
-        .run(|_| build::finish(&mut objects, &resolver, SIDE, changes, &writer))?;
+    let root = timing.child("merge.units").run(|_| {
+        build::finish(
+            &mut objects,
+            resolver.roots[SIDE],
+            resolver.trees[SIDE],
+            changes,
+            writer.timing,
+        )
+    })?;
     let reverted = crate::compare::tree::TreeTable::open(reader, root)?;
     let serials: Vec<u64> = moved.iter().map(|(_, serial, _)| *serial).collect();
     for ((unit, _, before), value) in moved.iter().zip(reverted.values(reader, &serials)?) {

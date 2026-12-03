@@ -337,7 +337,7 @@ fn a_merge_moves_an_existing_branch_or_leaves_it_unchanged() {
     let fixture = seeded("history-merge-into");
     fixture.fork("left");
     fixture.fork("right");
-    fixture.apply("right", vec![write("/r.txt", "r\n")]);
+    fixture.chmod("right", "/a.txt", 0o600);
     let right = head(&fixture, "right");
     let into_left = || vec![("branch", t("left")), ("with", t("right"))];
     // left has nothing of its own: a fast-forward to right's head

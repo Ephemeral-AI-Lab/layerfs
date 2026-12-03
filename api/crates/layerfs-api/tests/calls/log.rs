@@ -474,7 +474,7 @@ fn saved_versions_are_logged_for_saving_calls_only() {
         ],
     );
     let line = last(&home);
-    assert_eq!(line.get_text("kind"), Some("fast_forward"));
+    assert_eq!(line.get_text("kind"), Some("merged"));
     assert_eq!(
         Some(hex66(&line, "commit").as_str()),
         answer.get_text("commit")

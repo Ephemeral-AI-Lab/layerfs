@@ -161,6 +161,7 @@ fn merge_request(
             second_parent: NodeId::Layer(genesis),
             root: root(tag),
             meta: CommitMeta::new(CommitVia::Merge),
+            time_ms: None,
         })),
     }
 }

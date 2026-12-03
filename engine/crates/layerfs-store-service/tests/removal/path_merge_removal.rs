@@ -100,7 +100,7 @@ fn a_fast_forward_merge_creates_no_tree_and_the_path_stays_hidden() {
         "branch.fork",
         vec![("name", text("fast")), ("from", text("left"))],
     );
-    fixture.apply("fast", vec![write("/r", "r\n")]);
+    fixture.chmod("fast", "/b", 0o600);
     remove(&fixture, "/a");
     let (commits, layers) = (rows(&fixture, "commit"), rows(&fixture, "layer"));
 
@@ -118,7 +118,7 @@ fn a_fast_forward_merge_creates_no_tree_and_the_path_stays_hidden() {
     // without any whiteout, and the other files stay visible.
     hidden(&fixture, "merged", "/a");
     assert_eq!(visible(&fixture, "merged", "/l"), "l\n");
-    assert_eq!(visible(&fixture, "merged", "/r"), "r\n");
+    assert_eq!(visible(&fixture, "merged", "/b"), "b\n");
     fixture.cleanup();
 }
 

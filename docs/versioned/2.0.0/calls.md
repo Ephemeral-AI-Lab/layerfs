@@ -526,10 +526,12 @@ publication answers as a Commit. Every id in an answer is the full id.
   or with `--at` from one Commit of `from`'s history (`NotFound` when it is
   not in it). Short: `{ commit }`, the Commit the new Branch stands on;
   long: `commit, outcome ("forked"), branch, base, root`.
-- **`merge`** merges `from` into `branch`: a fast-forward when `branch`
-  holds nothing `from` lacks, else one merge Commit on `branch`, its first
-  parent `branch`'s head. When `branch` already holds `from` nothing changes
-  and the answer says `unchanged`. `--into NEW` writes the result to a new
+- **`merge`** merges `from` into `branch`. It fast-forwards to a descendant
+  when the destination gains no new or changed file contents, keeping the
+  incoming node's metadata. A divergent merge or a content-changing advance
+  writes one merge Commit. New and
+  content-changed files take the merge time. When `branch` already holds
+  `from`, a merge in place answers `unchanged`. `--into NEW` writes the result to a new
   Branch and leaves `branch` as it is (1.1.0's form). `--expected C`
   refuses `Conflict` unless `branch`'s head is `C`, its `commit` being the
   head it is at. `main` takes changes only by `publish`; merging

@@ -170,6 +170,7 @@ pub(crate) fn commit_branch(
             displaced: branch.head_commit.filter(|_| moved),
             ..request.meta.clone()
         },
+        None,
     )?;
     // The advance replaces only the head this transaction read: if another
     // writer moved the Branch meanwhile (a PostgreSQL lane connection lost
@@ -227,8 +228,18 @@ pub(crate) fn new_commit(
     base_layer: LayerId,
     second_parent: Option<NodeId>,
     meta: &CommitMeta,
+    time_ms: Option<i64>,
 ) -> HistoryResult<CommitRecord> {
-    let record = derive_record(stack, branch, root, parent, base_layer, second_parent, meta)?;
+    let record = derive_record_at(
+        stack,
+        branch,
+        root,
+        parent,
+        base_layer,
+        second_parent,
+        meta,
+        time_ms,
+    )?;
     // Every new Commit takes the next Store serial in this transaction.
     let serial = super::super::counters::position::next_serial(tx)?;
     // The insert names a new identity; an existing one is then verified.
@@ -246,31 +257,7 @@ pub(crate) fn new_commit(
     commit(tx, record.id)?.ok_or(HistoryError::Integrity("Commit identity"))
 }
 
-/// The record of one Commit made on `branch` now: its checked meta with the
-/// default message, the Branch and the time filled, and its identity.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn derive_record(
-    stack: LayerStackId,
-    branch: BranchId,
-    root: ObjectId,
-    parent: Option<CommitId>,
-    base_layer: LayerId,
-    second_parent: Option<NodeId>,
-    meta: &CommitMeta,
-) -> HistoryResult<CommitRecord> {
-    derive_record_at(
-        stack,
-        branch,
-        root,
-        parent,
-        base_layer,
-        second_parent,
-        meta,
-        None,
-    )
-}
-
-/// [`derive_record`] made at `time_ms` instead of now, when given.
+/// Checks the metadata and fills the Branch, default message and recorded clock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn derive_record_at(
     stack: LayerStackId,

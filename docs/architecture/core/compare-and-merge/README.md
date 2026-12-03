@@ -30,7 +30,7 @@ tree with decided conflicts.
  |  named    paths from hints |   |  lww      newer side wins         |
  |  changes  ChangeWalk, Plan |   |  units    whole-unit pick, revert |
  |  bytes    same file bytes  |   |  build    plan -> backed update   |
- |  text     line diff        |   |                                   |
+ |  text     line diff        |   |  branch  stamp changed files       |
  |  memo     bounded page memo|   |                                   |
  |  across   one path, many   |   |                                   |
  |           versions (H5)    |   |                                   |
@@ -50,7 +50,7 @@ Both modules work on checked immutable roots and open no database
 | `branch.diff_commits`, `branch.diff_branches` | `Plan::make`, `ChangeWalk`, `Memo`, `same_file_bytes` | one page of path pairs, resumable by cursor | [`compare/diff.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/diff.rs) |
 | `fs.diff_files` | `line_diff`, `same_file_bytes` | `Equal`, `Text` lines or a binary verdict | same |
 | `fs.blame` | `match_lines` | line origins | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
-| `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots` | merged root, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
+| `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots`, `stamp_branch_merge` | merged root with destination-relative file times, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 | Commit onto a moved head | `merge_roots`, `paths_with_markers`, `root_changes` | merged root; a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 A conflict is decided, not left open: text files get marker blocks, binary or

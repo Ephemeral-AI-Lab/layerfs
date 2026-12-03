@@ -119,6 +119,17 @@ conflict. Metadata is compared decoded, so root and inline forms of equal
 metadata are no change. A stored form that already holds the merged fields
 is reused; otherwise a new form is written in the decided entry's form.
 
+## Branch merge timestamps
+
+When an explicit Branch merge writes a merge Commit, it compares the
+destination's visible tree with the clean result after conflict and LWW decisions. It stamps new inodes and
+changed contents, including a file that replaces different contents at an
+existing name. A retained inode with identical bytes keeps its destination
+mtime, and its resolved mode and other attributes carry through. Hard links
+share one timestamp. The timestamp pass skips equal inode and directory pages,
+keeps its work in bounded merge records, and rewrites metadata with the
+existing inode formats. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
+
 ## Conflict markers
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines

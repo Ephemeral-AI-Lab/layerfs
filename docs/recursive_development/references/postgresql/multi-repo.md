@@ -77,10 +77,9 @@ a small or tightly coupled change.
   Source conflicts surface for reading; generated paths decide themselves
   through `/.lww`. For Rust build output, either merge it the same way (each
   piece built in its own folder, [rust.md](rust.md#two-agents-on-one-branch))
-  or rebuild on `<task>` from a fork of `base`. After each merge, run
-  `cargo clean -p` on the crates it touched before trusting a warm build
-  ([rust.md](rust.md#keep-it-small-and-warm)). Unmount a piece's Workspaces
-  as soon as it is merged.
+  or rebuild on `<task>` from a fork of `base`. Sync an existing Workspace
+  before building ([rust.md](rust.md#keep-it-small-and-warm)). Unmount a
+  piece's Workspaces as soon as it is merged.
 - **Shared limits.** Heavy Linux builds share one Docker VM's memory: run one
   at a time per small VM. On a macOS host only one task can use the fixed
   `mac-base` folders at a time; others use their own folders and pay a small
@@ -95,7 +94,8 @@ from the start:
 - **The brief every piece gets** states: its Branch names and Workspace
   names; source only through `file` calls; the build commands with their
   environment; when to commit build output and when to `--discard`; the
-  merge trap (`cargo clean -p`); the build slot only for compiles, waited for
+  build timestamp guidance in [rust.md](rust.md#keep-it-small-and-warm);
+  the build slot only for compiles, waited for
   in the background; its own scratch folder outside every mount (pieces that
   shared one put helpers beside each other's files); and where to log
   friction.

@@ -86,11 +86,11 @@ it.
    (`CARGO_INCREMENTAL=0`, as quarry-v2 did); keep mount paths out of
    compiler flags. Dropping debug info (`debug = 0`) shrinks every build
    further when no debugger is needed.
-8. **After a merge or sync, distrust a warm build.** Files a merge brings in
-   keep the time of the Commit that first wrote them, which can be older
-   than the build, so Cargo reuses stale output silently (S1: `cannot find
-   function` for code the Branch had). Run `cargo clean -p` on the crates
-   the merge touched before trusting a build.
+8. **Sync the Workspace after a Branch merge and reuse its warm target.**
+   A merge Commit gives new and content-changed files the merge time.
+   Unchanged files keep their time. With an older LayerFS runtime, or when
+   reusing a target after publishing, syncing from GitHub, or exporting a
+   snapshot, see [Rust build timestamps](references/postgresql/rust.md#keep-it-small-and-warm).
 9. **Memory is the shared limit, not disk.** Sandboxes isolate files,
    processes and network, but every Sandbox on a machine shares its memory.
    Run one heavy build at a time per small VM, and only for compiles; run a

@@ -89,6 +89,38 @@ fn view(fixture: &Fixture, root: &str) -> Vec<String> {
     .view(root, false)
 }
 
+/// Equivalent unit decisions retain all decoded facts except the expected
+/// merge-time stamp, which must equal each independent Commit's clock.
+fn comparable_merge(fixture: &Fixture, reply: &SdkValue, stamped: &str) -> Vec<String> {
+    let commit = fixture.call(
+        "commit.get",
+        vec![("commit", text(reply.get_text("commit").unwrap()))],
+    );
+    let clock = commit.get_int("createdMs").unwrap();
+    let prefix = format!("{stamped} ");
+    let viewer = view::Viewer::open(
+        &fixture.host.config.path,
+        installed::BINDING,
+        installed::CURSOR,
+    );
+    let mut tree = viewer.view(reply.get_text("root").unwrap(), true);
+    let row = tree
+        .iter_mut()
+        .find(|row| row.starts_with(&prefix))
+        .unwrap();
+    let start = row.find(" mtime=").unwrap() + " mtime=".len();
+    let end = row[start..]
+        .find(' ')
+        .map_or(row.len(), |index| start + index);
+    let (seconds, nanos) = row[start..end].split_once('.').unwrap();
+    assert_eq!(
+        seconds.parse::<i64>().unwrap() * 1000 + nanos.parse::<i64>().unwrap() / 1_000_000,
+        clock
+    );
+    row.replace_range(start..end, "merge-time");
+    tree
+}
+
 fn root_of(fixture: &Fixture, branch: &str) -> String {
     let commits = fixture.call("commit.list", vec![("branch", text(branch))]);
     support::items(&commits)[0]
@@ -151,7 +183,8 @@ fn a_unit_one_side_changed_merges_as_today() {
     );
     let plain = merge(&fixture, "plain", None).unwrap();
     let united = merge(&fixture, "united", Some(bare(&["nm"]))).unwrap();
-    assert_eq!(plain.get_text("root"), united.get_text("root"));
+    let expected = comparable_merge(&fixture, &plain, "/src/t");
+    assert_eq!(expected, comparable_merge(&fixture, &united, "/src/t"));
     assert!(units_of(&united).is_empty());
     assert_eq!(
         read(&fixture, "united", "/nm/a").as_deref(),
@@ -163,7 +196,7 @@ fn a_unit_one_side_changed_merges_as_today() {
     );
     // Neither side changed `src`; theirs alone changed `nm/lib`'s unit.
     let other = merge(&fixture, "other", Some(bare(&["src/s", "lib"]))).unwrap();
-    assert_eq!(plain.get_text("root"), other.get_text("root"));
+    assert_eq!(expected, comparable_merge(&fixture, &other, "/src/t"));
     fixture.cleanup();
 }
 
@@ -550,7 +583,7 @@ fn malformed_units_are_refused_before_any_work() {
 }
 
 #[test]
-fn units_that_decide_nothing_leave_the_root_byte_identical() {
+fn units_that_decide_nothing_keep_the_merged_tree_and_stamp() {
     let fixture = seeded("f057-golden");
     sides(
         &fixture,
@@ -570,7 +603,11 @@ fn units_that_decide_nothing_leave_the_root_byte_identical() {
         ("one-sided", bare(&["nm"])),
     ] {
         let reply = merge(&fixture, name, Some(units)).unwrap();
-        assert_eq!(reply.get_text("root"), plain.get_text("root"), "{name}");
+        assert_eq!(
+            comparable_merge(&fixture, &reply, "/src/s"),
+            comparable_merge(&fixture, &plain, "/src/s"),
+            "{name}"
+        );
     }
     let merged = view(&fixture, plain.get_text("root").unwrap());
     assert!(!outside(&merged, "/nm").is_empty());

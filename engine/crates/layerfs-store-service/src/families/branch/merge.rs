@@ -6,8 +6,8 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 /// `merge(branch, with, { name?, expected?, message?, units? })`: `with`
 /// merged into `branch`, the result a new Branch `name` when given, else
-/// `branch` moved to it; a fast-forward or one merge Commit; a conflict
-/// changes nothing.
+/// `branch` moved to it. A descendant advance that brings in file contents
+/// gets a merge Commit. A conflict changes nothing.
 pub fn merge(service: &StoreService, args: &SdkValue) -> Answer {
     let stack = project(service, args)?;
     let units = units(args)?;

@@ -383,8 +383,10 @@ pub struct MergeCommit {
     pub second_parent: NodeId,
     /// Saved merged root.
     pub root: ObjectId,
-    /// How the Commit was made; the catalog fills its Branch and time.
+    /// How the Commit was made; the catalog fills its Branch.
     pub meta: CommitMeta,
+    /// Clock shared with the saved inode timestamps, when set by the merger.
+    pub time_ms: Option<i64>,
 }
 
 /// Creates one Branch from two sides that must still be at the nodes the

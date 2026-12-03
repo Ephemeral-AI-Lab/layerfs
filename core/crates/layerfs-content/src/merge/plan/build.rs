@@ -87,30 +87,27 @@ impl<'s, 'r> Plan<'s, 'r> {
     }
 }
 
-/// The merged root: the plan applied to the `into` side, or that side itself
-/// when the plan is empty.
+/// Applies a merge plan to a known root, reusing that root for an empty plan.
 pub(crate) fn finish(
     objects: &mut FilesystemObjects<'_>,
-    resolver: &Resolver<'_>,
-    into: usize,
+    base: FilesystemRootId,
+    tree: crate::compare::TreeTable,
     mut plan: Plan<'_, '_>,
-    writer: &Writer<'_>,
+    timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
     if plan.counts.headers == 0 && plan.counts.values == 0 {
-        return Ok(resolver.roots[into]);
+        return Ok(base);
     }
     plan.rank()?;
-    let tree = resolver.trees[into];
     let input = PlanRows::new(
         plan.spill,
-        resolver.roots[into],
+        base,
         tree.root.scope(),
         tree.root_serial(),
         plan.counts,
     );
     let mut records = plan.spill.backing();
-    Ok(writer
-        .timing
+    Ok(timing
         .child("merge.update")
         .run(|_| update_filesystem_streamed_backed(objects, &input, &mut records, None))?
         .root)

@@ -160,6 +160,42 @@ fn read(fixture: &Fixture, branch: &str, path: &str) -> String {
         .to_owned()
 }
 
+fn time_range(row: &str) -> std::ops::Range<usize> {
+    let start = row.find(" mtime=").unwrap() + " mtime=".len();
+    let end = row[start..]
+        .find(' ')
+        .map_or(row.len(), |index| start + index);
+    start..end
+}
+
+/// Check the expected destination-relative stamps and leave all other decoded
+/// values, including the unchanged file times, in the full-tree comparison.
+fn check_merge_times(
+    fixture: &Fixture,
+    merged: &SdkValue,
+    actual: &BTreeMap<String, String>,
+    expected: &mut BTreeMap<String, String>,
+    paths: &[&str],
+) {
+    let record = fixture.call(
+        "commit.get",
+        vec![("commit", text(merged.get_text("commit").unwrap()))],
+    );
+    let clock = record.get_int("createdMs").unwrap();
+    let stamp = &actual[paths[0]][time_range(&actual[paths[0]])];
+    let (seconds, nanos) = stamp.split_once('.').unwrap();
+    assert_eq!(
+        seconds.parse::<i64>().unwrap() * 1000 + nanos.parse::<i64>().unwrap() / 1_000_000,
+        clock
+    );
+    for &path in paths {
+        assert_eq!(&actual[path][time_range(&actual[path])], stamp, "{path}");
+        if let Some(row) = expected.get_mut(path) {
+            row.replace_range(time_range(row), stamp);
+        }
+    }
+}
+
 /// `l`'s path under `r`'s move of `/d1` to `/moved`.
 fn moved(path: &str) -> String {
     match path.strip_prefix("/d1/") {
@@ -259,7 +295,13 @@ fn inline_changes_merge_against_a_root_form_tree() {
             )
             .unwrap_or_else(|refusal| panic!("{name} conflicted: {refusal:?}"));
         let mut merged_view = view(&fixture, merged.get_text("root").unwrap());
-        // The text merge takes one side's metadata: checked by content.
+        let mut expected = expected.clone();
+        let changed = if branch == "l" {
+            ["/f/both.txt", "/f/other.txt"].as_slice()
+        } else {
+            ["/f/both.txt", "/f/edit.txt", "/moved/a.txt"].as_slice()
+        };
+        check_merge_times(&fixture, &merged, &merged_view, &mut expected, changed);
         let both = merged_view.remove("/f/both.txt").expect("both merged");
         assert_eq!(merged_view, expected, "{name}");
         assert!(both.contains(" mode=644"), "{name}: {both}");
@@ -347,7 +389,16 @@ fn changes_merge_over_delta_form_inode_branches() {
             )
             .unwrap_or_else(|refusal| panic!("{name} conflicted: {refusal:?}"));
         let root = merged.get_text("root").unwrap().to_owned();
-        assert_eq!(view(&fixture, &root), expected, "{name}");
+        let actual = view(&fixture, &root);
+        let mut expected = expected.clone();
+        let stamped = if branch == "dl" {
+            vec![wide(WIDE - 1), wide(WIDE / 2)]
+        } else {
+            vec![wide(2)]
+        };
+        let paths: Vec<_> = stamped.iter().map(String::as_str).collect();
+        check_merge_times(&fixture, &merged, &actual, &mut expected, &paths);
+        assert_eq!(actual, expected, "{name}");
         assert_eq!(read(&fixture, name, &wide(2)), "2, dl\n");
         assert_eq!(read(&fixture, name, &wide(WIDE - 1)), "last, dr\n");
     }

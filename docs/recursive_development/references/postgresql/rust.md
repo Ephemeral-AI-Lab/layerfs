@@ -132,12 +132,16 @@ source on the host mount in both):
 - Build the test targets agents use into `base` (`cargo test --no-run` for
   the crates being worked on, plus `cargo clippy`), so a task's first build
   adds only what its change touches instead of hundreds of MB.
-- After a `branch merge`, a sync or an export onto a warm target, run
-  `cargo clean -p` on the crates whose files changed (or touch those files).
-  Merged and exported files keep the time of the Commit that first wrote
-  them, which can be older than the build, and Cargo then reuses a stale
-  build silently. In S1 this gave `cannot find function` for code the
-  Branch had, and two test failures against old code (#887).
+- After a `branch merge`, commit an already mounted Workspace to see the
+  new head, then build with the same warm target. New and content-changed
+  files get the merge Commit's time. Unchanged files in that Commit keep their
+  time so Cargo can reuse their outputs. A metadata-only fast-forward keeps
+  the incoming snapshot's metadata.
+- Older runtimes preserve source timestamps across merges. Published and
+  exported snapshots also preserve their stored timestamps. If an older
+  timestamp reaches a warm target after a merge on an older runtime, a
+  publish, a GitHub sync, or an export, run `cargo clean -p` for the
+  affected crates before building.
 - Throwaway verification output can go to Sandbox-local disk outside the
   mount (`CARGO_TARGET_DIR=/layerfs/home/<agent>-verify`): never committed,
   kept while the Sandbox lives, but not warm from `base`.

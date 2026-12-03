@@ -16,6 +16,7 @@ mod install;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod merge_mtime;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/rigs/namespace_model.rs"]

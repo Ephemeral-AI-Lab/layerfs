@@ -152,6 +152,7 @@ pub(crate) fn merge_branch(
             merge.base,
             Some(merge.second_parent),
             &merge.meta,
+            merge.time_ms,
         )?;
         head_commit = Some(record.id);
     }

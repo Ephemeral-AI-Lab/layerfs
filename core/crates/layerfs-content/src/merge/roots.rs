@@ -118,7 +118,13 @@ pub fn merge_roots(
         decided,
         ..
     } = ctx;
-    outcome.root = build::finish(objects, &resolver, into, plan, &writer)?;
+    outcome.root = build::finish(
+        objects,
+        resolver.roots[into],
+        resolver.trees[into],
+        plan,
+        writer.timing,
+    )?;
     decider.conflicts.sort_by(|x, y| x.path.cmp(&y.path));
     decider.lww.sort_by(|x, y| x.path.cmp(&y.path));
     outcome.conflicts = decider.conflicts;

@@ -44,9 +44,9 @@ layerfs branch remove <store>/<repo> sync-<stamp>
 - **Cost:** six commits took 3 s to fetch and merge, 0.17 s to commit and
   0.06 s to publish; a sync with nothing new took about 1.5 s in all.
 - **After a sync that changed code**, refresh the build bases when a build
-  needs them ([rust.md](rust.md#growth-and-reset)). Run `cargo clean -p` on
-  the crates whose files changed before trusting a warm build: synced files
-  keep old Commit times ([rust.md](rust.md#keep-it-small-and-warm)).
+  needs them ([rust.md](rust.md#growth-and-reset)). A publication carries
+  the source Commit's timestamps. If they predate an existing build,
+  clean the affected crates ([rust.md](rust.md#keep-it-small-and-warm)).
 
 In the #887 lab, `lab/bin/sync-main` runs these steps. With `--docker`, git
 runs in a Docker Sandbox instead of on a host mount.
@@ -70,7 +70,7 @@ the result, giving it one git commit, and publishing it:
 ```text
 layerfs project get <store>/<repo>                                   # main's head: <main>
 layerfs branch merge <store>/<repo> main <task> --into <task>-pub -m '<task> on main <main>'
-# cargo clean -p <crates main changed>, then build and test <task>-pub
+# sync an already mounted Workspace, then build and test <task>-pub
 layerfs workspace mount <store>/<repo> <task>-pub --host --path <empty folder> --name <task>-pub
 git -C <folder> add -A && git -C <folder> commit -F <message with the LOC block>
 layerfs workspace commit host:<task>-pub -m '<task>: git commit'
@@ -86,8 +86,9 @@ layerfs branch remove <store>/<repo> <task>-pub
   if both sides changed them). The git commit then sits on `main`'s git
   head, so `main`'s git history stays linear: one commit per published task.
 - **Build and test the merge result before the git commit.** It is a tree
-  nobody has built yet. Run `cargo clean -p` on the crates `main` changed,
-  because merged files keep old Commit times.
+  nobody has built yet. A current runtime stamps changed files with the merge
+  time. When delivering with an older runtime, clean the affected crates before
+  reusing the target ([rust.md](rust.md#keep-it-small-and-warm)).
 - **If the publish answers `Conflict`**, another task published after you
   read `main`'s head: remove `<task>-pub` and start again from the merge.
 - **`--into` leaves `<task>` as it is**, so other agents can keep working on

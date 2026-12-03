@@ -2,6 +2,7 @@
 //!
 //! Entry module: declarations and re-exports only.
 
+mod branch_time;
 pub mod decide;
 pub(crate) mod outcome;
 pub(crate) mod plan;
@@ -9,6 +10,7 @@ pub(crate) mod roots;
 pub mod rule;
 pub(crate) mod serial;
 
+pub use branch_time::{stamp_branch_merge, BranchMergeTime};
 pub use decide::markers::paths_with_markers;
 pub use decide::text::{has_markers, merge3, Hunk, TextMerge};
 pub use outcome::{Conflict, ConflictKind, LwwDecision, MergeInput, MergeOutcome, RulesFrom, Side};
