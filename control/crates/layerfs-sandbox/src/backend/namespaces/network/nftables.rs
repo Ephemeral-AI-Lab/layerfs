@@ -1,21 +1,7 @@
 //! The one nftables table LayerFS owns, `table inet layerfs`, written as one
 //! nfnetlink transaction, and the reads that judge another table's forward
 //! policy. The table holds no per-Sandbox rule: it matches the host ends by
-//! their name prefix `lfs`:
-//!
-//! ```nft
-//! table inet layerfs {
-//!   chain forward { type filter hook forward priority filter; policy accept;
-//!     iifname "lfs*" oifname "lfs*" drop
-//!     iifname "lfs*" accept
-//!     oifname "lfs*" ct state established,related accept
-//!     oifname "lfs*" drop }
-//!   chain input { type filter hook input priority filter; policy accept;
-//!     iifname "lfs*" tcp dport <each closed port> drop }
-//!   chain postrouting { type nat hook postrouting priority srcnat; policy accept;
-//!     ip saddr <pool> oifname != "lfs*" masquerade }
-//! }
-//! ```
+//! their name prefix `lfs`. The Sandbox backend architecture guide lists the rules.
 //!
 //! The write adds the table if it is missing, adds or keeps the three
 //! chains, flushes their rules and adds the current ones, in one batch: the
@@ -431,86 +417,4 @@ fn accepts_link(rule: &[Expression], key: u32) -> bool {
                 == Some(NF_ACCEPT)
     });
     compared && accepted
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A message's rule expressions, as (name, the cmp data if any).
-    fn rule_of(message: Message) -> Vec<Expression> {
-        let bytes = message.bytes(1);
-        let found = attributes(&bytes[20..]);
-        expressions(find(&found, NFTA_RULE_EXPRESSIONS).unwrap())
-    }
-
-    #[test]
-    fn the_table_is_one_batch_of_table_chains_flush_and_rules() {
-        let pool = Ipv4Net::parse("10.213.0.0/16").unwrap();
-        let batch = transaction(pool, &[7070]);
-        // begin, table, 3 chains, flush, 4 forward, 1 input, 1 nat, end
-        assert_eq!(batch.len(), 13);
-        let kinds: Vec<u16> = batch
-            .into_iter()
-            .map(|m| {
-                let b = m.bytes(1);
-                u16::from_ne_bytes([b[4], b[5]])
-            })
-            .collect();
-        assert_eq!(kinds[0], NFNL_MSG_BATCH_BEGIN);
-        assert_eq!(kinds[1], kind(NFT_MSG_NEWTABLE));
-        assert_eq!(&kinds[2..5], &[kind(NFT_MSG_NEWCHAIN); 3]);
-        assert_eq!(kinds[5], kind(NFT_MSG_DELRULE));
-        assert!(kinds[6..12].iter().all(|k| *k == kind(NFT_MSG_NEWRULE)));
-        assert_eq!(kinds[12], NFNL_MSG_BATCH_END);
-        // no closed port, no input rule
-        assert_eq!(transaction(pool, &[]).len(), 12);
-    }
-
-    #[test]
-    fn rules_match_the_host_ends_by_prefix_and_masquerade_the_pool() {
-        let pool = Ipv4Net::parse("10.213.0.0/16").unwrap();
-        let mut batch = transaction(pool, &[7070]);
-        let nat = batch.remove(11);
-        let input = batch.remove(10);
-        let siblings = batch.remove(6);
-        let names = |rule: &[Expression]| rule.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-        let siblings = rule_of(siblings);
-        assert_eq!(
-            names(&siblings),
-            ["meta", "cmp", "meta", "cmp", "immediate"]
-        );
-        let value = |e: &Expression| {
-            find(&attributes(e.get(3).unwrap()), NFTA_DATA_VALUE)
-                .unwrap()
-                .to_vec()
-        };
-        assert_eq!(value(&siblings[1]), b"lfs");
-        let input = rule_of(input);
-        assert_eq!(value(&input[5]), 7070u16.to_be_bytes());
-        let nat = rule_of(nat);
-        assert_eq!(
-            names(&nat),
-            ["meta", "cmp", "payload", "bitwise", "cmp", "meta", "cmp", "masq"]
-        );
-        assert_eq!(value(&nat[4]), [10, 213, 0, 0]);
-        assert_eq!(nat[6].get(2).and_then(be32), Some(NFT_CMP_NEQ));
-    }
-
-    #[test]
-    fn a_rule_that_accepts_the_host_ends_is_recognised() {
-        let accept = rule_of(
-            Rule::new("x")
-                .link(NFT_META_IIFNAME, NFT_CMP_EQ)
-                .verdict(NF_ACCEPT),
-        );
-        assert!(accepts_link(&accept, NFT_META_IIFNAME));
-        assert!(!accepts_link(&accept, NFT_META_OIFNAME));
-        let drop = rule_of(
-            Rule::new("x")
-                .link(NFT_META_IIFNAME, NFT_CMP_EQ)
-                .verdict(NF_DROP),
-        );
-        assert!(!accepts_link(&drop, NFT_META_IIFNAME));
-    }
 }

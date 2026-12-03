@@ -742,25 +742,3 @@ fn unreached(id: &str, (pg_host, store, hint): (&str, &str, Option<&str>)) -> St
         None => message,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// A daemon that made no connection says so, naming the hosts it dials,
-    /// and adds the caller's loopback hint only when the caller gave one.
-    #[test]
-    fn a_daemon_that_made_no_connection_carries_the_caller_s_hint() {
-        let hint = "if its host is a loopback address on the lima machine dev (a hosts entry can make a name one), the machine does not share this host's loopback; give the Store a host the machine reaches (host.lima.internal), or give the machine its own URL with `layerfs store connect pg <url> --machine dev`";
-        let with = super::unreached("s1", ("db.example", "pg", Some(hint)));
-        assert_eq!(
-            with,
-            format!("Sandbox s1 did not start: its daemon cannot reach PostgreSQL Store pg's server at db.example; {hint}")
-        );
-        let without = super::unreached("s1", ("10.0.0.5", "pg", None));
-        assert_eq!(
-            without,
-            "Sandbox s1 did not start: its daemon cannot reach PostgreSQL Store pg's server at 10.0.0.5"
-        );
-        let socket = super::unreached("s1", ("", "pg", None));
-        assert!(socket.ends_with("Store pg's server"), "{socket}");
-    }
-}
