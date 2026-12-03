@@ -8,6 +8,7 @@ use crate::live;
 use crate::support;
 
 use layerfs_history::{CommitId, CommitOutcome, HistoryError, NodeId};
+use layerfs_protocol::sdk::{node_text, SdkValue};
 use layerfs_store_service::store::{BoundWorkspace, CommitError, CommitOptions, CommitPhase};
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use std::{cell::Cell, sync::Once};
@@ -221,6 +222,111 @@ fn force_with_expected_displaces_that_head() {
     };
     assert_eq!(displaced, Some(theirs));
     workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+#[test]
+fn project_stats_commit_pin_requires_current_first_parent_history() {
+    tmp();
+    let fixture = support::Fixture::new("stats-after-force", base);
+    fixture.fork("lane");
+    let ancestor = land(&fixture, 73, b"first ancestor\n");
+    let workspace = live::bind(&fixture, 74, "lane");
+    live::change(&workspace, &[Change::Write("/a.txt", b"forced\n")]);
+    let displaced = land(&fixture, 75, b"displaced\n");
+    let committed = workspace
+        .commit_captured(&options(true, Some(displaced)))
+        .unwrap();
+    let Some(CommitOutcome::Committed {
+        displaced: Some(overwritten),
+        record,
+    }) = committed.history
+    else {
+        panic!("expected a forced publication: {:?}", committed.history);
+    };
+    assert_eq!(overwritten, displaced);
+    assert_eq!(record.parent, Some(ancestor));
+    workspace.close().unwrap();
+
+    let args = |branch: &str, pin: &str| {
+        vec![
+            ("branch", SdkValue::text(branch)),
+            ("commit", SdkValue::text(pin)),
+        ]
+    };
+    let reported_pin =
+        |stats: &SdkValue| stats.get("at").unwrap().get_text("id").unwrap().to_owned();
+    let ancestor = node_text(NodeId::Commit(ancestor));
+    let displaced = node_text(NodeId::Commit(displaced));
+    let forced = node_text(NodeId::Commit(record.id));
+    for (selector, fields, want) in [
+        (
+            "unpinned",
+            vec![("branch", SdkValue::text("lane"))],
+            &forced,
+        ),
+        ("head", args("lane", &forced), &forced),
+        ("historical", args("lane", &ancestor), &ancestor),
+    ] {
+        let before = fixture.work();
+        let counted = fixture.call("project.stats", fields);
+        let work = fixture.since(before);
+        assert_eq!(&reported_pin(&counted), want);
+        println!("stats statement diagnostic selector={selector} sqlite_normal={work:?}");
+    }
+    for pin in [displaced.as_str(), &displaced[..16]] {
+        let refusal = fixture
+            .try_call("project.stats", args("lane", pin))
+            .unwrap_err();
+        assert_eq!(refusal.code, "NoSuchCommit");
+    }
+    fixture.call("commit.get", vec![("commit", SdkValue::text(&displaced))]);
+
+    fixture.call(
+        "branch.fork",
+        vec![
+            ("name", SdkValue::text("inheritor")),
+            ("from", SdkValue::text("lane")),
+        ],
+    );
+    assert_eq!(
+        reported_pin(&fixture.call("project.stats", args("lane", &ancestor[..16]))),
+        ancestor
+    );
+    assert_eq!(
+        reported_pin(&fixture.call("project.stats", args("inheritor", &ancestor))),
+        ancestor
+    );
+    let layer = node_text(NodeId::Layer(record.base_layer));
+    for branch in ["lane", "main"] {
+        assert_eq!(
+            reported_pin(&fixture.call("project.stats", args(branch, &layer))),
+            layer
+        );
+    }
+
+    fixture.fork("other");
+    let other = fixture.apply(
+        "other",
+        vec![support::write("/other.txt", "from the second parent\n")],
+    );
+    let other = other.get_text("head").unwrap();
+    let merge = fixture.call(
+        "branch.merge",
+        vec![
+            ("branch", SdkValue::text("lane")),
+            ("with", SdkValue::text("other")),
+        ],
+    );
+    let merge = fixture.call(
+        "commit.get",
+        vec![("commit", SdkValue::text(merge.get_text("commit").unwrap()))],
+    );
+    assert_eq!(merge.get_text("secondParent"), Some(other));
+    let refusal = fixture
+        .try_call("project.stats", args("lane", other))
+        .unwrap_err();
+    assert_eq!(refusal.code, "NoSuchCommit");
     fixture.cleanup();
 }
 
