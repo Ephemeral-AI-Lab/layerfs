@@ -59,54 +59,83 @@ export async function collect({ cli }) {
       if (!found) continue;
       // a call's shell name has `-` for its `_` (`machine load-image`)
       const name = `${found[1]}.${found[2].replaceAll("-", "_")}`;
-      view.cli[name] = usage(found[3]);
+      view.cli[name] = parseCliUsage(found[3]);
     }
   }
   return view;
 }
 
-/** A usage line's words as `{ positionals, options, from }`; names in snake_case. */
-function usage(words) {
+const GREP_FLAGS = { after_context: "-A N", before_context: "-B N", context: "-C N" };
+const PATCH_USAGE = "--patch [<file>|-]";
+
+/** The positionals and switch spellings on the CLI's first help line. */
+export function parseCliUsage(words) {
   const out = { positionals: [], options: [], from: false };
-  // an option is `[--name]` or `[--name WORD]` (the row's value word, a
-  // default, or `<name>`), a required one the same without brackets, a
-  // repeated object option `[--name K=V]...`; a Commit message shows as
-  // `[-m msg]`; `[--with a,b]` lists the sections, no option. A positional
-  // is `<name>`, an optional one `[name]` (a word, never a `-`, in brackets)
-  const pattern =
-    /\[(\w[\w-]*)\]|\[--([\w-]+) K=V\]\.\.\.|\[(--[\w-]+|-m)(?: (<[\w-]+>|[^\s\][<]+))?\]|(?<=\s)(--[\w-]+)(?: (<[\w-]+>|[^\s\][<-][^\s\][]*))?(?=\s|$)|<([\w-]+)>/g;
-  const flagName = (word) => (word === "-m" ? "message" : word?.replace(/^--/, ""));
-  for (const [, optionalPositional, repeated, bracketed, bracketedValue, bare, bareValue, positional] of words.matchAll(pattern)) {
-    const flag = repeated ?? flagName(bracketed ?? bare);
-    const value = (bracketedValue ?? bareValue)?.replace(/^<(.*)>$/, "$1");
-    if (flag === "with") continue;
-    const snake = (text) => text.replaceAll("-", "_");
-    if (optionalPositional) out.positionals.push({ name: snake(optionalPositional), optional: true });
-    else if (positional) out.positionals.push({ name: snake(positional), optional: false });
-    // the piped positional's flag is exactly `[--from <file>]`; a call's own
-    // `from` option (commit.diff's `--from <ref>`) is an ordinary option
-    else if (flag === "from" && value === "file") out.from = true;
-    else out.options.push(snake(flag));
+  // In order: optional positional, bracketed switch, bare switch, required
+  // positional. Consume the inner brackets of a file-or-stdin switch with
+  // its flag so <file> is never mistaken for a positional.
+  const pattern = new RegExp([
+    /\[(?<optionalPositional>\w[\w-]*)(?<variadic> \.\.\.)?\]/.source,
+    /\[(?<bracketed>--[\w-]+|-[A-Za-z])(?: (?<bracketedValue>\[<[\w-]+>\|-\]|<[\w-]+>|[^\s[\]<>]+))?\](?<optionalRepeat>\.\.\.)?/.source,
+    /(?<=\s)(?<bare>--[\w-]+|-[A-Za-z])(?: (?<bareValue><[\w-]+>|[^\s\][<-][^\s\][]*))?(?<requiredRepeat> \.\.\.)?(?=\s|$)/.source,
+    /<(?<positional>[\w-]+)>/.source,
+  ].join("|"), "g");
+  for (const { groups } of words.matchAll(pattern)) {
+    const {
+      optionalPositional, variadic, positional,
+      bracketed, bracketedValue, optionalRepeat, bare, bareValue, requiredRepeat,
+    } = groups;
+    const flag = bracketed ?? bare;
+    if (flag === "--with") continue;
+    if (optionalPositional || positional) {
+      out.positionals.push({
+        name: (optionalPositional ?? positional).replaceAll("-", "_"),
+        optional: Boolean(optionalPositional),
+        variadic: Boolean(variadic),
+      });
+    } else if (bracketed === "--from" && bracketedValue === "<file>") {
+      // commit.diff's --from <ref> is an ordinary option.
+      out.from = true;
+    } else {
+      // Track the value word of a short switch and the nested patch source.
+      const word = bracketedValue ?? bareValue;
+      const value = word && (flag.length === 2 || word.startsWith("[")) ? " " + word : "";
+      const repeat = optionalRepeat || requiredRepeat ? " ..." : "";
+      out.options.push(flag + value + repeat);
+    }
   }
   return out;
 }
 
-/** What the command line of `spec` must be, by the table: a content or JSON positional is read from
- * stdin or `--from`, `on_progress` is `--progress`, the output functions are no flag of their own
- * (the `stream` option is `--stream`). */
-function expectedCli(spec) {
-  // a secret option is its own flag, read from stdin (`--password-stdin`)
-  const flagOf = (o) => (o.name === "on_progress" ? "progress" : o.shell ? o.shell.replace(/^--/, "").replaceAll("-", "_") : o.name);
-  const options = spec.options.filter((o) => o.kind !== FUNCTION || o.name === "on_progress").map(flagOf);
+/** The CLI shape the Node table implies, including CLI-only input routes. */
+export function expectedCli(spec) {
+  const grep = nameOf(spec) === "file.grep";
+  const hasPaths = grep && spec.options.some((o) => o.name === "paths" && o.kind === "json");
+  const from = spec.args.some(piped);
+  const options = spec.options
+    .filter((o) => (o.kind !== FUNCTION || o.name === "on_progress") && !(hasPaths && o.name === "paths"))
+    .map((o) => {
+      const flag = o.shell ?? (grep ? GREP_FLAGS[o.name] : undefined)
+        ?? { on_progress: "--progress", message: "-m msg" }[o.name]
+        ?? "--" + o.name.replaceAll("_", "-");
+      return flag + (o.repeat ? " ..." : "");
+    });
+  if (nameOf(spec) === "file.apply" && from) options.push(PATCH_USAGE);
+  if (spec.call === "doctor") options.push("--fail-on");
   return {
-    positionals: spec.args.filter((a) => !piped(a)).map((a) => ({ name: a.name, optional: a.optional })),
-    options: spec.call === "doctor" ? [...options, "fail_on"] : options,
-    from: spec.args.some(piped),
+    positionals: spec.args.filter((a) => !piped(a)).map((a) => ({
+      name: a.name, optional: a.optional, variadic: hasPaths && a.name === "path",
+    })),
+    options,
+    from,
   };
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const describeCli = (v) => `${shape(v.positionals)} | ${v.options.map((o) => `--${o}`).join(" ")}${v.from ? " | --from" : ""}`;
+const describeCli = (v) => {
+  const positionals = v.positionals.map((p) => (p.optional ? "[" + p.name + (p.variadic ? " ..." : "") + "]" : "<" + p.name + ">"));
+  return positionals.join(" ") + " | " + v.options.join(" ") + (v.from ? " | --from <file>" : "");
+};
 
 /** The generated block for `view` (from `collect`) and the problems it found. */
 export function render(view) {
@@ -149,7 +178,8 @@ export function render(view) {
     else counts.mcp += 1;
     const mcp = mcpProblem !== null ? "NO" : bucket === "work" ? "yes" : "admin";
     const notes = [
-      spec.args.some(piped) ? "stdin/--from" : "",
+      want.from ? "stdin/--from" : "",
+      want.options.includes(PATCH_USAGE) ? "--patch" : "",
       spec.options.some((o) => o.name === "on_progress") ? "--progress" : "",
       spec.options.some((o) => o.name === "stream") ? "--stream" : "",
     ].filter(Boolean);

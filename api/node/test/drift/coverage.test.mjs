@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { collect, document, locate, render, splice } from "../../../scripts/coverage-doc.mjs";
+import { collect, document, locate, parseCliUsage, render, splice } from "../../../scripts/coverage-doc.mjs";
 
 let view = null;
 let skip = false;
@@ -22,6 +22,29 @@ test("coverage.md is what the front ends' own call lists give", { skip }, () => 
   assert.deepEqual(problems, []);
   const current = readFileSync(document, "utf8");
   assert.equal(splice(current, block), current, "run node api/scripts/coverage-doc.mjs");
+});
+
+
+test("file-tool usage preserves the value words of short switches", () => {
+  assert.deepEqual(parseCliUsage(" [-m msg] [-A N] [-B N] [-C N]").options, [
+    "-m msg", "-A N", "-B N", "-C N",
+  ]);
+  assert.deepEqual(parseCliUsage(" [-m] [-A] [-B] [-C]").options, ["-m", "-A", "-B", "-C"]);
+});
+
+test("file-tool usage distinguishes a variadic path and an optional patch source", () => {
+  assert.deepEqual(parseCliUsage(" [path ...]").positionals, [
+    { name: "path", optional: true, variadic: true },
+  ]);
+  assert.deepEqual(parseCliUsage(" [path]").positionals, [
+    { name: "path", optional: true, variadic: false },
+  ]);
+  assert.deepEqual(parseCliUsage(" [--patch [<file>|-]] [--from <file>]"), {
+    positionals: [], options: ["--patch [<file>|-]"], from: true,
+  });
+  assert.deepEqual(parseCliUsage(" [--patch <file>] [--from <file>]"), {
+    positionals: [], options: ["--patch"], from: true,
+  });
 });
 
 test("a call missing from a front end, or one that differs, is a problem and changes the block", { skip }, () => {

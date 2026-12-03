@@ -60,6 +60,11 @@ test("every call, argument and option of the table is in the typings", () => {
     size: "Size", content: "Content", json: "Value", image: "string",
   };
   const FUNCTION = { on_progress: "ProgressHandler", stdout: "OutputHandler", stderr: "OutputHandler" };
+  const FILE_OPTION = {
+    "file.edit.old_string": "string | readonly string[]",
+    "file.edit.new_string": "string | readonly string[]",
+    "file.grep.paths": "readonly string[]",
+  };
   for (const spec of table) {
     const block = types.split(`export interface ${pascal(spec.family)}Family {\n`)[1].split("\n}\n")[0];
     // the overloads that take the options right after the required positionals
@@ -84,7 +89,8 @@ test("every call, argument and option of the table is in the typings", () => {
     assert.ok(at >= 0, `${spec.family}.${spec.call}: no ${name} interface`);
     const declared = types.slice(at + declaration.length).split("\n}\n")[0];
     const wanted = spec.options.map((opt) => {
-      const type = opt.kind === "function" ? FUNCTION[opt.name] : ARGUMENT[opt.kind];
+      const key = `${spec.family}.${spec.call}.${opt.name}`;
+      const type = FILE_OPTION[key] ?? (opt.kind === "function" ? FUNCTION[opt.name] : ARGUMENT[opt.kind]);
       assert.ok(type, `${spec.family}.${spec.call}: no typings for ${opt.kind} option ${opt.name}`);
       return `  ${opt.name}${opt.required ? "" : "?"}: ${type};`;
     });

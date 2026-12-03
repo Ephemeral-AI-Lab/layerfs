@@ -29,6 +29,12 @@ async function main(): Promise<void> {
   await lfs.file.read("shop/api", "main", "/README.md", options);
   await lfs.file.write("shop/api", "agent", "/a.bin", Buffer.from([0, 1, 255]), { message: "bytes", mode: "0644" });
   await lfs.file.write("shop/api", "agent", "/a.txt", "text");
+  await lfs.file.edit("shop/api", "agent", "/a.txt", { old_string: "text", new_string: "old" });
+  await lfs.file.edit("shop/api", "agent", "/a.txt", {
+    old_string: ["old", "another"] as const,
+    new_string: ["new", "replacement"] as const,
+  });
+  await lfs.file.grep("shop/api", "agent", "pattern", { paths: ["/a.txt", "/src"] as const });
   await lfs.file.apply("shop/api", "agent", [{ op: "write", path: "/a", content: new Uint8Array([0, 255]) }], { message: "m" });
   await lfs.workspace.exec("shop:dev", "ls", { stream: true, stdout: (bytes) => process.stdout.write(bytes), stderr: (bytes) => void bytes });
   await lfs.machine.create("vm", "lima", { cpus: 2, memory: "8G", disk: 8589934592n });
@@ -60,6 +66,8 @@ void main;
 // each of these must be refused by the types
 // @ts-expect-error unknown option
 void lfs.store.get("shop", { bogus: 1 });
+// @ts-expect-error grep paths contain only strings
+void lfs.file.grep("shop/api", "agent", "pattern", { paths: [42] });
 // @ts-expect-error an unknown option in the slot after the required positionals
 void lfs.file.read("shop/api", "main", "/README.md", { bogus: 1 });
 // @ts-expect-error a required positional is missing

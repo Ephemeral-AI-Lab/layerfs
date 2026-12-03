@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { table } from "../../src/index.js";
+import { expectedCli, parseCliUsage } from "../../../scripts/coverage-doc.mjs";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
 const command = process.env.LAYERFS_CLI ?? join(root, "target/debug/layerfs");
@@ -39,11 +40,9 @@ test("branch/file CLI help exposes the same additions and options as the SDK", (
     const r = spawnSync(command, ["help", spec.family, spec.call.replaceAll("_", "-")], { encoding: "utf8", timeout: 5000 });
     assert.equal(r.error, undefined, String(r.error));
     assert.equal(r.status, 0, r.stderr);
-    assert.ok(r.stdout.startsWith(`layerfs ${spec.family} ${spec.call.replaceAll("_", "-")}`), r.stdout);
-    for (const opt of spec.options.filter(o => o.kind !== "function")) {
-      // a commit message is shown as its short switch, `-m msg` (2.0 usage lines)
-      const flag = opt.name === "message" ? "-m msg" : `--${opt.name.replaceAll("_", "-")}`;
-      assert.ok(r.stdout.includes(flag), `${spec.family}.${spec.call}: ${opt.name}`);
-    }
+    const usage = r.stdout.split("\n")[0];
+    const prefix = `layerfs ${spec.family} ${spec.call.replaceAll("_", "-")} `;
+    assert.ok(usage.startsWith(prefix), usage);
+    assert.deepEqual(parseCliUsage(usage.slice(prefix.length - 1)), expectedCli(spec), usage);
   }
 });

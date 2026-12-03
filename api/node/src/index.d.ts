@@ -249,13 +249,13 @@ export interface FileGrepOptions extends CallOptions {
   include?: string;
   exclude?: string;
   ignore_case?: boolean;
-  paths?: readonly string[];
   fixed?: boolean;
-  before_context?: WholeNumber;
   after_context?: WholeNumber;
+  before_context?: WholeNumber;
   context?: WholeNumber;
   files_only?: boolean;
   count?: boolean;
+  paths?: readonly string[];
   at?: string;
   limit?: WholeNumber;
   cursor?: string;
@@ -704,7 +704,7 @@ export interface FileFamily {
   /** paths under a folder that match a glob */
   glob(project: string, branch: string, pattern: string, options: FileGlobOptions): Promise<Result>;
   glob(project: string, branch: string, pattern: string, path?: string | null, options?: FileGlobOptions): Promise<Result>;
-  /** lines under a folder that contain a literal text */
+  /** search files and folders for lines matching a regular expression or literal text */
   grep(project: string, branch: string, pattern: string, options: FileGrepOptions): Promise<Result>;
   grep(project: string, branch: string, pattern: string, path?: string | null, options?: FileGrepOptions): Promise<Result>;
   /** the Commits that changed one path, newest first */
@@ -713,7 +713,7 @@ export interface FileFamily {
   blame(project: string, branch: string, path: string, options?: FileBlameOptions): Promise<Result>;
   /** write a file; one Commit */
   write(project: string, branch: string, path: string, content: Content, options?: FileWriteOptions): Promise<Result>;
-  /** replace a text in a file; one Commit */
+  /** apply one or more replacement pairs in order; one Commit */
   edit(project: string, branch: string, path: string, options: FileEditOptions): Promise<Result>;
   /** remove a path; one Commit */
   rm(project: string, branch: string, path: string, options?: FileRmOptions): Promise<Result>;
@@ -723,7 +723,7 @@ export interface FileFamily {
   mv(project: string, branch: string, from: string, to: string, options?: FileMvOptions): Promise<Result>;
   /** copy a path, a folder with everything in it; one Commit */
   cp(project: string, branch: string, from: string, to: string, options?: FileCpOptions): Promise<Result>;
-  /** apply a list of changes; one Commit, all or none */
+  /** apply a unified diff or a list of changes; one Commit, all or none */
   apply(project: string, branch: string, changes: Value, options?: FileApplyOptions): Promise<Result>;
 }
 

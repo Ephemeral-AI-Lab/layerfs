@@ -25,7 +25,7 @@ reason listed under "Front-end problems":
 | Column | Has the call when |
 | --- | --- |
 | Node | the package binds a function for it |
-| CLI | `layerfs help <family>` prints its usage line with the table's arguments, without content and JSON positionals (read from stdin or `--from`), with `on_progress` as `--progress` and without the output functions |
+| CLI | `layerfs help <family>` prints its usage line with the table's arguments, without content and JSON positionals (read from stdin or `--from`), with `on_progress` as `--progress` and without the output functions. For `file.grep`, it checks `-A`, `-B`, `-C` and the variadic `[path ...]` in place of a `paths` flag. For `file.apply`, it checks the additional `[--patch [<file>\|-]]` route. |
 | MCP | the generated tool's schema and description match the table and its profile lists it; `admin` marks a call only `--profile admin` lists |
 
 `node api/scripts/coverage-doc.mjs` rewrites the block between the markers;
@@ -72,7 +72,7 @@ Front-end problems: none.
 | `file.stat` | project, branch, path | at | yes | yes | admin |
 | `file.list` | project, branch, path | at, limit, cursor | yes | yes | yes |
 | `file.glob` | project, branch, pattern, ?path | exclude, at, limit, cursor | yes | yes | yes |
-| `file.grep` | project, branch, pattern, ?path | include, exclude, ignore_case, at, limit, cursor | yes | yes | yes |
+| `file.grep` | project, branch, pattern, ?path | include, exclude, ignore_case, fixed, after_context, before_context, context, files_only, count, paths, at, limit, cursor | yes | yes | yes |
 | `file.history` | project, branch, path | at, traversal, limit, cursor | yes | yes | admin |
 | `file.blame` | project, branch, path | at, line, limit | yes | yes | admin |
 | `file.write` | project, branch, path, content | mode, expected, message | yes | yes (stdin/--from) | yes |
@@ -81,7 +81,7 @@ Front-end problems: none.
 | `file.mkdir` | project, branch, path | mode, expected, message | yes | yes | admin |
 | `file.mv` | project, branch, from, to | expected, message | yes | yes | yes |
 | `file.cp` | project, branch, from, to | expected, message | yes | yes | admin |
-| `file.apply` | project, branch, changes | expected, message | yes | yes (stdin/--from) | admin |
+| `file.apply` | project, branch, changes | expected, message | yes | yes (stdin/--from, --patch) | admin |
 | `sandbox.create` | name | machine, image, workspaces, on_progress() | yes | yes (--progress) | yes |
 | `sandbox.list` | - | project, machine, limit, cursor | yes | yes | admin |
 | `sandbox.get` | sandbox | - | yes | yes | admin |
