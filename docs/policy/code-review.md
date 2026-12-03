@@ -28,6 +28,13 @@ A PR into a feature branch can be reviewed the same way. The PR that merges a
 feature branch links the reviewed PRs and is reviewed only for what they did
 not cover.
 
+### Documentation-only PRs
+
+PRs that change only documentation or repository instructions are exempt from
+code review, the contributor agent report and the `Review record`. Scope the
+author's checks to the documentation change. Owner approval still applies
+to changes to owner-only documents.
+
 ## The tier of a pull request
 
 A PR's tier is the **highest tier of any path it changes or renames from**.
@@ -47,7 +54,7 @@ falls into the `risk:deps` set.
 
 ### Gate risks: when the owner approves
 
-The owner approves a PR, at any tier, when it:
+The owner approves a PR, at any tier, in the following cases.
 
 - changes production source under `core/crates/*/src/`, except
   `layerfs-telemetry` outside its `risk:format` file;
@@ -79,7 +86,7 @@ diff contains only what the code claims.
 
 | Code | Applies when | Effect | Never applies to |
 | --- | --- | --- | --- |
-| **D1 editorial** | only Markdown text changes: wording, links, formatting | tier P3; the author may self-merge with a review record | the contract docs set; owner-only paths; a doc that states a new invariant, limit, format or design (that is reviewed at the tier it describes) |
+| **D1 editorial** | only Markdown wording, links or formatting change | tier P3 | the contract docs set, owner-only paths, or a doc that states a new invariant, limit, format or design (use the tier of the component it describes) |
 | **D2 comment-only** | only comments or rustdoc change | P3 evidence | a removed code line (commenting code out is a code change); a `SAFETY` comment |
 | **D3 test-only** | only `tests/`, `examples/`, `benches/` change | no measurement or mount proof unless the test is one; the same reviewer | golden and fixture files in the `risk:format` set; a changed expected value or weakened assertion (a contract change); a file that names Durable |
 | **D4 generated** | blocks from `coverage-doc.mjs` or `mcp-profiles.mjs` | the block is not read; the generator's `--check` passes | |
@@ -103,7 +110,7 @@ applies.
 
 | | P0 | P1 | P2 | P3 |
 | --- | --- | --- | --- | --- |
-| Approver | the owner | any maintainer other than the author; the owner for a gate risk | any maintainer other than the author; the owner for a gate risk | one maintainer; D1 may be self-merged |
+| Approver | the owner | any maintainer other than the author; the owner for a gate risk | any maintainer other than the author; the owner for a gate risk | one maintainer |
 | Reading depth | every changed production line; every changed assertion, fixture and golden; callers of every changed public port | every changed line in gate-risk and lock code, read end to end; the rest by diff; tests read for weakened or deleted assertions | every line of custody, secret, worker-protocol, isolation and deletion code; the rest by diff | the diff; call-table entries and refusal text in full |
 | The reviewer runs again | the boundary guard; the covering tests on Linux | the boundary guard; one covering test of the reviewer's choice | the boundary guard | nothing |
 
@@ -111,9 +118,8 @@ applies.
   `Review record` and gives the reviewed head commit, the tier, what was read,
   what was run again with the result, and what was not checked. Merge when the
   record names the current head; a later push needs a new record, at least for
-  what changed. With no branch protection this record is the only proof of
-  review, and it works where GitHub's Approve button does not (an author cannot
-  approve their own PR).
+  what changed. The record is LayerFS's evidence of approval and covers the
+  self-review cases in this policy.
 - **The owner's own PRs.** Agents push from the owner's account, so most
   owner PRs have no second person. Their reviewer is an
   **independent-context AI review**: a fresh session given only the diff and
@@ -122,15 +128,27 @@ applies.
   writes it. That review is enough to merge. For `risk:format` and
   `risk:store` hunks, a contributor also reads only those hunks within a week
   after merge and files an issue for each finding.
-- **Agent-written PRs from contributors.** The person who launched the agent
-  answers for the evidence. An AI review supplements the human reviewer and
-  never replaces them.
 - **Measurements are checked, never sampled again.** The measurement workflow
   allows one sample per arm. The reviewer checks the receipt (identities, cache
-  state, timer scope, speed and storage, arithmetic) and diagnoses a doubtful
+  state, timer scope, speed, RSS, storage and arithmetic) and diagnoses a doubtful
   number with a labelled count, not a second run.
 - CODEOWNERS, once added, requests reviewers for gate-risk paths only and
   requires nobody.
+
+### Contributor agent review report
+
+Before requesting maintainer review, the contributor runs a code review of
+their PR against this policy using their own agent in a fresh review session.
+This applies at every tier that requires code review. The contributor posts
+the report under `Agent review report` in the PR body and is responsible for
+its accuracy. The report includes the reviewed head SHA, the agent's model,
+what it reviewed, its findings and their disposition, and checks it ran or
+left open. State explicitly when the agent had no findings.
+
+After a push, refresh the report for the new head and cover at least the new
+changes. A maintainer returns a PR with a missing, incomplete or stale report
+to the contributor for revision before starting code review. A current report
+is required to merge, alongside the review record and approvals for the tier.
 
 ## Evidence the author reports
 
@@ -144,12 +162,13 @@ again.
 | Evidence | P0 | P1 | P2 | P3 |
 | --- | --- | --- | --- | --- |
 | `Tier:` line | R | R | R | R |
+| [Agent review report for the current head](#contributor-agent-review-report) | C: contributor PR requiring code review | C: same | C: same | C: same |
 | `Production LOC: <before> -> <after> (delta <±n>)` per commit, with scope and method | R | R | R | R |
 | Tests: `cargo +1.85.1 test --locked … --no-run`, then each selection under a ≤120 s wall timeout | R | R | R | C: Rust changed |
 | `clippy --locked --all-targets -- -D warnings` and `fmt --all -- --check` on the changed packages (not `layerfs-node`, which the owner keeps out) | R | R | R | C: Rust changed |
 | `python3 -B tools/check_product_boundary.py` and the tool tests | R | R | R | C: Rust or tools changed |
 | Linux mount proof: the affected `ci_tests.py` mount targets in a fresh container with `/dev/fuse` | C: reachable from a mount | R for fuse, nfs, daemon, vfs, overlay | C: Sandbox backend, daemon channel | — |
-| Performance: speed **and** storage under the measurement workflow, or a count-driven diagnostic | C: `perf` set | C: `perf` set | — | — |
+| [Performance measurement and explanation](#performance-review) | C: any condition below fails or is uncertain | C: same | C: same | C: same |
 | Compatibility (below) | C: `risk:format` | C: `risk:format`, `risk:wire` | C: same | — |
 | `Docs:` topics updated, or `Docs: no architecture impact (<reason>)` | R | R | R | R |
 | `Durable: NOT_RUN — disabled by owner until explicit reauthorization`; every Store selects Normal explicitly | C: `risk:store` | C: `risk:store` | C: `risk:store` | — |
@@ -157,14 +176,6 @@ again.
 | Lock order and hold described; nothing in the publication lane grows with tree, history or Branch count | C: locks or lane changed | C: same | C: same | — |
 | Deleted tests listed, with surviving behaviour covered again | C | C | C | C |
 | Dependency: why no existing crate covers it | C | C | C | C |
-
-**The `perf` set** (paths under [Path sets](#path-sets)) is the code whose
-speed or storage the owner measures: construction, encoding, saving and
-packing, Commit, the publication lane, FUSE dispatch and overlay payload. A
-change there reports a receipt or a count-driven diagnostic. Saying that the
-change is not performance-relevant needs the reviewer's agreement in the
-review record. A measurement that cannot fit the budget is reported `NOT_RUN`
-with its wall time and reason; at P0 it needs the owner's waiver.
 
 **A mount proof that cannot run** (a macOS host) is reported
 `NOT_RUN (host: macOS)`. At P1 the PR does not merge until the reviewer or
@@ -177,6 +188,47 @@ retry or busy-handler patterns, `remove_dir_all`, `rmtree`, `DELETE FROM` and
 renames with large edits, and for dependency hunks. A report-only bot comment
 may list these later (see [Labels](#labels)); until then the reviewer greps
 the diff. The author does not write "no retry" or "no unsafe" lines.
+
+### Performance review
+
+A PR can skip additional performance measurement when the diff or applicable
+existing evidence establishes all three of the following conditions.
+
+1. No speed regression in the affected workload.
+2. No increase in resident set size (RSS).
+3. No change to the database format, including its schema and on-disk encoding.
+
+Apply this rule at every tier. The `perf` [path set](#path-sets) points to hot
+paths. Changes elsewhere, including callers, dependencies and configuration,
+can affect the same workloads. A slowdown still needs to be measured and
+explained if the author suspects it comes from a different source.
+
+Review changes to database queries, worker paths and round trips end to end.
+In core and engine, also read data structure and algorithm changes end to end,
+including the callers that bear their cost.
+
+- **Database queries.** Check statement count, index use, rows and bytes read
+  or written, and queries repeated per item or across phases.
+- **Workers.** Check launches, connections, work sent to each worker, and
+  time spent queued or holding locks. Check whether work multiplies with files,
+  requests or concurrent Workspaces.
+- **Round trips.** Check Store and worker exchanges per operation. For Store
+  paths, attribute them by phase and reader or writer, across the relevant
+  cache and batch thresholds.
+  [Store access review checklist](../lesson/store-access/costly-patterns.md#using-this-list-in-review)
+- **Data structures and algorithms.** Check time and memory growth with input
+  size, including worst-case input shapes. Look for extra scans,
+  copies, allocations or I/O, including work on untouched data.
+
+In the `Review record`, name the paths checked and any added work. The author
+explains why the added work is needed and how it grows.
+
+If any condition fails or is uncertain, measure the affected workload against
+the base under the [measurement workflow](../general/agent-measurement-policy.md).
+Report speed, RSS and storage under comparable conditions. Explain what
+triggered measurement, what the evidence says about the cause, and why the
+change is warranted. If a measurement cannot fit the budget, report `NOT_RUN`
+with its wall time and reason. At P0, this requires the owner's waiver.
 
 ### Compatibility evidence
 
@@ -368,5 +420,5 @@ belongs in a set updates this table in the same commit.
 - **Owner:** approve P0 and gate risks; grant waivers in the PR or the
   release record.
 
-Nothing here is a required check or branch protection. Labels, CODEOWNERS and
-templates report; the review record is the PR.
+Maintainers check the contributor report at intake and before merge. Labels,
+CODEOWNERS and templates support the review recorded in the PR.

@@ -359,6 +359,12 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   sets out; keep proposal, research, implemented and measured claims distinct.
   Format changed Python tools with Ruff (`ruff.toml` names the version, scope
   and command).
+- **Pull requests.** Contributors submit a fresh `Agent review report` for the
+  current PR head before maintainer review. Documentation-only PRs are exempt
+  from code review, the agent report and the review record. Changes to
+  owner-only documents still require owner approval. Follow the
+  [code review policy](docs/policy/code-review.md) for tiers, evidence and
+  performance checks.
 - **Local tools are optional.** The
   [parallel worktree launcher](docs/general/parallel-worktrees.md) and
   [cleanup script](docs/general/cleanup.md) are local tools; disk thresholds,
