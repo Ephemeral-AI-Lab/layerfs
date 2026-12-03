@@ -1,6 +1,6 @@
 //! Directory reply positions with per-job undo and disposal outside service.
 use super::OpenState;
-use crate::{KernelDirectory, Overlay, OverlayError, OverlayResult};
+use crate::{kernel::names::FileNames, KernelDirectory, Overlay, OverlayError, OverlayResult};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -22,11 +22,13 @@ pub(crate) enum CookieUndo {
     Close(u64, CookieStore),
     Page(u64, u64, Option<Arc<CookiePage>>),
 }
-/// Detached directory reply allocations. The caller drops these after releasing
-/// its connection turn; destroying a large listing holds no Workspace lock.
+/// Detached kernel open-state allocations. The caller drops these after
+/// releasing its connection turn, so large sets hold no Workspace lock
+/// while their allocations are freed.
 #[derive(Default)]
 pub struct OpenDisposals {
     stores: Vec<CookieStore>,
+    pub(crate) alias_sets: Vec<FileNames>,
 }
 impl CookieStore {
     fn put(&mut self, first: u64, page: Arc<CookiePage>) -> Option<Arc<CookiePage>> {
@@ -119,7 +121,7 @@ impl OpenState {
     }
 }
 impl Overlay {
-    /// Transfers only already-detached reply allocations. It performs no SQL,
+    /// Transfers only already-detached open-state allocations. It performs no SQL,
     /// mutation, cleanup job, replay or filesystem operation.
     pub fn take_open_disposals(&self) -> OpenDisposals {
         std::mem::take(&mut self.open.borrow_mut().disposals)

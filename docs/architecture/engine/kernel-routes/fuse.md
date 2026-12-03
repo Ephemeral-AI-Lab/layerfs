@@ -367,12 +367,14 @@ the record, that a writer's own `fsync`, `msync` or `close` consumed before
 any drain saw it.
 
 A rename or a link writes nothing out, and the drain lists the files once.
-So a Commit's listing starts a watch in the same owner job, and if a file the
-mount holds open for writing gains a name after it (renamed, exchanged or
-linked), the capture refuses `Busy`: nothing is captured or published, and
-the next Commit drains the file under its new name. A file closed before the
-rename is written out by its close; its handle can still count as open until
-the daemon has handled the kernel's RELEASE, which then refuses too. A
+The [writeback handle counts](../overlay/README.md#open-state) supply that
+list and let a name change check the affected inode directly. A Commit's
+listing starts a watch in the same owner job. If a file the mount holds open
+for writing gains a name after it (renamed, exchanged or linked), the capture
+refuses `Busy`: nothing is captured or published, and the next Commit drains
+the file under its new name. A close before the rename writes out the file,
+but the handle can still count as open until the daemon handles the kernel's
+RELEASE, so capture can still refuse. A
 program that keeps renaming files it holds open for writing can make every
 Commit refuse while it runs. Not covered, and still captured empty or partial:
 a file under a renamed directory, and data not yet written out in a file that
@@ -390,15 +392,15 @@ moves the name on a rename, removes it on an unlink or a rename over it
 (only that name of a hard-linked file) and drops them all on FORGET (overlay
 `kernel/names.rs`); directories keep their retained parents. `ls -l` and
 `find` list through READDIRPLUS, so the kernel references the listed files
-without a LOOKUP, and their names are recorded there. The record is one map
-entry per file with its names packed in one allocation, changed in place
-under its own undo log, with no index by name: a binding change finds the
-files that held the name among the serials its own job changed or bound,
-and a name left stale another way (a merge rebinding it) only fails its
-walk's identity check. Measured at 20,000 files looked up through
-READDIRPLUS (`tests/writeback_faults2/memory.rs`), the mount's resident
-memory exceeds a default mount's by about 1.6 MiB, about 85 bytes per file
-with its 14-byte name. The drain walks a name's chain from the mount
+without a LOOKUP, and their names are recorded there. One name uses a compact
+packed allocation. Multiple aliases use an ordered set keyed by parent and
+raw name, with per-alias edits recorded in the undo journal. Removing all but
+one alias returns the entry to the compact representation. A binding change finds
+name holders among the serials its own job changed or bound. The drain's
+identity check rejects stale names after a merge rebinds them. The
+[writeback RSS test](../../../../engine/crates/layerfs-daemon/tests/writeback_faults2/memory.rs)
+checks a 3 MiB budget for the mount's additional resident memory with 20,000
+referenced single-name files. The drain walks a name's chain from the mount
 directory with `openat`: each directory `O_PATH | O_DIRECTORY |
 O_NOFOLLOW`, the file `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, and `fstat` must
 show a regular file with the serial's inode on the mount directory's own

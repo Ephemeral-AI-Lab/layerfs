@@ -10,17 +10,16 @@
 //! reference (FORGET or reclaim) removes them all. The set follows what the
 //! kernel references, never the tree; only a writeback mount records it.
 //!
-//! The record is kept small, since it grows with every file the kernel
-//! references: per file one map entry holding one packed allocation of its
-//! `(parent, name)` pairs (several only for a hard-linked file), changed in
-//! place with an undo log of its own, and no index by name. A published binding change finds the files that held the
-//! name among the serials its own job changed or bound (an unlink and a
-//! rename over a file change the file's link count). A name that went stale
-//! another way (an installed merge rebinding it) is harmless: every walk
-//! checks the file it reaches, and invalidating a stale entry only makes
-//! the kernel look the name up again.
-use crate::{db::integer, KernelMount, Overlay, OverlayResult};
-use std::collections::BTreeMap;
+//! A file starts with one packed name and promotes to an ordered set on its
+//! second distinct alias. The set belongs only to that file's kernel
+//! references and has no reverse index across files. A published binding
+//! change finds the files that held the name among the serials its own job
+//! changed or bound (an unlink and a rename over a file change the file's
+//! link count). A name that went stale another way (an installed merge
+//! rebinding it) is harmless: every walk checks the file it reaches, and
+//! invalidating a stale entry only makes the kernel look the name up again.
+use crate::{db::integer, open::OpenDisposals, KernelMount, Overlay, OverlayResult};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One file's names, each as its components from the mount root.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -36,63 +35,53 @@ pub type KernelEntries = Vec<(u64, Vec<u8>)>;
 /// names the file from the live view).
 const NAME_BYTES: usize = u8::MAX as usize;
 
-/// The names one regular file was given, packed in one allocation: each
-/// `(parent, name)` as the parent serial (8 bytes, little endian), the
-/// name's length (1 byte) and its bytes. Empty (no allocation) between a
-/// rename's removal of the old name and its binding of the new one.
-#[derive(Default)]
-pub(crate) struct FileNames(Box<[u8]>);
+/// Packs the parent (in comparison order) and the raw name. A temporary
+/// key lets duplicate checks and deletions borrow from the stack.
+fn packed_name<'a>(
+    key: &'a mut [u8; 8 + NAME_BYTES],
+    parent: u64,
+    name: &[u8],
+) -> Option<&'a [u8]> {
+    let key = key.get_mut(..8 + name.len())?;
+    key[..8].copy_from_slice(&parent.to_be_bytes());
+    key[8..].copy_from_slice(name);
+    Some(key)
+}
+
+/// One name needs just one allocation. Promotion and demotion move a
+/// single surviving key when the set crosses the two-name boundary.
+pub(crate) enum FileNames {
+    Small(Box<[u8]>),
+    // Boxing the set keeps it the same size as the compact variant.
+    #[allow(clippy::box_collection)]
+    Many(Box<BTreeSet<Box<[u8]>>>),
+}
 
 impl FileNames {
+    fn pair(first: Box<[u8]>, second: Box<[u8]>) -> Self {
+        Self::Many(Box::new(BTreeSet::from([first, second])))
+    }
     fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        let mut rest = &self.0[..];
-        std::iter::from_fn(move || {
-            let (parent, tail) = rest.split_first_chunk::<8>()?;
-            let (&length, tail) = tail.split_first()?;
-            let (name, tail) = tail.split_at_checked(usize::from(length))?;
-            rest = tail;
-            Some((u64::from_le_bytes(*parent), name))
-        })
+        let (small, many) = match self {
+            Self::Small(key) => (Some(key.as_ref()), None),
+            Self::Many(keys) => (None, Some(keys.as_ref())),
+        };
+        small
+            .into_iter()
+            .chain(
+                many.into_iter()
+                    .flat_map(|keys| keys.iter().map(Box::as_ref)),
+            )
+            .filter_map(|key| {
+                let (parent, name) = key.split_first_chunk::<8>()?;
+                Some((u64::from_be_bytes(*parent), name))
+            })
     }
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    fn len(&self) -> usize {
-        self.iter().count()
-    }
-    fn position(&self, parent: u64, name: &[u8]) -> Option<usize> {
-        self.iter()
-            .position(|(at, held)| at == parent && held == name)
-    }
-    /// Rebuilds the packed names with `entry` at `index` (at the end past
-    /// it), or without the one at `index` when `entry` is `None`; returns
-    /// the one left out.
-    fn rebuild(&mut self, index: usize, entry: Option<(u64, &[u8])>) -> Option<(u64, Box<[u8]>)> {
-        let grows = entry.map_or(0, |(_, name)| 9 + name.len());
-        let mut packed = Vec::with_capacity(self.0.len() + grows);
-        let put = |packed: &mut Vec<u8>, parent: u64, name: &[u8]| {
-            packed.extend_from_slice(&parent.to_le_bytes());
-            packed.push(name.len() as u8);
-            packed.extend_from_slice(name);
-        };
-        let mut removed = None;
-        let mut count = 0;
-        for (at, (parent, name)) in self.iter().enumerate() {
-            count = at + 1;
-            match entry {
-                Some((new, added)) if at == index => {
-                    put(&mut packed, new, added);
-                    put(&mut packed, parent, name);
-                }
-                None if at == index => removed = Some((parent, name.into())),
-                _ => put(&mut packed, parent, name),
-            }
+        match self {
+            Self::Small(key) => key.is_empty(),
+            Self::Many(keys) => keys.is_empty(),
         }
-        if let Some((new, added)) = entry.filter(|_| index >= count) {
-            put(&mut packed, new, added);
-        }
-        self.0 = packed.into_boxed_slice();
-        removed
     }
 }
 
@@ -100,10 +89,12 @@ impl FileNames {
 enum NameUndo {
     /// The file had no entry.
     Created(u64),
-    /// A name went in last.
-    Pushed(u64),
-    /// This name left this position.
-    Removed(u64, usize, u64, Box<[u8]>),
+    /// An empty single-name slot was filled, or a second alias promoted it.
+    ReplacedSmall(u64, Box<[u8]>),
+    /// One alias joined an already promoted set.
+    Added(u64, Box<[u8]>),
+    /// One alias left.
+    Removed(u64, Box<[u8]>),
     /// The whole entry left.
     Forgot(u64, FileNames),
 }
@@ -116,8 +107,12 @@ pub(crate) struct NameTable {
 }
 
 impl NameTable {
-    pub fn commit(&mut self) {
-        self.undo.clear();
+    pub fn commit(&mut self, disposals: &mut OpenDisposals) {
+        for undo in self.undo.drain(..) {
+            if let NameUndo::Forgot(_, names @ FileNames::Many(_)) = undo {
+                disposals.alias_sets.push(names);
+            }
+        }
     }
     pub fn rollback(&mut self) {
         while let Some(undo) = self.undo.pop() {
@@ -125,15 +120,27 @@ impl NameTable {
                 NameUndo::Created(serial) => {
                     self.rows.remove(&serial);
                 }
-                NameUndo::Pushed(serial) => {
-                    if let Some(held) = self.rows.get_mut(&serial) {
-                        let last = held.len().saturating_sub(1);
-                        held.rebuild(last, None);
+                NameUndo::ReplacedSmall(serial, key) => {
+                    if let Some(names) = self.rows.get_mut(&serial) {
+                        *names = FileNames::Small(key);
                     }
                 }
-                NameUndo::Removed(serial, index, parent, name) => {
-                    if let Some(held) = self.rows.get_mut(&serial) {
-                        held.rebuild(index, Some((parent, &name)));
+                NameUndo::Added(serial, key) => {
+                    if let Some(FileNames::Many(names)) = self.rows.get_mut(&serial) {
+                        names.remove(key.as_ref());
+                    }
+                }
+                NameUndo::Removed(serial, key) => {
+                    if let Some(names) = self.rows.get_mut(&serial) {
+                        match names {
+                            FileNames::Small(name) if name.is_empty() => *name = key,
+                            FileNames::Small(name) => {
+                                *names = FileNames::pair(std::mem::take(name), key);
+                            }
+                            FileNames::Many(names) => {
+                                names.insert(key);
+                            }
+                        }
                     }
                 }
                 NameUndo::Forgot(serial, held) => {
@@ -145,20 +152,29 @@ impl NameTable {
     /// Adds `name` in `parent` to `serial`'s names; `create` makes its
     /// entry when it has none.
     fn add(&mut self, serial: u64, parent: u64, name: &[u8], create: bool) {
-        if name.len() > NAME_BYTES {
+        let mut packed = [0; 8 + NAME_BYTES];
+        let Some(key) = packed_name(&mut packed, parent, name) else {
             return;
-        }
+        };
         match self.rows.get_mut(&serial) {
-            Some(held) => {
-                if held.position(parent, name).is_none() {
-                    held.rebuild(usize::MAX, Some((parent, name)));
-                    self.undo.push(NameUndo::Pushed(serial));
+            Some(names) => match names {
+                FileNames::Small(name) if name.is_empty() => {
+                    let before = std::mem::replace(name, key.into());
+                    self.undo.push(NameUndo::ReplacedSmall(serial, before));
                 }
-            }
+                FileNames::Small(name) if name.as_ref() != key => {
+                    let before = name.clone();
+                    *names = FileNames::pair(std::mem::take(name), key.into());
+                    self.undo.push(NameUndo::ReplacedSmall(serial, before));
+                }
+                FileNames::Many(names) if !names.contains(key) => {
+                    names.insert(key.into());
+                    self.undo.push(NameUndo::Added(serial, key.into()));
+                }
+                _ => {}
+            },
             None if create => {
-                let mut held = FileNames::default();
-                held.rebuild(0, Some((parent, name)));
-                self.rows.insert(serial, held);
+                self.rows.insert(serial, FileNames::Small(key.into()));
                 self.undo.push(NameUndo::Created(serial));
             }
             None => {}
@@ -169,14 +185,27 @@ impl NameTable {
     /// the old name and binds the new one in either order, and the new one
     /// is recorded because the entry exists.
     fn drop_name(&mut self, serial: u64, parent: u64, name: &[u8]) {
-        let Some(held) = self.rows.get_mut(&serial) else {
+        let mut packed = [0; 8 + NAME_BYTES];
+        let Some(key) = packed_name(&mut packed, parent, name) else {
             return;
         };
-        if let Some(index) = held.position(parent, name) {
-            if let Some((parent, name)) = held.rebuild(index, None) {
-                self.undo
-                    .push(NameUndo::Removed(serial, index, parent, name));
+        let Some(names) = self.rows.get_mut(&serial) else {
+            return;
+        };
+        let removed = match names {
+            FileNames::Small(name) if name.as_ref() == key => Some(std::mem::take(name)),
+            FileNames::Many(aliases) => {
+                let removed = aliases.take(key);
+                if aliases.len() == 1 {
+                    let survivor = aliases.pop_first().expect("the one surviving alias");
+                    *names = FileNames::Small(survivor);
+                }
+                removed
             }
+            _ => None,
+        };
+        if let Some(key) = removed {
+            self.undo.push(NameUndo::Removed(serial, key));
         }
     }
     fn forget(&mut self, serial: u64) {

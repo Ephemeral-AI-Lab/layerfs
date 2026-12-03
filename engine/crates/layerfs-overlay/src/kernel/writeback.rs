@@ -27,17 +27,19 @@ impl Overlay {
     /// In the job that binds names: notes for the watch a binding of a file
     /// this writeback mount holds open for writing, other than the one the
     /// job creates.
-    pub(crate) fn note_renamed_writable(&self, bound: impl Iterator<Item = u64>) {
+    pub(crate) fn note_renamed_writable(&self, mut bound: impl Iterator<Item = u64>) {
         let renamed = {
             let open = self.open.borrow();
-            let Some(&owner) = open.naming.rows.get(&()) else {
+            let Some((mount, false)) = open.mount else {
                 return;
             };
-            let mut bound = bound;
+            if open.naming.rows.get(&()) != Some(&mount.owner) || !open.replaced.rows.is_empty() {
+                return;
+            }
             bound.any(|serial| {
-                open.files.values().any(|(file, (held, _))| {
-                    *held == owner && file.writable && file.serial == serial
-                })
+                open.kernel_writers
+                    .rows
+                    .contains_key(&(mount.owner, serial))
             })
         };
         if renamed {
@@ -47,8 +49,8 @@ impl Overlay {
     /// The serials the attached mount holds open through a writable kernel
     /// handle that still have a name, in serial order, each once: an
     /// unlinked (orphaned) file is never committed, so it needs no drain.
-    /// Empty without a live mount. The work follows the Workspace's open
-    /// descriptors, never its rows.
+    /// Empty without a live mount. A writeback mount's index supplies the
+    /// candidates without visiting unrelated descriptors or namespace rows.
     pub fn writable_kernel_files(&self) -> OverlayResult<Vec<u64>> {
         let mut serials = self.kernel_write_handles()?;
         let open = self.open.borrow();
@@ -66,6 +68,15 @@ impl Overlay {
             return Ok(Vec::new());
         };
         let open = self.open.borrow();
+        if open.naming.rows.get(&()) == Some(&mount.owner) {
+            return Ok(open
+                .kernel_writers
+                .rows
+                .range((mount.owner, 0)..=(mount.owner, u64::MAX))
+                .map(|(&(_, serial), _)| serial)
+                .collect());
+        }
+        // Unnamed mounts still support this descriptor observation.
         let serials: BTreeSet<u64> = open
             .files
             .values()
