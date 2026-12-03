@@ -118,6 +118,12 @@ errors. See [`access.rs`](../../../../engine/crates/layerfs-persistence/src/back
 
 ## One project's data
 
+Full Store verification checks that a Layer's effective root differs from its
+source Commit only in regular-file and symlink mtimes. The structural phase
+checks source Commit and Branch identities, stack membership, and the
+visibility serial a Layer inherits from its source.
+[`diagnostic/check/history.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/history.rs)
+
 `SqliteHandles::diagnose_project` and `PostgresHandles::diagnose_project`
 check one project in one read view (a SQLite
 read transaction; a PostgreSQL REPEATABLE READ READ ONLY view after the

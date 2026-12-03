@@ -838,7 +838,7 @@
       "project.export"
      ],
      "help": "export a Branch's committed tree to a folder on this computer",
-     "cli": "layerfs project export <project> <destination> [--branch B] [--at C]",
+     "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--build-against C]",
      "positionals": [
       {
        "name": "project",
@@ -860,6 +860,11 @@
        "name": "at",
        "kind": "Name",
        "help": "export this Commit instead of the Branch's head: a full id, or a prefix of 8 or more characters"
+      },
+      {
+       "name": "build_against",
+       "kind": "Name",
+       "help": "give changed files fresh build times relative to this Commit or Layer id or prefix"
       }
      ],
      "stdin": null,

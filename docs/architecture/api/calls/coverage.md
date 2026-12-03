@@ -56,7 +56,7 @@ Front-end problems: none.
 | `project.stats` | project | branch, at | yes | yes | admin |
 | `project.doctor` | project | on_progress() | yes | yes (--progress) | admin |
 | `project.verify` | project | on_progress() | yes | yes (--progress) | admin |
-| `project.export` | project, destination | branch, at, on_progress() | yes | yes (--progress) | admin |
+| `project.export` | project, destination | branch, at, build_against, on_progress() | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | admin |
 | `branch.list` | project | prefix, exclude_prefix, limit, cursor | yes | yes | admin |

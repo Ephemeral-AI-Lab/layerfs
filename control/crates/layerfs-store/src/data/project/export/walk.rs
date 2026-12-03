@@ -1,13 +1,13 @@
 //! The pinned snapshot and its depth-first walk, encoded as bounded
 //! `tree::Record` parts for the writer (here or in a worker).
 use crate::data::project::init::tree::{header, Record};
-use layerfs_content::compare::{memo::Memo, tree::TreeTable, EntryFacts};
+use layerfs_content::compare::{bytes::same_content, memo::Memo, tree::TreeTable};
 use layerfs_content::file::FileView;
 use layerfs_content::filesystem::{
     name::{path::PathName, symlink::SymlinkTarget},
     tree::{
-        attribute::{read_portable, AttributeReadWork},
-        directory::read::{list_after, DirectoryReadWork},
+        attribute::{read_portable, AttributeReadWork, PortableMetadata},
+        directory::read::{list_after, lookup_many, DirectoryReadWork},
         pages::DirectoryRoot,
     },
     FilesystemRootId,
@@ -53,6 +53,13 @@ pub(super) struct PinnedSnapshot {
     /// §4.3: the pinned node's marker visibility. Hidden entries are omitted
     /// from the exported folder and from its counts.
     visibility: Visibility,
+    comparison: Option<Comparison>,
+}
+
+struct Comparison {
+    tree: TreeTable,
+    visibility: Visibility,
+    time: (i64, u32),
 }
 
 /// Resolves `(project, branch, at)` once into an immutable `(NodeId,
@@ -64,6 +71,7 @@ pub(super) fn pin_snapshot(
     project: &str,
     branch: &str,
     at: Option<&str>,
+    build: Option<(&str, (i64, u32))>,
 ) -> Result<PinnedSnapshot> {
     let stack = lookup::project(&service.store, project)?;
     let node = match (at, branch == MAIN) {
@@ -84,6 +92,21 @@ pub(super) fn pin_snapshot(
     // The pinned node's stack and serial, fail-closed: a marker read error
     // must refuse the export rather than export a removed path.
     let visibility = Visibility::for_node(&service.store, node)?;
+    let comparison = if let Some((against, time)) = build {
+        let base = resolve::commit(&service.store, &stack, against)?;
+        if base.node() == node {
+            None
+        } else {
+            Some(Comparison {
+                tree: TreeTable::open(reader.as_ref(), FilesystemRootId(base.root()))
+                    .map_err(lookup::content)?,
+                visibility: Visibility::for_node(&service.store, base.node())?,
+                time,
+            })
+        }
+    } else {
+        None
+    };
     Ok(PinnedSnapshot {
         reader,
         label,
@@ -91,6 +114,7 @@ pub(super) fn pin_snapshot(
         root: hex(root.as_bytes()),
         tree,
         visibility,
+        comparison,
     })
 }
 
@@ -104,10 +128,75 @@ pub(super) struct Counts {
 
 struct DirFrame {
     rel: Vec<u8>,
-    entry: EntryFacts,
+    value: InodeValue,
+    prior: Option<InodeValue>,
     after: Option<PathName>,
-    pending: std::vec::IntoIter<(PathName, u64, Option<InodeValue>)>,
+    pending: std::vec::IntoIter<Child>,
     exhausted: bool,
+}
+
+struct Child {
+    name: PathName,
+    value: Option<InodeValue>,
+    prior: Option<InodeValue>,
+}
+
+impl Comparison {
+    fn children(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        prior: InodeValue,
+        current: InodeValue,
+        bindings: &[(PathName, u64)],
+    ) -> Result<Vec<Option<InodeValue>>> {
+        let serials = if prior.content_root == current.content_root {
+            bindings.iter().map(|(_, serial)| Some(*serial)).collect()
+        } else {
+            let names: Vec<_> = bindings.iter().map(|(name, _)| name.clone()).collect();
+            lookup_many(
+                reader,
+                DirectoryRoot(prior.content_root),
+                &names,
+                &mut DirectoryReadWork::default(),
+            )
+            .map_err(lookup::content)?
+        };
+        let found: Vec<_> = serials.iter().flatten().copied().collect();
+        let mut values = self
+            .tree
+            .values(reader, &found)
+            .map_err(lookup::content)?
+            .into_iter();
+        serials
+            .into_iter()
+            .map(|serial| match serial {
+                None => Ok(None),
+                Some(_) => values
+                    .next()
+                    .flatten()
+                    .map(Some)
+                    .ok_or_else(|| lookup::failed("missing comparison inode")),
+            })
+            .collect()
+    }
+
+    fn file_time(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        value: &InodeValue,
+        prior: Option<InodeValue>,
+    ) -> Result<(i64, u32)> {
+        if let Some(prior) = prior {
+            let (equal, _) = Timing::disabled("export.compare", |timing| {
+                same_content(reader, &prior, value, u64::MAX, timing.child("bytes"))
+            });
+            if equal.map_err(lookup::content)? {
+                let meta = portable(reader, &prior)?;
+                return Ok((meta.mtime_seconds, meta.mtime_nanoseconds));
+            }
+        }
+        Ok(self.time)
+    }
 }
 
 /// Walks the pinned snapshot depth-first through `Cached` + `Memo`, encoding
@@ -127,14 +216,25 @@ pub(super) fn stream_snapshot(
     if root_value.kind != InodeKind::Directory {
         return Err(lookup::failed("snapshot root is not a directory"));
     }
+    let prior = if let Some(comparison) = &pinned.comparison {
+        let value = comparison
+            .tree
+            .value(&memo, comparison.tree.root_serial())
+            .map_err(lookup::content)?
+            .ok_or_else(|| lookup::failed("missing comparison root inode"))?;
+        if value.kind != InodeKind::Directory {
+            return Err(lookup::failed("comparison root is not a directory"));
+        }
+        Some(value)
+    } else {
+        None
+    };
     let mut part = Vec::with_capacity(PART_LIMIT.min(256 << 10));
     let mut counts = Counts::default();
     let mut stack = vec![DirFrame {
         rel: Vec::new(),
-        entry: EntryFacts {
-            serial: root_serial,
-            value: root_value,
-        },
+        value: root_value,
+        prior,
         after: None,
         pending: Vec::new().into_iter(),
         exhausted: false,
@@ -144,7 +244,7 @@ pub(super) fn stream_snapshot(
         if frame.pending.len() == 0 && !frame.exhausted {
             let page = list_after(
                 &memo,
-                DirectoryRoot(frame.entry.value.content_root),
+                DirectoryRoot(frame.value.content_root),
                 frame.after.as_ref(),
                 DIRECTORY_WINDOW,
                 DIRECTORY_BYTES,
@@ -158,20 +258,29 @@ pub(super) fn stream_snapshot(
                 .tree
                 .values(&memo, &serials)
                 .map_err(lookup::content)?;
+            let prior = match (&pinned.comparison, frame.prior) {
+                (Some(comparison), Some(directory)) => {
+                    comparison.children(&memo, directory, frame.value, &page.entries)?
+                }
+                _ => Vec::new(),
+            };
+            let prior = prior.into_iter().chain(std::iter::repeat(None));
             frame.pending = page
                 .entries
                 .into_iter()
                 .zip(values)
-                .map(|((name, serial), val)| (name, serial, val))
+                .zip(prior)
+                .map(|(((name, _), value), prior)| Child { name, value, prior })
                 .collect::<Vec<_>>()
                 .into_iter();
         }
-        let Some((name, serial, value)) = frame.pending.next() else {
+        let Some(Child { name, value, prior }) = frame.pending.next() else {
             let finished = stack.pop().expect("active directory frame");
             emit_meta(
                 &memo,
                 &finished.rel,
-                &finished.entry.value,
+                &finished.value,
+                None,
                 &mut part,
                 on_part,
             )?;
@@ -188,13 +297,20 @@ pub(super) fn stream_snapshot(
         if pinned.visibility.hidden_relative(&rel).is_some() {
             continue;
         }
+        let prior = prior.filter(|_| {
+            pinned
+                .comparison
+                .as_ref()
+                .is_some_and(|comparison| comparison.visibility.hidden_relative(&rel).is_none())
+        });
         match value.kind {
             InodeKind::Directory => {
                 counts.directories += 1;
                 push_record(Record::Directory { path: &rel }, &mut part, on_part)?;
                 stack.push(DirFrame {
                     rel,
-                    entry: EntryFacts { serial, value },
+                    value,
+                    prior: prior.filter(|entry| entry.kind == InodeKind::Directory),
                     after: None,
                     pending: Vec::new().into_iter(),
                     exhausted: false,
@@ -214,13 +330,13 @@ pub(super) fn stream_snapshot(
                     &mut part,
                     on_part,
                 )?;
-                emit_meta(&memo, &rel, &value, &mut part, on_part)?;
+                emit_entry_meta(pinned, &memo, &rel, &value, prior, &mut part, on_part)?;
             }
             InodeKind::RegularFile => {
                 counts.files += 1;
                 let file_bytes = emit_file(&cached, &rel, &value, &mut part, on_part)?;
                 counts.bytes += file_bytes;
-                emit_meta(&memo, &rel, &value, &mut part, on_part)?;
+                emit_entry_meta(pinned, &memo, &rel, &value, prior, &mut part, on_part)?;
             }
         }
     }
@@ -228,26 +344,49 @@ pub(super) fn stream_snapshot(
     Ok(counts)
 }
 
-fn emit_meta(
-    reader: &dyn AuthenticatedObjects,
-    rel: &[u8],
-    value: &InodeValue,
-    part: &mut Vec<u8>,
-    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    let meta = read_portable(
+fn portable(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> Result<PortableMetadata> {
+    read_portable(
         reader,
         value.metadata_root,
         value.kind,
         &mut AttributeReadWork::default(),
     )
-    .map_err(lookup::content)?;
+    .map_err(lookup::content)
+}
+
+fn emit_entry_meta(
+    pinned: &PinnedSnapshot,
+    reader: &dyn AuthenticatedObjects,
+    rel: &[u8],
+    value: &InodeValue,
+    prior: Option<InodeValue>,
+    part: &mut Vec<u8>,
+    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let time = pinned
+        .comparison
+        .as_ref()
+        .map(|comparison| comparison.file_time(reader, value, prior))
+        .transpose()?;
+    emit_meta(reader, rel, value, time, part, on_part)
+}
+
+fn emit_meta(
+    reader: &dyn AuthenticatedObjects,
+    rel: &[u8],
+    value: &InodeValue,
+    time: Option<(i64, u32)>,
+    part: &mut Vec<u8>,
+    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let meta = portable(reader, value)?;
+    let (seconds, nanoseconds) = time.unwrap_or((meta.mtime_seconds, meta.mtime_nanoseconds));
     push_record(
         Record::Meta {
             path: rel,
             mode: meta.mode,
-            seconds: meta.mtime_seconds,
-            nanoseconds: meta.mtime_nanoseconds,
+            seconds,
+            nanoseconds,
         },
         part,
         on_part,

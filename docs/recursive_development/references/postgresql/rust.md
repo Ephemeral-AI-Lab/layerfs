@@ -137,11 +137,13 @@ source on the host mount in both):
   files get the merge Commit's time. Unchanged files in that Commit keep their
   time so Cargo can reuse their outputs. A metadata-only fast-forward keeps
   the incoming snapshot's metadata.
-- Older runtimes preserve source timestamps across merges. Published and
-  exported snapshots also preserve their stored timestamps. If an older
-  timestamp reaches a warm target after a merge on an older runtime, a
-  publish, a GitHub sync, or an export, run `cargo clean -p` for the
-  affected crates before building.
+- Publication also stamps content changes against the previous `main`, including
+  a delayed Git-import Workspace Commit. With a runtime that predates either
+  stamping rule, run `cargo clean -p` for the affected crates after that transition.
+- For a warm target used with exports, pass `project export --build-against C`
+  with the stored Commit or Layer that fed the target. Use the same source
+  path and an absent or empty destination. A faithful export keeps its stored
+  times and may require cleaning the affected crates.
 - Throwaway verification output can go to Sandbox-local disk outside the
   mount (`CARGO_TARGET_DIR=/layerfs/home/<agent>-verify`): never committed,
   kept while the Sandbox lives, but not warm from `base`.

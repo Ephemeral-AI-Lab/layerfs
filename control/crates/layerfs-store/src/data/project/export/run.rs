@@ -39,6 +39,8 @@ pub struct ProjectExport {
     /// The Commit of the Branch's history exported instead of its head: a
     /// full id or a prefix of 8 or more characters.
     pub at: Option<String>,
+    /// The snapshot feeding the existing build, named by Commit or Layer id.
+    pub build_against: Option<String>,
 }
 
 /// What one export pins: its Branch and, when given, the Commit.
@@ -46,6 +48,7 @@ pub struct ProjectExport {
 struct Pin<'a> {
     branch: &'a str,
     at: Option<&'a str>,
+    build: Option<(&'a str, (i64, u32))>,
 }
 
 /// Summary of the pinned snapshot and exported tree counts.
@@ -63,9 +66,20 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
     let destination_text = request.destination.as_str();
     let branch = request.branch.as_deref().unwrap_or(MAIN);
     validate_branch_arg(branch)?;
+    let build = if let Some(against) = request.build_against.as_deref() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(layerfs_store_service::lookup::failed)?;
+        let seconds =
+            i64::try_from(now.as_secs()).map_err(layerfs_store_service::lookup::failed)?;
+        Some((against, (seconds, now.subsec_nanos())))
+    } else {
+        None
+    };
     let pin = Pin {
         branch,
         at: request.at.as_deref(),
+        build,
     };
     let destination = check_destination(&home, destination_text)?;
     let target = resolve::target(&home, project)?;
@@ -126,7 +140,7 @@ fn export_in_process(
     dest: &Path,
 ) -> Result<SnapshotSummary> {
     crate::admin::open::service::with_service(open_args, |service| {
-        let pinned = pin_snapshot(service, project, pin.branch, pin.at)?;
+        let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.build)?;
         let mut writer = LocalWriter::start(context, dest)?;
         let counts = stream_snapshot(&pinned, &mut |part| writer.write_part(context, part))?;
         let counts = writer.finish(context, dest, counts)?;
@@ -152,6 +166,7 @@ fn export_on_worker(
         project: target.project.clone(),
         branch: Some(pin.branch.to_owned()),
         at: pin.at.map(str::to_owned),
+        build: pin.build.map(|(against, time)| (against.to_owned(), time)),
         store_record: Some(record.to_record().clone()),
     }
     .encode();
@@ -173,6 +188,12 @@ fn export_on_worker(
             None => Ok(()),
         }
     })?;
+    if pin.build.is_some() && !value.get_bool("build_times") {
+        return Err(refused(
+            "Unsupported",
+            "worker did not apply export build timestamps",
+        ));
+    }
     let expected = worker_counts(&value)?;
     let w = match writer {
         Some(w) => w,
@@ -202,7 +223,11 @@ pub fn in_worker(
     let _lease = lease::hold_locked(&root, store)?;
     let open = OpenArgs::in_root(&root, store, request.store_record.clone()).with_project(project);
     crate::admin::open::service::with_service(&open, |service| {
-        let pinned = pin_snapshot(service, project, branch, request.at.as_deref())?;
+        let build = request
+            .build
+            .as_ref()
+            .map(|(against, time)| (against.as_str(), *time));
+        let pinned = pin_snapshot(service, project, branch, request.at.as_deref(), build)?;
         events(SdkValue::map([("phase", SdkValue::text("prepare"))]))?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
@@ -211,6 +236,7 @@ pub fn in_worker(
             ("snapshot", SdkValue::text(&pinned.label)),
             ("node", SdkValue::text(&pinned.node)),
             ("root", SdkValue::text(&pinned.root)),
+            ("build_times", SdkValue::Bool(build.is_some())),
             ("files", SdkValue::Int(counts.files as i64)),
             ("directories", SdkValue::Int(counts.directories as i64)),
             ("symlinks", SdkValue::Int(counts.symlinks as i64)),

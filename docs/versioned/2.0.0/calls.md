@@ -452,9 +452,31 @@ includes binary files, empty directories, `.git`, ignored files, symlinks,
 permission bits and nanosecond `mtime` where the host supports them. Host
 name/case collisions are `Conflict`, rather than silent overwrites.
 
+For an existing build target, add `--build-against <id>` with the Commit
+or Layer that fed that target. Use `build_against` in Node options and MCP
+tool input. The export gives changed files fresh mtimes, keeps the
+comparison snapshot's times for equal files, and leaves the stored snapshots
+untouched. Omit the option for faithful export.
+
 ```bash
 # Example, not run: /exports exists and /exports/api is absent or empty.
 layerfs project export shop/api /exports/api --branch agent --progress
+```
+
+From Python, run the same command with a subprocess:
+
+```python
+import subprocess
+
+def export_for_build(project, destination, branch, previous_commit):
+    return subprocess.run(
+        [
+            "layerfs", "project", "export", project, destination,
+            "--branch", branch, "--build-against", previous_commit,
+        ],
+        check=True,
+        timeout=120,
+    )
 ```
 
 Short: `{ file_count, size }` (`size` the bytes written); long adds

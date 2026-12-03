@@ -44,9 +44,10 @@ layerfs branch remove <store>/<repo> sync-<stamp>
 - **Cost:** six commits took 3 s to fetch and merge, 0.17 s to commit and
   0.06 s to publish; a sync with nothing new took about 1.5 s in all.
 - **After a sync that changed code**, refresh the build bases when a build
-  needs them ([rust.md](rust.md#growth-and-reset)). A publication carries
-  the source Commit's timestamps. If they predate an existing build,
-  clean the affected crates ([rust.md](rust.md#keep-it-small-and-warm)).
+  needs them ([rust.md](rust.md#growth-and-reset)). The published Layer stamps
+  changed files relative to the previous `main`. Runtimes predating publication
+  stamping require a clean of the affected crates when timestamps precede an
+  existing build ([rust.md](rust.md#keep-it-small-and-warm)).
 
 In the #887 lab, `lab/bin/sync-main` runs these steps. With `--docker`, git
 runs in a Docker Sandbox instead of on a host mount.

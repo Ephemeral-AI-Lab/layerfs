@@ -68,6 +68,10 @@ the library refuses comes back as its own `InvalidInput` (`out of scope: …`)
 
 ## Export allowlist
 
+The `project_export` tool accepts `build_against`, the id or prefix of the
+comparison snapshot for a warm build. Its destination uses the same
+allowlist as a faithful export. [Export contract](../sdk/project.md#projectexport)
+
 `project_export` writes to a path on the machine running this server, and the
 client picks the path, so the operator names where it may write at launch
 ([`export-roots.js`](../../../../api/mcp/src/export-roots.js)).

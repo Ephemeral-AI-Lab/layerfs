@@ -164,6 +164,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "export this Commit instead of the Branch's head",
     ),
     (
+        "project.export",
+        "build_against",
+        "refresh changed file times relative to this Commit or Layer",
+    ),
+    (
         "*",
         "full",
         "every level below, each node with its own check; else the node and its direct children",

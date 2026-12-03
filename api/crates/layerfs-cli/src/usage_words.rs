@@ -43,6 +43,7 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
 const WORDS: &[(&str, &str)] = &[
     ("access_key", "K"),
     ("at", "C"),
+    ("build_against", "C"),
     ("branch", "B"),
     ("bucket", "B"),
     ("call", "C"),

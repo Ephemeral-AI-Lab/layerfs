@@ -1,4 +1,4 @@
-//! Destination-relative file times for an explicit Branch merge.
+//! Destination-relative file times for Branch merges and publications.
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
@@ -16,7 +16,7 @@ use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::attribute::{portable_root, read_portable, AttributeReadWork};
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
-use crate::object::{AuthenticatedObjects, FinalizedConsumer};
+use crate::object::{AuthenticatedObjects, DiscardingConsumer, FinalizedConsumer};
 use crate::IndexedConstructionBacking;
 
 /// The destination-relative result of stamping the merge.
@@ -39,6 +39,58 @@ pub fn stamp_branch_merge(
     records: &mut dyn IndexedConstructionBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
+    stamp(
+        reader,
+        consumer,
+        before,
+        after,
+        Clock::Merge(time),
+        records,
+        timing,
+    )
+}
+
+/// Prepares a publication root against main. A single-link file that is
+/// replaced with identical bytes keeps the destination path's time.
+pub fn stamp_publication(
+    reader: &dyn AuthenticatedObjects,
+    consumer: &mut dyn FinalizedConsumer,
+    before: FilesystemRootId,
+    after: FilesystemRootId,
+    time: (i64, u32),
+    records: &mut dyn IndexedConstructionBacking,
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<FilesystemRootId> {
+    Ok(stamp(
+        reader,
+        consumer,
+        before,
+        after,
+        Clock::Publication(time),
+        records,
+        timing,
+    )?
+    .root)
+}
+
+enum Clock {
+    Merge((i64, u32)),
+    Publication((i64, u32)),
+}
+
+fn stamp(
+    reader: &dyn AuthenticatedObjects,
+    consumer: &mut dyn FinalizedConsumer,
+    before: FilesystemRootId,
+    after: FilesystemRootId,
+    clock: Clock,
+    records: &mut dyn IndexedConstructionBacking,
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<BranchMergeTime> {
+    let (time, keep_replacement_time) = match clock {
+        Clock::Merge(time) => (time, false),
+        Clock::Publication(time) => (time, true),
+    };
     if before == after {
         return Ok(BranchMergeTime {
             root: after,
@@ -62,6 +114,7 @@ pub fn stamp_branch_merge(
         spill: &spill,
         directories: SpillStack::new(&spill),
         time,
+        keep_replacement_time,
         content_changed: false,
     };
     inode_differences(
@@ -76,7 +129,11 @@ pub fn stamp_branch_merge(
                     if let Some(old) = old.filter(|old| {
                         old.kind == InodeKind::Directory && old.content_root != new.content_root
                     }) {
-                        edit.replaced_names(&before, &result, *old, *new)?;
+                        if keep_replacement_time {
+                            edit.defer_names(serial, *old, serial, *new)?;
+                        } else {
+                            edit.replaced_names(&before, &result, *old, *new)?;
+                        }
                     }
                 }
                 InodeKind::RegularFile | InodeKind::Symlink => {
@@ -121,6 +178,87 @@ pub fn stamp_branch_merge(
     })
 }
 
+/// Qualifies a Layer's publication root against the source Commit. Only
+/// regular-file and symlink mtimes may differ; opaque attributes and inode
+/// metadata representation must stay intact.
+pub fn verify_publication_times(
+    reader: &dyn AuthenticatedObjects,
+    source: FilesystemRootId,
+    published: FilesystemRootId,
+) -> ContentResult<()> {
+    if source == published {
+        return Ok(());
+    }
+    let source = TreeTable::open(reader, source)?;
+    let published = TreeTable::open(reader, published)?;
+    let invalid = || ContentError::InvalidRecord("publication changed more than file times");
+    if source.root.scope() != published.root.scope()
+        || source.root_serial() != published.root_serial()
+    {
+        return Err(invalid());
+    }
+    let mut sink = DiscardingConsumer::new();
+    let mut objects = FilesystemObjects::new(reader, &mut sink);
+    inode_differences(
+        reader,
+        Some(&source),
+        &published,
+        &mut DifferenceWork::default(),
+        |_, old, new| {
+            let (Some(old), Some(new)) = (old, new) else {
+                return Err(invalid());
+            };
+            if old.kind == InodeKind::Directory || old.kind != new.kind {
+                return Err(invalid());
+            }
+            let meta = read_portable(
+                reader,
+                new.metadata_root,
+                new.kind,
+                &mut AttributeReadWork::default(),
+            )?;
+            let expected = with_time(
+                reader,
+                &mut objects,
+                *old,
+                (meta.mtime_seconds, meta.mtime_nanoseconds),
+            )?;
+            if expected != *new {
+                return Err(invalid());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn with_time(
+    reader: &dyn AuthenticatedObjects,
+    objects: &mut FilesystemObjects<'_>,
+    mut value: InodeValue,
+    time: (i64, u32),
+) -> ContentResult<InodeValue> {
+    let mut metadata = read_portable(
+        reader,
+        value.metadata_root,
+        value.kind,
+        &mut AttributeReadWork::default(),
+    )?;
+    if (metadata.mtime_seconds, metadata.mtime_nanoseconds) != time {
+        (metadata.mtime_seconds, metadata.mtime_nanoseconds) = time;
+        value.metadata_root = match value.metadata_root {
+            InodeMetadata::Inline(_) => InodeMetadata::Inline(metadata),
+            InodeMetadata::Root(root) => InodeMetadata::Root(portable_root(
+                reader,
+                objects,
+                value.kind,
+                metadata,
+                Some(root),
+            )?),
+        };
+    }
+    Ok(value)
+}
+
 struct Edit<'a, 'objects, 'records, 'spill> {
     reader: &'a dyn AuthenticatedObjects,
     objects: &'objects mut FilesystemObjects<'a>,
@@ -129,6 +267,7 @@ struct Edit<'a, 'objects, 'records, 'spill> {
     spill: &'spill Spill<'records>,
     directories: SpillStack,
     time: (i64, u32),
+    keep_replacement_time: bool,
     content_changed: bool,
 }
 
@@ -154,28 +293,31 @@ impl Edit<'_, '_, '_, '_> {
         self.set_time(serial, value, self.time)
     }
 
-    fn set_time(
-        &mut self,
-        serial: u64,
-        mut value: InodeValue,
-        time: (i64, u32),
-    ) -> ContentResult<()> {
-        let mut metadata = self.metadata(&value)?;
-        if (metadata.mtime_seconds, metadata.mtime_nanoseconds) == time {
-            return Ok(());
+    fn set_time(&mut self, serial: u64, value: InodeValue, time: (i64, u32)) -> ContentResult<()> {
+        let stamped = with_time(self.reader, self.objects, value, time)?;
+        if stamped != value {
+            self.plan.value(serial, stamped)?;
         }
-        (metadata.mtime_seconds, metadata.mtime_nanoseconds) = time;
-        value.metadata_root = match value.metadata_root {
-            InodeMetadata::Inline(_) => InodeMetadata::Inline(metadata),
-            InodeMetadata::Root(root) => InodeMetadata::Root(portable_root(
-                self.reader,
-                self.objects,
-                value.kind,
-                metadata,
-                Some(root),
-            )?),
-        };
-        self.plan.value(serial, value)
+        Ok(())
+    }
+
+    fn defer_names(
+        &mut self,
+        old_serial: u64,
+        old: InodeValue,
+        serial: u64,
+        new: InodeValue,
+    ) -> ContentResult<()> {
+        let mut row = Vec::new();
+        put_entry(
+            &mut row,
+            &EntryFacts {
+                serial: old_serial,
+                value: old,
+            },
+        );
+        put_entry(&mut row, &EntryFacts { serial, value: new });
+        self.directories.push(self.spill, row)
     }
 
     // A file can replace another file at a name without its own inode changing
@@ -234,19 +376,17 @@ impl Edit<'_, '_, '_, '_> {
             };
             if new.kind == InodeKind::Directory {
                 if old.kind == InodeKind::Directory && old.content_root != new.content_root {
-                    let mut row = Vec::new();
-                    put_entry(
-                        &mut row,
-                        &EntryFacts {
-                            serial: old_serial,
-                            value: old,
-                        },
-                    );
-                    put_entry(&mut row, &EntryFacts { serial, value: new });
-                    self.directories.push(self.spill, row)?;
+                    self.defer_names(old_serial, old, serial, new)?;
                 }
             } else if !self.same_bytes(&old, &new)? {
                 self.mark_changed(serial, new)?;
+            } else if self.keep_replacement_time && new.namespace_ref_count == 1 {
+                // This is the inode's only path. Override its provisional
+                // stamp with the time seen at the same path on main.
+                let prior = self.metadata(&old)?;
+                let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
+                let kept = with_time(self.reader, self.objects, new, time)?;
+                self.plan.value(serial, kept)?;
             }
         }
         Ok(())

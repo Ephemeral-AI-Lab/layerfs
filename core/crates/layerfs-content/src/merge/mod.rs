@@ -10,7 +10,9 @@ pub(crate) mod roots;
 pub mod rule;
 pub(crate) mod serial;
 
-pub use branch_time::{stamp_branch_merge, BranchMergeTime};
+pub use branch_time::{
+    stamp_branch_merge, stamp_publication, verify_publication_times, BranchMergeTime,
+};
 pub use decide::markers::paths_with_markers;
 pub use decide::text::{has_markers, merge3, Hunk, TextMerge};
 pub use outcome::{Conflict, ConflictKind, LwwDecision, MergeInput, MergeOutcome, RulesFrom, Side};

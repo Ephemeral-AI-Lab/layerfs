@@ -261,7 +261,15 @@ Publishes the Branch's head, or with `--at` one Commit of its history, as
 `main`'s next head. `commit` is `main`'s new head. A Commit `main` already
 holds, or whose tree equals `main`'s head, answers `unchanged` with
 `main`'s head. `previous` is `main`'s head before, when it was not the
-Branch's base.
+Branch's base. The new Layer prepares file mtimes relative to the
+previous `main`: new or content-changed inodes get the publication clock,
+and unchanged inodes retain the destination's time. A byte-identical
+replacement at the same path also keeps that time when its new inode has
+one link. The Layer's `root`
+is its own immutable tree. `source_commit` still identifies the original
+Branch Commit, including when that Commit came from a Git checkout in a
+Workspace. Historical pins read the metadata recorded by their own roots
+([`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs)).
 
 Without `--force` the publish is refused `Conflict` when `main` gained a
 publication since the Branch forked, so no work on `main` is dropped: merge

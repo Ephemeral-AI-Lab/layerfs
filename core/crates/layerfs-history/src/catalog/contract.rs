@@ -595,6 +595,19 @@ pub trait HistoryCatalog: Send + Sync {
     /// The Commit is the Branch's head or one its head holds.
     fn add_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
 
+    /// Publishes a reference-closed root prepared from the source Commit for
+    /// the expected stack head. Only file mtimes may differ from the source
+    /// root. The source Commit remains the provenance of the new Layer.
+    fn add_layer_with_root(
+        &self,
+        _request: &AddLayerRequest,
+        _root: layerfs_content::ObjectId,
+    ) -> HistoryResult<AddLayerOutcome> {
+        Err(crate::error::HistoryError::Unsupported(
+            "prepared Layer root",
+        ))
+    }
+
     /// Creates a Branch from a merge of two sides, atomically.
     fn merge_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
 

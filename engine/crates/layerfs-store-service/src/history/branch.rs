@@ -14,7 +14,9 @@ use crate::lookup::{
 use crate::store::{CommitError, Store};
 use layerfs_content::{
     filesystem::FilesystemRootId,
-    merge::{merge_roots, stamp_branch_merge, MergeInput, MergeUnit, RulesFrom, Units},
+    merge::{
+        merge_roots, stamp_branch_merge, stamp_publication, MergeInput, MergeUnit, RulesFrom, Units,
+    },
 };
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
@@ -668,24 +670,41 @@ pub fn publish(
     // so a publication that lands between the check above and the write is
     // not overwritten: it is refused instead. `force` asks for the previous
     // overwrite-only behavior, still CAS'd against a concurrent publication.
-    let outcome = store
-        .history()
-        .add_layer(&AddLayerRequest {
-            stack: stack.id,
-            branch: branch.id,
-            commit,
-            expected_stack_head: stack.head_layer,
-            expected_branch_base: branch.base_layer,
-        })
-        .map_err(|error| match (error.cause(), expected_base) {
-            (HistoryError::StackMoved { actual, .. }, Some(expected)) => {
-                moved_base(expected, *actual)
-            }
-            (HistoryError::StackMoved { actual, .. }, None) if !force => {
-                skipped(branch, branch.base_layer, *actual)
-            }
-            _ => history(error),
-        })?;
+    let catalog = store.history();
+    let request = AddLayerRequest {
+        stack: stack.id,
+        branch: branch.id,
+        commit,
+        expected_stack_head: stack.head_layer,
+        expected_branch_base: branch.base_layer,
+    };
+    let outcome = if catalog
+        .published_layer(branch.id, commit)
+        .map_err(history)?
+        .is_some()
+    {
+        // Revalidate the stored publication without preparing another root.
+        catalog.add_layer(&request)
+    } else {
+        let admission = super::gc_admission::SharedIntent::begin_publication(
+            catalog,
+            stack,
+            branch.name.as_str(),
+        )?;
+        let root = publication_root(store, stack, commit)?;
+        let result = catalog.add_layer_with_root(&request, root.0);
+        if result.is_ok() {
+            admission.release()?;
+        }
+        result
+    }
+    .map_err(|error| match (error.cause(), expected_base) {
+        (HistoryError::StackMoved { actual, .. }, Some(expected)) => moved_base(expected, *actual),
+        (HistoryError::StackMoved { actual, .. }, None) if !force => {
+            skipped(branch, branch.base_layer, *actual)
+        }
+        _ => history(error),
+    })?;
     Ok(match outcome {
         AddLayerOutcome::Added { layer } => {
             // The overwritten Layers are read after the publication, one
@@ -728,6 +747,55 @@ pub fn publish(
     })
 }
 
+// The Layer inherits the source Commit's visibility serial. Compare against
+// the visible destination, and keep the original source tree's bindings in
+// the published root so it can still apply its own whiteouts by that serial.
+fn publication_root(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    commit: CommitId,
+) -> Result<FilesystemRootId, SdkRefusal> {
+    let previous = NodeId::Layer(stack.head_layer);
+    let before = FilesystemRootId(root(store, previous)?);
+    let after = FilesystemRootId(root(store, NodeId::Commit(commit))?);
+    if before == after {
+        return Ok(after);
+    }
+    let storage = store.producer().map_err(args::failed)?;
+    let save = storage.begin_save().map_err(args::failed)?;
+    let reader = store.ports(stack.scope);
+    let before = super::whiteout::derive_root(store, stack.id, &*reader, &save, previous, before)
+        .map_err(super::whiteout::refusal)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(args::failed)?;
+    let time = (
+        i64::try_from(now.as_secs()).map_err(args::failed)?,
+        now.subsec_nanos(),
+    );
+    let (stamped, scratch) = crate::telemetry::timed("branch.publish.time", |timing| {
+        store.merge_records(|records| {
+            stamp_publication(
+                &save,
+                &mut save.sink(),
+                before,
+                after,
+                time,
+                records,
+                timing,
+            )
+        })
+    })
+    .map_err(args::failed)?;
+    let stamped = stamped.map_err(|error| match scratch {
+        Some(failure) => args::failed(failure),
+        None => args::content(error),
+    })?;
+    let saved = save.finish().map_err(args::failed)?;
+    store.note_save(&saved);
+    Ok(stamped)
+}
+
 /// The answer for a Commit already published as `layer`.
 fn up_to_date(layer: LayerId) -> SdkValue {
     SdkValue::map([
@@ -750,8 +818,14 @@ fn safe_to_publish(
         return Ok(true);
     }
     let head = args::layer(store, stack.head_layer)?;
-    if head.root == root(store, NodeId::Commit(commit))? {
+    let candidate = root(store, NodeId::Commit(commit))?;
+    if head.root == candidate {
         return Ok(true);
+    }
+    if let Some(source) = head.source_commit {
+        if commit == source || candidate == root(store, NodeId::Commit(source))? {
+            return Ok(true);
+        }
     }
     if head.stack != stack.id || head.source_branch != Some(branch.id) {
         return Ok(false);

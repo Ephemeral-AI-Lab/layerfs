@@ -323,7 +323,15 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn add_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome> {
-        self.write(|tx| layerstack::add_layer(tx, request))
+        self.write(|tx| layerstack::add_layer(tx, request, None))
+    }
+
+    fn add_layer_with_root(
+        &self,
+        request: &AddLayerRequest,
+        root: layerfs_content::ObjectId,
+    ) -> HistoryResult<AddLayerOutcome> {
+        self.write(|tx| layerstack::add_layer(tx, request, Some(root)))
     }
 
     fn merge_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {

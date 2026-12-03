@@ -206,7 +206,8 @@ pub struct LayerRecord {
     pub root: ObjectId,
     /// Branch that published it; absent only for genesis.
     pub source_branch: Option<BranchId>,
-    /// Commit whose root was published; absent only for genesis.
+    /// Source Commit of the publication; absent only for genesis. The Layer
+    /// may have destination-relative file mtimes.
     pub source_commit: Option<CommitId>,
     /// Complete logical regular-file bytes, counting every hardlink path.
     pub logical: u64,

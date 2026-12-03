@@ -860,6 +860,138 @@ fn branch_selection_and_pinned_snapshot_under_concurrent_writes() {
     }
 }
 
+#[test]
+fn warm_cargo_rebuilds_when_exporting_an_older_snapshot_for_build() {
+    let home = private_home("cargo-home");
+    let source = tempdir("cargo-src");
+    let output = tempdir("cargo-out");
+    let dest = output.join("src");
+    let target = output.join("target");
+    let project = "shop/app";
+    let manifest = "[package]\nname = \"export-clock\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let older = "fn main() { println!(\"older\"); }\n";
+    let newer = "fn main() { println!(\"newer\"); }\n";
+    std::fs::create_dir(source.join("src")).unwrap();
+    std::fs::write(source.join("src/main.rs"), older).unwrap();
+    std::fs::write(source.join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(
+        source.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"export-clock\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    set_mtime(&source.join("src/main.rs"), 123, 456);
+    set_mtime(&source.join("Cargo.toml"), 789, 123);
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t(project)),
+            ("folder", t(source.to_str().unwrap())),
+        ],
+    );
+    ok(
+        &home,
+        "branch.fork",
+        &[("project", t(project)), ("name", t("current"))],
+    );
+    for (path, contents) in [
+        ("/src/main.rs", newer),
+        ("/Cargo.toml", "[temporary]\n"),
+        ("/Cargo.toml", manifest),
+    ] {
+        ok(
+            &home,
+            "file.write",
+            &[
+                ("project", t(project)),
+                ("branch", t("current")),
+                ("path", t(path)),
+                ("content", t(contents)),
+            ],
+        );
+    }
+    let export = |branch, build_against: Option<&str>| {
+        let mut args = vec![
+            ("project", t(project)),
+            ("branch", t(branch)),
+            ("destination", t(dest.to_str().unwrap())),
+        ];
+        args.extend(build_against.map(|id| ("build_against", t(id))));
+        ok(&home, "project.export", &args)
+    };
+    let build = || {
+        let result = std::process::Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "--quiet",
+                "-j",
+                "4",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = std::process::Command::new(target.join("debug/export-clock"))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let manifest_path = dest.join("Cargo.toml");
+    let source_path = dest.join("src/main.rs");
+    let baseline = export("current", None);
+    let baseline_id = baseline.get_text("commit").unwrap();
+    assert_eq!(build(), "newer\n");
+    let built = modified(&target.join("debug/export-clock"));
+    let unchanged_time = modified(&manifest_path);
+    std::fs::remove_dir_all(&dest).unwrap();
+
+    let historical = export("main", None);
+    let recorded_source = modified(&source_path);
+    let recorded_manifest = modified(&manifest_path);
+    assert!(recorded_source < built);
+    assert_ne!(recorded_manifest, unchanged_time);
+    assert_eq!(std::fs::read_to_string(&source_path).unwrap(), older);
+    assert_eq!(
+        build(),
+        "newer\n",
+        "faithful export reproduces the stale build"
+    );
+    std::fs::remove_dir_all(&dest).unwrap();
+
+    let build_export = export("main", Some(baseline_id));
+    assert_eq!(
+        build_export, historical,
+        "both calls identify the stored snapshot"
+    );
+    assert_eq!(std::fs::read_to_string(&source_path).unwrap(), older);
+    assert_eq!(
+        build(),
+        "older\n",
+        "Cargo must rebuild for the older source"
+    );
+    assert!(modified(&source_path) > built);
+    assert_eq!(modified(&manifest_path), unchanged_time);
+    std::fs::remove_dir_all(&dest).unwrap();
+
+    assert_eq!(export("main", None), historical);
+    assert_eq!(modified(&source_path), recorded_source);
+    assert_eq!(modified(&manifest_path), recorded_manifest);
+    for directory in [home, source, output] {
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 fn move_store_file(from: &Path, to: &Path, store: &str) {
     let source = paths::store_dir(from, store);
     let target = paths::store_dir(to, store);
@@ -933,7 +1065,7 @@ fn worker_sqlite_export_and_midstream_disconnect_cleanup() {
     ok(&home, "store.create", &[("name", t("shop"))]);
     let source = tempdir("wk-src");
     let _big = populate_sample(&source);
-    ok(
+    let initialized = ok(
         &home,
         "project.init",
         &[
@@ -1026,6 +1158,18 @@ fn worker_sqlite_export_and_midstream_disconnect_cleanup() {
         "only the published destination directory remains"
     );
 
+    let built = out_parent.join("worker-build");
+    ok(
+        &home,
+        "project.export",
+        &[
+            ("project", t("shop/app")),
+            ("destination", t(built.to_str().unwrap())),
+            ("build_against", t(initialized.get_text("commit").unwrap())),
+        ],
+    );
+    assert_same_tree(&source, &built);
+    unlock_readonly(&built);
     unlock_readonly(&source);
     unlock_readonly(&dest);
     for d in [home, root, source, out_parent] {

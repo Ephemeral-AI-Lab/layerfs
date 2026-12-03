@@ -76,7 +76,7 @@ or any process, memory, socket or stdout/stderr state.
 | Create a project | `initialize_layerstack` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
 | Fork | `fork(ForkRequest)`: from `Layer(id)` (no head) or `Commit { branch, commit }`, which must be in that Branch's ancestry, else `NotInHistory` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs) |
 | Commit | `commit_branch(CommitRequest)` against the expected head and base | [`commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs) |
-| Publish | `add_layer`: the Commit's root becomes the stack head (overwrite-only at this level; the SDK's `branch.publish` refuses a stale base first unless `force`); Layers it does not contain are counted in `overwrote_count` and paged by `overwritten` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
+| Publish | `add_layer` uses the Commit's root. `add_layer_with_root` accepts a root whose file times were prepared for the expected stack head. Both preserve the source Commit and use the Layer's effective root for identity. The SDK checks the stale-Branch policy. Layers the source does not contain are counted in `overwrote_count` and paged by `overwritten`. | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
 | Merge | `merge_branch`: a new Branch whose first state is a node (fast-forward) or a two-parent Commit | [`merge.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/merge.rs) |
 | Remove | `remove_layerstack`: the one removal; packs, objects, file digests and the allocation scope stay | [`removal.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/removal.rs) |
 
@@ -118,7 +118,7 @@ database. `HistoryCatalogConfig` holds `binding_key` (1–128 bytes, hashed into
 | Point reads | `layer_stack[_named]`, `branch[_named]`, `branch_snapshot`, `commit`, `layer`, `published_layer` (the Layer a Branch's Commit was published as) |
 | Paged reads | `layer_stacks`, `branches`, `commit_history`, `layer_history`, `overwritten` |
 | Ancestry | `merge_base`, `is_ancestor` |
-| Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `merge_branch`, `remove_layerstack`, `reserve_inodes` |
+| Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `remove_layerstack`, `reserve_inodes` |
 | Lane | `publish_lane`: a `PublishLane` hold released on drop |
 | Facts and hints | `statistics`, `record_init`, `record_bindings`, `bindings_of`, `record_file_digests`, `file_roots` (≤ `FILE_DIGEST_WINDOW` 1,024 pairs) |
 | Saved queries | `query_authenticator`: keyed BLAKE3 in `layerfs/saved-query/v1`, binding `CatalogId` and incarnation, payload ≤ 16 KiB ([`query.rs`](../../../../core/crates/layerfs-history/src/catalog/query.rs)) |

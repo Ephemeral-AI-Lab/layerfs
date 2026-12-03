@@ -75,7 +75,7 @@ test("a real workflow, refusals, progress, scope and the two profiles", async ()
     const exported = await call(
       server.client,
       "project_export",
-      { project: "shop/api", destination: box.out, branch: "merged" },
+      { project: "shop/api", destination: box.out, branch: "merged", build_against: project.commit },
       { progress: true },
     );
     // project.export answers its counts; the merged Branch's new.txt below shows which Branch it wrote

@@ -106,7 +106,7 @@ root
 
 ## Export (`export/`)
 
-`project.export(project, destination, {branch})` writes a project's
+`project.export(project, destination, {branch, at, build_against})` writes a project's
 committed Branch snapshot (default `main`) to a local folder on the
 caller's host, on all three routes: host-machine SQLite and PostgreSQL in this
 process, SQLite behind a worker
@@ -115,7 +115,8 @@ process, SQLite behind a worker
 ```text
  check destination (before any Store or staging)
  resolve, lease::claim
- pin the Branch's snapshot -> depth-first walk -> tree records
+ pin selected snapshot and optional comparison
+   -> depth-first walk with paired directory pages -> tree records
      (here, or worker op project.export streaming parts as events)
  one writer applies records strictly into <parent>/.layerfs-export-<id>
  rename staging -> destination           progress prepare/export/finalize
@@ -127,6 +128,7 @@ process, SQLite behind a worker
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
 | Staging | hidden sibling `.layerfs-export-<id>`, removed (including 0555 folders) unless committed by the one rename | same |
 | Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `write_exported` |
+| Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Progress | `prepare`, `export`, `finalize`, at most every 200 ms | [`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs) |
 

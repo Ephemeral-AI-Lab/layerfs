@@ -28,7 +28,12 @@ pub(crate) const CALL: Call = call(
     "project",
     "export",
     &[a("project", Project), a("destination", Text)],
-    &[opt("branch", Name), opt("at", Name), PROGRESS],
+    &[
+        opt("branch", Name),
+        opt("at", Name),
+        opt("build_against", Name),
+        PROGRESS,
+    ],
     "export a Branch's committed tree to a folder on this computer",
     run,
 )
@@ -42,6 +47,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         destination: text("destination").unwrap_or_default(),
         branch: text("branch"),
         at: text("at"),
+        build_against: text("build_against"),
     };
     let (home, events) = context.parts();
     export(home, events, &request)

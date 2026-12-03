@@ -94,6 +94,8 @@ pub struct ExportFrame {
     /// The Commit of the Branch's history exported instead of its head: a
     /// full id or a prefix of 8 or more characters.
     pub at: Option<String>,
+    /// Build export: comparison node reference and caller's Unix time.
+    pub build: Option<(String, (i64, u32))>,
     /// The Store's record.
     pub store_record: Option<SdkValue>,
 }
@@ -239,8 +241,8 @@ impl StageFrame {
 }
 
 impl ExportFrame {
-    /// The `project.export` frame: `{ store, project, branch?, at?,
-    /// store_record? }`.
+    /// The `project.export` frame carries the Store and project, optional
+    /// snapshot selection, and optional comparison reference and caller time.
     pub fn encode(&self) -> SdkValue {
         let mut fields = vec![
             ("store", SdkValue::text(self.store.as_str())),
@@ -252,6 +254,11 @@ impl ExportFrame {
                 .map(|b| ("branch", SdkValue::text(b))),
         );
         fields.extend(self.at.as_deref().map(|at| ("at", SdkValue::text(at))));
+        if let Some((against, (seconds, nanos))) = &self.build {
+            fields.push(("build_against", SdkValue::text(against)));
+            fields.push(("build_seconds", SdkValue::Int(*seconds)));
+            fields.push(("build_nanoseconds", SdkValue::Int(i64::from(*nanos))));
+        }
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         map_of(fields)
     }
@@ -266,6 +273,21 @@ impl ExportFrame {
             project,
             branch: frame.get_text("branch").map(str::to_owned),
             at: frame.get_text("at").map(str::to_owned),
+            build: match frame.get("build_against") {
+                None => None,
+                Some(_) => {
+                    let against =
+                        required(frame.get_text("build_against"), "build_against")?.to_owned();
+                    let seconds = frame.get_int("build_seconds");
+                    let nanos = frame.get_int("build_nanoseconds");
+                    match (seconds, nanos) {
+                        (Some(seconds), Some(nanos)) if (0..1_000_000_000).contains(&nanos) => {
+                            Some((against, (seconds, nanos as u32)))
+                        }
+                        _ => return Err(refused("InvalidInput", "invalid export build clock")),
+                    }
+                }
+            },
             store_record: frame.get("store_record").cloned(),
         })
     }

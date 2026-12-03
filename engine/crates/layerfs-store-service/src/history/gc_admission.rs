@@ -322,12 +322,31 @@ impl<'a> SharedIntent<'a> {
         stack: &LayerStackRecord,
         branch: Option<&str>,
     ) -> Result<Self, SdkRefusal> {
+        Self::begin_phase(catalog, kind, stack, branch, kind.as_str())
+    }
+
+    /// Admits publication root construction with the same GC exclusion as merge.
+    pub(crate) fn begin_publication(
+        catalog: &'a dyn HistoryCatalog,
+        stack: &LayerStackRecord,
+        branch: &str,
+    ) -> Result<Self, SdkRefusal> {
+        Self::begin_phase(catalog, GcIntentKind::Merge, stack, Some(branch), "publish")
+    }
+
+    fn begin_phase(
+        catalog: &'a dyn HistoryCatalog,
+        kind: GcIntentKind,
+        stack: &LayerStackRecord,
+        branch: Option<&str>,
+        phase: &str,
+    ) -> Result<Self, SdkRefusal> {
         let op = op_id();
         // The call knows the scope, project, phase and operation it held, so
         // a lost registration is `Unknown` naming them (spec §10 A6).
         let scope_kind = GcScopeKind::Project;
         let entity = stack.name.as_str().to_owned();
-        let phase = kind.as_str().to_owned();
+        let phase = phase.to_owned();
         let intent = GcIntent::shared(op, kind, scope_kind, stack.id.as_slice())
             .named(Some(stack.name.as_str()), branch)
             .with_phase(Some(&phase));

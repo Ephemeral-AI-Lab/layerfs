@@ -3,7 +3,7 @@ use crate::families::args::{project, text, Answer};
 use crate::{history::branch, lookup, StoreService};
 use layerfs_protocol::sdk::SdkValue;
 
-/// `publish({ branch, at?, expected?, force? })`: one new main Layer holding
+/// `publish({ branch, at?, expected?, force? })`: one new main Layer from
 /// the Commit `at` (the Branch head when absent), refused `HeadMoved` when
 /// main is not at `expected`, or moved since the Branch forked unless
 /// `force` asks for the overwrite.

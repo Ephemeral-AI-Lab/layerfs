@@ -88,6 +88,7 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
             project: "web".to_owned(),
             branch: None,
             at: None,
+            build: None,
             store_record: Some(worker_store::store_record(&placed.home)),
         }
         .encode()

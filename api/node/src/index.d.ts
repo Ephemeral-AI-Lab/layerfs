@@ -165,6 +165,7 @@ export interface ProjectVerifyOptions extends CallOptions {
 export interface ProjectExportOptions extends CallOptions {
   branch?: string;
   at?: string;
+  build_against?: string;
   on_progress?: ProgressHandler;
 }
 

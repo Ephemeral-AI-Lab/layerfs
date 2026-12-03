@@ -230,8 +230,9 @@ $ layerfs project stats shop/api
 Export a Branch's committed tree to a folder on this computer.
 
 ```text
-CLI     layerfs project export <project> <destination> [--branch B] [--at C] [--progress]
-Node    await layerfs.project.export(project, destination, { branch, at, on_progress })
+CLI     layerfs project export <project> <destination> [--branch B] [--at C] [--build-against C] [--progress]
+Node    await layerfs.project.export(project, destination, { branch, at, build_against, on_progress })
+MCP     project_export { "project": "...", "destination": "...", "build_against": "..." }
 ```
 
 | Argument | Kind | Rule |
@@ -240,6 +241,7 @@ Node    await layerfs.project.export(project, destination, { branch, at, on_prog
 | `destination` | text | an absolute path on this computer: absent, or an empty folder |
 | `branch` option | name | the Branch exported; default `main` |
 | `at` option | name | export this Commit instead of the Branch's head: a full id, or a prefix of 8 or more characters |
+| `build_against` option | name | compare against the Commit or Layer that fed the existing build, by id or unambiguous prefix of 8 or more characters in this project |
 | `on_progress` option | function |  |
 
 | Answer | Keys |
@@ -269,8 +271,16 @@ every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/
 | --- | --- |
 | Entries | every folder (empty ones too), `.git`, ignored files, dependencies and caches; exact file bytes through bounded buffers |
 | Symlinks | the original target (relative, absolute or dangling); never followed |
-| Metadata | permission bits (folder modes after their children) and modification times with nanoseconds, where the host supports them |
+| Metadata | permission bits (folder modes after their children) and stored modification times with nanoseconds by default, where the host supports them |
 | Not kept | hard-link identity, ownership, ACLs, extended attributes, sparse allocation, creation time |
+
+With `build_against`, export compares the selected snapshot with the pinned
+comparison at matching paths. New regular files and symlinks, and those with
+different bytes or targets, receive the caller's export clock. Equal files
+keep the comparison snapshot's recorded time, and folders keep the selected
+snapshot's time. The answer still identifies the selected stored snapshot.
+Both snapshots and their metadata stay immutable
+([`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs)).
 
 | Store | Reader | Writer |
 | --- | --- | --- |
@@ -281,7 +291,8 @@ every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/
 | Refusal | When |
 | --- | --- |
 | `InvalidInput` | a bad path or Branch; a destination that is not empty (raised `NotEmpty`) or whose parent is not a folder (raised `NotDirectory`); an ambiguous prefix (`matches`) |
-| `NotFound` | the Branch, the `--at` Commit or the destination's parent is missing |
+| `NotFound` | the Branch, the `--at` Commit, the comparison snapshot or the destination's parent is missing |
+| `Unsupported` | the worker did not confirm it applied build timestamps |
 | `Exists` | the destination is a file or symlink (not followed) |
 | `Conflict` | host names collide (a case-insensitive filesystem); nothing is overwritten |
 | `Unavailable` | a required worker is stopped or not reached; nothing starts it |

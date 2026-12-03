@@ -335,10 +335,11 @@ pub(crate) fn layer_history(
     })
 }
 
-/// Publishes one Commit root as a new Layer against the expected stack head.
+/// Publishes a saved root as a new Layer against the expected stack head.
 pub(crate) fn add_layer(
     tx: &Transaction<'_>,
     request: &AddLayerRequest,
+    prepared_root: Option<ObjectId>,
 ) -> HistoryResult<AddLayerOutcome> {
     // Spec 5: the fence opens before the Branch and Commit reads. The stack
     // is read once to refuse a missing project with `Missing`, then the
@@ -362,7 +363,7 @@ pub(crate) fn add_layer(
     if let Some(id) = published_source(tx, request.branch, request.commit)? {
         let stored = layer(tx, id)?.ok_or(HistoryError::Integrity("Layer provenance"))?;
         if stored.stack != request.stack
-            || stored.root != commit.root
+            || LayerId::derive(stored.stack, stored.parent, stored.root) != id
             || stored.source_branch != Some(request.branch)
             || stored.source_commit != Some(request.commit)
         {
@@ -408,7 +409,8 @@ pub(crate) fn add_layer(
     // Overwrite-only here: the new Layer sits on the stack head, whatever
     // main gained since the Branch's base. `branch.publish` refuses that
     // case before this call unless the caller passed `force` (#691).
-    if commit.root == layer_root(tx, stack.head_layer)? {
+    let root = prepared_root.unwrap_or(commit.root);
+    if root == layer_root(tx, stack.head_layer)? {
         return Ok(AddLayerOutcome::NoChanges {
             head: stack.head_layer,
         });
@@ -420,10 +422,10 @@ pub(crate) fn add_layer(
     let covered = super::super::lineage::records::covered(tx, request.stack, head, &source)?;
     let layer = LayerRecord {
         overwrote_count: (head - covered) as u64,
-        id: LayerId::derive(request.stack, Some(stack.head_layer), commit.root),
+        id: LayerId::derive(request.stack, Some(stack.head_layer), root),
         stack: request.stack,
         parent: Some(stack.head_layer),
-        root: commit.root,
+        root,
         source_branch: Some(request.branch),
         source_commit: Some(request.commit),
         logical: commit.meta.statistics.logical,

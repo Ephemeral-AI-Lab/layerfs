@@ -18,6 +18,7 @@ const spec = {
   args: [{ name: "project", kind: "project", optional: false },
     { name: "destination", kind: "text", optional: false }],
   options: [{ name: "branch", kind: "name", optional: true },
+    { name: "build_against", kind: "name", optional: true },
     { name: "on_progress", kind: "function", optional: true }],
 };
 // project.export's long form and its progress events (call surface 2.0)
@@ -112,10 +113,12 @@ test("branch, root and scope are forwarded once; callbacks stay out of JSON", as
   const events = [];
   const lfs = sdk.client({ root: "/data/lfs", scope });
   await lfs.project.export("shop/api", "/exports/api", {
-    branch: "agent", on_progress: (e) => events.push(e),
+    branch: "agent", build_against: "32803192", on_progress: (e) => events.push(e),
   });
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].args, { project: "shop/api", destination: "/exports/api", branch: "agent" });
+  assert.deepEqual(calls[0].args, {
+    project: "shop/api", destination: "/exports/api", branch: "agent", build_against: "32803192",
+  });
   assert.equal(calls[0].root, "/data/lfs");
   assert.deepEqual(JSON.parse(calls[0].scope), scope);
   assert.deepEqual(events, progress);
@@ -226,7 +229,8 @@ test("native Node export: default main, selected Branch, callbacks, refusals and
     mkdirSync(branchDest); // existing empty destination is supported
     let seen = 0;
     await lfs.project.export("shop/api", branchDest, {
-      branch: "agent", on_progress: () => { seen++; throw new Error("native observer"); },
+      branch: "agent", build_against: out.commit,
+      on_progress: () => { seen++; throw new Error("native observer"); },
     });
     assert.ok(seen >= 3);
     assert.equal(readFileSync(join(branchDest, "branch.txt"), "utf8"), "agent\n");
@@ -262,7 +266,7 @@ test("CLI export help and parser: two positionals, branch/progress, no commit", 
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /project export <project> <destination>/);
     // 2.0 usage: an option value is a short word (`[--branch B] [--at C]`)
-    assert.match(help.stdout, /\[--branch B\] \[--at C\] \[--progress\]/);
+    assert.match(help.stdout, /\[--branch B\] \[--at C\] \[--build-against C\] \[--progress\]/);
     assert.doesNotMatch(help.stdout, /--commit/);
     for (const words of [["project", "export", "shop/api"],
       ["project", "export", "shop/api", "/exports/api", "--commit", "abc"],
@@ -284,9 +288,9 @@ test("CLI export: stdout JSON/text, stderr progress JSONL, default/selected Bran
       const run = shell(f.parent, words);
       assert.equal(run.status, 0, run.stderr);
     }
-    assert.equal(JSON.parse(shell(f.parent, ["store", "get", "shop", "--detail"]).stdout).profile, "normal");
+    assert.equal(JSON.parse(shell(f.parent, ["store", "get", "shop", "--detail", "--json"]).stdout).profile, "normal");
     const dest = join(f.parent, "out");
-    const run = shell(f.parent, ["project", "export", "shop/api", dest, "--progress", "--detail"]);
+    const run = shell(f.parent, ["project", "export", "shop/api", dest, "--progress", "--detail", "--json"]);
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout.trim().split("\n").length, 1);
     const out = JSON.parse(run.stdout);
@@ -300,12 +304,15 @@ test("CLI export: stdout JSON/text, stderr progress JSONL, default/selected Bran
     });
     checkProgress(events, out);
     checkTree(dest);
-    const text = shell(f.parent, ["project", "export", "shop/api", join(f.parent, "text"), "--branch=agent", "--text"]);
+    const text = shell(f.parent, [
+      "project", "export", "shop/api", join(f.parent, "text"), "--branch=agent",
+      "--build-against", out.commit, "--text",
+    ]);
     assert.equal(text.status, 0, text.stderr);
     assert.equal(text.stderr, "");
-    assert.match(text.stdout, /file_count\s+\d/);
+    assert.match(text.stdout, /file count\s+\d/);
     assert.match(text.stdout, /size\s+/);
-    const refused = shell(f.parent, ["project", "export", "shop/api", dest]);
+    const refused = shell(f.parent, ["project", "export", "shop/api", dest, "--json"]);
     assert.equal(refused.status, 125);
     assert.equal(refused.stdout, "");
     assert.equal(JSON.parse(refused.stderr).error, "InvalidInput");
