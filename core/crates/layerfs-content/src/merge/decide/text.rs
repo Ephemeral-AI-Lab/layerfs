@@ -105,14 +105,41 @@ pub fn deletion_markers(text: &str, ours: bool, labels: [&str; 2]) -> String {
 /// True when the text holds one complete marker block: an opening marker
 /// line, a later separator line and a later closing marker line.
 pub fn has_markers(text: &str) -> bool {
-    let mut stage = 0;
-    for line in text.split('\n') {
-        stage = match stage {
-            0 if line.starts_with(OPEN) => 1,
-            1 if line == SEPARATOR => 2,
-            2 if line.starts_with(CLOSE) => return true,
-            other => other,
+    let mut block = MarkerBlock::default();
+    text.split('\n').any(|line| block.line(line.as_bytes()))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum MarkerBlock {
+    #[default]
+    Opening,
+    Separator,
+    Closing,
+    Complete,
+}
+
+impl MarkerBlock {
+    /// The prefix needed to recognize both markers and an exact separator.
+    pub(super) const LINE_PREFIX: usize = {
+        let mut len = OPEN.len();
+        if CLOSE.len() > len {
+            len = CLOSE.len();
+        }
+        if SEPARATOR.len() >= len {
+            len = SEPARATOR.len() + 1;
+        }
+        len
+    };
+
+    /// Observe an LF-delimited line, retaining the order of the three markers.
+    /// The caller may supply just the first LINE_PREFIX bytes of a long line.
+    pub(super) fn line(&mut self, line: &[u8]) -> bool {
+        *self = match *self {
+            Self::Opening if line.starts_with(OPEN.as_bytes()) => Self::Separator,
+            Self::Separator if line == SEPARATOR.as_bytes() => Self::Closing,
+            Self::Closing if line.starts_with(CLOSE.as_bytes()) => Self::Complete,
+            state => state,
         };
+        matches!(self, Self::Complete)
     }
-    false
 }

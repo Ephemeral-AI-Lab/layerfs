@@ -155,7 +155,7 @@ writes into one pre-sized object.
 | --- | --- | --- |
 | `READ_NAVIGATION_WAVE` | 32 pages per provider call | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
 | `READ_WAVE_OBJECTS`, `READ_WAVE_BYTES` | 32 chunks, 32 × 32 KiB = 1 MiB per payload wave; demands served per wave at most 128 | same |
-| `READ_NAVIGATION_CACHE_PAGES` | 64 pages per `PageCache`, emptied wholesale when full | same |
+| `READ_NAVIGATION_CACHE_PAGES` | 64 pages per default `PageCache`. On overflow, navigation keeps the current wave's hits and evicts the other pages. | same |
 
 A chunk demanded several times in one wave is read once. No bound grows with
 file length: a long read is a sequence of bounded waves.
