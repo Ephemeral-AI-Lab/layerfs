@@ -83,7 +83,21 @@ pub(super) fn search_args(page: &Page) -> Args {
     let fold = (page.filters.iter())
         .any(|(name, value)| *name == "ignore_case" && *value == SdkValue::Bool(true));
     args.boolean("ignoreCase", fold.then_some(true));
-    positional(page, &mut args);
+    match page.place() {
+        SdkValue::Text(after_path) => {
+            args.int("pageSize", Some(page.limit))
+                .text("afterPath", &after_path);
+        }
+        SdkValue::Map(_) => {
+            let place = page.place();
+            args.int("pageSize", Some(page.limit))
+                .opt("afterPath", place.get_text("path"))
+                .opt("afterRoot", place.get_text("root"))
+                .int("afterSkip", place.get_int("skip"))
+                .int("afterSkipped", place.get_int("skipped"));
+        }
+        _ => positional(page, &mut args),
+    }
     args
 }
 
@@ -98,12 +112,13 @@ pub fn glob(home: &Path, events: &mut Events<'_>, request: &FileSearch) -> Outco
         "file.glob",
         search_args(&page),
     )?;
+    let next_place = match take(&value, "nextAfterPath") {
+        SdkValue::Null => take(&value, "nextPagePos"),
+        after => after,
+    };
     Ok(SdkValue::map([
         ("items", items(&value, Clone::clone)),
-        (
-            "next_cursor",
-            page.next(take(&value, "nextPagePos"), pin(&value)),
-        ),
+        ("next_cursor", page.next(next_place, pin(&value))),
         ("commit", pin(&value)),
         ("root", take(&value, "root")),
         ("path", take(&value, "path")),

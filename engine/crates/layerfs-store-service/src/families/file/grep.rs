@@ -79,6 +79,27 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
         );
     }
     let (limit, pos) = paging(args)?;
+    let resume = match args.get_text("afterPath") {
+        Some(after_path) => {
+            let skip = match args.get_int("afterSkip") {
+                Some(n) if n >= 0 => n as u64,
+                None => 0,
+                Some(_) => return Err(invalid("afterSkip must be a non-negative integer")),
+            };
+            let skipped = match args.get_int("afterSkipped") {
+                Some(n) if n >= 0 => n,
+                None => 0,
+                Some(_) => return Err(invalid("afterSkipped must be a non-negative integer")),
+            };
+            Some(positional::GrepResume {
+                root: args.get_text("afterRoot"),
+                path: after_path,
+                skip,
+                skipped,
+            })
+        }
+        None => None,
+    };
     results::pin(
         &service.store,
         &snap,
@@ -96,6 +117,7 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
             &options,
             limit,
             pos,
+            resume,
         ),
     )
 }

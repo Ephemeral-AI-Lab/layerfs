@@ -198,6 +198,84 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// [`Self::from_entry`] resumed at `after` in component order (`inclusive`
+    /// re-emits `after` itself when it is a non-directory entry so callers like
+    /// `file.grep` can resume mid-file; `!inclusive` resumes strictly after
+    /// `after`, entering `after`'s children first if `after` is a directory).
+    pub fn from_entry_after(
+        memo: Memo<'a>,
+        snap: &'a root::Snap,
+        path: &str,
+        entry: EntryFacts,
+        within: Option<String>,
+        after: Option<&str>,
+        inclusive: bool,
+    ) -> Result<Self, SdkRefusal> {
+        let mut walker = Self::from_entry(memo, snap, path, entry, within);
+        let Some(after) = after else {
+            return Ok(walker);
+        };
+        if let Some((ref top_path, _)) = walker.top {
+            if !inclusive || top_path != after {
+                walker.top = None;
+            }
+            return Ok(walker);
+        }
+        let Some(start_path) = walker.stack.first().map(|frame| frame.path.clone()) else {
+            return Ok(walker);
+        };
+        let rest = if start_path == "/" {
+            after.strip_prefix('/')
+        } else if after == start_path {
+            Some("")
+        } else {
+            after
+                .strip_prefix(&start_path)
+                .and_then(|s| s.strip_prefix('/'))
+        }
+        .ok_or_else(|| args::invalid("resume path is outside the query path"))?;
+        let components: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let last_idx = components.len().saturating_sub(1);
+        let mut current = start_path;
+        for (idx, component) in components.iter().enumerate() {
+            let name =
+                PathName::new(component).map_err(|_| args::invalid("invalid resume component"))?;
+            let Some(frame) = walker.stack.last_mut() else {
+                break;
+            };
+            frame.after = Some(name.clone());
+            current = layerfs_content::compare::tree::join(&current, &name);
+            let found = root::find(&walker.memo, &snap.tree, &current)?;
+            if idx == last_idx && inclusive {
+                if let Some(entry) = found {
+                    if entry.value.kind != InodeKind::Directory {
+                        walker.top = Some((current, entry));
+                    } else if walker
+                        .within
+                        .as_deref()
+                        .is_none_or(|w| agrees(w, &current))
+                    {
+                        walker.stack.push(Frame::new(current, entry));
+                    }
+                }
+                break;
+            }
+            match found {
+                Some(entry)
+                    if entry.value.kind == InodeKind::Directory
+                        && walker
+                            .within
+                            .as_deref()
+                            .is_none_or(|w| agrees(w, &current)) =>
+                {
+                    walker.stack.push(Frame::new(current.clone(), entry));
+                }
+                _ => break,
+            }
+        }
+        Ok(walker)
+    }
+
     /// Does not descend into the folder `path`, the entry [`Self::next`]
     /// just answered: a folder a search leaves out is not read.
     pub fn skip(&mut self, path: &str) {
@@ -282,11 +360,33 @@ pub fn walk_excluding<'a>(
     within: Option<String>,
     wide: bool,
     excluded: impl Fn(&str) -> bool,
+    visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    walk_excluding_after(memo, snap, path, entry, within, wide, None, false, excluded, visit)
+}
+
+/// [`walk_excluding`] resumed from `after` in component order (see
+/// [`Walker::from_entry_after`]).
+#[allow(clippy::too_many_arguments)]
+pub fn walk_excluding_after<'a>(
+    memo: Memo<'a>,
+    snap: &'a root::Snap,
+    path: &str,
+    entry: EntryFacts,
+    within: Option<String>,
+    wide: bool,
+    after: Option<&str>,
+    inclusive: bool,
+    excluded: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
-    let mut walker = Walker::from_entry(memo, snap, path, entry, within);
+    let mut walker =
+        Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
     if wide {
         walker.window = WIDE_DIRECTORY_WINDOW;
+    }
+    if walker.stack.last().is_some_and(|frame| excluded(&frame.path)) {
+        walker.stack.pop();
     }
     while let Some((path, entry)) = walker.next()? {
         if excluded(&path) {

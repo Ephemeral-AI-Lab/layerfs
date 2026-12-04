@@ -49,7 +49,13 @@ pub fn grep(home: &Path, events: &mut Events<'_>, request: &FileSearch) -> Outco
         ("items", items(&value, row)),
         (
             "next_cursor",
-            page.next(take(&value, "nextPagePos"), pin(&value)),
+            page.next(
+                match take(&value, "nextResume") {
+                    SdkValue::Null => take(&value, "nextPagePos"),
+                    resume => resume,
+                },
+                pin(&value),
+            ),
         ),
         ("commit", pin(&value)),
         ("root", take(&value, "root")),
