@@ -103,7 +103,9 @@ pub fn deletion_markers(text: &str, ours: bool, labels: [&str; 2]) -> String {
 }
 
 /// True when the text holds one complete marker block: an opening marker
-/// line, a later separator line and a later closing marker line.
+/// line, a later separator line and a later closing marker line. A line may
+/// end in CRLF: a block re-saved with CRLF line endings is still a block
+/// (#276).
 pub fn has_markers(text: &str) -> bool {
     let mut block = MarkerBlock::default();
     text.split('\n').any(|line| block.line(line.as_bytes()))
@@ -119,21 +121,24 @@ pub(super) enum MarkerBlock {
 }
 
 impl MarkerBlock {
-    /// The prefix needed to recognize both markers and an exact separator.
+    /// The prefix needed to recognize both markers and an exact separator
+    /// with or without one CR: it tells `=======\r` from a longer line.
     pub(super) const LINE_PREFIX: usize = {
         let mut len = OPEN.len();
         if CLOSE.len() > len {
             len = CLOSE.len();
         }
-        if SEPARATOR.len() >= len {
-            len = SEPARATOR.len() + 1;
+        if SEPARATOR.len() + 1 >= len {
+            len = SEPARATOR.len() + 2;
         }
         len
     };
 
     /// Observe an LF-delimited line, retaining the order of the three markers.
+    /// One trailing CR is ignored, so a CRLF line is the same line (#276).
     /// The caller may supply just the first LINE_PREFIX bytes of a long line.
     pub(super) fn line(&mut self, line: &[u8]) -> bool {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         *self = match *self {
             Self::Opening if line.starts_with(OPEN.as_bytes()) => Self::Separator,
             Self::Separator if line == SEPARATOR.as_bytes() => Self::Closing,

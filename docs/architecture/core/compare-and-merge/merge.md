@@ -162,7 +162,7 @@ matched on both sides (`match_lines`) split the texts into chunks.
 | Item | Value | Source |
 | --- | --- | --- |
 | Labels | `branch.merge`: `<left>@<commit>` and `<right>@<commit>`; merge-on-commit: `workspace` and `<branch>@<head>` | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
-| `has_markers` | true when a text holds an opening line, a later `=======` line and a later closing line | [`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs) |
+| `has_markers` | true when a text holds an opening line, a later `=======` line and a later closing line. One trailing `\r` on a line is ignored, so a block re-saved with CRLF or mixed line endings is still a block (#276); a separator line with a second `\r` or other text after `=======` is not one | [`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs) |
 | `paths_with_markers`, `text_has_markers` | Returns each named regular file with its content root and whether it holds a complete block in valid UTF-8 text without NUL bytes (`text_has_markers`, the one predicate). A root in the given verdicts (sorted by root) is decided by its verdict after the path lookup alone, with no payload read (#272): a root's bytes never change. The merge records the verdict of each conflicted file it writes (`MergeOutcome::verdicts`) from the bytes it wrote. Merge-on-commit checks only the pending conflict paths and refuses a Commit while one still has a block. | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
 
 The 1 MiB input limit applies to the three-way text merge. Its output can
@@ -170,11 +170,14 @@ exceed that limit. A later Commit checks an oversized pending conflict in
 ascending 1 MiB read windows with a bounded mapping page cache (each
 window's payload in calls cut by exact canonical lengths, #272), keeping
 only the marker state, a line prefix and any incomplete UTF-8 character
-between reads. The check validates the whole file and propagates read
-failures even after it finds a complete block. It stops after the window
-holding the first NUL or invalid UTF-8 byte, because such a file is not
-text and cannot hold a block. The path lookups of one check share their
-tree pages through one `compare::Memo`; file payload is read past it.
+between reads. The prefix is long enough to tell `=======\r` from a longer
+line, and a line's `\r` and `\n` may fall in different windows, so the
+windowed check and `has_markers` agree on CRLF lines. The check validates
+the whole file and propagates read failures even after it finds a complete
+block. It stops after the window holding the first NUL or invalid UTF-8
+byte, because such a file is not text and cannot hold a block. The path
+lookups of one check share their tree pages through one `compare::Memo`;
+file payload is read past it.
 
 A merged or marker file takes the kind and metadata of the side it came
 from (`like`) and is constructed with `construct_bytes` into the merge's

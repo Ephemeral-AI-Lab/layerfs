@@ -1,7 +1,8 @@
 //! A Commit over a pending conflicted merge checks the conflicted files for
 //! a complete marker block, and decides a file whose content root it holds a
 //! verdict for without reading it (#272 P3). The merge seeds the verdicts
-//! from the bytes it wrote; a refusal keeps them; a changed root is read; a
+//! from the bytes it wrote; a refusal keeps them; a changed root is read,
+//! and a block re-saved with CRLF line endings still refuses (#276); a
 //! published Commit clears the pending merge with its verdicts. Each check is
 //! a `markers` timing node of the Commit, with one `markers.read` node per
 //! file it read.
@@ -87,6 +88,19 @@ fn a_retry_decides_untouched_conflicts_by_their_verdicts() {
         assert_eq!(refused(result), ["/a.txt", "/b.txt"]);
         assert_eq!((checks, reads), (1, 0));
     }
+    // `/a.txt` re-saved with CRLF line endings, its block intact (#276): its
+    // new root is read and still refused.
+    let merged = String::from_utf8(live::live(&workspace, "/a.txt").unwrap()).unwrap();
+    assert!(!merged.contains('\r'), "the merge writes LF: {merged:?}");
+    let crlf = merged.replace('\n', "\r\n");
+    let resaved = [
+        Change::Unlink("/a.txt"),
+        Change::Create("/a.txt", crlf.as_bytes()),
+    ];
+    live::change(&workspace, &resaved);
+    let (result, checks, reads) = commit(&workspace);
+    assert_eq!(refused(result), ["/a.txt", "/b.txt"]);
+    assert_eq!((checks, reads), (1, 1));
     // `/a.txt` resolved: its new root is read, `/b.txt` is not.
     let resolved = [
         Change::Unlink("/a.txt"),

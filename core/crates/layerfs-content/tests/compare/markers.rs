@@ -117,11 +117,15 @@ fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
 
 /// One predicate (#272 P3): a merge seeds a conflicted file's verdict from
 /// its whole bytes, and a later check scans a file past one window in
-/// windows. They agree on every window case; on CRLF lines, unmarked under
-/// both (a CRLF separator is not a marker line), one with its separator
-/// across the first window's end; and on a marked block that ends at or
-/// straddles the first window's end in a file longer than one window, with
-/// and without a final newline.
+/// windows. They agree on every window case; on a marked block that ends at
+/// or straddles the first window's end in a file longer than one window,
+/// with and without a final newline; and on CRLF lines (#276). A block
+/// re-saved with CRLF or mixed line endings is marked, also with its
+/// separator across the first window's end or with the separator line's
+/// `\r` as that window's last byte. A lone CRLF separator is not, nor is a
+/// separator line with a second `\r` or text after its `\r` (also past the
+/// scan's line prefix), nor an opening line without its space. Most cases
+/// also come past one window, where the windowed scan decides them.
 #[test]
 fn the_windowed_scan_agrees_with_the_whole_file_predicate() {
     let window = MAXIMUM_TEXT_BYTES as usize;
@@ -129,9 +133,63 @@ fn the_windowed_scan_agrees_with_the_whole_file_predicate() {
     let mut crlf_split = vec![b'x'; window - 30];
     crlf_split.extend_from_slice(b"\r\n");
     crlf_split.extend_from_slice(crlf);
+    // The separator line's `\r` is the first window's last byte, and `after`
+    // starts the second window.
+    let cr_at_window_end = |after: &[u8]| {
+        let mut bytes = b"<<<<<<< ours\r\n".to_vec();
+        bytes.resize(window - 10, b'x');
+        bytes.extend_from_slice(b"\r\n=======\r");
+        assert_eq!(bytes.len(), window);
+        bytes.extend_from_slice(after);
+        bytes.extend_from_slice(b"right\r\n>>>>>>> theirs\r\n");
+        bytes
+    };
+    // Past one window, so the windowed scan decides it.
+    let padded = |bytes: &[u8]| {
+        let mut padded = vec![b'x'; window];
+        padded.extend_from_slice(b"\r\n");
+        padded.extend_from_slice(bytes);
+        padded
+    };
+    let mixed: &[u8] = b"<<<<<<< ours\nleft\r\n=======\r\nright\n>>>>>>> theirs\r\n";
+    let alone: &[u8] = b"text\r\n=======\r\nmore\r\n";
+    let two_cr: &[u8] = b"<<<<<<< ours\r\n=======\r\r\n>>>>>>> theirs\r\n";
+    let cr_text: &[u8] = b"<<<<<<< ours\r\n=======\rx\r\n>>>>>>> theirs\r\n";
+    // Longer than the scan's line prefix, which holds just `=======\r` and
+    // the next byte.
+    let long_two_cr: &[u8] = b"<<<<<<< ours\r\n=======\r\rxxxxxxxx\r\n>>>>>>> theirs\r\n";
+    let long_cr_text: &[u8] = b"<<<<<<< ours\r\n=======\rxxxxxxxx\r\n>>>>>>> theirs\r\n";
+    let no_space: &[u8] = b"<<<<<<<\r\n=======\r\n>>>>>>> theirs\r\n";
+    let crlf_cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("crlf", crlf.to_vec(), true),
+        ("crlf-padded", padded(crlf), true),
+        ("crlf-split", crlf_split, true),
+        ("crlf-mixed", mixed.to_vec(), true),
+        ("crlf-mixed-padded", padded(mixed), true),
+        ("crlf-cr-at-window-end", cr_at_window_end(b"\n"), true),
+        ("crlf-separator-alone", alone.to_vec(), false),
+        ("crlf-separator-alone-padded", padded(alone), false),
+        ("crlf-separator-two-cr", two_cr.to_vec(), false),
+        ("crlf-separator-two-cr-padded", padded(two_cr), false),
+        ("crlf-separator-text", cr_text.to_vec(), false),
+        ("crlf-separator-text-padded", padded(cr_text), false),
+        ("crlf-long-two-cr-padded", padded(long_two_cr), false),
+        ("crlf-long-text-padded", padded(long_cr_text), false),
+        ("crlf-open-without-space-padded", padded(no_space), false),
+        (
+            "crlf-two-cr-at-window-end",
+            cr_at_window_end(b"\r\n"),
+            false,
+        ),
+        ("crlf-text-at-window-end", cr_at_window_end(b"x\n"), false),
+    ];
     let mut cases = window_cases();
     let added = cases.len();
-    cases.extend([("crlf", crlf.to_vec()), ("crlf-split", crlf_split)]);
+    let mut verdicts = Vec::new();
+    for (name, bytes, marked) in crlf_cases {
+        cases.push((name, bytes));
+        verdicts.push(marked);
+    }
     // The block starts this many bytes before the first window's end.
     let edges = [
         ("block-ends-at-window", BLOCK.len(), "\nafter"),
@@ -146,10 +204,11 @@ fn the_windowed_scan_agrees_with_the_whole_file_predicate() {
         bytes.extend_from_slice(tail.as_bytes());
         assert!(bytes.len() > window, "{name}");
         cases.push((name, bytes));
+        verdicts.push(true);
     }
-    for (name, bytes) in &cases[added..] {
-        let marked = !name.starts_with("crlf");
-        assert_eq!(text_has_markers(bytes), marked, "{name}");
+    assert_eq!(cases.len() - added, verdicts.len());
+    for ((name, bytes), marked) in cases[added..].iter().zip(&verdicts) {
+        assert_eq!(text_has_markers(bytes), *marked, "{name}");
     }
     let (tree, root) = saved(&cases);
     let paths: Vec<String> = cases.iter().map(|(name, _)| format!("/{name}")).collect();
