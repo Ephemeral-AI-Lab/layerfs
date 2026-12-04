@@ -16,4 +16,5 @@ mod project_unrecorded;
 mod root;
 mod sandbox_images;
 mod saved_continuation;
+mod stream_flag;
 mod text_output;

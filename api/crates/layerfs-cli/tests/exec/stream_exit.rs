@@ -101,3 +101,31 @@ fn a_stream_whose_reader_has_gone_still_exits_with_the_commands_code() {
     }
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn stream_false_prints_the_answer_and_stream_true_passes_the_output() {
+    let home =
+        home_with_workspace("stream_false_prints_the_answer_and_stream_true_passes_the_output");
+    let plain = exec_in(&home, "d1:one", "exit 7", &[]);
+    assert_eq!(
+        exec_in(&home, "d1:one", "exit 7", &["--stream=false"]),
+        plain
+    );
+    assert_eq!(plain.0, Some(7));
+    assert!(plain.1.contains(r#""stdout":"out\n""#), "{}", plain.1);
+    for flag in ["--stream", "--stream=true"] {
+        let passed = exec_in(&home, "d1:one", "exit 7", &[flag]);
+        assert_eq!(
+            passed,
+            (Some(7), "out\n".to_owned(), "err\n".to_owned()),
+            "{flag}"
+        );
+    }
+    let (code, out, err) = exec_in(&home, "d1:one", "exit 7", &["--stream=maybe"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(
+        err.starts_with("layerfs: ") && err.contains("`stream` is true or false"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
