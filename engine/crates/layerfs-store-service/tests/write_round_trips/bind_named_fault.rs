@@ -1,17 +1,20 @@
 //! #818 W2 (lane W): a dropped connection, and a backend killed, at every
 //! server message of the SDK file call's private bind by name
-//! (`Store::bind_named_private`: the writer's named snapshot statement,
-//! then the admission message), on PostgreSQL through the fault proxy.
+//! (`Store::bind_named_private`: the named snapshot statement, then the
+//! admission message, both on the mount admission peer), on PostgreSQL
+//! through the fault proxy.
 //!
 //! The flight is the repeated mount `mount_fault_*` sweeps (#768 step B)
 //! with the named snapshot statement in place of the by-id one, and the
-//! same invariants (`support/mount_sweep.rs`), checked after each run while
+//! same invariants (`support/fault/mount_sweep.rs`), checked after each run while
 //! the faulted service is open, from a direct admin connection, and again
 //! after the same service bound by name and closed once more:
 //!
 //! * a bind answered `Ok` left its live intent row and its three session
-//!   keys on the writer's backend (or, after a kill that came once every
-//!   reply arrived, the row; the reopen takes the keys again);
+//!   keys on the admission backend (since #866, #862 Option C: the
+//!   dedicated mount admission peer the first bind opens, as in
+//!   `support/fault/mount_sweep.rs`), or, after a kill that came once every
+//!   reply arrived, the row (the reopen takes the keys again);
 //! * a refusal on a writer that needed no reopen leaked nothing;
 //! * a refusal whose writer was reopened (an unknown outcome) closed the old
 //!   connection, which holds no key, and the reopen deleted the row of the
@@ -98,7 +101,7 @@ fn alive(store: &TestStore, pid: i32) -> bool {
 struct Run {
     window: Window,
     error: Option<String>,
-    /// Rows and the writer's keys right after the armed bind.
+    /// Rows and the admission backend's keys right after the armed bind.
     rows: i64,
     keys: i64,
     rebound: bool,
@@ -115,13 +118,32 @@ fn run(store: &TestStore, proxy: &FaultProxy, name: &str, target: Option<(u64, F
     let (url, _) = store.postgres.as_ref().unwrap();
     let via = fault_proxy::proxied_url(url, proxy.port).0;
     let selection = store.with_lock_timeout(&store.selection_via(&via), LOCK_TIMEOUT_MS);
-    let writer_index = proxy.pids().len();
+    let first = proxy.pids().len();
     let service = Service::open(store, selection);
-    let writer = proxy.pids()[writer_index].expect("the writer's backend");
     if let Some(prefilled) = service.service.store.prefill_reader() {
         prefilled.unwrap();
     }
-    service.unmount(bind_named(&service, name).expect("the warm bind"));
+    let warm = bind_named(&service, name).expect("the warm bind");
+    // Since #866 (#862 Option C) the mount admission and its
+    // session keys live on the dedicated admission peer the first bind
+    // opened: the backend whose keys are checked is the one of this run's
+    // backends holding them now.
+    let pids: Vec<i32> = proxy.pids().into_iter().skip(first).flatten().collect();
+    let holders: Vec<i32> = store
+        .admin()
+        .query(
+            "SELECT DISTINCT pid FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 \
+             AND granted AND pid = ANY($1)",
+            &[&pids],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let [writer] = holders[..] else {
+        panic!("one backend holds the warm bind's keys: {holders:?}");
+    };
+    service.unmount(warm);
     proxy.arm(target);
     let bound = bind_named(&service, name);
     let window = proxy.disarm();
@@ -246,7 +268,11 @@ fn sweep(tag: &str, fault: Fault) {
         connections.len()
     );
     assert!(k > 0, "the bind sends something");
-    assert_eq!(connections.len(), 1, "only the writer answers: {kinds}");
+    assert_eq!(
+        connections.len(),
+        1,
+        "only the admission peer answers: {kinds}"
+    );
     let mut states = std::collections::BTreeMap::<&str, u64>::new();
     for n in 0..k {
         let name = format!("n{n}");

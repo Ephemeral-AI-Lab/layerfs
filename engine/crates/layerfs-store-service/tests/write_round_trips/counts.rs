@@ -80,6 +80,22 @@
 //!   the message's simple texts), -11 for `mv.file`, -10 for `rm.*`, -1
 //!   for the fused `write.overwrite` and `edit` (the Save's block
 //!   allocation). `.warm` and SQLite unchanged.
+//! - layerfs PR #866 (#862), not lane W: SQLite's clean Branch mount
+//!   registration is one conditional `INSERT` inside `BEGIN`/`COMMIT` (5 -> 3
+//!   statements, still one transaction), so every SQLite writer pin is 2
+//!   statements lower. On PostgreSQL the owner's release is one pipelined
+//!   `READ COMMITTED` transaction (its `BEGIN` batch and `COMMIT` in the
+//!   release's flight: +2 statements, +1 transaction, no trip), and the mount
+//!   admission runs on a dedicated peer the first bind opens (`.cold`: +1
+//!   connect, +1 trip, +1 statement).
+//! - layerfs PRs #997 and #999 (957af88bf1, layerfs-project#274, batched and
+//!   prepared Store reads), not lane W: the Workspace role's reads take 1
+//!   statement less on every `.cold` case on both backends (on PostgreSQL 1
+//!   trip less too), except PostgreSQL `apply.10_dirs.cold` and
+//!   `rm.dir_100_recursive.cold`, which take 2 statements and 2 trips less;
+//!   and 1 of each less on PostgreSQL `cp.file.warm`, `rm.file.warm`,
+//!   `rm.dir_100_recursive.warm` and `apply.10_dirs.warm`. Writer and control
+//!   pins are unchanged.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -92,89 +108,89 @@ const SQLITE: &[Pin] = &[
     // probe write.new_file: 77 statements
     pin(
         "write.new_file.cold",
-        [0, 0, 74, 12],
+        [0, 0, 72, 12],
         [0, 0, 0, 0],
-        [0, 0, 64, 4],
+        [0, 0, 63, 4],
     ),
     pin(
         "write.new_file.warm",
-        [0, 0, 44, 7],
+        [0, 0, 42, 7],
         [0, 0, 0, 0],
         [0, 0, 14, 2],
     ),
     // probe write.overwrite: 54
     pin(
         "write.overwrite.cold",
-        [0, 0, 61, 7],
+        [0, 0, 59, 7],
         [0, 0, 0, 0],
-        [0, 0, 73, 4],
+        [0, 0, 72, 4],
     ),
     pin(
         "write.overwrite.warm",
-        [0, 0, 37, 3],
+        [0, 0, 35, 3],
         [0, 0, 0, 0],
         [0, 0, 8, 2],
     ),
     // probe edit.2000_lines: 52
     pin(
         "edit.2000_lines.cold",
-        [0, 0, 67, 6],
+        [0, 0, 65, 6],
         [0, 0, 0, 0],
-        [0, 0, 70, 4],
+        [0, 0, 69, 4],
     ),
     pin(
         "edit.2000_lines.warm",
-        [0, 0, 34, 3],
+        [0, 0, 32, 3],
         [0, 0, 0, 0],
         [0, 0, 9, 2],
     ),
     // probe mkdir: 69
-    pin("mkdir.cold", [0, 0, 79, 11], [0, 0, 0, 0], [0, 0, 65, 4]),
-    pin("mkdir.warm", [0, 0, 48, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
+    pin("mkdir.cold", [0, 0, 77, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
+    pin("mkdir.warm", [0, 0, 46, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
     // probe cp.file: 64
-    pin("cp.file.cold", [0, 0, 75, 11], [0, 0, 0, 0], [0, 0, 86, 4]),
-    pin("cp.file.warm", [0, 0, 47, 7], [0, 0, 0, 0], [0, 0, 9, 2]),
+    pin("cp.file.cold", [0, 0, 73, 11], [0, 0, 0, 0], [0, 0, 85, 4]),
+    pin("cp.file.warm", [0, 0, 45, 7], [0, 0, 0, 0], [0, 0, 9, 2]),
     // probe mv.file: 60
-    pin("mv.file.cold", [0, 0, 79, 10], [0, 0, 0, 0], [0, 0, 81, 4]),
-    pin("mv.file.warm", [0, 0, 51, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
+    pin("mv.file.cold", [0, 0, 77, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
+    pin("mv.file.warm", [0, 0, 49, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
     // probe rm.file: 58
-    pin("rm.file.cold", [0, 0, 85, 9], [0, 0, 0, 0], [0, 0, 87, 4]),
-    pin("rm.file.warm", [0, 0, 35, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
+    pin("rm.file.cold", [0, 0, 83, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
+    pin("rm.file.warm", [0, 0, 33, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe apply.10_writes: 74
     pin(
         "apply.10_writes.cold",
-        [0, 0, 93, 12],
+        [0, 0, 91, 12],
         [0, 0, 0, 0],
-        [0, 0, 77, 4],
+        [0, 0, 76, 4],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 0, 58, 7],
+        [0, 0, 56, 7],
         [0, 0, 0, 0],
         [0, 0, 9, 2],
     ),
     // probe rm.dir_100_recursive: 179
     pin(
         "rm.dir_100_recursive.cold",
-        [0, 0, 68, 9],
+        [0, 0, 66, 9],
         [0, 0, 0, 0],
-        [0, 0, 70, 4],
+        [0, 0, 69, 4],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 0, 44, 6],
+        [0, 0, 42, 6],
         [0, 0, 0, 0],
         [0, 0, 17, 2],
     ),
     pin(
         "apply.10_dirs.cold",
-        [0, 0, 88, 12],
+        [0, 0, 86, 12],
         [0, 0, 0, 0],
-        [0, 0, 113, 4],
+        [0, 0, 112, 4],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 0, 53, 7],
+        [0, 0, 51, 7],
         [0, 0, 0, 0],
         [0, 0, 27, 2],
     ),
@@ -186,91 +202,91 @@ const POSTGRESQL: &[Pin] = &[
     // probe write.new_file: 66 trips (its process's first create)
     pin(
         "write.new_file.cold",
-        [1, 60, 43, 9],
+        [2, 61, 46, 10],
         [0, 0, 0, 0],
-        [1, 20, 18, 1],
+        [1, 19, 17, 1],
     ),
     pin(
         "write.new_file.warm",
-        [0, 28, 24, 4],
+        [0, 28, 26, 5],
         [0, 0, 0, 0],
         [0, 5, 5, 0],
     ),
     // probe write.overwrite: 24
     pin(
         "write.overwrite.cold",
-        [0, 36, 34, 6],
+        [1, 37, 37, 7],
         [0, 0, 0, 0],
-        [1, 21, 19, 1],
+        [1, 20, 18, 1],
     ),
     pin(
         "write.overwrite.warm",
-        [0, 9, 23, 2],
+        [0, 9, 25, 3],
         [0, 0, 0, 0],
         [0, 2, 2, 0],
     ),
     // probe edit.2000_lines: 23
     pin(
         "edit.2000_lines.cold",
-        [0, 33, 34, 5],
+        [1, 34, 37, 6],
         [0, 0, 0, 0],
-        [1, 16, 14, 1],
+        [1, 15, 13, 1],
     ),
     pin(
         "edit.2000_lines.warm",
-        [0, 11, 25, 2],
+        [0, 11, 27, 3],
         [0, 0, 0, 0],
         [0, 2, 2, 0],
     ),
     // probe mkdir: 45
-    pin("mkdir.cold", [1, 62, 48, 8], [0, 0, 0, 0], [1, 19, 17, 1]),
-    pin("mkdir.warm", [0, 31, 27, 4], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mkdir.cold", [2, 63, 51, 9], [0, 0, 0, 0], [1, 18, 16, 1]),
+    pin("mkdir.warm", [0, 31, 29, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe cp.file: 44
-    pin("cp.file.cold", [1, 59, 45, 8], [0, 0, 0, 0], [1, 28, 26, 1]),
-    pin("cp.file.warm", [0, 30, 26, 4], [0, 0, 0, 0], [0, 3, 3, 0]),
+    pin("cp.file.cold", [2, 60, 48, 9], [0, 0, 0, 0], [1, 27, 25, 1]),
+    pin("cp.file.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 2, 2, 0]),
     // probe mv.file: 40
-    pin("mv.file.cold", [1, 58, 41, 7], [0, 0, 0, 0], [1, 20, 18, 1]),
-    pin("mv.file.warm", [0, 30, 26, 4], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mv.file.cold", [2, 59, 44, 8], [0, 0, 0, 0], [1, 19, 17, 1]),
+    pin("mv.file.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe rm.file: 37
-    pin("rm.file.cold", [1, 56, 41, 6], [0, 0, 0, 0], [1, 20, 18, 1]),
-    pin("rm.file.warm", [0, 26, 24, 3], [0, 0, 0, 0], [0, 2, 2, 0]),
+    pin("rm.file.cold", [2, 57, 44, 7], [0, 0, 0, 0], [1, 19, 17, 1]),
+    pin("rm.file.warm", [0, 26, 26, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe apply.10_writes: 46
     pin(
         "apply.10_writes.cold",
-        [1, 65, 48, 9],
+        [2, 66, 51, 10],
         [0, 0, 0, 0],
-        [1, 25, 23, 1],
+        [1, 24, 22, 1],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 31, 27, 4],
+        [0, 31, 29, 5],
         [0, 0, 0, 0],
         [0, 2, 2, 0],
     ),
     // probe rm.dir_100_recursive: 151
     pin(
         "rm.dir_100_recursive.cold",
-        [1, 58, 42, 6],
+        [2, 59, 45, 7],
         [0, 0, 0, 0],
-        [1, 24, 22, 1],
+        [1, 22, 20, 1],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 28, 26, 3],
+        [0, 28, 28, 4],
         [0, 0, 0, 0],
-        [0, 10, 10, 0],
+        [0, 9, 9, 0],
     ),
     pin(
         "apply.10_dirs.cold",
-        [1, 64, 46, 9],
+        [2, 65, 49, 10],
         [0, 0, 0, 0],
-        [1, 34, 32, 1],
+        [1, 32, 30, 1],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 32, 28, 4],
+        [0, 32, 30, 5],
         [0, 0, 0, 0],
-        [0, 8, 8, 0],
+        [0, 7, 7, 0],
     ),
 ];
 

@@ -4,7 +4,8 @@
 //! several depths, creates a nested directory, copies and moves across
 //! directories and overwrites a file; refusals keep their order and texts
 //! (a name the grammar refuses before a parent that is a file, a parent
-//! that is a file, a missing parent), each at its change's index; and a
+//! that is a file, a removal under a missing parent), each at its change's
+//! index; a write under missing folders creates them (#906); and a
 //! list of 1,100 changes (past one plan of `PLAN_PATHS` = 1,024) commits
 //! every change. Runs on SQLite, and on PostgreSQL with
 //! `LAYERFS_TEST_POSTGRES_URL` (NOT_RUN without it). On PostgreSQL a drop
@@ -125,14 +126,14 @@ fn scenario(store: &mut Store) {
             ("NotDirectory", "/deep/a/b/c/d/e/f.txt is not a folder", 0),
         ),
         (
-            vec![write("/ghost/x.txt", "x\n")],
+            vec![change("rm", vec![("path", t("/ghost/x.txt"))])],
             ("NoSuchPath", "/ghost does not exist", 0),
         ),
         (
             vec![
                 write("/d1/ok.txt", "ok\n"),
                 write("/d1/ok2.txt", "ok\n"),
-                write("/d1/d2/ghost/d/x.txt", "x\n"),
+                change("rm", vec![("path", t("/d1/d2/ghost/d/x.txt"))]),
             ],
             ("NoSuchPath", "/d1/d2/ghost does not exist", 2),
         ),
@@ -151,6 +152,26 @@ fn scenario(store: &mut Store) {
     assert!(opened
         .call("file.stat", vec![branch(), path("/d1/ok.txt")])
         .is_err());
+
+    // A write creates its missing parents (#906): the two writes under
+    // missing folders this list refused before #906 now commit, in one
+    // call, and read back.
+    let changes = vec![
+        write("/ghost/x.txt", "gx\n"),
+        write("/d1/ok.txt", "ok\n"),
+        write("/d1/ok2.txt", "ok\n"),
+        write("/d1/d2/ghost/d/x.txt", "x\n"),
+    ];
+    let done = apply(&opened, changes).expect("writes under missing folders commit");
+    assert_eq!(done.get_text("kind"), Some("Committed"), "{done:?}");
+    for (at, body) in [
+        ("/ghost/x.txt", "gx\n"),
+        ("/d1/ok.txt", "ok\n"),
+        ("/d1/ok2.txt", "ok\n"),
+        ("/d1/d2/ghost/d/x.txt", "x\n"),
+    ] {
+        assert_eq!(text(&opened, at), body, "{at}");
+    }
 
     // Past one plan window: every change commits.
     let dirs = ["/d1", "/d4", "/deep/a/b", "/new/p"];
