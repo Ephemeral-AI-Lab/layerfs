@@ -27,13 +27,14 @@ fn selected_malformed_store_has_structural_failure_and_incomplete_access() {
     std::fs::write(&path, vec![0xA5; 8192]).unwrap();
     let before = std::fs::read(&path).unwrap();
     let mut observations = Vec::new();
-    let result = diagnostic::sqlite(
+    let result = diagnostic::verify(
         &path,
         &Identity {
             kind: Kind::Sqlite,
             binding: b"raw-fixture".to_vec(),
             cursor_key: [71; 32],
         },
+        None,
         Options::default(),
         &mut |o| observations.push(o),
     );
@@ -66,13 +67,14 @@ fn binding_mismatch_keeps_logical_access_unavailable_without_corruption() {
     handles.seal().unwrap();
     let before = std::fs::read(&path).unwrap();
     let mut observations = Vec::new();
-    let result = diagnostic::sqlite(
+    let result = diagnostic::verify(
         &path,
         &Identity {
             kind: Kind::Sqlite,
             binding: b"wrong-binding".to_vec(),
             cursor_key: [71; 32],
         },
+        None,
         Options::default(),
         &mut |o| observations.push(o),
     );

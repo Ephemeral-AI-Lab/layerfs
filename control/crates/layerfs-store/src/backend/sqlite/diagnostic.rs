@@ -29,10 +29,16 @@ pub fn verify(
         identity.cursor_key,
     )
     .map_err(|error| {
+        // A file that holds another Store's id is refused, but it is not damage:
+        // only a file whose own id matches and still fails validation is.
         if matches!(error, layerfs_storage::port::PersistenceError::Malformed)
             && !options
                 .cancelled
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            && !matches!(
+                layerfs_persistence::SqliteHandles::diagnostic_identity(path, &identity.binding),
+                Ok(false)
+            )
         {
             observer(Observation::new(
                 "store.schema.admission",
