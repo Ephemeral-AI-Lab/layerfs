@@ -31,7 +31,7 @@ use crate::file::mapping::codec::decode_chunk_payload;
 use crate::file::mapping::node::{ExtentSlice, FileState};
 use crate::file::mapping::walk::{MappingWalk, PageSource};
 use crate::object::batch::{BatchCounters, ObjectBatcher, ReadBudget, Served};
-use crate::object::{AuthenticatedObjects, ObjectId};
+use crate::object::{AuthenticatedObjects, ObjectId, ObjectLru};
 
 /// Distinct payloads a single wave may hold when no lengths are known.
 pub const READ_WAVE_OBJECTS: usize = crate::object::batch::WAVE_OBJECTS;
@@ -105,62 +105,37 @@ struct Demand {
 /// A page is navigation state, not payload: the same page reached again - by a
 /// later range of one cursor, or by the pass that follows the one that read it -
 /// is served from here, so the provider demand (and the `nodes_read` charge that
-/// goes with it) happens once. The cache is bounded by
-/// [`READ_NAVIGATION_CACHE_PAGES`]. On overflow a navigation call preserves its
-/// active hits and releases all other cached pages, keeping retained pages
-/// inside a declared ceiling.
-#[derive(Default)]
-pub struct PageCache {
-    pages: std::collections::HashMap<(ObjectId, bool), Vec<u8>>,
-    /// Pages this cache refuses to exceed before it empties wholesale.
-    limit: usize,
+/// goes with it) happens once. The cache holds at most
+/// [`READ_NAVIGATION_CACHE_PAGES`] and evicts the pages used least recently,
+/// never one the current navigation call uses (#272).
+pub struct PageCache(ObjectLru<ObjectId, Vec<u8>>);
+
+impl Default for PageCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PageCache {
     /// Cache bounded by the module's declared page ceiling.
     pub fn new() -> Self {
-        Self::bounded(READ_NAVIGATION_CACHE_PAGES)
+        Self(ObjectLru::new(READ_NAVIGATION_CACHE_PAGES))
     }
 
-    /// Cache bounded by `limit` pages.
-    pub fn bounded(limit: usize) -> Self {
-        Self {
-            pages: std::collections::HashMap::new(),
-            limit: limit.max(1),
-        }
+    /// The page `id`, if this cache holds it, now its most recently used.
+    pub fn get(&mut self, id: ObjectId) -> Option<&[u8]> {
+        self.0.touch(&id).map(Vec::as_slice)
     }
 
-    /// The page `id` decoded under `root` context, if this cache holds it.
-    pub fn get(&self, id: ObjectId, root: bool) -> Option<&[u8]> {
-        self.pages.get(&(id, root)).map(Vec::as_slice)
+    /// The page `id`, if this cache holds it, its recency unchanged.
+    pub fn peek(&self, id: ObjectId) -> Option<&[u8]> {
+        self.0.peek(&id).map(Vec::as_slice)
     }
 
-    /// Holds one page.
-    ///
-    /// The bound is enforced before a batch is inserted. A page this call
-    /// has just been handed must stay readable by the pass about to use it.
-    pub fn insert(&mut self, id: ObjectId, root: bool, canonical: Vec<u8>) {
-        self.pages.insert((id, root), canonical);
-    }
-
-    /// Empties the cache when `incoming` more pages would exceed the bound.
-    ///
-    /// Use this when none of the existing pages are needed by the active read.
-    pub fn make_room_for(&mut self, incoming: usize) {
-        if self.pages.len() + incoming > self.limit {
-            self.pages.clear();
-        }
-    }
-
-    fn make_room_for_wave(&mut self, incoming: usize, wanted: &[(ObjectId, bool)]) {
-        if self.pages.len() + incoming > self.limit {
-            self.pages.retain(|key, _| wanted.contains(key));
-        }
-    }
-
-    /// True when the cache holds nothing.
-    pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+    /// Holds one page, evicting the least recently used one when full.
+    pub fn insert(&mut self, id: ObjectId, canonical: Vec<u8>) {
+        self.0.begin();
+        self.0.admit(vec![(id, canonical)]);
     }
 }
 
@@ -203,39 +178,38 @@ impl PageSource for CachedPages<'_, '_, '_> {
         READ_NAVIGATION_WAVE
     }
 
-    /// Only the pages read are charged. Overflow releases pages outside the
-    /// call.
+    /// Only the pages read are charged. A call's hits are not evicted to make
+    /// room for its misses.
     fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Vec<u8>>> {
-        let missing: Vec<(ObjectId, bool)> = wanted
+        self.cache.0.begin();
+        let missing: Vec<ObjectId> = wanted
             .iter()
-            .copied()
-            .filter(|key| self.cache.get(key.0, key.1).is_none())
+            .map(|(id, _)| *id)
+            .filter(|id| self.cache.get(*id).is_none())
             .collect();
         if !missing.is_empty() {
-            self.cache.make_room_for_wave(missing.len(), wanted);
-            let ids: Vec<ObjectId> = missing.iter().map(|(id, _)| *id).collect();
             let values = self
                 .reader
-                .read_canonical_batch_scoped(&ids, self.scope.child("mapping.navigate"))?;
-            if values.len() != ids.len() {
+                .read_canonical_batch_scoped(&missing, self.scope.child("mapping.navigate"))?;
+            if values.len() != missing.len() {
                 return Err(ContentError::BatchCardinality {
-                    requested: ids.len(),
+                    requested: missing.len(),
                     returned: values.len(),
                 });
             }
-            for (key, value) in missing.iter().zip(values) {
-                self.cache.insert(key.0, key.1, value);
-            }
             let counters = &mut self.counters;
-            counters.nodes_read = counters.nodes_read.saturating_add(ids.len() as u64);
+            counters.nodes_read = counters.nodes_read.saturating_add(missing.len() as u64);
             counters.node_batches_read = counters.node_batches_read.saturating_add(1);
-            counters.max_node_batch = counters.max_node_batch.max(ids.len() as u64);
+            counters.max_node_batch = counters.max_node_batch.max(missing.len() as u64);
+            self.cache
+                .0
+                .admit(missing.into_iter().zip(values).collect());
         }
         wanted
             .iter()
-            .map(|(id, root)| {
+            .map(|(id, _)| {
                 self.cache
-                    .get(*id, *root)
+                    .peek(*id)
                     .map(<[u8]>::to_vec)
                     .ok_or(ContentError::MissingObject)
             })

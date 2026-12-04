@@ -661,6 +661,7 @@ pub struct CountingProvider<'a> {
     inner: &'a TreeStore,
     demanded: std::cell::RefCell<std::collections::BTreeSet<ObjectId>>,
     waves: std::cell::RefCell<Vec<usize>>,
+    calls: std::cell::RefCell<Vec<Vec<ObjectId>>>,
 }
 
 impl<'a> CountingProvider<'a> {
@@ -670,7 +671,13 @@ impl<'a> CountingProvider<'a> {
             inner,
             demanded: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             waves: std::cell::RefCell::new(Vec::new()),
+            calls: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// The identities of each call, in order.
+    pub fn calls(&self) -> Vec<Vec<ObjectId>> {
+        self.calls.borrow().clone()
     }
 
     /// Every identity this provider was asked for.
@@ -697,6 +704,7 @@ impl<'a> CountingProvider<'a> {
 impl AuthenticatedObjects for CountingProvider<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.waves.borrow_mut().push(ids.len());
+        self.calls.borrow_mut().push(ids.to_vec());
         let mut demanded = self.demanded.borrow_mut();
         for id in ids {
             demanded.insert(*id);
