@@ -95,19 +95,19 @@ fn more_than_two_cache_windows_evict_and_retained_pages_move_without_a_copy() {
     }
     let held = nodes
         .iter()
-        .filter(|(summary, _)| cache.get(summary.id, false).is_some())
+        .filter(|(summary, _)| cache.peek(summary.id).is_some())
         .count();
-    assert_eq!(held, 4);
-    assert!(held <= READ_NAVIGATION_CACHE_PAGES);
+    // The cache evicts the least recently used page, not every page (#272).
+    assert_eq!(held, READ_NAVIGATION_CACHE_PAGES);
     assert!(cache
-        .get(nodes[READ_NAVIGATION_CACHE_PAGES].0.id, false)
+        .peek(nodes[READ_NAVIGATION_CACHE_PAGES].0.id)
         .is_none());
     for (summary, _) in nodes
         .iter()
-        .filter(|(summary, _)| cache.get(summary.id, false).is_some())
+        .filter(|(summary, _)| cache.peek(summary.id).is_some())
     {
         assert_eq!(
-            cache.get(summary.id, false).unwrap().as_ptr() as usize,
+            cache.peek(summary.id).unwrap().as_ptr() as usize,
             reader.allocations.borrow()[&summary.id],
             "the canonical demand allocation transfers to the memo"
         );
@@ -155,11 +155,11 @@ fn a_full_cache_survives_a_rejected_new_summary_without_retaining_the_page() {
             READ_NAVIGATION_CACHE_PAGES + 1
         );
     }
-    assert!(cache.get(wrong.id, false).is_none());
+    assert!(cache.peek(wrong.id).is_none());
     assert_eq!(
         nodes
             .iter()
-            .filter(|(summary, _)| cache.get(summary.id, false).is_some())
+            .filter(|(summary, _)| cache.peek(summary.id).is_some())
             .count(),
         READ_NAVIGATION_CACHE_PAGES
     );
@@ -188,7 +188,7 @@ fn cached_pages_still_check_each_requested_summary_without_another_demand() {
         assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
         assert_eq!(objects.counters().nodes_read, 1);
     }
-    assert!(cache.get(summary.id, false).is_some());
+    assert!(cache.peek(summary.id).is_some());
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn rehashed_malformed_or_short_nonroot_pages_are_never_retained() {
             assert_eq!(objects.load_node(summary, false), Err(error));
         }
         assert_eq!(reader.demands.borrow().len(), calls + 1);
-        assert!(cache.get(summary.id, false).is_none());
+        assert!(cache.peek(summary.id).is_none());
     }
 }
 
@@ -236,7 +236,7 @@ fn provider_refusal_and_absence_end_the_original_demand_once() {
         );
     }
     assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
-    assert!(cache.get(summary.id, false).is_none());
+    assert!(cache.peek(summary.id).is_none());
     let reader = Pages::default();
     {
         let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
@@ -246,5 +246,5 @@ fn provider_refusal_and_absence_end_the_original_demand_once() {
         );
     }
     assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
-    assert!(cache.get(summary.id, false).is_none());
+    assert!(cache.peek(summary.id).is_none());
 }
