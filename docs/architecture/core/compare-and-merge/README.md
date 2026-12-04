@@ -174,7 +174,7 @@ root pair ([`compare/plans.rs`](../../../../engine/crates/layerfs-store-service/
 | `same_file_bytes_within`, `same_content` | the same within `limit` bytes; larger files with different roots answer `false` | same |
 | `as_text`, `lines` | UTF-8 with no NUL, else binary; split on every `\n` | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
 | `line_diff`, `match_lines` | longest common subsequence, removals before additions on ties; `match_lines` serves merge and blame | same |
-| `Memo` | wraps a reader for one comparison; least-recently-used, 256 objects; upper pages stay because every lookup uses them | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
+| `Memo` | wraps a reader for one comparison; an `ObjectLru` of 256 objects, so the least recently used go first and never one the current demand uses; upper pages stay because every lookup uses them | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 
 A diff whose `(m + 1)(n + 1)` table exceeds 2^20 cells keeps the common
 prefix and suffix, matches the middle's lines that occur once on each side,
