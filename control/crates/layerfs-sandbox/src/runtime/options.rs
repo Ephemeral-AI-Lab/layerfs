@@ -138,6 +138,9 @@ pub struct ExecExit {
     pub pid: Option<u32>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+    /// True when a descendant still held stdout or stderr open when the
+    /// post-exit drain limit ended.
+    pub output_held: bool,
 }
 /// Unknown resource/timestamp fields stay None rather than invented zeroes.
 #[derive(Clone, Debug, Eq, PartialEq)]

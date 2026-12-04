@@ -92,6 +92,35 @@ pub fn component(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Whether any process of the command `stop` names still runs.
+pub fn running(stop: &Stop) -> io::Result<bool> {
+    match stop {
+        #[cfg(target_os = "linux")]
+        Stop::Cgroup { path } => crate::backend::namespaces::ExecGroup(path).running(),
+        #[cfg(not(target_os = "linux"))]
+        Stop::Cgroup { .. } => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a cgroup stop handle is acted on by the Linux kernel that holds it",
+        )),
+        Stop::Group { pgid, leader } => {
+            crate::backend::process::instance::groups::Led(*pgid, *leader).running()
+        }
+    }
+}
+
+/// Releases what `stop` names once nothing of it runs (best effort).
+pub fn release(stop: &Stop) {
+    match stop {
+        #[cfg(target_os = "linux")]
+        Stop::Cgroup { path } => crate::backend::namespaces::ExecGroup(path).release(),
+        #[cfg(not(target_os = "linux"))]
+        Stop::Cgroup { .. } => {}
+        Stop::Group { pgid, leader } => {
+            crate::backend::process::instance::groups::Led(*pgid, *leader).release()
+        }
+    }
+}
+
 /// Ends the command `stop` names once: `SIGTERM` to everything it started,
 /// up to `grace` for it to end, then the kill. A command with nothing left
 /// running is [`Cancelled::Ended`] and is not signalled.

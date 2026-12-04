@@ -2015,3 +2015,221 @@ fn a_commands_view_that_cannot_be_made_ends_the_sandbox_before_its_daemon() {
     );
     assert!(link_gone(link), "{link} outlived its Sandbox");
 }
+
+/// Whether a command that only relies on `host_checks::require_user_namespaces_blocked`
+/// (`user.max_user_namespaces=0` or seccomp filter actions) can run here.
+fn namespaces_available() -> Option<String> {
+    if !nix::unistd::Uid::effective().is_root() {
+        return Some("not root".into());
+    }
+    let userns = match fs::read_to_string("/proc/sys/user/max_user_namespaces") {
+        Ok(value) if value.trim() == "0" => None,
+        Ok(value) => Some(format!("user.max_user_namespaces is {}", value.trim())),
+        Err(error) => Some(format!("user.max_user_namespaces: {error}")),
+    };
+    if let Some(reason) = userns {
+        let seccomp =
+            fs::read_to_string("/proc/sys/kernel/seccomp/actions_avail").is_ok_and(|text| {
+                let offered: Vec<&str> = text.split_whitespace().collect();
+                ["allow", "errno", "kill_process"]
+                    .iter()
+                    .all(|action| offered.contains(action))
+            });
+        if !seccomp {
+            return Some(reason);
+        }
+    }
+    if !Path::new("/dev/fuse").exists() {
+        return Some("no /dev/fuse".into());
+    }
+    if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        return Some("no cgroup v2".into());
+    }
+    None
+}
+
+#[test]
+fn root_exit_answers_while_background_child_holds_output_and_cancel_ends_it() {
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces exec background output: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("bg-output");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let sandbox_group = Path::new("/sys/fs/cgroup/layerfs").join(sandbox.identity().as_str());
+    let sleep_secs = layerfs_sandbox::spawn::POST_EXIT_DRAIN.as_secs() + 6;
+    // setsid proves namespaces cgroup cancel reaches a descendant that left its process group
+    let script = format!("setsid /bin/sleep {sleep_secs} & /bin/echo hi");
+    let request = ExecRequest {
+        identity: CommandIdentity { uid: 501, gid: 20 },
+        arguments: vec!["/bin/sh".into(), "-c".into(), script],
+        environment: Vec::new(),
+        directory: SANDBOX_HOME.into(),
+        stdin: None,
+    };
+    let mut handle = None;
+    let mut told = |stop: &Stop| {
+        handle = Some(stop.clone());
+        Ok(())
+    };
+    let slot = ExecSlot {
+        workspace: "ws1",
+        exec: "bg1",
+        spawned: &mut told,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let started = std::time::Instant::now();
+    let exit = sandbox
+        .run_in(&request, Some(slot), &mut out, &mut err)
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(sleep_secs - 2),
+        "exec waited for background sleep: {elapsed:?}"
+    );
+    assert_eq!(exit.code, 0);
+    assert!(exit.output_held, "expected output_held=true");
+    assert_eq!(out, b"hi\n");
+    assert!(err.is_empty());
+
+    let stop = handle.expect("stop handle");
+    let group = sandbox_group.join("ws-ws1").join("exec-bg1");
+    assert_eq!(
+        stop,
+        Stop::Cgroup {
+            path: group.clone()
+        }
+    );
+    let procs = fs::read_to_string(group.join("cgroup.procs")).unwrap();
+    assert!(
+        !procs.trim().is_empty(),
+        "background child should still run in its cgroup"
+    );
+
+    let outcome = cancel(&stop, Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome, Cancelled::Signalled(Signal::SIGTERM));
+    assert!(!group.exists());
+    assert_eq!(
+        cancel(&stop, Duration::from_secs(1)).unwrap(),
+        Cancelled::Ended
+    );
+
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
+    assert!(!sandbox_group.exists());
+}
+
+#[test]
+fn large_stdin_does_not_block_root_exit_when_descendant_holds_stdin_and_stop_ends_it() {
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces exec background stdin: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("bg-stdin");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let sandbox_group = Path::new("/sys/fs/cgroup/layerfs").join(sandbox.identity().as_str());
+    let sleep_secs = layerfs_sandbox::spawn::POST_EXIT_DRAIN.as_secs() + 6;
+    let script = format!(
+        "exec 3<&0; (/bin/sleep {sleep_secs}; /bin/cat <&3 >/dev/null) </dev/null >/dev/null 2>&1 & /bin/echo hi"
+    );
+    let request = ExecRequest {
+        identity: CommandIdentity { uid: 501, gid: 20 },
+        arguments: vec!["/bin/sh".into(), "-c".into(), script],
+        environment: Vec::new(),
+        directory: SANDBOX_HOME.into(),
+        stdin: Some(vec![b'x'; 256 * 1024]),
+    };
+    let mut handle = None;
+    let mut told = |stop: &Stop| {
+        handle = Some(stop.clone());
+        Ok(())
+    };
+    let slot = ExecSlot {
+        workspace: "ws1",
+        exec: "bg2",
+        spawned: &mut told,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let started = std::time::Instant::now();
+    let exit = sandbox
+        .run_in(&request, Some(slot), &mut out, &mut err)
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(sleep_secs - 2),
+        "exec blocked on >64 KiB stdin or background child: {elapsed:?}"
+    );
+    assert_eq!(exit.code, 0);
+    assert!(
+        !exit.output_held,
+        "redirected child holding only stdin must not set output_held"
+    );
+    assert_eq!(out, b"hi\n");
+
+    let stop = handle.expect("stop handle");
+    assert!(layerfs_sandbox::cancel::running(&stop).unwrap());
+
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
+    assert!(!sandbox_group.exists());
+}
+
+#[test]
+fn slow_sink_drains_all_closed_output_without_reporting_output_held() {
+    use std::io::Write;
+    struct SlowSink {
+        delay: Duration,
+        buf: Vec<u8>,
+    }
+    impl Write for SlowSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.delay);
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces exec slow sink: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("slow-sink");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let sandbox_group = Path::new("/sys/fs/cgroup/layerfs").join(sandbox.identity().as_str());
+    let expected = vec![b'a'; 24 * 1024];
+    let request = ExecRequest {
+        identity: CommandIdentity { uid: 501, gid: 20 },
+        arguments: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "/bin/cat >/var/tmp/payload && /bin/cat /var/tmp/payload".into(),
+        ],
+        environment: Vec::new(),
+        directory: SANDBOX_HOME.into(),
+        stdin: Some(expected.clone()),
+    };
+    let mut out = SlowSink {
+        delay: Duration::from_millis(250),
+        buf: Vec::new(),
+    };
+    let mut err = Vec::new();
+    let exit = sandbox.run(&request, &mut out, &mut err).unwrap();
+    assert_eq!(exit.code, 0);
+    assert!(
+        !exit.output_held,
+        "already-closed foreground pipe must not report output_held"
+    );
+    assert_eq!(out.buf.len(), expected.len());
+    assert_eq!(out.buf, expected);
+    assert!(err.is_empty());
+
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
+    assert!(!sandbox_group.exists());
+}

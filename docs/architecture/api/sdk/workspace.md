@@ -34,7 +34,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | --- | --- | --- |
 | [`workspace.list`](#workspacelist) | `{ items: [{ workspace, branch }] }` | `work` |
 | [`workspace.mount`](#workspacemount) | `{ workspace, path }` | `admin` |
-| [`workspace.exec`](#workspaceexec) | `{ exit_code, stdout, stderr }` | `work` |
+| [`workspace.exec`](#workspaceexec) | `{ exit_code, stdout, stderr }` (+ `output_held` when set) | `work` |
 | [`workspace.cancel`](#workspacecancel) | `{ signal }`, `{ already_ended }` or `{ unknown }` | `work` |
 | [`workspace.commit`](#workspacecommit) | `{ commit }` | `work` |
 | [`workspace.unmount`](#workspaceunmount) | `{ ok }` | `admin` |
@@ -262,18 +262,29 @@ Node    await layerfs.workspace.exec(workspace, command, { cwd, env, stdin, stre
 
 | Answer | Keys |
 | --- | --- |
-| short | `exit_code`, `stdout`, `stderr` (empty streams are `""`). When set: `stdout_file`, `stderr_file`, `cancelled` |
-| long | `exit_code, stdout, stderr, stdout_file, stderr_file, cancelled, exec, stop, stdout_bytes, stderr_bytes, duration_ms` |
+| short | `exit_code`, `stdout`, `stderr` (empty streams are `""`). When set: `stdout_file`, `stderr_file`, `cancelled`, `output_held` |
+| long | `exit_code, stdout, stderr, stdout_file, stderr_file, cancelled, output_held, exec, stop, stdout_bytes, stderr_bytes, duration_ms` |
 | call | sends progress; writes one call-log line; MCP `work` |
 
 Runs one `bash -c` command in the Workspace's directory, as the Sandbox's
 command identity with `HOME` the Sandbox's one scratch folder
 (`/layerfs/home` in a `namespaces` Sandbox, the run folder's `tmp/` on
-`macos-host`), and waits for it; it does
+`macos-host`), and answers when the command's root process exits; it does
 not commit ([`exec/run.rs`](../../../../control/crates/layerfs-workspace/src/exec/run.rs)).
-A non-zero exit is not an error. The long form adds `stdout_file`,
-`stderr_file`, `cancelled`, `exec`, `stop` (`cgroup` on Linux kernels,
-`group` on `macos-host`), `stdout_bytes`, `stderr_bytes` and
+A non-zero exit is not an error. After the root exits, remaining stdout and
+stderr are drained for up to 200 ms (`POST_EXIT_DRAIN`); if a background
+descendant still holds either open when that limit ends, the pipes are closed,
+the answer sets `output_held: true`, and output written after the limit is not
+returned. Background descendants are not signalled when `workspace.exec`
+answers: they keep running in the Sandbox and can be ended with
+`workspace.cancel`, `workspace.unmount --force` or `sandbox.remove` (on
+`macos-host`, a descendant that calls `setsid` escapes the command's process
+group). Because the stdout and stderr pipes close when `output_held` triggers,
+an unredirected background command that writes to either stream later receives
+`SIGPIPE`/`EPIPE`; redirect background output to a file (for example
+`> app.log 2>&1 &`) when the child keeps writing. The long form adds `stdout_file`,
+`stderr_file`, `cancelled`, `output_held`, `exec`, `stop` (`cgroup` on Linux
+kernels, `group` on `macos-host`), `stdout_bytes`, `stderr_bytes` and
 `duration_ms`. A stream of at most 1 MiB is answered whole; a longer one
 answers its last 1 MiB and names the file that holds all of it,
 `<run folder>/exec/<workspace id>/<exec id>.stdout` (a path of the Sandbox's
@@ -286,8 +297,11 @@ starts: the id `workspace cancel --exec` takes. While the command runs, its
 record `sandbox/<name>/workspace/<id>/exec/<exec id>.json` lets any process
 cancel it, makes `unmount` and `sandbox remove` refuse `Busy` unless
 `--force`, and is what `sandbox get` lists under the Workspace's `running`,
-with the call's log tag and the command's program; a record whose owner
-process is gone is ended and removed by the next call that finds it
+with the call's log tag and the command's program; a non-detached record whose
+owner process is gone is ended and removed by the next call that finds it, while
+a `detached` record stays active while its descendants run (or on a
+`machine:<name>` route until `workspace.cancel`, `unmount --force` or
+`sandbox.remove` settles it on the worker)
 ([`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs)).
 There is no timeout, no implicit Commit and no automatic unmount.
 
@@ -300,7 +314,8 @@ replaces any of them
 ([Backends](../../control/sandboxes/backends.md#backendnamespaces-linux-namespaces-and-the-helper)).
 `--stdin` gives
 the command this process's stdin, read whole before it starts (Node:
-text or bytes); without it the command reads `/dev/null`.
+text or bytes) and fed until EOF or the root process's exit (so stdin over
+64 KiB never blocks the answer on a lingering descendant); without it the command reads `/dev/null`.
 `--stream` writes the output to this process's stdout and stderr after the
 command ends and prints no result (Node: the `stdout` and
 `stderr` functions). The shell exits with the command's own code (0 when it
@@ -485,7 +500,7 @@ Workspace the daemon no longer knows answers `ok`
 | Refusal | When |
 | --- | --- |
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit` |
-| `Busy` | without `--force`, commands run (`running`, the exec ids); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
+| `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
 | `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
 

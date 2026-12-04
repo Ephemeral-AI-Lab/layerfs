@@ -171,7 +171,17 @@ impl crate::runtime::stop::Stoppable for Led {
         let Self(pgid, leader) = *self;
         // a group of another boot ended with it
         let this_boot = leader.boot == Some(process::boot()?);
-        Ok(pgid == leader.pid && this_boot && !members(&processes()?, leader).is_empty())
+        if pgid != leader.pid || !this_boot {
+            return Ok(false);
+        }
+        // Fast path: ESRCH guarantees no process remains in this process group.
+        if matches!(
+            nix::sys::signal::killpg(process::pid(pgid)?, None),
+            Err(nix::errno::Errno::ESRCH)
+        ) {
+            return Ok(false);
+        }
+        Ok(!members(&processes()?, leader).is_empty())
     }
 
     fn signal(&self, signal: Signal) -> io::Result<()> {

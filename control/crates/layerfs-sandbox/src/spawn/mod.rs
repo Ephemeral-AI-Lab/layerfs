@@ -20,6 +20,7 @@ pub(crate) use crate::backend::process::macos as os;
 pub(crate) use daemon::LOG;
 pub(crate) use daemon::TEMPLATE;
 pub use daemon::{Local, LocalPaths, LocalPhase, NEW_SESSION};
+pub use streams::POST_EXIT_DRAIN;
 
 /// The mount points at or under `directory` in this process's mount table,
 /// deepest first (`mountinfo` on Linux, `mount`'s listing on macOS). Nothing

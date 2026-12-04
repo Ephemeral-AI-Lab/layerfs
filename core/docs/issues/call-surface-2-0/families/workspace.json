@@ -292,7 +292,8 @@
     "sometimes": [
      "stdout_file",
      "stderr_file",
-     "cancelled"
+     "cancelled",
+     "output_held"
     ]
    },
    "long": [
@@ -302,6 +303,7 @@
     "stdout_file",
     "stderr_file",
     "cancelled",
+    "output_held",
     "exec",
     "stop",
     "stdout_bytes",
@@ -317,7 +319,7 @@
      "more than 1 MiB of stdout: {\"exit_code\":0,\"stdout\":\"…\\nDone in 212.4s.\\n\",\"stderr\":\"\",\"stdout_file\":\"/run/layerfs/tests/exec/exec-9c0f2a7b41d6e803.stdout\"}",
      "cancelled: {\"exit_code\":143,\"stdout\":\"installing…\\n\",\"stderr\":\"\",\"cancelled\":true}"
     ],
-    "long": "{\"exit_code\":0,\"stdout\":\"42 passing\\n\",\"stderr\":\"\",\"stdout_file\":null,\"stderr_file\":null,\"cancelled\":false,\"exec\":\"exec-9c0f2a7b41d6e803\",\"stop\":\"cgroup\",\"stdout_bytes\":11,\"stderr_bytes\":0,\"duration_ms\":8120}"
+    "long": "{\"exit_code\":0,\"stdout\":\"42 passing\\n\",\"stderr\":\"\",\"stdout_file\":null,\"stderr_file\":null,\"cancelled\":false,\"output_held\":false,\"exec\":\"exec-9c0f2a7b41d6e803\",\"stop\":\"cgroup\",\"stdout_bytes\":11,\"stderr_bytes\":0,\"duration_ms\":8120}"
    },
    "dropped": [
     {

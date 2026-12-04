@@ -301,6 +301,12 @@ pub fn exec(value: &SdkValue) -> io::Result<()> {
     if value.get("cancelled") == Some(&SdkValue::Bool(true)) {
         output::diagnostic("layerfs: the command was cancelled");
     }
+    if value.get("output_held") == Some(&SdkValue::Bool(true)) {
+        output::diagnostic(
+            "layerfs: a descendant still held stdout or stderr after the command exited; \
+             pipes closed (redirect background output to a file to avoid SIGPIPE)",
+        );
+    }
     for (key, which) in [("stdout_file", "stdout"), ("stderr_file", "stderr")] {
         if let Some(file) = value.get_text(key) {
             output::diagnostic(&format!("layerfs: the rest of its {which} is in {file}"));

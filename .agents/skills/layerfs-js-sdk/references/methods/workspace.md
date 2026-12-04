@@ -118,11 +118,12 @@ directory is the Workspace root, or `cwd` (a folder of the Workspace, as a
 path from its root), so use relative paths (`src/cart.js`), never the mount
 path.
 
-Answers `{ exit_code }`, with `stdout` and `stderr` when not empty. **A
-non-zero exit is not a refusal.** The long form adds `stdout_file`,
-`stderr_file`, `cancelled`, `exec` (its id), `stop` (`cgroup` on Linux
-kernels, `group` on macOS `native`), `stdout_bytes`, `stderr_bytes` and
-`duration_ms`.
+Answers `{ exit_code, stdout, stderr }` (empty streams are `""`), plus
+`stdout_file`, `stderr_file`, `cancelled` and `output_held` when set. **A
+non-zero exit is not a refusal.** The long form adds `exec` (its id), `stop`
+(`cgroup` on Linux kernels, `group` on macOS `native`), `stdout_bytes`,
+`stderr_bytes` and `duration_ms` (and always includes `stdout_file`,
+`stderr_file`, `cancelled` and `output_held`).
 
 ```bash
 $ layerfs workspace exec tests:agent 'echo hello > out.txt && uname -s'        # seen
@@ -148,9 +149,16 @@ $ layerfs workspace exec tests:agent 'exit 3'                                  #
   receives `{ phase: "start", done: 0, total: 1, exec: "exec-…" }` before
   the command starts.
 - **No timeout:** put `timeout 110` inside the command.
-- It waits until everything holding its output has ended, background jobs
-  included. Start a server, probe it and stop it in **one** call, with its
-  output redirected to `/tmp`.
+- **Root exit and background jobs:** `workspace.exec` answers when the root
+  command exits. Stdin stops feeding immediately on root exit; stdout and
+  stderr drain for at most 200 ms (`POST_EXIT_DRAIN`), after which any pipe
+  still held by a descendant closes, later output is not returned, and the
+  answer sets `output_held: true`. Background descendants keep running until
+  they exit or are ended with `workspace.cancel`, `workspace.unmount --force`
+  or `sandbox.remove` (on macOS `native`, a child that calls `setsid` escapes
+  the command's process group). Because closed pipes deliver `SIGPIPE`/`EPIPE`
+  on later writes, redirect a background child's output to a file (for example
+  `>/tmp/app.log 2>&1 &`) when it keeps writing.
 
 ```js
 await layerfs.workspace.exec(workspace, "timeout 110 npm run build >/tmp/build.log 2>&1; echo $? >/tmp/build.code");

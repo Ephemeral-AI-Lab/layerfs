@@ -26,6 +26,7 @@ mod root;
 use common::{layerfs, run, tempdir, text};
 use layerfs_api::home::{self, paths, read_record, write_record};
 use layerfs_api::worker::{read_frame, write_frame};
+use layerfs_home::json;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use std::net::{SocketAddr, TcpListener};
@@ -560,4 +561,132 @@ fn a_cancel_of_an_id_with_no_record_leaves_a_marker() {
     assert!(exec_file(&home, id).with_extension("cancel").exists());
     assert!(cancels(&seen).is_empty());
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A stand-in worker that drops the `workspace.exec` connection without
+/// sending a reply (optionally emitting `{ exec_started: { stop } }` first),
+/// and answers `workspace.cancel` with `SIGTERM`.
+fn dropping(seen: Seen, emit_started: bool) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            if read_frame(&mut stream).ok().flatten().is_none() {
+                continue;
+            }
+            let hello = SdkValue::map([
+                ("ready", SdkValue::Bool(true)),
+                ("protocol", SdkValue::Int(layerfs_api::worker::PROTOCOL)),
+                ("bundle", SdkValue::Null),
+            ]);
+            write_frame(&mut stream, &hello).unwrap();
+            let Some(request) = read_frame(&mut stream).ok().flatten() else {
+                continue;
+            };
+            let args = request.get("args").cloned().unwrap_or_default();
+            let more = args.get("more").cloned().unwrap_or_default();
+            let op = args.get_text("op").unwrap_or("").to_owned();
+            seen.lock()
+                .unwrap()
+                .push(SdkValue::map([("op", t(&op)), ("more", more.clone())]));
+            match op.as_str() {
+                "workspace.exec" => {
+                    if emit_started {
+                        let id = more.get_text("execId").unwrap_or("");
+                        let path = format!("/sys/fs/cgroup/layerfs/b1/ws-{WS}/exec-{id}");
+                        let stop = SdkValue::map([("cgroup", SdkValue::map([("path", t(&path))]))]);
+                        let event =
+                            SdkValue::map([("exec_started", SdkValue::map([("stop", stop)]))]);
+                        let _ = write_frame(&mut stream, &SdkValue::map([("event", event)]));
+                    }
+                    // Drop stream without a reply so the caller gets `Unknown`.
+                }
+                "workspace.cancel" => {
+                    let answer = SdkValue::map([(
+                        "value",
+                        SdkValue::map([("outcome", t("cancelled")), ("signal", t("SIGTERM"))]),
+                    )]);
+                    let _ = write_frame(&mut stream, &answer);
+                }
+                _ => {
+                    let _ = write_frame(&mut stream, &refusal("Failed"));
+                }
+            }
+        }
+    });
+    address
+}
+
+#[test]
+fn a_lost_reply_on_forwarded_exec_keeps_the_record_so_cancel_reaches_the_worker() {
+    for (tag, emit_started) in [("lost-after-started", true), ("lost-before-started", false)] {
+        let seen = Seen::default();
+        let home = home_with(tag, dropping(seen.clone(), emit_started));
+
+        let (code, out, err) = cli(&home, &["workspace", "exec", "b1:one", "sleep 600"]);
+        assert_eq!(code, Some(125), "{tag}: out={out} err={err}");
+        assert!(out.is_empty(), "{tag}: expected empty stdout, got {out}");
+        let refused = json::parse(err.trim()).unwrap_or_else(|e| panic!("{tag}: {e}: {err}"));
+        assert_eq!(refused.get_text("error"), Some("Unknown"), "{tag}: {err}");
+        let id = refused
+            .get_text("exec")
+            .unwrap_or_else(|| panic!("{tag}: missing exec id in {err}"))
+            .to_owned();
+        assert!(id.starts_with("exec-"), "{tag}: {id}");
+        let fix = refused
+            .get_text("fix")
+            .unwrap_or_else(|| panic!("{tag}: missing fix in {err}"));
+        assert!(
+            fix.contains("workspace cancel") && fix.contains(&format!("--exec {id}")),
+            "{tag}: unexpected fix {fix}"
+        );
+
+        let file = exec_file(&home, &id);
+        assert!(
+            file.exists(),
+            "{tag}: host record must remain after Unknown reply"
+        );
+        let stored = read_record(&file).unwrap().unwrap();
+        assert!(stored.get_bool("detached"), "{tag}: {stored:?}");
+        assert_eq!(stored.get_text("route"), Some("machine:box"), "{tag}");
+        if emit_started {
+            assert_ne!(
+                stored.get("stop"),
+                Some(&SdkValue::Null),
+                "{tag}: {stored:?}"
+            );
+        } else {
+            assert_eq!(
+                stored.get("stop"),
+                Some(&SdkValue::Null),
+                "{tag}: {stored:?}"
+            );
+        }
+
+        // Unforced unmount must refuse Busy naming the retained record.
+        let (code, _, err) = cli(&home, &["workspace", "unmount", "b1:one", "--detail"]);
+        assert_eq!(code, Some(125), "{tag}: {err}");
+        assert!(
+            err.contains("\"error\":\"Busy\"") && err.contains(&id),
+            "{tag}: {err}"
+        );
+
+        // Explicit cancel must reach the worker and then remove the record.
+        let (code, out, err) = cancel(&home, &id);
+        assert_eq!(code, Some(0), "{tag}: {err}");
+        assert_eq!(out.trim(), r#"{"signal":"SIGTERM"}"#, "{tag}");
+        assert_eq!(
+            cancels(&seen),
+            [(id.clone(), Some(5000), WS.to_owned())],
+            "{tag}"
+        );
+        assert!(
+            !file.exists(),
+            "{tag}: record must be removed once cancelled"
+        );
+
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }
