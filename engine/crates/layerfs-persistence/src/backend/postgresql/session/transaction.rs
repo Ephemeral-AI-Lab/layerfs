@@ -416,11 +416,49 @@ impl Session {
 
     /// One read statement on its own snapshot, with no `BEGIN`/`COMMIT`
     /// round trips; its SQL names the schema.
+    ///
+    /// On a read-only session that reopens (the Store service's readers), a
+    /// statement whose outcome is unknown is read once more, on a new
+    /// connection, when this attempt did not open the connection it failed
+    /// on (layerfs-project#283). A backend that ended while the reader was
+    /// idle (terminated, a restart, an idle timeout) still looks alive to a
+    /// call that starts before its end reaches the client, just behind its
+    /// last reply: the statement is sent to it and refused. The statement
+    /// is the body's only one and a read, so the body saw nothing but the
+    /// refusal and nothing changed on the server. The second attempt takes
+    /// its turn like any call: it reopens within the session's one reopen
+    /// per call ([`super::reopen::one_call`]), and a refused reopen answers
+    /// its error.
     pub(crate) fn read_statement<T, E: From<BackendError> + OutcomeError>(
         &self,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
+        mut body: impl FnMut(&Transaction<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.run_as(Mode::Statement, body)
+        let reopened = self.reopened_so_far();
+        match self.run_as(Mode::Statement, &mut body) {
+            Err(error) if error.uncertain() && self.read_again(reopened) => {
+                self.run_as(Mode::Statement, body)
+            }
+            answer => answer,
+        }
+    }
+
+    /// The session's reopens so far; `None` when its state is unreadable.
+    fn reopened_so_far(&self) -> Option<u64> {
+        self.state.lock().ok().map(|state| state.work.reopens)
+    }
+
+    /// Whether a read-only, reopening session's read refused with an
+    /// unknown outcome is read once more ([`Self::read_statement`]): the
+    /// refusal quarantined it, and no reopen happened since `before`, so
+    /// the connection it failed on was not one this attempt opened.
+    fn read_again(&self, before: Option<u64>) -> bool {
+        if self.writable || !self.reopens.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        state.quarantined && before == Some(state.work.reopens)
     }
 
     pub(crate) fn run_as<T, E: From<BackendError> + OutcomeError>(

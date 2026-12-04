@@ -4,6 +4,15 @@
 //! fixed job queue from the backed identity stream; constructors return bounded
 //! ordered batches, and each constructed root is recorded against its identity
 //! in bounded write windows. Neither queue grows with the acquired root.
+//!
+//! The owner hands objects to the Save in job order, whatever order the
+//! constructors finish in (layerfs-project#284): each constructor answers on
+//! a bounded channel of its own, a constructor notes each job it takes while
+//! it holds the job queue, and the owner reads the channel of the next job's
+//! constructor until that job is done. What a Save sends depends on the order
+//! its objects arrive in (the similarity ring proposes the last similar object
+//! stored as a delta base), so an Init of the same tree now sends the same
+//! statements every time.
 use crate::backing::{Backing, Stamp, WINDOW_ROWS};
 use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage, SourceRefusal};
@@ -17,6 +26,7 @@ use layerfs_storage::port::acquisition::{self, WRITE_WINDOW_ROWS};
 use layerfs_storage::{Save, Storage};
 use layerfs_telemetry::timer::Timing;
 use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::{self, File},
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -67,17 +77,24 @@ pub(crate) fn save_files(
     let mut roots: Vec<(u64, ObjectId)> = Vec::new();
     let mut logical = std::thread::scope(|workers| -> Result<u128, Failure> {
         let mut feed = Some(feed);
-        let (sender, receiver) = mpsc::sync_channel::<ImportBatch>(QUEUE_SLOTS);
+        // Each job's constructor, in job order: noted while the job queue is
+        // held, so the notes come in the order the jobs were fed.
+        let (took, taken) = mpsc::channel::<(u64, usize)>();
+        // Per constructor: its output, and the events of a batch read from
+        // it that belong to later jobs.
+        let mut outputs = Vec::with_capacity(INIT_WORKERS);
         let mut constructors = Vec::with_capacity(INIT_WORKERS);
-        for _ in 0..INIT_WORKERS {
-            let sender = sender.clone();
+        for me in 0..INIT_WORKERS {
+            let (sender, output) = mpsc::sync_channel::<ImportBatch>(QUEUE_SLOTS / INIT_WORKERS);
+            outputs.push((output, VecDeque::<Event>::new()));
+            let took = took.clone();
             let jobs = &jobs;
             let counters = &counters;
             constructors.push(workers.spawn(move || {
                 // This constructor's logical bytes, merged once at the end.
                 let mut logical = 0u128;
                 let mut producer = BatchProducer::new(&sender);
-                while let Some(job) = next_job(jobs, &mut producer) {
+                while let Some(job) = next_job(jobs, (&took, me), &mut producer) {
                     let result = construct_file(&job, policy, &capacities, &mut producer, deadline);
                     if result.is_ok() {
                         counters.built(job.stamp.len);
@@ -91,10 +108,12 @@ pub(crate) fn save_files(
                 logical
             }));
         }
-        drop(sender);
+        drop(took);
         let (mut sent, mut finished) = (0usize, 0usize);
         // The one job the full queue handed back, offered again before the next.
         let mut held: Option<Job> = None;
+        // The job whose objects the Save takes now, and its constructor.
+        let mut current: Option<(u64, usize)> = None;
         loop {
             progress.tick()?;
             while let Some(sender) = &feed {
@@ -122,29 +141,49 @@ pub(crate) fn save_files(
             if feed.is_none() && finished == sent {
                 // Every completion arrived and the job queue is closed, so
                 // each constructor ends with nothing left to send.
-                drop(receiver);
+                drop(outputs);
                 let mut logical = 0u128;
                 for constructor in constructors {
                     logical += constructor.join().map_err(|_| Failure::WorkerUnavailable)?;
                 }
                 return Ok(logical);
             }
-            let batch = match receiver.recv_timeout(Duration::from_millis(500)) {
-                Ok(batch) => batch,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Failure::WorkerUnavailable)
-                }
+            let (job, constructor) = match current {
+                Some(current) => current,
+                None => match taken.recv_timeout(Duration::from_millis(500)) {
+                    Ok(next) => *current.insert(next),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(Failure::WorkerUnavailable)
+                    }
+                },
             };
-            for event in batch.events {
+            let (output, events) = &mut outputs[constructor];
+            if events.is_empty() {
+                match output.recv_timeout(Duration::from_millis(500)) {
+                    Ok(batch) => events.extend(batch.events),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(Failure::WorkerUnavailable)
+                    }
+                }
+            }
+            // This job's objects, up to its completion; a constructor's
+            // later jobs stay queued behind it.
+            while let Some(event) = events.pop_front() {
                 match event {
                     Event::Object(object) => save.accept(object).map_err(storage)?,
                     Event::Done(id, result) => {
-                        roots.push((id as u64, result?));
+                        if id as u64 != job {
+                            return Err(malformed());
+                        }
+                        roots.push((job, result?));
                         finished += 1;
+                        current = None;
                         if roots.len() == WRITE_WINDOW_ROWS {
                             backing.complete_files(&mut roots)?;
                         }
+                        break;
                     }
                 }
             }
@@ -157,19 +196,28 @@ pub(crate) fn save_files(
     Ok(logical)
 }
 
-/// Takes one job. A constructor hands over its pending batch before it waits
+/// Takes one job and notes it (`took`, with this constructor's index `me`)
+/// while the queue is still held, so the owner learns the jobs' constructors
+/// in job order. A constructor hands over its pending batch before it waits
 /// on the queue or its lock, so the owner always receives the completions
 /// that let it refill the queue.
-fn next_job(jobs: &Mutex<mpsc::Receiver<Job>>, producer: &mut BatchProducer<'_>) -> Option<Job> {
+fn next_job(
+    jobs: &Mutex<mpsc::Receiver<Job>>,
+    (took, me): (&mpsc::Sender<(u64, usize)>, usize),
+    producer: &mut BatchProducer<'_>,
+) -> Option<Job> {
     if let Ok(queue) = jobs.try_lock() {
         match queue.try_recv() {
-            Ok(job) => return Some(job),
+            Ok(job) => return took.send((job.id, me)).ok().map(|()| job),
             Err(mpsc::TryRecvError::Disconnected) => return None,
             Err(mpsc::TryRecvError::Empty) => (),
         }
     }
     producer.flush().ok()?;
-    jobs.lock().ok()?.recv().ok()
+    let queue = jobs.lock().ok()?;
+    let job = queue.recv().ok()?;
+    took.send((job.id, me)).ok()?;
+    Some(job)
 }
 
 /// Every later path of a constructed identity must still name that same file.
