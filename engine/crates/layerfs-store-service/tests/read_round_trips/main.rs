@@ -2,6 +2,7 @@
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
 mod cached_each;
+mod construction_edit;
 mod context;
 mod context_corrupt;
 mod counts;

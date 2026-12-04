@@ -9,6 +9,7 @@ mod exact_reuse_trust;
 mod kept_ids_pooled_chains;
 #[path = "../support/memory_metadata.rs"]
 mod metadata;
+mod paged_reads;
 mod resolved_reads;
 mod ring_prefix_admission;
 #[path = "../support/mod.rs"]

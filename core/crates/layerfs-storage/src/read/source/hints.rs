@@ -480,12 +480,34 @@ impl Fetch {
         locations: &[ObjectLocation],
         packs: &mut PackCache,
     ) -> StorageResult<()> {
-        let compact_inode_packs = self.compact_inode_packs.get()
-            && locations
-                .iter()
-                .all(|row| matches!(row.role, ObjectRole::InodeLeaf | ObjectRole::InodeBranch));
-        self.fetch_page([locations], packs, true, compact_inode_packs)
+        let compact = self.compact_inodes(locations);
+        self.fetch_page([locations], packs, true, compact, false)
             .map(drop)
+    }
+    /// [`Self::page`] for a Save's read of `rows`, one consumer each (#272
+    /// P1b), each pack planned as its acquisition would be (whole where the
+    /// provider takes it whole, else the groups' ranges where a directory is
+    /// known), so later demands still find it cached. It pages what
+    /// [`Self::page`] pages: nothing unless hints are trusted and the
+    /// provider batches group reads or chains are known. Rows that all read
+    /// compact inode packs page nothing: they take the one prefetch of
+    /// [`Self::prefetch_groups`], which decides compact packs over the rows
+    /// it is given, so a demand's compact tail is decided over that tail.
+    pub(crate) fn page_rows(
+        &self,
+        rows: &[ObjectLocation],
+        packs: &mut PackCache,
+    ) -> StorageResult<usize> {
+        if self.compact_inodes(rows) {
+            return Ok(0);
+        }
+        self.fetch_page(rows.chunks(1), packs, false, false, true)
+    }
+    fn compact_inodes(&self, rows: &[ObjectLocation]) -> bool {
+        self.compact_inode_packs.get()
+            && rows
+                .iter()
+                .all(|row| matches!(row.role, ObjectRole::InodeLeaf | ObjectRole::InodeBranch))
     }
     /// [`Fetch::whole_packs`] for a per-object demand (#818 H5): the same
     /// packs in one classified call of whole reads; a refused one is kept
@@ -579,10 +601,11 @@ impl Fetch {
         consumers: impl IntoIterator<Item = &'a [ObjectLocation]>,
         packs: &mut PackCache,
     ) -> StorageResult<usize> {
-        self.fetch_page(consumers, packs, false, false)
+        self.fetch_page(consumers, packs, false, false, false)
     }
     /// [`Self::page`]; with `chained`, nothing is read unless a member or a
-    /// local chain is involved.
+    /// local chain is involved; with `acquired`, packs are planned as
+    /// [`GroupPlan::new`] plans an acquisition.
     ///
     /// A pack only members name is a hint: a member whose descriptor
     /// contradicts a known one is left out, and a failure of a read planned
@@ -595,6 +618,7 @@ impl Fetch {
         packs: &mut PackCache,
         chained: bool,
         compact_inode_packs: bool,
+        acquired: bool,
     ) -> StorageResult<usize> {
         let batched = self.metadata.batched_chain_reads();
         let per_object = self.refused.borrow().is_some();
@@ -665,7 +689,8 @@ impl Fetch {
             let mut next = bytes + keep.values().sum::<usize>();
             for planned in &mut trial {
                 next -= cost(&page, planned.info.pack_id);
-                planned.read = self.plan_read(planned.info, &planned.groups, compact_inode_packs);
+                planned.read =
+                    self.plan_read(planned.info, &planned.groups, compact_inode_packs, acquired);
                 next += planned.cost();
             }
             if next > DEPENDENCY_PACK_CACHE_BYTES && covered > 0 {
@@ -833,6 +858,7 @@ impl Fetch {
         info: PackInfo,
         groups: &[usize],
         compact_inode_packs: bool,
+        acquired: bool,
     ) -> Option<(GroupRead, usize)> {
         let hints = self.hints.borrow();
         let whole = Some((
@@ -843,10 +869,17 @@ impl Fetch {
             info.length,
         ))
         .filter(|_| info.length <= DEPENDENCY_PACK_CACHE_BYTES);
+        let bound = self.metadata.whole_pack_bytes();
         let Some((_, prefix)) = hints.directories.get(&info.pack_id).filter(|d| d.0 == info) else {
-            return whole;
+            // An acquisition takes a pack whole only within the provider's bound.
+            let bound = bound.max(crate::port::PACK_READ_PREFIX_BYTES);
+            return whole.filter(|_| !acquired || info.length <= bound);
         };
-        let mut plan = GroupPlan::ranged(info.pack_id, groups);
+        let mut plan = if acquired {
+            GroupPlan::new(info.pack_id, groups, false, bound)
+        } else {
+            GroupPlan::ranged(info.pack_id, groups)
+        };
         match plan.select(info, prefix) {
             Ok(PackReadChoice::Ranges(ranges))
                 if crate::port::check_ranges(info, prefix.len(), &ranges).is_ok() =>

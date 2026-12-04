@@ -181,3 +181,57 @@ fn a_failed_lookup_makes_the_save_terminal_and_is_not_attempted_again() {
     ));
     assert!(calls(&metadata).is_empty());
 }
+
+#[test]
+fn a_lookup_after_a_hinted_demand_answers_authoritative_lengths() {
+    // Spec risk 2: a read over a chain port binds each base its walk decodes
+    // to the chain's member, a hinted locator (#758). A later lookup begins
+    // its own demand, so it drops them and locates the bases itself.
+    let shape = crate::chains::Shape {
+        files: 2,
+        versions: 6,
+        size: 24_000,
+        rewrite: false,
+        reopen: None,
+    };
+    let (memory, roots, _) = crate::chains::history(shape, |memory| memory);
+    let port = Arc::new(crate::chains::ChainProvider::new(memory.clone()));
+    let storage = Storage::new(port.clone()).unwrap();
+    let reader = storage.reader().unwrap();
+    reader.read_objects(&roots).unwrap();
+    assert!(storage.diagnostics().chain_hinted_bases > 0, "bases hinted");
+    let (bases, expected): (Vec<ObjectId>, Vec<usize>) = {
+        let state = memory.state.lock().unwrap();
+        roots
+            .iter()
+            .map(|root| state.objects[root].base.expect("a chained root"))
+            .map(|base| (base, state.objects[&base].canonical_length))
+            .unzip()
+    };
+    calls(&memory);
+    assert_eq!(reader.canonical_lengths(&bases).unwrap().unwrap(), expected);
+    assert_eq!(calls(&memory), [("locate", bases.len())]);
+}
+
+#[test]
+fn a_budgeted_save_read_refuses_before_it_acquires_a_pack() {
+    let objects = objects(8, 3_000);
+    let metadata = stored(&objects);
+    let storage = Storage::new(metadata.clone()).unwrap();
+    let save = storage.begin_save().unwrap();
+    let ids: Vec<ObjectId> = objects.iter().map(FinalizedObject::id).collect();
+    let total: usize = objects.iter().map(FinalizedObject::canonical_len).sum();
+    metadata.acquired_pack_ids.lock().unwrap().clear();
+    assert!(save
+        .read_captured_canonical_batch(&ids, None, total - 1)
+        .is_err());
+    assert!(matches!(
+        save.take_failure(),
+        Some(StorageError::CapacityExceeded {
+            what: "storage.read_canonical_bytes",
+            limit,
+            actual,
+        }) if limit == (total - 1) as u64 && actual == total as u64
+    ));
+    assert!(metadata.acquired_pack_ids.lock().unwrap().is_empty());
+}

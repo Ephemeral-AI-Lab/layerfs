@@ -79,17 +79,18 @@ impl Save<'_> {
         state.storage.source.begin_demand(false);
         // This Save's own pending and sealed objects are read from it; only
         // the rest are located in the Store.
-        let stored: Vec<ObjectId> = ids
+        let (places, stored): (Vec<usize>, Vec<ObjectId>) = ids
             .iter()
             .copied()
-            .filter(|id| {
+            .enumerate()
+            .filter(|(_, id)| {
                 !state.packer.pending(*id)
                     && state.pending.pending_canonical(*id).is_none()
                     && !state.deferred.holds(*id)
                     && state.packer.location(*id).is_none()
                     && !state.resolved.holds(*id)
             })
-            .collect();
+            .unzip();
         if self.join_metadata_reads {
             storage.source.locate_for_save(&stored, &mut state.packs)?;
         } else {
@@ -129,35 +130,63 @@ impl Save<'_> {
                 actual: declared as u64,
             });
         }
+        // Stored objects a page resolved, by demand position.
+        let mut paged: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
         if stored.len() > 1 {
             // Walk stored chains only after the demand passes its byte limit.
             // Locate them once for this demand, including the
             // inode leaves prepared below. begin_demand(false) disables
             // hinted locators, so failures from this authoritative walk
             // propagate. Group fetching handles advisory pack hints itself.
-            let roots = stored
+            // Each root with its place in the demand.
+            let mut roots = places
                 .iter()
-                .map(|id| {
-                    state
-                        .storage
-                        .source
-                        .location(*id, i64::MAX)?
-                        .ok_or(StorageError::ObjectMissing(*id))
+                .zip(&stored)
+                .map(|(&place, id)| {
+                    let row = state.storage.source.location(*id, i64::MAX)?;
+                    Ok((place, row.ok_or(StorageError::ObjectMissing(*id))?))
                 })
                 .collect::<StorageResult<Vec<_>>>()?;
-            let State {
-                storage,
-                packs,
-                decode,
-                groups,
-                ..
-            } = &mut *state;
-            crate::read::prefetch_chains(&storage.source, &roots, packs, decode, groups)?;
+            // As the Reader does (#272 P1b): by physical place, one page of
+            // groups (one `read_groups` of at most the pack cache's bound)
+            // at a time, its chains walked and its objects resolved before
+            // the next page is read. A provider that pages nothing walks
+            // every chain at once and acquires pack by pack, as before.
+            roots.sort_unstable_by_key(|(_, row)| {
+                (row.pack_id, row.group_number, row.record_number)
+            });
+            let sorted: Vec<_> = roots.iter().map(|(_, row)| *row).collect();
+            let ahead: Vec<ObjectId> = sorted.iter().map(|row| row.object_id).collect();
+            let mut start = 0;
+            while start < sorted.len() {
+                let State {
+                    storage,
+                    packs,
+                    decode,
+                    groups,
+                    ..
+                } = &mut *state;
+                // The rows the next page covers; none where nothing pages.
+                let n = storage.source.page_rows(&sorted[start..], packs)?;
+                let end = if n == 0 { sorted.len() } else { start + n };
+                let cohort = &sorted[start..end];
+                crate::read::prefetch_chains(&storage.source, cohort, packs, decode, groups)?;
+                if n == 0 {
+                    break;
+                }
+                // Each object with the rest of the demand after it, as before.
+                for (at, &(place, _)) in (start..end).zip(&roots[start..end]) {
+                    paged[place] = Some(state.resolve_demand(ahead[at], &ahead[at..])?);
+                }
+                start = end;
+            }
         }
         let mut out = Vec::with_capacity(ids.len());
         let mut bytes = 0usize;
         for (at, id) in ids.iter().enumerate() {
-            let value = if let Some(canonical) = state
+            let value = if let Some(value) = paged[at].take() {
+                value
+            } else if let Some(canonical) = state
                 .pending
                 .pending_canonical(*id)
                 .or_else(|| state.deferred.canonical(*id))

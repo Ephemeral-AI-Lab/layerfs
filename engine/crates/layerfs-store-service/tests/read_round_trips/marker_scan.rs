@@ -11,7 +11,9 @@
 //! The PostgreSQL arm needs `LAYERFS_TEST_POSTGRES_URL` (NOT_RUN without it).
 //! `MARKER_SCAN_MIB` (default `16`) sets the file size and `MARKER_SCAN_SHAPES`
 //! (default every shape) the shapes, as in the Content probe
-//! (`layerfs-content` `tests/compare/marker_probe.rs`). Each case prints one
+//! (`layerfs-content` `tests/compare/marker_probe.rs`); `MARKER_SCAN_TEXT=noise`
+//! fills lines with letters that compress little, so a 1 MiB group spans
+//! several packs (#272 P1b). Each case prints one
 //! `MARKER_SCAN` JSON line; on Linux it includes the scan's resident peak
 //! above the resident size the scan started at.
 use crate::rt::{self, Backend, Store, BINDING, CURSOR};
@@ -37,6 +39,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 const BLOCK: &[u8] = b"<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n";
+const LETTERS: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
 
 #[derive(Default)]
 struct Emitted(Vec<FinalizedObject>);
@@ -55,8 +58,23 @@ fn piece(index: usize, len: usize, marked: bool) -> Vec<u8> {
     }
     out.extend_from_slice(format!("piece {index:09}\n").as_bytes());
     let mut line = 0_usize;
+    let noise = std::env::var("MARKER_SCAN_TEXT").is_ok_and(|text| text == "noise");
     while out.len() < len {
-        out.extend_from_slice(format!("{index:09}.{line:04} the quick brown fox\n").as_bytes());
+        let mut text = format!("{index:09}.{line:04} ");
+        if noise {
+            // Letters that compress little, so a group spans packs (P1b).
+            let mut x = ((index as u64) << 24) ^ line as u64 ^ 0x9E37_79B9_7F4A_7C15;
+            for _ in 0..60 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                text.push(char::from(LETTERS[(x % 64) as usize]));
+            }
+            text.push('\n');
+        } else {
+            text.push_str("the quick brown fox\n");
+        }
+        out.extend_from_slice(text.as_bytes());
         line += 1;
     }
     out.truncate(len);
