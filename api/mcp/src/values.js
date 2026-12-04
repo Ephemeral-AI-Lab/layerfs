@@ -73,6 +73,9 @@ function convert(spec, entry, at, value) {
     case "bool":
       if (typeof value !== "boolean") refuse(at, "must be true or false");
       return value;
+    case "image":
+      if (typeof value !== "string" || value.trim() === "") refuse(at, "must be text that is not blank");
+      return value;
     case "size":
       return size(at, value);
     case "content":
