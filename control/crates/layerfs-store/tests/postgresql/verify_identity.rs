@@ -18,6 +18,8 @@ use layerfs_store::backend::postgresql::diagnostic;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::server::{self, database_url};
+
 const BINDING: &[u8] = b"verify-identity-postgresql";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -28,23 +30,6 @@ fn unique(tag: &str) -> String {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-/// The URL of `database` on the same server as `source`.
-fn database_url(source: &str, database: &str) -> String {
-    if source.starts_with("postgres://") || source.starts_with("postgresql://") {
-        let (base, query) = match source.split_once('?') {
-            Some((base, query)) => (base, format!("?{query}")),
-            None => (source, String::new()),
-        };
-        let scheme = base.find("://").expect("a PostgreSQL URL") + 3;
-        match base[scheme..].find('/').map(|at| scheme + at) {
-            Some(at) => format!("{}/{database}{query}", &base[..at]),
-            None => format!("{base}/{database}{query}"),
-        }
-    } else {
-        format!("{source} dbname={database}")
-    }
 }
 
 /// A PostgreSQL Store `pgs` in its own database, recorded in its own home.
@@ -90,21 +75,9 @@ impl Fixture {
         // `store.connect`'s record shape: the address alone, the user in the
         // record, the password saved under the Store's name (a trust-auth
         // server takes any password).
-        let read: postgres::Config = url.parse().expect("LAYERFS_TEST_POSTGRES_URL parses");
-        let user = read.get_user().unwrap_or("postgres");
-        let password = read.get_password().map_or("unused".to_owned(), |password| {
-            String::from_utf8(password.to_vec()).expect("a UTF-8 password")
-        });
-        layerfs_store::backend::postgresql::login::save(&home, "pgs", &password).unwrap();
-        // The address as a URL whichever form the variable takes (CI and the
-        // lab give libpq keywords), without its login.
-        let host = match read.get_hosts().first() {
-            Some(postgres::config::Host::Tcp(host)) => host.clone(),
-            other => panic!("a TCP PostgreSQL server: {other:?}"),
-        };
-        let port = read.get_ports().first().copied().unwrap_or(5432);
-        let address = format!("postgresql://{host}:{port}/{database}?sslmode=disable");
-        StoreRecord::connected("pgs", &address, user, "layerfs", "local")
+        let login = server::login(&url);
+        layerfs_store::backend::postgresql::login::save(&home, "pgs", &login.password).unwrap();
+        StoreRecord::connected("pgs", &login.address, &login.user, "layerfs", "local")
             .with("binding", SdkValue::Bytes(BINDING.to_vec()))
             .with("cursor", SdkValue::Bytes(vec![71; 32]))
             .write(&home)
