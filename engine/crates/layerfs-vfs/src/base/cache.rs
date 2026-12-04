@@ -15,6 +15,8 @@ pub(crate) struct State {
     pub(crate) work: crate::ClientWork,
     /// Sequential read streams its clients follow, for read-ahead.
     pub(crate) streams: crate::base::fetch::Streams,
+    /// Recent directory sibling small-file groups, for whole-file batch prefetch.
+    pub(crate) siblings: crate::base::fetch::SiblingGroups,
 }
 
 /// One bounded immutable cache allowance shared by operation-scoped providers.
@@ -44,9 +46,27 @@ impl CanonicalCache {
                 cache: Cache::new(bytes),
                 counts: Default::default(),
                 streams: Default::default(),
+                siblings: Default::default(),
                 work: crate::ClientWork::default(),
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),
+        }
+    }
+    /// Reads a cached canonical object if present and within `limit` bytes.
+    pub fn get_cached(&self, id: ObjectId, limit: usize) -> ContentResult<Option<Vec<u8>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ContentError::ProviderFailure {
+                what: "base cache owner",
+            })?;
+        state.cache.get(id, limit)
+    }
+    /// Places an already-authenticated canonical object in the cache.
+    pub fn insert_cached(&self, id: ObjectId, value: &[u8]) {
+        if let Ok(mut state) = self.state.lock() {
+            let evictions = state.cache.insert(id, value);
+            state.work.evictions = state.work.evictions.saturating_add(evictions);
         }
     }
     /// Cumulative shared-owner counters and current logical cache charge.
@@ -242,6 +262,12 @@ const LENGTH_CHARGE: usize = 8 + 256;
 /// What one remembered mode and mtime is charged: its sixteen bytes of
 /// value and the same bookkeeping allowance as an object.
 const PORTABLE_CHARGE: usize = 16 + 256;
+/// Eviction tier: speculatively prefetched whole-file payloads (`TIER_PREFETCH`)
+/// are evicted before tree pages, lengths, and portable metadata (`TIER_NORMAL`)
+/// so streaming small-file walks never thrash directory/inode metadata.
+const TIER_PREFETCH: u8 = 0;
+const TIER_NORMAL: u8 = 1;
+
 /// What an age names: an object, a length, or the portable metadata of an
 /// inode of one kind.
 const OBJECT: u8 = 0;
@@ -255,17 +281,15 @@ const fn portable_tag(kind: InodeKind) -> u8 {
 }
 
 pub(crate) struct Cache {
-    objects: BTreeMap<ObjectId, (Vec<u8>, u64)>,
+    objects: BTreeMap<ObjectId, (Vec<u8>, u64, u8)>,
     /// Logical lengths of regular files by content root: the Store's own
     /// answer, a pure function of that immutable root. They are charged to
     /// the same allowance and evicted in the same order as the objects.
     lengths: BTreeMap<ObjectId, (u64, u64)>,
     /// Checked portable mode and mtime by metadata root and inode kind: a
-    /// pure function of that immutable root, decoded once from objects this
-    /// cache's client authenticated. Charged and evicted like a length.
+    /// pure function of that immutable metadata root and kind.
     portable: BTreeMap<(ObjectId, u8), (PortableMetadata, u64)>,
-    /// Age, what the entry is, and its identity.
-    ages: BTreeMap<(u64, u8, ObjectId), ()>,
+    ages: BTreeMap<(u8, u64, u8, ObjectId), ()>,
     capacity: usize,
     charged: usize,
     epoch: u64,
@@ -282,19 +306,19 @@ impl Cache {
             epoch: 0,
         }
     }
-    /// Evicts the least recently used entries, of any kind, until `charge`
-    /// fits. The caller has checked that it fits the allowance.
+    /// Evicts the least recently used entries, speculative prefetches first,
+    /// until `charge` fits. The caller has checked that it fits the allowance.
     fn make_room(&mut self, charge: usize) -> u64 {
         let mut evicted = 0_u64;
         while self.charged > self.capacity - charge {
-            let Some(((_, tag, id), ())) = self.ages.pop_first() else {
+            let Some(((_, _, tag, id), ())) = self.ages.pop_first() else {
                 break;
             };
             let freed = match tag {
                 OBJECT => self
                     .objects
                     .remove(&id)
-                    .map(|(old, _)| old.len() + OBJECT_CHARGE),
+                    .map(|(old, _, _)| old.len() + OBJECT_CHARGE),
                 LENGTH => self.lengths.remove(&id).map(|_| LENGTH_CHARGE),
                 _ => self.portable.remove(&(id, tag)).map(|_| PORTABLE_CHARGE),
             };
@@ -309,9 +333,9 @@ impl Cache {
     pub(crate) fn length(&mut self, id: ObjectId) -> Option<u64> {
         let (length, age) = self.lengths.get_mut(&id)?;
         self.epoch = self.epoch.saturating_add(1);
-        self.ages.remove(&(*age, LENGTH, id));
+        self.ages.remove(&(TIER_NORMAL, *age, LENGTH, id));
         *age = self.epoch;
-        self.ages.insert((*age, LENGTH, id), ());
+        self.ages.insert((TIER_NORMAL, *age, LENGTH, id), ());
         Some(*length)
     }
     /// Remembers one length the provider answered. An allowance too small
@@ -324,7 +348,7 @@ impl Cache {
         self.epoch = self.epoch.saturating_add(1);
         self.charged += LENGTH_CHARGE;
         self.lengths.insert(id, (length, self.epoch));
-        self.ages.insert((self.epoch, LENGTH, id), ());
+        self.ages.insert((TIER_NORMAL, self.epoch, LENGTH, id), ());
         Some(evicted)
     }
     pub(crate) fn lengths(&self) -> usize {
@@ -335,9 +359,9 @@ impl Cache {
         let tag = portable_tag(kind);
         let (metadata, age) = self.portable.get_mut(&(root, tag))?;
         self.epoch = self.epoch.saturating_add(1);
-        self.ages.remove(&(*age, tag, root));
+        self.ages.remove(&(TIER_NORMAL, *age, tag, root));
         *age = self.epoch;
-        self.ages.insert((*age, tag, root), ());
+        self.ages.insert((TIER_NORMAL, *age, tag, root), ());
         Some(*metadata)
     }
     /// Remembers one decoded, checked answer. An allowance too small for one
@@ -356,14 +380,14 @@ impl Cache {
         self.epoch = self.epoch.saturating_add(1);
         self.charged += PORTABLE_CHARGE;
         self.portable.insert((root, tag), (metadata, self.epoch));
-        self.ages.insert((self.epoch, tag, root), ());
+        self.ages.insert((TIER_NORMAL, self.epoch, tag, root), ());
         evicted
     }
     pub(crate) fn portables(&self) -> usize {
         self.portable.len()
     }
     pub(crate) fn get(&mut self, id: ObjectId, remaining: usize) -> ContentResult<Option<Vec<u8>>> {
-        let Some((value, age)) = self.objects.get_mut(&id) else {
+        let Some((value, age, tier)) = self.objects.get_mut(&id) else {
             return Ok(None);
         };
         if value.len() > remaining {
@@ -375,24 +399,29 @@ impl Cache {
         }
         // Cache policy saturation can lose a hit, never reject filesystem work.
         self.epoch = self.epoch.saturating_add(1);
-        self.ages.remove(&(*age, OBJECT, id));
+        self.ages.remove(&(*tier, *age, OBJECT, id));
         *age = self.epoch;
-        self.ages.insert((*age, OBJECT, id), ());
+        self.ages.insert((*tier, *age, OBJECT, id), ());
         Ok(Some(value.clone()))
     }
     /// A cached object's canonical length, without a copy or a recency
     /// update (#272).
     pub(crate) fn canonical_len(&self, id: ObjectId) -> Option<usize> {
-        self.objects.get(&id).map(|(value, _)| value.len())
+        self.objects.get(&id).map(|(value, _, _)| value.len())
     }
     /// Whether the object is cached and no longer than `limit`.
     pub(crate) fn within(&self, id: ObjectId, limit: usize) -> bool {
         self.objects
             .get(&id)
-            .is_some_and(|(value, _)| value.len() <= limit)
+            .is_some_and(|(value, _, _)| value.len() <= limit)
     }
     pub(crate) fn insert(&mut self, id: ObjectId, value: &[u8]) -> u64 {
-        self.place(id, value.len(), || value.to_vec()).unwrap_or(0)
+        self.place_tiered(id, value.len(), TIER_NORMAL, || value.to_vec())
+            .unwrap_or(0)
+    }
+    pub(crate) fn insert_speculative(&mut self, id: ObjectId, value: &[u8]) -> u64 {
+        self.place_tiered(id, value.len(), TIER_PREFETCH, || value.to_vec())
+            .unwrap_or(0)
     }
     /// Retains one object of `length` bytes and returns what it evicted, or
     /// nothing when it is already cached or larger than the allowance.
@@ -401,6 +430,15 @@ impl Cache {
         &mut self,
         id: ObjectId,
         length: usize,
+        value: impl FnOnce() -> Vec<u8>,
+    ) -> Option<u64> {
+        self.place_tiered(id, length, TIER_NORMAL, value)
+    }
+    fn place_tiered(
+        &mut self,
+        id: ObjectId,
+        length: usize,
+        tier: u8,
         value: impl FnOnce() -> Vec<u8>,
     ) -> Option<u64> {
         // Charge canonical bytes and a conservative bookkeeping allowance.
@@ -412,8 +450,8 @@ impl Cache {
         let evicted = self.make_room(charge);
         self.epoch = self.epoch.saturating_add(1);
         self.charged += charge;
-        self.objects.insert(id, (value(), self.epoch));
-        self.ages.insert((self.epoch, OBJECT, id), ());
+        self.objects.insert(id, (value(), self.epoch, tier));
+        self.ages.insert((tier, self.epoch, OBJECT, id), ());
         Some(evicted)
     }
     pub(crate) fn charged(&self) -> usize {

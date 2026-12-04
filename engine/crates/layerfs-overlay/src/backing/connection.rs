@@ -36,6 +36,11 @@ pub struct Overlay {
     /// while it is false no piece row exists and no path issues a piece
     /// statement. It is never cleared.
     pub(crate) pieces_seen: Cell<bool>,
+    /// Whether this engine has ever written any local namespace or payload row
+    /// (`fs_inode`, `fs_entry`, `fs_data`, `fs_truncate`, `fs_data_ref`). Set
+    /// before any such write and restored on known rollback, so while it is
+    /// false every local overlay lookup is provably empty without SQL.
+    pub(crate) overlay_written: Cell<bool>,
     /// Whether the running atomic job may still finish one orphan's release
     /// itself. Set when a job starts, cleared by the first last reference
     /// that uses it and by every maintenance step, so one job does at most
@@ -299,9 +304,10 @@ impl Overlay {
         }
         self.transaction.set(Transaction::Wanted);
         self.release_step.set(true);
-        let (orphans, pieces, mount) = (
+        let (orphans, pieces, written, mount) = (
             self.orphan_seen.get(),
             self.pieces_seen.get(),
+            self.overlay_written.get(),
             self.open.borrow().mount,
         );
         let workspace = self.workspace.get();
@@ -351,6 +357,7 @@ impl Overlay {
         // including a capacity failure at COMMIT, never on an unknown outcome.
         self.orphan_seen.set(orphans);
         self.pieces_seen.set(pieces);
+        self.overlay_written.set(written);
         self.open.borrow_mut().rollback();
         self.open.borrow_mut().mount = mount;
         self.workspace.set(workspace);

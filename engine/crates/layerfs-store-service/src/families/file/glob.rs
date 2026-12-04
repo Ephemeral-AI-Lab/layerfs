@@ -15,8 +15,8 @@ use layerfs_protocol::sdk::SdkValue;
 /// `glob(pattern, { branch, commit?, path?, pageSize?, pagePos? })`: paths matching a `/.lww`-syntax pattern.
 pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
     let (stack, reader, name) = snapshot_target(service, args)?;
-    // The call's caches, from the root's open on (#818 R4).
-    let cached = Cached::new(&reader)?;
+    // Share the Store's bounded immutable object cache across paged glob calls.
+    let cached = Cached::with_shared(&reader, std::sync::Arc::clone(&service.store.cache))?;
     let (snap, saved) = snapshot_in(service, &stack, &cached, name)?;
     let pattern = text(args, "pattern")?;
     let path = optional_path(args)?;

@@ -100,6 +100,7 @@ impl Overlay {
                     captured: Vec::new(),
                 },
                 local_inodes: Vec::new(),
+                has_local_inodes: false,
             });
         }
         if let (Some(after), Some(minimum)) = (after, cursor.after_name()) {
@@ -144,10 +145,15 @@ impl Overlay {
                 (entries, inodes)
             })
         };
-        let (active, active_inodes) = window(state.active.0)?;
-        let (captured, captured_inodes) = match state.captured.or(state.consolidating) {
-            Some(generation) => window(generation.0)?,
-            None => (Vec::new(), Vec::new()),
+        let (active, active_inodes, captured, captured_inodes) = if !self.overlay_written.get() {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let (active, active_inodes) = window(state.active.0)?;
+            let (captured, captured_inodes) = match state.captured.or(state.consolidating) {
+                Some(generation) => window(generation.0)?,
+                None => (Vec::new(), Vec::new()),
+            };
+            (active, active_inodes, captured, captured_inodes)
         };
         // One row per serial, ascending by serial: the active window's row is
         // the view's latest, so a captured row answers only a serial the
@@ -171,7 +177,18 @@ impl Overlay {
                 captured,
             },
             local_inodes: local_inodes.into_iter().collect(),
+            has_local_inodes: self.overlay_written.get(),
         })
+    }
+    /// Reads the latest local inode row (including orphan domain) of `serial`
+    /// at the current view. Used by `READDIRPLUS` to resolve inherited entries
+    /// modified in-place without an `fs_entry` row.
+    pub fn kernel_directory_inode(&self, serial: u64) -> OverlayResult<Option<Inode>> {
+        if !self.overlay_written.get() {
+            return Ok(None);
+        }
+        let state = self.state()?;
+        self.inode_at(serial, state.active, state.installed)
     }
 }
 /// The eleven columns [`crate::sql::SOURCE_NAMES_KINDS`] reads after the

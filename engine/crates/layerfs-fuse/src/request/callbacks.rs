@@ -681,19 +681,14 @@ impl Filesystem for KernelFilesystem {
     }
     fn readdirplus(
         &self,
-        _: &Request,
-        _: INodeNo,
-        _: FileHandle,
-        _: u64,
+        req: &Request,
+        inode: INodeNo,
+        handle: FileHandle,
+        offset: u64,
         reply: ReplyDirectoryPlus,
     ) {
         let _timed = self.accounting.timed(Opcode::Readdirplus);
-        self.refuse(
-            Opcode::Readdirplus,
-            reply,
-            ReplyDirectoryPlus::error,
-            absent(),
-        );
+        self.read_directory_plus(req, inode, handle, offset, reply);
     }
     fn getlk(
         &self,

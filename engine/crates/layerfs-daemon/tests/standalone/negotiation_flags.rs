@@ -131,13 +131,14 @@ const NAMED: [(&str, u32); 43] = [
 /// removed". The first two are required of the kernel; the third is selected
 /// exactly when the kernel offers it.
 const REQUIRED: [&str; 2] = ["FUSE_ASYNC_READ", "FUSE_BIG_WRITES"];
-const WHEN_OFFERED: &str = "FUSE_MAX_PAGES";
-/// Section 8.1: "Writeback | `FUSE_WRITEBACK_CACHE` not requested" and "Not
-/// requested, absence asserted | `AUTO_INVAL_DATA`, `ATOMIC_O_TRUNC`, open-less
-/// flags, both `KILLPRIV` flags, READDIRPLUS, PARALLEL_DIROPS, CACHE_SYMLINKS,
-/// EXPLICIT_INVAL_DATA". "Open-less flags" are the two no-open capabilities,
-/// and READDIRPLUS is its capability and its automatic mode.
-const FORBIDDEN: [&str; 12] = [
+const WHEN_OFFERED: [&str; 3] = [
+    "FUSE_MAX_PAGES",
+    "FUSE_DO_READDIRPLUS",
+    "FUSE_READDIRPLUS_AUTO",
+];
+/// Capabilities kept absent on the default profile (`FUSE_DO_READDIRPLUS` and
+/// `FUSE_READDIRPLUS_AUTO` are negotiated when offered by the kernel).
+const FORBIDDEN: [&str; 10] = [
     "FUSE_WRITEBACK_CACHE",
     "FUSE_AUTO_INVAL_DATA",
     "FUSE_ATOMIC_O_TRUNC",
@@ -145,8 +146,6 @@ const FORBIDDEN: [&str; 12] = [
     "FUSE_NO_OPENDIR_SUPPORT",
     "FUSE_HANDLE_KILLPRIV",
     "FUSE_HANDLE_KILLPRIV_V2",
-    "FUSE_DO_READDIRPLUS",
-    "FUSE_READDIRPLUS_AUTO",
     "FUSE_PARALLEL_DIROPS",
     "FUSE_CACHE_SYMLINKS",
     "FUSE_EXPLICIT_INVAL_DATA",
@@ -273,17 +272,30 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     println!("FP-2 offered flags: {:?}", names(offered));
     println!("FP-2 selected flags: {:?}", names(selected));
 
-    // Selected: the two required defaults, and MAX_PAGES exactly when offered.
+    // Selected: the two required defaults, MAX_PAGES when offered, and the
+    // READDIRPLUS pair together when both are offered.
     for name in REQUIRED {
         assert_ne!(offered & bit(name), 0, "{name} is offered by the kernel");
         assert_ne!(selected & bit(name), 0, "{name} is selected");
     }
+    let max_pages = bit("FUSE_MAX_PAGES");
+    let readdirplus = bit("FUSE_DO_READDIRPLUS") | bit("FUSE_READDIRPLUS_AUTO");
     assert_eq!(
-        selected & bit(WHEN_OFFERED),
-        offered & bit(WHEN_OFFERED),
-        "{WHEN_OFFERED} is selected exactly when the kernel offers it"
+        selected & max_pages,
+        offered & max_pages,
+        "FUSE_MAX_PAGES is selected exactly when the kernel offers it"
     );
-    let expected = bit(REQUIRED[0]) | bit(REQUIRED[1]) | (offered & bit(WHEN_OFFERED));
+    let expected_readdirplus = if offered & readdirplus == readdirplus {
+        readdirplus
+    } else {
+        0
+    };
+    assert_eq!(
+        selected & readdirplus,
+        expected_readdirplus,
+        "READDIRPLUS pair is selected when both flags are offered"
+    );
+    let expected = bit(REQUIRED[0]) | bit(REQUIRED[1]) | (offered & max_pages) | expected_readdirplus;
     assert_eq!(
         selected,
         expected,
@@ -293,13 +305,13 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     );
     assert_eq!(selected & !offered, 0, "nothing unoffered is selected");
 
-    // Forbidden: each flag of section 8.1, by name.
+    // Forbidden: each forbidden flag, by name.
     let mut offered_forbidden = Vec::new();
     for name in FORBIDDEN {
         assert_eq!(
             selected & bit(name),
             0,
-            "{name} is forbidden by section 8.1 and is in the selected set"
+            "{name} is forbidden on the default profile and is in the selected set"
         );
         if offered & bit(name) != 0 {
             offered_forbidden.push(name);
@@ -314,7 +326,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     let mut absent = 0;
     for (name, shift) in NAMED {
         known |= 1u64 << shift;
-        if REQUIRED.contains(&name) || name == WHEN_OFFERED {
+        if REQUIRED.contains(&name) || WHEN_OFFERED.contains(&name) {
             continue;
         }
         assert_eq!(
@@ -330,7 +342,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         "a selected bit the pinned library does not name: {:?}",
         names(selected & !known)
     );
-    assert_eq!(absent, NAMED.len() - 3);
+    assert_eq!(absent, NAMED.len() - REQUIRED.len() - WHEN_OFFERED.len());
     println!(
         "FP-2 selected set: exactly {:?}; {absent} other named flags asserted absent; unnamed selected bits=0",
         names(selected)
@@ -526,12 +538,19 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
         count(Opcode::Flush),
         names(ready.receipt.selected)
     );
-    assert!(count(Opcode::Readdir) >= 1, "{receipt}");
-    assert_eq!(
-        count(Opcode::Readdirplus),
-        0,
-        "READDIRPLUS is not in effect: {receipt}"
-    );
+    if ready.receipt.selected & bit("FUSE_DO_READDIRPLUS") != 0 {
+        assert!(
+            count(Opcode::Readdirplus) >= 1,
+            "READDIRPLUS is in effect: {receipt}"
+        );
+    } else {
+        assert!(count(Opcode::Readdir) >= 1, "{receipt}");
+        assert_eq!(
+            count(Opcode::Readdirplus),
+            0,
+            "READDIRPLUS is not in effect: {receipt}"
+        );
+    }
     assert_eq!(
         count(Opcode::Readlink),
         2,

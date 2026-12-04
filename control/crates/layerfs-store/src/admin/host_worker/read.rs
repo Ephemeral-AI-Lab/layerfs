@@ -198,28 +198,29 @@ impl ReadMethod {
             Self::File(_) => unreachable!(),
             Self::FileGlob => {
                 fields.iter().all(|(name, value)| match name.as_str() {
-                    "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
-                        matches!(value, SdkValue::Text(_))
-                    }
+                    "branch" | "path" | "commit" | "pattern" | "exclude" | "include"
+                    | "afterPath" | "afterRoot" => matches!(value, SdkValue::Text(_)),
                     "ignoreCase" => matches!(value, SdkValue::Bool(_)),
-                    "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
+                    "pageSize" | "pagePos" | "page" | "afterSkip" | "afterSkipped" => {
+                        matches!(value, SdkValue::Int(_))
+                    }
                     _ => false,
                 }) && args.get_text("branch").is_some()
                     && args.get_text("pattern").is_some()
                     && valid_limit(args.get_int("pageSize"))
                     && args.get_int("pagePos").is_none_or(|pos| pos >= 0)
+                    && args.get_int("afterSkip").is_none_or(|skip| skip >= 0)
+                    && args.get_int("afterSkipped").is_none_or(|skipped| skipped >= 0)
             }
             Self::FileGrep => {
                 fields.iter().all(|(name, value)| match name.as_str() {
-                    "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
-                        matches!(value, SdkValue::Text(_))
-                    }
+                    "branch" | "path" | "commit" | "pattern" | "exclude" | "include"
+                    | "afterPath" | "afterRoot" => matches!(value, SdkValue::Text(_)),
                     "ignoreCase" | "fixed" | "filesOnly" | "count" | "extended" => {
                         matches!(value, SdkValue::Bool(_))
                     }
-                    "pageSize" | "pagePos" | "page" | "before" | "after" => {
-                        matches!(value, SdkValue::Int(_))
-                    }
+                    "pageSize" | "pagePos" | "page" | "before" | "after" | "afterSkip"
+                    | "afterSkipped" => matches!(value, SdkValue::Int(_)),
                     "paths" => matches!(
                         value,
                         SdkValue::List(items) if items.len() <= 256
@@ -230,6 +231,8 @@ impl ReadMethod {
                     && args.get_text("pattern").is_some()
                     && valid_limit(args.get_int("pageSize"))
                     && args.get_int("pagePos").is_none_or(|pos| pos >= 0)
+                    && args.get_int("afterSkip").is_none_or(|skip| skip >= 0)
+                    && args.get_int("afterSkipped").is_none_or(|skipped| skipped >= 0)
             }
             Self::FileHistory => {
                 fields.iter().all(|(name, value)| match name.as_str() {

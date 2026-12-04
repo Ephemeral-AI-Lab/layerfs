@@ -294,7 +294,7 @@ impl Overlay {
                 if handle.is_none() && self.orphan_layer(key)?.kind == InodeKind::File {
                     return Err(OverlayError::Missing);
                 }
-                let local = self.orphan_read(key, orphan, offset, length)?;
+                let local = self.orphan_read(key, &orphan, offset, length)?;
                 return Ok((orphan.root, local));
             }
         }

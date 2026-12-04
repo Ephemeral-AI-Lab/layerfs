@@ -301,6 +301,7 @@ impl Overlay {
         (gen, serial): (i64, i64),
         (offset, length, epoch, source, source_offset): (i64, i64, i64, [u8; 32], i64),
     ) -> OverlayResult<()> {
+        self.overlay_written.set(true);
         self.pieces_seen.set(true);
         self.execute(
             StatementKind::Payload,

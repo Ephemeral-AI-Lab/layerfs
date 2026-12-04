@@ -134,6 +134,7 @@ impl Overlay {
         length: i64,
     ) -> OverlayResult<()> {
         let data = self.row_bytes(shape.row, at - shape.offset, length)?;
+        self.overlay_written.set(true);
         self.execute(
             StatementKind::Payload,
             sql::CELL_PUT,

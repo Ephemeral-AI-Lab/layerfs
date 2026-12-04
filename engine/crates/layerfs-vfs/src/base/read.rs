@@ -374,6 +374,9 @@ impl BaseView {
         offset: u64,
         length: u32,
     ) -> ContentResult<BaseRead> {
+        if !self.client.is_resident() && offset == 0 && value.kind == InodeKind::RegularFile {
+            self.client.prefetch_siblings(value.content_root);
+        }
         let file = self.file(value)?;
         let start = offset.min(file.logical_len());
         let end = start
@@ -436,6 +439,9 @@ impl BaseRead {
     pub fn length(&self) -> u64 {
         self.end - self.start
     }
+    pub(crate) fn is_whole_file(&self) -> bool {
+        self.file.file_state().ok().flatten().is_none()
+    }
     /// Streams the already planned range; a failed sink may contain partial data.
     /// A sequential read of chunked content first fetches ahead into the
     /// cache ([`CanonicalClient::read_through`],
@@ -457,12 +463,7 @@ impl BaseRead {
                             .read_ahead_stopped(self.file.root(), planned, self.end, stop);
                     }
                 }
-                Ok(None) => {
-                    // best effort: a sibling that cannot be fetched now
-                    // fails only its own later read, never this file's
-                    let _ = self.client.prefetch_sibling_small_files(self.file.root());
-                }
-                Err(_) => {}
+                Ok(None) | Err(_) => {}
             }
         }
         Timing::disabled("base.read", |scope| {

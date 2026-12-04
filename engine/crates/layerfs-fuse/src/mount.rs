@@ -281,6 +281,13 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         ));
     }
     let mut selected = defaults | (offered & InitFlags::FUSE_MAX_PAGES);
+    let readdirplus = InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_READDIRPLUS_AUTO;
+    if offered.contains(readdirplus) {
+        config
+            .add_capabilities(readdirplus)
+            .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "kernel readdirplus refused"))?;
+        selected |= readdirplus;
+    }
     let background = if writeback {
         config
             .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)

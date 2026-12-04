@@ -38,6 +38,9 @@ pub struct KernelWindow {
     pub base: Option<InodeValue>,
     /// And that regular file's length, when memory remembered it.
     pub length: Option<u64>,
+    /// Whole-file bytes served directly from the resident canonical cache
+    /// without borrowing a Store reader (regular-file reads only).
+    pub resident_data: Option<Vec<u8>>,
 }
 impl fmt::Debug for KernelDataVisit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -99,11 +102,29 @@ impl KernelDataVisit {
         } else {
             (None, None)
         };
+        let resident_data = match (local.as_ref(), base) {
+            (None, Some(value)) if value.kind == BaseKind::RegularFile => {
+                if length.is_some_and(|len| self.offset >= len) {
+                    Some(Vec::new())
+                } else if let Ok(plan) = self.resident.plan_file(value, self.offset, self.length) {
+                    if plan.is_whole_file() {
+                        let mut data = Vec::with_capacity(plan.length() as usize);
+                        plan.emit(&mut data).ok().map(|()| data)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         Ok(KernelWindow {
             root,
             local,
             base,
             length,
+            resident_data,
         })
     }
 }
@@ -131,6 +152,11 @@ impl KernelWindow {
     }
     /// The reply itself, when the visit decided every byte of a file window.
     pub fn whole(&self, link: bool) -> Option<&[u8]> {
+        if !link {
+            if let Some(data) = &self.resident_data {
+                return Some(data.as_slice());
+            }
+        }
         match &self.local {
             Some(local)
                 if !link
@@ -147,6 +173,9 @@ impl KernelWindow {
     /// range supplies, or a fact the visit could not take from memory. A refusal, a window decided locally
     /// and a window at or beyond a known end of file need nothing.
     pub fn inherits(&self, offset: u64, link: bool) -> bool {
+        if !link && self.resident_data.is_some() {
+            return false;
+        }
         match (&self.local, self.base) {
             (None, None) => true,
             _ if self.refusal(link).is_some() => false,

@@ -65,6 +65,7 @@ impl Overlay {
                     .pop();
                 let final_serial = active.unwrap_or(serial);
                 let delta = if final_serial.is_some() || inherited {
+                    self.overlay_written.set(true);
                     self.execute(
                         StatementKind::DirectoryEntry,
                         sql::DIRECTORY_ENTRY_PUT,

@@ -156,7 +156,7 @@ impl KernelDirectoryVisit {
     /// is skipped only when the job itself found that no name is listed.
     /// An offset from before the handle's last rewind lists nothing.
     pub fn perform(&self, db: &Overlay) -> OverlayResult<KernelDirectoryWindow> {
-        let page = db.read_kernel_directory_visit(
+        let mut page = db.read_kernel_directory_visit(
             self.mount,
             self.serial,
             self.handle,
@@ -175,17 +175,38 @@ impl KernelDirectoryVisit {
                 directory: None,
             });
         }
-        let listing = (self.resident.identity().0.to_bytes() == page.source().root())
-            .then(|| listing(&self.resident, &page).ok())
+        let offered = db.offer_kernel_cookies(&page)?;
+        // A warm READDIRPLUS reply only populates a bounded slice sized for
+        // one kernel buffer (or an existing published reply being reused),
+        // avoiding O(K^2) inode_values + memory_stat work across continuations
+        // of large directories while cold misses still batch a full PAGE_ROWS.
+        const READDIRPLUS_WARM_WINDOW: usize = 32;
+        let warm_limit = if self.attributes {
+            let existing = offered.existing().map_or(0, |(_, names)| names.len());
+            existing.max(READDIRPLUS_WARM_WINDOW).min(PAGE_ROWS)
+        } else {
+            PAGE_ROWS
+        };
+        let listing = match (self.resident.identity().0.to_bytes() == page.source().root())
+            .then(|| listing_limited(&self.resident, &page, warm_limit).ok())
             .flatten()
-            .map(|Kinds { listing, values }| {
-                let mut listing = listing;
+        {
+            Some(Kinds {
+                mut listing,
+                values,
+            }) => {
                 // A reply that shows facts takes the local rows this window
-                // already read and whatever else memory answers, from the base
-                // values the kinds came from: no inode is read twice here, so
-                // only the names memory left undecided take the one Store read.
+                // already read, checks `fs_inode` for any inherited entry
+                // modified in-place when the overlay has writes, and answers
+                // unmodified base entries from memory.
                 if self.attributes {
                     for entry in &mut listing.entries {
+                        if page.has_local_inodes && local_row(&page, entry.serial).is_none() {
+                            if let Some(row) = db.kernel_directory_inode(entry.serial)? {
+                                entry.stat = Some(ViewStat::from(row));
+                                continue;
+                            }
+                        }
                         entry.stat = memory_stat(
                             &self.resident,
                             &page,
@@ -193,12 +214,18 @@ impl KernelDirectoryVisit {
                             values.get(&entry.serial),
                         );
                     }
+                    // Every entry in this window has been checked against
+                    // `fs_inode`; any entry still missing `stat` is provably
+                    // unmodified-base and only missed base length/metadata.
+                    page.has_local_inodes = false;
                 }
-                listing
-            });
+                Some(listing)
+            }
+            None => None,
+        };
         let offer = match &listing {
             Some(listing) if listing.entries.is_empty() => None,
-            _ => Some(db.offer_kernel_cookies(&page)?),
+            _ => Some(offered),
         };
         let directory = page
             .local
@@ -342,22 +369,30 @@ fn facts(
     page: &KernelDirectoryPage,
     entries: &mut [KernelDirectoryEntry],
 ) -> WorkspaceResult<()> {
-    let inherited: Vec<u64> = entries
-        .iter()
-        .filter(|entry| entry.stat.is_none() && local_row(page, entry.serial).is_none())
-        .map(|entry| entry.serial)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let found = inherited_values(base, &inherited)?;
+    let mut seen = BTreeSet::new();
+    let mut ordered_serials = Vec::new();
+    for entry in entries.iter() {
+        if entry.stat.is_none() && local_row(page, entry.serial).is_none() && seen.insert(entry.serial) {
+            ordered_serials.push(entry.serial);
+        }
+    }
+    let inherited: Vec<u64> = seen.into_iter().collect();
+    let found = inherited_values(base, &inherited, &ordered_serials)?;
     for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
-        entry.stat = Some(match local_row(page, entry.serial) {
-            Some(row) => ViewStat::from(row.clone()),
+        entry.stat = match local_row(page, entry.serial) {
+            Some(row) => Some(ViewStat::from(row.clone())),
+            None if page.has_local_inodes => {
+                // Cold directory listing while the overlay has local writes:
+                // an inherited entry may have an in-place `fs_inode` update
+                // absent from `fs_entry`, so omit its stat here rather than
+                // publishing potentially stale base attributes.
+                None
+            }
             None => {
                 let value = *found.get(&entry.serial).ok_or(ContentError::PathNotFound)?;
-                base_facts(base, entry.serial, value)?
+                Some(base_facts(base, entry.serial, value)?)
             }
-        });
+        };
     }
     Ok(())
 }
@@ -386,11 +421,15 @@ fn inode_values(base: &BaseView, serials: &[u64]) -> WorkspaceResult<BTreeMap<u6
 fn inherited_values(
     base: &BaseView,
     serials: &[u64],
+    ordered_serials: &[u64],
 ) -> WorkspaceResult<BTreeMap<u64, InodeValue>> {
     let values = inode_values(base, serials)?;
-    // Every ordinary file's length, from the one demand this window makes.
-    let roots: Vec<ObjectId> = values
-        .values()
+    // Every ordinary file's length, from the one demand this window makes,
+    // ordered by directory listing order so sibling whole-file prefetch follows
+    // directory walk order.
+    let roots: Vec<ObjectId> = ordered_serials
+        .iter()
+        .filter_map(|serial| values.get(serial))
         .filter(|value| value.kind == InodeKind::RegularFile)
         .map(|value| value.content_root)
         .collect();
@@ -452,7 +491,11 @@ struct MergedNames {
 /// One window's merged names over `base`, which must be the page's own base
 /// root. This issues no SQL and acquires no kernel lookup reference. An
 /// empty result with a continuation needs another window of the same request.
-fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedNames> {
+fn merge(
+    base: &BaseView,
+    page: &KernelDirectoryPage,
+    max_entries: usize,
+) -> WorkspaceResult<MergedNames> {
     let view = SourceView {
         base: base.clone(),
         source: page.source(),
@@ -481,8 +524,12 @@ fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedN
             });
         }
     }
-    let listing =
-        match view.list_from_window(page.local.parent, page.after.as_deref(), page.local.clone()) {
+    let listing = match view.list_from_window_limited(
+        page.local.parent,
+        page.after.as_deref(),
+        page.local.clone(),
+        max_entries,
+    ) {
             // An open handle on a directory with no local row that the base no
             // longer has: an install dropped the serial the kernel still holds.
             Err(WorkspaceError::Content(ContentError::PathNotFound))
@@ -511,7 +558,14 @@ struct Kinds {
 /// demand for each level of the inode tree the cache does not already answer.
 /// Kinds alone cost no length demand, which belongs to a reply's facts.
 fn listing(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<Kinds> {
-    let merged = merge(base, page)?;
+    listing_limited(base, page, PAGE_ROWS)
+}
+fn listing_limited(
+    base: &BaseView,
+    page: &KernelDirectoryPage,
+    max_entries: usize,
+) -> WorkspaceResult<Kinds> {
+    let merged = merge(base, page, max_entries)?;
     let inherited: Vec<u64> = merged
         .names
         .iter()

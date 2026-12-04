@@ -32,6 +32,9 @@ impl Overlay {
         top: i64,
         installed: i64,
     ) -> OverlayResult<Vec<Layer>> {
+        if !self.overlay_written.get() {
+            return Ok(Vec::new());
+        }
         self.query(
             StatementKind::Inode,
             sql::LAYERS,
@@ -106,6 +109,7 @@ impl Overlay {
         match stored {
             Some((data, validity)) => {
                 let bound = 40 + data.len() + validity.as_ref().map_or(0, Vec::len);
+                self.overlay_written.set(true);
                 self.execute(
                     StatementKind::Payload,
                     sql::CELL_PUT,
@@ -190,6 +194,7 @@ impl Overlay {
             .checked_add(1)
             .ok_or(OverlayError::Invalid("shrink epoch exhausted"))?;
         layer.height = first;
+        self.overlay_written.set(true);
         self.execute(
             StatementKind::Payload,
             sql::STEP_PUT,

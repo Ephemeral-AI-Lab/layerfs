@@ -60,6 +60,10 @@ pub struct KernelDirectoryPage {
     /// ascending by serial: the listing reads an entry's kind and attributes
     /// from here, with no further SQL.
     pub local_inodes: Vec<(u64, Inode)>,
+    /// True when the overlay has written local inode rows that may modify
+    /// inherited base entries absent from `fs_entry` (so `local_inodes` alone
+    /// is incomplete for inherited entries until verified against `fs_inode`).
+    pub has_local_inodes: bool,
 }
 impl KernelDirectoryPage {
     pub const fn directory(&self) -> KernelDirectory {

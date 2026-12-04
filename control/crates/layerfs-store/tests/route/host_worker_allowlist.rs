@@ -126,7 +126,33 @@ fn read_arguments_are_bounded() {
 
     assert!(!refused(
         "file.glob",
-        SdkValue::map([("branch", main()), ("pattern", SdkValue::text("**/*.txt"))])
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("**/*.txt")),
+            ("afterPath", SdkValue::text("/d0/f0")),
+            ("afterRoot", SdkValue::text("/")),
+            ("afterSkip", SdkValue::Int(0)),
+            ("afterSkipped", SdkValue::Int(0)),
+        ])
+    ));
+    assert!(refused(
+        "file.glob",
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("**/*.txt")),
+            ("afterSkip", SdkValue::Int(-1)),
+        ])
+    ));
+    assert!(!refused(
+        "file.grep",
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", needle()),
+            ("afterPath", SdkValue::text("/d0/f0")),
+            ("afterRoot", SdkValue::text("/")),
+            ("afterSkip", SdkValue::Int(1)),
+            ("afterSkipped", SdkValue::Int(2)),
+        ])
     ));
     let _ = std::fs::remove_dir_all(&home);
 }

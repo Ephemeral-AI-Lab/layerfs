@@ -48,6 +48,7 @@ use std::{
 /// is met where the call first asks for that file, as before.
 pub struct Cached<'a> {
     ports: &'a StorePorts,
+    shared: Option<Arc<layerfs_vfs::CanonicalCache>>,
     cache: RefCell<Option<ReadCache>>,
     directories: RefCell<DirectoryMemo>,
     failed: RefCell<HashMap<ObjectId, ContentError>>,
@@ -71,6 +72,23 @@ impl<'a> Cached<'a> {
     pub fn new(ports: &'a StorePorts) -> Result<Self, SdkRefusal> {
         Ok(Self {
             ports,
+            shared: None,
+            cache: RefCell::new(None),
+            directories: RefCell::new(DirectoryMemo::new(MEMO)),
+            failed: RefCell::new(HashMap::new()),
+            lengths: RefCell::new(HashMap::new()),
+            held: RefCell::new((HashMap::new(), 0)),
+        })
+    }
+    /// Shares the Store's bounded immutable canonical-object cache across
+    /// paged calls (`file.glob`, `file.grep`) on a warm service session.
+    pub fn with_shared(
+        ports: &'a StorePorts,
+        shared: Arc<layerfs_vfs::CanonicalCache>,
+    ) -> Result<Self, SdkRefusal> {
+        Ok(Self {
+            ports,
+            shared: Some(shared),
             cache: RefCell::new(None),
             directories: RefCell::new(DirectoryMemo::new(MEMO)),
             failed: RefCell::new(HashMap::new()),
@@ -346,8 +364,33 @@ impl AuthenticatedObjects for Cached<'_> {
         if let Some(held) = self.held(ids) {
             return Ok(held);
         }
-        self.with(|cache| self.ports.objects_with(cache, ids, usize::MAX))
-            .map_err(|error| error.object_demand())
+        let Some(shared) = &self.shared else {
+            return self
+                .with(|cache| self.ports.objects_with(cache, ids, usize::MAX))
+                .map_err(|error| error.object_demand());
+        };
+        let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+        let mut missing_idx = Vec::new();
+        let mut missing_ids = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            if let Some(bytes) = shared.get_cached(id, usize::MAX)? {
+                results.push(Some(bytes));
+            } else {
+                results.push(None);
+                missing_idx.push(i);
+                missing_ids.push(id);
+            }
+        }
+        if !missing_ids.is_empty() {
+            let fetched = self
+                .with(|cache| self.ports.objects_with(cache, &missing_ids, usize::MAX))
+                .map_err(|error| error.object_demand())?;
+            for ((idx, id), bytes) in missing_idx.into_iter().zip(missing_ids).zip(fetched) {
+                shared.insert_cached(id, &bytes);
+                results[idx] = Some(bytes);
+            }
+        }
+        Ok(results.into_iter().map(Option::unwrap).collect())
     }
 
     /// Each object's own result (#818 H5), through the call's caches: an
