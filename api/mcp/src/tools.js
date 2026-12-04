@@ -7,6 +7,7 @@
 //   int      a whole number; a decimal string keeps one beyond ±(2^53-1)
 //   size     an integer of bytes, or text such as "512M"
 //   bool     a boolean
+//   image    a sha256: image digest, a Docker image id, or a Docker reference
 //   content  text, or bytes as { "base64": "..." }
 //   json     any JSON value
 //   function on_progress, stdout and stderr stay in this server (progress goes
@@ -33,7 +34,7 @@ const COMMON = {
   bool: { type: "boolean" },
   image: {
     type: "string",
-    minLength: 1,
+    pattern: "\\S",
     description: "a sha256: image digest, a Docker image id, or a Docker reference such as postgres:17-bookworm",
   },
   size: {

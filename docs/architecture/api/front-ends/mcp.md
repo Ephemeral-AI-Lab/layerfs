@@ -238,6 +238,7 @@ command's output to this process's stdout, which carries the protocol.
 | `Int` | integer, or decimal string | a string keeps a whole number beyond ±(2^53−1) exact; a JSON number outside it is refused, not rounded |
 | `Size` | integer, or string | `512M`, `8G` |
 | `Bool` | boolean | |
+| `Image` | string | a sha256: image digest, a Docker image id, or a Docker reference such as `postgres:17-bookworm`; blank text is refused |
 | `Content` | string, or `{ "base64": "..." }` | bytes on the wire |
 | `Json` | any JSON value | nested `{ "base64": … }` content is read as bytes by the library |
 
@@ -290,6 +291,7 @@ ext4, xfs or btrfs, the built addon (`api/node/layerfs.node`) and
 | [`workflow.test.mjs`](../../../../api/mcp/test/protocol/workflow.test.mjs) | `node --test api/mcp/test/protocol/workflow.test.mjs` | initialize, `tools/list` counts, a Store/project/Branch/file history flow, export with progress, refusals, scope, the work profile |
 | [`purity.test.mjs`](../../../../api/mcp/test/protocol/purity.test.mjs) | `node --test api/mcp/test/protocol/purity.test.mjs` | stdout is JSON-RPC only while a call logs to stderr |
 | [`values.test.mjs`](../../../../api/mcp/test/tools/values.test.mjs) | `node --test api/mcp/test/tools/values.test.mjs` | bytes round-trip, the integer wrapper |
+| [`image.test.mjs`](../../../../api/mcp/test/tools/image.test.mjs) | `node --test api/mcp/test/tools/image.test.mjs` | the `image` kind reaches `machine_load_image`, `machine_prune` and `sandbox_create` unchanged; text that is not a string or is blank is a protocol error |
 | [`concurrency.test.mjs`](../../../../api/mcp/test/protocol/concurrency.test.mjs) | `node --test api/mcp/test/protocol/concurrency.test.mjs` | 10 concurrent calls; stdin close and SIGTERM exit 0 within 5 s, no process left; `workspace_cancel` answered while four `workspace_exec` calls run (skipped without `LAYERFS_DAEMON`) |
 | [`export-roots.test.mjs`](../../../../api/mcp/test/tools/export-roots.test.mjs) | `node --test api/mcp/test/tools/export-roots.test.mjs` | the allowlist cases above |
 | [`profiles.test.mjs`](../../../../api/mcp/test/tools/profiles.test.mjs) | `node --test api/mcp/test/tools/profiles.test.mjs` | every call in exactly one bucket; the generated table equals this page; every schema valid |
