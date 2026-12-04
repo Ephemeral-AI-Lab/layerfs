@@ -170,7 +170,7 @@ session fork Branches, test them in Sandboxes, merge and publish, and the **Work
 ## See it run
 
 <p align="center">
-  <img src="docs/assets/official_release/page3-demo.gif" alt="The LayerFS demo: agents on several Branches run tool calls in Sandboxes and fs, each call becomes a Commit, and the history tree grows" width="100%">
+  <img src="https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/333ce373d20c657702b73cd0462812bf9f139283/docs/assets/official_release/page3-demo.gif" alt="The LayerFS demo: agents on several Branches run tool calls in Sandboxes and fs, each call becomes a Commit, and the history tree grows" width="100%">
 </p>
 <p align="center"><sub>Agents fork Branches, work in Workspaces inside Sandboxes, commit, merge and publish to <code>main</code>. The history grows as they go.</sub></p>
 

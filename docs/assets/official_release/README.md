@@ -2,17 +2,17 @@
 
 > **Status:** Current general guide.
 
-This folder holds the LayerFS intro video, the recording of the website's page 3 demo, and
-renders of the six core-idea scenes. This guide gives the video's script and explains how
-each asset was made.
+The intro video and page 3 demo recordings use public URLs pinned to their source
+commit. This folder contains the renders of the six core-idea scenes. This guide
+gives the video's script and explains how each asset was made.
 
 ## Files
 
 | File | What it is |
 | --- | --- |
-| `layerfs-intro.mp4` | The intro video: 1920×1080, 30 fps, H.264 (CRF 18), 57.9 s, silent. |
-| `page3-demo.mp4` | The website's page 3 demo filmed in max mode (10×): 1440×900, 30 fps, 75 s (plus a short hold on the last frame). |
-| `page3-demo.gif` | The same film at 3× playback: 960×600, 10 fps, about 26 s. `README.md` shows it. |
+| [`layerfs-intro.mp4`](https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/333ce373d20c657702b73cd0462812bf9f139283/docs/assets/official_release/layerfs-intro.mp4) | The intro video: 1920×1080, 30 fps, H.264 (CRF 18), 57.9 s, silent. |
+| [`page3-demo.mp4`](https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/333ce373d20c657702b73cd0462812bf9f139283/docs/assets/official_release/page3-demo.mp4) | The website's page 3 demo filmed in max mode (10×): 1440×900, 30 fps, 75 s (plus a short hold on the last frame). |
+| [`page3-demo.gif`](https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/333ce373d20c657702b73cd0462812bf9f139283/docs/assets/official_release/page3-demo.gif) | The same film at 3× playback: 960×600, 10 fps, about 26 s. `README.md` shows it. |
 | `idea-0N-*.gif` | Each core-idea scene, one full loop: 1200×440, 10 fps. |
 | `idea-0N-*.png` | One full-content frame of each scene: 1500×550. |
 
