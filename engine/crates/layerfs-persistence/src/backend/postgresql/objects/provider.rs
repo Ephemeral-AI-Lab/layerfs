@@ -23,7 +23,7 @@ impl PostgresStorage {
         roots: &[ObjectId],
         rows: &mut Vec<LocatedObject>,
         chains: &mut LocatedChains,
-        joined: Option<(&[i64], &mut Vec<PersistedPack>)>,
+        joined: Option<(&[i64], &mut Vec<PersistedPack>, bool)>,
         unpacked: Option<&mut Vec<ObjectId>>,
     ) -> Result<(), PersistenceError> {
         rows.clear();
@@ -201,7 +201,18 @@ impl PackPersistence for PostgresStorage {
         bodies: &mut Vec<PersistedPack>,
     ) -> Result<(), PersistenceError> {
         bodies.clear();
-        self.locate_root_packs(roots, rows, chains, Some((resident, bodies)), None)
+        self.locate_root_packs(roots, rows, chains, Some((resident, bodies, false)), None)
+    }
+    fn locate_chains_with_all_packs(
+        &self,
+        roots: &[ObjectId],
+        resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        bodies.clear();
+        self.locate_root_packs(roots, rows, chains, Some((resident, bodies, true)), None)
     }
     /// The same statements as `locate_chains`; a located root whose pack row
     /// is gone is listed in `unpacked` instead of refusing the call (#818 H5).

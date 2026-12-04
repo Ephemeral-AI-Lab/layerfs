@@ -42,6 +42,7 @@ pub(crate) const ROOTS: &str = include_str!("../../../../sql/postgresql/metadata
 pub(crate) const PACKS: &str = include_str!("../../../../sql/postgresql/metadata/chain/packs.sql");
 /// Bounded whole-pack candidates in the same root flight as the locators.
 const WHOLE_PACKS: &str = include_str!("../../../../sql/postgresql/metadata/chain/whole_packs.sql");
+pub(crate) const WHOLE_PACKS_ALL: &str = include_str!("../../../../sql/postgresql/metadata/chain/whole_packs_all.sql");
 
 /// Pack rows (descriptor and directory copy) chain locates returned, kept by
 /// one session so statement 2 reads only member packs it has not seen: rows
@@ -176,7 +177,7 @@ pub(crate) fn locate_chains(
     roots: &[ObjectId],
     rows: &mut Vec<LocatedObject>,
     chains: &mut LocatedChains,
-    joined: Option<(&[i64], &mut Vec<PersistedPack>)>,
+    joined: Option<(&[i64], &mut Vec<PersistedPack>, bool)>,
     mut unpacked: Option<&mut Vec<ObjectId>>,
 ) -> Result<(), PersistenceError> {
     let ids: Vec<Vec<u8>> = roots
@@ -193,8 +194,9 @@ pub(crate) fn locate_chains(
         .map_err(|_| BackendError::Integrity)?;
     let bound = ids.len() as u64 * 40;
     let budget = layerfs_storage::policy::PACK_LIMIT as i64;
-    let result = if let Some((resident, _)) = &joined {
-        let sql = format!("{ROOTS}\n{WHOLE_PACKS}").replace("{schema}", tx.schema);
+    let result = if let Some((resident, _, all_domains)) = &joined {
+        let tail = if *all_domains { WHOLE_PACKS_ALL } else { WHOLE_PACKS };
+        let sql = format!("{ROOTS}\n{tail}").replace("{schema}", tx.schema);
         tx.typed(
             &sql,
             &[&ids, &keys, resident, &budget],
@@ -244,7 +246,7 @@ pub(crate) fn locate_chains(
             list,
         ));
     }
-    if let Some((_, bodies)) = joined {
+    if let Some((_, bodies, _)) = joined {
         for (id, body) in physical {
             let (info, _) = packs.get(&id).ok_or(BackendError::Integrity)?;
             bodies.push(PersistedPack::authenticate(*info, body)?);

@@ -166,6 +166,20 @@ pub trait PackPersistence: Send + Sync {
         bodies.clear();
         self.locate_chains(roots, rows, chains)
     }
+    /// A chain locate for ordinary reads (#274 WS4B) that may also return
+    /// whole bounded metadata or payload packs (<= PACK_LIMIT), omitting
+    /// resident pack IDs. Default delegates to `locate_chains`.
+    fn locate_chains_with_all_packs(
+        &self,
+        roots: &[ObjectId],
+        _resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        bodies.clear();
+        self.locate_chains(roots, rows, chains)
+    }
     /// [`Self::locate_chains`] for a per-object demand (#818 H5): a located
     /// root whose pack row is gone goes to `unpacked` (that id's failure)
     /// instead of failing the call; every other row and chain is answered as
