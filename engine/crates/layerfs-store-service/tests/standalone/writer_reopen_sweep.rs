@@ -1,27 +1,40 @@
 //! Independent writer-reopen tests: a second fault during the reopen itself.
 //!
-//! Each step quarantines the Store service's writer with a mount whose
-//! reply is lost after its intent's `COMMIT` (an orphaned row the reopen
-//! must delete), while two Workspaces stay mounted (keys the reopen must
-//! take again). The next call, a Commit, reopens; one fault is injected at
-//! server message `N` of that call's whole flight (the new connection's
-//! startup, every settle step, then the Commit's own messages), for every
-//! `N` (each test covers one half of the flight, to stay inside the
-//! 2-minute ceiling on a loaded host). After every step, from an
-//! independent admin connection:
+//! Each step quarantines the Store service's writer with a Commit whose
+//! reply is lost after the server committed it (`lose_commit`, on a
+//! Workspace of its own): the Commit is retained, the writer records its
+//! connection's backend as lost, and the writer is quarantined. Since #866 a
+//! mount runs on the service's mount admission session, so a lost mount
+//! quarantines that session, not the writer: a mount's orphaned row is the
+//! admission session's to delete (`writer_reopen/orphan_release.rs`), while
+//! a lost Commit's leftovers stay the writer's (layerfs-project#281). Its
+//! reopen ends the lost backend before the new connection serves
+//! (`session/reopen.rs` step 1), and the Workspace's resolution decides the
+//! retained Commit without a resend. Three Workspaces stay mounted
+//! throughout (rows and keys no reopen may touch).
 //!
-//! * the call opened at most one connection, and reopened at most once;
-//! * both live mounts keep their rows, and `branch.remove` and compaction
-//!   from another session answer `MountsActive`;
-//! * at most one proxied backend holds session keys, and it holds all four
-//!   (Store, project and both Branches): never a partial set;
-//! * a Commit answered `Committed` is the head; a refused one moved
-//!   nothing; an unknown one resolves (without a resend) to installed once
-//!   or folded back, and its change lands exactly once.
+//! The next call, a Commit on another Workspace, reopens; one fault is
+//! injected at server message `N` of that call's whole flight (the new
+//! connection's startup, every settle step, then the Commit's own
+//! messages), for every `N` (each test covers one half of the flight, to
+//! stay inside the 2-minute ceiling on a loaded host). After every step,
+//! from an independent admin connection:
 //!
-//! At the end every orphaned row is gone, the chain holds exactly the
-//! Commits that were reported or resolved committed, the Store holds no
-//! other Commit row, and the tree holds every change.
+//! * the call opened at most two connections, and reopened at most twice;
+//! * every mount keeps its row, and `branch.remove` and compaction from
+//!   another session answer `MountsActive`;
+//! * at most one proxied backend holds session keys, and it holds all the
+//!   mounts' keys: never a partial set;
+//! * a Commit answered `Committed` is the head, and the lost Commit's
+//!   backend is gone; a refused one moved nothing; an unknown one resolves
+//!   (without a resend) to installed once or folded back, and its change
+//!   lands exactly once;
+//! * once the writer served again, the lost Commit's backend is gone, and
+//!   the lost Commit resolves committed: its Branch's head, exactly once.
+//!
+//! At the end the chains hold exactly the Commits that were reported or
+//! resolved committed, the Store holds no other Commit row, and the tree
+//! holds every change.
 #[path = "../support/verify/adversary.rs"]
 #[allow(dead_code)]
 mod adversary;
@@ -34,7 +47,7 @@ mod testerwr;
 
 use adversary::{assert_linear, commit, verdict, write, Node, Verdict};
 use fault_proxy::Fault;
-use layerfs_history::{CommitId, CommitOutcome};
+use layerfs_history::{BranchId, CommitId, CommitOutcome};
 use layerfs_store_service::store::BoundWorkspace;
 use testerwr::*;
 
@@ -57,30 +70,62 @@ fn settle(workspace: &BoundWorkspace, reported: &mut Vec<CommitId>, label: &str)
     }
 }
 
+/// The lost Commit's resolution: the server committed it, so it resolves
+/// committed, it is its Branch's head on top of `old`, and the Workspace's
+/// next Commit has nothing left to publish.
+fn resolve_lost(
+    rig: &Rig,
+    lost: &BoundWorkspace,
+    branch: BranchId,
+    old: CommitId,
+    label: &str,
+) -> CommitId {
+    let resolution = lost
+        .resolve_retained()
+        .unwrap_or_else(|unresolved| panic!("{label}: the lost Commit: {unresolved:?}"))
+        .expect("the lost Commit is retained");
+    let Some(CommitOutcome::Committed { record, .. }) = resolution.outcome else {
+        panic!("{label}: the lost Commit resolved {:?}", resolution.outcome);
+    };
+    let chain = rig.store.chain(branch);
+    assert_eq!(
+        (chain[0].id, chain[0].parent),
+        (record.id, Some(old)),
+        "{label}: the lost Commit is its Branch's head, once"
+    );
+    assert_eq!(
+        verdict(&commit(lost)),
+        Verdict::UpToDate,
+        "{label}: the lost change was published once"
+    );
+    record.id
+}
+
 fn sweep(tag: &str, fault: Fault, half: usize) {
     let Some(rig) = rig(tag) else {
         return;
     };
-    let twin = rig.store.fork("twin");
-    let (held_branch, commit_branch) = (rig.store.fork("held"), rig.store.fork("work"));
-    let k_mount = mount_flight(&rig, twin);
+    let held_branch = rig.store.fork("held");
+    let commit_branch = rig.store.fork("work");
+    let lost_branch = rig.store.fork("lost");
     let held = rig.service.bind(held_branch);
     let workspace = rig.service.bind(commit_branch);
+    let lost = rig.service.bind(lost_branch);
     write(&workspace, "/warm", b"warm\n");
     let mut reported: Vec<CommitId> = vec![committed(&workspace, "warm-up")];
-    let mut orphans = Vec::new();
+    write(&lost, "/warm", b"warm\n");
+    let mut lost_ids: Vec<CommitId> = vec![committed(&lost, "lost warm-up")];
+    // The admission session holds every mount's keys (Store, project and
+    // the three Branches).
+    let holders = key_holders(&rig);
+    assert_eq!(holders.len(), 1, "one key holder: {holders:?}");
+    let mount_keys = holders[0].1;
+    assert_eq!(mount_keys, 5, "the mounts' keys: {holders:?}");
 
     // Calibration: the same shape, unfaulted.
-    let orphan = rig.store.fork("o_cal");
-    orphans.push(orphan);
-    lose_mount(&rig, twin, orphan, k_mount);
-    assert_eq!(
-        rows(&rig.store, orphan),
-        (1, 0),
-        "the orphan's row committed"
-    );
+    let (old, _, backend) = lose_commit_backend(&rig, &lost, lost_branch, "/cal");
     write(&workspace, "/cal", b"cal\n");
-    let attempts = rig.gate.attempts();
+    let (reopened, attempts) = (reopens(&rig.service), rig.gate.attempts());
     rig.proxy.arm(None);
     let first = verdict(&commit(&workspace));
     let window = rig.proxy.disarm();
@@ -88,11 +133,18 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
         panic!("calibration: {first:?}");
     };
     reported.push(id);
-    assert_eq!(reopens(&rig.service), 1, "calibration reopened once");
+    assert_eq!(
+        reopens(&rig.service) - reopened,
+        1,
+        "calibration reopened once"
+    );
     assert_eq!(rig.gate.attempts() - attempts, 1, "one connection");
-    assert_eq!(rows(&rig.store, orphan), (0, 0), "the orphan's row is gone");
+    assert!(
+        !alive(&rig.store, backend),
+        "the lost Commit's backend {backend} outlived the reopen"
+    );
+    lost_ids.push(resolve_lost(&rig, &lost, lost_branch, old, "calibration"));
     let n = window.seen;
-    let kinds: Vec<char> = window.log.iter().map(|(_, kind)| *kind).collect();
     let flight: Vec<String> = (window.log.iter())
         .map(|(c, kind)| format!("{c}{kind}"))
         .collect();
@@ -107,9 +159,7 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
     };
     for step in steps.clone() {
         let label = format!("{tag} step {step}");
-        let orphan = rig.store.fork(&format!("o{step}"));
-        orphans.push(orphan);
-        lose_mount(&rig, twin, orphan, k_mount);
+        let (old, _, backend) = lose_commit_backend(&rig, &lost, lost_branch, &format!("/l{step}"));
         let head = rig.store.chain(commit_branch)[0].id;
         let (reopened, attempts) = (reopens(&rig.service), rig.gate.attempts());
         write(
@@ -135,6 +185,10 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
             Verdict::Committed(id) => {
                 assert!(reopened >= 1, "{label}: served only after a reopen");
                 assert_eq!((chain[0].id, chain[0].parent), (*id, Some(head)));
+                assert!(
+                    !alive(&rig.store, backend),
+                    "{label}: the lost Commit's backend {backend} outlived the reopen"
+                );
                 reported.push(*id);
                 "committed"
             }
@@ -157,18 +211,16 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
             .entry(format!("{state} @{}{}", fired.connection, fired.kind))
             .or_default() += 1;
         println!(
-            "TESTERWR_STEP {label} at {}{} attempts={attempts} reopened={reopened} orphan={:?}: {first:?}",
-            fired.connection,
-            fired.kind,
-            rows(&rig.store, orphan)
+            "TESTERWR_STEP {label} at {}{} attempts={attempts} reopened={reopened}: {first:?}",
+            fired.connection, fired.kind,
         );
         // Custody, from the admin side.
         assert_eq!(rows(&rig.store, held_branch), (1, 0), "{label}: held row");
         assert_eq!(rows(&rig.store, commit_branch), (1, 0), "{label}: work row");
-        assert!(rows(&rig.store, orphan).0 <= 1, "{label}: orphan");
+        assert_eq!(rows(&rig.store, lost_branch), (1, 0), "{label}: lost row");
         let holders = key_holders(&rig);
         assert!(
-            holders.is_empty() || (holders.len() == 1 && holders[0].1 == 4),
+            holders.is_empty() || (holders.len() == 1 && holders[0].1 == mount_keys),
             "{label}: key custody {holders:?}"
         );
         assert_eq!(
@@ -179,22 +231,18 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
         assert_eq!(compact(&rig.store), "MountsActive", "{label}: compaction");
         // Settle unarmed, so every step faults the same flight: resolve a
         // retained Commit (never resent), then one Commit carries whatever
-        // the faulted one did not land.
+        // the faulted one did not land. The writer has served again by
+        // then, so the lost Commit's backend is gone, and the lost Commit
+        // resolves.
         settle(&workspace, &mut reported, &label);
+        assert!(
+            !alive(&rig.store, backend),
+            "{label}: the lost Commit's backend {backend} outlived the writer's reopen"
+        );
+        lost_ids.push(resolve_lost(&rig, &lost, lost_branch, old, &label));
     }
     println!("TESTERWR_STATES {tag} N={n} {states:?}");
     assert_eq!(verdict(&commit(&workspace)), Verdict::UpToDate);
-    // Steps whose orphaned mount row outlived every later reopen.
-    let leftover: Vec<String> = (orphans.iter().enumerate())
-        .filter(|(_, orphan)| rows(&rig.store, **orphan) != (0, 0))
-        .map(|(n, _)| match n {
-            0 => "calibration".to_owned(),
-            n => {
-                let step = steps.start as usize + n - 1;
-                format!("{step} ({})", kinds[step])
-            }
-        })
-        .collect();
     let chain = rig.store.chain(commit_branch);
     assert_linear(&chain);
     let ids: std::collections::HashSet<CommitId> = chain.iter().map(|c| c.id).collect();
@@ -206,10 +254,17 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
         reported.len(),
         "the chain holds exactly the reported Commits (no double install)"
     );
-    let twin_chain = rig.store.chain(twin);
+    let lost_chain = rig.store.chain(lost_branch);
+    assert_linear(&lost_chain);
+    for id in &lost_ids {
+        assert!(
+            lost_chain.iter().any(|c| c.id == *id),
+            "resolved lost Commit {id} is not on its chain"
+        );
+    }
     assert_eq!(
         commit_rows(&rig.store) as usize,
-        chain.len() + twin_chain.len(),
+        chain.len() + lost_chain.len(),
         "no Commit row outside the chains"
     );
     let tree = rig.store.tree(commit_branch);
@@ -220,12 +275,9 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
             "change {step} landed"
         );
     }
-    assert!(
-        leftover.is_empty(),
-        "orphaned mount rows never deleted, by faulted step (message kind): {leftover:?}"
-    );
     rig.service.unmount(held);
     rig.service.unmount(workspace);
+    rig.service.unmount(lost);
     assert_eq!(key_holders(&rig), vec![], "no key left");
     assert_eq!(all_rows(&rig.store), 0, "no row left");
     assert_eq!(compact(&rig.store), "Ok", "compaction admitted at the end");

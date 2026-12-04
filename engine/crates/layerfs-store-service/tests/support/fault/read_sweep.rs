@@ -202,3 +202,75 @@ fn sweep_one(
         "no backend left in a transaction"
     );
 }
+
+/// layerfs-project#283: the reader's backend ends while it is idle, and its
+/// end (the server's `57P01` and the closed socket) reaches the client
+/// only after the next read was sent, as when a read follows its last
+/// reply closely. The read finds the connection alive, sends its statement
+/// to the ended backend and is refused; the same call then reads it again
+/// on a new connection and answers exactly.
+pub fn ended_while_idle(tag: &str) {
+    let Some(store) = TestStore::postgres(tag, SEED) else {
+        return;
+    };
+    store.fork(BRANCH);
+    let direct = store.open();
+    let expected = stat(&direct, ("branch", BRANCH)).expect("the direct answer");
+    direct.stop();
+    let (url, _) = store.postgres.clone().unwrap();
+    let (proxy, proxied) = FaultProxy::start(&url);
+    let service = Service::open(&store, store.selection_via(&proxied));
+    let read = |service: &Service| stat(service, ("branch", BRANCH));
+    proxy.arm(None);
+    assert_eq!(
+        read(&service).ok(),
+        Some(expected.clone()),
+        "the clean answer"
+    );
+    let window = proxy.disarm();
+    let readers: std::collections::BTreeSet<usize> = window
+        .log
+        .iter()
+        .map(|(connection, _)| *connection)
+        .collect();
+    assert_eq!(readers.len(), 1, "one reader answers the read: {readers:?}");
+    let reader = *readers.first().unwrap();
+    let pid = proxy.pids()[reader].expect("the reader's backend");
+    // The backend's end is held: its `57P01` is the window's first message.
+    proxy.arm(Some((0, Fault::Pause)));
+    let ended: bool = store
+        .admin()
+        .query_one("SELECT pg_terminate_backend($1, 10000)", &[&pid])
+        .unwrap()
+        .get(0);
+    assert!(ended, "the reader's backend {pid} ended");
+    assert!(
+        proxy.wait_fired(std::time::Duration::from_secs(10)),
+        "its end is held"
+    );
+    let answer = std::thread::scope(|scope| {
+        let reading = scope.spawn(|| read(&service));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !reading.is_finished(),
+            "the read was sent to the ended backend and waits for its answer"
+        );
+        proxy.release();
+        reading.join().unwrap()
+    });
+    let window = proxy.disarm();
+    let fired = window.fired.expect("held");
+    assert_eq!(fired.connection, reader, "the reader's end was held");
+    assert!(
+        fired.delivered.first().is_some_and(|kind| kind == "E57P01"),
+        "the read met the backend's end: {:?}",
+        fired.delivered
+    );
+    assert_eq!(
+        answer.as_ref().ok(),
+        Some(&expected),
+        "the same call reads again on a new connection: {}",
+        outcome(&answer)
+    );
+    service.stop();
+}

@@ -402,8 +402,15 @@ lane never reopens: its lane transaction relies on the closed connection.
 
 A reader holds no keys and writes nothing, so its reopen settles nothing
 beyond steps 1 and 2. Its store-service session no longer latches an
-uncertain read as a permanent failure (`StoreReader::reopening`): the read
-whose reply was lost fails, and the next read reopens.
+uncertain read as a permanent failure (`StoreReader::reopening`). A read
+refused with an unknown outcome on a connection this call did not open is
+read once more in the same call, on a new connection (`read_statement`,
+layerfs-project#283). Sending it again is safe: it is one read statement,
+nothing changed on the server, and the caller saw only the refusal. That
+reopen is the call's one; a second loss in the same call is refused
+`Unknown`, and the next read reopens. The case it covers is a backend ended
+while its reader was idle: the client may send the next statement before
+the backend's FATAL and close reach it, and that statement's reply is lost.
 
 Retained uncertain Commits are not resolved inside the reopen: the Store
 service keeps no Workspace registry, and an owner job run from inside the

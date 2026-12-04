@@ -60,10 +60,10 @@ fn a_drop_at_every_message_of_an_uncertain_commits_resolution() {
     assert_eq!(rig.store.chain(branch)[0].id, record.id);
     // The resolution's flight: the publication lane's pass on a connection
     // it opens, then the lookup on the service's control reader (opened at
-    // its first use). A fault on the control reader quarantines it for the
-    // service's life (readers never reopen; `testerwr_control_reader.rs`),
-    // so the sweep covers the flight up to the control reader's first
-    // message.
+    // its first use). A fault on the control reader is read again on a new
+    // connection in the same call (`control_reader.rs`, layerfs-project#283),
+    // which that test covers, so the sweep covers the flight up to the
+    // control reader's first message.
     let first = window.log[0].0;
     let lane_end = window
         .log
@@ -77,8 +77,9 @@ fn a_drop_at_every_message_of_an_uncertain_commits_resolution() {
     let mut lost_ids: Vec<CommitId> = vec![record.id];
     for step in 0..n {
         let label = format!("resolve step {step}");
-        // A fresh mount each step: a fault may have ended the Workspace's
-        // reader, which never reopens (a new mount gets a usable one).
+        // A fresh mount each step, so every step starts from a usable
+        // Workspace reader: a fault may have ended the last one's
+        // connection (it reopens at its next read).
         rig.service.unmount(workspace);
         workspace = rig.service.bind(branch);
         warm_up(&workspace, &format!("w{step}"));

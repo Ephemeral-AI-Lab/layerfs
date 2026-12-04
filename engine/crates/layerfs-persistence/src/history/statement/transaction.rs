@@ -51,7 +51,7 @@ impl HistoryProvider {
     /// where a body may fall back to several statements (`digests::roots`).
     pub(crate) fn read_statement<T>(
         &self,
-        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+        mut f: impl FnMut(&Transaction<'_>) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
         match &self.engine {
             Engine::Sqlite(session) => self
@@ -67,7 +67,7 @@ impl HistoryProvider {
     /// (`branch_snapshot`) stays on the writer.
     pub(crate) fn read_mount_statement<T>(
         &self,
-        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+        mut f: impl FnMut(&Transaction<'_>) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
         match &self.engine {
             Engine::Postgres(session) if session.writable => session

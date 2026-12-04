@@ -4,10 +4,11 @@
 //! * The server restarts (every backend of the service ends) after a
 //!   Commit's reply was lost: once the server is back, the Commit must
 //!   resolve, installed once.
-//! * The control reader loses one reply during a resolution's lookup:
-//!   readers never reopen (by design, unchanged by the reopen), so check
-//!   whether any later resolution, on this or another Workspace, can still
-//!   decide an uncertain Commit.
+//! * The control reader loses one reply during a resolution's lookup: the
+//!   lookup is one read statement, which a reader reads again on a new
+//!   connection in the same call (layerfs-project#283), so that resolution
+//!   decides the uncertain Commit at once, and another Workspace's
+//!   resolution still decides its own.
 //!
 //! PostgreSQL only. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::adversary;
@@ -121,20 +122,19 @@ fn a_control_reader_reply_lost_during_a_resolution() {
         fired.kind,
         first.as_ref().err()
     );
-    assert!(first.is_err(), "the lookup's reply was lost");
+    assert_ne!(
+        fired.connection, armed.log[0].0,
+        "the lookup's reply was lost, not the lane pass's"
+    );
     let chain = rig.store.chain(branch);
     assert_eq!(chain[0].parent, Some(old), "the server committed it");
-    let mut answers = Vec::new();
-    let mut decided = None;
-    for _ in 0..2 {
-        match workspace.resolve_retained() {
-            Ok(resolution) => {
-                decided = Some(resolution.expect("retained").outcome);
-                break;
-            }
-            Err(unresolved) => answers.push(format!("{unresolved:?}")),
-        }
-    }
+    // The control reader read the lookup again on a new connection, in the
+    // same resolution (#283).
+    let answers: Vec<String> = Vec::new();
+    let decided = match first {
+        Ok(resolution) => Some(resolution.expect("retained").outcome),
+        Err(unresolved) => panic!("the lookup was not read again: {unresolved:?}"),
+    };
     // Another Workspace of the same service, with its own lost Commit.
     let other_branch = rig.store.fork("other");
     let other = rig.service.bind(other_branch);

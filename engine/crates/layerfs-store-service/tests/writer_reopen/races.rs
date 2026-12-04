@@ -91,24 +91,17 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
         assert_eq!(holders[0].1, 4, "{label}: all four keys {holders:?}");
         holders[0].0
     };
+    // Ends this rig's backends only: the proxied ones and the key holder
+    // (a connection whose startup a `Pause` held is never parsed by the
+    // proxy). Every test's Store is a schema of the one test database, so
+    // ending every backend of the database ended the sessions of the tests
+    // running beside this one (layerfs-project#282).
     let kill_all = |label: &str| {
-        let _ = writer(label);
-        let pids: Vec<i32> = rig
-            .store
-            .admin()
-            .query(
-                concat!(
-                    "SELECT pid FROM pg_stat_activity ",
-                    "WHERE datname = current_database() ",
-                    "AND backend_type = 'client backend' ",
-                    "AND pid <> pg_backend_pid()",
-                ),
-                &[],
-            )
-            .unwrap()
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
+        let mut pids = live_proxied(&rig);
+        let holder = writer(label);
+        if !pids.contains(&holder) {
+            pids.push(holder);
+        }
         for pid in pids {
             let _ = rig
                 .store

@@ -426,6 +426,19 @@ pub fn lose_commit(
     branch: layerfs_history::BranchId,
     path: &str,
 ) -> (CommitId, u64) {
+    let (old, k, _) = lose_commit_backend(rig, workspace, branch, path);
+    (old, k)
+}
+
+/// [`lose_commit`], also answering the lost Commit's backend: the pid of
+/// the writer connection whose reply was dropped, which the writer's next
+/// reopen must end (`session/reopen.rs` step 1).
+pub fn lose_commit_backend(
+    rig: &Rig,
+    workspace: &BoundWorkspace,
+    branch: layerfs_history::BranchId,
+    path: &str,
+) -> (CommitId, u64, i32) {
     for attempt in 0..5 {
         // The flights of two more unarmed Commits of the same shape, on the
         // same connections: steady Commits alternate between two flights
@@ -461,7 +474,8 @@ pub fn lose_commit(
             window.log
         );
         assert!(workspace.has_retained());
-        return (old, k);
+        let backend = window.fired.and_then(|fired| fired.pid);
+        return (old, k, backend.expect("the lost Commit's backend"));
     }
     panic!("{path}: no Commit reply was lost");
 }

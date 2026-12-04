@@ -29,7 +29,9 @@ impl StoreReader {
         }
     }
     /// Says that this reader's session reopens after a lost reply (a
-    /// PostgreSQL reader): an uncertain read then fails only that read,
+    /// PostgreSQL reader): a read whose reply was lost on a connection this
+    /// call did not open is read again on a new one in the same call
+    /// (layerfs-project#283); one still uncertain fails only that read,
     /// and its session's next one runs on a new connection.
     pub fn reopening(mut self) -> Self {
         self.reopens = true;
