@@ -375,10 +375,7 @@ pub fn grep<'a>(
         ("skipped", SdkValue::Int(skipped)),
         ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
         ("nextPagePos", next),
-        (
-            "nextResume",
-            next_resume.unwrap_or(SdkValue::Null),
-        ),
+        ("nextResume", next_resume.unwrap_or(SdkValue::Null)),
     ]);
     answer(fields)
 }

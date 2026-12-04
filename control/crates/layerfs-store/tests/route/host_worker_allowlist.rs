@@ -131,6 +131,40 @@ fn read_arguments_are_bounded() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `file.glob` and `file.grep` pages after the first carry their keyset
+/// resume arguments (#1003); the host worker takes them, so later pages stay
+/// on the warm worker instead of opening the Store in the CLI.
+#[test]
+fn glob_and_grep_resume_arguments_are_accepted() {
+    let home = home("resume");
+    let refused =
+        |method: &str, fields: SdkValue| read_code(&home, method, "app", fields) == "InvalidInput";
+    let main = || SdkValue::text("main");
+    let glob = |after: SdkValue| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("**/*")),
+            ("afterPath", after),
+        ])
+    };
+    assert!(!refused("file.glob", glob(SdkValue::text("/d000/f001.py"))));
+    assert!(refused("file.glob", glob(SdkValue::Int(1))));
+
+    let grep = |skip: i64| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("needle")),
+            ("afterPath", SdkValue::text("/d000/f001.py")),
+            ("afterRoot", SdkValue::text("/")),
+            ("afterSkip", SdkValue::Int(skip)),
+            ("afterSkipped", SdkValue::Int(0)),
+        ])
+    };
+    assert!(!refused("file.grep", grep(3)));
+    assert!(refused("file.grep", grep(-1)));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 fn write_request(method: &str, fields: SdkValue, postgresql: bool) -> SdkValue {
     let mut request = vec![
         ("method", SdkValue::text(method)),

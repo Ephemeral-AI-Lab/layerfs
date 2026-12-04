@@ -787,7 +787,6 @@ fn at_names_a_commit_never_a_branch() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-
 /// Keyset cursor resume for `file.glob` and `file.grep` produces the exact
 /// same items and `skipped_binary` count as a single unpaged scan across
 /// directory boundaries, mid-file splits, context lines, and binary files.
@@ -796,32 +795,37 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
     let (home, folder) = project();
     write(&home, "/a/1.txt", t("intro\nhit a1\nmid\nhit a2\nhit a3\n"));
     write(&home, "/a/2.txt", t("hit a4\n"));
-    write(&home, "/b/bin.dat", SdkValue::Bytes(vec![0, 1, 2, b'h', b'i', b't', 0]));
+    write(
+        &home,
+        "/b/bin.dat",
+        SdkValue::Bytes(vec![0, 1, 2, b'h', b'i', b't', 0]),
+    );
     write(&home, "/b/3.txt", t("before\nhit b1\nafter\nhit b2\n"));
     write(&home, "/c/4.txt", t("hit c1\n"));
 
-    let collect = |method: &str, base: &[(&str, SdkValue)], limit: i64| -> (Vec<SdkValue>, Option<i64>) {
-        let mut all = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut last_skipped = None;
-        for _ in 0..64 {
-            let mut args = base.to_vec();
-            args.push(("limit", SdkValue::Int(limit)));
-            if let Some(c) = &cursor {
-                args.push(("cursor", t(c)));
+    let collect =
+        |method: &str, base: &[(&str, SdkValue)], limit: i64| -> (Vec<SdkValue>, Option<i64>) {
+            let mut all = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut last_skipped = None;
+            for _ in 0..64 {
+                let mut args = base.to_vec();
+                args.push(("limit", SdkValue::Int(limit)));
+                if let Some(c) = &cursor {
+                    args.push(("cursor", t(c)));
+                }
+                let page = ok(&home, method, &args);
+                last_skipped = page.get_int("skipped_binary");
+                if let Some(SdkValue::List(items)) = page.get("items") {
+                    all.extend(items.iter().cloned());
+                }
+                match page.get_text("next_cursor") {
+                    Some(next) => cursor = Some(next.to_owned()),
+                    None => break,
+                }
             }
-            let page = ok(&home, method, &args);
-            last_skipped = page.get_int("skipped_binary");
-            if let Some(SdkValue::List(items)) = page.get("items") {
-                all.extend(items.iter().cloned());
-            }
-            match page.get_text("next_cursor") {
-                Some(next) => cursor = Some(next.to_owned()),
-                None => break,
-            }
-        }
-        (all, last_skipped)
-    };
+            (all, last_skipped)
+        };
 
     // 1. file.glob across directory and file boundaries
     let glob_base = [p(), dev(), ("pattern", t("**/*"))];
@@ -840,7 +844,10 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
     for limit in [1, 2, 3] {
         let (paged, skipped) = collect("file.grep", &grep_base, limit);
         assert_eq!(paged, grep_full, "file.grep limit={limit}");
-        assert_eq!(skipped, skipped_full, "file.grep skipped_binary limit={limit}");
+        assert_eq!(
+            skipped, skipped_full,
+            "file.grep skipped_binary limit={limit}"
+        );
     }
 
     // 3. file.grep with context lines and summary mode

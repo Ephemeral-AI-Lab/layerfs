@@ -203,6 +203,7 @@ impl ReadMethod {
                     }
                     "ignoreCase" => matches!(value, SdkValue::Bool(_)),
                     "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
+                    "afterPath" => matches!(value, SdkValue::Text(_)),
                     _ => false,
                 }) && args.get_text("branch").is_some()
                     && args.get_text("pattern").is_some()
@@ -220,6 +221,8 @@ impl ReadMethod {
                     "pageSize" | "pagePos" | "page" | "before" | "after" => {
                         matches!(value, SdkValue::Int(_))
                     }
+                    "afterPath" | "afterRoot" => matches!(value, SdkValue::Text(_)),
+                    "afterSkip" | "afterSkipped" => matches!(value, SdkValue::Int(n) if *n >= 0),
                     "paths" => matches!(
                         value,
                         SdkValue::List(items) if items.len() <= 256

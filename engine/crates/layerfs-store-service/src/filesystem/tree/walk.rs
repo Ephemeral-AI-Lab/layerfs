@@ -250,11 +250,7 @@ impl<'a> Walker<'a> {
                 if let Some(entry) = found {
                     if entry.value.kind != InodeKind::Directory {
                         walker.top = Some((current, entry));
-                    } else if walker
-                        .within
-                        .as_deref()
-                        .is_none_or(|w| agrees(w, &current))
-                    {
+                    } else if walker.within.as_deref().is_none_or(|w| agrees(w, &current)) {
                         walker.stack.push(Frame::new(current, entry));
                     }
                 }
@@ -263,10 +259,7 @@ impl<'a> Walker<'a> {
             match found {
                 Some(entry)
                     if entry.value.kind == InodeKind::Directory
-                        && walker
-                            .within
-                            .as_deref()
-                            .is_none_or(|w| agrees(w, &current)) =>
+                        && walker.within.as_deref().is_none_or(|w| agrees(w, &current)) =>
                 {
                     walker.stack.push(Frame::new(current.clone(), entry));
                 }
@@ -362,7 +355,9 @@ pub fn walk_excluding<'a>(
     excluded: impl Fn(&str) -> bool,
     visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
-    walk_excluding_after(memo, snap, path, entry, within, wide, None, false, excluded, visit)
+    walk_excluding_after(
+        memo, snap, path, entry, within, wide, None, false, excluded, visit,
+    )
 }
 
 /// [`walk_excluding`] resumed from `after` in component order (see
@@ -380,12 +375,15 @@ pub fn walk_excluding_after<'a>(
     excluded: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
-    let mut walker =
-        Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
+    let mut walker = Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
     if wide {
         walker.window = WIDE_DIRECTORY_WINDOW;
     }
-    if walker.stack.last().is_some_and(|frame| excluded(&frame.path)) {
+    if walker
+        .stack
+        .last()
+        .is_some_and(|frame| excluded(&frame.path))
+    {
         walker.stack.pop();
     }
     while let Some((path, entry)) = walker.next()? {
