@@ -52,6 +52,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
         );
     }
     let (limit, pos) = paging(args)?;
+    let after_path = args.get_text("afterPath");
     results::pin(
         &service.store,
         &snap,
@@ -67,6 +68,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             &filters,
             limit,
             pos,
+            after_path,
             // Wide windows where a demand costs a round trip (#818 R6).
             cached.wide(),
         )
