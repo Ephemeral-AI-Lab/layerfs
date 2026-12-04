@@ -184,7 +184,10 @@ impl Decider<'_> {
                 other?;
             }
         }
-        Ok(as_text(&bytes).map(str::to_owned))
+        // The bytes become the text without a copy (#273): `as_text` checked
+        // them whole.
+        let text = as_text(&bytes).is_some();
+        Ok(text.then(|| String::from_utf8(bytes).ok()).flatten())
     }
 
     /// Modification time of the path's entry on one side; a deletion takes
