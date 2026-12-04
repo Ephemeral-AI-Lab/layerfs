@@ -135,6 +135,21 @@ it.
     ([workflow.md](references/postgresql/workflow.md#when-a-sandbox-is-lost)).
     Restart or resize a VM only at a quiet point, with every Workspace on it
     committed or discarded, and recreate its Sandboxes as part of that step.
+15. **Test what you change; compare with main's own results.** A task runs
+    the test targets its change touches and any its issue names, not whole
+    crates or the workspace. The whole suite runs once per `main` Commit, in
+    the same Sandbox, and its results are kept, so a failing test is first
+    looked up there: one that fails on `main` too is not the task's to
+    explain, and nobody builds `main` again to find out. Split those results
+    into failures of `main` and failures of the place (a tmpfs `/tmp`, a FUSE
+    scratch folder, no daemon bundle) so neither is investigated twice.
+    Start the test PostgreSQL the way CI does (`postgres:17`, trust auth,
+    `max_connections=400`, amcheck and pgstattuple, the keyword form
+    `host=… port=5432 user=postgres dbname=postgres sslmode=disable`): other
+    setups fail fixtures that `main` passes. Run long fault sweeps only when
+    the change touches what they sweep; they flake beside other builds.
+    After delivery's merge onto `main`, retest only when `main` brought in
+    changes to the task's crates or to `Cargo.toml`/`Cargo.lock`.
 
 ## File calls
 
