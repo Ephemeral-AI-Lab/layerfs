@@ -32,8 +32,26 @@ host's loopback).
 - GitHub following `main`: a pull request for review, then a fast-forward
   push of the same commit.
 
-A Docker bind of a host mount keeps it busy after the container exits;
-never bind one into `docker run -v`.
+## Keep host mounts unmountable
+
+`workspace unmount` of a host mount is refused `Busy` (phase
+`unmount:kernel`) while any process holds the mount: a shell or helper whose
+working directory is inside it, an open file, or a Docker bind. A wave 2
+delivery hit this when a helper kept its working directory in the mount
+(#887, 2026-12-03).
+
+- Run commands against the mount from outside it: `git -C <folder> …`,
+  `cargo --manifest-path <folder>/Cargo.toml …`, or a subshell
+  `(cd <folder> && …)` that ends before the unmount. Never leave a helper's
+  or terminal's working directory in the mount.
+- Never bind a host mount into `docker run -v`: the bind keeps it busy after
+  the container exits.
+- On `Busy`, follow the refusal's `fix`. It commits first when the call did
+  not discard, so nothing is lost. On macOS NFS the fix ends with
+  `--discard --force`, which ends the Workspace but leaves the holding
+  process running. Before forcing, find the holder (`lsof +D <folder>`) and
+  stop it, or move its working directory out, then unmount again. Never
+  `--force` a mount another agent may still be using.
 
 ## Test what a Sandbox cannot
 
