@@ -13,6 +13,10 @@ pub enum KernelReadOperation {
         parent: u64,
         name: PathName,
     },
+    /// A mount-validated serial whose lookup reference was collected.
+    ReacquireLeaf {
+        serial: u64,
+    },
     /// Attributes only: no independent read is retained.
     Getattr {
         serial: u64,
@@ -33,6 +37,8 @@ pub enum KernelReadOperation {
 pub enum KernelReadDecision {
     Needs(Vec<Need>),
     Value(Decided),
+    /// The engine lookup owner ID from a finished leaf reacquisition.
+    Reacquired(u64),
     /// A refusal and, when the refusing job read it, the directory that job
     /// read: a LOOKUP that binds no name still read its parent's row, so the
     /// failure's directory attributes are those fresh facts and cost no
@@ -93,7 +99,8 @@ pub(crate) fn decide_read(
 ) -> OverlayResult<KernelDecision<KernelReadDecision>> {
     let wanted = match *operation {
         KernelReadOperation::Lookup { parent, .. } => parent,
-        KernelReadOperation::Getattr { serial }
+        KernelReadOperation::ReacquireLeaf { serial }
+        | KernelReadOperation::Getattr { serial }
         | KernelReadOperation::Data { serial }
         | KernelReadOperation::Open { serial, .. }
         | KernelReadOperation::Opendir { serial } => serial,
@@ -144,6 +151,9 @@ fn decide(
     refused: &mut Option<Inode>,
 ) -> WorkspaceResult<Option<Decided>> {
     match operation {
+        KernelReadOperation::ReacquireLeaf { .. } => {
+            Err(ContentError::InvalidRecord("leaf lookup in ordinary read decision").into())
+        }
         // The source's independent read reference permits removed metadata.
         // A serial no row or base inode has any more is stale (`held`).
         KernelReadOperation::Getattr { serial } | KernelReadOperation::Data { serial } => {

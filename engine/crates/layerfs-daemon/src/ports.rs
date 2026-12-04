@@ -1,6 +1,9 @@
 //! Async Fuse ports over typed Workspace calls and direct Store readers.
 use layerfs_history::HistoryError;
-use layerfs_overlay::{KernelCookieOffer, KernelMount, Publication};
+use layerfs_overlay::{
+    KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
+    KernelDirectoryAttributeScope, KernelMount, Publication,
+};
 use layerfs_store_service::{
     store::{BoundWorkspace, PortError, ReadAdmissionError, StoreOperation},
     OwnerError,
@@ -132,6 +135,18 @@ impl RequestServices for FilesystemPort {
             ),
             Err(error) => Box::pin(async move { Err(Box::new(error) as ServiceError) }),
         }
+    }
+    fn directory_attributes(
+        &self,
+        scope: KernelDirectoryAttributeScope,
+        candidates: Vec<KernelDirectoryAttributeCandidate>,
+    ) -> ServiceFuture<'_, ServiceReply<Vec<KernelDirectoryAttribute>>> {
+        self.call(
+            move |job_client: &crate::OwnerClient, route| {
+                job_client.kernel_directory_attributes(route, scope, candidates)
+            },
+            true,
+        )
     }
     fn publish_cookies(
         &self,
@@ -352,10 +367,11 @@ impl RequestServices for FilesystemPort {
         mount: KernelMount,
         serial: u64,
         count: u64,
+        lookup_owner: Option<u64>,
     ) -> ServiceFuture<'_, ServiceReply<()>> {
         self.call(
             move |job_client: &crate::OwnerClient, route| {
-                job_client.kernel_forget(route, mount, serial, count)
+                job_client.kernel_forget_owner(route, mount, serial, count, lookup_owner)
             },
             false,
         )

@@ -15,6 +15,65 @@ const BOUND: usize = 64;
 const DIRECTORIES: usize = 8;
 const FILES: usize = 120;
 
+#[test]
+fn collected_leaf_handles_keep_unobserved_hard_links() {
+    let source = temp("hard-links-src");
+    let work = temp("hard-links-work");
+    drop(fs::remove_dir_all(&source));
+    drop(fs::remove_dir_all(&work));
+    fs::create_dir_all(source.join("other")).unwrap();
+    fs::write(source.join("original"), b"surviving hard link").unwrap();
+    fs::hard_link(source.join("original"), source.join("other/survivor")).unwrap();
+    std::os::unix::fs::symlink("target", source.join("old-symlink")).unwrap();
+    for index in 0..(3 * BOUND) {
+        fs::write(source.join(format!("f{index}")), []).unwrap();
+    }
+
+    let mut rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    rig.lookups_held = BOUND;
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    let (handle, attr) = client.lookup(&root, b"original").unwrap();
+    let (symlink, symlink_attr) = client.lookup(&root, b"old-symlink").unwrap();
+    let (other, _) = client.lookup(&root, b"other").unwrap();
+    client.link(&symlink, &other, b"symlink").unwrap();
+    client.remove(&other, b"symlink").unwrap();
+    client.remove(&root, b"original").unwrap();
+    let replacement = client.touch(&root, b"original", 0o644).unwrap();
+
+    // The surviving regular-file name was never observed. The symlink's
+    // newest remembered name was removed. Present both original handles
+    // after their lookup references have been collected.
+    for index in 0..(3 * BOUND) {
+        client
+            .lookup(&root, format!("f{index}").as_bytes())
+            .unwrap();
+    }
+    let before = server.held();
+    assert!(before.collected > 0);
+    assert_eq!(client.getattr(&handle).unwrap().fileid, attr.fileid);
+    assert_eq!(client.read_all(&handle, 128), b"surviving hard link");
+    assert_eq!(
+        client.getattr(&symlink).unwrap().fileid,
+        symlink_attr.fileid
+    );
+    assert_eq!(client.readlink(&symlink).unwrap(), b"target");
+    assert_eq!(server.held().resolved, before.resolved + 2);
+    assert_ne!(handle, replacement.handle);
+
+    client.remove(&other, b"survivor").unwrap();
+    client.remove(&root, b"old-symlink").unwrap();
+    assert_eq!(client.getattr(&handle).map(|_| OK), Err(STALE));
+    assert_eq!(client.getattr(&symlink).map(|_| OK), Err(STALE));
+    assert_eq!(client.getattr(&replacement.handle).map(|_| OK), Ok(OK));
+
+    drop(client);
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(&source).unwrap();
+}
+
 fn temp(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("layerfs-nfs-c{}-{label}", std::process::id()))
 }
@@ -135,7 +194,7 @@ fn references_stay_bounded_and_collected_handles_resolve() {
     assert_eq!(up_attr.fileid, client.getattr(&d3).unwrap().fileid);
     assert_eq!(client.getattr(&up).map(|_| OK), Ok(OK));
     // The Commit holds what the client made.
-    let closed = server.close_files();
+    let closed = server.close_files().unwrap();
     let done = rig.commit();
     assert!(done.history.is_some());
     println!("COMMITTED closed={closed} held={:?}", server.held());

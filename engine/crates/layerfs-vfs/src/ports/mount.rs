@@ -3,7 +3,10 @@ use crate::{
     BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure, KernelReadOperation,
     KernelReadOutcome, KernelVisitRequest, KernelWindow, VisitFacts, WorkspaceError, WriteData,
 };
-use layerfs_overlay::{KernelCookieOffer, KernelMount, OverlayError, Publication};
+use layerfs_overlay::{
+    KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
+    KernelDirectoryAttributeScope, KernelMount, OverlayError, Publication,
+};
 use std::{
     error::Error,
     fmt,
@@ -175,7 +178,8 @@ pub trait MountServices: Send + Sync {
 /// Once the fence is stopped, every acquiring call returns [`Fenced`] before
 /// its attempt, also from a wait it was already in: `observe_visit`,
 /// `read_visit`, `mutate_visit`, `base`, `recognize`, `reserve_serial`,
-/// `directory_visit` and `publish_cookies`. A job already submitted is awaited to its original
+/// `directory_visit`, `directory_attributes` and `publish_cookies`. A job
+/// already submitted is awaited to its original
 /// result. The disposal calls are never refused by the fence:
 /// `reply_attempted`, `close_file`, `close_directory` and `forget`.
 pub trait RequestServices: Send + Sync {
@@ -195,6 +199,13 @@ pub trait RequestServices: Send + Sync {
         after: Option<Vec<u8>>,
         attributes: bool,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>>;
+    /// The accepted cold READDIRPLUS prefix's current inode overrides, read
+    /// in one owner visit after releasing its Store reader.
+    fn directory_attributes(
+        &self,
+        scope: KernelDirectoryAttributeScope,
+        candidates: Vec<KernelDirectoryAttributeCandidate>,
+    ) -> ServiceFuture<'_, ServiceReply<Vec<KernelDirectoryAttribute>>>;
     /// READDIR's publishing visit, before the reply is sent: exactly the
     /// names the reply buffer accepted become valid offsets, in one
     /// transaction behind the fence on the still open descriptor.
@@ -269,6 +280,7 @@ pub trait RequestServices: Send + Sync {
         mount: KernelMount,
         serial: u64,
         count: u64,
+        lookup_owner: Option<u64>,
     ) -> ServiceFuture<'_, ServiceReply<()>>;
     /// One unused inode serial for a creating mutation. Local while the bound
     /// Workspace's reserved range lasts; a refill is one bounded allocator

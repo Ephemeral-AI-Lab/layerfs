@@ -118,46 +118,27 @@ pub fn declined(reason: Declined) -> Status {
     }
 }
 
-/// The descriptor the export holds on `serial`: its implicit file
-/// descriptor, or an enumeration of the directory.
-fn custody(table: &Table, serial: u64) -> Option<u64> {
-    table
-        .files
-        .get(&serial)
-        .map(|held| held.handle)
-        .or_else(|| {
-            table
-                .directories
-                .iter()
-                .find(|(_, (held, _))| *held == serial)
-                .map(|(handle, _)| *handle)
-        })
-}
-
-/// What an unlinking or replacing mutation may retire in its own publishing
-/// job: the descriptor the export's custody of the target lives in, and
-/// whether that custody is held at all. Absent or not held: the export gives
-/// it back after the reply.
-#[derive(Clone, Copy, Default)]
-struct Retire {
-    handle: Option<u64>,
-    /// The publishing job retires this inode's engine custody itself.
+/// Custody that a last-link mutation may retire in its publishing job. A
+/// file claim prevents a concurrent cache retire from closing the proposed
+/// descriptor before the publication decides whether it closed it itself.
+#[derive(Default)]
+struct Retire<'a> {
+    file: Option<super::file_claim::FileClaim<'a>>,
+    directory: Option<u64>,
     in_job: bool,
 }
-impl Retire {
-    /// The request selects a publishing job that retires the target.
-    fn open(self) -> Option<bool> {
-        self.in_job.then_some(false)
+
+impl Retire<'_> {
+    fn handle(&self) -> Option<u64> {
+        self.file
+            .as_ref()
+            .map(|file| file.handle)
+            .or(self.directory)
     }
-    /// A retire selected from the export's own name index, claimed in the job
-    /// only when the export holds custody for that serial: a descriptor, or
-    /// the lookup reference the job would give back. A name it merely
-    /// remembers from before its reference was collected has nothing to retire
-    /// there, and the engine's own detached inode answers the reply either way.
-    fn held(serial: Option<u64>, handle: Option<u64>, table: &Table) -> Self {
-        let in_job =
-            serial.is_some_and(|serial| handle.is_some() || table.lookups.contains(&serial));
-        Self { handle, in_job }
+
+    /// The request selects a publishing job that retires the target.
+    fn open(&self) -> Option<bool> {
+        self.in_job.then_some(false)
     }
 }
 
@@ -457,7 +438,7 @@ impl Kernel {
     /// Selects whether an unlinking mutation can retire synthetic kernel
     /// custody on a detached (`nlink == 0`) target in the publishing job.
     /// A name that a silly name may keep alive is retired afterwards instead.
-    fn prepare_unlink(&self, parent: u64, name: &[u8], rmdir: bool) -> Retire {
+    fn prepare_unlink(&self, parent: u64, name: &[u8], rmdir: bool) -> Retire<'_> {
         let table = self.table();
         let known = table.by_name.get(&(parent, name.to_vec())).copied();
         if !rmdir
@@ -466,27 +447,55 @@ impl Kernel {
         {
             return Retire::default();
         }
-        let handle = known.and_then(|serial| custody(&table, serial));
-        Retire::held(known, handle, &table)
+        self.claim_retirement(&table, known)
     }
     /// A replacing RENAME detaches its destination when that was its last
     /// name, and retires the export's custody of it in the publishing job as
     /// an unlink does. The destination's kind is not known here, so the
     /// descriptor is whichever one the export holds; a name the export never
     /// bound holds no reference of ours to give back.
-    fn prepare_replace(&self, parent: u64, name: &[u8]) -> Retire {
+    fn prepare_replace(&self, parent: u64, name: &[u8]) -> Retire<'_> {
         let table = self.table();
         let serial = table.by_name.get(&(parent, name.to_vec())).copied();
         if serial.is_some_and(|serial| table.pinned(serial)) {
             return Retire::default();
         }
-        let handle = serial.and_then(|serial| custody(&table, serial));
-        Retire::held(serial, handle, &table)
+        self.claim_retirement(&table, serial)
+    }
+
+    fn claim_retirement(&self, table: &Table, serial: Option<u64>) -> Retire<'_> {
+        let Some(serial) = serial else {
+            return Retire::default();
+        };
+        let file = table
+            .files
+            .get(&serial)
+            .map(|held| super::file_claim::FileClaim::acquire(self, serial, held));
+        let directory = if file.is_none() {
+            table
+                .directories
+                .iter()
+                .find(|(_, (held, _))| *held == serial)
+                .map(|(handle, _)| *handle)
+        } else {
+            None
+        };
+        Retire {
+            in_job: file.is_some() || directory.is_some() || table.lookups.contains(&serial),
+            file,
+            directory,
+        }
     }
     /// Drops the name an unlinking mutation removed, and gives back what the
     /// export held for the inode it detached. Only the inode the publishing
     /// job itself retired skips the release jobs.
-    fn finish_unlink(&self, parent: u64, name: &[u8], retire: Retire, detached: Option<ViewStat>) {
+    fn finish_unlink(
+        &self,
+        parent: u64,
+        name: &[u8],
+        retire: Retire<'_>,
+        detached: Option<ViewStat>,
+    ) {
         self.companion_drop_for(parent, name);
         self.table().unbind_any(&(parent, name.to_vec()));
         let Some(target) = detached else {
@@ -500,7 +509,7 @@ impl Kernel {
             // The job retires whatever inode it detached, which is this one:
             // its engine reference is already given back, and only a
             // descriptor the job did not pair is closed here.
-            self.unlinked_retired(target.serial, retire.handle);
+            self.unlinked_retired(target.serial, retire.handle());
         } else {
             self.unlinked(target.serial);
         }
@@ -520,7 +529,7 @@ impl Kernel {
         let retire = self.prepare_unlink(parent, name, false);
         let published = self.mutate(
             parent,
-            retire.handle,
+            retire.handle(),
             retire.open(),
             Expect::Nothing,
             tickets,
@@ -538,7 +547,7 @@ impl Kernel {
         let retire = self.prepare_unlink(parent, name, true);
         let published = self.mutate(
             parent,
-            retire.handle,
+            retire.handle(),
             retire.open(),
             Expect::Nothing,
             tickets,
@@ -604,8 +613,11 @@ impl Kernel {
             // file keeps such a name, so this case reads the entry once.
             let source = self.existing(from, name)?.ok_or(Status::NoEnt)?;
             if source.kind == InodeKind::RegularFile {
-                // Keep a writable descriptor before the last name may go.
-                self.open_file(source.serial, true)?;
+                // Reserve the file before acquiring its writable descriptor.
+                // Cache eviction and drains must skip it until the silly name
+                // is published, including while the unlink reaches the owner.
+                let _pin = self.reserve_silly(source.serial);
+                let _open = self.open_file(source.serial, true)?;
                 let unpublished =
                     self.mutate(from, None, None, Expect::Nothing, tickets, |_| {
                         Ok(MutationInput::Named(remove::unlink(from, source_name)))
@@ -633,7 +645,7 @@ impl Kernel {
         let retire = self.prepare_replace(to, new_name);
         let published = self.mutate(
             from,
-            retire.handle,
+            retire.handle(),
             retire.open(),
             Expect::Nothing,
             tickets,
@@ -728,11 +740,12 @@ impl Kernel {
         // A silly-named inode has no name left: a size change goes through
         // its descriptor, as an ftruncate would.
         let pinned = self.table().pinned(serial);
-        let handle = if pinned && change.size.is_some() {
-            Some(self.open_file(serial, true)?.handle)
+        let open = if pinned && change.size.is_some() {
+            Some(self.open_file(serial, true)?)
         } else {
             None
         };
+        let handle = open.as_ref().map(|claim| claim.handle);
         let published = self.mutate(
             serial,
             handle,
@@ -788,6 +801,7 @@ impl Kernel {
                 Err(_) => break,
             }
         }
+        drop(open);
         let stat = last.ok_or(Status::ServerFault)?;
         self.observed(&stat);
         Ok((

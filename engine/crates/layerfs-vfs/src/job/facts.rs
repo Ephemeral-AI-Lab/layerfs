@@ -13,6 +13,7 @@ const FACT_WINDOW: usize = 768;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Need {
     Inode(u64),
+    LiveLeaf(u64),
     Name(u64, PathName),
 }
 /// Answers about the source's immutable base root. They stay true for as long
@@ -20,6 +21,7 @@ pub enum Need {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BaseFacts {
     inodes: Vec<(u64, Option<Inode>)>,
+    live_leaf: Option<(u64, bool)>,
     directory_entries: Vec<(u64, PathName, Option<u64>)>,
 }
 impl BaseFacts {
@@ -28,6 +30,11 @@ impl BaseFacts {
             .iter()
             .find(|(key, _)| *key == serial)
             .map(|(_, value)| value)
+    }
+    pub(crate) fn live_leaf(&self, serial: u64) -> Option<bool> {
+        self.live_leaf
+            .filter(|(known, _)| *known == serial)
+            .map(|(_, live)| live)
     }
     pub(crate) fn name(&self, parent: u64, name: &PathName) -> Option<Option<u64>> {
         self.directory_entries
@@ -39,6 +46,7 @@ impl BaseFacts {
     fn has(&self, need: &Need) -> bool {
         match need {
             Need::Inode(serial) => self.inode(*serial).is_some(),
+            Need::LiveLeaf(serial) => self.live_leaf(*serial).is_some(),
             Need::Name(parent, name) => self.name(*parent, name).is_some(),
         }
     }
@@ -100,6 +108,17 @@ impl VisitFacts {
     }
 }
 impl BaseView {
+    /// A leaf's identity and namespace count are in the inode tree.
+    pub(crate) fn live_leaf(&self, serial: u64) -> WorkspaceResult<bool> {
+        match self.inode(serial) {
+            Ok(found) => {
+                Ok(found.value.kind != BaseKind::Directory && found.value.namespace_ref_count != 0)
+            }
+            Err(ContentError::PathNotFound) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The base inode as a complete local value, or None when the base has no
     /// such serial. Directory entry counts come from the directory root page;
     /// child-directory counts are derived, or remembered, per content root.
@@ -163,6 +182,9 @@ impl BaseView {
                     if facts.inode(serial).is_none() {
                         facts.inodes.push((serial, self.base_inode(serial)?));
                     }
+                }
+                Need::LiveLeaf(serial) => {
+                    facts.live_leaf = Some((serial, self.live_leaf(serial)?));
                 }
                 Need::Name(parent, name) => {
                     if facts.name(parent, &name).is_some() {

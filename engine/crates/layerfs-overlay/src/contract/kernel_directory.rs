@@ -60,6 +60,7 @@ pub struct KernelDirectoryPage {
     /// ascending by serial: the listing reads an entry's kind and attributes
     /// from here, with no further SQL.
     pub local_inodes: Vec<(u64, Inode)>,
+    pub(crate) attributes: Option<KernelDirectoryAttributeScope>,
 }
 impl KernelDirectoryPage {
     pub const fn directory(&self) -> KernelDirectory {
@@ -75,6 +76,43 @@ impl KernelDirectoryPage {
     pub const fn source(&self) -> BaseSource {
         self.local.source
     }
+    /// The page can intersect live overlay inode overrides.
+    pub const fn attribute_scope(&self) -> Option<KernelDirectoryAttributeScope> {
+        self.attributes
+    }
+
+    /// Whether this candidate's binding came straight from the immutable root.
+    pub fn inherited_binding(&self, name: &[u8]) -> bool {
+        [&self.local.active, &self.local.captured]
+            .into_iter()
+            .all(|rows| {
+                rows.binary_search_by(|row| row.name.as_slice().cmp(name))
+                    .is_err()
+            })
+    }
+}
+/// The exact directory, source and local revision of one listing window.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelDirectoryAttributeScope {
+    pub(crate) directory: KernelDirectory,
+    pub(crate) floor: u64,
+    pub(crate) root: [u8; 32],
+    pub(crate) installed: i64,
+    pub(crate) revision: i64,
+}
+/// One listed serial whose immutable attributes might have a local override.
+#[derive(Clone, Debug)]
+pub struct KernelDirectoryAttributeCandidate {
+    pub name: Vec<u8>,
+    pub serial: u64,
+    pub inherited_binding: bool,
+}
+/// Current knowledge about an offered entry after a cold provider read.
+#[derive(Debug)]
+pub enum KernelDirectoryAttribute {
+    Local(Inode),
+    Inherited,
+    Unverified,
 }
 /// The offsets one reply may hand out: the latest published reply of this
 /// open directory that was listed after the same name, and a fresh range of

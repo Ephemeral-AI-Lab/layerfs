@@ -236,11 +236,25 @@ impl Overlay {
     /// Exact no-reply kernel decrement. Failure retains the original caller's
     /// record; it never compensates an unavailable send/delivery outcome.
     pub fn kernel_forget(&self, mount: KernelMount, serial: u64, count: u64) -> OverlayResult<()> {
+        self.kernel_forget_owner(mount, serial, count, None)
+    }
+    /// An abandoned recovered reference may release only the lookup owner
+    /// that supplied it. A last unlink can already have retired that owner.
+    pub fn kernel_forget_owner(
+        &self,
+        mount: KernelMount,
+        serial: u64,
+        count: u64,
+        expected_owner: Option<u64>,
+    ) -> OverlayResult<()> {
         if count == 0 {
             return Err(OverlayError::Invalid("zero kernel forget"));
         }
         self.atomic_cleanup(|| {
             let (_, owner, held, implicit) = self.forget_fence(mount, serial)?;
+            if expected_owner.is_some_and(|expected| expected != owner) {
+                return Err(OverlayError::Stale);
+            }
             let after = held
                 .checked_sub(count)
                 .ok_or(OverlayError::Invalid("kernel lookup underflow"))?;

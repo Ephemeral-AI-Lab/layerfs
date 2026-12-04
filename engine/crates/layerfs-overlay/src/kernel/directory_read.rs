@@ -2,8 +2,8 @@
 use crate::{
     db::{integer, unsigned},
     sql, DirectoryEntry, DirectoryEntryWindow, Inode, InodeKind, KernelDirectory,
-    KernelDirectoryCursor, KernelDirectoryPage, KernelMount, Overlay, OverlayError, OverlayResult,
-    StatementKind,
+    KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage, KernelMount,
+    Overlay, OverlayError, OverlayResult, StatementKind,
 };
 /// The names of one published reply: one length byte and the bytes of each.
 pub(crate) fn decode_names(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -73,6 +73,7 @@ impl Overlay {
         handle: u64,
         offset: u64,
         after: Option<&[u8]>,
+        attributes: bool,
     ) -> OverlayResult<KernelDirectoryPage> {
         if after.is_some_and(|name| name.is_empty() || name.len() > 255) {
             return Err(OverlayError::Invalid("kernel directory continuation"));
@@ -100,6 +101,7 @@ impl Overlay {
                     captured: Vec::new(),
                 },
                 local_inodes: Vec::new(),
+                attributes: None,
             });
         }
         if let (Some(after), Some(minimum)) = (after, cursor.after_name()) {
@@ -171,6 +173,20 @@ impl Overlay {
                 captured,
             },
             local_inodes: local_inodes.into_iter().collect(),
+            // A capture resets dirty_inodes while its lower rows remain
+            // visible. A kept-live row is deliberately never counted dirty.
+            attributes: (attributes
+                && (state.dirty_inodes != 0
+                    || state.captured.is_some()
+                    || state.consolidating.is_some()
+                    || !self.open.borrow().kept_live.rows.is_empty()))
+            .then_some(KernelDirectoryAttributeScope {
+                directory,
+                floor,
+                root: state.base_root,
+                installed: state.installed,
+                revision: state.revision,
+            }),
         })
     }
 }

@@ -585,7 +585,9 @@ impl Service {
                 }
             }
         }
-        server.close_files();
+        server.close_files().map_err(|failure| {
+            kernel_failure(ControlCode::Failed, "commit:flush", failure.to_string())
+        })?;
         Ok(())
     }
     /// After a Commit installed another root: the export's descriptors of the
@@ -612,7 +614,13 @@ impl Service {
                 _ => return Ok(false),
             }
         };
-        server.installed();
+        server.installed().map_err(|failure| {
+            kernel_failure(
+                ControlCode::Failed,
+                "commit:invalidate",
+                failure.to_string(),
+            )
+        })?;
         // `LAYERFS_NFS_REFRESH=0` leaves the client to its own revalidation
         // (`actimeo`, close-to-open): the comparison without the refresh.
         if std::env::var(REFRESH).is_ok_and(|value| value == "0") {

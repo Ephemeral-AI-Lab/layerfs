@@ -14,7 +14,7 @@ impl Kernel {
         let companions = self.companions_release();
         let released = self.holdings(&table, companions);
         for (serial, held) in table.files {
-            self.close_file(serial, held.handle);
+            drop(self.close_file(serial, held.handle));
         }
         for (handle, (serial, _)) in table.directories {
             self.close_directory(serial, handle);
@@ -51,6 +51,7 @@ impl Kernel {
             companions_unreachable: companions.unreachable,
             files: table.files.len(),
             directories: table.directories.len(),
+            directory_parents: table.parents.len(),
             lookups: table.lookups.len(),
             silly: table.silly.len(),
             retained: self.retained_count(),
@@ -69,6 +70,8 @@ impl Kernel {
 pub struct Released {
     pub files: usize,
     pub directories: usize,
+    /// Parent records retained by the export for directory handles and moves.
+    pub directory_parents: usize,
     pub lookups: usize,
     /// Silly names whose inode was kept alive until release.
     pub silly: usize,

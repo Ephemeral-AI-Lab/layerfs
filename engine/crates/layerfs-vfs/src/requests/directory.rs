@@ -4,7 +4,9 @@
 use crate::ports::mount::{BaseDemandFailed, Fenced, RequestServices, ServiceError};
 use crate::{KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryWindow, ViewStat};
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_overlay::{KernelMount, OverlayError};
+use layerfs_overlay::{
+    KernelDirectoryAttribute, KernelDirectoryAttributeCandidate, KernelMount, OverlayError,
+};
 use std::{fmt, sync::Arc};
 
 /// One kernel READDIR on an open directory handle. It owns plain values
@@ -272,6 +274,55 @@ impl DirectoryStream {
 impl DirectoryBatch {
     pub fn entries(&self) -> impl Iterator<Item = (&KernelDirectoryEntry, u64)> {
         self.batch.entries.iter().zip(self.batch.first..)
+    }
+    /// A cold READDIRPLUS window whose accepted prefix needs a current
+    /// overlay observation after its Store reader was returned.
+    pub fn needs_attributes(&self) -> bool {
+        !self.batch.attribute_candidates.is_empty()
+    }
+    pub async fn refresh_attributes(&mut self, prefix: usize) -> Result<(), ServiceError> {
+        let Some(scope) = self.batch.attribute_scope.take() else {
+            return Ok(());
+        };
+        let (positions, candidates): (Vec<_>, Vec<_>) = self
+            .batch
+            .attribute_candidates
+            .drain(..)
+            .take_while(|(index, _)| *index < prefix)
+            .map(|(index, inherited_binding)| {
+                let entry = &self.batch.entries[index];
+                (
+                    index,
+                    KernelDirectoryAttributeCandidate {
+                        name: entry.name.clone(),
+                        serial: entry.serial,
+                        inherited_binding,
+                    },
+                )
+            })
+            .unzip();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let reply = self
+            .stream
+            .services
+            .directory_attributes(scope, candidates)
+            .await?;
+        let rows = reply.get();
+        if rows.len() != positions.len() {
+            return Err(Box::new(OverlayError::Invalid("directory attribute reply")));
+        }
+        for (index, row) in positions.into_iter().zip(rows) {
+            match row {
+                KernelDirectoryAttribute::Local(inode) => {
+                    self.batch.entries[index].stat = Some(ViewStat::from(inode.clone()));
+                }
+                KernelDirectoryAttribute::Unverified => self.batch.entries[index].stat = None,
+                KernelDirectoryAttribute::Inherited => {}
+            }
+        }
+        Ok(())
     }
     /// True when accepting `accepted` entries reaches the directory's end:
     /// the whole window was accepted and no name follows it. The reply then

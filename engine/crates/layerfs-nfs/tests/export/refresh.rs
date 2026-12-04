@@ -111,7 +111,7 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
     let after = client.setattr(&top, truncate, None).unwrap().after.unwrap();
     assert_eq!((after.mode & 0o7777, after.size), (0o640, 0));
     // The Commit holds the real changes only.
-    server.close_files();
+    server.close_files().unwrap();
     assert!(rig.commit().history.is_some());
     let view = rig.view([71; 32]);
     let viewer = rig.serve_view(TcpListener::bind("127.0.0.1:0").unwrap(), &view, UID, GID);

@@ -1,16 +1,21 @@
 //! The lookup references the export holds for a stateless client: one per
-//! handed-out serial, resolved again by name after collection, and given back
-//! when the serial's last name is gone.
+//! handed-out serial, recovered after collection, and given back when the
+//! serial's last name is gone.
 use super::state::{Kernel, Table, DEPTH, NAMES_HELD, RECENT_KEPT};
 use super::wait::wait;
 use crate::protocol::{attributes::Status, handle::HandleError};
 use layerfs_content::{filesystem::PathName, object::inode_leaf::InodeKind};
-use layerfs_vfs::{KernelReadOperation, ViewStat};
-use std::{collections::HashSet, sync::atomic::Ordering};
+use layerfs_vfs::{requests::KernelRead, KernelReadOperation, ViewStat};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 impl Kernel {
-    /// The serial a client handle names, holding its reference: a collected
-    /// one is resolved again by its remembered name.
+    /// The serial a client handle names, restoring a collected reference.
     pub fn decode(&self, handle: &[u8]) -> Result<u64, Status> {
         let serial = self.handles.decode(handle).map_err(|error| match error {
             HandleError::Bad => Status::BadHandle,
@@ -29,17 +34,80 @@ impl Kernel {
             // The export's own companion holds no engine reference.
             return self.companion_stat(serial).map(|_| ());
         }
-        {
+        let pending_leaf = {
             let mut table = self.table();
             if table.lookups.contains(&serial) {
                 let tick = table.tick();
                 table.used.insert(serial, tick);
                 return Ok(());
             }
+            // A directory's OPENDIR and ".." need its named parent. A
+            // regular file or symlink needs no binding to one particular name.
+            if table.parents.contains_key(&serial) {
+                None
+            } else {
+                Some(table.leaf_recoveries.entry(serial).or_default().clone())
+            }
+        };
+        match pending_leaf {
+            Some(pending) => self.recover_leaf(serial, pending),
+            None => self.resolve(serial, 0),
         }
-        self.resolve(serial, 0)
     }
-    /// One collected serial resolved by the LOOKUP of its remembered name,
+    fn recover_leaf(&self, serial: u64, pending: Arc<AtomicBool>) -> Result<(), Status> {
+        let result = self.request().and_then(|(services, request)| {
+            wait(KernelRead::reacquire_leaf(
+                services, self.mount, request, serial,
+            ))
+            .map_err(super::read::read_failure)
+        });
+        let (retained, removed, collected) = {
+            let mut table = self.table();
+            if Arc::strong_count(&pending) == 2
+                && table
+                    .leaf_recoveries
+                    .get(&serial)
+                    .is_some_and(|current| Arc::ptr_eq(current, &pending))
+            {
+                table.leaf_recoveries.remove(&serial);
+            }
+            let removed = pending.load(Ordering::Relaxed);
+            drop(pending);
+            if removed || result.is_err() {
+                if result == Err(Status::Stale) && !table.lookups.contains(&serial) {
+                    table.unbind_serial(serial);
+                }
+                (false, removed, Vec::new())
+            } else {
+                let tick = table.tick();
+                table.used.insert(serial, tick);
+                let retained = table.lookups.insert(serial);
+                let collected = self.collect_excess(&mut table);
+                (retained, false, collected)
+            }
+        };
+        self.release_collected(collected);
+        match result {
+            Ok(owner) => {
+                if !retained {
+                    self.forget_owner(serial, 1, Some(owner));
+                }
+                if removed {
+                    self.unresolved.fetch_add(1, Ordering::Relaxed);
+                    return Err(Status::Stale);
+                }
+                self.resolved.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(status) => {
+                if status == Status::Stale {
+                    self.unresolved.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(status)
+            }
+        }
+    }
+    /// One collected directory resolved by the LOOKUP of its remembered name,
     /// after its parent. Another serial, or none, there is a stale handle.
     fn resolve(&self, serial: u64, depth: usize) -> Result<(), Status> {
         let named = self.table().names.get(&serial).cloned();
@@ -139,22 +207,28 @@ impl Kernel {
                 }
             }
             let extra = root || !table.lookups.insert(stat.serial);
-            let collect = if table.lookups.len() > self.lookups_held {
-                collectable(&mut table, self.lookups_held - self.lookups_held / 4)
-            } else {
-                Vec::new()
-            };
+            let collect = self.collect_excess(&mut table);
             (extra, collect)
         };
         if extra {
             self.forget(stat.serial, 1);
         }
+        self.release_collected(collect);
+        self.observed(stat);
+    }
+    fn collect_excess(&self, table: &mut Table) -> Vec<u64> {
+        if table.lookups.len() > self.lookups_held {
+            collectable(table, self.lookups_held - self.lookups_held / 4)
+        } else {
+            Vec::new()
+        }
+    }
+    fn release_collected(&self, collected: Vec<u64>) {
         self.collected
-            .fetch_add(collect.len() as u64, Ordering::Relaxed);
-        for serial in collect {
+            .fetch_add(collected.len() as u64, Ordering::Relaxed);
+        for serial in collected {
             self.forget(serial, 1);
         }
-        self.observed(stat);
     }
     /// Records that `serial` is now reached as `new_name` in `to` rather than as
     /// `name` in `from` (RENAME). Only the name that moved leaves the index:
@@ -179,8 +253,11 @@ impl Kernel {
         }
     }
     pub(crate) fn forget(&self, serial: u64, count: u64) {
+        self.forget_owner(serial, count, None);
+    }
+    fn forget_owner(&self, serial: u64, count: u64, owner: Option<u64>) {
         if let Ok((services, _)) = self.request() {
-            drop(wait(services.forget(self.mount, serial, count)));
+            drop(wait(services.forget(self.mount, serial, count, owner)));
         }
     }
     /// Gives back everything the export holds for `serial`, whose last name
@@ -201,6 +278,9 @@ impl Kernel {
         }
         let (file, directories, held) = {
             let mut table = self.table();
+            if let Some(pending) = table.leaf_recoveries.remove(&serial) {
+                pending.store(true, Ordering::Relaxed);
+            }
             table.parents.remove(&serial);
             table.directory_stats.remove(&serial);
             table.unbind_serial(serial);
@@ -215,16 +295,21 @@ impl Kernel {
             for handle in &directories {
                 table.directories.remove(handle);
             }
-            (
-                table.files.remove(&serial),
-                directories,
-                table.lookups.remove(&serial),
-            )
-        };
-        if let Some(file) = file {
-            if !retired_in_job || retired_handle != Some(file.handle) {
-                self.close_file(serial, file.handle);
+            if let Some(handle) = retired_handle {
+                if table.retiring_files.get(&handle) == Some(&serial) {
+                    table.retiring_files.remove(&handle);
+                    self.files_drained.notify_all();
+                }
             }
+            let file = table
+                .files
+                .remove(&serial)
+                .filter(|file| retired_handle != Some(file.handle))
+                .and_then(|file| table.retire_file(serial, file));
+            (file, directories, table.lookups.remove(&serial))
+        };
+        if let Some((serial, handle)) = file {
+            self.close_retired_file(serial, handle);
         }
         for handle in directories {
             if !retired_in_job || retired_handle != Some(handle) {
@@ -237,9 +322,22 @@ impl Kernel {
         // An inode's last name is gone: so is its AppleDouble companion.
         self.companion_drop_inode(serial);
     }
-    /// Records the parent of a directory seen in a listing or moved by RENAME.
+    /// Records the listed directory's own parent or a directory moved by RENAME.
     pub fn saw_directory(&self, serial: u64, parent: u64) {
         self.table().parents.insert(serial, parent);
+    }
+    /// Refresh directories whose parents this export already knows. A reply
+    /// that sends no handle for a child needs no new parent record for it.
+    pub(crate) fn refresh_listed_parents(&self, parent: u64, children: &[u64]) {
+        if children.is_empty() {
+            return;
+        }
+        let mut table = self.table();
+        for child in children {
+            if let Some(known_parent) = table.parents.get_mut(child) {
+                *known_parent = parent;
+            }
+        }
     }
 }
 /// Takes the least recently used references out of the table until `keep`
@@ -257,9 +355,7 @@ fn collectable(table: &mut Table, keep: usize) -> Vec<u64> {
             .or_else(|| table.parents.get(serial).copied())
     });
     let busy: HashSet<u64> = table
-        .silly
-        .values()
-        .copied()
+        .pinned_files()
         .chain(table.files.keys().copied())
         .chain(table.directories.values().map(|entry| entry.0))
         .chain(held_parents)

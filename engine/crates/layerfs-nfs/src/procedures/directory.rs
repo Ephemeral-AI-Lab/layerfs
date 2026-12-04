@@ -12,15 +12,12 @@
 //! directory's end, so the same reply says so; any other reply's next call
 //! resumes after the last accepted cookie.
 //!
-//! A READDIRPLUS entry carries the attributes the listing read — the local
-//! inode row of the name, or the inherited inode's immutable facts, read for
-//! the window in one batch demand for file lengths and one inode batch per
-//! level of the inode tree the cache does not already answer —
-//! and the handle of the entry's serial. Both are optional in RFC 1813; here
-//! they are present for every named entry whose offsets this request
-//! publishes, and the publishing visit takes one kernel lookup reference per
-//! handed-out handle in that same job, so nothing is looked up twice and no
-//! entry is left without the reference its handle presents.
+//! A READDIRPLUS entry reports current overlay inode attributes when the view
+//! has them. Unchanged inherited entries use the base facts. A dirty cold
+//! window checks the reply prefix in a local visit after the Store reader is
+//! returned, and omits optional facts and the handle of an unverified entry.
+//! Each handle sent takes one kernel lookup reference when its offset is
+//! first published in that same job.
 use crate::{
     kernel::{read::failure, wait::wait, Kernel},
     protocol::{
@@ -181,20 +178,38 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
     let (eof, directory) = match wait(stream.next()).map_err(directory_failure)? {
         DirectoryStep::End(_) => (true, None),
         DirectoryStep::Batch(mut batch) => {
-            let handed_out = batch.publishes();
+            let handed_out = request.plus && batch.publishes();
+            // For a dirty cold window, observe only the prefix that could fit
+            // with its complete facts. A concurrent lookup may leave some
+            // facts unverified, so the final bytes can be smaller.
+            let prefix = if batch.needs_attributes() {
+                let mut used = entries.used;
+                let prefix = batch
+                    .entries()
+                    .take_while(|(entry, _)| {
+                        let facts = entry.stat.is_some();
+                        used += entries.size(&entry.name, facts, handed_out && facts);
+                        used <= entries.budget
+                    })
+                    .count();
+                wait(batch.refresh_attributes(prefix)).map_err(failure)?;
+                prefix
+            } else {
+                usize::MAX
+            };
             let mut accepted = 0;
             let mut handed: Vec<(ViewStat, Vec<u8>)> = Vec::new();
-            for (entry, cookie) in batch.entries() {
+            let mut listed_directories = Vec::new();
+            for (entry, cookie) in batch.entries().take(prefix) {
                 if !entries.push_entry(kernel, handed_out, entry, cookie) {
                     break;
                 }
-                if entry.kind == InodeKind::Directory {
-                    kernel.saw_directory(entry.serial, request.serial);
-                }
-                if handed_out {
-                    if let Some(stat) = entry.stat.clone() {
-                        handed.push((stat, entry.name.clone()));
-                    }
+                if let Some(stat) = entry.stat.as_ref().filter(|_| handed_out) {
+                    handed.push((stat.clone(), entry.name.clone()));
+                } else if entry.kind == InodeKind::Directory
+                    && (!request.plus || entry.stat.is_some())
+                {
+                    listed_directories.push(entry.serial);
                 }
                 accepted += 1;
             }
@@ -205,6 +220,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             let directory = batch.directory().cloned();
             // Publishing ends this reply's window even when names remain.
             drop(wait(batch.accept(accepted)).map_err(directory_failure)?);
+            kernel.refresh_listed_parents(request.serial, &listed_directories);
             // Each handed-out handle keeps exactly one reference, recorded
             // after the visit that took it, as a LOOKUP records its own.
             for (stat, name) in &handed {

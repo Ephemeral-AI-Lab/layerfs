@@ -219,9 +219,8 @@ impl Kernel {
         self.trace_main_file("LOOKUP", parent, name, answer.stat.serial, "Ok");
         Ok((answer.stat, answer.parent))
     }
-    /// Records the facts a published or observed stat reports: READ's EOF,
-    /// what a COMMIT answers, and a directory's attributes, which
-    /// [`Kernel::directory_wcc`] answers from.
+    /// Records the facts a published or observed stat reports for COMMIT
+    /// and for [`Kernel::directory_wcc`].
     pub(crate) fn observed(&self, stat: &ViewStat) {
         let mut table = self.table();
         if let Some(held) = table.files.get_mut(&stat.serial) {
@@ -266,7 +265,7 @@ impl Kernel {
         Ok(data.bytes().to_vec())
     }
     /// READ of at most one engine window. `eof` is set when the reply reaches
-    /// the size last seen for the file, or comes back short.
+    /// the end of the file view that supplied the bytes.
     pub fn read(&self, serial: u64, offset: u64, count: u32) -> Result<(Vec<u8>, bool), Status> {
         let mut data = Vec::new();
         let eof = self.read_into(serial, offset, count, &mut data)?;
@@ -289,24 +288,22 @@ impl Kernel {
             return self.companion_read(serial, offset, length, out);
         }
         let open = self.open_file(serial, false)?;
-        if offset >= open.size {
-            return Ok(true);
-        }
         let (services, request) = self.request()?;
-        let data = wait(KernelData::read(
+        let data = wait(KernelData::read_guarded(
             services,
             self.mount,
             request,
             serial,
             Some(open.handle),
             ReadDataInput::File { offset, length },
+            open,
         ))
         .map_err(read_failure)?
         .map_err(refusal)?;
+        let logical_len = data.logical_len().ok_or(Status::ServerFault)?;
         let bytes = data.bytes();
         let end = offset.saturating_add(bytes.len() as u64);
-        let eof = bytes.len() < length as usize || end >= open.size;
         out.extend_from_slice(bytes);
-        Ok(eof)
+        Ok(end >= logical_len)
     }
 }

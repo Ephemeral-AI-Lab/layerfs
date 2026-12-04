@@ -22,8 +22,8 @@ use layerfs_content::filesystem::Resolved;
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, ObjectId};
 use layerfs_overlay::{
-    KernelCookieOffer, KernelDirectoryCursor, KernelDirectoryPage, KernelMount, Overlay,
-    OverlayError, OverlayResult, PAGE_ROWS,
+    KernelCookieOffer, KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage,
+    KernelMount, Overlay, OverlayError, OverlayResult, PAGE_ROWS,
 };
 use std::{collections::BTreeMap, collections::BTreeSet, fmt, sync::Arc};
 
@@ -80,6 +80,7 @@ pub struct KernelDirectoryWindow {
     /// The facts of the directory being listed, when the visit read its own
     /// local row: a reply's `dir_attributes` then costs no further read.
     pub directory: Option<ViewStat>,
+    has_merged_names: bool,
 }
 /// The entries one reply may offer, in order, with their offsets.
 #[derive(Clone, Debug)]
@@ -100,6 +101,8 @@ pub struct KernelDirectoryBatch {
     /// reply with these names, and nothing is published. An offer that
     /// rewinds is published even when the reply accepts none of the names.
     pub publish: Option<KernelCookieOffer>,
+    pub(crate) attribute_scope: Option<KernelDirectoryAttributeScope>,
+    pub(crate) attribute_candidates: Vec<(usize, bool)>,
 }
 impl fmt::Debug for KernelDirectoryVisit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -156,12 +159,13 @@ impl KernelDirectoryVisit {
     /// is skipped only when the job itself found that no name is listed.
     /// An offset from before the handle's last rewind lists nothing.
     pub fn perform(&self, db: &Overlay) -> OverlayResult<KernelDirectoryWindow> {
-        let page = db.read_kernel_directory_visit(
+        let mut page = db.read_kernel_directory_visit(
             self.mount,
             self.serial,
             self.handle,
             self.offset,
             self.after.as_deref(),
+            self.attributes,
         )?;
         if *page.cursor() == KernelDirectoryCursor::Rewound {
             return Ok(KernelDirectoryWindow {
@@ -173,11 +177,22 @@ impl KernelDirectoryVisit {
                 }),
                 offer: None,
                 directory: None,
+                has_merged_names: false,
             });
         }
-        let listing = (self.resident.identity().0.to_bytes() == page.source().root())
-            .then(|| listing(&self.resident, &page).ok())
-            .flatten()
+        let merged = (self.resident.identity().0.to_bytes() == page.source().root())
+            .then(|| merge(&self.resident, &page).ok())
+            .flatten();
+        let has_merged_names = merged.is_some();
+        if self.attributes && page.attribute_scope().is_some() {
+            if let Some(merged) = &merged {
+                let missing =
+                    missing_local_inodes(&page, merged.names.iter().map(|(_, serial)| *serial));
+                db.fill_kernel_directory_inodes(&mut page, &missing)?;
+            }
+        }
+        let listing = merged
+            .and_then(|merged| listing(&self.resident, &page, merged).ok())
             .map(|Kinds { listing, values }| {
                 let mut listing = listing;
                 // A reply that shows facts takes the local rows this window
@@ -210,6 +225,7 @@ impl KernelDirectoryVisit {
             listing,
             offer,
             directory,
+            has_merged_names,
         })
     }
 }
@@ -267,6 +283,7 @@ impl KernelDirectoryWindow {
             listing: merged,
             offer,
             directory,
+            has_merged_names,
         } = self;
         // The authoritative base is read at the root the visit named, and
         // only when memory did not answer the window's names or its facts.
@@ -283,7 +300,7 @@ impl KernelDirectoryWindow {
             // Names and kinds only: a re-sent reply that publishes fewer
             // names than this window lists reads no fact of one it will not
             // send. `facts` reads what the truncated reply does send.
-            (_, Some(base)) => listing(base, &page)?.listing,
+            (_, Some(base)) => listing(base, &page, merge(base, &page)?)?.listing,
             (_, None) => {
                 return Err(
                     ContentError::InvalidRecord("kernel directory window without its base").into(),
@@ -319,6 +336,21 @@ impl KernelDirectoryWindow {
                 facts(base, &page, &mut entries)?;
             }
         }
+        let attribute_scope = if attributes && !has_merged_names {
+            page.attribute_scope()
+        } else {
+            None
+        };
+        let attribute_candidates = if attribute_scope.is_some() {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| local_row(&page, entry.serial).is_none())
+                .map(|(index, entry)| (index, page.inherited_binding(&entry.name)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let exhausted = !truncated && listing.continuation.is_none();
         Ok(KernelDirectoryBatch {
             entries,
@@ -327,6 +359,8 @@ impl KernelDirectoryWindow {
             directory,
             exhausted,
             publish,
+            attribute_scope,
+            attribute_candidates,
         })
     }
 }
@@ -458,7 +492,7 @@ fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedN
         source: page.source(),
     };
     if page.local.parent != page.directory().serial()
-        || page.local_inodes.len() > 2 * PAGE_ROWS
+        || page.local_inodes.len() > 3 * PAGE_ROWS
         || page
             .local_inodes
             .windows(2)
@@ -510,16 +544,23 @@ struct Kinds {
 /// its own kind, and the window's inherited serials come in one batch inode
 /// demand for each level of the inode tree the cache does not already answer.
 /// Kinds alone cost no length demand, which belongs to a reply's facts.
-fn listing(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<Kinds> {
-    let merged = merge(base, page)?;
-    let inherited: Vec<u64> = merged
-        .names
-        .iter()
-        .map(|(_, serial)| *serial)
+fn missing_local_inodes(
+    page: &KernelDirectoryPage,
+    serials: impl Iterator<Item = u64>,
+) -> Vec<u64> {
+    let mut missing: Vec<_> = serials
         .filter(|serial| local_row(page, *serial).is_none())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+fn listing(
+    base: &BaseView,
+    page: &KernelDirectoryPage,
+    merged: MergedNames,
+) -> WorkspaceResult<Kinds> {
+    let inherited = missing_local_inodes(page, merged.names.iter().map(|(_, serial)| *serial));
     let values = inode_values(base, &inherited)?;
     let mut entries = Vec::with_capacity(merged.names.len());
     for (name, serial) in merged.names {

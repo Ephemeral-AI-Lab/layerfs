@@ -103,6 +103,65 @@ fn a_committed_branch_reads_completely_over_nfs() {
 }
 
 #[test]
+fn plain_readdir_only_refreshes_parents_of_known_directories() {
+    const CHILDREN: usize = 80;
+    let base = temp("readdir-parents");
+    let tree = base.join("tree");
+    for index in 0..CHILDREN {
+        fs::create_dir_all(tree.join(format!("dir-{index:03}"))).unwrap();
+    }
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, true);
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    let (known, _) = client.lookup(&root, b"dir-000").unwrap();
+    let parents = server.held().directory_parents;
+
+    let (mut cookie, mut verifier, mut listed) = (0, 0, 0);
+    let mut eof = false;
+    for _ in 0..CHILDREN + 2 {
+        let (entries, next, end) = client.readdir(&root, cookie, verifier, 512, false).unwrap();
+        listed += entries.len();
+        assert!(entries.iter().all(|entry| entry.handle.is_none()));
+        if end {
+            eof = true;
+            break;
+        }
+        cookie = entries
+            .last()
+            .expect("every nonfinal reply advances")
+            .cookie;
+        verifier = next;
+    }
+    assert!(eof, "the directory was fully enumerated");
+    assert_eq!(listed, CHILDREN + 2);
+    assert_eq!(server.held().directory_parents, parents);
+    assert_eq!(client.lookup(&known, b"..").unwrap().0, root);
+
+    let (entries, _, eof) = client.readdir(&root, 0, 0, 4096, true).unwrap();
+    assert!(!eof, "the plus budget must leave unissued handles");
+    let newly_issued = entries
+        .iter()
+        .find(|entry| entry.name == b"dir-001")
+        .and_then(|entry| entry.handle.as_ref())
+        .expect("fresh READDIRPLUS issues a handle");
+    let newly_issued_count = entries
+        .iter()
+        .filter(|entry| entry.handle.is_some() && entry.name != b"dir-000")
+        .count();
+    assert_eq!(
+        server.held().directory_parents,
+        parents + newly_issued_count
+    );
+    assert_eq!(client.lookup(newly_issued, b"..").unwrap().0, root);
+
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn readdirplus_lists_a_directory_with_attributes_and_handles() {
     use std::os::unix::ffi::OsStrExt;
     let base = temp("plus");
@@ -242,6 +301,130 @@ fn readdirplus_reports_a_local_directorys_own_rows() {
     );
     let released = server.stop();
     assert_eq!(released.lookups, held - 1, "every reference given back");
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn readdirplus_reports_inode_edits_under_inherited_names() {
+    let base = temp("plus-inherited-edits");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    let (src, _) = client.lookup(&root, b"src").unwrap();
+    let (file, initial) = client.lookup(&src, b"lib.rs").unwrap();
+    let suffix = b"appended
+";
+    assert_eq!(
+        client.write(&file, initial.size, suffix).unwrap().0 as usize,
+        suffix.len()
+    );
+    client
+        .setattr(
+            &file,
+            client::Set {
+                mode: Some(0o600),
+                ..client::Set::default()
+            },
+            None,
+        )
+        .unwrap();
+    let current = client.getattr(&file).unwrap();
+    assert_eq!(current.size, initial.size + suffix.len() as u64);
+    assert_eq!(current.mode, 0o600);
+
+    for _ in 0..2 {
+        let directory_visits = watch.directory_visits.load(Ordering::Acquire);
+        let bases = watch.bases.load(Ordering::Acquire);
+        let (entries, _, eof) = client.readdir(&src, 0, 0, 4096, true).unwrap();
+        assert!(eof);
+        assert_eq!(
+            watch.directory_visits.load(Ordering::Acquire) - directory_visits,
+            1
+        );
+        assert!(watch.bases.load(Ordering::Acquire) - bases <= 1);
+        for name in [b"lib.rs".as_slice(), b"lib-alias.rs"] {
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            assert_eq!(entry.attr.as_ref(), Some(&current));
+            assert_eq!(entry.handle.as_ref(), Some(&file));
+        }
+    }
+    // Force a cold owner visit without evicting the export's shared cache.
+    // Its continuation should keep an unchanged binding through unrelated
+    // publication and omit only a candidate whose actual name was replaced.
+    let (_, descriptor, _) = client.readdir(&src, 0, 0, 4096, false).unwrap();
+    let operation = rig.bound.operation().unwrap();
+    let workspace = operation.workspace();
+    let route = workspace.route();
+    let resident = Arc::new(layerfs_vfs::CanonicalClient::resident(Arc::new(
+        layerfs_vfs::CanonicalCache::new(0),
+    )));
+    let visit = workspace
+        .kernel_directory_visit(
+            resident,
+            rig.mount,
+            client.getattr(&src).unwrap().fileid,
+            descriptor,
+            layerfs_vfs::KernelDirectoryRead {
+                offset: 2,
+                after: None,
+                attributes: true,
+            },
+        )
+        .unwrap();
+    let visit = operation
+        .overlay()
+        .kernel_directory_visit(route, visit)
+        .unwrap();
+    assert!(
+        visit.listing.is_none(),
+        "the initial names must need a Store read"
+    );
+    let scope = visit.page.attribute_scope().unwrap();
+    drop(visit);
+    client.touch(&root, b"unrelated", 0o644).unwrap();
+    let candidates = || {
+        [b"lib.rs".as_slice(), b"lib-alias.rs"]
+            .into_iter()
+            .map(|name| layerfs_overlay::KernelDirectoryAttributeCandidate {
+                name: name.to_vec(),
+                serial: current.fileid,
+                inherited_binding: true,
+            })
+            .collect()
+    };
+    let refreshed = operation
+        .overlay()
+        .kernel_directory_attributes(route, scope, candidates())
+        .unwrap();
+    assert!(refreshed.iter().all(|attr| matches!(attr, layerfs_overlay::KernelDirectoryAttribute::Local(row) if row.size == current.size && row.mode == current.mode as u16)));
+
+    client.remove(&src, b"lib-alias.rs").unwrap();
+    client.touch(&src, b"lib-alias.rs", 0o644).unwrap();
+    let refreshed = operation
+        .overlay()
+        .kernel_directory_attributes(route, scope, candidates())
+        .unwrap();
+    assert!(
+        matches!(&refreshed[..], [layerfs_overlay::KernelDirectoryAttribute::Local(row), layerfs_overlay::KernelDirectoryAttribute::Unverified] if row.nlink == 1)
+    );
+    drop(operation);
+    let released = server.stop();
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();
@@ -537,7 +720,22 @@ fn a_listing_spends_one_owner_visit_and_reads_its_window_in_batches() {
         watch.visits.load(Ordering::Acquire),
         watch.bases.load(Ordering::Acquire),
     );
+    let directory_visits = watch.directory_visits.load(Ordering::Acquire);
+    let cookie_publishes = watch.cookie_publishes.load(Ordering::Acquire);
     let (entries, calls) = client.list(&many, 64 * 1024, true);
+    assert_eq!(
+        watch.directory_visits.load(Ordering::Acquire) - directory_visits,
+        calls
+    );
+    assert_eq!(
+        watch.cookie_publishes.load(Ordering::Acquire) - cookie_publishes,
+        calls
+    );
+    assert_eq!(
+        watch.directory_attributes.load(Ordering::Acquire),
+        0,
+        "a clean inherited view needs no additional owner job"
+    );
     assert!(calls > 1, "a budget spreads one directory over replies");
     assert_eq!(entries.len(), MANY + 2, "every name, once");
     for entry in entries

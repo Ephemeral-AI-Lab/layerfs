@@ -436,6 +436,10 @@ impl BaseRead {
     pub fn length(&self) -> u64 {
         self.end - self.start
     }
+    /// The immutable file's total logical length, including bytes outside this range.
+    pub(crate) fn logical_len(&self) -> u64 {
+        self.file.logical_len()
+    }
     /// Streams the already planned range; a failed sink may contain partial data.
     /// A sequential read of chunked content first fetches ahead into the
     /// cache ([`CanonicalClient::read_through`],

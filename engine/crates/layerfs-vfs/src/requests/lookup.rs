@@ -129,9 +129,58 @@ impl KernelRead {
         operation: KernelReadOperation,
     ) -> Result<Self, ReadFailure> {
         let mut custody = Custody::unowned(services, mount, request, protected, handle, operation);
-        match custody.visit().await {
-            Ok(value) => Ok(Self { value, custody }),
-            Err(reason) => Err(ReadFailure::new(reason, custody)),
+        let original = match custody.visit().await {
+            Ok(original) => original,
+            Err(reason) => return Err(ReadFailure::new(reason, custody)),
+        };
+        let value = match &original.decision {
+            Some(KernelReadDecision::Value(decided)) => Ok(KernelReadValue {
+                stat: decided.inode.clone().into(),
+                parent: decided.parent.clone().map(Into::into),
+                file: original.open_candidate,
+                directory: original.directory_candidate,
+                original,
+            }),
+            Some(KernelReadDecision::Refused { refusal, .. }) => Err(*refusal),
+            _ => {
+                return Err(ReadFailure::new(
+                    Box::new(layerfs_overlay::OverlayError::Invalid(
+                        "unexpected leaf lookup",
+                    )),
+                    custody,
+                ));
+            }
+        };
+        Ok(Self { value, custody })
+    }
+    /// Reacquires one lookup and returns its exact engine owner for disposal
+    /// if the export already adopted another reference or removed the entry.
+    pub async fn reacquire_leaf(
+        services: Arc<dyn RequestServices>,
+        mount: KernelMount,
+        request: u64,
+        serial: u64,
+    ) -> Result<u64, ReadFailure> {
+        let mut custody = Custody::unowned(
+            services,
+            mount,
+            request,
+            serial,
+            None,
+            KernelReadOperation::ReacquireLeaf { serial },
+        );
+        let original = match custody.visit().await {
+            Ok(original) => original,
+            Err(reason) => return Err(ReadFailure::new(reason, custody)),
+        };
+        match original.decision {
+            Some(KernelReadDecision::Reacquired(owner)) => Ok(owner),
+            _ => Err(ReadFailure::new(
+                Box::new(layerfs_overlay::OverlayError::Invalid(
+                    "missing leaf lookup",
+                )),
+                custody,
+            )),
         }
     }
     pub fn value(&self) -> Result<&KernelReadValue, Refusal> {
@@ -189,7 +238,7 @@ impl Custody {
     /// afterwards. An undecided visit changed nothing; the base facts it
     /// asked for are read here, outside the owner, before the next visit.
     /// The visit that decides an OPEN or OPENDIR wrote its descriptor.
-    async fn visit(&mut self) -> Result<Result<KernelReadValue, Refusal>, ServiceError> {
+    async fn visit(&mut self) -> Result<Arc<KernelReadOutcome>, ServiceError> {
         let mut facts = Arc::new(VisitFacts::default());
         loop {
             let started = std::time::Instant::now();
@@ -208,20 +257,14 @@ impl Custody {
             let receipt = receipt?;
             let original = receipt.get().clone();
             let needs = match (&original.result, &original.decision) {
-                (Ok(None), Some(KernelReadDecision::Value(decided))) => {
-                    let stat = decided.inode.clone().into();
+                (Ok(None), Some(KernelReadDecision::Value(_))) => {
                     self.receipt = Some(receipt);
-                    return Ok(Ok(KernelReadValue {
-                        stat,
-                        parent: decided.parent.clone().map(Into::into),
-                        file: original.open_candidate,
-                        directory: original.directory_candidate,
-                        original,
-                    }));
+                    return Ok(original);
                 }
-                (Ok(None), Some(KernelReadDecision::Refused { refusal, directory })) => {
+                (Ok(None), Some(KernelReadDecision::Reacquired(_))) => return Ok(original),
+                (Ok(None), Some(KernelReadDecision::Refused { directory, .. })) => {
                     self.refused_directory = directory.clone().map(Into::into);
-                    return Ok(Err(*refusal));
+                    return Ok(original);
                 }
                 (Ok(None), Some(KernelReadDecision::Needs(needs))) if !needs.is_empty() => needs,
                 _ => {

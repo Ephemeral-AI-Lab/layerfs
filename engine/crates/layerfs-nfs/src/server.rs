@@ -213,7 +213,7 @@ impl Server {
     }
     /// Closes the implicit file descriptors no silly name needs, for example
     /// before a Commit; the next READ or WRITE reopens one. Returns how many.
-    pub fn close_files(&self) -> usize {
+    pub fn close_files(&self) -> Result<usize, crate::kernel::FileCloseFailure> {
         self.shared.kernel.close_files()
     }
     /// After a Commit installed a root other than the one the client saw:
@@ -221,11 +221,12 @@ impl Server {
     /// READ reopens the installed file and a continuing READDIR restarts.
     /// Attributes the client cached are revalidated on its own schedule
     /// (`actimeo`, close-to-open). Returns (files, directories) closed.
-    pub fn installed(&self) -> (usize, usize) {
-        (
-            self.shared.kernel.close_files(),
-            self.shared.kernel.close_directories(),
-        )
+    pub fn installed(&self) -> Result<(usize, usize), crate::kernel::FileCloseFailure> {
+        let directories = self.shared.kernel.close_directories();
+        self.shared
+            .kernel
+            .close_files()
+            .map(|files| (files, directories))
     }
     /// After an install: the paths below the mount point of the stale
     /// `serials` the client may cache, each with its serial, for the

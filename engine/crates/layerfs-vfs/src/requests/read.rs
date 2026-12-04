@@ -15,7 +15,10 @@ pub enum ReadDataInput {
 /// The bytes of one READ or READLINK reply. Its request holds nothing in the
 /// engine: no source, reader or lease was recorded, so nothing is released
 /// after the reply and dropping this value is all that ends it.
-pub struct KernelData(Bytes);
+pub struct KernelData {
+    bytes: Bytes,
+    logical_len: Option<u64>,
+}
 enum Bytes {
     /// A file window the visit decided whole, still in its completion.
     Visit(ServiceReply<Arc<KernelWindow>>),
@@ -23,11 +26,16 @@ enum Bytes {
 }
 impl KernelData {
     pub fn bytes(&self) -> &[u8] {
-        match &self.0 {
+        match &self.bytes {
             Bytes::Visit(window) => window.get().whole(false).unwrap_or_default(),
             Bytes::Owned(data) => data,
         }
     }
+    /// The regular file's logical length from the same view as these bytes.
+    pub fn logical_len(&self) -> Option<u64> {
+        self.logical_len
+    }
+
     /// One read-only owner visit copies the window's local bytes and names
     /// the base root the rest belongs to. Only when the rest is needed does
     /// the request leave the receive loop, take one Store reader and read it
@@ -44,10 +52,25 @@ impl KernelData {
         handle: Option<u64>,
         input: ReadDataInput,
     ) -> Result<Result<Self, Refusal>, ReadFailure> {
+        Self::read_guarded(services, mount, request, serial, handle, input, ()).await
+    }
+
+    /// Keeps the caller's descriptor claim through the owner visit. Once
+    /// the visit decides the window, fetching inherited bytes needs only
+    /// the immutable root and the local bytes the job already supplied.
+    pub async fn read_guarded(
+        services: Arc<dyn RequestServices>,
+        mount: KernelMount,
+        request: u64,
+        serial: u64,
+        handle: Option<u64>,
+        input: ReadDataInput,
+        guard: impl Send,
+    ) -> Result<Result<Self, Refusal>, ReadFailure> {
         let operation = KernelReadOperation::Data { serial };
         let mut custody = Custody::unowned(services, mount, request, serial, handle, operation);
         custody.data_input = Some(input);
-        match custody.window(input).await {
+        match custody.window(input, guard).await {
             Ok(answer) => Ok(answer),
             Err(reason) => Err(ReadFailure::new(reason, custody)),
         }
@@ -57,6 +80,7 @@ impl Custody {
     async fn window(
         &self,
         input: ReadDataInput,
+        guard: impl Send,
     ) -> Result<Result<KernelData, Refusal>, ServiceError> {
         let (offset, length, link) = match input {
             ReadDataInput::File { offset, length } => (offset, length, false),
@@ -69,9 +93,15 @@ impl Custody {
         let visit = self
             .services
             .read_visit(mount, serial, handle, offset, length)
-            .await?;
+            .await;
+        drop(guard);
+        let visit = visit?;
         if visit.get().whole(link).is_some() {
-            return Ok(Ok(KernelData(Bytes::Visit(visit))));
+            let logical_len = visit.get().local.as_ref().map(|local| local.size);
+            return Ok(Ok(KernelData {
+                bytes: Bytes::Visit(visit),
+                logical_len,
+            }));
         }
         // The request's own copy: the job and its receipt are gone before any
         // provider wait.
@@ -83,10 +113,13 @@ impl Custody {
         } else {
             None
         };
-        let answer = window.finish(base.as_ref(), serial, offset, length, link);
+        let answer = window.finish_with_len(base.as_ref(), serial, offset, length, link);
         drop(base); // Return the actual reader before the reply.
         match answer {
-            Ok(answer) => Ok(answer.map(|data| KernelData(Bytes::Owned(data)))),
+            Ok(answer) => Ok(answer.map(|(data, logical_len)| KernelData {
+                bytes: Bytes::Owned(data),
+                logical_len,
+            })),
             Err(error) => Err(self.services.failed_base_read(error.into())),
         }
     }

@@ -64,6 +64,7 @@ macro_rules! forward {
 impl RequestServices for ObserveRequest {
     forward! {
         directory_visit(mount:KernelMount,serial:u64,handle:u64,offset:u64,after:Option<Vec<u8>>,attributes:bool) -> ServiceReply<Arc<KernelDirectoryWindow>>;
+        directory_attributes(scope:layerfs_overlay::KernelDirectoryAttributeScope,candidates:Vec<layerfs_overlay::KernelDirectoryAttributeCandidate>) -> ServiceReply<Vec<layerfs_overlay::KernelDirectoryAttribute>>;
         publish_cookies(offer:KernelCookieOffer,names:Vec<Vec<u8>>) -> ServiceReply<()>;
         close_directory(mount:KernelMount,serial:u64,handle:u64) -> ServiceReply<()>;
         read_visit(mount:KernelMount,serial:u64,handle:Option<u64>,offset:u64,length:u32) -> ServiceReply<Arc<KernelWindow>>;
@@ -71,7 +72,7 @@ impl RequestServices for ObserveRequest {
         observe_visit(mount:KernelMount,request:u64,serial:u64,handle:Option<u64>,operation:KernelReadOperation,facts:Arc<VisitFacts>) -> ServiceReply<Arc<KernelReadOutcome>>;
         base() -> BaseView;
         recognize(serial:u64,offset:u64,data:WriteData) -> WriteData;
-        forget(mount:KernelMount,serial:u64,count:u64) -> ServiceReply<()>;
+        forget(mount:KernelMount,serial:u64,count:u64,lookup_owner:Option<u64>) -> ServiceReply<()>;
         reply_attempted(publication:Publication) -> ServiceReply<()>;
     }
     fn provider_failure(&self) -> Result<Option<ServiceError>, ServiceError> {

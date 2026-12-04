@@ -12,13 +12,14 @@ use layerfs_vfs::ports::mount::{
     MountServices, RequestServices, ServiceError, ServiceFuture, ServiceReply,
 };
 use layerfs_vfs::{
-    BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadOperation, KernelReadOutcome,
-    KernelVisitRequest, KernelWindow, VisitFacts, WriteData,
+    BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadDecision,
+    KernelReadOperation, KernelReadOutcome, KernelVisitRequest, KernelWindow, VisitFacts,
+    WriteData,
 };
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
     },
     time::Duration,
 };
@@ -45,9 +46,31 @@ pub struct Watch {
     /// Owner read visits (`observe_visit`): the jobs a LOOKUP, GETATTR or
     /// OPEN spends. One LOOKUP spends exactly one.
     pub visits: AtomicU64,
+    /// One GETATTR whose decided owner answer should wait before the export sees it.
+    pub pause_getattr: Mutex<Option<PauseGetattr>>,
+    pub pause_read: Mutex<Option<PauseRead>>,
+    pub pause_mutation: Mutex<Option<PauseMutation>>,
+    pub obscure_file_close: AtomicBool,
+    pub file_closes: Mutex<Vec<u64>>,
     /// Store readers a request took for a base demand: at most one per reply,
     /// never one per listed name.
     pub bases: AtomicU64,
+    pub directory_visits: AtomicU64,
+    pub directory_attributes: AtomicU64,
+    pub cookie_publishes: AtomicU64,
+}
+pub struct PauseGetattr {
+    pub serial: u64,
+    pub observed: mpsc::Sender<()>,
+    pub resume: mpsc::Receiver<()>,
+}
+pub struct PauseRead {
+    pub entered: mpsc::Sender<u64>,
+    pub proceed: mpsc::Receiver<()>,
+}
+pub struct PauseMutation {
+    pub entered: mpsc::Sender<()>,
+    pub proceed: mpsc::Receiver<()>,
 }
 pub struct Spy {
     pub inner: Arc<dyn MountServices>,
@@ -78,14 +101,26 @@ impl RequestServices for Request {
         after: Option<Vec<u8>>,
         attributes: bool,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>> {
+        self.watch.directory_visits.fetch_add(1, Ordering::Relaxed);
         self.inner
             .directory_visit(mount, serial, handle, offset, after, attributes)
+    }
+    fn directory_attributes(
+        &self,
+        scope: layerfs_overlay::KernelDirectoryAttributeScope,
+        candidates: Vec<layerfs_overlay::KernelDirectoryAttributeCandidate>,
+    ) -> ServiceFuture<'_, ServiceReply<Vec<layerfs_overlay::KernelDirectoryAttribute>>> {
+        self.watch
+            .directory_attributes
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner.directory_attributes(scope, candidates)
     }
     fn publish_cookies(
         &self,
         offer: KernelCookieOffer,
         names: Vec<Vec<u8>>,
     ) -> ServiceFuture<'_, ServiceReply<()>> {
+        self.watch.cookie_publishes.fetch_add(1, Ordering::Relaxed);
         self.inner.publish_cookies(offer, names)
     }
     fn close_directory(
@@ -105,6 +140,11 @@ impl RequestServices for Request {
         length: u32,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelWindow>>> {
         self.watch.reads.lock().unwrap().push((offset, length));
+        let pause = self.watch.pause_read.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.send(handle.unwrap()).unwrap();
+            pause.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         self.inner.read_visit(mount, serial, handle, offset, length)
     }
     fn close_file(
@@ -113,7 +153,17 @@ impl RequestServices for Request {
         serial: u64,
         handle: u64,
     ) -> ServiceFuture<'_, ServiceReply<()>> {
-        self.inner.close_file(mount, serial, handle)
+        self.watch.file_closes.lock().unwrap().push(handle);
+        let future = self.inner.close_file(mount, serial, handle);
+        if !self.watch.obscure_file_close.swap(false, Ordering::Relaxed) {
+            return future;
+        }
+        Box::pin(async move {
+            // The engine closes the file, but the caller cannot certify the
+            // outcome. This also lets the fixture revoke the mount cleanly.
+            drop(future.await?);
+            Err(Box::new(std::io::Error::other("injected uncertain close")) as ServiceError)
+        })
     }
     fn provider_failure(&self) -> Result<Option<ServiceError>, ServiceError> {
         self.inner.provider_failure()
@@ -131,8 +181,31 @@ impl RequestServices for Request {
         facts: Arc<VisitFacts>,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelReadOutcome>>> {
         self.watch.visits.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .observe_visit(mount, request, serial, handle, operation, facts)
+        let getattr = matches!(operation, KernelReadOperation::Getattr { .. });
+        let future = self
+            .inner
+            .observe_visit(mount, request, serial, handle, operation, facts);
+        if !getattr {
+            return future;
+        }
+        Box::pin(async move {
+            let reply = future.await?;
+            if matches!(&reply.get().decision, Some(KernelReadDecision::Value(_))) {
+                let pause = {
+                    let mut slot = self.watch.pause_getattr.lock().unwrap();
+                    if slot.as_ref().is_some_and(|pause| pause.serial == serial) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pause) = pause {
+                    pause.observed.send(()).unwrap();
+                    pause.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            Ok(reply)
+        })
     }
     fn base(&self) -> ServiceFuture<'_, BaseView> {
         self.watch.bases.fetch_add(1, Ordering::AcqRel);
@@ -143,6 +216,11 @@ impl RequestServices for Request {
         request: KernelVisitRequest,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelMutationOutcome>>> {
         let watch = self.watch.clone();
+        let pause = watch.pause_mutation.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.send(()).unwrap();
+            pause.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         let future = self.inner.mutate_visit(request);
         Box::pin(async move {
             let reply = future.await?;
@@ -162,8 +240,9 @@ impl RequestServices for Request {
         mount: KernelMount,
         serial: u64,
         count: u64,
+        lookup_owner: Option<u64>,
     ) -> ServiceFuture<'_, ServiceReply<()>> {
-        self.inner.forget(mount, serial, count)
+        self.inner.forget(mount, serial, count, lookup_owner)
     }
     fn reserve_serial(&self) -> Result<Option<u64>, ServiceError> {
         let refuse = self

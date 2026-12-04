@@ -1,6 +1,9 @@
 //! Direct kernel visits and ownership changes on the Workspace connection.
 use crate::{OwnerClient, OwnerError, ServiceClass};
-use layerfs_overlay::{KernelCookieOffer, KernelMount};
+use layerfs_overlay::{
+    KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
+    KernelDirectoryAttributeScope, KernelMount,
+};
 use layerfs_vfs::Route;
 use layerfs_vfs::{KernelDataVisit, KernelDirectoryVisit, KernelMutationVisit, KernelReadVisit};
 use std::sync::Arc;
@@ -70,8 +73,18 @@ impl OwnerClient {
         serial: u64,
         count: u64,
     ) -> Result<(), OwnerError> {
+        self.kernel_forget_owner(route, mount, serial, count, None)
+    }
+    pub fn kernel_forget_owner(
+        &self,
+        route: Route,
+        mount: KernelMount,
+        serial: u64,
+        count: u64,
+        lookup_owner: Option<u64>,
+    ) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.kernel_forget(mount, serial, count)
+            db.kernel_forget_owner(mount, serial, count, lookup_owner)
         })
     }
     pub fn kernel_retained_mount(
@@ -103,6 +116,16 @@ impl OwnerClient {
     ) -> Result<std::sync::Arc<layerfs_vfs::KernelDirectoryWindow>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
             visit.perform(db).map(Arc::new)
+        })
+    }
+    pub fn kernel_directory_attributes(
+        &self,
+        route: Route,
+        scope: KernelDirectoryAttributeScope,
+        candidates: Vec<KernelDirectoryAttributeCandidate>,
+    ) -> Result<Vec<KernelDirectoryAttribute>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.read_kernel_directory_attributes(scope, &candidates)
         })
     }
     pub fn kernel_directory_publish(

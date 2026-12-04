@@ -40,7 +40,9 @@ pub use contract::kernel::{
     KernelObservation,
 };
 pub use contract::kernel_directory::{
-    KernelCookieOffer, KernelDirectory, KernelDirectoryCursor, KernelDirectoryPage,
+    KernelCookieOffer, KernelDirectory, KernelDirectoryAttribute,
+    KernelDirectoryAttributeCandidate, KernelDirectoryAttributeScope, KernelDirectoryCursor,
+    KernelDirectoryPage,
 };
 pub use contract::operation_record::{
     indexed_operation_record_changes_bytes, IndexedOperationRecordApply,

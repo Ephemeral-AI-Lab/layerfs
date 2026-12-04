@@ -50,7 +50,9 @@ fn main() {
     let mut views = Vec::new();
     while !stop.exists() {
         if writable && commit.exists() {
-            let closed = server.close_files();
+            let closed = server
+                .close_files()
+                .expect("drain the export before Commit");
             let at = std::time::Instant::now();
             let done = rig.commit();
             println!(

@@ -174,7 +174,9 @@ impl Workspace {
         }
         if !matches!(
             operation,
-            KernelReadOperation::Lookup { .. } | KernelReadOperation::Getattr { .. }
+            KernelReadOperation::Lookup { .. }
+                | KernelReadOperation::Getattr { .. }
+                | KernelReadOperation::ReacquireLeaf { .. }
         ) {
             return Err(ContentError::InvalidRecord("kernel visit operation").into());
         }
@@ -274,6 +276,37 @@ impl KernelReadVisit {
     /// carries its descriptor as the observation's open or directory
     /// candidate.
     pub fn perform(&self, db: &Overlay) -> KernelReadOutcome {
+        if let KernelReadOperation::ReacquireLeaf { serial } = self.operation {
+            let recovered = if serial != self.serial || self.handle.is_some() {
+                Err(OverlayError::Invalid("kernel leaf lookup identity"))
+            } else {
+                db.reacquire_kernel_leaf(self.mount, serial, |root| {
+                    self.facts
+                        .of(root)
+                        .and_then(|facts| facts.live_leaf(serial))
+                        .or_else(|| {
+                            if self.resident.identity().0.to_bytes() != root {
+                                return None;
+                            }
+                            self.resident.live_leaf(serial).ok()
+                        })
+                })
+            };
+            let (decision, result) = match recovered {
+                Ok(Some(owner)) => (Some(KernelReadDecision::Reacquired(owner)), Ok(None)),
+                Ok(None) => (
+                    Some(KernelReadDecision::Needs(vec![Need::LiveLeaf(serial)])),
+                    Ok(None),
+                ),
+                Err(error) => (None, Err(error)),
+            };
+            return KernelReadOutcome {
+                decision,
+                result,
+                open_candidate: None,
+                directory_candidate: None,
+            };
+        }
         let lookup = match &self.operation {
             KernelReadOperation::Lookup { name, .. } => Some(name.as_bytes()),
             _ => None,

@@ -251,7 +251,6 @@ impl Overlay {
             return Err(OverlayError::Invalid("read window"));
         }
         let serial = integer(serial)?;
-        integer(offset)?;
         let layers = self.layers(serial, top, installed)?;
         if layers
             .first()
@@ -271,10 +270,11 @@ impl Overlay {
         if length as usize > READ_WINDOW {
             return Err(OverlayError::Invalid("read window"));
         }
-        integer(offset)?;
         let Some(first) = layers.first() else {
             return Ok(None);
         };
+        // The layer size is a signed SQLite value. Clamp the wire's unsigned
+        // offset to it before using the offsets in any payload queries.
         let start = offset.min(first.size);
         let end = offset.saturating_add(u64::from(length)).min(first.size);
         let mut read = LocalRead {

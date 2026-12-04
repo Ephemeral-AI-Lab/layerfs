@@ -142,6 +142,38 @@ impl Overlay {
         Ok((state, value, local))
     }
 
+    /// Reacquire a leaf's lookup reference under a live mount. The caller
+    /// supplies only the leaf's liveness from this exact immutable base.
+    /// Missing cache facts leave the owner visit unchanged.
+    pub fn reacquire_kernel_leaf(
+        &self,
+        mount: KernelMount,
+        serial: u64,
+        base_live_leaf: impl FnOnce([u8; 32]) -> Option<bool>,
+    ) -> OverlayResult<Option<u64>> {
+        self.atomic(|| {
+            let state = self.check_kernel_attached(mount)?;
+            if state.closed {
+                return Err(OverlayError::Closed);
+            }
+            let live_leaf = match self.inode_at(serial, state.active, state.installed)? {
+                Some(inode) => Some(inode.kind != InodeKind::Directory && inode.nlink != 0),
+                None => base_live_leaf(state.base_root),
+            };
+            match live_leaf {
+                None => Ok(None),
+                Some(false) => Err(OverlayError::Stale),
+                Some(true) => {
+                    self.add_kernel_lookup(mount, serial)?;
+                    let (owner, _, _) = self
+                        .kernel_lookup_row(mount, serial)?
+                        .ok_or(OverlayError::Invalid("missing reacquired kernel lookup"))?;
+                    Ok(Some(owner))
+                }
+            }
+        })
+    }
+
     /// LOOKUP or GETATTR in one visit. The callback is one bounded semantic
     /// decision over current rows and base facts it holds or reads from
     /// memory; it performs no provider I/O. A decision that still needs a

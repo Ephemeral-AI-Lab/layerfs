@@ -36,6 +36,8 @@
 //! Everything still held is given back by [`Kernel::release`], which runs
 //! before the engine mount is revoked.
 mod descriptors;
+mod file_claim;
+pub use file_claim::FileCloseFailure;
 pub mod mutation;
 pub mod names;
 pub mod read;

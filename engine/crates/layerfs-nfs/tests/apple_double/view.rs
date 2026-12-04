@@ -85,7 +85,7 @@ fn a_base_dot_underscore_file_is_listed_read_and_written_like_any_other() {
     assert_eq!(c.lookup(&d, b"._bar").map(|_| ()), Err(NOENT));
 
     // The Commit holds the edited `._foo` and the removal, not the companion.
-    server.close_files();
+    server.close_files().unwrap();
     let done = rig.commit();
     assert!(done.history.is_some(), "{:?}", done.history);
     let view = rig.view([79; 32]);

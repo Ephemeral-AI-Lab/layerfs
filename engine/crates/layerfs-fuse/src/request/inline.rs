@@ -67,7 +67,7 @@ impl KernelFilesystem {
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
                     let services = services.request(&fence)?;
                     let started = std::time::Instant::now();
-                    let forgotten = services.forget(mount, serial, count).await;
+                    let forgotten = services.forget(mount, serial, count, None).await;
                     crate::request::charge(crate::request::Phase::Forget, started);
                     drop(forgotten?);
                     Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())

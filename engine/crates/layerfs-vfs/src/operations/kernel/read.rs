@@ -107,6 +107,8 @@ impl KernelDataVisit {
         })
     }
 }
+type WindowBytes = (Vec<u8>, Option<u64>);
+
 const NO_BASE: ContentError = ContentError::InvalidRecord("kernel window without its base");
 impl KernelWindow {
     fn kind(&self) -> Option<InodeKind> {
@@ -158,13 +160,26 @@ impl KernelWindow {
     /// admitted Store reader and is required when the window `inherits`; it
     /// is read at the root the visit named, never at a later one.
     pub fn finish(
-        mut self,
+        self,
         base: Option<&BaseView>,
         serial: u64,
         offset: u64,
         length: u32,
         link: bool,
     ) -> WorkspaceResult<Result<Vec<u8>, Refusal>> {
+        self.finish_with_len(base, serial, offset, length, link)
+            .map(|answer| answer.map(|(bytes, _)| bytes))
+    }
+
+    /// The bytes and, for a regular file, the logical length of their view.
+    pub(crate) fn finish_with_len(
+        mut self,
+        base: Option<&BaseView>,
+        serial: u64,
+        offset: u64,
+        length: u32,
+        link: bool,
+    ) -> WorkspaceResult<Result<WindowBytes, Refusal>> {
         let base = base.map(|base| base.at(self.root)).transpose()?;
         let base = base.as_deref();
         if self.local.is_none() && self.base.is_none() {
@@ -180,17 +195,23 @@ impl KernelWindow {
             return Ok(Err(refusal));
         }
         Ok(Ok(match (self.local, self.base, link) {
-            (Some(local), _, false) => file_window(base, serial, local)?,
-            (Some(local), _, true) => link_target(base, serial, local)?.as_bytes().to_vec(),
-            (None, _, true) => base.ok_or(NO_BASE)?.readlink(serial)?.as_bytes().to_vec(),
+            (Some(local), _, false) => {
+                let logical_len = local.size;
+                (file_window(base, serial, local)?, Some(logical_len))
+            }
+            (Some(local), _, true) => (link_target(base, serial, local)?.as_bytes().to_vec(), None),
+            (None, _, true) => (
+                base.ok_or(NO_BASE)?.readlink(serial)?.as_bytes().to_vec(),
+                None,
+            ),
             (None, Some(value), false) => match base {
                 Some(base) => {
                     let plan = base.plan_file(value, offset, length)?;
                     let mut data = Vec::with_capacity(plan.length() as usize);
                     plan.emit(&mut data)?;
-                    data
+                    (data, Some(plan.logical_len()))
                 }
-                None if self.length.is_some_and(|end| offset >= end) => Vec::new(),
+                None if self.length.is_some_and(|end| offset >= end) => (Vec::new(), self.length),
                 None => return Err(NO_BASE.into()),
             },
             (None, None, false) => return Err(NO_BASE.into()),

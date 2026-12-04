@@ -13,8 +13,8 @@ use layerfs_vfs::{requests::MutationFailure, ViewStat};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
     },
 };
 
@@ -48,21 +48,30 @@ pub(crate) struct Held {
     pub stat: ViewStat,
     pub tick: u64,
     pub writable: bool,
+    pub users: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
 pub(crate) struct Table {
     /// Serials holding the export's one lookup reference (the root's is implicit).
     pub lookups: HashSet<u64>,
+    /// Shared invalidation marker for each in-flight leaf reacquisition.
+    pub leaf_recoveries: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     /// Directory serial -> the parent it was last seen under.
     pub parents: HashMap<u64, u64>,
     /// File serial -> its implicit descriptor.
     pub files: HashMap<u64, Held>,
+    /// Descriptor ID -> serial for closes removed from the cache but still owed.
+    pub retiring_files: HashMap<u64, u64>,
     /// Directory descriptor -> (directory serial, last use).
     pub directories: HashMap<u64, (u64, u64)>,
     /// Silly-renamed inodes: (directory, client name) -> serial. Their
     /// descriptors are never evicted; their source name is gone.
     pub silly: HashMap<Named, u64>,
+    /// Silly renames that still need to publish their synthetic names.
+    pub pending_silly: HashMap<u64, usize>,
+    /// The first file close whose outcome the export could not confirm.
+    pub file_close_failure: Option<super::FileCloseFailure>,
     /// EXCLUSIVE CREATE: (directory, name) -> (verifier, serial, last use).
     pub verifiers: HashMap<Named, Verified>,
     /// Serial -> the name it was last reached by, kept after its reference
@@ -96,6 +105,13 @@ impl Table {
     /// Serials kept alive by a silly name.
     pub fn pinned(&self, serial: u64) -> bool {
         self.silly.values().any(|held| *held == serial)
+    }
+    /// Files which cannot be retired by cache eviction or a Commit drain.
+    pub fn pinned_files(&self) -> impl Iterator<Item = u64> + '_ {
+        self.silly
+            .values()
+            .copied()
+            .chain(self.pending_silly.keys().copied())
     }
     /// Records that `serial` is reached as `named`.
     pub(crate) fn bind_name(&mut self, named: Named, serial: u64) {
@@ -147,12 +163,6 @@ impl Table {
         }
     }
 }
-/// One opened file as READ and WRITE need it.
-#[derive(Clone, Copy)]
-pub(crate) struct OpenFile {
-    pub handle: u64,
-    pub size: u64,
-}
 /// One kernel mount served over NFS: its ports and its synthetic kernel state.
 pub struct Kernel {
     pub(super) services: Arc<dyn MountServices>,
@@ -161,6 +171,7 @@ pub struct Kernel {
     pub(super) identity: Identity,
     pub(super) handles: SqliteHandles,
     pub(super) table: Mutex<Table>,
+    pub(super) files_drained: Condvar,
     pub(super) requests: AtomicU64,
     /// Mutations whose failure keeps engine custody (possibly a publication
     /// ticket): kept, never released or undone on a guess, as the FUSE
@@ -200,6 +211,7 @@ impl Kernel {
             },
             handles: SqliteHandles::new(mount.owner_id()),
             table: Mutex::default(),
+            files_drained: Condvar::new(),
             requests: AtomicU64::new(1),
             retained: Mutex::default(),
             refuse_apple_double: false,
