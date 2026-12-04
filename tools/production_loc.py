@@ -514,13 +514,18 @@ def api_packages(api: Path) -> list:
     return found
 
 
+def api_javascript_files(api: Path) -> list:
+    """JavaScript files under the active API packages' src/ directories."""
+    files = []
+    for package in api_packages(api):
+        candidates = sorted((package / "src").rglob("*.js"))
+        files.extend(path for path in kept(candidates, package) if path.is_file())
+    return files
+
+
 def api_files(root: Path) -> list:
     """The binding's Rust and each package's src/ JavaScript, in either layout."""
-    files = []
-    api = root / "api"
-    if api.is_dir():
-        for package in api_packages(api):
-            files += kept(sorted((package / "src").rglob("*.js")), package)
+    files = api_javascript_files(root / "api")
     python = root / "api/python/src/layerfs"
     if python.is_dir():
         files.extend(

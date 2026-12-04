@@ -8,7 +8,7 @@
 // Argument shapes come from the table entry, not from this file: `readArguments`
 // walks the entry's own args and visible options.
 
-import { globalOptions, visibleOptions } from "./tools.js";
+import { globalOptions, NONBLANK_IMAGE, visibleOptions } from "./tools.js";
 
 const WHOLE = /^-?[0-9]+$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -74,7 +74,7 @@ function convert(spec, entry, at, value) {
       if (typeof value !== "boolean") refuse(at, "must be true or false");
       return value;
     case "image":
-      if (typeof value !== "string" || value.trim() === "") refuse(at, "must be text that is not blank");
+      if (typeof value !== "string" || !NONBLANK_IMAGE.test(value)) refuse(at, "must be text that is not blank");
       return value;
     case "size":
       return size(at, value);

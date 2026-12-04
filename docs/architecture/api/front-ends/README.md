@@ -96,7 +96,7 @@ unknown call suggests the closest one in its family
 | default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
 | `--progress` | the 19 with `on_progress` | a status line on a terminal stderr, else one JSON line per event on stderr; `LAYERFS_PROGRESS_JSON` forces JSON lines |
-| `--stream[=true|false]` | `workspace exec` | output events to stdout and stderr; no result JSON. `false` is the default; any other value is exit 2. With or without it, `workspace exec` exits with the command's `exit_code` (1 when it does not fit 0 to 255, 0 when there is none) |
+| `--stream`, `--stream=true`, `--stream=false` | `workspace exec` | Bare `--stream` and `--stream=true` pass through output events and suppress the result. Omitting the flag or passing `--stream=false` prints the buffered result in the selected format. Invalid values exit 2. The command’s exit code applies in both output modes (1 outside 0–255, 0 when absent). |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |
 
 `layerfs help [<family> [<call>]]` and `layerfs <family> <call> -h` print

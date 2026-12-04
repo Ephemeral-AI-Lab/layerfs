@@ -15,10 +15,11 @@ const PRUNE = ["machine", "prune"];
 const CREATE = ["sandbox", "create"];
 const DIGEST = `sha256:${"a1".repeat(32)}`;
 const REFERENCE = "registry.example.com/Library/Postgres:17-Bookworm";
-const WRONG = ["", " ", "\t\n", 17, true, { base64: Buffer.from("postgres:17").toString("base64") }, ["postgres:17"]];
+const BLANK = ["", " ", "\t\n", "\u0085", "\u00a0\u3000"];
+const WRONG = [...BLANK, 17, true, { base64: Buffer.from("postgres:17").toString("base64") }, ["postgres:17"]];
 
 test("an image reaches load_image, prune and sandbox_create as it was written", () => {
-  for (const image of [DIGEST, REFERENCE, "B2".padEnd(64, "0")]) {
+  for (const image of [DIGEST, REFERENCE, "B2".padEnd(64, "0"), "\ufeff"]) {
     assert.deepEqual(readArguments(entry(...LOAD), { machine: "docker", image }), {
       positionals: ["docker", image],
       options: {},
@@ -68,7 +69,14 @@ test("the three schemas advertise image as text that is not blank", () => {
     [CREATE, false],
   ]) {
     const { inputSchema } = toolFor(entry(family, name));
-    assert.deepEqual([inputSchema.properties.image.type, inputSchema.properties.image.pattern], ["string", "\\S"]);
+    const { type, pattern } = inputSchema.properties.image;
+    assert.equal(type, "string");
+    const nonblank = new RegExp(pattern);
+    for (const image of BLANK) {
+      assert.equal(nonblank.test(image), false, JSON.stringify(image));
+    }
+    assert.equal(nonblank.test(REFERENCE), true);
+    assert.equal(nonblank.test("\ufeff"), true);
     assert.equal(inputSchema.required.includes("image"), required, `${family}.${name}`);
   }
 });
@@ -84,10 +92,12 @@ test("machine_prune with an image reaches the library, which answers with its ow
     };
     assert.equal((await prune(DIGEST)).error, "Unavailable", "the machine is not running");
     assert.equal((await prune(REFERENCE)).error, "InvalidInput", "the library checks the image itself");
-    await assert.rejects(
-      call(server.client, "machine_prune", { machine: "docker", image: " " }),
-      (error) => error.code === -32602 && /must be text that is not blank/.test(error.message),
-    );
+    for (const image of BLANK) {
+      await assert.rejects(
+        call(server.client, "machine_prune", { machine: "docker", image }),
+        (error) => error.code === -32602 && /must be text that is not blank/.test(error.message),
+      );
+    }
   } finally {
     await server.close();
     box.remove();
