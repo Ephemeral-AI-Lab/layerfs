@@ -80,14 +80,20 @@ impl Rules {
 
     /// Reads files once, in forward include order, to preserve admission and
     /// errors. A missing file consumes one slot and contributes no rules.
+    /// Only a file's rule and include lines are kept, and its source is
+    /// released before its includes are read (#273), so a load holds at
+    /// most one file's source at a time.
     fn discover(
         name: &str,
         text: String,
         read: &mut dyn FnMut(&str) -> ContentResult<Option<String>>,
         files: &mut BTreeMap<String, String>,
     ) -> ContentResult<()> {
+        let kept = rule_lines(&text);
+        drop(text);
+        let text = kept;
         files.insert(name.to_owned(), String::new());
-        for include in text.split('\n').map(str::trim).filter_map(include_name) {
+        for include in text.split('\n').filter_map(include_name) {
             if files.len() < MAXIMUM_RULE_FILES && !files.contains_key(include) {
                 let text = read(&format!("/{include}"))?.unwrap_or_default();
                 Self::discover(include, text, read, files)?;
@@ -119,11 +125,26 @@ impl Rules {
     /// The deciding rule for an absolute path, if any.
     pub fn matching(&self, path: &str) -> Option<&Rule> {
         let path: Vec<char> = path.trim_start_matches('/').chars().collect();
+        // One pair of state rows serves every rule of the lookup (#273).
+        let mut rows = Rows::default();
         self.rules
             .iter()
-            .rfind(|rule| rule.matches(&path, false))
+            .rfind(|rule| rule.matches(&path, false, &mut rows))
             .filter(|rule| !rule.negated)
     }
+}
+
+/// The trimmed lines of `text` that are neither blank nor comments, each
+/// ending in `\n`: what [`Rules::append_latest_first`] reads of a file.
+fn rule_lines(text: &str) -> String {
+    let mut kept = String::new();
+    for line in text.split('\n').map(str::trim) {
+        if !line.is_empty() && !line.starts_with('#') {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
 }
 
 fn include_name(line: &str) -> Option<&str> {
@@ -181,44 +202,51 @@ impl Rule {
     /// of its parent directories.
     pub fn matches_path(&self, path: &str) -> bool {
         let path: Vec<char> = path.trim_start_matches('/').chars().collect();
-        self.matches(&path, true)
+        self.matches(&path, true, &mut Rows::default())
     }
 
     /// Matches a whole run of names: starting at the path start (anchored) or
     /// after any `/`, ending at the path end or, unless `whole`, before a `/`.
-    fn matches(&self, path: &[char], whole: bool) -> bool {
-        let starts = std::iter::once(0).chain(if self.anchored {
-            Vec::new()
-        } else {
-            (0..path.len())
+    fn matches(&self, path: &[char], whole: bool, rows: &mut Rows) -> bool {
+        if self.matches_from(path, 0, whole, rows) {
+            return true;
+        }
+        !self.anchored
+            && (0..path.len())
                 .filter(|&i| path[i] == '/')
-                .map(|i| i + 1)
-                .collect()
-        });
-        starts
-            .into_iter()
-            .any(|start| self.matches_from(path, start, whole))
+                .any(|i| self.matches_from(path, i + 1, whole, rows))
     }
 
-    fn matches_from(&self, path: &[char], start: usize, whole: bool) -> bool {
+    /// The positions each token reaches from `start`, in two rows reused
+    /// across tokens, starts and rules; it stops at the first token that
+    /// reaches none, after which no later token can reach one (#273).
+    fn matches_from(&self, path: &[char], start: usize, whole: bool, rows: &mut Rows) -> bool {
         let n = path.len();
-        let mut current = vec![false; n + 1];
+        let Rows { current, next } = rows;
+        current.clear();
+        current.resize(n + 1, false);
         current[start] = true;
+        let mut first = Some(start);
         for token in &self.tokens {
-            let mut next = vec![false; n + 1];
+            let Some(from) = first else {
+                return false;
+            };
+            next.clear();
+            next.resize(n + 1, false);
             match token {
                 Token::Char(c) => {
-                    for p in 0..n {
+                    for p in from..n {
                         next[p + 1] = current[p] && path[p] == *c;
                     }
                 }
                 Token::One => {
-                    for p in 0..n {
+                    for p in from..n {
                         next[p + 1] = current[p] && path[p] != '/';
                     }
                 }
                 Token::Name => {
-                    for p in 0..=n {
+                    let mut p = from;
+                    while p <= n {
                         if current[p] {
                             next[p] = true;
                             let mut q = p;
@@ -227,26 +255,31 @@ impl Rule {
                                 next[q] = true;
                             }
                         }
+                        p += 1;
                     }
                 }
-                Token::Any => {
-                    if let Some(first) = current.iter().position(|reached| *reached) {
-                        next[first..].iter_mut().for_each(|reached| *reached = true);
-                    }
-                }
+                Token::Any => next[from..].fill(true),
                 Token::Directories => {
-                    if let Some(first) = current.iter().position(|reached| *reached) {
-                        next.clone_from(&current);
-                        for p in first..n {
-                            if path[p] == '/' {
-                                next[p + 1] = true;
-                            }
+                    next.copy_from_slice(current);
+                    for p in from..n {
+                        if path[p] == '/' {
+                            next[p + 1] = true;
                         }
                     }
                 }
             }
-            current = next;
+            std::mem::swap(current, next);
+            first = current.iter().position(|reached| *reached);
         }
-        (0..=n).any(|p| current[p] && (p == n || (!whole && path[p] == '/')))
+        first.is_some_and(|from| {
+            (from..=n).any(|p| current[p] && (p == n || (!whole && path[p] == '/')))
+        })
     }
+}
+
+/// The matcher's two state rows: positions reached before and after a token.
+#[derive(Default)]
+struct Rows {
+    current: Vec<bool>,
+    next: Vec<bool>,
 }
