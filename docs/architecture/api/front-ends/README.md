@@ -96,7 +96,7 @@ unknown call suggests the closest one in its family
 | default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
 | `--progress` | the 19 with `on_progress` | a status line on a terminal stderr, else one JSON line per event on stderr; `LAYERFS_PROGRESS_JSON` forces JSON lines |
-| `--stream` | `workspace exec` | output events to stdout and stderr; no result JSON. With or without it, `workspace exec` exits with the command's `exit_code` (1 when it does not fit 0 to 255, 0 when there is none) |
+| `--stream[=true|false]` | `workspace exec` | output events to stdout and stderr; no result JSON. `false` is the default; any other value is exit 2. With or without it, `workspace exec` exits with the command's `exit_code` (1 when it does not fit 0 to 255, 0 when there is none) |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |
 
 `layerfs help [<family> [<call>]]` and `layerfs <family> <call> -h` print
@@ -174,7 +174,8 @@ Build first (`--no-run`), then each under a 120 s wall limit.
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`exit_codes.rs`](../../../../api/crates/layerfs-cli/tests/command_line/exit_codes.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line exit_codes` | Unix | 0, 2 and 125 as above |
-| [`stream.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream.rs), [`stream_exit.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream_exit.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec stream --test exec stream_exit` | Unix; `stream.rs`'s live half needs `LAYERFS_DAEMON`, else `NOT_RUN`; `stream_exit.rs` uses a stand-in worker | `--stream` passes output; `workspace exec` exits with the command's code with or without it |
+| [`stream_flag.rs`](../../../../api/crates/layerfs-cli/tests/command_line/stream_flag.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line stream_flag` | any | `--stream`, `--stream=true` and `--stream=false`; another value is a wrong command line |
+| [`stream.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream.rs), [`stream_exit.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream_exit.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec stream --test exec stream_exit` | Unix; `stream.rs`'s live half needs `LAYERFS_DAEMON`, else `NOT_RUN`; `stream_exit.rs` uses a stand-in worker | `--stream` and `--stream=true` pass output through and `--stream=false` prints the result; `workspace exec` exits with the command's code with or without it |
 | [`report.rs`](../../../../api/crates/layerfs-cli/tests/doctor_output/report.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test doctor_output report` | Unix | `layerfs home doctor` prints one report and changes nothing; `home leftovers` and `home prune` exit 2 |
 | [`progress.rs`](../../../../api/crates/layerfs-cli/tests/command_line/progress.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line progress` | Unix | progress lines on stderr; refusal before any event; closed stderr |
 | [`discovery.rs`](../../../../api/crates/layerfs-cli/tests/help/discovery.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test help discovery` | Unix | `--version --json`, `help --json` without a home |

@@ -223,10 +223,6 @@ fn parse_with(
                 }
             }
             "--progress" if call.arg("on_progress").is_some() => switches.progress = true,
-            "--stream" if call.arg("stream").is_some() => {
-                switches.stream = true;
-                fields.push(("stream".to_owned(), SdkValue::Bool(true)));
-            }
             "--from" if call.args.iter().any(piped) => from = Some(take(&mut i)?),
             "--patch" if call.family == "file" && call.call == "apply" => {
                 let has_path = inline.is_some()
@@ -376,6 +372,11 @@ fn parse_with(
             }
         }
     }
+    // `--stream` is a Boolean option like the others: the renderer follows the
+    // value the library is given, not the presence of the flag
+    switches.stream = fields
+        .iter()
+        .any(|(name, value)| name == "stream" && matches!(value, SdkValue::Bool(true)));
     if (scope_branch.is_some() || scope_project.is_some()) && scope_folder.is_none() {
         return Err(usage("--scope-branch and --scope-project need --scope"));
     }
