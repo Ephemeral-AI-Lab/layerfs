@@ -113,6 +113,12 @@ keeps being committed also keeps Cargo's outdated copies, which Cargo never
 deletes (one S1 piece held four builds of most crates: build, check, clippy,
 test).
 
+A Commit does not save a change to a file's time alone (STORAGE_BATCH_SPEC
+§4.8). A Cargo file rewritten with the same bytes and a new time, such as a
+build script's empty `invoked.timestamp`, comes back with its older time
+after a remount. Cargo may then redo that unit; it never takes a stale
+artifact as fresh.
+
 Cargo reads source from one mount and writes build output to the other as
 ordinary folders. `--writeback` lets the kernel cache writes, which build
 output tolerates. If the Sandbox does not apply the image's `Env` (Sandboxes
@@ -240,6 +246,27 @@ A refreshed `base` keeps every earlier build as Branch history, which
 `store compact` cannot reclaim (it reclaims removed Branches only). To drop
 old builds, rebuild into a new Branch name and remove the old one, or
 recreate the build Store.
+
+### Recurring builds
+
+A build that runs again and again on the same paths (`main`'s test
+baseline, a nightly) keeps its target warm in the Store, not in a mounted
+Workspace:
+
+1. Mount the job's target Branch (`--writeback`) at the same name every run.
+2. Build, then commit the target once the build and lints are done, before
+   the tests write into it.
+3. Unmount with `--discard`: after the commit it drops only what the tests
+   wrote; in a run that failed before its commit it drops the whole build,
+   so the Branch keeps the last good one.
+4. Every few runs (about ten), fork a new target Branch from `base`, remove
+   the old one, and run `store compact` in a quiet window: each run's commit
+   otherwise stays as history.
+
+Measured on LayerFS's full test build (`cargo build --workspace --tests`,
+2026-12-05): the target held 27.7 GB on the Sandbox's disk while it stayed
+mounted between runs. Its first commit took 545 s and stored 5.2 GB in the
+build Store, about 5× smaller. Unmounting freed the 27.7 GB.
 
 ## Two agents on one Branch
 

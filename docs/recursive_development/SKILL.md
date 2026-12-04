@@ -75,7 +75,12 @@ it.
    `workspace status` (`branch_moved`), before any step that needs the
    current Branch. `file read` and `file grep` see committed state only.
 6. **Commit source always; build output only when a later step starts from
-   it** (a handoff, continuing on the Branch, a refreshed base). Commit the
+   it** (a handoff, continuing on the Branch, a refreshed base, the next run
+   of a recurring build such as `main`'s test baseline). Never keep a build
+   Workspace mounted between runs to keep it warm: its whole overlay stays on
+   the Sandbox's local disk and blocks `store compact`, while a commit stores
+   it compressed and the next run mounts it warm
+   ([rust.md](references/postgresql/rust.md#recurring-builds)). Commit the
    build worth keeping first, then run tests and lints, then end the build
    Workspace with `workspace unmount --discard`: the verification output goes
    and the committed build stays. `--discard` drops every uncommitted change
@@ -121,7 +126,9 @@ it.
     (it is refused `InUse` otherwise), as a run's closing step. A removed
     Branch's name stays taken until compaction; `project hide-path` frees no
     bytes; old Commits of a kept Branch are never reclaimed
-    ([compaction.md](references/postgresql/compaction.md)). Remove a working
+    ([compaction.md](references/postgresql/compaction.md)), so a Branch that
+    takes a build Commit on every run is replaced by a fresh fork of `base`
+    every few runs. Remove a working
     Sandbox only when nobody else uses it; a lost one is recreated at once
     (rule 14).
 14. **A lost Sandbox is recreated at once, by whoever finds it.** A restart
@@ -198,7 +205,8 @@ Find a file with `file glob` before guessing a path.
 
 A Workspace that stays mounted keeps its overlay file at the largest size it
 reached until unmount, and does not see the Branch move until it commits
-(rule 5).
+(rule 5). Staying warm for the next run of the same job is not one of these
+cases: commit and unmount (rule 6).
 
 ## References
 
