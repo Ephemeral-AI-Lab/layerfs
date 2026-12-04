@@ -8,11 +8,21 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::commit::{diff, CommitDiff};
 
 /// One path that differs; `change` is added, modified or removed.
+/// `metadata_fields` names which saved metadata differs (`mode`, `mtime`).
 const ROW: Form = Form::of(
     &["path", "change"],
     &[],
-    &["path", "change", "type", "content", "metadata", "identity"],
-);
+    &[
+        "path",
+        "change",
+        "type",
+        "content",
+        "metadata",
+        "metadata_fields",
+        "identity",
+    ],
+)
+.parts(&[("metadata_fields", Part::Scalars("field"))]);
 /// One line of a `--with patch` hunk list: `op` and `text` in both forms,
 /// a blank line's empty `text` too.
 const HUNK: Form = Form::of(&["op", "text"], &[], &["op", "text"]);

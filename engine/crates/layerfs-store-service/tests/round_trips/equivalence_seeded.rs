@@ -24,8 +24,8 @@
 //!   and `newCanonical` and `logical` are compared;
 //! * the order of blame `origins`, kept in id order: each run checks that
 //!   order, and the transcript compares the set;
-//! * times taken by a call (`time`, `*_ms`, `*Ms`, `*At`, a `modifiedMs` at
-//!   or after setup): dropped.
+//! * times taken by a call (`time`, `*_ms`, `*Ms`, `*At`, a `modifiedMs` or
+//!   `modifiedNs` at or after setup): dropped.
 //!
 //! Everything else compares as returned, inode serials and marker frontiers
 //! included. Continuation tokens are decoded and their query and state
@@ -364,6 +364,8 @@ impl Canon {
                 Some("time") => "<time>".into(),
                 Some("modifiedMs") if *n >= self.after => "<written>".into(),
                 Some("modifiedMs") => n.to_string(),
+                Some("modifiedNs") if *n / 1_000_000 >= self.after => "<written>".into(),
+                Some("modifiedNs") => n.to_string(),
                 Some(k) if k.ends_with("_ms") || k.ends_with("Ms") || k.ends_with("At") => {
                     "<time>".into()
                 }

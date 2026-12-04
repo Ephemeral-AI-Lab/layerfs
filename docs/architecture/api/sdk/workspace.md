@@ -423,7 +423,8 @@ When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
 decided, the first 20, then `overwritten_count`); `--force` commits over the
 moved head instead, and the long form's `displaced` is the head it
-replaced. Nothing to commit answers the head with `unchanged: true`. The
+replaced. Nothing to commit answers the head with `unchanged: true`.
+A change to a modification time alone (`touch`, `utimes`) is not a change: the mount shows the new time until it is unmounted, but the Commit does not save it, and with nothing else to commit it answers `unchanged: true` (STORAGE_BATCH_SPEC §4.8, #360 item 2; layerfs-project#280). A Commit that also changes the file's bytes or mode saves its time with them. The
 long form adds `outcome`, `branch`, `parent` (the Commit before it, or for a
 Branch's first Commit the publication it was forked at; null when
 unchanged), `root`, `message`, `created_at` and `merged_from`. `--expected

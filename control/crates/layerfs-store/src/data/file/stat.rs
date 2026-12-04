@@ -1,5 +1,5 @@
 //! `file.stat`: one path's kind, size, mode and Commit.
-use super::read::{date, octal, pin, run, take};
+use super::read::{modified, octal, pin, run, take};
 use super::requests::FileStat;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
@@ -21,6 +21,6 @@ pub fn stat(home: &Path, events: &mut Events<'_>, request: &FileStat) -> Outcome
         ("root", take(&value, "root")),
         ("path", take(&value, "path")),
         ("inode", take(&value, "inode")),
-        ("modified_at", date(value.get("modifiedMs"))),
+        ("modified_at", modified(&value)),
     ]))
 }

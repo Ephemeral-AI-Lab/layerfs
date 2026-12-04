@@ -221,6 +221,49 @@ fn directory_metadata_is_emitted_and_counted_by_both_diff_routes() {
     fixture.cleanup();
 }
 
+/// layerfs-project#280: a changed row names which saved metadata differs. A
+/// file whose content was edited and then restored keeps the edit's time,
+/// so only its `mtime` differs; a chmod names `mode`.
+#[test]
+fn metadata_fields_name_what_differs() {
+    let fixture = Fixture::new("sdk-diff-metadata-fields", |source| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(source.join("restored"), b"same\n").unwrap();
+        fs::write(source.join("mode"), b"mode\n").unwrap();
+        fs::set_permissions(source.join("mode"), fs::Permissions::from_mode(0o644)).unwrap();
+        2
+    });
+    fixture.fork("changed");
+    fixture.apply("changed", vec![write("/restored", b"edited\n")]);
+    fixture.apply("changed", vec![write("/restored", b"same\n")]);
+    fixture.chmod("changed", "/mode", 0o600);
+    let page = diff(&fixture, "changed", 10, None);
+    let find = |path: &str| {
+        items(&page)
+            .iter()
+            .find(|item| item.get_text("path") == Some(path))
+            .cloned()
+            .unwrap_or_else(|| panic!("{path} is not listed: {page:?}"))
+    };
+    let fields = |item: &SdkValue| match item.get("metadataFields") {
+        Some(SdkValue::List(fields)) => fields
+            .iter()
+            .map(|field| match field {
+                SdkValue::Text(field) => field.clone(),
+                other => panic!("a field name: {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("no metadataFields: {other:?}"),
+    };
+    let restored = find("/restored");
+    assert!(!restored.get_bool("content") && restored.get_bool("metadata"));
+    assert_eq!(fields(&restored), ["mtime"]);
+    let mode = find("/mode");
+    assert!(!mode.get_bool("content") && mode.get_bool("metadata"));
+    assert!(fields(&mode).contains(&"mode".to_owned()), "{mode:?}");
+    fixture.cleanup();
+}
+
 #[test]
 fn traversal_continues_at_64_and_65_children_in_component_order() {
     for count in [64usize, 65] {

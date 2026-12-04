@@ -75,6 +75,7 @@ fn render(value: &SdkValue, out: &mut String) {
                             | "newStoredBytes"
                             | "newMetadataBytes"
                             | "modifiedMs"
+                            | "modifiedNs"
                     )
                 {
                     out.push_str("<varies>");

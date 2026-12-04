@@ -639,7 +639,8 @@ $ layerfs branch remove shop/api merged
   path `added`). `--path P` keeps only `P` and what is under it. A row's
   short form is `{ path, change }` (`added`, `removed`, `modified`, …);
   its long form adds `type`, `content`, `metadata` and `identity` (which of
-  them differ). `--with patch` adds each changed text file's lines as
+  them differ), and `metadata_fields`, the saved metadata that differs
+  (`mode`, `mtime`). `--with patch` adds each changed text file's lines as
   `hunks` (rows `{op, text}`, `op` one of `' '`, `-`, `+`; both keys in
   the short form, a blank line's empty `text` too; an added file's lines
   all `+`, a removed file's all `-`; every `\n` ends a line) and
@@ -795,7 +796,8 @@ leaves WAL frames from other openers in place.
   and its `size` instead of `text` (the short form shows `size` only then;
   the long form always). `stat` answers `type` (`file`, `dir` or `symlink`), `size` and
   `mode` as octal text (`"0644"`); the long form adds `inode` and
-  `modified_at`. `blame` answers `ranges` (`{start, end, commit}`, runs of
+  `modified_at`, the saved time to the nanosecond
+  (`2026-12-02T00:22:21.136661629Z`). `blame` answers `ranges` (`{start, end, commit}`, runs of
   lines with one owner; a range without `commit` has none found) and
   `commits` (each owner once: `{commit, message}`, the long form adds
   `created_at`), `next_line`, and `partial` when its history budget ran out
@@ -1314,7 +1316,11 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   first 20) and `overwritten_count` past those; long: `outcome`, `branch`,
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
-  `created_at`, `merged_from`, `displaced`.
+  `created_at`, `merged_from`, `displaced`. A change to a modification
+  time alone (`touch`) is shown in the mount until unmount but not saved:
+  with nothing else to commit the answer is `unchanged: true`
+  (STORAGE_BATCH_SPEC §4.8; layerfs-project#280); a Commit that also
+  changes the bytes or mode saves the time with them.
   `--expected C` refuses `Conflict` unless the Branch's head is `C`, a
   Commit id or a prefix of 8 or more of its characters resolved as
   `commit get` resolves it (a prefix several Commits start with is

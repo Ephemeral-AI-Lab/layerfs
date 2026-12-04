@@ -123,6 +123,17 @@ pub fn stat(cached: &Cached, snap: &Snap, path: &str, entry: Option<EntryFacts>)
                     + i64::from(metadata.mtime_nanoseconds / 1_000_000),
             ),
         ),
+        // The same time to the nanosecond, as saved: two times that differ
+        // below a millisecond still read apart (layerfs-project#280).
+        (
+            "modifiedNs",
+            SdkValue::Int(
+                metadata
+                    .mtime_seconds
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(i64::from(metadata.mtime_nanoseconds)),
+            ),
+        ),
     ]);
     answer(fields)
 }

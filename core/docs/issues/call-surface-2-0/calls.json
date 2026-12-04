@@ -5080,6 +5080,7 @@
        "type",
        "content",
        "metadata",
+       "metadata_fields",
        "identity"
       ]
      },
@@ -5088,7 +5089,7 @@
        "{\"items\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\"}]}",
        "more pages: {\"items\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\"}],\"next_cursor\":\"L3NyYy9hcHAudHM\"}"
       ],
-      "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\",\"content\":true,\"metadata\":false,\"identity\":false}],\"next_cursor\":null,\"from\":\"32ab9e01\",\"to\":\"5c77a1d0\",\"from_root\":\"9f3c0b7a\",\"to_root\":\"c41d77e2\"}"
+      "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\",\"content\":true,\"metadata\":false,\"metadata_fields\":[],\"identity\":false}],\"next_cursor\":null,\"from\":\"32ab9e01\",\"to\":\"5c77a1d0\",\"from_root\":\"9f3c0b7a\",\"to_root\":\"c41d77e2\"}"
      },
      "dropped": [
       {

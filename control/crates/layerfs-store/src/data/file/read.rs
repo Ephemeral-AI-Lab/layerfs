@@ -42,6 +42,16 @@ pub(super) fn pin(value: &SdkValue) -> SdkValue {
     value.get("at").map_or(SdkValue::Null, |at| take(at, "id"))
 }
 
+/// A saved file time as a date to the nanosecond (`modifiedNs`), or to the
+/// second from `modifiedMs` when the answer has no nanoseconds (an older
+/// worker); null when there is neither.
+pub(super) fn modified(value: &SdkValue) -> SdkValue {
+    match value.get("modifiedNs") {
+        Some(SdkValue::Int(ns)) => SdkValue::text(layerfs_home::reply::time::iso_nanos(*ns)),
+        _ => date(value.get("modifiedMs")),
+    }
+}
+
 /// A time in milliseconds as a date; null when there is none.
 pub(super) fn date(ms: Option<&SdkValue>) -> SdkValue {
     match ms {

@@ -17,6 +17,7 @@ use layerfs_content::compare::{
     PathChange, Plan,
 };
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::attribute::read_portable;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::AuthenticatedObjects;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -105,19 +106,29 @@ pub(crate) fn change(
     let shown = change.right.or(change.left).map(|entry| entry.value.kind);
     let (mut content, mut identity, mut metadata, mut lines) =
         (false, false, false, SdkValue::Null);
+    let mut fields = Vec::new();
     let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
     let mut omitted = false;
     if let (Some(l), Some(r)) = (change.left, change.right) {
         let directories = l.value.kind == InodeKind::Directory && l.value.kind == r.value.kind;
         identity = l.serial != r.serial;
-        metadata = !same_metadata(
-            reader,
-            l.value.kind,
-            l.value.metadata_root,
-            r.value.metadata_root,
-            &mut work,
-        )
-        .map_err(args::content)?;
+        // Which portable field differs, mode or mtime, not only that one
+        // does (layerfs-project#280); equal fields cost no read.
+        if l.value.metadata_root != r.value.metadata_root {
+            let before = read_portable(reader, l.value.metadata_root, l.value.kind, &mut work)
+                .map_err(args::content)?;
+            let after = read_portable(reader, r.value.metadata_root, r.value.kind, &mut work)
+                .map_err(args::content)?;
+            if before.mode != after.mode {
+                fields.push(SdkValue::text("mode"));
+            }
+            if (before.mtime_seconds, before.mtime_nanoseconds)
+                != (after.mtime_seconds, after.mtime_nanoseconds)
+            {
+                fields.push(SdkValue::text("mtime"));
+            }
+        }
+        metadata = !fields.is_empty();
         if directories && !identity && !metadata {
             return Ok(None);
         }
@@ -164,6 +175,7 @@ pub(crate) fn change(
         ("content", SdkValue::Bool(content)),
         ("identity", SdkValue::Bool(identity)),
         ("metadata", SdkValue::Bool(metadata)),
+        ("metadataFields", SdkValue::List(fields)),
         ("hunks", lines),
         ("hunksOmitted", SdkValue::Bool(omitted)),
     ])))

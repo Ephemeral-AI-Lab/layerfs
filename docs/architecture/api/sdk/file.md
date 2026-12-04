@@ -129,7 +129,11 @@ Node    await layerfs.file.stat(project, branch, path, { at })
 | call | writes one call-log line; MCP `admin` |
 
 `type` is `file`, `dir` or `symlink`; `mode` is octal text (`"0644"`). The
-long form adds `inode` (the entry's stable serial) and `modified_at`.
+long form adds `inode` (the entry's stable serial) and `modified_at`, the
+saved modification time in UTC to the nanosecond, always with nine
+fractional digits (`2026-12-02T00:22:21.136661629Z`), so two times that
+differ below a second read apart (layerfs-project#280). The SDK answer
+carries it as `modifiedNs` beside `modifiedMs`.
 
 ```console
 $ layerfs file stat shop/api agent /docs/a.txt

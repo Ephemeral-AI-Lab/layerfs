@@ -146,7 +146,7 @@ Node    await layerfs.commit.diff(project, ref, { from, path, limit, cursor, wit
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor, from, to, from_root, to_root` |
 | `items[]` short | `path`, `change` |
-| `items[]` long | `path, change, type, content, metadata, identity` |
+| `items[]` long | `path, change, type, content, metadata, metadata_fields, identity` |
 | `--with patch` | adds `hunks`, `hunks_omitted` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
@@ -157,7 +157,11 @@ Commit, and for `main`'s first publication the empty tree (every path
 `added`); `main`, which has no fork, is compared as its head Commit is.
 `--path P` keeps only `P` and what is under it. A row's short form is
 `{ path, change }` (`added`, `removed`, `modified`); its long form adds
-`type`, `content`, `metadata` and `identity` (which of them differ). A
+`type`, `content`, `metadata` and `identity` (which of them differ), and
+`metadata_fields`, the saved metadata that differs: `mode`, `mtime` or both
+(empty when `metadata` is false). A file whose bytes were changed and then
+restored keeps the time of the edit, so it reads `content: false`,
+`metadata: true`, `metadata_fields: ["mtime"]` (layerfs-project#280). A
 folder whose only change is in its children is not listed.
 
 `--with patch` adds each changed text file's lines as `hunks` (rows

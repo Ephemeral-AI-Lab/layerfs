@@ -159,6 +159,7 @@ fn row(item: SdkValue) -> SdkValue {
         ("type", take("type")),
         ("content", take("content")),
         ("metadata", take("metadata")),
+        ("metadataFields", take("metadataFields")),
         ("identity", take("identity")),
         ("hunks", take("hunks")),
         ("hunksOmitted", take("hunksOmitted")),

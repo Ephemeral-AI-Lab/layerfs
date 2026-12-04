@@ -1,5 +1,6 @@
 //! Times as results show them (call surface 2.0): a `*_at` key is ISO-8601
-//! in UTC, to the second.
+//! in UTC, to the second; a saved file time ([`iso_nanos`]) to the
+//! nanosecond.
 
 /// Milliseconds since 1970 as `2026-11-18T09:16:59Z`; a time before 1970
 /// answers 1970's first second.
@@ -26,5 +27,19 @@ pub fn iso(ms: i64) -> String {
         rest / 3600,
         rest % 3600 / 60,
         rest % 60
+    )
+}
+
+/// Nanoseconds since 1970 as `2026-12-02T00:22:21.136661629Z`, always with
+/// nine fractional digits, so two saved file times that differ below a
+/// second read apart (layerfs-project#280); a time before 1970 answers
+/// 1970's first second.
+pub fn iso_nanos(ns: i64) -> String {
+    let ns = ns.max(0);
+    let second = iso((ns / 1_000_000_000).saturating_mul(1000));
+    format!(
+        "{}.{:09}Z",
+        second.trim_end_matches('Z'),
+        ns % 1_000_000_000
     )
 }

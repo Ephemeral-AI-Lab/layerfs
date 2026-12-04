@@ -179,9 +179,14 @@ fn reads_answer_text_binary_windows_and_octal_modes_at_a_head_or_a_prefix() {
     );
     assert_eq!(stat.get_text("type"), Some("file"));
     assert_eq!(stat.get_text("mode"), Some("0644"));
+    // to the nanosecond, as saved (layerfs-project#280): `…:SS.nnnnnnnnnZ`
     assert!(
-        stat.get_text("modified_at")
-            .is_some_and(|at| at.ends_with('Z')),
+        stat.get_text("modified_at").is_some_and(|at| at
+            .strip_suffix('Z')
+            .and_then(|at| at.rsplit_once('.'))
+            .is_some_and(
+                |(_, fraction)| fraction.len() == 9 && fraction.bytes().all(|b| b.is_ascii_digit())
+            )),
         "{stat:?}"
     );
     // a window of more than 2000 lines is refused
