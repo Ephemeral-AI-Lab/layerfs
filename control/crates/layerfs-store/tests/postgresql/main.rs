@@ -3,3 +3,4 @@ mod observed_reach;
 mod repair;
 mod status;
 mod url_corpus;
+mod verify_identity;

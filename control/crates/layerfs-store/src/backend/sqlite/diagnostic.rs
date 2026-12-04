@@ -29,17 +29,28 @@ pub fn verify(
         identity.cursor_key,
     )
     .map_err(|error| {
+        let cancelled = options
+            .cancelled
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let malformed = matches!(error, layerfs_storage::port::PersistenceError::Malformed);
         // A file that holds another Store's id is refused, but it is not damage:
-        // only a file whose own id matches and still fails validation is.
-        if matches!(error, layerfs_storage::port::PersistenceError::Malformed)
-            && !options
-                .cancelled
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-            && !matches!(
+        // only a file whose own id matches and still fails validation is. A
+        // damaged id value reads the same as another Store's id, so the
+        // mismatch is named as unchecked, never left to read as no problem
+        // found (layerfs-project#285).
+        let other_store = malformed
+            && !cancelled
+            && matches!(
                 layerfs_persistence::SqliteHandles::diagnostic_identity(path, &identity.binding),
                 Ok(false)
-            )
-        {
+            );
+        if other_store {
+            observer(Observation::new(
+                "store.identity",
+                Outcome::Unknown,
+                "the file records another Store's identity, or its identity row is damaged; logical integrity checks were not started",
+            ));
+        } else if malformed && !cancelled {
             observer(Observation::new(
                 "store.schema.admission",
                 Outcome::Fail,
@@ -48,11 +59,15 @@ pub fn verify(
         }
         if project.is_none()
             && !matches!(error, layerfs_storage::port::PersistenceError::Busy)
-            && !options
-                .cancelled
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            && !cancelled
         {
             let _ = layerfs_persistence::diagnostic::sqlite_structure(path, options, observer);
+        }
+        if other_store {
+            return refused(
+                "Unavailable",
+                "SQLite authority admission did not pass: the file records another Store's identity; logical integrity checks were not started",
+            );
         }
         open_refusal(error)
     })?;
