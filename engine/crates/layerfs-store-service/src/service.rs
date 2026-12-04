@@ -50,8 +50,9 @@ pub enum NamedBindFailure {
 /// Private Workspaces one open Store's calls may bind at once: the admission
 /// of the SDK binding, whose Node front end runs a thread per call.
 pub const CALLS: usize = 64;
-/// The Store's shared immutable-object cache, as a daemon's.
-const CACHE_BYTES: usize = 64 * 1024;
+/// The Store's shared immutable-object cache, sized to enable VFS sequential
+/// read-ahead (`READ_AHEAD_CACHE = 16 MiB`) while bounding pooled worker RSS.
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Each private overlay's page cache, as a daemon's: 4 MiB, four 4 KiB pages
 /// per byte of one write window's payload, so a window's transaction does not
 /// spill half way through it.
