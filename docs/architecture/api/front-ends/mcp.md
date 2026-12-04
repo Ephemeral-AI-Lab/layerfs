@@ -238,7 +238,7 @@ command's output to this process's stdout, which carries the protocol.
 | `Int` | integer, or decimal string | a string keeps a whole number beyond ±(2^53−1) exact; a JSON number outside it is refused, not rounded |
 | `Size` | integer, or string | `512M`, `8G` |
 | `Bool` | boolean | |
-| `Image` | string | a sha256: image digest, a Docker image id, or a Docker reference such as `postgres:17-bookworm`; blank text is refused |
+| `Image` | string | a sha256: image digest, a Docker image id, or a Docker reference such as `postgres:17-bookworm`; text consisting only of Unicode whitespace is refused using the [same rule as the Rust API](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
 | `Content` | string, or `{ "base64": "..." }` | bytes on the wire |
 | `Json` | any JSON value | nested `{ "base64": … }` content is read as bytes by the library |
 

@@ -16,6 +16,9 @@
 //            stdout, which carries the protocol.
 
 const WHOLE = /^-?[0-9]+$/;
+// Rust's str::trim uses Unicode White_Space. Explicit ranges also work
+// in JSON Schema validators that compile patterns without Unicode mode.
+export const NONBLANK_IMAGE = /[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
 
 /** Functions never cross the protocol; `stream: true` would corrupt stdout. */
 const HIDDEN_OPTIONS = new Set(["stream"]);
@@ -34,7 +37,7 @@ const COMMON = {
   bool: { type: "boolean" },
   image: {
     type: "string",
-    pattern: "\\S",
+    pattern: NONBLANK_IMAGE.source,
     description: "a sha256: image digest, a Docker image id, or a Docker reference such as postgres:17-bookworm",
   },
   size: {

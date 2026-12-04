@@ -734,6 +734,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 "api/node/package.json",
                 "api/node/src/index.js",
                 "api/node/src/deep/values.js",
+                "api/node/src/feature.js/index.js",
                 "api/mcp/package.json",
                 "api/mcp/src/server.js",
                 "api/cli/package.json",
@@ -751,7 +752,12 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.write_text("")
             self.assertEqual(
                 [str(p.relative_to(root)) for p in production_files(root)],
-                ["api/mcp/src/server.js", "api/node/src/deep/values.js", "api/node/src/index.js"],
+                [
+                    "api/mcp/src/server.js",
+                    "api/node/src/deep/values.js",
+                    "api/node/src/feature.js/index.js",
+                    "api/node/src/index.js",
+                ],
             )
             self.assertEqual(production_files(root, include_sdk=False), [])
 
