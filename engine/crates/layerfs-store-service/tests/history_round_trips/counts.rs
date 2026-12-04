@@ -119,17 +119,22 @@ const SQLITE: &[Pin] = &[
 ///   cold `blame.h100` 296 → 65, `blame.h10` 54 → 38, `revision.h100`
 ///   301 → 92, `revision.h10` 66 → 52, `diff_files` 49 → 48. SQLite reads
 ///   no window: its pins are unchanged.
+/// - #997 (layerfs-project#274): a cold call locates its chains through
+///   the joined query that carries the pack bodies with the locators
+///   (`locate_with_packs`), so one pack-range read fewer: every `.cold`
+///   case −1 statement. The joined statement's own prepare takes the round
+///   trip the range read cost: round trips unchanged. `.warm` unchanged.
 const POSTGRESQL: &[Pin] = &[
     // probe blame.h10: 267 trips
-    pin("blame.h10.cold", NONE, [1, 38, 29, 0], NONE),
+    pin("blame.h10.cold", NONE, [1, 38, 28, 0], NONE),
     pin("blame.h10.warm", NONE, [0, 12, 12, 0], NONE),
     // probe blame.h100: 2,325
-    pin("blame.h100.cold", NONE, [1, 65, 56, 0], NONE),
+    pin("blame.h100.cold", NONE, [1, 65, 55, 0], NONE),
     pin("blame.h100.warm", NONE, [0, 22, 22, 0], NONE),
     // probe revision.h10 (appended at P0)
-    pin("revision.h10.cold", NONE, [1, 52, 39, 0], NONE),
+    pin("revision.h10.cold", NONE, [1, 52, 38, 0], NONE),
     // probe revision.h100: 3,890
-    pin("revision.h100.cold", NONE, [1, 92, 79, 0], NONE),
+    pin("revision.h100.cold", NONE, [1, 92, 78, 0], NONE),
     pin("revision.h100.warm", NONE, [0, 48, 48, 0], NONE),
 ];
 

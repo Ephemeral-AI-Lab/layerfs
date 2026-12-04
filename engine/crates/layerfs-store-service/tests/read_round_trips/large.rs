@@ -38,6 +38,10 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   window asks the big files' chunk lengths once per lookahead and cuts
 ///   its fetches by exact bytes (256 KiB) instead of 32-object waves;
 ///   `glob.large` reads no big file and is unchanged.
+/// - #997 (layerfs-project#274): the cold chain locate is the joined query
+///   that carries the pack bodies (`locate_with_packs`): `glob.large` cold
+///   −1 statement, round trips unchanged (the joined statement's prepare
+///   takes the range read's trip); `grep.large` stays within [`SPREAD`].
 const SQLITE: &[Pin] = &[
     pin("grep.large.cold", NONE, [0, 0, 226, 5], NONE),
     pin("grep.large.warm", NONE, [0, 0, 186, 5], NONE),
@@ -48,7 +52,7 @@ const SQLITE: &[Pin] = &[
 const POSTGRESQL: &[Pin] = &[
     pin("grep.large.cold", NONE, [1, 222, 217, 0], NONE),
     pin("grep.large.warm", NONE, [0, 185, 185, 0], NONE),
-    pin("glob.large.cold", NONE, [1, 21, 16, 0], NONE),
+    pin("glob.large.cold", NONE, [1, 21, 15, 0], NONE),
     pin("glob.large.warm", NONE, [0, 5, 5, 0], NONE),
 ];
 

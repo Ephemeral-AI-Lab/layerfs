@@ -16,7 +16,7 @@ use layerfs_storage::{
     location::{InodeValueRow, LocatedChains, LocatedObject, SignatureRow},
     policy::StoragePolicy,
     port::*,
-    ReadCache, Storage, StorageError, StorageResult,
+    Diagnostics, ReadCache, Storage, StorageError, StorageResult,
 };
 use metadata::MemoryMetadata;
 use std::{
@@ -241,6 +241,26 @@ enum Route {
 }
 const ROUTES: [Route; 3] = [Route::Plain, Route::Batched, Route::Whole];
 
+/// `batch`'s counts as a per-object demand of the same ids reaches them. A
+/// batched read locates through the joined query that may carry pack bodies
+/// (`locate_with_packs`, layerfs-project#274), where the route batches chain
+/// reads; a per-object demand keeps its plain locate and its per-id failures.
+/// On these ports both make the same calls, so only that count differs.
+fn as_demand(route: Route, batch: Diagnostics) -> Diagnostics {
+    let joined = match route {
+        Route::Batched => 1,
+        Route::Plain | Route::Whole => 0,
+    };
+    assert_eq!(
+        batch.joined_pack_locates, joined,
+        "{route:?}: joined locates"
+    );
+    Diagnostics {
+        joined_pack_locates: 0,
+        ..batch
+    }
+}
+
 /// A port over a fresh copy of `memory`'s state.
 fn faulty(memory: &MemoryMetadata, route: Route) -> Faulty {
     let state = copy(memory);
@@ -385,7 +405,11 @@ fn healthy_demands_cost_what_the_batched_read_costs() {
         let storage = Storage::new(each_port.clone()).unwrap();
         let reader = storage.reader().unwrap();
         let each = reader.read_objects_each(&ids).unwrap();
-        assert_eq!(storage.diagnostics(), batch_counts, "{route:?}");
+        assert_eq!(
+            storage.diagnostics(),
+            as_demand(route, batch_counts),
+            "{route:?}"
+        );
         assert_eq!(reader.pooled_read_counters(), batch_pooled, "{route:?}");
         // The same calls with the same packs; each pack read is classified.
         assert_eq!(calls(&each_port), calls(&batch_port), "{route:?}");
@@ -405,7 +429,11 @@ fn healthy_demands_cost_what_the_batched_read_costs() {
         let storage = Storage::new(kept_port.clone()).unwrap();
         let mut cache = ReadCache::new().unwrap();
         let kept = storage.read_each_with(&mut cache, &ids).unwrap();
-        assert_eq!(storage.diagnostics(), batch_counts, "{route:?}");
+        assert_eq!(
+            storage.diagnostics(),
+            as_demand(route, batch_counts),
+            "{route:?}"
+        );
         assert_eq!(calls(&kept_port), calls(&batch_port), "{route:?}");
         assert_eq!(
             kept.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
@@ -635,7 +663,7 @@ fn pooled_leaves_healthy_cost_and_bad_leaves() {
         let storage = Storage::new(each_port.clone()).unwrap();
         let reader = storage.reader().unwrap();
         let each = reader.read_objects_each(&ids).unwrap();
-        assert_eq!(storage.diagnostics(), counts, "{route:?}");
+        assert_eq!(storage.diagnostics(), as_demand(route, counts), "{route:?}");
         assert_eq!(reader.pooled_read_counters(), pooled, "{route:?}");
         assert!(pooled.value_lookups >= 1);
         assert_eq!(calls(&each_port), calls(&batch_port), "{route:?}");

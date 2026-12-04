@@ -133,47 +133,52 @@ const SQLITE: &[Pin] = &[
 ///   at most 256 and the existing 4 MiB (byte bounds unchanged):
 ///   `grep.tree_1k` cold 92 → 62, warm 24 → 15; the globs and
 ///   `grep.one_file_dir` unchanged. SQLite unchanged.
+/// - #997 (layerfs-project#274): a cold read locates its chains through
+///   the joined query that carries the pack bodies with the locators
+///   (`locate_with_packs`), so one pack-range read fewer: every `.cold`
+///   case −1 statement. The joined statement's own prepare takes the round
+///   trip the range read cost: round trips unchanged. `.warm` unchanged.
 const POSTGRESQL: &[Pin] = &[
     // probe stat.root: 18 trips
-    pin("stat.root.cold", NONE, [1, 16, 11, 0], NONE),
+    pin("stat.root.cold", NONE, [1, 16, 10, 0], NONE),
     pin("stat.root.warm", NONE, [0, 4, 4, 0], NONE),
     // probe stat.depth3: 50
-    pin("stat.depth3.cold", NONE, [1, 22, 17, 0], NONE),
+    pin("stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
     pin("stat.depth3.warm", NONE, [0, 5, 5, 0], NONE),
     // probe stat.depth7: 73
-    pin("stat.depth7.cold", NONE, [1, 26, 21, 0], NONE),
+    pin("stat.depth7.cold", NONE, [1, 26, 20, 0], NONE),
     pin("stat.depth7.warm", NONE, [0, 5, 5, 0], NONE),
     // probe read.small_depth3: 38
-    pin("read.small_depth3.cold", NONE, [1, 23, 18, 0], NONE),
+    pin("read.small_depth3.cold", NONE, [1, 23, 17, 0], NONE),
     pin("read.small_depth3.warm", NONE, [0, 6, 6, 0], NONE),
     // probe read.2000_lines: 32
-    pin("read.2000_lines.cold", NONE, [1, 20, 15, 0], NONE),
+    pin("read.2000_lines.cold", NONE, [1, 20, 14, 0], NONE),
     pin("read.2000_lines.warm", NONE, [0, 5, 5, 0], NONE),
     // probe read.lines_100_200: 30
-    pin("read.lines_100_200.cold", NONE, [1, 20, 15, 0], NONE),
+    pin("read.lines_100_200.cold", NONE, [1, 20, 14, 0], NONE),
     pin("read.lines_100_200.warm", NONE, [0, 5, 5, 0], NONE),
     // probe list.root: 18
-    pin("list.root.cold", NONE, [1, 17, 12, 0], NONE),
+    pin("list.root.cold", NONE, [1, 17, 11, 0], NONE),
     pin("list.root.warm", NONE, [0, 4, 4, 0], NONE),
     // probe list.dir_100: 33
-    pin("list.dir_100.cold", NONE, [1, 23, 18, 0], NONE),
+    pin("list.dir_100.cold", NONE, [1, 23, 17, 0], NONE),
     pin("list.dir_100.warm", NONE, [0, 6, 6, 0], NONE),
     // probe glob.dir_100: 30
-    pin("glob.dir_100.cold", NONE, [1, 21, 16, 0], NONE),
+    pin("glob.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
     pin("glob.dir_100.warm", NONE, [0, 5, 5, 0], NONE),
     // probe glob.tree: 23
-    pin("glob.tree.cold", NONE, [1, 30, 25, 0], NONE),
+    pin("glob.tree.cold", NONE, [1, 30, 24, 0], NONE),
     pin("glob.tree.warm", NONE, [0, 6, 6, 0], NONE),
     // probe grep.one_file_dir: 23
-    pin("grep.one_file_dir.cold", NONE, [1, 20, 15, 0], NONE),
+    pin("grep.one_file_dir.cold", NONE, [1, 20, 14, 0], NONE),
     pin("grep.one_file_dir.warm", NONE, [0, 5, 5, 0], NONE),
     // probe grep.tree_1k: 78
-    pin("grep.tree_1k.cold", NONE, [1, 62, 57, 0], NONE),
+    pin("grep.tree_1k.cold", NONE, [1, 62, 56, 0], NONE),
     pin("grep.tree_1k.warm", NONE, [0, 15, 15, 0], NONE),
     // Markers present.
-    pin("hidden.stat.depth3.cold", NONE, [1, 22, 17, 0], NONE),
-    pin("hidden.list.dir_100.cold", NONE, [1, 23, 18, 0], NONE),
-    pin("hidden.stat.removed.cold", NONE, [1, 21, 16, 0], NONE),
+    pin("hidden.stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
+    pin("hidden.list.dir_100.cold", NONE, [1, 23, 17, 0], NONE),
+    pin("hidden.stat.removed.cold", NONE, [1, 21, 15, 0], NONE),
 ];
 
 const fn pin(case: &'static str, writer: Counts, control: Counts, workspace: Counts) -> Pin {
