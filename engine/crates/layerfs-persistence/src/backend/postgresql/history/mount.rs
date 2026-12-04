@@ -151,8 +151,10 @@ pub(crate) fn commit_texts(schema: &str) -> Result<Vec<String>, BackendError> {
 /// the first demand of the root (the chain locate, the pack ranges and the
 /// inode value blocks). The snapshot and the markers are the writer's.
 fn reader_texts(schema: &str) -> Vec<String> {
+    let joined_all = format!("{}\n{}", chains::ROOTS, chains::WHOLE_PACKS_ALL);
     vec![
         fenced(&chains::ROOTS.replace("{schema}", schema), schema),
+        fenced(&joined_all.replace("{schema}", schema), schema),
         fenced(&read::ranges_sql(schema), schema),
         fenced(&values::values_sql(schema), schema),
     ]
@@ -209,9 +211,21 @@ impl Session {
     /// here so mounts pay zero connects and zero prepares. The writer keeps
     /// the Commit's head read ([`commit_texts`]), prepared on it first.
     pub(crate) fn prepare_mount_writes(&self) -> Result<(), BackendError> {
-        self.prepare(&commit_texts(&self.settings.schema)?)?;
-        // A reopened writer prepares it again (`Session::reopen`).
+        // #274 WS5A: pipeline Commit write statements (create_texts + digest
+        // batch statements) alongside commit_texts in the writer's single
+        // startup prepare flight, eliminating ~13 serial Parse RTs on the
+        // first warm Commit at zero extra round trips.
+        let mut texts = commit_texts(&self.settings.schema)?;
+        texts.extend(create_texts(&self.settings.schema)?);
+        for key in ["digest_insert_rows", "digest_roots"] {
+            if let Some(sql) = statements::arrays(key) {
+                texts.push(sql.replace("{s}", &self.settings.schema));
+            }
+        }
+        self.prepare(&texts)?;
+        // A reopened writer prepares them again (`Session::reopen`).
         self.commit_reads.store(true, Ordering::SeqCst);
+        self.sdk_writes.store(true, Ordering::SeqCst);
         let peer = self.mount_session()?;
         peer.prepare(&writer_texts(&peer.settings.schema)?)?;
         // A reopened admission session prepares them again (`Session::reopen`).

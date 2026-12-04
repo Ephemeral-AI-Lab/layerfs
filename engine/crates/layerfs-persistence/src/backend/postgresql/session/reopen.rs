@@ -308,13 +308,34 @@ impl Session {
 
     /// Step 2: the new backend and the Store's generation, in one statement.
     pub(crate) fn read_backend(&self, state: &mut State) -> Result<(), BackendError> {
-        let sql = format!(
-            "SELECT h.catalog_incarnation, pg_backend_pid(), \
-             (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint \
-                FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_backend_pid()) \
-             FROM {}.history_meta h WHERE h.id = 1",
-            self.settings.schema
-        );
+        self.read_backend_checked(state, None)
+    }
+
+    /// [`Self::read_backend`] with an optional piggybacked #813 transaction-pooler
+    /// check (`opened_pid`, `nonce`) for `open_mount_peer` (#274 WS5C).
+    pub(crate) fn read_backend_checked(
+        &self,
+        state: &mut State,
+        pooler_probe: Option<(i64, &str)>,
+    ) -> Result<(), BackendError> {
+        let sql = if pooler_probe.is_some() {
+            format!(
+                "SELECT h.catalog_incarnation, pg_backend_pid(), \
+                 (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint \
+                    FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_backend_pid()), \
+                 current_setting('layerfs.session_probe', true) \
+                 FROM {}.history_meta h WHERE h.id = 1",
+                self.settings.schema
+            )
+        } else {
+            format!(
+                "SELECT h.catalog_incarnation, pg_backend_pid(), \
+                 (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint \
+                    FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_backend_pid()) \
+                 FROM {}.history_meta h WHERE h.id = 1",
+                self.settings.schema
+            )
+        };
         state.work.round_trips += 1;
         state.work.statements += 1;
         let messages = state
@@ -331,6 +352,12 @@ impl Session {
         let int = |index| -> Option<i64> { row.get(index)?.parse().ok() };
         let generation = int(0).ok_or(BackendError::Integrity)?;
         let pid = int(1).ok_or(BackendError::Integrity)?;
+        if let Some((opened_pid, nonce)) = pooler_probe {
+            let seen_nonce = row.get(3);
+            if pid == opened_pid || seen_nonce == Some(nonce) {
+                return Err(BackendError::TransactionPooled);
+            }
+        }
         let expected = self.incarnation.load(Ordering::SeqCst);
         if expected != 0 && u64::try_from(generation).ok() != Some(expected) {
             return Err(BackendError::Stale);

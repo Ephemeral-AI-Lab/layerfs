@@ -488,6 +488,9 @@ pub(crate) struct Session {
     /// `prepare_mount_writes` or first mount admission so mounts never queue
     /// behind an unrelated publication write in the writer's in-process FIFO.
     pub(crate) admission_peer: Mutex<Option<Arc<Session>>>,
+    /// Deferred #813 transaction-pooler probe `(opened_pid, nonce)` checked
+    /// by `open_mount_peer` in its initial `read_backend` query (#274 WS5C).
+    pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
     /// Whether `Session::close` has been called, refusing lazy peer creation.
     pub(crate) closed: AtomicBool,
 }
@@ -546,6 +549,7 @@ impl Session {
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
+            pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
         })
     }
@@ -590,6 +594,7 @@ impl Session {
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
+            pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
         })
     }
@@ -820,11 +825,28 @@ impl Session {
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
+            pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
         });
+        let probe = self
+            .pending_pooler_probe
+            .lock()
+            .map_err(|_| BackendError::Unknown)?
+            .take();
         {
             let mut state = peer.state.lock().map_err(|_| BackendError::Unknown)?;
-            peer.read_backend(&mut state)?;
+            let checked = peer.read_backend_checked(
+                &mut state,
+                probe.as_ref().map(|(pid, nonce)| (*pid, nonce.as_str())),
+            );
+            if let Err(err) = checked {
+                if let Some(p) = probe {
+                    if let Ok(mut slot) = self.pending_pooler_probe.lock() {
+                        *slot = Some(p);
+                    }
+                }
+                return Err(err);
+            }
         }
         Ok(peer)
     }
