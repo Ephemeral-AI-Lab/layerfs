@@ -20,9 +20,9 @@
 //! A SQLite Store on another machine compacts there (spec S6): the call sends
 //! `{ store, store_record }` to that machine's worker ([`WORKER_OP`]), which
 //! runs the same §7 path on the file under its own root ([`in_worker`]) while
-//! this process keeps the Store's lease and its marker. Decision D5 in
-//! `core/docs/issues/project-41/gc-42-decisions.md` records the change from
-//! the earlier local-only refusal.
+//! this process keeps the Store's lease and its marker.
+//! [Decision D5](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/42)
+//! records the change from the earlier local-only refusal.
 use crate::admin::host_worker::handoff::{self, Worker};
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::close::close;

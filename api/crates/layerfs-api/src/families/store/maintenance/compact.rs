@@ -1,7 +1,7 @@
 //! `store.compact`: reclaim dead bytes from one Store.
 //!
 //! A sqlite Store on another machine is compacted there, by that machine's
-//! worker (spec S6, `core/docs/issues/project-41/gc-42-decisions.md` D5);
+//! worker ([decision D5](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/42));
 //! this entry parses the name and hands the call over.
 use crate::dispatch::table::Kind::Name;
 use crate::dispatch::table::{a, call, Call, PROGRESS};

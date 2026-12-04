@@ -1,9 +1,10 @@
 # GC capacity benchmark home (item-44)
 
 > **Status:** measurement harness for the GC spec section 13 arms. It adds no
-> contract; `LayerFS-GC-spec.md` wins. The measured numbers in
-> [`gc-42-decisions.md`](../../core/docs/issues/project-41/gc-42-decisions.md)
-> and [`gc-runbook.md`](../../core/docs/issues/project-41/gc-runbook.md) were
+> contract. The [GC design record](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/LayerFS-GC-spec.md)
+> defines the historical contract. The measured numbers in
+> [`gc-42-decisions.md`](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-42-decisions.md)
+> and [`gc-runbook.md`](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-runbook.md) were
 > taken on the earlier whole-file-only fixture; see
 > [Representativeness](#representativeness-caveat).
 

@@ -113,7 +113,7 @@ premise; the shipped build is slower still). The three independent reasons:
 
 The exact contract changes a future install-only design would need are listed
 in `G7` of
-[`gc-42-decisions.md`](../../../core/docs/issues/project-41/gc-42-decisions.md).
+[`gc-42-decisions.md`](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-42-decisions.md).
 None was made here; no product code or contract text changed.
 
 ## Reproduce

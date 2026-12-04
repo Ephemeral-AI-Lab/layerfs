@@ -6,8 +6,8 @@ question with measurements instead of assertions.
 
 ## The question
 
-The frozen SQLite rebuild (`core/docs/issues/project-41/LayerFS-GC-spec.md`
-§7 step 1 and §10) holds `lane::writer_admission` from before the mark through
+The frozen [SQLite rebuild spec](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/LayerFS-GC-spec.md)
+(§7 step 1 and §10) holds `lane::writer_admission` from before the mark through
 the rename, and install refuses (`Conflict`) unless the sealed
 `(size, mtime, db-header change counter)` tuple and the catalog tuple are
 unchanged. That is why a rebuild is a short, whole-Store write outage.

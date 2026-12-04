@@ -22,7 +22,7 @@
 //! The table is checked, not decorative: a `covered`/`partial` row names a
 //! file and test function that must exist, and an `executed` row names an arm
 //! this binary really runs. The report is written to
-//! `core/docs/issues/project-41/gc-t12.3a-sqlite-matrix-report.md`; run with
+//! `engine/crates/layerfs-persistence/tests/support/fixtures/sqlite_compact_matrix.md`; run with
 //! `UPDATE_REPORT=1` to regenerate it, and `UPDATE_MEASURE=1` to refresh the
 //! three-run measurement fixture. A normal run asserts both files are current
 //! and shape-valid.
@@ -51,7 +51,8 @@ use std::time::Instant;
 use support::Temp;
 
 const BINDING: &[u8] = b"sqlite-compact-matrix-binding";
-const REPORT_RELATIVE: &str = "core/docs/issues/project-41/gc-t12.3a-sqlite-matrix-report.md";
+const REPORT_RELATIVE: &str =
+    "engine/crates/layerfs-persistence/tests/support/fixtures/sqlite_compact_matrix.md";
 const MEASURE_RELATIVE: &str =
     "engine/crates/layerfs-persistence/tests/support/fixtures/sqlite_compact_measure.json";
 
@@ -1360,7 +1361,7 @@ fn generate_report() -> String {
     .unwrap();
     writeln!(
         out,
-        "> The frozen [`LayerFS-GC-spec.md`](LayerFS-GC-spec.md) section 12 and"
+        "> The [SQLite compaction contract](../../../../../../docs/architecture/engine/store/sqlite.md#compaction-rebuild) and"
     )
     .unwrap();
     writeln!(
