@@ -196,5 +196,5 @@ These assume a PostgreSQL Store shared by the host and a Docker machine.
 | [node.md](references/postgresql/node.md) | One project with `node_modules`; measured costs; keeping build output out of Commits; `/.lww`; when to split |
 | [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, recreating a lost Sandbox, measured times |
 | [compaction.md](references/postgresql/compaction.md) | What each removal frees, removing softly during work, `store compact` in a quiet window, what compaction cannot reclaim |
-| [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests |
+| [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests, contributor pull requests (merge, then fix) |
 | [multi-repo.md](references/postgresql/multi-repo.md) | LayerFS only, dsh-layerfs only, or both; splitting a task between several agents (a Branch and a Sandbox each, contract first, merging on the task Branch); delivery order |

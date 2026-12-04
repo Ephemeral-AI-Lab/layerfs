@@ -136,3 +136,38 @@ layerfs branch remove <store>/<repo> push-<stamp>
   The next sync brings those refs in from GitHub.
 - Each git commit carries the repository's commit rules (the production LOC
   block, the review record when one is required) as for any commit.
+
+## Contributor pull requests: merge, then fix
+
+A pull request from a contributor lands as it is, with its own commits, and
+review fixes follow as a task of their own (owner, 2026-12-04). GitHub then
+shows the pull request as merged, and `main`'s history keeps the
+contributor's commits under their name. Never fold a contributor's pull
+request and your fixes into one new commit and close the original: a
+`Co-authored-by` line is all the credit that leaves them, and their pull
+request shows as closed (#997 and #999, landed as #1007).
+
+```text
+layerfs branch fork <store>/<repo> pr-<n> main
+layerfs workspace mount <store>/<repo> pr-<n> --host --path <empty folder> --name pr-<n>
+git -C <folder> fetch origin pull/<n>/head
+git -C <folder> merge --no-ff FETCH_HEAD -F <message with the LOC block>
+# build and test the merge result as for any delivery
+layerfs workspace commit host:pr-<n> -m 'merge #<n>'
+layerfs workspace unmount host:pr-<n>
+layerfs branch publish <store>/<repo> pr-<n> --expected <main's head before the fork>
+layerfs branch remove <store>/<repo> pr-<n>
+# with the owner's approval, from a push mount as above:
+git -C <folder> push origin <merge commit>:main             # GitHub marks #<n> merged
+```
+
+- **The merge commit is this delivery's one git commit.** It carries the
+  production LOC block, counted against the `main` it merges onto, and the
+  review record when one is required, like any commit. The contributor's
+  commits keep their own authors.
+- **Do not fix inside the merge.** If the merge does not build or a test
+  fails, stop and ask the owner: land it and fix at once in the next task,
+  or ask the contributor to update the pull request.
+- **Fixes are an ordinary task**, forked from `main` after the merge is
+  published, with their own commit and pull request that links the
+  contributor's one.
