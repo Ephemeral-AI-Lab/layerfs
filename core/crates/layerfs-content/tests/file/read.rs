@@ -804,53 +804,6 @@ fn a_range_read_serves_a_tree_with_more_than_one_branch_level() {
     }
 }
 
-/// A walk asks for no more navigation calls than a level-by-level read (#272).
-///
-/// 16,385 one-byte extents make a root over two branches. A range from the
-/// tenth-last leaf of the first branch to the twentieth leaf of the second
-/// reaches 30 leaves. The walk fetches both branches in one call; the leaf call
-/// that ends with the first branch's children is filled from the second branch,
-/// whose page it already holds, so the 30 leaves come in one call, as a level
-/// read groups them.
-#[test]
-fn a_leaf_call_ending_with_its_parent_is_filled_from_the_next_branch() {
-    let policy = ConstructionPolicy::frozen_default();
-    let extents = 16_385_usize;
-    let mut store = MemoryStore::new();
-    let mut builder = ExtentBuilder::new(&policy.capacities());
-    let expected: Vec<u8> = (0..extents).map(|index| (index % 251) as u8).collect();
-    for byte in &expected {
-        builder
-            .push_chunk(std::slice::from_ref(byte), None, &mut store)
-            .unwrap();
-    }
-    let build = builder.finish(&mut store).unwrap();
-    let root = emit_file_state(&mut store, build.root.unwrap()).unwrap();
-    let state = decode_file_state(store.canonical(root).unwrap()).unwrap();
-    let mapping_root = store.canonical(state.mapping_root).unwrap();
-    let children = match layerfs_content::file::mapping::decode_node(mapping_root).unwrap() {
-        layerfs_content::file::mapping::ExtentNode::Branch { children, .. } => children,
-        other => panic!("a branch root, found level {}", other.level()),
-    };
-    assert_eq!((state.tree_level, children.len()), (2, 2));
-    let leaf = MAX_ENTRIES as u64;
-    let split = children[0].cumulative_logical_end;
-    assert!(
-        split % leaf == 0 && split >= 10 * leaf && extents as u64 - split >= 20 * leaf,
-        "full leaves on both sides of the split at {split}"
-    );
-    let range = split - 10 * leaf..split + 20 * leaf;
-    let mut out = Vec::new();
-    let counters = disabled_scope(|scope| {
-        read_range(&store, root, range.clone(), &mut out, scope.child("read"))
-    })
-    .unwrap();
-    assert_eq!(out, expected[range.start as usize..range.end as usize]);
-    assert_eq!(counters.nodes_read, 1 + 2 + 30, "{counters:?}");
-    assert_eq!(counters.node_batches_read, 3, "{counters:?}");
-    assert_eq!(counters.max_node_batch, 30, "{counters:?}");
-}
-
 #[test]
 fn range_cursor_keeps_active_wave_hits_when_the_page_cache_fills() {
     let policy = ConstructionPolicy::frozen_default();
@@ -884,52 +837,4 @@ fn range_cursor_keeps_active_wave_hits_when_the_page_cache_fills() {
     })
     .unwrap();
     assert_eq!(out, expected);
-}
-
-/// A cursor's ranges resume one walk, and a cursor told to read ahead fetches
-/// later ranges' pages in the calls it already makes (#272).
-///
-/// 40 full leaves read in ranges of two leaves: without read-ahead each range
-/// fetches its own two leaves, one call each; with read-ahead to the end the
-/// first range fetches 32 leaves and the seventeenth the last 8. Neither reads
-/// the root again or any page twice.
-#[test]
-fn a_cursor_reading_ahead_fetches_later_ranges_pages_in_full_calls() {
-    let policy = ConstructionPolicy::frozen_default();
-    let mut store = MemoryStore::new();
-    let mut builder = ExtentBuilder::new(&policy.capacities());
-    let leaves = 40;
-    let expected: Vec<u8> = (0..leaves * MAX_ENTRIES)
-        .map(|index| (index % 251) as u8)
-        .collect();
-    for byte in &expected {
-        builder
-            .push_chunk(std::slice::from_ref(byte), None, &mut store)
-            .unwrap();
-    }
-    let build = builder.finish(&mut store).unwrap();
-    let root = emit_file_state(&mut store, build.root.unwrap()).unwrap();
-    let state = decode_file_state(store.canonical(root).unwrap()).unwrap();
-    assert_eq!(state.tree_level, 1);
-    let step = (2 * MAX_ENTRIES) as u64;
-    for (ahead, calls) in [(false, 1 + leaves / 2), (true, 3)] {
-        let mut pages = PageCache::new();
-        let mut out = Vec::new();
-        let counters = disabled_scope(|scope| {
-            let mut cursor = RangeCursor::new(&store, state, &mut pages, scope)?;
-            if ahead {
-                cursor.read_ahead_to(state.logical_len);
-            }
-            let mut counters = None;
-            for start in (0..state.logical_len).step_by(step as usize) {
-                let end = (start + step).min(state.logical_len);
-                counters = Some(cursor.read_segment(start..end, &mut out, &mut pages)?);
-            }
-            Ok::<_, ContentError>(counters.unwrap())
-        })
-        .unwrap();
-        assert_eq!(out, expected);
-        assert_eq!(counters.nodes_read as usize, leaves + 1, "{counters:?}");
-        assert_eq!(counters.node_batches_read as usize, calls, "{counters:?}");
-    }
 }

@@ -9,3 +9,4 @@ mod streaming;
 #[path = "../support/mod.rs"]
 mod support;
 mod timing;
+mod walk;

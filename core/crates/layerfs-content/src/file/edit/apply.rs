@@ -433,15 +433,13 @@ fn replace_chunked(
             // offered the base payload its byte range corresponds to (#352 F-005);
             // the hint is physical only, and a pure deletion never pays for it.
             let start = declared.start();
-            aligner.anchor(start, base_start, &mut |id, root| {
-                objects.read_page(id, root)
-            })?;
+            aligner.anchor(start, base_start, &mut |id, _| objects.read_page(id))?;
             edit.child("content.chunk").run(|_| {
                 let objects = std::cell::RefCell::new(&mut objects);
                 let mut sink = crate::file::edit::tree::SharedSink(&objects);
                 request.source.check_legacy_length(index, replacement_len)?;
                 let mut hint = |offset: u64, len: u64, id: ObjectId| {
-                    let read = &mut |page, root| objects.borrow_mut().read_page(page, root);
+                    let read = &mut |page, _| objects.borrow_mut().read_page(page);
                     aligner.offer(start.saturating_add(offset), len, id, read)
                 };
                 let build =
