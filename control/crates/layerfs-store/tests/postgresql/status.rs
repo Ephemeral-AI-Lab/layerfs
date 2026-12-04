@@ -18,8 +18,8 @@
 //! recorded in `pg_stat_activity`.
 //!
 //! Needs a writable PostgreSQL server: set `LAYERFS_TEST_POSTGRES_URL` to a
-//! URL (docs/architecture/engine/store/testing.md); its user becomes the
-//! Store's saved login.
+//! libpq connection string or URL (docs/architecture/engine/store/testing.md);
+//! its user becomes the Store's saved login.
 //! The test creates and drops its own database, because `store.status` reads
 //! the one schema a 2.0 PostgreSQL Store uses (`layerfs`); a shared schema
 //! would collide with another run. Without the variable it reports NOT_RUN.
@@ -33,6 +33,8 @@ use layerfs_store::admin::record::store::StoreRecord;
 use layerfs_store::admin::status::get::With;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::server::{self, database_url};
 
 /// The §8 phases `store.status` names for a PostgreSQL compaction, in order.
 const PHASES: [&str; 4] = ["mark", "build", "swap", "cleanup"];
@@ -58,24 +60,6 @@ fn tempdir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// The URL of `database` on the same server as `source`: a URL's path is
-/// replaced; a libpq key/value string gains a final `dbname`, which wins.
-fn database_url(source: &str, database: &str) -> String {
-    if source.starts_with("postgres://") || source.starts_with("postgresql://") {
-        let (base, query) = match source.split_once('?') {
-            Some((base, query)) => (base, format!("?{query}")),
-            None => (source, String::new()),
-        };
-        let scheme = base.find("://").expect("a PostgreSQL URL") + 3;
-        match base[scheme..].find('/').map(|at| scheme + at) {
-            Some(at) => format!("{}/{database}{query}", &base[..at]),
-            None => format!("{base}/{database}{query}"),
-        }
-    } else {
-        format!("{source} dbname={database}")
-    }
 }
 
 /// One disposable database: `store.status` reads the fixed `layerfs` schema,
@@ -286,32 +270,15 @@ fn postgresql_store_status_projects_busy_leftover_and_idle() {
     disk::ensure(&home).unwrap();
     // `store.connect` records exactly this shape, its user in the record
     // and its password a secret of the home; `store.status` reads it. The login is the one
-    // the client reads in the URL (a trust-auth server takes any password).
-    let read: postgres::Config = url.parse().expect("LAYERFS_TEST_POSTGRES_URL is a URL");
-    let user = read.get_user().unwrap_or("postgres");
-    let password = read.get_password().map_or("unused".to_owned(), |password| {
-        String::from_utf8(password.to_vec()).expect("a UTF-8 password")
-    });
-    layerfs_store::backend::postgresql::login::save(&home, "pgs", &password).unwrap();
-    // the record keeps the address alone: the URL as given when it holds no
-    // login, else (the test server's URL names its user) the URL after the
-    // user part the client reads (its first `@`), which must then be an
-    // address alone; LayerFS never cuts a login out of a URL
-    let held = layerfs_store::backend::postgresql::connect::holds_login(&url);
-    let user_is_password = read.get_password() == Some(user.as_bytes());
-    assert!(!user_is_password || held, "{url} shown");
-    let (scheme, after) =
-        (url.split_once("://")).expect("LAYERFS_TEST_POSTGRES_URL is a postgres:// URL");
-    let address = match held {
-        false => url.clone(),
-        true => format!(
-            "{scheme}://{}",
-            after.split_once('@').map_or(after, |(_, at)| at)
-        ),
-    };
-    layerfs_store::backend::postgresql::connect::refuse_login(&address)
-        .expect("LAYERFS_TEST_POSTGRES_URL is an address with its login in its user part");
-    StoreRecord::connected("pgs", &address, user, "layerfs", "off")
+    // the client reads in the connection string (a trust-auth server takes
+    // any password). The record keeps the address alone, as a URL whichever
+    // form `LAYERFS_TEST_POSTGRES_URL` takes; LayerFS never cuts a login out
+    // of a URL.
+    let login = server::login(&url);
+    layerfs_store::backend::postgresql::login::save(&home, "pgs", &login.password).unwrap();
+    layerfs_store::backend::postgresql::connect::refuse_login(&login.address)
+        .expect("the test server's address holds no login");
+    StoreRecord::connected("pgs", &login.address, &login.user, "layerfs", "off")
         .write(&home)
         .unwrap();
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();

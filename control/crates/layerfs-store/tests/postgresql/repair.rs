@@ -24,6 +24,8 @@ use layerfs_store::data::project::init::run::{init, ProjectInit};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::server::{self, database_url};
+
 const BINDING: &[u8] = b"repair-postgresql";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -57,23 +59,6 @@ fn folder(tag: &str) -> PathBuf {
     let dir = tempdir(&format!("folder-{tag}"));
     std::fs::write(dir.join("a.txt"), b"a\n").unwrap();
     dir
-}
-
-/// The URL of `database` on the same server as `source`.
-fn database_url(source: &str, database: &str) -> String {
-    if source.starts_with("postgres://") || source.starts_with("postgresql://") {
-        let (base, query) = match source.split_once('?') {
-            Some((base, query)) => (base, format!("?{query}")),
-            None => (source, String::new()),
-        };
-        let scheme = base.find("://").expect("a PostgreSQL URL") + 3;
-        match base[scheme..].find('/').map(|at| scheme + at) {
-            Some(at) => format!("{}/{database}{query}", &base[..at]),
-            None => format!("{base}/{database}{query}"),
-        }
-    } else {
-        format!("{source} dbname={database}")
-    }
 }
 
 /// One disposable database: the Store uses the fixed `layerfs` schema, so a
@@ -170,23 +155,9 @@ fn initialized(
     // address alone and the user in the record (the URL after its user
     // part), the password saved under the Store's name (a trust-auth server
     // takes any password)
-    let read: postgres::Config = url.parse().expect("LAYERFS_TEST_POSTGRES_URL is a URL");
-    let user = read.get_user().unwrap_or("postgres");
-    let password = read.get_password().map_or("unused".to_owned(), |password| {
-        String::from_utf8(password.to_vec()).expect("a UTF-8 password")
-    });
-    layerfs_store::backend::postgresql::login::save(&home, "pgs", &password).unwrap();
-    let address = match layerfs_store::backend::postgresql::connect::holds_login(&url) {
-        false => url.clone(),
-        true => {
-            let (scheme, after) = url.split_once("://").expect("a postgres:// URL");
-            format!(
-                "{scheme}://{}",
-                after.split_once('@').map_or(after, |(_, at)| at)
-            )
-        }
-    };
-    let record = StoreRecord::connected("pgs", &address, user, "layerfs", "local")
+    let login = server::login(&url);
+    layerfs_store::backend::postgresql::login::save(&home, "pgs", &login.password).unwrap();
+    let record = StoreRecord::connected("pgs", &login.address, &login.user, "layerfs", "local")
         .with("binding", SdkValue::Bytes(BINDING.to_vec()))
         .with("cursor", SdkValue::Bytes(vec![71; 32]));
     record.write(&home).unwrap();

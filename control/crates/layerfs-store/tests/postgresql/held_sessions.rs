@@ -4,9 +4,9 @@
 //! with no session forgets its login.
 //!
 //! Needs a writable PostgreSQL server: set `LAYERFS_TEST_POSTGRES_URL` to a
-//! URL. Each test creates and drops its own database. Without the variable
-//! it reports NOT_RUN. The sessions are process-wide: run with
-//! `--test-threads 1`.
+//! libpq connection string or URL. Each test creates and drops its own
+//! database. Without the variable it reports NOT_RUN. The sessions are
+//! process-wide: run with `--test-threads 1`.
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_home::disk;
 use layerfs_home::names::ProjectRef;
@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use crate::server::{self, database_url};
 
 const BINDING: &[u8] = b"held-sessions";
 const INCARNATION: u64 = 7;
@@ -74,19 +76,6 @@ fn tempdir(tag: &str) -> Temp {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     Temp(dir)
-}
-
-/// The URL of `database` on the server of `source` (a URL).
-fn database_url(source: &str, database: &str) -> String {
-    let (base, query) = match source.split_once('?') {
-        Some((base, query)) => (base, format!("?{query}")),
-        None => (source, String::new()),
-    };
-    let scheme = base.find("://").expect("a PostgreSQL URL") + 3;
-    match base[scheme..].find('/').map(|at| scheme + at) {
-        Some(at) => format!("{}/{database}{query}", &base[..at]),
-        None => format!("{base}/{database}{query}"),
-    }
 }
 
 /// One disposable database with a Store schema of `binding`.
@@ -191,23 +180,11 @@ fn connected(source: &str) -> (Database, Temp, OpenArgs) {
     let url = database.url();
     let home = tempdir("home");
     disk::ensure(&home).unwrap();
-    let read: postgres::Config = url.parse().expect("a URL");
-    let user = read.get_user().unwrap_or("postgres");
-    let password = read.get_password().map_or("unused".to_owned(), |password| {
-        String::from_utf8(password.to_vec()).expect("a UTF-8 password")
-    });
-    layerfs_store::backend::postgresql::login::save(&home, "pgs", &password).unwrap();
-    let address = match layerfs_store::backend::postgresql::connect::holds_login(&url) {
-        false => url.clone(),
-        true => {
-            let (scheme, after) = url.split_once("://").unwrap();
-            format!(
-                "{scheme}://{}",
-                after.split_once('@').map_or(after, |(_, at)| at)
-            )
-        }
-    };
-    StoreRecord::connected("pgs", &address, user, "layerfs", "local")
+    // `store.connect`'s record shape: the address alone, the user in the
+    // record, the password saved under the Store's name.
+    let login = server::login(&url);
+    layerfs_store::backend::postgresql::login::save(&home, "pgs", &login.password).unwrap();
+    StoreRecord::connected("pgs", &login.address, &login.user, "layerfs", "local")
         .with("binding", SdkValue::Bytes(BINDING.to_vec()))
         .with("cursor", SdkValue::Bytes(vec![71; 32]))
         .with("login_revision", SdkValue::text("r1"))
