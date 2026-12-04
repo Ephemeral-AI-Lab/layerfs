@@ -13,6 +13,7 @@ mod fault_kill;
 mod fault_proxy;
 mod large;
 mod marker_scan;
+mod spec_cases;
 #[allow(dead_code)]
 #[path = "../support/fault/read_sweep.rs"]
 mod read_sweep_rh;

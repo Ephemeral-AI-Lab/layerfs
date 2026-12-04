@@ -30,6 +30,8 @@ struct Upstream {
     lengths: Mutex<Vec<ObjectId>>,
     /// Each canonical-length lookup's ids.
     asked: Mutex<Vec<Vec<ObjectId>>>,
+    /// Each budgeted demand's budget.
+    budgets: Mutex<Vec<usize>>,
 }
 impl Upstream {
     /// A new object of `length` bytes, distinct for each `tag`.
@@ -69,6 +71,23 @@ impl AuthenticatedObjects for Upstream {
         self.asked.lock().unwrap().push(ids.to_vec());
         let objects = self.objects.lock().unwrap();
         Ok(ids.iter().map(|id| objects.get(id).map(Vec::len)).collect())
+    }
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        self.budgets.lock().unwrap().push(bytes);
+        let values = self.read_canonical_batch(ids)?;
+        let actual = values.iter().map(Vec::len).sum();
+        if actual > bytes {
+            return Err(ContentError::ObjectLimitExceeded {
+                limit: bytes,
+                actual,
+            });
+        }
+        Ok(values)
     }
 }
 impl FileLengths for Upstream {
@@ -713,4 +732,59 @@ fn canonical_lengths_merge_cached_and_asked_in_request_order() {
     assert_eq!(resident.canonical_lengths(&[held]).unwrap(), None);
     assert!(upstream.asked.lock().unwrap().is_empty());
     assert_eq!(upstream.demanded(), vec![vec![held]]);
+    // More ids than one demand holds: refused before anything is asked.
+    let refused = client.canonical_lengths(&vec![held; 4_097]);
+    assert!(
+        matches!(
+            refused,
+            Err(ContentError::BoundedCapacityExceeded {
+                what: "base demand ids",
+                limit: 4_096,
+                actual: 4_097,
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(upstream.asked.lock().unwrap().is_empty());
+}
+
+/// A budgeted demand (#272, `read_canonical_batch_within`, #278 §1): held
+/// objects count against the budget, the misses are asked of the upstream
+/// in one batch within what the held ones left, and a demand the upstream
+/// cannot serve within that refuses and caches nothing of it.
+#[test]
+fn a_budgeted_demand_asks_the_misses_within_what_the_held_ones_left() {
+    let upstream = Arc::new(Upstream::default());
+    let client = client(&upstream, 1 << 20);
+    let [held, one, two, three] = [1, 2, 3, 4].map(|tag| upstream.object(tag, 300));
+    client.read_canonical(held).unwrap();
+    upstream.demanded();
+    let within = |ids: &[ObjectId], bytes: usize| {
+        layerfs_telemetry::timer::Timing::disabled("within", |scope| {
+            client.read_canonical_batch_within(ids, bytes, scope.child("read"))
+        })
+        .0
+    };
+    let read = within(&[one, held, two], 900).unwrap();
+    assert_eq!(read, [one, held, two].map(|id| upstream.bytes(id)));
+    assert_eq!(upstream.demanded(), vec![vec![one, two]]);
+    assert_eq!(
+        std::mem::take(&mut *upstream.budgets.lock().unwrap()),
+        [600]
+    );
+    // One byte short: the miss is asked within 299 bytes and refused, and
+    // nothing of the demand is cached.
+    let before = work(&client);
+    assert!(within(&[held, three], 599).is_err());
+    assert_eq!(upstream.demanded(), vec![vec![three]]);
+    assert_eq!(
+        std::mem::take(&mut *upstream.budgets.lock().unwrap()),
+        [299]
+    );
+    assert_eq!(work(&client).cached_objects, before.cached_objects);
+    // Within the budget, every held one served from the cache: no upstream
+    // demand.
+    assert_eq!(within(&[one, two], 600).unwrap().len(), 2);
+    assert!(upstream.demanded().is_empty());
+    assert!(upstream.budgets.lock().unwrap().is_empty());
 }

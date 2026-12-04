@@ -45,7 +45,7 @@ const BLOCK: &[u8] = b"<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n";
 const LETTERS: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
 
 #[derive(Default)]
-struct Emitted(Vec<FinalizedObject>);
+pub(super) struct Emitted(pub(super) Vec<FinalizedObject>);
 impl FinalizedConsumer for Emitted {
     fn accept(&mut self, object: FinalizedObject) -> ContentResult<()> {
         self.0.push(object);
@@ -53,15 +53,15 @@ impl FinalizedConsumer for Emitted {
     }
 }
 
-/// Distinct text of `len` bytes for piece `index` (as the Content probe).
-fn piece(index: usize, len: usize, marked: bool) -> Vec<u8> {
+/// Distinct text of `len` bytes for piece `index` (as the Content probe);
+/// `noise` fills lines with letters that compress little.
+fn piece(index: usize, len: usize, marked: bool, noise: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 64);
     if index == 0 && marked {
         out.extend_from_slice(BLOCK);
     }
     out.extend_from_slice(format!("piece {index:09}\n").as_bytes());
     let mut line = 0_usize;
-    let noise = std::env::var("MARKER_SCAN_TEXT").is_ok_and(|text| text == "noise");
     while out.len() < len {
         let mut text = format!("{index:09}.{line:04} ");
         if noise {
@@ -87,11 +87,17 @@ fn piece(index: usize, len: usize, marked: bool) -> Vec<u8> {
 }
 
 /// One file of `bytes` logical bytes in `shape` (as the Content probe).
-fn build(out: &mut Emitted, shape: &str, bytes: usize, marked: bool) -> ObjectId {
+pub(super) fn build(
+    out: &mut Emitted,
+    shape: &str,
+    bytes: usize,
+    marked: bool,
+    noise: bool,
+) -> ObjectId {
     let policy = ConstructionPolicy::frozen_default();
     if shape == "normal" {
         let text: Vec<u8> = (0..bytes / 32_768)
-            .flat_map(|index| piece(index, 32_768, marked))
+            .flat_map(|index| piece(index, 32_768, marked, noise))
             .collect();
         return Timing::disabled("file", |scope| {
             construct_bytes(
@@ -112,16 +118,16 @@ fn build(out: &mut Emitted, shape: &str, bytes: usize, marked: bool) -> ObjectId
             let size = if shape == "full" { 32_768 } else { 2_048 };
             for index in 0..bytes / size {
                 builder
-                    .push_chunk(&piece(index, size, marked), None, out)
+                    .push_chunk(&piece(index, size, marked, noise), None, out)
                     .unwrap();
             }
         }
         "sliced" => {
             for index in 0..bytes / 2_048 {
-                let mut raw = piece(index, 8_192, marked);
+                let mut raw = piece(index, 8_192, marked, noise);
                 let at = 2_048 * (index % 4);
                 if at > 0 {
-                    raw[at..at + 2_048].copy_from_slice(&piece(index, 2_048, false));
+                    raw[at..at + 2_048].copy_from_slice(&piece(index, 2_048, false, noise));
                 }
                 let object =
                     FinalizedObject::new(ObjectRole::Chunk, encode_chunk_object(&raw).unwrap())
@@ -139,7 +145,7 @@ fn build(out: &mut Emitted, shape: &str, bytes: usize, marked: bool) -> ObjectId
     emit_file_state(out, mapping).unwrap()
 }
 
-fn value(kind: InodeKind, content_root: ObjectId) -> InodeValue {
+pub(super) fn value(kind: InodeKind, content_root: ObjectId) -> InodeValue {
     InodeValue {
         kind,
         namespace_ref_count: 0,
@@ -156,7 +162,7 @@ fn value(kind: InodeKind, content_root: ObjectId) -> InodeValue {
     }
 }
 
-fn storage(handles: &Handles) -> Storage {
+pub(super) fn storage(handles: &Handles) -> Storage {
     match handles {
         Handles::Sqlite(handles) => Storage::new(handles.storage.clone()).unwrap(),
         Handles::Postgres(handles) => Storage::new(handles.storage.clone()).unwrap(),
@@ -166,17 +172,29 @@ fn storage(handles: &Handles) -> Storage {
 /// Saves one root holding `/<shape>-<marked|resolved>` for every case, in
 /// one Save, and returns it with the case names.
 fn save_files(store: &Store, shapes: &[&str], bytes: usize) -> (ObjectId, Vec<String>) {
-    let handles = Handles::open_writable(&store.selection(), BINDING, CURSOR).unwrap();
-    let storage = storage(&handles);
+    let noise = std::env::var("MARKER_SCAN_TEXT").is_ok_and(|text| text == "noise");
     let mut emitted = Emitted::default();
     let mut files = Vec::new();
     for shape in shapes {
         for marked in [true, false] {
             let name = format!("{shape}-{}", if marked { "marked" } else { "resolved" });
-            files.push((name, build(&mut emitted, shape, bytes, marked)));
+            files.push((name, build(&mut emitted, shape, bytes, marked, noise)));
         }
     }
     files.sort();
+    let root = save_named(store, emitted, &files);
+    (root, files.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Saves `emitted` and one root holding `/<name>` for each of `files`
+/// (sorted by name), in one Save, and returns the root.
+pub(super) fn save_named(
+    store: &Store,
+    mut emitted: Emitted,
+    files: &[(String, ObjectId)],
+) -> ObjectId {
+    let handles = Handles::open_writable(&store.selection(), BINDING, CURSOR).unwrap();
+    let storage = storage(&handles);
     let mut changes = Vec::new();
     let mut inodes = vec![InodeUpdate {
         serial: 1,
@@ -214,7 +232,7 @@ fn save_files(store: &Store, shapes: &[&str], bytes: usize) -> (ObjectId, Vec<St
     save.finish().unwrap();
     drop(storage);
     handles.close();
-    (root, files.into_iter().map(|(name, _)| name).collect())
+    root
 }
 
 /// Counts every Content demand the scan makes of the Save.
@@ -262,7 +280,7 @@ impl AuthenticatedObjects for Counted<'_, '_> {
 }
 
 /// `VmHWM` and `VmRSS` in KiB (Linux); the peak is reset first by `reset`.
-fn memory(reset: bool) -> Option<(u64, u64)> {
+pub(super) fn memory(reset: bool) -> Option<(u64, u64)> {
     if reset {
         std::fs::write("/proc/self/clear_refs", "5").ok()?;
     }
@@ -279,7 +297,7 @@ fn memory(reset: bool) -> Option<(u64, u64)> {
     Some((field("VmHWM:")?, field("VmRSS:")?))
 }
 
-fn diagnostics_json(d: &Diagnostics, before: &Diagnostics) -> String {
+pub(super) fn diagnostics_json(d: &Diagnostics, before: &Diagnostics) -> String {
     format!(
         "{{\"locate\":{},\"locator_misses\":{},\"locator_hits\":{},\"group_reads\":{},\"group_read_bytes\":{},\"read_packs\":{},\"pack_read_bytes\":{},\"whole_selected\":{},\"range_selected\":{},\"payload_reads\":{},\"pack_hits\":{},\"pack_misses\":{}}}",
         d.locate - before.locate,

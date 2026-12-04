@@ -9,12 +9,14 @@
 use crate::live;
 use crate::support;
 
+use layerfs_content::compare::text::MAXIMUM_TEXT_BYTES;
+use layerfs_content::merge::paths_with_markers;
 use layerfs_history::CommitOutcome;
 use layerfs_store_service::store::{
     BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitSuccess,
 };
 use layerfs_store_service::telemetry::Recording;
-use layerfs_telemetry::timer::TimingNode;
+use layerfs_telemetry::timer::{Timing, TimingNode};
 use support::Change;
 
 type Committed = Result<CommitSuccess, Box<CommitFailure>>;
@@ -135,6 +137,150 @@ fn a_retry_decides_untouched_conflicts_by_their_verdicts() {
         let committed = live::committed(&fixture, "lane", path);
         assert_eq!(committed.as_deref(), Some(bytes), "{path}");
     }
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// `len` bytes of distinct text lines for `tag`, with no marker line.
+fn lines(tag: &str, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 64);
+    let mut line = 0_usize;
+    while out.len() < len {
+        out.extend_from_slice(format!("{tag} line {line:08}\n").as_bytes());
+        line += 1;
+    }
+    out
+}
+
+/// The merge seeds a verdict for each conflicted file it writes, from the
+/// bytes it wrote (#272 P3). Each seed agrees with a fresh scan of the
+/// merged root (#278 §1), the windowed scan too: the add/add conflict's file
+/// is over `MAXIMUM_TEXT_BYTES`. Every file the merge writes for a conflict
+/// holds a block (both sides of a text conflict, or the kept side of a
+/// modify/delete one), so every seed is marked. A mode-only conflict writes
+/// no file and gets no seed: the retry reads it once and finds no block.
+#[test]
+fn seeded_verdicts_agree_with_a_fresh_scan_of_the_merged_root() {
+    let fixture = support::Fixture::new("markers-seeded", |source| {
+        std::fs::write(source.join("readme.txt"), b"base\n").unwrap();
+        std::fs::write(source.join("m.txt"), b"mode\n").unwrap();
+        std::fs::write(source.join("d.txt"), b"delete me\n").unwrap();
+        3
+    });
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 97, "lane");
+    let side = 700 * 1024;
+    let (our_big, their_big) = (lines("ours", side), lines("theirs", side));
+    assert!(our_big.len() as u64 <= MAXIMUM_TEXT_BYTES);
+    let ours = [
+        Change::Create("/small.txt", b"our small\n"),
+        Change::SaveOver("/big.txt", &our_big),
+        Change::Mode("/m.txt", 0o755),
+        Change::Unlink("/d.txt"),
+    ];
+    live::change(&workspace, &ours);
+    let theirs = [
+        Change::Create("/small.txt", b"their small\n"),
+        Change::SaveOver("/big.txt", &their_big),
+        Change::Mode("/m.txt", 0o600),
+        Change::Write("/d.txt", b"changed on their side\n"),
+    ];
+    fixture.workspace_commit("lane", &theirs, 98, || {});
+    let (merged, _, _) = commit(&workspace);
+    let merged = merged.unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(merged.history.is_none(), "{:?}", merged.history);
+    let report = merged.merge.as_ref().expect("a merge ran");
+    let conflicted: Vec<String> = report.conflicts.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(conflicted, ["/big.txt", "/d.txt", "/m.txt", "/small.txt"]);
+    let seeded = report.verdicts.clone();
+    assert_eq!(seeded.len(), 3, "{seeded:?}");
+    assert!(seeded.iter().all(|seed| seed.1), "{seeded:?}");
+    let big = live::live(&workspace, "/big.txt").unwrap();
+    assert!(
+        big.len() as u64 > MAXIMUM_TEXT_BYTES,
+        "windowed: {}",
+        big.len()
+    );
+    // A fresh scan of the installed merged root, with no verdict given.
+    let operation = workspace.operation().unwrap();
+    let root = operation.workspace().base().unwrap().identity();
+    let fresh = Timing::disabled("markers", |scope| {
+        paths_with_markers(operation.ports(), root, &conflicted, &[], scope)
+    })
+    .0
+    .unwrap();
+    drop(operation);
+    let scanned: Vec<(&str, bool)> = fresh.iter().map(|f| (f.0.as_str(), f.2)).collect();
+    assert_eq!(
+        scanned,
+        [
+            ("/big.txt", true),
+            ("/d.txt", true),
+            ("/m.txt", false),
+            ("/small.txt", true)
+        ]
+    );
+    for (root, marked) in &seeded {
+        let scan = fresh.iter().find(|f| f.1 == *root).expect("a seeded root");
+        assert_eq!(scan.2, *marked, "{}", scan.0);
+    }
+    let unseeded: Vec<&str> = fresh
+        .iter()
+        .filter(|f| seeded.binary_search_by_key(&f.1, |s| s.0).is_err())
+        .map(|f| f.0.as_str())
+        .collect();
+    assert_eq!(unseeded, ["/m.txt"]);
+    // The retry decides the seeded files by their verdicts and reads only
+    // the unseeded one.
+    let (result, checks, reads) = commit(&workspace);
+    assert_eq!(refused(result), ["/big.txt", "/d.txt", "/small.txt"]);
+    assert_eq!((checks, reads), (1, 1));
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A resolved file over `MAXIMUM_TEXT_BYTES` is scanned in 1 MiB windows
+/// (#272 §8, #278 §1): one that still holds a block past its first window is
+/// refused, and one with no block is accepted and published.
+#[test]
+fn an_oversized_resolved_file_is_accepted() {
+    let fixture = support::Fixture::new("markers-oversized", |source| {
+        std::fs::write(source.join("readme.txt"), b"base\n").unwrap();
+        1
+    });
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 99, "lane");
+    live::change(&workspace, &[Change::Create("/a.txt", b"our a\n")]);
+    fixture.workspace_commit(
+        "lane",
+        &[Change::Create("/a.txt", b"their a\n")],
+        100,
+        || {},
+    );
+    let (merged, _, _) = commit(&workspace);
+    let merged = merged.unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(merged.history.is_none(), "{:?}", merged.history);
+    let size = 3 * MAXIMUM_TEXT_BYTES as usize;
+    // A block in the third window: read, and refused.
+    let mut marked = lines("resolved", size);
+    marked.extend_from_slice(b"<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n");
+    live::change(&workspace, &[Change::SaveOver("/a.txt", &marked)]);
+    let (result, checks, reads) = commit(&workspace);
+    assert_eq!(refused(result), ["/a.txt"]);
+    assert_eq!((checks, reads), (1, 1));
+    // No block: read, and published.
+    let resolved = lines("resolved", size);
+    live::change(&workspace, &[Change::SaveOver("/a.txt", &resolved)]);
+    let (result, checks, reads) = commit(&workspace);
+    let published = result.unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(
+        matches!(published.history, Some(CommitOutcome::Committed { .. })),
+        "{:?}",
+        published.history
+    );
+    assert_eq!((checks, reads), (1, 1));
+    assert_eq!(workspace.pending_conflicts().unwrap(), None);
+    assert_eq!(live::live(&workspace, "/a.txt").unwrap(), resolved);
     workspace.close().unwrap();
     fixture.cleanup();
 }

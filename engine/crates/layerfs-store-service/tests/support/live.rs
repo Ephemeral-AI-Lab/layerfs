@@ -115,6 +115,32 @@ pub fn try_change(workspace: &BoundWorkspace, change: Change<'_>) -> Result<(), 
                 data: bytes.to_vec().into(),
             })
         }
+        Change::SaveOver(path, bytes) => {
+            let (parent, name) = split(path)?;
+            let save = PathName::new(&format!("{}.save", name.as_str())).unwrap();
+            apply(Operation::Create {
+                parent,
+                name: save.clone(),
+                mode: 0o644,
+            })?;
+            let serial = lookup(&format!("{path}.save"))?;
+            // In 64 KiB writes, as the kernel sends them.
+            for (index, piece) in bytes.chunks(64 * 1024).enumerate() {
+                apply(Operation::Write {
+                    serial,
+                    position: Position::At(index as u64 * 64 * 1024),
+                    data: piece.to_vec().into(),
+                })?;
+            }
+            apply(Operation::Rename {
+                parent,
+                name: save,
+                new_parent: parent,
+                new_name: name,
+                replace: true,
+                destination_path: None,
+            })
+        }
         Change::Mkdir(path) => {
             let (parent, name) = split(path)?;
             apply(Operation::Mkdir {

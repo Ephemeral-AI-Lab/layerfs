@@ -160,12 +160,19 @@ A host Workspace takes `--path`, so pick fixed folders. One task at a time
 uses the same two folders and stays warm; a parallel task at its own folders
 pays a small rebuild.
 
+Name the toolchain on the host. The repository has no `rust-toolchain` file,
+so a plain `cargo` there is the host's default, which may be newer than the
+pinned 1.85.1 (`TOOLCHAIN` in `tools/worktree_resources.py`) that the
+Sandbox image ships and `mac-base` was built with; another toolchain
+reuses none of `mac-base` and rebuilds every crate. With rustup, `cargo +1.85.1`
+selects the pinned one (`rustup toolchain install 1.85.1` once).
+
 ```text
 layerfs branch fork <build>/<repo>-target <task>-mac mac-base
 layerfs workspace mount <store>/<repo> <task> --host --path <dir>/mac-src --name <task>
 layerfs workspace mount <build>/<repo>-target <task>-mac --host --path <dir>/mac-target --name <task>-mac
 (cd <dir>/mac-src && CARGO_TARGET_DIR=$PWD/../mac-target/cargo \
-   CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_LTO=off cargo test --locked -p <crate> --no-run)
+   CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_LTO=off cargo +1.85.1 test --locked -p <crate> --no-run)
 layerfs workspace unmount host:<task>-mac --discard             # or commit, only for a handoff
 ```
 
