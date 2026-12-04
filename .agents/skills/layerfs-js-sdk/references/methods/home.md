@@ -15,6 +15,7 @@ home.get({ with: ["platforms", "tree"] })
 home.log({ call, project, client, tag, outcome, since, limit, cursor })
 home.clear_log()
 home.doctor({ on_progress })
+home.move(to)
 ```
 
 The home is found in the LayerFS root, `LAYERFS_ROOT` (default
@@ -130,6 +131,22 @@ The report is the [doctors'](doctor.md) shared shape.
 $ layerfs home doctor                                                          # seen
 {"ok":true}
 ```
+
+## `home.move`
+
+Moves this home (such as a legacy `~/.layerfs`) into `<to>` on the same
+filesystem by renaming LayerFS's own entries and rewriting internal record
+paths; client folders stay (`left`). `<to>` must be an absolute path without
+`..` to a new or empty directory whose parent exists, outside the entries being
+moved. Never copies and writes no call-log line; MCP `admin`. Short:
+`{ home, left? }`; long adds `from`, `outcome` (`"moved"`), `moved`, `left`,
+`rewritten`. Preflight refusals include missing home (`NotFound`), foreign
+folder or another filesystem (`Unsupported`), older layout or bad `<to>`
+(`InvalidInput`), non-empty `<to>` (`Exists`), and an open host-machine
+Sandbox, live Store lease or running host worker (`InUse`). A failed rename
+puts back the entries already moved; a failed path rewrite returns `Failed` and
+names the new home, where the entries now live
+([home.move](../../../../../docs/architecture/api/sdk/home.md#homemove)).
 
 ## Leftovers
 
