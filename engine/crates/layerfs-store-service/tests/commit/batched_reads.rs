@@ -114,6 +114,10 @@ const SQLITE: &[Pin] = &[
 // Retained inode locators, paired ordinal reads and fenced overflow binding
 // flights (db54e9d75f) take each shape's writer total down (edits 31 to 28,
 // adds 34 to 29, one 18 to 17 trips); saved objects and roots are unchanged.
+// #997 (layerfs-project#274) prepares the Commit's write and Save reads in
+// the writer's startup flight (`commit_texts`), so a Commit parses none of
+// them at first use; statements are unchanged. adds 29 to 28 trips;
+// edits and one unchanged.
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "edits",
@@ -123,7 +127,7 @@ const POSTGRESQL: &[Pin] = &[
     },
     Pin {
         scenario: "adds",
-        work: [[18, 23], [9, 9], [0, 0], [0, 0], [29, 43], [0, 0]],
+        work: [[18, 23], [9, 9], [0, 0], [0, 0], [28, 43], [0, 0]],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },

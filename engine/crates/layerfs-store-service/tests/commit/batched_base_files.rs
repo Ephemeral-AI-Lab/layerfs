@@ -115,30 +115,35 @@ const HIDDEN: &[Pin] = &[Pin {
 // one span read per changed file, cut down by those caches. SQLite's
 // statement counts vary by a few between runs (its reads of the same pages
 // are not always the same statements), so only PostgreSQL's are pinned.
+// #997 (layerfs-project#274) prepares the Commit's write and Save reads in
+// the writer's startup flight (`commit_texts`), so a Commit parses none of
+// them at first use; statements are unchanged. `commit.warm` 27 to 22 round
+// trips (begin 4 to 3, construct 11 to 9, logical.count 2 to 1, publish.fused
+// 2 to 1), `commit.metadata` 12 to 11 (publish.fused 2 to 1).
 const POSTGRESQL: &[Wire] = &[
     Wire {
         scenario: "commit.warm",
-        writer: [0, 27, 25, 3],
+        writer: [0, 22, 25, 3],
         workspace: [0, 0, 0, 0],
         phases: &[
-            ("begin", 4),
+            ("begin", 3),
             ("bindings", 1),
-            ("construct", 11),
+            ("construct", 9),
             ("finish", 5),
-            ("logical.count", 2),
+            ("logical.count", 1),
             ("logical.known", 2),
-            ("publish.fused", 2),
+            ("publish.fused", 1),
         ],
     },
     Wire {
         scenario: "commit.metadata",
-        writer: [0, 12, 17, 2],
+        writer: [0, 11, 17, 2],
         workspace: [0, 0, 0, 0],
         phases: &[
             ("construct", 2),
             ("finish", 5),
             ("logical.count", 3),
-            ("publish.fused", 2),
+            ("publish.fused", 1),
         ],
     },
     Wire {

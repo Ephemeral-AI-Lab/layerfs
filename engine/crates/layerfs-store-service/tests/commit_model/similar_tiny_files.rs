@@ -121,10 +121,14 @@ const SQLITE: &[Pin] = &[
 
 // #816 Stage 2 (db54e9d75f) takes one writer statement from each shape and
 // one round trip from add and families; stored objects are unchanged.
+// #997 (layerfs-project#274) prepares the Commit's write and Save reads in
+// the writer's startup flight (`commit_texts`), so a Commit parses none of
+// them at first use; statements are unchanged. `commit.overwrite`
+// 10 to 9 round trips; add and families unchanged.
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "commit.overwrite",
-        counts: [[0, 10, 15, 2], [0, 0, 0, 0], [0, 1, 1, 0]],
+        counts: [[0, 9, 15, 2], [0, 0, 0, 0], [0, 1, 1, 0]],
         publications: 1,
         storage: [155, 153, 2, 2, 10_232],
         depths: [150, 0, 0],
