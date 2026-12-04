@@ -123,6 +123,14 @@ fn segments(
 /// within one run those form a range, so only its top can be maximal. The
 /// candidates are those tops and `F`; the maximal ones are kept, and among
 /// several (criss-cross) the best [`Line::rank`] wins.
+///
+/// Which candidates are maximal takes one walk over all the tops' local
+/// Commits ([`records::held_by_another`]), not a walk per pair (#243). A top
+/// is absorbed only above `F` and every top's newest Layer is at most `F`,
+/// so neither `F` nor any top holds a top through a Layer: tops hold each
+/// other only as local Commits. `F` is held when a top's newest Layer is
+/// `F`; a top that another holds has no newer Layer than that one, so the
+/// maximal tops decide it.
 pub(crate) fn merge_base(
     tx: &Transaction<'_>,
     left: NodeId,
@@ -143,32 +151,37 @@ pub(crate) fn merge_base(
     };
     let floor = small.newest();
     let theirs = segments(tx, other, other.newest() + 1)?;
-    let mut candidates = vec![NodeId::Layer(records::layer_at(tx, stack, floor)?)];
+    let mut tops = Vec::new();
     for segment in segments(tx, small, floor + 1)?.values() {
         let held = records::absorbed_below(tx, segment.run, other.newest() + 1)?
             .max(theirs.get(&segment.run).map_or(0, |s| s.hi));
         let top = segment.hi.min(held);
         if top > segment.lo {
-            if let Some(commit) = records::commit_at(tx, segment.run, top)? {
-                candidates.push(NodeId::Commit(commit));
-            }
+            tops.push((segment.run, top));
         }
     }
-    let lines = candidates
-        .iter()
-        .map(|node| Line::read(tx, *node))
-        .collect::<HistoryResult<Vec<_>>>()?;
-    let mut best: Option<(usize, _)> = None;
-    'candidates: for (index, line) in lines.iter().enumerate() {
-        for (other_index, other_line) in lines.iter().enumerate() {
-            if other_index != index && contains(tx, line, other_line)? {
-                continue 'candidates;
-            }
-        }
-        let rank = line.rank(candidates[index]);
+    let held = records::held_by_another(tx, &tops, floor + 1)?;
+    let mut best: Option<(NodeId, _)> = None;
+    let mut consider = |node: NodeId, line: &Line| {
+        let rank = line.rank(node);
         if best.as_ref().is_none_or(|(_, best)| rank > *best) {
-            best = Some((index, rank));
+            best = Some((node, rank));
+        }
+    };
+    let mut layer_held = false;
+    for (&(run, top), held) in tops.iter().zip(held) {
+        if held {
+            continue;
+        }
+        if let Some(commit) = records::commit_at(tx, run, top)? {
+            let line = Line::Commit(records::commit_line(tx, commit)?);
+            layer_held |= line.newest() >= floor;
+            consider(NodeId::Commit(commit), &line);
         }
     }
-    Ok(best.map(|(index, _)| candidates[index]))
+    if !layer_held {
+        let layer = NodeId::Layer(records::layer_at(tx, stack, floor)?);
+        consider(layer, &Line::Layer(stack, floor));
+    }
+    Ok(best.map(|(node, _)| node))
 }

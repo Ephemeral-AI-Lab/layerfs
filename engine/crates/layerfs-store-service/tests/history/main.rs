@@ -8,6 +8,7 @@ mod get_history;
 mod installed;
 mod kept_plans;
 mod listing;
+mod merge_base_candidates;
 mod saved_branch_queries;
 mod saved_namespace_pages;
 mod saved_walk_resume;

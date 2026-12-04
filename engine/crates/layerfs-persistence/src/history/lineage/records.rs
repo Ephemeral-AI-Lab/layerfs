@@ -336,10 +336,56 @@ pub(crate) fn explore(
     tx: &Transaction<'_>,
     start: &CommitLine,
     below: i64,
+    visit: impl FnMut(Segment) -> HistoryResult<bool>,
+) -> HistoryResult<bool> {
+    walk(tx, &[(start.run, start.depth)], below, |_, _| {}, visit)
+}
+
+/// For each of `tops`, Commits as `(run, depth)` on distinct runs that no
+/// Layer below height `below` absorbed, whether it lies in the ancestry of
+/// another of them (#243). One walk explores the local Commits of all of
+/// them at once, each run segment and merge once, so the work grows with
+/// what they reach together, not with the number of pairs. A Commit is
+/// reached from another start exactly when a Commit its walk steps to (a
+/// second parent, or a run start's first parent) is on its run at its depth
+/// or above: its own start is not such a step, since no Commit is its own
+/// ancestor.
+pub(crate) fn held_by_another(
+    tx: &Transaction<'_>,
+    tops: &[(CommitId, i64)],
+    below: i64,
+) -> HistoryResult<Vec<bool>> {
+    let index: HashMap<CommitId, usize> = tops
+        .iter()
+        .enumerate()
+        .map(|(index, (run, _))| (*run, index))
+        .collect();
+    let mut held = vec![false; tops.len()];
+    walk(
+        tx,
+        tops,
+        below,
+        |run, depth| {
+            if let Some(&index) = index.get(&run) {
+                held[index] |= depth >= tops[index].1;
+            }
+        },
+        |_| Ok(false),
+    )?;
+    Ok(held)
+}
+
+/// [`explore`] from several starts at once; `stepped` sees every Commit the
+/// walk steps to from an explored segment, before any pruning.
+fn walk(
+    tx: &Transaction<'_>,
+    starts: &[(CommitId, i64)],
+    below: i64,
+    mut stepped: impl FnMut(CommitId, i64),
     mut visit: impl FnMut(Segment) -> HistoryResult<bool>,
 ) -> HistoryResult<bool> {
     let mut explored: HashMap<CommitId, (i64, i64)> = HashMap::new();
-    let mut pending = vec![(start.run, start.depth)];
+    let mut pending = starts.to_vec();
     while let Some((run, hi)) = pending.pop() {
         let (lo, from, first) = match explored.get(&run) {
             Some(&(_, done)) if done >= hi => continue,
@@ -362,11 +408,13 @@ pub(crate) fn explore(
         })?;
         for merged in merges {
             let line = commit_line(tx, merged)?;
+            stepped(line.run, line.depth);
             pending.push((line.run, line.depth));
         }
         if first && lo == 0 {
             if let Some(parent) = commit_line(tx, run)?.parent {
                 let line = commit_line(tx, parent)?;
+                stepped(line.run, line.depth);
                 pending.push((line.run, line.depth));
             }
         }

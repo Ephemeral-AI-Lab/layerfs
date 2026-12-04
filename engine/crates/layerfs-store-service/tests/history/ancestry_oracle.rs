@@ -103,7 +103,7 @@ fn rank(history: &dyn HistoryCatalog, node: NodeId) -> (usize, usize, Reverse<Ve
     (newest, depth, Reverse(node.as_slice().to_vec()))
 }
 
-fn reference_merge_base(
+pub(crate) fn reference_merge_base(
     history: &dyn HistoryCatalog,
     left: NodeId,
     right: NodeId,
