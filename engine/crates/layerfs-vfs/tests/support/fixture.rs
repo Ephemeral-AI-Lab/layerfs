@@ -157,10 +157,14 @@ pub fn fixture() -> Fixture {
 }
 /// The same tree with `bytes` as the content of the large file, serial 8.
 pub fn fixture_with(bytes: Vec<u8>) -> Fixture {
+    fixture_built(bytes, file)
+}
+/// The same tree with serial 8's content root built from `bytes` by `large`.
+pub fn fixture_built(bytes: Vec<u8>, large: impl FnOnce(&Store, &[u8]) -> ObjectId) -> Fixture {
     let store = Store::default();
     let scope = scope_for_seed([11; 32]);
     let small = file(&store, b"original\0\xff");
-    let large = file(&store, &bytes);
+    let large = large(&store, &bytes);
     let symlink = SymlinkTarget::new(b"../.git/index".to_vec())
         .unwrap()
         .finalize()

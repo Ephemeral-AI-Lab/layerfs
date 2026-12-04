@@ -5,8 +5,9 @@
 //! that client. Prints `MOUNTED_READ <json>` with the read's Store demands
 //! and SQL statements; SQLite always, PostgreSQL when
 //! `LAYERFS_TEST_POSTGRES_URL` is set.
-//! The line also carries the resident set when the read starts and the
-//! process's resident peak during it (the daemon serves in this process).
+//! The line also carries the resident set when the read starts, the
+//! process's resident peak during it (the daemon serves in this process) and
+//! the slowest single `read` call.
 //! Normal profile; the daemon's 64 MiB object cache.
 #![cfg(target_os = "linux")]
 use crate::installed;
@@ -83,9 +84,11 @@ fn read_mounted(
     let (work, sql) = (opened.store.work(), readers(opened));
     let mut file = std::fs::File::open(&path).unwrap();
     let mut buffer = vec![0; BUFFER];
-    let mut offset = 0;
+    let (mut offset, mut slowest) = (0, std::time::Duration::ZERO);
     loop {
+        let started = std::time::Instant::now();
         let read = file.read(&mut buffer).unwrap();
+        slowest = slowest.max(started.elapsed());
         if read == 0 {
             break;
         }
@@ -97,11 +100,12 @@ fn read_mounted(
     let (after, after_sql) = (opened.store.work(), readers(opened));
     let demands = after.object_batches - work.object_batches;
     println!(
-        "MOUNTED_READ {{\"backend\":\"{backend}\",\"object_batches\":{demands},\"object_ids\":{},\"statements\":{},\"returned_rows\":{},\"rss_before_kb\":{rss},\"vm_hwm_kb\":{}}}",
+        "MOUNTED_READ {{\"backend\":\"{backend}\",\"object_batches\":{demands},\"object_ids\":{},\"statements\":{},\"returned_rows\":{},\"rss_before_kb\":{rss},\"vm_hwm_kb\":{},\"slowest_read_us\":{}}}",
         after.object_ids - work.object_ids,
         after_sql.statements - sql.statements,
         after_sql.returned_rows - sql.returned_rows,
         status_kb("VmHWM:"),
+        slowest.as_micros(),
     );
     harness.unmount(&ready);
     harness.stop();

@@ -31,8 +31,10 @@ const READ_AHEAD: u64 = 8 * 1024 * 1024;
 /// cap: 16 MiB); an allowance follows at most one stream per two windows.
 const READ_AHEAD_CACHE: usize = 2 * READ_AHEAD as usize;
 /// Most chunks one read-ahead demand names: within [`DEMAND_IDS`] and, at
-/// the largest chunk, within [`DEMAND_BYTES`]. A window with more extents is
-/// fetched up to this many; the rest is read on demand.
+/// the largest chunk, within [`DEMAND_BYTES`]. When a window lacks more
+/// chunks than this, it is fetched up to this many and its stream records
+/// where that stopped, so the read that passes that point reads ahead again
+/// (layerfs-project#272 P4a, owner sign-off 2026-12-04).
 const AHEAD_IDS: usize = {
     let by_bytes = DEMAND_BYTES / chunk_canonical_len(MAXIMUM_CHUNK_BYTES);
     if by_bytes < DEMAND_IDS {
@@ -57,7 +59,9 @@ struct Page {
 }
 
 /// One followed stream: a read of content `root` that starts at `next`
-/// continues it. `until` is how far it has fetched.
+/// continues it. `until` is how far it has fetched: the planned end of its
+/// last read-ahead, lowered to where that read-ahead stopped once it
+/// succeeded.
 #[derive(Clone, Copy)]
 struct Ahead {
     root: ObjectId,
@@ -95,6 +99,21 @@ impl Streams {
     fn fetched(&mut self, until: u64) {
         if let Some(last) = self.0.last_mut() {
             last.until = last.until.max(until);
+        }
+    }
+    /// The stream that a read of `root` ending at `read` continued, with a
+    /// read-ahead planned up to `planned`, fetched only up to `stop`. Reads
+    /// the kernel sent while that read-ahead waited may have moved it past
+    /// `read`, so it is found by its planned end; a later read-ahead that
+    /// raised `until` is left alone. Lowering `until` costs at most one
+    /// earlier read-ahead, of chunks the cache lacks (layerfs-project#272).
+    fn stopped(&mut self, root: ObjectId, planned: u64, read: u64, stop: u64) {
+        if let Some(ahead) = self
+            .0
+            .iter_mut()
+            .find(|ahead| ahead.root == root && ahead.until == planned && ahead.next >= read)
+        {
+            ahead.until = ahead.until.min(stop);
         }
     }
 }
@@ -291,13 +310,14 @@ impl CanonicalClient {
         Some(until.max(start).max(end.saturating_sub(READ_AHEAD))..through)
     }
     /// Places the chunks of `range` of chunked content `state` that the
-    /// cache lacks in the cache, demanded in one upstream batch. The mapping
-    /// pages on the way are demanded a level at a time, at most
-    /// [`AHEAD_PAGES`] per level, and at most [`AHEAD_IDS`] chunks are
-    /// fetched; the window is cut there and the rest is read on demand.
-    /// Nothing is written anywhere and no fetched byte is held past the call
-    /// except in the cache. A failure fails the read that asked for it.
-    pub(crate) fn read_ahead(&self, state: FileState, range: Range<u64>) -> ContentResult<()> {
+    /// cache lacks in the cache, demanded in one upstream batch, and returns
+    /// where that stopped: `range.end`, or the first page or chunk past the
+    /// cuts. The mapping pages on the way are demanded a level at a time, at
+    /// most [`AHEAD_PAGES`] per level, and at most [`AHEAD_IDS`] chunks the
+    /// cache lacks are fetched, each named once. Nothing is written anywhere
+    /// and no fetched byte is held past the call except in the cache. A
+    /// failure fails the read that asked for it.
+    pub(crate) fn read_ahead(&self, state: FileState, range: Range<u64>) -> ContentResult<u64> {
         let mut level = vec![Page {
             id: state.mapping_root,
             root: true,
@@ -307,7 +327,7 @@ impl CanonicalClient {
             level: state.tree_level,
         }];
         let mut end = range.end;
-        let mut chunks = Vec::new();
+        let mut reached = Vec::new();
         while !level.is_empty() {
             let mut pages = Vec::with_capacity(level.len().min(AHEAD_PAGES));
             for page in level {
@@ -343,7 +363,7 @@ impl CanonicalClient {
                                 .checked_add(u64::from(extent.logical_length()))
                                 .ok_or(ContentError::LengthOverflow)?;
                             if at < end && next > range.start {
-                                chunks.push(extent.payload_object_id());
+                                reached.push((at, extent.payload_object_id()));
                             }
                             at = next;
                         }
@@ -379,10 +399,32 @@ impl CanonicalClient {
                 }
             }
         }
-        let mut seen = std::collections::BTreeSet::new();
-        chunks.retain(|id| seen.insert(*id));
-        chunks.truncate(AHEAD_IDS);
-        self.fetch_ahead(&chunks)
+        let mut chunks = Vec::new();
+        {
+            let (cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
+            for (at, id) in reached {
+                if cached.cache.within(id, usize::MAX) || !seen.insert(id) {
+                    continue;
+                }
+                if chunks.len() == AHEAD_IDS {
+                    end = at;
+                    break;
+                }
+                chunks.push(id);
+            }
+        }
+        self.fetch_ahead(&chunks)?;
+        Ok(end)
+    }
+    /// After a successful [`Self::read_ahead`] planned up to `planned` for
+    /// the read of `root` that ended at `read`: its stream has fetched only
+    /// up to `stop`, so the read that passes `stop` reads ahead again. A
+    /// failed read-ahead leaves the stream as [`Self::read_through`]
+    /// recorded it: nothing is retried.
+    pub(crate) fn read_ahead_stopped(&self, root: ObjectId, planned: u64, read: u64, stop: u64) {
+        if let Ok(mut state) = self.state() {
+            state.streams.stopped(root, planned, read, stop);
+        }
     }
     /// Demands the `ids` the cache lacks in one upstream batch and caches
     /// them, checked as any demanded object is; a failed batch caches none.
