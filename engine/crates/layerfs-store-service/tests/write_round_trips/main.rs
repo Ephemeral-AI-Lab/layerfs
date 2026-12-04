@@ -3,6 +3,7 @@
 mod adversary;
 mod bind_named_fault;
 mod counts;
+mod edit_large;
 #[allow(dead_code)]
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;

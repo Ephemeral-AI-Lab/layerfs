@@ -24,7 +24,7 @@ pub mod telemetry;
 pub mod workspace;
 
 pub use owner::{OriginalInput, Owner, OwnerClient, OwnerConfig, OwnerError, WorkspacePanic};
-pub use service::{OpenRefusal, Retained, StoreService, CALLS};
+pub use service::{OpenRefusal, Retained, StoreService, CACHE_BYTES as SDK_CACHE_BYTES, CALLS};
 pub use workspace::owner::class::ServiceClass;
 pub use workspace::owner::jobs as owner;
 pub use workspace::owner::operations::hold::{MaintenanceHold, MutationHold};

@@ -1,0 +1,210 @@
+//! layerfs-project#275: `file.edit` on files of several MiB, which it reads
+//! window by window: a match or a character across a window's edge is
+//! found and checked whole, a NUL or invalid UTF-8 anywhere is `Binary`,
+//! every match is counted, the tail shifts right and left exactly, and two
+//! edits of one file in one call see each other. Each result is checked by
+//! writing the expected bytes, which must change nothing (`UpToDate`).
+use crate::support;
+
+use layerfs_protocol::sdk::SdkValue;
+use std::fs;
+use support::Fixture;
+
+/// About `mib` MiB of numbered lines with two- and three-byte characters,
+/// so characters and matches fall across window edges.
+fn text(mib: usize) -> String {
+    let (mut text, mut n) = (String::with_capacity((mib << 20) + 64), 0u64);
+    while text.len() < mib << 20 {
+        text.push_str(&format!("ligne {n} — café 漢字 token{}\n", n % 7));
+        n += 1;
+    }
+    text
+}
+
+fn t(text: &str) -> SdkValue {
+    SdkValue::text(text)
+}
+
+fn edit(fixture: &Fixture, path: &str, old: &str, new: &str, all: bool) -> Result<i64, String> {
+    let mut fields = vec![
+        ("branch", t("feat")),
+        ("path", t(path)),
+        ("oldText", t(old)),
+        ("newText", t(new)),
+    ];
+    if all {
+        fields.push(("replaceAll", SdkValue::Bool(true)));
+    }
+    fixture
+        .try_call("file.edit", fields)
+        .map(|reply| reply.get_int("replaced").expect("replaced"))
+        .map_err(|refusal| refusal.code)
+}
+
+/// The file at `path` on Branch `feat` holds exactly `expected`.
+fn holds(fixture: &Fixture, path: &str, expected: &str) {
+    let reply = fixture.call(
+        "file.write",
+        vec![
+            ("branch", t("feat")),
+            ("path", t(path)),
+            ("content", t(expected)),
+        ],
+    );
+    assert_eq!(reply.get_text("kind"), Some("UpToDate"), "{path}");
+}
+
+#[test]
+fn large_edits_replace_exactly_across_windows() {
+    let original = text(3);
+    let fixture = Fixture::new("edit-large-text", |source| {
+        fs::write(source.join("a.txt"), &original).unwrap();
+        fs::write(source.join("b.txt"), &original).unwrap();
+        2
+    });
+    fixture.fork("feat");
+    let mut a = original.clone();
+
+    // Every occurrence, longer: matches all through the file, the tail
+    // shifted after each, from the back.
+    let count = a.matches("token3").count() as i64;
+    assert_eq!(
+        edit(&fixture, "/a.txt", "token3", "TOKEN-three", true),
+        Ok(count)
+    );
+    a = a.replace("token3", "TOKEN-three");
+    holds(&fixture, "/a.txt", &a);
+
+    // Every occurrence, shorter, with a multi-byte pattern.
+    let count = a.matches("café 漢字").count() as i64;
+    assert_eq!(edit(&fixture, "/a.txt", "café 漢字", "字", true), Ok(count));
+    a = a.replace("café 漢字", "字");
+    holds(&fixture, "/a.txt", &a);
+
+    // One occurrence near the end, longer; and one near the start, shorter.
+    let last = format!("ligne {} ", a.lines().count() - 2);
+    assert_eq!(a.matches(&last).count(), 1);
+    assert_eq!(
+        edit(&fixture, "/a.txt", &last, "LAST LINE BUT ONE ", false),
+        Ok(1)
+    );
+    a = a.replacen(&last, "LAST LINE BUT ONE ", 1);
+    assert_eq!(edit(&fixture, "/a.txt", "ligne 2 —", "2", false), Ok(1));
+    a = a.replacen("ligne 2 —", "2", 1);
+    holds(&fixture, "/a.txt", &a);
+
+    // Same length: no shift.
+    assert_eq!(
+        edit(&fixture, "/a.txt", "ligne 77 —", "LIGNE 77 —", false),
+        Ok(1)
+    );
+    a = a.replacen("ligne 77 —", "LIGNE 77 —", 1);
+    holds(&fixture, "/a.txt", &a);
+
+    // Refusals on a large file: no match, and every match counted.
+    assert_eq!(
+        edit(&fixture, "/a.txt", "absent text", "x", false),
+        Err("NoMatch".to_owned())
+    );
+    let refusal = fixture
+        .try_call(
+            "file.edit",
+            vec![
+                ("branch", t("feat")),
+                ("path", t("/a.txt")),
+                ("oldText", t("token5")),
+                ("newText", t("x")),
+            ],
+        )
+        .expect_err("ambiguous");
+    assert_eq!(refusal.code, "AmbiguousMatch");
+    assert_eq!(
+        refusal.detail.get_int("matches"),
+        Some(a.matches("token5").count() as i64)
+    );
+
+    // Two edits of one file in one call: the second reads what the first
+    // wrote.
+    let reply = fixture.call(
+        "file.edit",
+        vec![
+            ("branch", t("feat")),
+            (
+                "edits",
+                SdkValue::List(vec![
+                    SdkValue::map([
+                        ("op", t("edit")),
+                        ("path", t("/b.txt")),
+                        ("oldText", t("token1")),
+                        ("newText", t("token-one-longer")),
+                        ("replaceAll", SdkValue::Bool(true)),
+                    ]),
+                    SdkValue::map([
+                        ("op", t("edit")),
+                        ("path", t("/b.txt")),
+                        ("oldText", t("token-one-longer\nligne 9 ")),
+                        ("newText", t("1\n9 ")),
+                    ]),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(reply.get_text("kind"), Some("Committed"));
+    let b = original.replace("token1", "token-one-longer").replacen(
+        "token-one-longer\nligne 9 ",
+        "1\n9 ",
+        1,
+    );
+    holds(&fixture, "/b.txt", &b);
+    fixture.cleanup();
+}
+
+#[test]
+fn large_files_that_are_not_text_are_binary() {
+    let body = text(3);
+    let at = |fraction: usize| {
+        let mut i = body.len() * fraction / 4;
+        while !body.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    };
+    let mut nul = body.clone().into_bytes();
+    nul.insert(at(3), 0);
+    let mut invalid = body.clone().into_bytes();
+    invalid.insert(at(2), 0xff);
+    // A character the file's end leaves incomplete.
+    let mut cut = body.clone().into_bytes();
+    cut.extend_from_slice(&"漢".as_bytes()[..2]);
+    // Its first two bytes then its last one: whole, and valid.
+    let mut whole = body.clone().into_bytes();
+    whole.extend_from_slice("漢".as_bytes());
+    let fixture = Fixture::new("edit-large-binary", |source| {
+        fs::write(source.join("nul.txt"), &nul).unwrap();
+        fs::write(source.join("invalid.txt"), &invalid).unwrap();
+        fs::write(source.join("cut.txt"), &cut).unwrap();
+        fs::write(source.join("whole.txt"), &whole).unwrap();
+        4
+    });
+    fixture.fork("feat");
+    for path in ["/nul.txt", "/invalid.txt", "/cut.txt"] {
+        // Refused whether or not the old text occurs.
+        assert_eq!(
+            edit(&fixture, path, "ligne 5 ", "x", false),
+            Err("Binary".to_owned()),
+            "{path}"
+        );
+        assert_eq!(
+            edit(&fixture, path, "absent text", "x", false),
+            Err("Binary".to_owned()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        edit(&fixture, "/whole.txt", "token2\n", "2\n", true).map(|_| ()),
+        Ok(())
+    );
+    let expected = format!("{}漢", body.replace("token2\n", "2\n"));
+    holds(&fixture, "/whole.txt", &expected);
+    fixture.cleanup();
+}

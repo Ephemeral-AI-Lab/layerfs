@@ -421,12 +421,18 @@ impl Store {
     /// A new open of the Store, as the SDK opens it, with its own overlay
     /// owner under `tag`.
     pub fn open(&self, tag: &str) -> Opened {
+        self.open_sized(tag, CACHE_BYTES)
+    }
+    /// [`Self::open`] with an object cache of `cache_bytes`:
+    /// `layerfs_store_service::SDK_CACHE_BYTES` is the SDK service's own,
+    /// large enough for the VFS's sequential read-ahead.
+    pub fn open_sized(&self, tag: &str, cache_bytes: usize) -> Opened {
         let opened = open_store_observed(
             self.selection(),
             BINDING,
             CURSOR,
             CALLS,
-            CACHE_BYTES,
+            cache_bytes,
             ReservationBlocks::default(),
         )
         .unwrap();

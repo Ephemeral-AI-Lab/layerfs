@@ -52,7 +52,7 @@ pub enum NamedBindFailure {
 pub const CALLS: usize = 64;
 /// The Store's shared immutable-object cache, sized to enable VFS sequential
 /// read-ahead (`READ_AHEAD_CACHE = 16 MiB`) while bounding pooled worker RSS.
-const CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Each private overlay's page cache, as a daemon's: 4 MiB, four 4 KiB pages
 /// per byte of one write window's payload, so a window's transaction does not
 /// spill half way through it.
