@@ -70,6 +70,9 @@ struct State {
     window: Window,
     pids: Vec<Option<i32>>,
     released: bool,
+    /// Optional per-round-trip latency injected on `ReadyForQuery` (`Z`) and
+    /// `Authentication` (`R`) replies to simulate remote PostgreSQL RTT (#274).
+    rtt: Duration,
 }
 
 pub struct FaultProxy {
@@ -165,6 +168,14 @@ impl FaultProxy {
         self.shared.lock().unwrap().released = true;
     }
 
+    /// Sets an optional per-round-trip delay injected on server replies
+    /// (`ReadyForQuery` / `Authentication`) to measure remote-latency scaling
+    /// (e.g. +2 ms or +10 ms RTT, #274). Zero disables the delay.
+    #[allow(dead_code)]
+    pub fn set_rtt(&self, rtt: Duration) {
+        self.shared.lock().unwrap().rtt = rtt;
+    }
+
     /// Stops counting; what the window saw.
     pub fn disarm(&self) -> Window {
         let mut state = self.shared.lock().unwrap();
@@ -223,6 +234,7 @@ fn back(
         pending.extend_from_slice(&buffer[..read]);
         let mut offset = 0;
         let mut fault = None;
+        let mut rtt_turns: u32 = 0;
         while pending.len() - offset >= 5 {
             let kind = pending[offset];
             let length =
@@ -254,8 +266,17 @@ fn back(
                     }
                 }
             }
+            if matches!(kind, b'Z' | b'R') {
+                rtt_turns = rtt_turns.saturating_add(1);
+            }
             drop(state);
             offset += 1 + length;
+        }
+        if rtt_turns > 0 {
+            let rtt = shared.lock().unwrap().rtt;
+            if !rtt.is_zero() {
+                std::thread::sleep(rtt * rtt_turns);
+            }
         }
         if client.write_all(&pending[..offset]).is_err() {
             break;

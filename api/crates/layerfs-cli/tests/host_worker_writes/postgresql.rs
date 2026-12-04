@@ -96,27 +96,34 @@ fn lending(home: &Fixture, writes: i64) -> SdkValue {
 fn postgresql_writes_commit_once_each_on_held_sessions() {
     let Some(server) = server() else { return };
     let db = Db::new(&server, "wheld");
-    let home = forked(&db);
+    let home = connected(&db, db.at());
     let path = &home.paths.home;
     assert!(db.settle(0).is_empty(), "connect and init leave no backend");
-    let before = commits(path);
 
-    // a streamed write starts the worker and opens one write session
+    // a metadata write (`branch fork`, #274 WS1) starts the worker and opens one write session
+    ok(path, &["branch", "fork", "pg/p", "work"]);
+    assert!(home.paths.socket.exists(), "branch fork started the worker");
+    let held = sessions(&home);
+    assert_eq!(count(&held, "idle"), 1, "one write session held: {held:?}");
+    assert_eq!(count(&held, "writes"), 0, "no write slot lent");
+
+    // `commit list` (#274 WS1) opens one read session on the same worker
+    let before = commits(path);
+    let held = sessions(&home);
+    assert_eq!(count(&held, "idle"), 2, "one write + one read session held: {held:?}");
+
+    // the first streamed file write initializes the session's lazy file-change owner
     let written = answered(
         path,
         &["file", "write", "pg/p", "work", "/w.txt"],
         Some("one\n"),
     );
     committed(&written);
-    assert!(home.paths.socket.exists(), "the write started the worker");
-    let held = sessions(&home);
-    assert_eq!(count(&held, "idle"), 1, "one write session held: {held:?}");
-    assert_eq!(count(&held, "writes"), 0, "no write slot lent");
     std::thread::sleep(Duration::from_millis(300));
     let backends = db.backends();
-    assert!(!backends.is_empty(), "the held session keeps its backends");
+    assert!(!backends.is_empty(), "the held sessions keep their backends");
 
-    // later writes of every kind reuse it: no new login
+    // later writes of every kind (including metadata writes) and reads reuse them: no new login
     let changes = r#"[{"op":"mkdir","path":"/d"},{"op":"write","path":"/d/f","content":"x\n"}]"#;
     let later: [(&[&str], Option<&str>); 4] = [
         (&["file", "mkdir", "pg/p", "work", "/e"], None),
@@ -128,8 +135,10 @@ fn postgresql_writes_commit_once_each_on_held_sessions() {
         let answer = answered(path, words, stdin);
         committed(&answer);
     }
+    ok(path, &["branch", "fork", "pg/p", "work2"]);
+    ok(path, &["branch", "remove", "pg/p", "work2"]);
     assert_eq!(commits(path), before + 5, "one Commit per write");
-    assert_eq!(db.backends(), backends, "no new login for later writes");
+    assert_eq!(db.backends(), backends, "no new login for later writes or reads");
     assert_eq!(text(path, "/w.txt"), "two\n");
     assert_eq!(text(path, "/d/f"), "x\n");
     let listed = ok(path, &["file", "list", "pg/p", "work", "/"]);

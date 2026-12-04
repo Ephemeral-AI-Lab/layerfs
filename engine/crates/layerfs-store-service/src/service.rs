@@ -203,10 +203,10 @@ impl StoreService {
             ReservationBlocks::default(),
         )
         .map_err(open_refusal)?;
-        // #818 W4: one flight, so a first create prepares nothing. Only
-        // this writable open: SQLite's deferred writer and the read-only
-        // sessions have no writer statements to prepare.
-        opened.prepare_sdk_writes().map_err(open_refusal)?;
+        // #818 W4 / #274: defer `prepare_sdk_writes()` to `owner()` when the
+        // first file-changing call starts the private overlay owner, so
+        // metadata-only writes (`branch.*`, `project.hide_path`) and fallback
+        // reads pay zero unused statement prepares at open.
         Ok(Self::later(opened, template))
     }
 
@@ -239,6 +239,11 @@ impl StoreService {
             Overlay::Started { client, .. } => return Ok(client.clone()),
             Overlay::Later(template) => template,
         };
+        // Prepare PostgreSQL SDK write statements once, right before the first
+        // file-changing call binds a private Workspace (#818 W4 / #274).
+        self.opened
+            .prepare_sdk_writes()
+            .map_err(|error| format!("prepare sdk writes: {error}"))?;
         let profile = ProfileConfig {
             pager_kib: PAGER_KIB,
             max_pages: None,
