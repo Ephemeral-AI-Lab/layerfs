@@ -1,7 +1,7 @@
 //! The SQLite engine behind the shared Metadata, Objects and history seams.
 use super::session::transaction::Transaction;
 use crate::backend::error::BackendError;
-use crate::backend::seam::{Param, Record};
+use crate::backend::seam::{Column, Param, Record};
 use crate::backend::{HistoryStatements, Mechanics};
 use layerfs_content::ObjectId;
 use layerfs_storage::{
@@ -14,9 +14,80 @@ impl HistoryStatements for Transaction<'_> {
     fn history(&self, key: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError> {
         Transaction::history(self, key, params)
     }
+    fn history_arrays(
+        &self,
+        key: &str,
+        columns: Vec<Column>,
+    ) -> Option<Result<Vec<Record>, BackendError>> {
+        match (key, columns.as_slice()) {
+            ("commit_roots_by_ids", [Column::Bytes(ids)]) => Some(sqlite_batch_bytes(
+                self,
+                r#"SELECT commit_id, root_id FROM "commit" WHERE commit_id IN"#,
+                "",
+                ids,
+            )),
+            ("layer_roots_by_ids", [Column::Bytes(ids)]) => Some(sqlite_batch_bytes(
+                self,
+                "SELECT layer_id, root_id FROM layer WHERE layer_id IN",
+                "",
+                ids,
+            )),
+            ("hint_blocks_of_groups", [Column::I64(groups)]) => Some(sqlite_batch_i64(
+                self,
+                "SELECT grp, body FROM binding_hint_block WHERE grp IN",
+                " ORDER BY grp, seq",
+                groups,
+            )),
+            _ => None,
+        }
+    }
     fn mechanics(&self) -> &dyn Mechanics {
         self
     }
+}
+
+fn sqlite_batch_bytes(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    suffix: &str,
+    ids: &[Vec<u8>],
+) -> Result<Vec<Record>, BackendError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunk = tx.input_limit(1, 128, 2)?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for page in ids.chunks(chunk) {
+        let placeholders = std::iter::repeat_n("?", page.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("{prefix}({placeholders}){suffix}");
+        let params = page.iter().cloned().map(Param::Bytes).collect();
+        rows.extend(tx.query(&sql, params)?);
+    }
+    Ok(rows)
+}
+
+fn sqlite_batch_i64(
+    tx: &Transaction<'_>,
+    prefix: &str,
+    suffix: &str,
+    values: &[i64],
+) -> Result<Vec<Record>, BackendError> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunk = tx.input_limit(1, 128, 2)?;
+    let mut rows = Vec::with_capacity(values.len());
+    for page in values.chunks(chunk) {
+        let placeholders = std::iter::repeat_n("?", page.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("{prefix}({placeholders}){suffix}");
+        let params = page.iter().copied().map(Param::I64).collect();
+        rows.extend(tx.query(&sql, params)?);
+    }
+    Ok(rows)
 }
 
 impl Mechanics for Transaction<'_> {

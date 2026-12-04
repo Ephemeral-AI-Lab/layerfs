@@ -36,7 +36,17 @@ const METHODS: [&str; 7] = [
     "file.apply",
 ];
 
-/// The fields a write request's header may carry; content and changes
+/// Non-streaming metadata writes routed through the SQLite host worker;
+/// PostgreSQL host worker writes stay on [`METHODS`].
+const SQLITE_METADATA_METHODS: [&str; 5] = [
+    "branch.fork",
+    "branch.remove",
+    "branch.merge",
+    "branch.publish",
+    "project.hide_path",
+];
+
+/// The fields a file write request's header may carry; content and changes
 /// never travel in it.
 const FIELDS: [&str; 12] = [
     "branch",
@@ -221,7 +231,9 @@ pub(crate) fn routed(
         input.and_then(|input| materialize(input, args).err().map(Err))
     };
     let postgresql = crate::admin::host_worker::read::cli() && host_postgresql(home, target);
-    if !crate::admin::host_worker::read::cli() || !METHODS.contains(&method) {
+    let allowed = METHODS.contains(&method)
+        || (!postgresql && SQLITE_METADATA_METHODS.contains(&method));
+    if !crate::admin::host_worker::read::cli() || !allowed {
         return direct(args, input);
     }
     if !postgresql && !host_sqlite(target) {
@@ -304,7 +316,7 @@ pub(crate) fn routed(
     // None from the worker: none was ready, nothing was sent, and the
     // write goes direct with its input unread (#833)
     match input {
-        None => paths.call_validated(OP, header, valid_answer),
+        None => paths.call_validated(OP, header, |value| valid_answer_for(method, value)),
         Some(Input { kind, source, file }) => {
             // the source alone reads the input from here: the spool's
             // other descriptor goes now, and the file with the source, once
@@ -314,7 +326,9 @@ pub(crate) fn routed(
             let mut send = |sender: &mut layerfs_machine::route::StreamSender<'_>| {
                 crate::admin::host_worker::stream::send(kind, &mut source, sender)
             };
-            let routed = paths.call_streamed(OP, header, &mut send, valid_answer);
+            let routed = paths.call_streamed(OP, header, &mut send, |value| {
+                valid_answer_for(method, value)
+            });
             match (routed, source) {
                 (None, Some(source)) => {
                     let input = Input {
@@ -349,10 +363,53 @@ fn take(method: &str) -> Option<Input> {
 }
 
 /// A write's success as the Store answers it.
-fn valid_answer(value: &SdkValue) -> bool {
-    matches!(value.get_text("kind"), Some("Committed" | "UpToDate"))
-        && value.get_text("branch").is_some()
-        && matches!(value.get("head"), Some(SdkValue::Null | SdkValue::Text(_)))
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn valid_answer_for(method: &str, value: &SdkValue) -> bool {
+    match method {
+        "branch.fork" => {
+            value.get_text("kind") == Some("Forked")
+                && value.get_text("branch").is_some()
+                && value.get_text("commit").is_some()
+        }
+        "branch.remove" => {
+            value.get_text("kind") == Some("Removed") && value.get_text("branch").is_some()
+        }
+        "branch.merge" => {
+            value.get_text("kind") == Some("Merged")
+                && value.get_text("branch").is_some()
+                && value.get_text("commit").is_some()
+        }
+        "branch.publish" => matches!(
+            value.get_text("kind"),
+            Some("Added" | "UpToDate" | "NoChanges")
+        ),
+        "project.hide_path" => {
+            matches!(value.get_text("kind"), Some("Removed" | "UpToDate"))
+                && value.get_text("path").is_some()
+        }
+        _ => {
+            matches!(value.get_text("kind"), Some("Committed" | "UpToDate"))
+                && value.get_text("branch").is_some()
+                && matches!(value.get("head"), Some(SdkValue::Null | SdkValue::Text(_)))
+        }
+    }
+}
+
+fn merge_unit(value: &SdkValue) -> bool {
+    match value {
+        SdkValue::Text(_) => true,
+        SdkValue::Map(fields) => {
+            fields.len() == 2
+                && value.get_text("name").is_some()
+                && matches!(
+                    value.get("patterns"),
+                    Some(SdkValue::List(patterns))
+                        if patterns.len() <= 256
+                            && patterns.iter().all(|p| matches!(p, SdkValue::Text(_)))
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Checks the method, body and fields of one bounded worker request.
@@ -360,16 +417,17 @@ fn valid_answer(value: &SdkValue) -> bool {
 /// in the bounded header and carry only their known scalar fields.
 ///
 /// A PostgreSQL Store's write also carries its non-empty `login_revision`
-/// and `password` (#819 P-B writes), and nothing else.
+/// and `password` (#819 P-B writes); SQLite Stores may also name a
+/// non-streaming metadata write in [`SQLITE_METADATA_METHODS`].
 pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue), SdkRefusal> {
     let invalid = || refused("InvalidInput", "invalid native Store write request");
     let login = ["login_revision", "password"]
         .map(|name| request.get_text(name).is_some_and(|text| !text.is_empty()));
-    match request {
-        SdkValue::Map(envelope) if envelope.len() == 5 => {}
-        SdkValue::Map(envelope) if envelope.len() == 7 && login == [true, true] => {}
+    let is_pg = match request {
+        SdkValue::Map(envelope) if envelope.len() == 5 => false,
+        SdkValue::Map(envelope) if envelope.len() == 7 && login == [true, true] => true,
         _ => return Err(invalid()),
-    }
+    };
     let text = |name| request.get_text(name).ok_or_else(invalid);
     let (method, store, project, body) = (
         text("method")?,
@@ -385,6 +443,7 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         "file.write" => "content",
         "file.apply" => "changes",
         _ if METHODS.contains(&method) => "none",
+        _ if !is_pg && SQLITE_METADATA_METHODS.contains(&method) => "none",
         _ => {
             return Err(refused(
                 "Unsupported",
@@ -398,15 +457,36 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
             SdkValue::Null | SdkValue::Bool(_) | SdkValue::Int(_) | SdkValue::Text(_)
         )
     };
-    let field = |(name, value): &(String, SdkValue)| match name.as_str() {
-        "parentFloor" => matches!(value, SdkValue::Text(_)),
-        "showChanges" if matches!(method, "file.edit" | "file.apply") => {
-            matches!(value, SdkValue::Bool(_))
-        }
-        "createParents" if method == "file.apply" => matches!(value, SdkValue::Bool(_)),
-        "edits" if method == "file.edit" => matches!(value, SdkValue::List(edits)
-            if !edits.is_empty() && edits.iter().all(edit_pair)),
-        name => FIELDS.contains(&name) && scalar(value),
+    let field = |(name, value): &(String, SdkValue)| match method {
+        "branch.fork" => matches!(name.as_str(), "name" | "from" | "at")
+            && matches!(value, SdkValue::Text(_)),
+        "branch.remove" => name == "branch" && matches!(value, SdkValue::Text(_)),
+        "branch.merge" => match name.as_str() {
+            "branch" | "with" | "name" | "expected" | "message" => {
+                matches!(value, SdkValue::Text(_))
+            }
+            "units" => matches!(
+                value,
+                SdkValue::List(units) if units.len() <= 256 && units.iter().all(merge_unit)
+            ),
+            _ => false,
+        },
+        "branch.publish" => match name.as_str() {
+            "branch" | "at" | "expected" => matches!(value, SdkValue::Text(_)),
+            "force" => matches!(value, SdkValue::Bool(_)),
+            _ => false,
+        },
+        "project.hide_path" => name == "path" && matches!(value, SdkValue::Text(_)),
+        _ => match name.as_str() {
+            "parentFloor" => matches!(value, SdkValue::Text(_)),
+            "showChanges" if matches!(method, "file.edit" | "file.apply") => {
+                matches!(value, SdkValue::Bool(_))
+            }
+            "createParents" if method == "file.apply" => matches!(value, SdkValue::Bool(_)),
+            "edits" if method == "file.edit" => matches!(value, SdkValue::List(edits)
+                if !edits.is_empty() && edits.iter().all(edit_pair)),
+            name => FIELDS.contains(&name) && scalar(value),
+        },
     };
     if body != expected || !listed.iter().all(field) {
         return Err(invalid());
@@ -421,4 +501,141 @@ fn edit_pair(value: &SdkValue) -> bool {
             .iter()
             .all(|name| value.get_text(name).is_some())
         && matches!(value.get("replaceAll"), Some(SdkValue::Bool(_)))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{header, SQLITE_METADATA_METHODS};
+    use layerfs_protocol::sdk::SdkValue;
+
+    fn pg_request(method: &str, fields: SdkValue) -> SdkValue {
+        SdkValue::map([
+            ("method", SdkValue::text(method)),
+            ("store", SdkValue::text("bench")),
+            ("project", SdkValue::text("app")),
+            ("body", SdkValue::text("none")),
+            ("fields", fields),
+            ("login_revision", SdkValue::text("rev-1")),
+            ("password", SdkValue::text("secret")),
+        ])
+    }
+
+    fn sqlite_request(method: &str, fields: SdkValue) -> SdkValue {
+        SdkValue::map([
+            ("method", SdkValue::text(method)),
+            ("store", SdkValue::text("bench")),
+            ("project", SdkValue::text("app")),
+            ("body", SdkValue::text("none")),
+            ("fields", fields),
+        ])
+    }
+
+    #[test]
+    fn ws1_pg_metadata_writes_accepted_for_pg_and_refused_for_sqlite() {
+        let cases: &[(&str, SdkValue)] = &[
+            (
+                "branch.fork",
+                SdkValue::map([
+                    ("name", SdkValue::text("feat")),
+                    ("from", SdkValue::text("main")),
+                ]),
+            ),
+            (
+                "branch.remove",
+                SdkValue::map([("branch", SdkValue::text("feat"))]),
+            ),
+            (
+                "branch.merge",
+                SdkValue::map([
+                    ("branch", SdkValue::text("main")),
+                    ("with", SdkValue::text("feat")),
+                    (
+                        "units",
+                        SdkValue::List(vec![
+                            SdkValue::text("*.rs"),
+                            SdkValue::map([
+                                ("name", SdkValue::text("docs")),
+                                ("patterns", SdkValue::List(vec![SdkValue::text("docs/**")])),
+                            ]),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "branch.publish",
+                SdkValue::map([
+                    ("branch", SdkValue::text("main")),
+                    ("force", SdkValue::Bool(false)),
+                ]),
+            ),
+            (
+                "project.hide_path",
+                SdkValue::map([("path", SdkValue::text("/secret"))]),
+            ),
+        ];
+        assert_eq!(cases.len(), SQLITE_METADATA_METHODS.len());
+        for (method, fields) in cases {
+            let sq = sqlite_request(method, fields.clone());
+            assert!(header(&sq).is_ok(), "SQLite should accept {method}");
+
+            let pg = pg_request(method, fields.clone());
+            let err = header(&pg).expect_err(&format!("PG must stay on METHODS for {method}"));
+            assert_eq!(err.code, "Unsupported", "{method}: {err:?}");
+        }
+
+        // Unknown field on a SQLite metadata write is rejected as InvalidInput
+        let bad = sqlite_request(
+            "branch.fork",
+            SdkValue::map([
+                ("name", SdkValue::text("feat")),
+                ("unknown", SdkValue::text("x")),
+            ]),
+        );
+        assert_eq!(header(&bad).unwrap_err().code, "InvalidInput");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn ws1_metadata_write_answer_shapes() {
+        use super::valid_answer_for;
+        assert!(valid_answer_for(
+            "branch.fork",
+            &SdkValue::map([
+                ("kind", SdkValue::text("Forked")),
+                ("branch", SdkValue::text("feat")),
+                ("commit", SdkValue::text("c1")),
+            ])
+        ));
+        assert!(valid_answer_for(
+            "branch.remove",
+            &SdkValue::map([
+                ("kind", SdkValue::text("Removed")),
+                ("branch", SdkValue::text("feat")),
+            ])
+        ));
+        assert!(valid_answer_for(
+            "branch.merge",
+            &SdkValue::map([
+                ("kind", SdkValue::text("Merged")),
+                ("branch", SdkValue::text("main")),
+                ("commit", SdkValue::text("c2")),
+            ])
+        ));
+        assert!(valid_answer_for(
+            "branch.publish",
+            &SdkValue::map([("kind", SdkValue::text("Added"))])
+        ));
+        assert!(valid_answer_for(
+            "project.hide_path",
+            &SdkValue::map([
+                ("kind", SdkValue::text("Removed")),
+                ("path", SdkValue::text("/secret")),
+            ])
+        ));
+        assert!(!valid_answer_for(
+            "branch.fork",
+            &SdkValue::map([("kind", SdkValue::text("Committed"))])
+        ));
+    }
 }

@@ -33,7 +33,9 @@ pub fn run_host(
     };
     let (open, running) = enter_host(home, store, project)?;
     fields.retain(|(name, _)| name != "project");
-    fields.push(("project".to_owned(), SdkValue::text(project)));
+    if !project.is_empty() {
+        fields.push(("project".to_owned(), SdkValue::text(project)));
+    }
     call(method, &open, SdkValue::Map(fields), running)
 }
 
@@ -114,7 +116,10 @@ pub(super) fn enter_host(
                     check_identity(&entry.args, &record)?;
                     if cached.host.is_some() {
                         entry.admit(1);
-                        let args = OpenArgs::in_root(home, store, None).with_project(project);
+                        let mut args = OpenArgs::in_root(home, store, None);
+                        if !project.is_empty() {
+                            args = args.with_project(project);
+                        }
                         return Ok((
                             args,
                             Running {
@@ -146,8 +151,10 @@ pub(super) fn enter_host(
         } else if count_host(&open, home) < HOST_STORES {
             let pending = reserve(&mut open, path.clone(), Some(home.to_path_buf()));
             drop(open);
-            let args = OpenArgs::in_root(home, store, Some(record.to_record().clone()))
-                .with_project(project);
+            let mut args = OpenArgs::in_root(home, store, Some(record.to_record().clone()));
+            if !project.is_empty() {
+                args = args.with_project(project);
+            }
             opened(&path, &args, 1, Route::Host, pending, || {
                 lease::holders(home, store)?;
                 let lease = lease::hold_host_locked(home, store)?;
