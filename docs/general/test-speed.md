@@ -63,10 +63,10 @@ By change kind:
 - **Skip targets that compile to nothing on the platform.** `ci_tests.py`
   detects the Linux-only marker; leave those targets out on macOS instead of
   launching them.
-- **cargo-nextest is optional.** CI pins it (`.github/workflows/ci.yml`) and
+- **cargo-nextest is optional.** The removed CI pinned 0.9.146, and
   [.config/nextest.toml](../../.config/nextest.toml) stops a test at 120 s;
   `ci_tests.py filter` emits filtersets. It runs test binaries in parallel. Use
-  the CI pin if it is installed; installing it is the owner's call.
+  that version if it is installed; installing it is the owner's call.
 
 ## 5. Keep caches warm
 

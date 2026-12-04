@@ -196,10 +196,9 @@ stable media.
 | [`view.rs`](../../../../engine/crates/layerfs-nfs/tests/apple_double/view.rs) | `cargo +1.85.1 test --locked -p layerfs-nfs --test apple_double view` | any (in-process loopback export, no kernel mount) | A `._` file the Workspace holds is listed, read, written, replaced and removed as any other file and committed; a new companion still stays in export memory |
 | [`refresh.rs`](../../../../engine/crates/layerfs-nfs/tests/export/refresh.rs) | `cargo +1.85.1 test --locked -p layerfs-nfs --test export refresh` | any (in-process loopback export, no kernel mount) | A refresh chmod changes nothing; a user chmod inside the mark window is applied and the refresh chmod after it does not undo it |
 
-Run each under a wall timeout of at most 120 s. The nightly lane runs each
-kernel binary alone in a container with `--device /dev/fuse --cap-add
-SYS_ADMIN --security-opt apparmor=unconfined`
-([`nightly.yml`](../../../../.github/workflows/nightly.yml)).
+Run each under a wall timeout of at most 120 s, each kernel binary alone in a
+container with `--device /dev/fuse --cap-add SYS_ADMIN --security-opt
+apparmor=unconfined`, as the removed nightly CI lane did.
 
 ## Pages
 

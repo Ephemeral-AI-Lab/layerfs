@@ -20,7 +20,7 @@ repeat them:
 | fuser Git source and revision | [engine guide](../../engine/AGENTS.md#fuser-git-source) |
 | When architecture docs must change | [architecture doc update policy](architecture-doc-update.md) |
 | Release waivers | [release policy](../general/release-policy.md) |
-| CI is off and never gates | root `AGENTS.md` §4 |
+| There is no CI | root `AGENTS.md` §4 |
 
 The policy applies to PRs into the release branch, `main` (LayerFS 2.0 moved
 there from `layerfs_v2_0_0` on 2026-12-02).
@@ -155,8 +155,7 @@ is required to merge, alongside the review record and approvals for the tier.
 R = required, C = required when the condition holds, — = not needed.
 "Report" means the exact command, its timeout and its outcome. List failures
 one by one, and list tests that already fail on the base against the base.
-No CI lane runs on a PR: CI is off on every branch ([AGENTS.md](../../AGENTS.md)
-§4), so this evidence is the author's word plus whatever the reviewer runs
+Nothing runs on a PR: there is no CI ([AGENTS.md](../../AGENTS.md) §4), so this evidence is the author's word plus whatever the reviewer runs
 again.
 
 | Evidence | P0 | P1 | P2 | P3 |
@@ -368,7 +367,7 @@ never a public issue.
 
 Each PR and issue carries one priority, one or more topics and one type. The
 author sets them and the reviewer or triager corrects them. They are set by
-hand until a report-only workflow is approved (CI is off on every branch).
+hand (there is no CI).
 
 **Priority: exactly one.** On a PR it is the tier; on an issue it is the
 priority from the severity and urgency table. Search separates the two:

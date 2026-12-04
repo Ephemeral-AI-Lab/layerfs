@@ -11,7 +11,6 @@ the harness that enforces it before cargo spends a build.
 | Harness | [`tools/ci/test_store_ext4.sh`](../../../../tools/ci/test_store_ext4.sh) |
 | Suites | `layerfs-persistence`, `layerfs-store-service`, `layerfs-store`, and the `store_*` targets of `layerfs-api` |
 | Guard | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
-| CI | [`.github/workflows/store-ext4.yml`](../../../../.github/workflows/store-ext4.yml) |
 | Related | [Store](README.md), [SQLite](sqlite.md), [PostgreSQL](postgresql.md), [Diagnostics](diagnostics.md) |
 
 ## Why the tests need ext4
@@ -167,23 +166,23 @@ never created the extension, the five `clean()` assertions in
 `postgresql_compact.rs` fail with exactly that finding; the
 `assert_doctor_clean` assertions in `postgresql_compact_fixtures.rs` depend on
 it too. `pgstattuple` is the companion contrib module; the current diagnostic
-calls only `amcheck`, but the CI lane creates both so the scratch server
+calls only `amcheck`, but a full run creates both so the scratch server
 matches the qualified setup.
 
-The push lane is SQLite-only and does not need any of this. When
+A SQLite-only run does not need any of this. When
 `LAYERFS_TEST_POSTGRES_URL` is set, the harness asks `psql` whether the
 extensions exist and warns with the `CREATE EXTENSION` command when `amcheck`
 is missing; an absent `psql` or an unreachable server downgrades that to a
 message and never fails the run. `LAYERFS_TEST_EXPECT_AMCHECK` (any value)
 makes `postgresql_diagnostic` assert `store.database.relations.summary` is
-`Pass`; the `store-ext4` full job sets it after creating the extensions.
+`Pass`; set it after creating the extensions.
 
 ### Optional server features and their NOT_RUN cases
 
 A few PostgreSQL targets need server features beyond a plain Store schema.
 Each one checks the fixture first and prints `NOT_RUN` with the reason instead
 of failing when the feature is absent, so the same harness covers both a
-trust-authenticated scratch server and the fully provisioned CI lane:
+trust-authenticated scratch server and a fully provisioned one:
 
 - `postgresql_phase_attribution` and `postgresql_round_trips` read
   `pg_stat_statements` for their server-side statement deltas. The library must
@@ -253,56 +252,31 @@ The per-test binding fix is already in place; keep it when adding a case. Those
 tests need only `LAYERFS_TEST_POSTGRES_URL`, `amcheck` and the supported
 `LAYERFS_TEST_TMPDIR`, not the physical doctor's two extra URLs.
 
-## CI
+## A full run with PostgreSQL
 
-[`.github/workflows/store-ext4.yml`](../../../../.github/workflows/store-ext4.yml)
-runs this harness in the repository's report-only CI. It adds no test
-selection: every target it runs is already in the push or nightly lane that
-[`tools/ci_tests.py`](../../../../tools/ci_tests.py) chooses; it runs them where
-their guard admits a Store. Like every other lane it runs only when started by
-hand: CI is off on every branch, `main` included (owner, 2026-12-02).
-Like the other lanes it is not a required check, an
-agent does not wait for it, and a green run is not verification of a change
-([AGENTS.md](../../../../AGENTS.md) §4).
+There is no CI ([AGENTS.md](../../../../AGENTS.md) §4); the GitHub workflow
+that ran this harness was removed on 2026-12-05. The harness adds no test
+selection: it runs whole packages where their guard admits a Store. A full run
+that covers every PostgreSQL case is set up like this:
 
-| Job | Trigger | Command | PostgreSQL |
-| --- | --- | --- | --- |
-| `store ext4 (--quick)` | push to `main`; pull requests into `main`, touching `core/**`, `engine/**`, `control/**`, `api/crates/**` (not `layerfs-node`), `Cargo.*`, `.config/**`, `tools/ci/**`, `.cargo/**`; a markdown-only change does not run it | `tools/ci/test_store_ext4.sh --quick` | off |
-| `store ext4 (--full, PostgreSQL 17)` | `schedule` (04:47 UTC) and manual dispatch | `tools/ci/test_store_ext4.sh --full` | a `postgres:17` service container |
+- `LAYERFS_TEST_TMPDIR` on ext4, xfs or btrfs (on Linux, `/tmp` is often
+  tmpfs and refused).
+- A scratch `postgres:17` server with trust authentication, and
+  `LAYERFS_TEST_POSTGRES_URL` in either form, for example
+  `host=127.0.0.1 port=5432 user=postgres dbname=postgres sslmode=disable`.
+  Each PostgreSQL test creates and drops its own database or schema, so
+  nothing outlives the run.
+- `amcheck` and `pgstattuple` created in that database first, then
+  `LAYERFS_TEST_EXPECT_AMCHECK=1`, so `postgresql_diagnostic` asserts the
+  full-mode relation summary is `Pass`. A server without the extension then
+  fails at `CREATE EXTENSION` with its name, instead of as five `Unknown`
+  findings inside the compaction suite.
+- `postgresql_doctor_physical` runs too; its extra cases need
+  `LAYERFS_TEST_POSTGRES_MISSING_URL` and `LAYERFS_TEST_POSTGRES_REPLICA_URL`
+  and print `NOT_RUN` without them (see above).
 
-Both jobs set `LAYERFS_TEST_TMPDIR=/mnt/layerfs-store-tests`. On the
-`ubuntu-24.04` runner `/mnt` is a separate ext4 data disk and `/tmp` is tmpfs;
-the prepare step creates the directory, hands it to the runner user (it belongs
-to `root` on the image) and asserts the filesystem with `findmnt`, so a runner
-image without an ext4 `/mnt` fails in that step instead of as a guard refusal
-inside a suite. The harness then sets `TMPDIR`, `CARGO_TARGET_DIR` and
-`CARGO_HOME` itself, as it does locally.
-
-The scheduled job sets `LAYERFS_TEST_POSTGRES_URL` to
-`host=127.0.0.1 port=5432 user=postgres dbname=postgres sslmode=disable`
-against that scratch service container, with trust authentication, so every
-suite runs its PostgreSQL cases. Each PostgreSQL test creates and drops its own
-schema, nothing outlives the run, and the runner reaches the container's
-published port on `127.0.0.1`. The push job leaves the variable unset, so its
+Then `tools/ci/test_store_ext4.sh --full`. Without the variable, the
 PostgreSQL cases print `NOT_RUN` and only the SQLite suites run.
-
-Before the suites, the full job installs `postgresql-client` and creates
-`amcheck` and `pgstattuple` in the service container's database, then sets
-`LAYERFS_TEST_EXPECT_AMCHECK=1` so `postgresql_diagnostic` asserts the
-full-mode relation summary is `Pass`. A server that did not take the extension
-fails in that step with its name, instead of as five `Unknown` findings inside
-the compaction suite. The job also runs `postgresql_doctor_physical`. It needs
-`LAYERFS_TEST_POSTGRES_MISSING_URL` and `LAYERFS_TEST_POSTGRES_REPLICA_URL` for
-its extra cases; the full job provides neither, so those cases print `NOT_RUN`
-and the target stays green. Run it separately with both for that coverage
-(above).
-
-The harness moves `CARGO_HOME` and `CARGO_TARGET_DIR` onto
-`LAYERFS_TEST_TMPDIR`, so these jobs do not restore the checkout-scoped
-`Swatinem/rust-cache` the other workflows use: it would restore a `target/`
-that the harness never reads. They install `mold` as the fast lane's `test` job
-does, because they link the same test profile from a cold cache, and carry a
-60-minute (`--quick`) or 120-minute (`--full`) job timeout.
 
 ## Troubleshooting
 
@@ -322,6 +296,6 @@ does, because they link the same test profile from a cold cache, and carry a
 | `path must be shorter than SUN_LEN` | a Unix-domain socket path exceeded the kernel limit, usually because `TMPDIR` was set long by hand | use the harness (it keeps `TMPDIR` short) or pass a short `LAYERFS_TEST_TMPDIR` |
 | `Store busy before effect` | another writer held the Store | not an environment failure; rerun the suite |
 
-The repository's test selection and CI lanes are separate: `tools/ci_tests.py`
-decides which binaries the push and nightly runs take, and this harness only
-gives the Store suites the filesystem they need.
+Test selection and this harness are separate: `tools/ci_tests.py` groups the
+binaries into fast and slow selections, and this harness only gives the Store
+suites the filesystem they need.

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Test selection for the non-blocking GitHub CI (.github/workflows/).
+"""Test selection for local runs. The GitHub CI that used it was removed on
+2026-12-05; the groups below still split quick runs from slow ones.
 
-One place decides which product test binaries run on every push and which wait for
-the nightly run. Nothing here blocks a push or merge. The push job builds only
-the targets it runs: building, not running, is what its time goes to.
+One place decides which product test binaries make the fast selection and which
+are slow. Building only the selected targets saves the most time: building, not
+running, is what a run spends its time on.
 
   fast     every default (non-ignored) test except the three nightly groups
   slow     binaries that take 5 s or more to run (macOS host, 2026-10-23)
@@ -12,7 +13,7 @@ the targets it runs: building, not running, is what its time goes to.
   mount    daemon targets and the control mount targets that are Linux-only (`#![cfg(target_os =
            "linux")]`): they mount FUSE and need /dev/fuse, SYS_ADMIN and a
            fresh container each (forced_unavailable needs fusectl unmounted)
-  nightly  slow and heavy, run together on the nightly runner
+  nightly  slow and heavy together (the name of the removed nightly CI run)
 
 Usage (from the repository root):
   ci_tests.py filter fast|nightly    nextest filterset expression

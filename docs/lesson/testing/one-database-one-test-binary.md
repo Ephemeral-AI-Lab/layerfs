@@ -57,10 +57,9 @@ address and had no source bind. `FixtureDb::restore` builds its database address
 
 ## What to do
 
-- **Run as CI does.** The only CI job with PostgreSQL is `store ext4 (--full, PostgreSQL 17)` in
-  [store-ext4.yml](../../../.github/workflows/store-ext4.yml), scheduled or dispatched by hand.
-  It runs [test_store_ext4.sh](../../../tools/ci/test_store_ext4.sh) `--full`: one `cargo test -p
-  <package>` per package, in sequence, so cargo runs that package's binaries one after another.
+- **Run as the Store harness does.** [test_store_ext4.sh](../../../tools/ci/test_store_ext4.sh)
+  `--full` with `LAYERFS_TEST_POSTGRES_URL` set runs one `cargo test -p <package>` per package, in
+  sequence, so cargo runs that package's binaries one after another.
   Tests inside one binary still run on parallel threads; the suites are written for that
   ([per-test bindings](../../architecture/engine/store/testing.md#compaction-tests-and-per-test-bindings)).
 - **Or give each binary its own database.** Advisory locks do not cross databases. If each binary

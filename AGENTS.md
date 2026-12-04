@@ -317,16 +317,15 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
 - **Scope each loop's tests to the change.** After a fix, run what the diff
   can reach; run the full covering checks once, at final identity. How to
   select and group them: [test speed-ups](docs/general/test-speed.md).
-- **CI is off; it never gates** (owner, 2026-10-23; off on every branch,
-  `main` included, 2026-12-02). No push, pull request or schedule starts a
-  lane: `.github/workflows/ci.yml` (fmt, guards, Clippy and the fast tests),
-  `nightly.yml` (the slow and FUSE mount tests), `format.yml` (the Ruff
-  check) and `store-ext4.yml` (the report-only Store lane) run only when
-  started by hand (`workflow_dispatch`);
-  [tools/ci_tests.py](tools/ci_tests.py) still picks their lanes. Nothing is
-  required: do not wait for CI or treat a green run as verification. Verify the changed scope with
-  the [product checks](engine/AGENTS.md#checks-and-completion) and report
-  checks and gaps. `tools/preflight.sh` stays retired; restore no equivalent
+- **There is no CI** (owner: off since 2026-10-23, on every branch since
+  2026-12-02; the GitHub Actions workflows were removed on 2026-12-05).
+  Nothing runs on a push, a pull request or a schedule, and nothing gates a
+  merge. Verify the changed scope with the
+  [product checks](engine/AGENTS.md#checks-and-completion) and report checks
+  and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
+  test-selection helper and
+  [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh) a local Store
+  harness. `tools/preflight.sh` stays retired; restore no equivalent
   wrapper. An empty guard scan proves no implementation.
 - **Refactors delete tests rather than nurse them** (owner, 2026-10-18). A test
   tricky to adapt (it drives a removed route, internal type or retired model,
