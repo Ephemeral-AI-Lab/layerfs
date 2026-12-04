@@ -17,7 +17,8 @@ use crate::filesystem::FilesystemRootId;
 use crate::object::inode_leaf::InodeKind;
 use crate::object::{AuthenticatedObjects, ObjectId};
 
-/// Bounds the mapping frontier for a marker scan regardless of file length.
+/// Bounds what a scan reads past its first NUL or invalid UTF-8 byte (#981);
+/// the windows share one mapping walk, so none descends from the root again.
 const SCAN_WINDOW_BYTES: u64 = 1 << 20;
 
 /// The named paths that are text files holding a complete marker block in
@@ -82,6 +83,8 @@ fn file_has_markers(
         let state = view.file_state()?.ok_or(ContentError::WrongLogicalRole)?;
         let mut pages = PageCache::new();
         let mut cursor = RangeCursor::new(reader, state, &mut pages, traverse)?;
+        // Mapping pages are fetched ahead to the end; payload never is.
+        cursor.read_ahead_to(len);
         let mut scan = MarkerScan::default();
         let mut start = 0;
         // A NUL or invalid UTF-8 byte settles the answer: stop after its window.

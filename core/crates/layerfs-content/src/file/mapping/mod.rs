@@ -11,6 +11,7 @@ pub(crate) mod node;
 mod predecessor;
 mod read;
 mod repeated;
+mod walk;
 
 pub(crate) use align::Aligner;
 pub(crate) use build::build_streaming_with_predecessor;

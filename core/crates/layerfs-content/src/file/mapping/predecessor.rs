@@ -19,8 +19,8 @@
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use crate::error::{ContentError, ContentResult};
-use crate::file::mapping::extents::Walk;
 use crate::file::mapping::node::ExtentSlice;
+use crate::file::mapping::walk::{MappingWalk, SinglePage};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Extent descriptors one cursor walks before it stops offering hints.
@@ -55,7 +55,7 @@ pub struct PredecessorCursor<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
     scope: &'s TimingScope<'r, Active>,
     state: crate::file::mapping::FileState,
-    walk: Walk,
+    walk: MappingWalk,
     current: Option<(u64, u64, ExtentSlice)>,
     descriptors: usize,
     exhausted: bool,
@@ -84,7 +84,7 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
             reader: base.reader,
             scope,
             state,
-            walk: Walk::new(state),
+            walk: MappingWalk::new(state),
             current: None,
             descriptors: 0,
             exhausted: false,
@@ -143,9 +143,13 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
     /// Advances the frontier to the next extent at or after `start`.
     fn next_extent(&mut self, start: u64) -> ContentResult<Option<(u64, u64, ExtentSlice)>> {
         let (reader, scope) = (self.reader, self.scope);
-        let found = self.walk.next(start, &mut |id, _| {
-            reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
-        })?;
+        let found = self.walk.next(
+            start,
+            u64::MAX,
+            &mut SinglePage(|id, _| {
+                reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
+            }),
+        )?;
         if found.is_some() {
             self.descriptors += 1;
         }

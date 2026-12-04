@@ -177,3 +177,61 @@ fn scanning_an_oversized_file_propagates_a_late_provider_failure() {
     });
     assert!(matches!(found, Err(ContentError::IdentityMismatch)));
 }
+
+/// Unique lines of lowercase text: no NUL, no marker, every chunk distinct.
+fn plain_text(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_u32;
+    (0..len)
+        .map(|at| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if at % 61 == 60 {
+                b'\n'
+            } else {
+                b'a' + (state >> 27) as u8 % 26
+            }
+        })
+        .collect()
+}
+
+/// Canonical bytes of the chunks `provider` was asked for.
+fn chunk_bytes_read(tree: &crate::support::topology::Tree, provider: &CountingProvider) -> usize {
+    let chunks: std::collections::BTreeSet<_> = tree
+        .store
+        .order()
+        .iter()
+        .filter(|(_, role)| *role == ObjectRole::Chunk)
+        .map(|(id, _)| *id)
+        .collect();
+    provider
+        .demanded()
+        .intersection(&chunks)
+        .map(|id| tree.store.canonical(*id).unwrap().len())
+        .sum()
+}
+
+/// A scan reads payload through the window that holds the first binary byte
+/// and none past it (#981, #272): the window just past a boundary when the NUL
+/// is the window's first byte, the window before when it is the last byte. The
+/// payload read is the window's bytes, rounded out to the chunks that straddle
+/// its ends.
+#[test]
+fn a_binary_scan_reads_no_payload_past_the_window_with_its_first_nul() {
+    let window = MAXIMUM_TEXT_BYTES as usize;
+    let straddle = 2 * 32_789;
+    for (nul, windows) in [(window, 2), (window - 1, 1)] {
+        let mut bytes = plain_text(4 * window);
+        bytes[nul] = 0;
+        let (tree, root) = save_files(&[("binary", &bytes)]);
+        let provider = CountingProvider::new(&tree.store);
+        let found = disabled_scope(|scope| {
+            paths_with_markers(&provider, root, &["/binary".to_owned()], scope)
+        })
+        .unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        let read = chunk_bytes_read(&tree, &provider);
+        assert!(
+            read >= windows * window && read <= windows * window + straddle,
+            "a NUL at {nul} read {read} payload bytes, {windows} window(s) expected"
+        );
+    }
+}

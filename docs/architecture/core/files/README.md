@@ -38,7 +38,7 @@ content-defined chunking, complete-file construction and bounded reads.
  |  --> caller's FinalizedConsumer, children before parents          |
  +-------------------------------------------------------------------+
  | Reads: caller's AuthenticatedObjects --> classify root -->        |
- |  navigation waves (32 pages) --> payload calls (by length, 1 MiB) |
+ |  one mapping walk (32 pages) --> payload calls (by length, 1 MiB) |
  |  --> sink, in logical order                                       |
  +-------------------------------------------------------------------+
 ```
@@ -136,7 +136,11 @@ writes into one pre-sized object.
  read_range(reader, root, start..end, sink)
    read root once --> WholeFile: slice the payload
                   --> FileState: check range, root page agrees with state
-   navigation wave: up to 32 pages per provider call, level by level
+   mapping walk:    one resumable walk in logical order; on a miss, the
+                    page and the following pages of its level the range
+                    reaches, up to 32 per provider call (the next branch's
+                    children fill a call that ends with its parent);
+                    every page checked against its parent's summary
    payload calls:   ObjectBatcher over a lookahead of <= 1,024 chunks
                     > 32 chunks: one canonical_lengths lookup, then calls
                       cut by exact bytes <= 32 x 32,789 B (a longer
@@ -158,16 +162,17 @@ writes into one pre-sized object.
 | `AuthenticatedObjects::canonical_lengths`, `read_canonical_batch_within` | lengths in request order without bodies, all or nothing, `None` when the provider has no answer (the default); a fetch within a byte budget, checked after the fetch by default | [`object/access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
 | `inspect`, `classify` | `FileContent::WholeFile { logical_len }` or `Chunked(FileState)` | [`construction/bytes.rs`](../../../../core/crates/layerfs-content/src/file/construction/bytes.rs) |
 | `FileView` | one base root read and classified once per operation (`open`, or `from_canonical` for a root already read) | [`view.rs`](../../../../core/crates/layerfs-content/src/file/view.rs) |
-| `RangeCursor` + `PageCache` | several ascending ranges of one file; a shared page is read once; a range starting before the previous end is refused | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
-| `ExtentCursor` | extents in order (`next`) or from an offset (`seek`), one decoded leaf and one stack entry per level, no payload reads | [`mapping/extents.rs`](../../../../core/crates/layerfs-content/src/file/mapping/extents.rs) |
+| `RangeCursor` + `PageCache` | several ascending ranges of one file on one walk: a range resumes where the previous one stopped, so a shared page is read once and no range descends from the root again; `read_ahead_to(until)` lets ranges fetch pages ahead past their own end (the marker scan reads ahead to the end of the file; payload is never read ahead); a range starting before the previous end is refused | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
+| `MappingWalk` (crate-private) | the forward walk every mapping reader uses: a stack of one page's pending entries per level, fetched pages held until reached; a `PageSource` one page wide (`ExtentCursor`, the edit aligner, the predecessor cursor) or 32 wide (reads, through the `PageCache`) | [`mapping/walk.rs`](../../../../core/crates/layerfs-content/src/file/mapping/walk.rs) |
+| `ExtentCursor` | extents in order (`next`) or from an offset (`seek`), one page per call, one decoded leaf and one page's pending entries per level, no payload reads | [`mapping/extents.rs`](../../../../core/crates/layerfs-content/src/file/mapping/extents.rs) |
 
 | Read window | Value | Source |
 | --- | --- | --- |
-| `READ_NAVIGATION_WAVE` | 32 pages per provider call | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
+| `READ_NAVIGATION_WAVE` | 32 pages of one level per provider call; a walk holds fetched pages only for entries still on its stack | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
 | `READ_WAVE_OBJECTS`, `READ_WAVE_BYTES` | 32 chunks, 32 × 32 KiB = 1 MiB per payload wave when no lengths are known; demands served per wave at most 128; every call's payload stays within `READ_WAVE_BYTES` | same |
 | `ReadBudget::STREAM` | lookahead of 1,024 chunks and 4,096 demands; calls of at most 32 × 32,789 B canonical (one wave of the largest chunks) | [`object/batch.rs`](../../../../core/crates/layerfs-content/src/object/batch.rs) |
 | `ReadBudget::SMALL` | lookahead of 256 chunks and 1,024 demands; calls of at most 256 KiB | same |
-| `READ_NAVIGATION_CACHE_PAGES` | 64 pages per default `PageCache`. On overflow, navigation keeps the current wave's hits and evicts the other pages. | same |
+| `READ_NAVIGATION_CACHE_PAGES` | 64 pages per default `PageCache`. On overflow, navigation keeps the current call's hits and evicts the other pages. | same |
 
 A chunk demanded several times in one call is read once; demanded again
 after its call, it is read again by a later call. No bound grows with file
