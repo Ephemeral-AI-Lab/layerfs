@@ -174,7 +174,7 @@ impl Save<'_> {
                 if n == 0 {
                     break;
                 }
-                // Each object with the rest of the demand after it, as before.
+                // Each object with the rest of the sorted demand as lookahead.
                 for (at, &(place, _)) in (start..end).zip(&roots[start..end]) {
                     paged[place] = Some(state.resolve_demand(ahead[at], &ahead[at..])?);
                 }

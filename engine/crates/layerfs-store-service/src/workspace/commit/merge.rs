@@ -56,6 +56,11 @@ pub struct PendingMerge {
     /// candidate root, above the frontier, so no marker hides anything in
     /// it.
     pub merge_base: Option<ObjectId>,
+    /// Whether each conflicted file's content root holds a marker block,
+    /// sorted by root (#272). A root's bytes never change, so a check
+    /// decides a known one with no payload read: seeded by the merge from
+    /// the bytes it wrote, then the verdicts of the last check.
+    pub verdicts: Vec<(ObjectId, bool)>,
 }
 
 impl BoundWorkspace {
@@ -86,19 +91,24 @@ impl BoundWorkspace {
         save: &Save<'_>,
         candidate: FilesystemRootId,
     ) -> Result<(), CommitError> {
-        let conflicted = match self
-            .pending
-            .lock()
-            .map_err(|_| CommitError::Workspace(WorkspaceError::BindingPoisoned))?
-            .as_ref()
-        {
-            Some(pending) => pending.conflicted.clone(),
+        let poisoned = || CommitError::Workspace(WorkspaceError::BindingPoisoned);
+        // Copied under the lock and scanned after it: no Store read holds it.
+        let (conflicted, known) = match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
+            Some(pending) => (pending.conflicted.clone(), pending.verdicts.clone()),
             None => return Ok(()),
         };
-        let marked = crate::telemetry::timed("markers", |timing| {
-            paths_with_markers(save, candidate, &conflicted, timing)
+        let scanned = crate::telemetry::timed("markers", |timing| {
+            paths_with_markers(save, candidate, &conflicted, &known, timing)
         });
-        let marked = marked.map_err(content)?;
+        let scanned = scanned.map_err(content)?;
+        let mut verdicts: Vec<_> = scanned.iter().map(|&(_, root, m)| (root, m)).collect();
+        verdicts.sort_unstable();
+        verdicts.dedup();
+        let mut pending = self.pending.lock().map_err(|_| poisoned())?;
+        if let Some(pending) = pending.as_mut().filter(|p| p.conflicted == conflicted) {
+            pending.verdicts = verdicts;
+        }
+        let marked: Vec<_> = scanned.into_iter().filter(|s| s.2).map(|s| s.0).collect();
         if marked.is_empty() {
             Ok(())
         } else {
@@ -308,6 +318,7 @@ impl BoundWorkspace {
                 head: current.branch.head_commit,
                 conflicts: merged.conflicts,
                 lww: merged.lww,
+                verdicts: merged.verdicts,
                 written,
                 written_truncated,
                 lane_paths: lane.map(|_| merged.decided),

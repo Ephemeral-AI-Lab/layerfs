@@ -34,6 +34,7 @@ pub fn merge_roots(
         root: input.theirs,
         conflicts: Vec::new(),
         lww: Vec::new(),
+        verdicts: Vec::new(),
         decided: 0,
         work: DifferenceWork::default(),
         hinted: false,
@@ -69,6 +70,7 @@ pub fn merge_roots(
         timing,
         conflicts: Vec::new(),
         lww: Vec::new(),
+        verdicts: Vec::new(),
         // A bounded merge is the lane's (#355): its hold must not grow with
         // a file's size, so larger files are compared by root there (F-073).
         compared: match input.bound {
@@ -129,6 +131,9 @@ pub fn merge_roots(
     decider.lww.sort_by(|x, y| x.path.cmp(&y.path));
     outcome.conflicts = decider.conflicts;
     outcome.lww = decider.lww;
+    decider.verdicts.sort_unstable();
+    decider.verdicts.dedup();
+    outcome.verdicts = decider.verdicts;
     outcome.decided = decided;
     outcome.work = work;
     outcome.naming = naming;

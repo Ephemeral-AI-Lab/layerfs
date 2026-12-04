@@ -15,7 +15,10 @@
 //! fills lines with letters that compress little, so a 1 MiB group spans
 //! several packs (#272 P1b). Each case prints one
 //! `MARKER_SCAN` JSON line; on Linux it includes the scan's resident peak
-//! above the resident size the scan started at.
+//! above the resident size the scan started at. Each case is followed by
+//! `<case>.retry` on another new open: the same scan given the verdicts the
+//! first one returned, as a retried Commit gives its pending merge's (#272
+//! P3), so only the path is looked up.
 use crate::rt::{self, Backend, Store, BINDING, CURSOR};
 
 use layerfs_content::file::mapping::{
@@ -307,7 +310,18 @@ fn scenarios(store: &mut Store) {
     std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
     store.init(&source, &mut |_, _| {});
     let (root, names) = save_files(store, &shapes, mib << 20);
-    for name in names {
+    let mut known = Vec::new();
+    for (name, retry) in names.iter().flat_map(|name| [(name, false), (name, true)]) {
+        let case = if retry {
+            format!("{name}.retry")
+        } else {
+            name.clone()
+        };
+        let given = if retry {
+            std::mem::take(&mut known)
+        } else {
+            Vec::new()
+        };
         // A new Store open per case: no locator, pack or group is cached.
         let handles = Handles::open_writable(&store.selection(), BINDING, CURSOR).unwrap();
         let storage = storage(&handles);
@@ -335,6 +349,7 @@ fn scenarios(store: &mut Store) {
                 &counted,
                 FilesystemRootId(root),
                 &[format!("/{name}")],
+                &given,
                 scope,
             )
         })
@@ -348,16 +363,20 @@ fn scenarios(store: &mut Store) {
             .server_delta(server_before)
             .map_or("null".to_owned(), |delta| delta.json(6));
         assert_eq!(
-            found.len(),
+            found.iter().filter(|f| f.2).count(),
             usize::from(name.ends_with("-marked")),
             "{name}"
         );
+        known = found
+            .iter()
+            .map(|&(_, root, marked)| (root, marked))
+            .collect();
         let peak = match (rss_before, rss_after) {
             (Some((_, start)), Some((peak, _))) => peak.saturating_sub(start).to_string(),
             _ => "null".to_owned(),
         };
         println!(
-            "MARKER_SCAN {{\"backend\":\"{}\",\"case\":\"{name}\",\"mib\":{mib},\"content_calls\":{},\"content_ids\":{},\"content_bytes\":{},\"max_ids\":{},\"max_bytes\":{},\"lookups\":{},\"looked_up\":{},\"sql\":{},\"store\":{store_work},\"ms\":{ms:.1},\"peak_above_start_kib\":{peak},\"server\":{server}}}",
+            "MARKER_SCAN {{\"backend\":\"{}\",\"case\":\"{case}\",\"mib\":{mib},\"content_calls\":{},\"content_ids\":{},\"content_bytes\":{},\"max_ids\":{},\"max_bytes\":{},\"lookups\":{},\"looked_up\":{},\"sql\":{},\"store\":{store_work},\"ms\":{ms:.1},\"peak_above_start_kib\":{peak},\"server\":{server}}}",
             store.backend.name(),
             counted.calls.get(),
             counted.ids.get(),

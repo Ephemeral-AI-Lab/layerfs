@@ -10,6 +10,7 @@ mod installed;
 #[path = "../support/live.rs"]
 mod live;
 mod live_merge;
+mod markers;
 mod pipeline;
 mod publish_expected_base;
 mod reclaim;

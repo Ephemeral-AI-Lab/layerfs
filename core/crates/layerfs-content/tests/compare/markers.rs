@@ -8,7 +8,7 @@ use layerfs_content::compare::{Memo, TreeTable};
 use layerfs_content::file::read_all_bounded;
 use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::{FilesystemResources, FilesystemRootId};
-use layerfs_content::merge::paths_with_markers;
+use layerfs_content::merge::{paths_with_markers, text_has_markers};
 use layerfs_content::{construct_bytes, ConstructionPolicy, ContentError, ObjectRole};
 
 const BLOCK: &[u8] = b"<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs";
@@ -42,8 +42,9 @@ fn save_files(files: &[(&str, &[u8])]) -> (crate::support::topology::Tree, Files
     (tree, saved.unwrap().root)
 }
 
-#[test]
-fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
+/// Files whose marker block, separator or text test meets a window's end,
+/// by name.
+fn window_cases() -> Vec<(&'static str, Vec<u8>)> {
     let window = MAXIMUM_TEXT_BYTES as usize;
     let mut split_open = vec![b'x'; window - 5];
     split_open.push(b'\n');
@@ -68,17 +69,30 @@ fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
     invalid_utf8.extend_from_slice(&[0xe0, 0x80, 0x80]);
     late_nul.push(0);
 
-    let (tree, root) = save_files(&[
-        ("small", BLOCK),
-        ("split-open", &split_open),
-        ("split-utf8", &split_utf8),
-        ("split-separator", &split_separator),
-        ("bad-separator", &bad_separator),
-        ("late-nul", &late_nul),
-        ("incomplete-utf8", &incomplete_utf8),
-        ("invalid-utf8", &invalid_utf8),
-        ("unlisted", BLOCK),
-    ]);
+    vec![
+        ("small", BLOCK.to_vec()),
+        ("split-open", split_open),
+        ("split-utf8", split_utf8),
+        ("split-separator", split_separator),
+        ("bad-separator", bad_separator),
+        ("late-nul", late_nul),
+        ("incomplete-utf8", incomplete_utf8),
+        ("invalid-utf8", invalid_utf8),
+    ]
+}
+
+fn saved(cases: &[(&'static str, Vec<u8>)]) -> (crate::support::topology::Tree, FilesystemRootId) {
+    let files: Vec<(&str, &[u8])> = (cases.iter())
+        .map(|(name, bytes)| (*name, bytes.as_slice()))
+        .collect();
+    save_files(&files)
+}
+
+#[test]
+fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
+    let mut cases = window_cases();
+    cases.push(("unlisted", BLOCK.to_vec()));
+    let (tree, root) = saved(&cases);
     let paths = [
         "/late-nul",
         "/split-separator",
@@ -92,10 +106,55 @@ fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
     ]
     .map(str::to_owned);
     let found =
-        disabled_scope(|scope| paths_with_markers(&tree.store, root, &paths, scope)).unwrap();
+        disabled_scope(|scope| paths_with_markers(&tree.store, root, &paths, &[], scope)).unwrap();
+    let marked: Vec<_> = found.iter().filter(|f| f.2).map(|f| f.0.as_str()).collect();
     assert_eq!(
-        found,
+        marked,
         ["/split-separator", "/small", "/split-utf8", "/split-open"]
+    );
+    assert_eq!(found.len(), paths.len() - 1, "every file but /missing");
+}
+
+/// One predicate (#272 P3): a merge seeds a conflicted file's verdict from
+/// its whole bytes, and a later check scans a file past one window in
+/// windows. They agree on every window case, on CRLF lines, and on a block
+/// with or without a final newline that ends a file of one window or
+/// straddles its end by a byte.
+#[test]
+fn the_windowed_scan_agrees_with_the_whole_file_predicate() {
+    let window = MAXIMUM_TEXT_BYTES as usize;
+    let crlf: &[u8] = b"<<<<<<< ours\r\nleft\r\n=======\r\nright\r\n>>>>>>> theirs\r\n";
+    let mut crlf_split = vec![b'x'; window - 30];
+    crlf_split.extend_from_slice(b"\r\n");
+    crlf_split.extend_from_slice(crlf);
+    let mut cases = window_cases();
+    cases.extend([("crlf", crlf.to_vec()), ("crlf-split", crlf_split)]);
+    let ends = [
+        ("end", 0, ""),
+        ("past-end", 1, ""),
+        ("end-lf", 0, "\n"),
+        ("past-end-lf", 1, "\n"),
+    ];
+    for (name, past, tail) in ends {
+        let mut bytes = vec![b'x'; window + past - BLOCK.len() - tail.len() - 1];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(BLOCK);
+        bytes.extend_from_slice(tail.as_bytes());
+        cases.push((name, bytes));
+    }
+    let (tree, root) = saved(&cases);
+    let paths: Vec<String> = cases.iter().map(|(name, _)| format!("/{name}")).collect();
+    let found =
+        disabled_scope(|scope| paths_with_markers(&tree.store, root, &paths, &[], scope)).unwrap();
+    assert_eq!(found.len(), cases.len());
+    for ((name, bytes), (path, _, marked)) in cases.iter().zip(&found) {
+        assert_eq!(path, &format!("/{name}"));
+        assert_eq!(*marked, text_has_markers(bytes), "{name}");
+    }
+    let marked = found.iter().filter(|f| f.2).count();
+    assert!(
+        marked > 0 && marked < found.len(),
+        "both verdicts: {found:?}"
     );
 }
 
@@ -103,10 +162,11 @@ fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
 fn small_conflict_markers_keep_the_whole_file_read_path() {
     let (tree, root) = save_files(&[("small", BLOCK)]);
     let store = CountingProvider::new(&tree.store);
-    let found =
-        disabled_scope(|scope| paths_with_markers(&store, root, &["/small".to_owned()], scope))
-            .unwrap();
-    assert_eq!(found, ["/small"]);
+    let found = disabled_scope(|scope| {
+        paths_with_markers(&store, root, &["/small".to_owned()], &[], scope)
+    })
+    .unwrap();
+    assert!(matches!(found.as_slice(), [(path, _, true)] if path == "/small"));
     // The same Store work as the path lookup, its pages shared through one
     // memo (#272), plus one bounded whole-file read.
     let reference = CountingProvider::new(&tree.store);
@@ -130,8 +190,44 @@ fn small_conflict_markers_keep_the_whole_file_read_path() {
     })
     .unwrap();
     assert_eq!(bytes, BLOCK);
+    assert_eq!(found[0].1, value.content_root);
     assert_eq!(store.waves(), reference.waves());
     assert_eq!(store.demanded(), reference.demanded());
+}
+
+#[test]
+fn a_known_root_is_decided_by_its_verdict_and_never_read() {
+    let mut big = BLOCK.to_vec();
+    big.push(b'\n');
+    big.resize(MAXIMUM_TEXT_BYTES as usize + 10, b'x');
+    let files: [(&str, &[u8]); 3] = [("marked", BLOCK), ("plain", b"no block\n"), ("big", &big)];
+    let (mut tree, root) = save_files(&files);
+    let paths = ["/marked", "/plain", "/big"].map(str::to_owned);
+    let first =
+        disabled_scope(|scope| paths_with_markers(&tree.store, root, &paths, &[], scope)).unwrap();
+    let marked: Vec<_> = first.iter().map(|f| f.2).collect();
+    assert_eq!(marked, [true, false, true]);
+    // Every content root damaged and every verdict inverted: the answers are
+    // the verdicts given, so no content root was read to check one.
+    let mut known: Vec<_> = first.iter().map(|&(_, id, marked)| (id, !marked)).collect();
+    known.sort_unstable();
+    for &(_, id, _) in &first {
+        tree.store.overwrite(id, Vec::new());
+    }
+    let again =
+        disabled_scope(|scope| paths_with_markers(&tree.store, root, &paths, &known, scope))
+            .unwrap();
+    let marked: Vec<_> = again.iter().map(|f| f.2).collect();
+    assert_eq!(marked, [false, true, false]);
+    // A root without a verdict is still read, among known ones (a changed
+    // root) or with none: here it refuses.
+    let big = first[2].1;
+    known.retain(|&(id, _)| id != big);
+    for known in [&known[..], &[]] {
+        let unknown =
+            disabled_scope(|scope| paths_with_markers(&tree.store, root, &paths, known, scope));
+        assert!(matches!(unknown, Err(ContentError::IdentityMismatch)));
+    }
 }
 
 #[test]
@@ -151,10 +247,10 @@ fn scanning_an_oversized_binary_file_stops_at_its_first_binary_window() {
     tree.store.overwrite(late_chunk, Vec::new());
     // The damaged tail is never read: the NUL in the first window decides.
     let found = disabled_scope(|scope| {
-        paths_with_markers(&tree.store, root, &["/binary".to_owned()], scope)
+        paths_with_markers(&tree.store, root, &["/binary".to_owned()], &[], scope)
     })
     .unwrap();
-    assert!(found.is_empty(), "{found:?}");
+    assert!(matches!(found.as_slice(), [(_, _, false)]), "{found:?}");
 }
 
 #[test]
@@ -173,7 +269,7 @@ fn scanning_an_oversized_file_propagates_a_late_provider_failure() {
         .unwrap();
     tree.store.overwrite(late_chunk, Vec::new());
     let found = disabled_scope(|scope| {
-        paths_with_markers(&tree.store, root, &["/damaged".to_owned()], scope)
+        paths_with_markers(&tree.store, root, &["/damaged".to_owned()], &[], scope)
     });
     assert!(matches!(found, Err(ContentError::IdentityMismatch)));
 }
@@ -224,10 +320,10 @@ fn a_binary_scan_reads_no_payload_past_the_window_with_its_first_nul() {
         let (tree, root) = save_files(&[("binary", &bytes)]);
         let provider = CountingProvider::new(&tree.store);
         let found = disabled_scope(|scope| {
-            paths_with_markers(&provider, root, &["/binary".to_owned()], scope)
+            paths_with_markers(&provider, root, &["/binary".to_owned()], &[], scope)
         })
         .unwrap();
-        assert!(found.is_empty(), "{found:?}");
+        assert!(matches!(found.as_slice(), [(_, _, false)]), "{found:?}");
         let read = chunk_bytes_read(&tree, &provider);
         assert!(
             read >= windows * window && read <= windows * window + straddle,
@@ -260,10 +356,11 @@ fn a_scan_fetches_its_mapping_pages_in_full_calls_not_per_window() {
         "one branch over the leaves"
     );
     let provider = CountingProvider::new(&tree.store);
-    let found =
-        disabled_scope(|scope| paths_with_markers(&provider, root, &["/text".to_owned()], scope))
-            .unwrap();
-    assert!(found.is_empty(), "{found:?}");
+    let found = disabled_scope(|scope| {
+        paths_with_markers(&provider, root, &["/text".to_owned()], &[], scope)
+    })
+    .unwrap();
+    assert!(matches!(found.as_slice(), [(_, _, false)]), "{found:?}");
     let navigation: Vec<usize> = provider
         .calls()
         .iter()

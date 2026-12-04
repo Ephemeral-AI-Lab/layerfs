@@ -163,7 +163,7 @@ matched on both sides (`match_lines`) split the texts into chunks.
 | --- | --- | --- |
 | Labels | `branch.merge`: `<left>@<commit>` and `<right>@<commit>`; merge-on-commit: `workspace` and `<branch>@<head>` | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 | `has_markers` | true when a text holds an opening line, a later `=======` line and a later closing line | [`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs) |
-| `paths_with_markers` | Reads the named regular files and returns the paths with a complete block in valid UTF-8 text without NUL bytes. Merge-on-commit checks only the pending conflict paths and refuses a Commit while one still has a block. | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
+| `paths_with_markers`, `text_has_markers` | Returns each named regular file with its content root and whether it holds a complete block in valid UTF-8 text without NUL bytes (`text_has_markers`, the one predicate). A root in the given verdicts (sorted by root) is decided by its verdict after the path lookup alone, with no payload read (#272): a root's bytes never change. The merge records the verdict of each conflicted file it writes (`MergeOutcome::verdicts`) from the bytes it wrote. Merge-on-commit checks only the pending conflict paths and refuses a Commit while one still has a block. | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
 
 The 1 MiB input limit applies to the three-way text merge. Its output can
 exceed that limit. A later Commit checks an oversized pending conflict in
@@ -191,7 +191,7 @@ consumer.
       |
  merge.update  update_filesystem_streamed_backed(into, plan rows)
       v
-   MergeOutcome { root, conflicts, lww, decided, work, hinted, naming }
+   MergeOutcome { root, conflicts, lww, verdicts, decided, work, hinted, naming }
 ```
 
 | Part | Rule | Source |

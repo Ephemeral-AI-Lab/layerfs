@@ -2,6 +2,7 @@
 
 use crate::compare::{BindingHints, DifferenceWork};
 use crate::filesystem::FilesystemRootId;
+use crate::object::ObjectId;
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
 
 use super::decide::text::Hunk;
@@ -123,6 +124,10 @@ pub struct MergeOutcome {
     pub conflicts: Vec<Conflict>,
     /// `.lww` decisions, in path order.
     pub lww: Vec<LwwDecision>,
+    /// Each conflicted file the merge wrote, by content root (sorted), and
+    /// whether its bytes hold a complete marker block (#272): a retry
+    /// decides an untouched one without reading it.
+    pub verdicts: Vec<(ObjectId, bool)>,
     /// Paths decided.
     pub decided: usize,
     /// Sorted-tree work.

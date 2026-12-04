@@ -1088,6 +1088,10 @@ fn a_conflict_at_one_link_of_a_new_file_leaves_its_other_link_alone() {
         .expect("the head moved: a merge ran");
     let conflicts: Vec<_> = report.conflicts.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(conflicts, ["/conflict.txt"]);
+    // The merge's verdict of the file it wrote with markers (#272 P3).
+    assert_eq!(report.verdicts.len(), 1, "{:?}", report.verdicts);
+    assert!(report.verdicts[0].1);
+    let seeded = view::hex(report.verdicts[0].0.as_bytes());
     // Nothing is published: the Branch keeps only the other writer's file.
     assert!(committed.history.is_none(), "{:?}", committed.history);
     assert_eq!(
@@ -1111,6 +1115,12 @@ fn a_conflict_at_one_link_of_a_new_file_leaves_its_other_link_alone() {
     let local_view = store.view(&local, false);
     assert_eq!(store.text(&local, "/clean_alias.txt"), "our new file\n");
     let marked = store.text(&local, "/conflict.txt");
+    // The seeded verdict is the installed file's: its root, with markers.
+    let installed = line(&local_view, "/conflict.txt").expect("bound");
+    assert!(
+        installed.contains(&format!(" file {seeded} ")),
+        "{installed}"
+    );
     assert!(
         marked
             .starts_with("<<<<<<< workspace\nour new file\n=======\ntheir new file\n>>>>>>> work@"),

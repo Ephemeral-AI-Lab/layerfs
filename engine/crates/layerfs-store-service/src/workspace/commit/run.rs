@@ -730,6 +730,10 @@ impl BoundWorkspace {
                         .as_ref()
                         .map(|report| report.conflicts.iter().map(|c| c.path.clone()).collect())
                         .unwrap_or_default(),
+                    verdicts: merge
+                        .as_ref()
+                        .map(|report| report.verdicts.clone())
+                        .unwrap_or_default(),
                 })
             } else {
                 retained.phase = CommitPhase::Publish;

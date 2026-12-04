@@ -21,14 +21,26 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 /// the windows share one mapping walk, so none descends from the root again.
 const SCAN_WINDOW_BYTES: u64 = 1 << 20;
 
-/// The named paths that are text files holding a complete marker block in
-/// `root`, in the given order. Absent and other paths are skipped.
+/// True when `bytes` are text holding a complete marker block: the one
+/// predicate of the scan, of its remembered verdicts and of the merge that
+/// seeds them (#272).
+pub fn text_has_markers(bytes: &[u8]) -> bool {
+    as_text(bytes).is_some_and(has_markers)
+}
+
+/// Each named path that is a regular file in `root`, in the given order,
+/// with its content root and whether it is text holding a complete marker
+/// block. Absent and other paths are skipped. A content root in `known`
+/// (sorted by root) is decided by its remembered verdict, with no payload
+/// read (#272).
 pub fn paths_with_markers(
     reader: &dyn AuthenticatedObjects,
     root: FilesystemRootId,
     paths: &[String],
+    known: &[(ObjectId, bool)],
     timing: &TimingScope<'_, Active>,
-) -> ContentResult<Vec<String>> {
+) -> ContentResult<Vec<(String, ObjectId, bool)>> {
+    debug_assert!(known.is_sorted_by_key(|&(id, _)| id), "known by root");
     // Path lookups share their upper tree pages through one memo (#272);
     // file payload is read past it, so it never holds file bytes.
     let pages = Memo::new(reader);
@@ -48,12 +60,14 @@ pub fn paths_with_markers(
         if value.kind != InodeKind::RegularFile {
             continue;
         }
-        let marked = timing
-            .child("markers.read")
-            .run(|scope| file_has_markers(reader, value.content_root, scope))?;
-        if marked {
-            out.push(path.clone());
-        }
+        let root = value.content_root;
+        let marked = match known.binary_search_by_key(&root, |&(id, _)| id) {
+            Ok(at) => known[at].1,
+            Err(_) => timing
+                .child("markers.read")
+                .run(|scope| file_has_markers(reader, root, scope))?,
+        };
+        out.push((path.clone(), root, marked));
     }
     Ok(out)
 }
@@ -68,7 +82,7 @@ fn file_has_markers(
         .run(|_| reader.read_canonical(root))?;
     let view = FileView::from_canonical(root, canonical)?;
     if let Some(bytes) = view.whole_file_bytes()? {
-        return Ok(as_text(bytes).is_some_and(has_markers));
+        return Ok(text_has_markers(bytes));
     }
     let len = view.logical_len();
     if len <= MAXIMUM_TEXT_BYTES {
@@ -76,7 +90,7 @@ fn file_has_markers(
         scope
             .child("content.traverse")
             .run(|traverse| view.read_range(reader, 0..len, &mut bytes, traverse))?;
-        return Ok(as_text(&bytes).is_some_and(has_markers));
+        return Ok(text_has_markers(&bytes));
     }
 
     scope.child("content.traverse").run(|traverse| {

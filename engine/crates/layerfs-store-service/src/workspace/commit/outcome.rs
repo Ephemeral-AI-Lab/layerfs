@@ -138,6 +138,10 @@ pub struct MergeReport {
     pub conflicts: Vec<Conflict>,
     /// `.lww` decisions.
     pub lww: Vec<LwwDecision>,
+    /// Marker verdicts of the conflicted files the merge wrote, by content
+    /// root ([`layerfs_content::merge::MergeOutcome::verdicts`]): they seed
+    /// the pending merge's (#272).
+    pub verdicts: Vec<(ObjectId, bool)>,
     /// Paths a conflicted merge changed in the Workspace view, at most
     /// 4,096 in path order.
     pub written: Vec<String>,

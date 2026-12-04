@@ -229,12 +229,13 @@ fn marker_probe() {
             let before = memory(true);
             let started = Instant::now();
             let found = disabled_scope(|scope| {
-                paths_with_markers(&counted, root, &["/f".to_owned()], scope)
+                paths_with_markers(&counted, root, &["/f".to_owned()], &[], scope)
             })
             .unwrap();
             let ms = started.elapsed().as_secs_f64() * 1e3;
             let after = memory(false);
-            assert_eq!(found.len(), usize::from(marked), "{shape}");
+            let found = found.iter().filter(|f| f.2).count();
+            assert_eq!(found, usize::from(marked), "{shape}");
             let peak = match (before, after) {
                 (Some((_, start)), Some((peak, _))) => (peak.saturating_sub(start)).to_string(),
                 _ => "null".to_owned(),

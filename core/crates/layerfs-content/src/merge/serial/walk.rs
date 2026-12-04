@@ -161,6 +161,12 @@ impl Ctx<'_, '_> {
                     &mut Emit(self.objects),
                     self.writer.timing.child("merge.write"),
                 )?;
+                // A conflicted file's verdict, from the bytes written (#272).
+                let last = self.decider.conflicts.last();
+                if last.is_some_and(|conflict| conflict.path == path) {
+                    let marked = crate::merge::text_has_markers(&bytes);
+                    self.decider.verdicts.push((file.root, marked));
+                }
                 Some(Err((
                     like,
                     InodeValue {

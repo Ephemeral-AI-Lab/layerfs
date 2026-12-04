@@ -20,7 +20,7 @@ use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::rule::lww::Rules;
 use crate::merge::{Conflict, ConflictKind, LwwDecision};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
-use crate::object::AuthenticatedObjects;
+use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Paths one side's resolution cache holds before it starts again: a cache,
 /// so its bound changes work, never an answer.
@@ -124,6 +124,8 @@ pub(crate) struct Decider<'a> {
     pub(crate) timing: &'a TimingScope<'a, Active>,
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) lww: Vec<LwwDecision>,
+    /// [`crate::merge::MergeOutcome::verdicts`], as written.
+    pub(crate) verdicts: Vec<(ObjectId, bool)>,
     /// The largest file whose bytes [`Self::same`] compares when the roots
     /// differ: unbounded before the lane; in the publication lane the text
     /// bound, which the lane's text merge already reads per side.
