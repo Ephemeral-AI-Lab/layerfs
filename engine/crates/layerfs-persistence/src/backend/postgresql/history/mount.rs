@@ -144,7 +144,21 @@ pub(crate) fn writer_texts(schema: &str) -> Result<Vec<String>, BackendError> {
 /// admission peer (#862), so it never queues behind a mount, and a
 /// quarantined writer reopens (ending its lost backends) before it reads.
 pub(crate) fn commit_texts(schema: &str) -> Result<Vec<String>, BackendError> {
-    Ok(vec![qualified("branch_snapshot", schema)?])
+    let mut texts = vec![
+        qualified("branch_snapshot", schema)?,
+        super::reserve::text(schema),
+        crate::backend::postgresql::metadata::allocation::ALLOCATE.to_owned(),
+    ];
+    texts.extend(super::fused::texts(schema));
+    texts.extend(reader_texts(schema));
+    let joined_meta = format!("{}\n{}", chains::ROOTS, chains::WHOLE_PACKS);
+    texts.push(fenced(&joined_meta.replace("{schema}", schema), schema));
+    for key in ["digest_insert_rows", "digest_roots"] {
+        if let Some(sql) = statements::arrays(key) {
+            texts.push(sql.replace("{s}", schema));
+        }
+    }
+    Ok(texts)
 }
 
 /// A Workspace reader's statements at mount, each a fenced autocommit read:
@@ -211,21 +225,12 @@ impl Session {
     /// here so mounts pay zero connects and zero prepares. The writer keeps
     /// the Commit's head read ([`commit_texts`]), prepared on it first.
     pub(crate) fn prepare_mount_writes(&self) -> Result<(), BackendError> {
-        // #274 WS5A: pipeline Commit write statements (create_texts + digest
-        // batch statements) alongside commit_texts in the writer's single
-        // startup prepare flight, eliminating ~13 serial Parse RTs on the
-        // first warm Commit at zero extra round trips.
-        let mut texts = commit_texts(&self.settings.schema)?;
-        texts.extend(create_texts(&self.settings.schema)?);
-        for key in ["digest_insert_rows", "digest_roots"] {
-            if let Some(sql) = statements::arrays(key) {
-                texts.push(sql.replace("{s}", &self.settings.schema));
-            }
-        }
-        self.prepare(&texts)?;
+        // #274 WS5A: pipeline Commit head read + fused Commit write + Save read
+        // statements in the writer's single startup prepare flight (1 RTT),
+        // eliminating cold Parse round trips on the first and second Commits.
+        self.prepare(&commit_texts(&self.settings.schema)?)?;
         // A reopened writer prepares them again (`Session::reopen`).
         self.commit_reads.store(true, Ordering::SeqCst);
-        self.sdk_writes.store(true, Ordering::SeqCst);
         let peer = self.mount_session()?;
         peer.prepare(&writer_texts(&peer.settings.schema)?)?;
         // A reopened admission session prepares them again (`Session::reopen`).

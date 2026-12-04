@@ -78,7 +78,7 @@ struct Ahead {
 /// Small-file sibling prefetch bounds (#274 WS4A, disjoint from chunked read-ahead).
 const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
 const SIBLING_SMALL_GROUP_MAX_FILES: usize = 128;
-const SIBLING_SMALL_GROUPS: usize = 8;
+const SIBLING_SMALL_GROUPS: usize = 32;
 const SIBLING_PREFETCH_BYTES: u64 = 256 * 1024;
 const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 

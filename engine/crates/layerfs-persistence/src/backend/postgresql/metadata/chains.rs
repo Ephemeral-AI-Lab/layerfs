@@ -41,7 +41,7 @@ pub(crate) const ROOTS: &str = include_str!("../../../../sql/postgresql/metadata
 /// Statement 2, `{schema}` substituted; `$1` member pack ids.
 pub(crate) const PACKS: &str = include_str!("../../../../sql/postgresql/metadata/chain/packs.sql");
 /// Bounded whole-pack candidates in the same root flight as the locators.
-const WHOLE_PACKS: &str = include_str!("../../../../sql/postgresql/metadata/chain/whole_packs.sql");
+pub(crate) const WHOLE_PACKS: &str = include_str!("../../../../sql/postgresql/metadata/chain/whole_packs.sql");
 pub(crate) const WHOLE_PACKS_ALL: &str = include_str!("../../../../sql/postgresql/metadata/chain/whole_packs_all.sql");
 
 /// Pack rows (descriptor and directory copy) chain locates returned, kept by
