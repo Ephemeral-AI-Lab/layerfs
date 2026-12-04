@@ -1,8 +1,10 @@
 //! Bounded real authenticated connection workers and retained original failures.
 use super::{
+    accept::{self, Limited, PAUSE},
     retained::{RetainedFailure, RetainedSnapshot},
     slots::{
-        disposition, recovery_request, AdmissionClass, Finished, SlotClass, SlotCounts, SlotTicket,
+        disposition, recovery_request, AdmissionClass, Failed, Finished, SlotClass, SlotCounts,
+        SlotTicket,
     },
 };
 use crate::application::{Application, ApplicationError, ConnectionFailure};
@@ -84,19 +86,13 @@ impl SlotGuard {
         self.done = true;
         let now = Instant::now();
         // Classify and build the bounded record before taking the state lock.
-        let classified = result
-            .as_ref()
-            .err()
-            .map(|failure| disposition(failure, self.ticket, &self.owner, now));
-        // Poison recovery here only releases the slot and records; normal
-        // admission still reports `Poisoned` rather than trusting corrupt state.
+        let result = result.map_err(|failure| Failed {
+            disposition: disposition(&failure, self.ticket, &self.owner, now),
+            failure,
+        });
         let finished = {
-            let mut state = self
-                .application
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let finished = state.slots.finish(self.ticket, result, classified);
+            let mut state = self.application.state.lock();
+            let finished = state.slots.finish(self.ticket, result);
             let finished = match finished {
                 Finished::Retained(record) => {
                     let recorded = state.retained.record(*record, now);
@@ -144,12 +140,33 @@ impl Application {
     /// each admitted worker own their exact sockets; no command execution occurs.
     /// A failed connection releases its slot at once; a compact record of a
     /// failure that used to retain custody stays in the bounded store.
+    /// An `accept` failure that says nothing about the listener is logged and
+    /// passed over; only one that leaves the listener unusable returns.
     pub fn serve(self: &Arc<Self>, listener: TcpListener) -> Result<(), ApplicationError> {
+        let mut limited = Limited::new();
         loop {
-            let (mut stream, _) = listener.accept().map_err(ApplicationError::Io)?;
+            let (mut stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    let Some(kind) = accept::passing(&error) else {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "layerfs-daemon: {}",
+                            accept::fatal(&error)
+                        );
+                        return Err(ApplicationError::Io(error));
+                    };
+                    if let Some(line) = limited.passed(kind, &error) {
+                        let _ = writeln!(std::io::stderr().lock(), "layerfs-daemon: {line}");
+                    }
+                    // a pause, not a retry: nothing was received or is resent
+                    thread::sleep(PAUSE);
+                    continue;
+                }
+            };
             let ticket = {
                 let idle_ttl = Duration::from_millis(u64::from(self.setup.limits.idle_ttl_ms));
-                let mut state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
+                let mut state = self.state.lock();
                 // In-flight expiry (#547 slice 5): a pool slot whose decoded
                 // request is still executing past `request_deadline` has an
                 // unknown effect; free it, close its socket and record
@@ -157,17 +174,21 @@ impl Application {
                 // `Unavailable { outcome: unknown }` rather than a silent hang.
                 let expired = state.slots.reap_expired(Instant::now());
                 if !expired.is_empty() {
+                    state.detach(&expired);
                     drop(state);
                     self.expire_in_flight(&expired);
-                    state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
+                    state = self.state.lock();
                 }
                 let mut picked = state.slots.admit(AdmissionClass::ControlPool);
                 // Idle reclamation (#547 slice 4): a pool slot whose worker
                 // is parked in `receive()` past `idle_ttl` holds nothing in
-                // flight, so free it under admission pressure.
+                // flight, so free it under admission pressure. Its thread is
+                // detached here: the socket closes below, but the worker may
+                // still be leaving, and the accept loop never waits for it.
                 if picked.is_none() {
                     let reaped = state.slots.reap_idle(Instant::now(), idle_ttl);
                     if !reaped.is_empty() {
+                        state.detach(&reaped);
                         drop(state);
                         self.close_slot_fences(&reaped);
                         for ticket in &reaped {
@@ -177,7 +198,7 @@ impl Application {
                                 ticket.index
                             );
                         }
-                        state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
+                        state = self.state.lock();
                         picked = state.slots.admit(AdmissionClass::ControlPool);
                     }
                 }
@@ -218,16 +239,19 @@ impl Application {
                     }
                 }
             };
+            // The worker that left this slot before released the slot itself
+            // and is at its end; a thread that then ended by a panic left the
+            // slot free, so it costs its connection alone.
             let previous = {
-                let mut state = self.state.lock().map_err(|_| ApplicationError::Poisoned)?;
+                let mut state = self.state.lock();
                 state.workers[ticket.index].take()
             };
-            if let Some(worker) = previous {
-                worker.join().map_err(|_| {
-                    ApplicationError::Io(std::io::Error::other(
-                        "connection worker panicked; custody unestablished",
-                    ))
-                })?;
+            if previous.is_some_and(|worker| worker.join().is_err()) {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "layerfs-daemon: control worker of slot {} ended by a panic; its slot is free, serving continues",
+                    ticket.index
+                );
             }
             let application = self.clone();
             let owner = self.owner_label(ticket);
@@ -254,10 +278,10 @@ impl Application {
                 });
             match worker {
                 Ok(worker) => {
-                    self.state
-                        .lock()
-                        .map_err(|_| ApplicationError::Poisoned)?
-                        .workers[ticket.index] = Some(worker)
+                    let mut state = self.state.lock();
+                    if state.slots.holds(ticket) {
+                        state.workers[ticket.index] = Some(worker);
+                    }
                 }
                 Err(_cause) => {
                     // Spawning dropped the closure, so the guard's `Drop`
@@ -284,10 +308,9 @@ impl Application {
     /// generation, so the accept loop can close it to reclaim an idle
     /// connection or expire an in-flight request (#547 slices 4-5).
     fn set_fence(&self, ticket: SlotTicket, fence: transport::CloseHandle) {
-        if let Ok(mut fences) = self.fences.lock() {
-            if let Some(entry) = fences.get_mut(ticket.index) {
-                *entry = Some((ticket.generation, fence));
-            }
+        let mut fences = self.fences.lock();
+        if let Some(entry) = fences.get_mut(ticket.index) {
+            *entry = Some((ticket.generation, fence));
         }
     }
 
@@ -295,11 +318,10 @@ impl Application {
     /// its slot was reclaimed or expired skips a newer worker's fence because
     /// the generation no longer matches (#547 slice 5).
     fn clear_fence(&self, ticket: SlotTicket) {
-        if let Ok(mut fences) = self.fences.lock() {
-            if let Some(entry) = fences.get_mut(ticket.index) {
-                if matches!(entry, Some((generation, _)) if *generation == ticket.generation) {
-                    *entry = None;
-                }
+        let mut fences = self.fences.lock();
+        if let Some(entry) = fences.get_mut(ticket.index) {
+            if matches!(entry, Some((generation, _)) if *generation == ticket.generation) {
+                *entry = None;
             }
         }
     }
@@ -308,10 +330,7 @@ impl Application {
     /// parked in `receive()` or a fence wait. A missing or stale fence (the
     /// worker already ended or its slot was re-admitted) is skipped.
     fn close_slot_fences(&self, tickets: &[SlotTicket]) {
-        let mut fences = self
-            .fences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut fences = self.fences.lock();
         for ticket in tickets {
             if let Some(entry) = fences.get_mut(ticket.index) {
                 if matches!(entry, Some((generation, _)) if *generation == ticket.generation) {
@@ -325,17 +344,13 @@ impl Application {
 
     /// Marks one worker's slot as parked in `receive()` (reapable).
     fn mark_idle(&self, ticket: SlotTicket) {
-        if let Ok(mut state) = self.state.lock() {
-            state.slots.idle(ticket, Instant::now());
-        }
+        self.state.lock().slots.idle(ticket, Instant::now());
     }
 
     /// Marks one worker's slot as executing one decoded request with its
     /// expiry deadline (#547 slice 5).
     fn mark_inflight(&self, ticket: SlotTicket, started: Instant, deadline: Instant) {
-        if let Ok(mut state) = self.state.lock() {
-            state.slots.inflight(ticket, started, deadline);
-        }
+        self.state.lock().slots.inflight(ticket, started, deadline);
     }
 
     /// Frees every slot whose in-flight request passed `request_deadline`
@@ -346,21 +361,23 @@ impl Application {
     fn expire_in_flight(&self, tickets: &[SlotTicket]) {
         let now = Instant::now();
         self.close_slot_fences(tickets);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for ticket in tickets {
-            // Detach the stuck worker: its eventual finish is stale, and the
-            // accept loop must never join a worker a Store/fence wait holds.
-            state.workers[ticket.index] = None;
-            let owner = self.owner_label(*ticket);
-            let recorded = state
-                .retained
-                .record(RetainedFailure::expired(*ticket, &owner), now);
-            let _ = writeln!(std::io::stderr().lock(), "{recorded}");
+        let recorded: Vec<_> = {
+            let mut state = self.state.lock();
+            let lines = tickets
+                .iter()
+                .map(|ticket| {
+                    let owner = self.owner_label(*ticket);
+                    state
+                        .retained
+                        .record(RetainedFailure::expired(*ticket, &owner), now)
+                })
+                .collect();
+            self.changed.notify_all();
+            lines
+        };
+        for line in recorded {
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
         }
-        self.changed.notify_all();
     }
 
     fn connection(&self, stream: TcpStream, ticket: SlotTicket) -> Result<(), ConnectionFailure> {
@@ -611,9 +628,7 @@ impl Application {
     /// (PostgreSQL). A failure is written to the daemon's log and counted
     /// (`ReuseWork::prefill_failures`), never tried again.
     fn reader_after_ready(&self) {
-        let Ok(state) = self.state.lock() else {
-            return;
-        };
+        let state = self.state.lock();
         let Some(service) = state.startup.service.clone() else {
             return;
         };
@@ -636,10 +651,7 @@ impl Application {
     /// left queued to the overlay's reclaim thread, so the connection reads
     /// its next call at once and no call waits for it (#679).
     fn reclaim_after_commit(&self, token: layerfs_protocol::daemon::WorkspaceToken) {
-        let service = match self.state.lock() {
-            Ok(state) => state.startup.service.clone(),
-            Err(_) => return,
-        };
+        let service = self.state.lock().startup.service.clone();
         if let Some(service) = service {
             service.reclaim_after_commit(token);
         }
@@ -659,7 +671,7 @@ impl Application {
                 .hello(*request, class)
                 .map(|status| Success::reply(Reply::Hello(status)));
         }
-        let state = self.state.lock().map_err(|_| Failure::Poisoned)?;
+        let state = self.state.lock();
         if class == SlotClass::Reserved && state.startup.phase != DaemonPhase::ControlReady {
             return Err(Failure::Rejected(
                 ControlCode::Capacity,
@@ -752,24 +764,17 @@ impl Application {
         // accept loop can never join a worker this reclaim leaves running.
         // Then close the socket and record `Reclaimed`.
         let (ticket, owner) = {
-            let mut state = self.state.lock().map_err(|_| Failure::Poisoned)?;
-            match state.slots.reclaim(slot, generation) {
-                Some(ticket) => {
-                    state.workers[ticket.index] = None;
-                    (ticket, self.owner_label(ticket))
-                }
-                None => {
-                    return Err(Failure::Rejected(
-                        ControlCode::Invalid,
-                        "reclaim generation mismatch",
-                    ))
-                }
-            }
+            let mut state = self.state.lock();
+            let ticket = state.slots.reclaim(slot, generation).ok_or_else(|| {
+                Failure::Rejected(ControlCode::Invalid, "reclaim generation mismatch")
+            })?;
+            state.detach(std::slice::from_ref(&ticket));
+            (ticket, self.owner_label(ticket))
         };
         self.close_slot_fences(std::slice::from_ref(&ticket));
         let now = Instant::now();
         let recorded = {
-            let mut state = self.state.lock().map_err(|_| Failure::Poisoned)?;
+            let mut state = self.state.lock();
             let recorded = state
                 .retained
                 .record(RetainedFailure::reclaimed(ticket, &owner), now);
@@ -788,11 +793,8 @@ impl Application {
     fn connection_failures(
         &self,
     ) -> Result<layerfs_protocol::sdk::SdkValue, crate::workspace::Failure> {
-        use crate::workspace::Failure;
-        let counts = self.connection_slots().map_err(|_| Failure::Poisoned)?;
-        let snapshot = self
-            .retained_connection_failures()
-            .map_err(|_| Failure::Poisoned)?;
+        let counts = self.connection_slots();
+        let snapshot = self.retained_connection_failures();
         Ok(capacity_report(counts, snapshot).to_sdk())
     }
 }

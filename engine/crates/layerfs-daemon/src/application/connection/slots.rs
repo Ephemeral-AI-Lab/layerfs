@@ -162,14 +162,19 @@ impl Slots {
         })
     }
 
-    /// Marks one running slot as blocked in `receive()`; a stale ticket
-    /// changes nothing.
-    pub fn idle(&mut self, ticket: SlotTicket, since: Instant) -> bool {
-        let running = matches!(
+    /// Whether `ticket` still owns its slot and generation.
+    pub fn holds(&self, ticket: SlotTicket) -> bool {
+        matches!(
             self.slots.get(ticket.index),
             Some(SlotState::Running { generation, class, .. })
                 if *generation == ticket.generation && *class == ticket.class
-        );
+        )
+    }
+
+    /// Marks one running slot as blocked in `receive()`; a stale ticket
+    /// changes nothing.
+    pub fn idle(&mut self, ticket: SlotTicket, since: Instant) -> bool {
+        let running = self.holds(ticket);
         if running {
             self.slots[ticket.index] = SlotState::Running {
                 generation: ticket.generation,
@@ -217,10 +222,10 @@ impl Slots {
     }
 
     /// Frees every pool slot whose worker has been parked in `receive()` for
-    /// at least `idle_ttl`, returning their tickets. The caller closes their
-    /// sockets; the woken workers finish with a stale ticket and change
-    /// nothing (invariant 1). Reserved slots are never reaped: recovery is
-    /// closed after one request and install is one-time.
+    /// at least `idle_ttl`, returning their tickets. The caller detaches their
+    /// threads and closes their sockets; the woken workers finish with a stale
+    /// ticket and change nothing (invariant 1). Reserved slots are never
+    /// reaped: recovery is closed after one request and install is one-time.
     pub fn reap_idle(&mut self, now: Instant, idle_ttl: Duration) -> Vec<SlotTicket> {
         let pool = self.pool;
         let mut reaped = Vec::new();
@@ -302,15 +307,10 @@ impl Slots {
         }
     }
 
-    /// Ends one worker: releases its slot and, for a retained failure, returns
-    /// the already-described record for the caller to store. A ticket whose
-    /// generation or class no longer matches changes nothing.
-    pub fn finish(
-        &mut self,
-        ticket: SlotTicket,
-        result: Result<(), ConnectionFailure>,
-        disposition: Option<Disposition>,
-    ) -> Finished {
+    /// Ends one worker: releases its slot and, for a failed one, hands back
+    /// its already-classified failure for the caller to log or store. A ticket
+    /// whose generation or class no longer matches changes nothing.
+    pub fn finish(&mut self, ticket: SlotTicket, outcome: Result<(), Failed>) -> Finished {
         let running = matches!(
             self.slots.get(ticket.index),
             Some(SlotState::Running { generation, class, .. })
@@ -320,12 +320,14 @@ impl Slots {
             return Finished::Stale;
         }
         self.slots[ticket.index] = SlotState::Vacant;
-        match result {
+        match outcome {
             Ok(()) => Finished::Clean,
-            Err(failure) => match disposition {
-                Some(Disposition::Released) => Finished::Released(Box::new(failure)),
-                Some(Disposition::Retained(record)) => Finished::Retained(record),
-                None => unreachable!("a finished failure is classified before the lock"),
+            Err(Failed {
+                failure,
+                disposition,
+            }) => match disposition {
+                Disposition::Released => Finished::Released(Box::new(failure)),
+                Disposition::Retained(record) => Finished::Retained(record),
             },
         }
     }
@@ -368,6 +370,15 @@ pub enum Disposition {
     Released,
     /// A bounded retained record is kept in the store.
     Retained(Box<RetainedFailure>),
+}
+
+/// One failed connection paired with its [`disposition`], so a failure always
+/// reaches `Slots::finish` already classified.
+pub struct Failed {
+    /// The original failure, logged when it is released.
+    pub failure: ConnectionFailure,
+    /// Logged only, or recorded.
+    pub disposition: Disposition,
 }
 
 /// The recovery operation set the reserved slot serves once the daemon is

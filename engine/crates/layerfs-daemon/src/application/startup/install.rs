@@ -19,7 +19,7 @@ impl Application {
         slot: usize,
     ) -> Result<bool, ConnectionFailure> {
         let admitted = {
-            let mut state = self.state.lock().map_err(|_| self.poisoned(slot))?;
+            let mut state = self.state.lock();
             match state.startup.phase {
                 DaemonPhase::InstallPending => {
                     state.startup.phase = DaemonPhase::Installing;
@@ -70,7 +70,7 @@ impl Application {
         let l = self.setup.limits;
         let settings = StoreSettings {
             workspace_capacity: l.namespaces as usize,
-            cache_bytes: usize::try_from(l.cache_bytes).map_err(|_| self.poisoned(slot))?,
+            cache_bytes: usize::try_from(l.cache_bytes).map_err(|_| self.refused(slot))?,
             reservations: ReservationBlocks::default(),
         };
         let result = crate::install::receive_install_manifest(
@@ -82,19 +82,7 @@ impl Application {
             settings,
             manifest,
         );
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                return Err(ConnectionFailure {
-                    slot,
-                    received: None,
-                    original: None,
-                    cause: ApplicationError::InstallPublication(Box::new(result)),
-                    fence_error: None,
-                    diagnostic_error: None,
-                })
-            }
-        };
+        let mut state = self.state.lock();
         match result {
             Ok(installed) => {
                 state.startup.service = Some(super::serving::service(
@@ -140,12 +128,16 @@ impl Application {
             }
         }
     }
-    fn poisoned(&self, slot: usize) -> ConnectionFailure {
+    /// An install refused before any effect: a `cache_bytes` wider than `usize`.
+    fn refused(&self, slot: usize) -> ConnectionFailure {
         ConnectionFailure {
             slot,
             received: None,
             original: None,
-            cause: ApplicationError::Poisoned,
+            cause: ApplicationError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache bytes",
+            )),
             fence_error: None,
             diagnostic_error: None,
         }

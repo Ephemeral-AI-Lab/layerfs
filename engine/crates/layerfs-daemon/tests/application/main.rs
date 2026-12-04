@@ -1,3 +1,4 @@
+mod accept_failures;
 mod daemon_slots;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]

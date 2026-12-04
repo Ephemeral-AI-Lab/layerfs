@@ -31,8 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CLIENT_PRIVATE: [u8; 32] = [81; 32];
-const SERVER_PRIVATE: [u8; 32] = [82; 32];
+pub(crate) const CLIENT_PRIVATE: [u8; 32] = [81; 32];
+pub(crate) const SERVER_PRIVATE: [u8; 32] = [82; 32];
 
 /// One real daemon executable and the directory holding its files.
 pub(crate) struct Launched {
@@ -48,7 +48,7 @@ impl Drop for Launched {
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
-fn private_directory(path: &Path) {
+pub(crate) fn private_directory(path: &Path) {
     fs::create_dir_all(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -98,9 +98,8 @@ pub(crate) fn setup(directory: &Path) -> DaemonSetup {
         idle_exit: None,
     }
 }
-/// [`setup`] with an installed Store, so the daemon reaches ControlReady,
-/// and the idle ending after `after_ms` with the guard file it returns.
-fn idle_setup(directory: &Path, label: &str, after_ms: u32) -> (DaemonSetup, PathBuf) {
+/// [`setup`] with an installed Store, so the daemon reaches ControlReady.
+pub(crate) fn ready_setup(directory: &Path, label: &str) -> DaemonSetup {
     let mut setup = setup(directory);
     let store = directory.join("store");
     private_directory(&store);
@@ -115,6 +114,12 @@ fn idle_setup(directory: &Path, label: &str, after_ms: u32) -> (DaemonSetup, Pat
         locator: manifest.locator.clone(),
         install: Some(manifest),
     };
+    setup
+}
+/// [`ready_setup`] with the idle ending after `after_ms` and the guard file
+/// it returns.
+fn idle_setup(directory: &Path, label: &str, after_ms: u32) -> (DaemonSetup, PathBuf) {
+    let mut setup = ready_setup(directory, label);
     let guard = directory.join("lock");
     File::create(&guard).unwrap();
     setup.idle_exit = Some(IdleExit {
@@ -148,7 +153,7 @@ fn control(address: SocketAddr) -> Connection {
     }
     connection
 }
-fn exchange(connection: &mut Connection, id: u64, request: Request) -> Reply {
+pub(crate) fn exchange(connection: &mut Connection, id: u64, request: Request) -> Reply {
     let call = Call { id, request };
     connection.send.send(&call.encode().unwrap()).unwrap();
     Answer::decode(connection.receive.receive().unwrap())
@@ -215,21 +220,23 @@ fn marked(launched: &Launched) -> bool {
         .lines()
         .any(|line| line == layerfs_daemon::application::IDLE_EXIT)
 }
-/// Writes `setup`, starts the executable with `extra` arguments and, when
-/// `listening`, returns once it reported its listener.
-pub(crate) fn launch(
-    directory: PathBuf,
+/// Where a daemon launched from `directory` writes its log (its stderr).
+pub(crate) fn log(directory: &Path) -> PathBuf {
+    directory.join("daemon.log")
+}
+/// Writes `setup` and prepares the executable's command with `extra`
+/// arguments, its log at [`log`].
+pub(crate) fn command(
+    directory: &Path,
     setup: &DaemonSetup,
     extra: &[&str],
     group: bool,
-    listening: bool,
-) -> Launched {
+) -> Command {
     let config = directory.join("config");
     private_directory(&config);
     let config = config.join("daemon.setup");
     fs::write(&config, setup.encode().unwrap()).unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    let stderr = directory.join("daemon.log");
     let mut command = Command::new(env!("CARGO_BIN_EXE_layerfs-daemon"));
     command
         .arg("--config")
@@ -237,10 +244,16 @@ pub(crate) fn launch(
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(File::create(&stderr).unwrap()));
+        .stderr(Stdio::from(File::create(log(directory)).unwrap()));
     if group {
         command.process_group(0);
     }
+    command
+}
+/// Spawns `command` and, when `listening`, returns once the daemon reported
+/// its listener.
+pub(crate) fn started(mut command: Command, directory: PathBuf, listening: bool) -> Launched {
+    let stderr = log(&directory);
     let child = command.spawn().expect("spawn layerfs-daemon");
     let mut launched = Launched {
         child,
@@ -267,6 +280,20 @@ pub(crate) fn launch(
         }
     }
     launched
+}
+/// [`command`] and [`started`] in one step.
+pub(crate) fn launch(
+    directory: PathBuf,
+    setup: &DaemonSetup,
+    extra: &[&str],
+    group: bool,
+    listening: bool,
+) -> Launched {
+    started(
+        command(&directory, setup, extra, group),
+        directory,
+        listening,
+    )
 }
 /// Waits at most `limit` for the child to end, without signalling it.
 pub(crate) fn ended(launched: &mut Launched, limit: Duration) -> Option<std::process::ExitStatus> {
