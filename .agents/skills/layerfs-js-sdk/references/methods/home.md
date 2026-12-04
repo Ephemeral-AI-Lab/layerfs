@@ -14,7 +14,7 @@ home.init({ adopt })            // { adopt: true } writes the marker for a home 
 home.get({ with: ["platforms", "tree"] })
 home.log({ call, project, client, tag, outcome, since, limit, cursor })
 home.clear_log()
-home.doctor({ on_progress })
+home.doctor({ full, on_progress })
 home.move(to)
 ```
 
