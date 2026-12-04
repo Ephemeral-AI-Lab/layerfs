@@ -90,6 +90,14 @@ layerfs branch remove <store>/<repo> <task>-pub
   nobody has built yet. A current runtime stamps changed files with the merge
   time. When delivering with an older runtime, clean the affected crates before
   reusing the target ([rust.md](rust.md#keep-it-small-and-warm)).
+- **Check what you publish.** Before the git commit,
+  `layerfs commit diff <store>/<repo> <task>-pub --from main` must list only
+  paths the task meant to change. Anything a mount wrote is otherwise
+  published: a `/.pytest_cache` reached `main` this way (#887 lab,
+  2026-12-04).
+- **Count the LOC block on the merge result, against the `main` it merged
+  onto.** Against an older `main`, another task's lines show up as yours: a
+  task once counted −22 lines in a file it never touched.
 - **If the publish answers `Conflict`**, another task published after you
   read `main`'s head: remove `<task>-pub` and start again from the merge.
 - **`--into` leaves `<task>` as it is**, so other agents can keep working on
@@ -117,6 +125,9 @@ layerfs branch remove <store>/<repo> push-<stamp>
   new commits, the two histories diverge, and the next sync refuses. A push
   that is not a fast-forward is refused by git; fetch, sync and look before
   doing anything else.
+- **Push the review branch once the work is final.** Pull requests are not
+  force-pushed, so each fix after a review needs a new review branch and
+  pull request, and the old one is closed: one task went through four.
 - **Land in publish order.** While an earlier task's commit is not on
   GitHub, a later task's pull request shows both commits (a stacked pull
   request); pushing the later commit lands both.

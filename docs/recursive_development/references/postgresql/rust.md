@@ -200,7 +200,14 @@ source on the host mount in both):
 - Build only the platforms a change touches. Linux-only code (FUSE,
   namespaces, overlay) compiles only on Linux; macOS-only code only on macOS.
 - Memory: rustc takes 0.5–1.2 GB per crate; a `-j 4` build peaked near
-  2.6 GiB. Four parallel builds in a 7.75 GiB VM were OOM-killed.
+  2.6 GiB. Four parallel builds in a 7.75 GiB VM were OOM-killed. Admit
+  builds by the VM's free memory instead of a fixed count, and give `-j`
+  about CPUs divided by the builds at once. In the #887 lab (2026-12-04),
+  7.75 GiB and 8 CPUs with two `-j 4` builds at a time cost about 170 s of
+  waiting per build (about 75 minutes for two agents in 2.5 hours); 16 GiB
+  and 12 CPUs with four `-j 3` builds, each admitted while 2.7 GiB was free
+  (an allowance, not a measured peak), waited about 1 s, and test-profile
+  builds took 1.7–4.4 min as before.
 - Build the targets agents use into `base` (the test-profile workspace
   libraries, or `cargo test --no-run` for the crates being worked on), so a
   task's first build adds only what its change touches.

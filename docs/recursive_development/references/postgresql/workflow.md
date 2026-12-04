@@ -62,6 +62,40 @@ Tests that need user namespaces as root skip in a VM whose
 - **Live history is not reclaimed.** A Branch keeps every Commit it made; drop
   old generated history by moving to a new Branch or a new Store.
 
+## When a Sandbox is lost
+
+A restart of the Docker VM or of the machine's worker ends every Sandbox on
+that machine. In the #887 lab on 2026-12-04 a Docker resize (8 to 16 GiB)
+lost three shared Sandboxes, and four agents stood idle for about seven
+hours until one was recreated. Recreate a lost Sandbox as soon as you find
+it ([rule 14](../../SKILL.md#rules)).
+
+**Signs.** `sandbox doctor <sandbox>` or `machine doctor <machine>` reports
+`sandbox.record`: "it has no record", while `sandbox get` still answers
+`ready`. Mounts and `workspace exec` into it fail.
+
+**Recreate it.** One agent does it; the others wait for its note.
+
+```text
+layerfs sandbox get <sandbox> --detail      # its machine, and the image id: use the same image
+layerfs sandbox remove <sandbox>
+layerfs sandbox create <sandbox> --machine <machine> --image <image>
+layerfs sandbox doctor <sandbox>            # ok
+```
+
+Then each agent mounts its Workspaces again from its Branches, under the
+same names ([rule 2](../../SKILL.md#rules)). Sandbox-local disk is new, so
+refill caches kept there (`cargo fetch --locked` for a Cargo home under
+`/layerfs/home`: 445 MB for LayerFS).
+
+**Two leftovers can block you.** Neither `machine doctor` nor `store doctor`
+reported them on 2026-12-04.
+
+| Answer | Cause | Fix |
+| --- | --- | --- |
+| `sandbox create` fails: "namespaces Sandbox path exists" | The lost Sandbox's runtime folder is still on the machine: on Docker, `/layerfs/data/run/layerfs-<id>-<sandbox>` and an empty `….root` beside it, inside the worker container | Rename the folder aside (it holds the lost Workspaces' uncommitted overlays), remove the empty `.root`, and create again. Delete the renamed folder once its users confirm they need nothing from it |
+| `branch remove` fails: "mounts active: N holder(s)", though `workspace list` shows no Workspace on the Branch | The lost Workspaces' mount rows outlive them | `layerfs store repair-mount-holders <project> <branch> preview`; for each row whose Workspace is not in `workspace list`, `… settle --op <op>`, then `… release --op <op>` |
+
 ## Measured times
 
 | Call | Time |

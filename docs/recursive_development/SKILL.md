@@ -1,6 +1,6 @@
 ---
 name: layerfs-recursive-development
-description: Use when developing a code project inside LayerFS (recursive development, including LayerFS itself): a host agent that works through the `layerfs` command, Branches as worktrees, file calls for source, Sandboxes for builds and tests, and build output, dependencies and caches kept in the Store. Activates on choosing a project layout for Rust or Node, work on LayerFS, dsh-layerfs or both, splitting a task between several agents, where `target/`, `node_modules` and caches go, keeping forks warm, syncing a project with GitHub, running builds in a Sandbox or on a host mount, and keeping Store growth and memory in check.
+description: Use when developing a code project inside LayerFS (recursive development, including LayerFS itself): a host agent that works through the `layerfs` command, Branches as worktrees, file calls for source, Sandboxes for builds and tests, and build output, dependencies and caches kept in the Store. Activates on choosing a project layout for Rust or Node, work on LayerFS, dsh-layerfs or both, splitting a task between several agents, where `target/`, `node_modules` and caches go, keeping forks warm, syncing a project with GitHub, running builds in a Sandbox or on a host mount, keeping Store growth and memory in check, and recreating a Sandbox lost to a Docker restart.
 ---
 
 # Recursive development: building projects inside LayerFS
@@ -11,7 +11,8 @@ description: Use when developing a code project inside LayerFS (recursive develo
 > quarry-v2 run in the dsh-layerfs repository (2026-11, nine agents, one
 > Rust project). Measurements are observations on one macOS host with Docker
 > Desktop, not benchmarks or product contracts. Revised after S1
-> (#896, 2026-12-03: eight agents in one shared Sandbox). Every call is in the
+> (#896, 2026-12-03: eight agents in one shared Sandbox) and after the lab's
+> Docker resize (2026-12-04: lost Sandboxes, build concurrency). Every call is in the
 > [2.0.0 call table](../versioned/2.0.0/calls.md).
 
 An agent lives on the host and works through the `layerfs` command; no MCP
@@ -95,9 +96,12 @@ it.
    snapshot, see [Rust build timestamps](references/postgresql/rust.md#keep-it-small-and-warm).
 9. **Memory is the shared limit, not disk.** Sandboxes isolate files,
    processes and network, but every Sandbox on a machine shares its memory.
-   Run one heavy build at a time per small VM, and only for compiles; run a
-   build that waits for its turn in the background. Size the VM to the
-   number of agents that build at once.
+   Admit heavy builds by the VM's free memory, for compiles and for
+   measurements, and wait for a turn in the background. Size the VM to the
+   builds that run at once: on 7.75 GiB and 8 CPUs, two `-j 4` builds at a
+   time left agents waiting about 170 s per build; on 16 GiB and 12 CPUs,
+   four `-j 3` builds admitted by free memory waited about 1 s, and each
+   compiled as fast as before ([rust.md](references/postgresql/rust.md#keep-it-small-and-warm)).
 10. **git only on a host mount, and git commits only at delivery.** A task
     Branch never gets a git commit: delivery merges it onto the latest
     `main` as `<task>-pub`, makes one git commit there, publishes with
@@ -117,8 +121,20 @@ it.
     (it is refused `InUse` otherwise), as a run's closing step. A removed
     Branch's name stays taken until compaction; `project hide-path` frees no
     bytes; old Commits of a kept Branch are never reclaimed
-    ([compaction.md](references/postgresql/compaction.md)). Remove a Sandbox
-    only when nobody else uses it.
+    ([compaction.md](references/postgresql/compaction.md)). Remove a working
+    Sandbox only when nobody else uses it; a lost one is recreated at once
+    (rule 14).
+14. **A lost Sandbox is recreated at once, by whoever finds it.** A restart
+    of the Docker VM or of its worker (a resize, an update, a crash) ends
+    every Sandbox on that machine. `sandbox get` still answers `ready`, but
+    `sandbox doctor <sandbox>` answers "it has no record", and mounts and
+    `exec` into it fail. Its Workspaces and their uncommitted changes are
+    gone; committed Branches are safe. Do not wait for its other users or
+    for a supervisor: run `sandbox remove`, then `sandbox create` with the
+    same machine and image, tell the others it is back, and mount again
+    ([workflow.md](references/postgresql/workflow.md#when-a-sandbox-is-lost)).
+    Restart or resize a VM only at a quiet point, with every Workspace on it
+    committed or discarded, and recreate its Sandboxes as part of that step.
 
 ## File calls
 
@@ -178,7 +194,7 @@ These assume a PostgreSQL Store shared by the host and a Docker machine.
 | [setup.md](references/postgresql/setup.md) | PostgreSQL (yours, local or remote; a light local example), machines, the Store, projects, a development image |
 | [rust.md](references/postgresql/rust.md) | Source and build output in two projects; the Sandbox and macOS loops; measured costs |
 | [node.md](references/postgresql/node.md) | One project with `node_modules`; measured costs; keeping build output out of Commits; `/.lww`; when to split |
-| [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, measured times |
+| [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, recreating a lost Sandbox, measured times |
 | [compaction.md](references/postgresql/compaction.md) | What each removal frees, removing softly during work, `store compact` in a quiet window, what compaction cannot reclaim |
 | [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests |
 | [multi-repo.md](references/postgresql/multi-repo.md) | LayerFS only, dsh-layerfs only, or both; splitting a task between several agents (a Branch and a Sandbox each, contract first, merging on the task Branch); delivery order |

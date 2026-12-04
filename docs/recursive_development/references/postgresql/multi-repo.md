@@ -81,8 +81,8 @@ a small or tightly coupled change.
   or rebuild on `<task>` from a fork of `base`. Sync an existing Workspace
   before building ([rust.md](rust.md#keep-it-small-and-warm)). Unmount a
   piece's Workspaces as soon as it is merged.
-- **Shared limits.** Heavy Linux builds share one Docker VM's memory: run one
-  at a time per small VM. On a macOS host only one task can use the fixed
+- **Shared limits.** Heavy Linux builds share one Docker VM's memory: admit
+  them by its free memory ([rust.md](rust.md#keep-it-small-and-warm)). On a macOS host only one task can use the fixed
   `mac-base` folders at a time; others use their own folders and pay a small
   first rebuild ([rust.md](rust.md#on-a-macos-host-mount)).
 
@@ -96,8 +96,10 @@ from the start:
   names; source only through `file` calls; the build commands with their
   environment; when to commit build output and when to `--discard`; the
   build timestamp guidance in [rust.md](rust.md#keep-it-small-and-warm);
-  the build slot only for compiles, waited for
-  in the background; its own scratch folder outside every mount (pieces that
+  the build slot for compiles and for measurements (a result says whether
+  other builds ran while it was measured), waited for in the background;
+  what to do when its Sandbox is lost (recreate it at once,
+  [workflow.md](workflow.md#when-a-sandbox-is-lost)); its own scratch folder outside every mount (pieces that
   shared one put helpers beside each other's files); and where to log
   friction.
 - **A friction log** in one shared file: time, piece, call, what happened,

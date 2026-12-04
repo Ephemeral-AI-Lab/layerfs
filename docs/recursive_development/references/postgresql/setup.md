@@ -162,7 +162,11 @@ in a Sandbox, build, commit, unmount, remove.
   VM's memory: every Sandbox shares them. Size the VM's memory to the number
   of agents that build at once: a `-j 4` Rust build peaks near 2.6 GiB, and
   in S1 eight agents on a 7.75 GiB VM waited 100–387 s for one shared build
-  slot.
+  slot. On 16 GiB and 12 CPUs, four `-j 3` builds admitted by free memory
+  waited about 1 s ([rust.md](rust.md#keep-it-small-and-warm)).
+- Resizing or restarting the VM ends every Sandbox on it: do it at a quiet
+  point and recreate them in the same step
+  ([workflow.md](workflow.md#when-a-sandbox-is-lost)).
 - Every mounted Workspace keeps a local overlay file in its Sandbox that
   stays at the largest size it reached until unmount (S1: 7.5 GB of free
   pages in five committed Workspaces). Unmount Workspaces that are done.
