@@ -143,7 +143,10 @@ fn a_mount_intent_records_the_callers_place_authority() {
 /// A mount registration settles no other mount row, as before place
 /// evidence: the older placement at the same machine stays until a removal's
 /// admission, given the machine's newer ordered incarnation, proves it dead
-/// even while its owner process lives; the newer place still holds.
+/// even while its owner process lives; the newer place still holds. The
+/// removal that the newer place refuses still persists the older row's
+/// settlement (#963's failure-path sweep), so the no-evidence case is checked
+/// while the older row is the only one.
 #[test]
 fn a_newer_incarnation_settles_the_older_mount_at_removal_not_at_mount() {
     let fixture = Fixture::new("admission-place-dead", |source| {
@@ -172,6 +175,11 @@ fn a_newer_incarnation_settles_the_older_mount_at_removal_not_at_mount() {
     };
     let stale = mount(0x61, &token(10, "a"));
     history.gc_register(&stale).expect("admit the stale mount");
+    // Without the machine's current incarnation the older row's live owner
+    // holds.
+    let refused = branch_remove::remove(&fixture.service.store, &stack, "work")
+        .expect_err("no place evidence: the live owner holds");
+    assert_eq!(refused.code, "MountsActive", "{refused:?}");
     let current = mount(0x62, &token(20, "b"));
     history
         .gc_register(&current)
@@ -193,18 +201,23 @@ fn a_newer_incarnation_settles_the_older_mount_at_removal_not_at_mount() {
     })
     .expect_err("the current incarnation holds");
     assert_eq!(refused.code, "MountsActive", "{refused:?}");
+    // The refused removal settled the older placement its view proves dead:
+    // only the current row stays.
+    let left: Vec<[u8; 16]> = history
+        .gc_intents(GcScopeKind::Branch, work.id.as_slice())
+        .expect("intents")
+        .iter()
+        .map(|intent| intent.op_id)
+        .collect();
+    assert_eq!(
+        left,
+        vec![current.op_id],
+        "the newer incarnation proves the older mount dead"
+    );
     history
         .gc_release(&current.op_id)
         .expect("release the current mount");
-    // Without the machine's current incarnation the older row's live owner
-    // still holds; with it, the removal settles the older placement.
-    let refused = branch_remove::remove(&fixture.service.store, &stack, "work")
-        .expect_err("no place evidence: the live owner holds");
-    assert_eq!(refused.code, "MountsActive", "{refused:?}");
-    gc_admission::with_place_view(view(), || {
-        branch_remove::remove(&fixture.service.store, &stack, "work")
-    })
-    .expect("the newer incarnation proves the older mount dead");
+    branch_remove::remove(&fixture.service.store, &stack, "work").expect("no live mount remains");
     assert!(history
         .gc_intents(GcScopeKind::Branch, work.id.as_slice())
         .expect("intents")

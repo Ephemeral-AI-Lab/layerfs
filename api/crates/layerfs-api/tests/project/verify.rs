@@ -332,12 +332,19 @@ fn an_unresolved_live_head_leaves_project_content_unchecked() {
         assert_eq!(report.get_text("status"), Some("error"), "{report:?}");
         let layers = list(&report, "layers");
         assert_eq!(layers[1].get_text("status"), Some("error"), "{report:?}");
-        assert_eq!(layers[2].get_text("status"), Some("not_checked"), "{report:?}");
+        assert_eq!(
+            layers[2].get_text("status"),
+            Some("not_checked"),
+            "{report:?}"
+        );
     };
     for head in [missing.as_slice(), &missing[..2]] {
         assert_eq!(
-            raw.execute("UPDATE branch SET head_commit_id=?1 WHERE name='lost'", [head])
-                .unwrap(),
+            raw.execute(
+                "UPDATE branch SET head_commit_id=?1 WHERE name='lost'",
+                [head]
+            )
+            .unwrap(),
             1
         );
         check_report();

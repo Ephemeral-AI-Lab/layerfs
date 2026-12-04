@@ -6,16 +6,17 @@
 //! without a report, none duplicated, and the Workspace must not be left
 //! with no way out but a forced unmount.
 use crate::{
-    bounded_commit, bounded_unmount, count, file, live_conflict, outcome, put, rig, rig::root, rw,
-    timed_commit, tree_of,
+    bounded_commit, bounded_unmount, commit_ok, count, file, live_conflict, outcome, put, rig,
+    rig::root, rw, tree_of,
 };
-use layerfs_protocol::daemon::{ReadyMount, Reply};
+use layerfs_protocol::daemon::{CommitControl, ReadyMount, Reply, Request};
+use layerfs_store_service::telemetry::{mark_phases, Recording};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::{mpsc, Arc, Barrier},
-    time::{Duration, Instant},
+    sync::mpsc,
+    time::Duration,
 };
 
 const RACE: usize = 110;
@@ -35,111 +36,83 @@ struct Deferred {
     name: String,
 }
 
-/// Rounds of: a fresh writeback Workspace A with one unrelated change; the
-/// default Workspace B appends to `race/fNNN` and commits; A commits while a
-/// thread opens A's `race/fNNN` (read-write, append) after a delay. The
-/// delays close in on the boundary between a lookup early enough to be
-/// refused before the publication and one late enough to merge: the window
-/// sought lies between them, and a fixed spread of delays meets it rarely.
-/// Returns the first round whose Commit was published but not installed,
-/// with the late descriptor still open.
-fn defer(rig: &rig::Rig, b: &ReadyMount, budget: Duration) -> Option<Deferred> {
-    let started = Instant::now();
-    let mut span = Duration::from_millis(20);
-    // Delays known to be too early (refused) and too late (merged).
-    let (mut early, mut late) = (Duration::ZERO, None::<Duration>);
-    let (mut merged, mut refused) = (0, 0);
-    for n in 0..RACE {
-        if started.elapsed() > budget {
-            break;
-        }
-        let a = rig.mount_writeback(10 + n as u8);
-        put(&rw(&root(&a).join(format!("scratch{n:03}"))), 0, b"a");
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(root(b).join(format!("race/f{n:03}")))
-                .unwrap();
-            f.write_all(b"merged-append\n").unwrap();
-        }
-        let (pushed, _) = timed_commit(rig, b.token, "B");
-        assert!(pushed.is_ok(), "B round {n}: {}", outcome(&pushed));
-        let name = format!("race/f{n:03}");
-        let target = root(&a).join(&name);
-        // Round 0 measures the span; then the midpoint of what is still
-        // open, with a scattered offset so noise does not pin it.
-        let open = late.unwrap_or(span.mul_f64(1.3)).saturating_sub(early);
-        let delay = if n == 0 {
-            Duration::ZERO
-        } else {
-            early + open.mul_f64(0.3 + ((n * 37) % 40) as f64 / 100.0)
-        };
-        let go = Arc::new(Barrier::new(2));
-        let (send, seen) = mpsc::channel();
-        let opener = {
-            let (go, target) = (go.clone(), target.clone());
-            std::thread::spawn(move || {
-                go.wait();
-                std::thread::sleep(delay);
-                let _ = send.send(
+/// A fresh writeback Workspace A with one unrelated change; the default
+/// Workspace B appends to `race/f000` and publishes; then A commits. When
+/// A's Commit starts its `install` phase, its publication is complete: the
+/// phase observer opens A's `race/f000` (read-write, append) there and keeps
+/// the descriptor through the install's second check of live references, so
+/// the Commit is published but not installed every time (#925, #970).
+/// Returned with the late descriptor still open.
+fn defer(rig: &rig::Rig, b: &ReadyMount) -> Deferred {
+    let a = rig.mount_writeback(10);
+    put(&rw(&root(&a).join("scratch000")), 0, b"a");
+    let name = "race/f000".to_owned();
+    {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(root(b).join(&name))
+            .unwrap();
+        f.write_all(b"merged-append\n").unwrap();
+    }
+    commit_ok(rig, b.token, "B publishes the append");
+    let target = root(&a).join(&name);
+    let late_target = target.clone();
+    let service = rig.harness.service.clone();
+    let token = a.token;
+    let (opened, descriptor) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _recording = Recording::start();
+        let opened = std::cell::Cell::new(Some(opened));
+        mark_phases(Some(Box::new(move |phase, end| {
+            if phase != "install" || end {
+                return;
+            }
+            if let Some(opened) = opened.take() {
+                // A failed open is reported on the calling thread.
+                let _ = opened.send(
                     OpenOptions::new()
                         .read(true)
                         .append(true)
-                        .open(&target)
-                        .unwrap(),
+                        .open(&late_target),
                 );
-            })
-        };
-        go.wait();
-        let (first, took) = timed_commit(rig, a.token, "A");
-        if n == 0 {
-            span = took.max(Duration::from_millis(5));
-        }
-        opener.join().unwrap();
-        let fd = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-        match live_conflict(&first) {
-            Some(true) => {
-                println!(
-                    "WB2 defer: round {n} published, not installed (delay {delay:?}, span {span:?}) after {merged} merged, {refused} refused"
-                );
-                return Some(Deferred {
-                    a,
-                    fd,
-                    target,
-                    name,
-                });
             }
-            Some(false) => {
-                refused += 1;
-                early = early.max(delay);
-            }
-            None => {
-                assert!(first.is_ok(), "round {n}: {}", outcome(&first));
-                merged += 1;
-                late = Some(late.map_or(delay, |late| late.min(delay)));
-            }
-        }
-        // Noise closed the interval: open it again around its middle.
-        if let Some(bound) = late {
-            if bound <= early + Duration::from_micros(100) {
-                let middle = (early + bound) / 2;
-                early = middle.saturating_sub(Duration::from_micros(600));
-                late = Some(middle + Duration::from_micros(600));
-            }
-        }
-        drop(fd);
-        let gone = rig.harness.try_unmount(a.token);
-        assert!(gone.is_ok(), "round {n} discard: {}", outcome(&gone));
+        })));
+        let done = service.execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }));
+        mark_phases(None);
+        let _ = finished.send(done);
+    });
+    let first = result
+        .recv_timeout(Duration::from_secs(30))
+        .expect("A's Commit did not return");
+    let fd = descriptor
+        .try_recv()
+        .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
+        .expect("open the merge-changed file before install");
+    assert_eq!(
+        live_conflict(&first),
+        Some(true),
+        "A must publish but defer installation: {}",
+        outcome(&first)
+    );
+    println!("WB2 defer: published, not installed");
+    Deferred {
+        a,
+        fd,
+        target,
+        name,
     }
-    println!("WB2 defer: NOT REACHED in {RACE} rounds: merged {merged} refused {refused}");
-    None
 }
 
 fn setup(label: &str) -> (rig::Rig, ReadyMount, Deferred) {
     let rig = rig::Rig::built(label, race_tree);
     let b = rig.mount(2);
-    let deferred = defer(&rig, &b, Duration::from_secs(60))
-        .unwrap_or_else(|| panic!("NOT_REACHED: no published-not-installed round"));
+    let deferred = defer(&rig, &b);
     (rig, b, deferred)
 }
 

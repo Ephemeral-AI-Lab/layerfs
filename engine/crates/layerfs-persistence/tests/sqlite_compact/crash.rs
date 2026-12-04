@@ -466,7 +466,13 @@ fn assert_recovery(recovery: Recovery<'_>) {
     // The next run judges the leftover and reaches a clean state: a rebuild
     // from `G` before install, and the recorded `Rebuild` G -> G+1 report
     // after it (F41-1). An installed `G + 1` must not re-decide to `none`.
-    let receipt = reopened.compact(&request(42)).unwrap();
+    // Under parallel load this can answer `Busy`: the admission probe counts
+    // a forked, not-yet-exec'd child's copies of this process's descriptors as
+    // another holder (Ephemeral-AI-Lab/layerfs-project#279). That bug is not
+    // fixed here; the panic names the crash case with the refusal.
+    let receipt = reopened
+        .compact(&request(42))
+        .unwrap_or_else(|error| panic!("the resumed compaction at {case:?}: {error:?}"));
     if case.installed {
         assert_eq!(
             receipt.path,

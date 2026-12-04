@@ -5,7 +5,7 @@
 //! capture, by the late rows and by the head.
 use crate::{
     bounded_commit, check, clean, commit_through, conflict_of, defer, del, head_tree, late_append,
-    line1, outcome, rig, rig::root, set, setup, Tree, BUDGET, MERGED_LATE,
+    line1, outcome, rig, rig::root, set, setup, Tree, MERGED_LATE,
 };
 use layerfs_protocol::daemon::Reply;
 use std::{fs, path::Path, time::Duration};
@@ -109,8 +109,7 @@ fn foldback_deleted_then_recreated() {
     let rig = rig::Rig::built("wb4-recreate", crate::base);
     let b = rig.mount(2);
     let x = rig.mount(3);
-    let d = defer(&rig, &b, BUDGET, &prepare, &line1)
-        .unwrap_or_else(|| panic!("NOT_REACHED: no published-not-installed round"));
+    let d = defer(&rig, &b, &prepare, &line1);
     let n = d.round;
     let path = format!("gone/d{n:03}");
     let mut problems = Vec::new();

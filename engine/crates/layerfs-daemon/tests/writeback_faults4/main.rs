@@ -460,116 +460,81 @@ pub struct Deferred {
     pub round: usize,
 }
 
-/// Round 2's adaptive race (`writeback_faults2/published.rs`), with the
-/// two sides' changes given: rounds of a fresh writeback Workspace A that
-/// makes `prepare(A's root, round)`, while the default Workspace `b`
-/// changes `race/fNNN` with `change(path)` and commits; A commits while a
-/// thread opens A's `race/fNNN` after a delay closing in on the boundary
-/// between refused and merged. Returns the first round published but not
-/// installed, its late descriptor still open.
+/// The first published-not-installed round, made deterministic (#925,
+/// #970): a fresh writeback Workspace A makes `prepare(A's root, 0)`, the
+/// default Workspace `b` changes `race/f000` with `change(path)` and
+/// publishes, then A commits. When that Commit's `install` phase starts,
+/// its publication is complete; the phase observer opens A's `race/f000`
+/// (read-write, append) there and keeps the descriptor through the
+/// install's second check of live references, so the Commit is published
+/// but not installed every time. Returned with the late descriptor open.
 pub fn defer(
     rig: &rig::Rig,
     b: &layerfs_protocol::daemon::ReadyMount,
-    budget: Duration,
     prepare: &dyn Fn(&Path, usize),
     change: &dyn Fn(&Path),
-) -> Option<Deferred> {
-    defer_from(rig, b, budget, 0, prepare, change)
-}
-/// [`defer`] whose rounds start at race file (and tag offset) `start`.
-pub fn defer_from(
-    rig: &rig::Rig,
-    b: &layerfs_protocol::daemon::ReadyMount,
-    budget: Duration,
-    start: usize,
-    prepare: &dyn Fn(&Path, usize),
-    change: &dyn Fn(&Path),
-) -> Option<Deferred> {
-    use std::sync::{Arc, Barrier};
-    let started = Instant::now();
-    let mut span = Duration::from_millis(20);
-    let (mut early, mut late) = (Duration::ZERO, None::<Duration>);
-    let (mut merged, mut refused) = (0, 0);
-    for n in start..RACE {
-        if started.elapsed() > budget {
-            break;
-        }
-        let a = rig.mount_writeback(10 + n as u8);
-        prepare(rig::root(&a), n);
-        let name = format!("race/f{n:03}");
-        change(&rig::root(b).join(&name));
-        let (pushed, _) = timed_commit(rig, b.token, "B");
-        assert!(pushed.is_ok(), "B round {n}: {}", outcome(&pushed));
-        let target = rig::root(&a).join(&name);
-        let open = late.unwrap_or(span.mul_f64(1.3)).saturating_sub(early);
-        let delay = if n == start {
-            Duration::ZERO
-        } else {
-            early + open.mul_f64(0.3 + ((n * 37) % 40) as f64 / 100.0)
-        };
-        let go = Arc::new(Barrier::new(2));
-        let (send, seen) = mpsc::channel();
-        let opener = {
-            let (go, target) = (go.clone(), target.clone());
-            std::thread::spawn(move || {
-                go.wait();
-                std::thread::sleep(delay);
-                let _ = send.send(
+) -> Deferred {
+    use layerfs_protocol::daemon::CommitControl;
+    use layerfs_store_service::telemetry::{mark_phases, Recording};
+    let round = 0;
+    let a = rig.mount_writeback(10);
+    prepare(rig::root(&a), round);
+    let name = format!("race/f{round:03}");
+    change(&rig::root(b).join(&name));
+    commit_ok(rig, b.token, "B publishes the change");
+    let target = rig::root(&a).join(&name);
+    let late_target = target.clone();
+    let service = rig.harness.service.clone();
+    let token = a.token;
+    let (opened, descriptor) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _recording = Recording::start();
+        let opened = std::cell::Cell::new(Some(opened));
+        mark_phases(Some(Box::new(move |phase, end| {
+            if phase != "install" || end {
+                return;
+            }
+            if let Some(opened) = opened.take() {
+                // A failed open is reported on the calling thread.
+                let _ = opened.send(
                     OpenOptions::new()
                         .read(true)
                         .append(true)
-                        .open(&target)
-                        .unwrap(),
+                        .open(&late_target),
                 );
-            })
-        };
-        go.wait();
-        let (first, took) = timed_commit(rig, a.token, "A");
-        if n == start {
-            span = took.max(Duration::from_millis(5));
-        }
-        opener.join().unwrap();
-        let fd = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-        match live_conflict(&first) {
-            Some(true) => {
-                println!(
-                    "WB4 defer: round {n} published, not installed (delay {delay:?}, span {span:?}) after {merged} merged, {refused} refused, {:?}",
-                    started.elapsed()
-                );
-                return Some(Deferred {
-                    a,
-                    fd,
-                    target,
-                    name,
-                    round: n,
-                });
             }
-            Some(false) => {
-                refused += 1;
-                early = early.max(delay);
-            }
-            None => {
-                assert!(first.is_ok(), "round {n}: {}", outcome(&first));
-                merged += 1;
-                late = Some(late.map_or(delay, |late| late.min(delay)));
-            }
-        }
-        if let Some(bound) = late {
-            if bound <= early + Duration::from_micros(100) {
-                let middle = (early + bound) / 2;
-                early = middle.saturating_sub(Duration::from_micros(600));
-                late = Some(middle + Duration::from_micros(600));
-            }
-        }
-        drop(fd);
-        let gone = rig.harness.try_unmount(a.token);
-        assert!(gone.is_ok(), "round {n} discard: {}", outcome(&gone));
-    }
-    println!(
-        "WB4 defer: NOT_REACHED in {:?}: merged {merged} refused {refused}",
-        started.elapsed()
+        })));
+        let done = service.execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }));
+        mark_phases(None);
+        let _ = finished.send(done);
+    });
+    let first = result
+        .recv_timeout(Duration::from_secs(30))
+        .expect("A's Commit did not return");
+    let fd = descriptor
+        .try_recv()
+        .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
+        .expect("open the merge-changed file before install");
+    assert_eq!(
+        live_conflict(&first),
+        Some(true),
+        "A must publish but defer installation: {}",
+        outcome(&first)
     );
-    None
+    println!("WB4 defer: round {round} published, not installed");
+    Deferred {
+        a,
+        fd,
+        target,
+        name,
+        round,
+    }
 }
 /// Commits up to `attempts` times until one answers other than
 /// `LiveConflict`; every answer is returned, the last one decides.
@@ -603,8 +568,6 @@ pub fn refusal_text(done: &Result<Success, Failure>) -> String {
 /// Race files of the base: more than [`RACE`] rounds of fresh Workspaces,
 /// for the single-Workspace race ([`defer_same`]).
 pub const RACE_FILES: usize = 1500;
-/// The merge-base attack's budget for the adaptive race.
-pub const BUDGET: Duration = Duration::from_secs(55);
 /// Line 1 of a race file as the other side changes it.
 pub const B_LINE1: &[u8] = b"L1-B\nl2\nl3\n";
 /// A race file after the other side's append.
@@ -643,8 +606,8 @@ pub fn append(path: &Path) {
     let mut f = OpenOptions::new().append(true).open(path).unwrap();
     f.write_all(b"B-append\n").unwrap();
 }
-/// A rig on [`base`], the default Workspace B (tag 2) and the first
-/// published-not-installed round; panics `NOT_REACHED` when none came.
+/// A rig on [`base`], the default Workspace B (tag 2) and the
+/// published-not-installed round of [`defer`].
 pub fn setup(
     label: &str,
     prepare: &dyn Fn(&Path, usize),
@@ -666,8 +629,7 @@ pub fn setup_profiled(
 ) -> (rig::Rig, layerfs_protocol::daemon::ReadyMount, Deferred) {
     let rig = rig::Rig::profiled(label, profile, base);
     let b = rig.mount(2);
-    let deferred = defer(&rig, &b, BUDGET, prepare, change)
-        .unwrap_or_else(|| panic!("NOT_REACHED: no published-not-installed round"));
+    let deferred = defer(&rig, &b, prepare, change);
     (rig, b, deferred)
 }
 /// The new file, deletion and rename made after a deferral, applied to the

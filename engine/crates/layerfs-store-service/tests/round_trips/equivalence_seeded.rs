@@ -1049,8 +1049,11 @@ fn writes(r: &mut Run) {
     r.on(OK, "file.write", "/tool/new.sh", mode);
     let deep = "/deep/a/b/c/d/e/f/g/h/new.txt";
     r.on(OK, "file.write", deep, content("deeper\n"));
+    // A write creates its missing parents within the Branch (#906), so the
+    // write two levels below `h` commits, and a read of the new file answers.
     let deeper = "/deep/a/b/c/d/e/f/g/h/i/j/new.txt";
-    r.on(no("NoSuchPath"), "file.write", deeper, content("x"));
+    r.on(OK, "file.write", deeper, content("x"));
+    r.on(OK, "file.read", deeper, vec![]);
     r.on(OK, "file.write", "/hard/h2", content("h2 written\n"));
     r.on(OK, "file.write", "/hide/gone.txt", content("back\n"));
     let main = vec![b("main"), p("bad"), int("content", 1)];
