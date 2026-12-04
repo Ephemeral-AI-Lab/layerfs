@@ -310,13 +310,14 @@ Place work awaiting a sprint decision in **Staging**. Apply `v2.0.0` to planned
 changes between these tracks, update its version label in the same triage
 step. Work without a release assignment can remain unversioned in Staging.
 
-Move a task to **Ready** after assigning one accountable owner, recording its
-outcome and giving it a checkable acceptance criterion. Start with one
-active implementation task per assignee. Use **In Progress**
-for work underway, **In Review** when the change or evidence is ready to review
-and **Blocked** with the dependency and who can clear it. The `workstream`
-label identifies parent issues that belong in planning views. Use sub-issues
-for independently owned tasks and checklists for smaller steps.
+Before starting a task, assign one accountable owner, record the outcome and
+give it a checkable acceptance criterion. Start with one active implementation
+task per assignee. Use **Todo** for queued work and tasks waiting on a
+dependency, **In Progress** for active work, and **Done** for completed work.
+Record dependencies and who can clear them on the issue. Record change review
+on the pull request under this policy. The `workstream` label identifies
+parent issues that belong in planning views. Use sub-issues for independently
+owned tasks and checklists for smaller steps.
 
 Close work as completed after recording the accepted result and its evidence.
 For a duplicate or superseded task, link the issue that carries the work.
