@@ -181,10 +181,14 @@ enum FrontEnd {
 }
 
 /// The CLI calls that may take the host worker route.
-const HOST_ROUTE: [&str; 10] = [
+const HOST_ROUTE: [&str; 26] = [
     "file.read",
     "file.stat",
     "file.list",
+    "file.glob",
+    "file.grep",
+    "file.history",
+    "file.blame",
     "file.write",
     "file.edit",
     "file.mkdir",
@@ -192,6 +196,18 @@ const HOST_ROUTE: [&str; 10] = [
     "file.cp",
     "file.mv",
     "file.apply",
+    "commit.get",
+    "commit.list",
+    "commit.diff",
+    "branch.get",
+    "branch.list",
+    "branch.fork",
+    "branch.remove",
+    "branch.merge",
+    "branch.publish",
+    "project.stats",
+    "project.hide_path",
+    "store.get",
 ];
 
 fn call_from(

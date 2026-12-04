@@ -116,6 +116,21 @@ const READS: &[Read] = &[
         pg_only: false,
     },
     Read {
+        called: "of_many",
+        keys: &["hint_blocks_of_groups"],
+        pg_only: false,
+    },
+    Read {
+        called: "commit_roots",
+        keys: &["commit_roots_by_ids"],
+        pg_only: false,
+    },
+    Read {
+        called: "layer_roots",
+        keys: &["layer_roots_by_ids"],
+        pg_only: false,
+    },
+    Read {
         called: "read_context",
         keys: &["read_context_named", "read_context_node"],
         pg_only: false,

@@ -444,17 +444,25 @@ impl BaseRead {
     /// other Store failure.
     pub fn emit(&self, sink: &mut dyn Write) -> ContentResult<()> {
         if self.start < self.end {
-            if let Ok(Some(state)) = self.file.file_state() {
-                if let Some(ahead) = self.client.read_through(
-                    self.file.root(),
-                    self.start,
-                    self.end,
-                    self.file.logical_len(),
-                ) {
-                    let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
-                    self.client
-                        .read_ahead_stopped(self.file.root(), planned, self.end, stop);
+            match self.file.file_state() {
+                Ok(Some(state)) => {
+                    if let Some(ahead) = self.client.read_through(
+                        self.file.root(),
+                        self.start,
+                        self.end,
+                        self.file.logical_len(),
+                    ) {
+                        let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
+                        self.client
+                            .read_ahead_stopped(self.file.root(), planned, self.end, stop);
+                    }
                 }
+                Ok(None) => {
+                    // best effort: a sibling that cannot be fetched now
+                    // fails only its own later read, never this file's
+                    let _ = self.client.prefetch_sibling_small_files(self.file.root());
+                }
+                Err(_) => {}
             }
         }
         Timing::disabled("base.read", |scope| {

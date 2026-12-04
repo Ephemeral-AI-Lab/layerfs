@@ -410,7 +410,7 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 Without `--replace-all` the old text must occur exactly once; with it, every
 occurrence is replaced. The long form says how many as `replaced` (1 for a
 plain edit); the short form shows it only when more than one. The file is
-scanned and its tail shifted in 32 KiB windows, so memory does not grow with
+scanned and its tail shifted in 128 KiB windows, so memory does not grow with
 the file ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
 
 | Refusal | When | Next |
@@ -551,7 +551,7 @@ Node    await layerfs.file.cp(project, branch, from, to, { expected, message })
 Copies a path, a folder with everything in it, with `mv`'s path rules. New
 entries get new inode serials; a file seen twice (a hard link) becomes a
 link to its first copy, tracked in the private overlay's indexed records,
-not in memory; bytes are copied in 32 KiB windows.
+not in memory; bytes are copied in 128 KiB windows.
 
 ```console
 $ layerfs file cp shop/api agent /docs/a.txt /src/lib/a.txt

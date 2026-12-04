@@ -28,8 +28,9 @@ impl Mutation<'_> {
             failure[i] = j;
         }
         let (mut offset, mut state, mut found, mut utf8) = (0u64, 0usize, Vec::new(), Vec::new());
+        const EDIT_WINDOW: u32 = layerfs_overlay::READ_WINDOW as u32;
         while offset < file.logical_len {
-            let bytes = self.read(file.serial, offset, 32768)?;
+            let bytes = self.read(file.serial, offset, EDIT_WINDOW)?;
             if bytes.is_empty() {
                 return Err(args::failed("edit shortened"));
             }
@@ -106,8 +107,9 @@ impl Mutation<'_> {
             std::cmp::Ordering::Less => {
                 for k in 0..=found.len() {
                     let (mut start, end) = segment(k);
+                    const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
                     while k > 0 && start < end {
-                        let count = 32768.min(end - start);
+                        let count = EDIT_WINDOW.min(end - start);
                         let bytes = self.read(serial, start, count as u32)?;
                         self.write_at(serial, moved(start, k), &bytes)?;
                         start += count;
@@ -123,8 +125,9 @@ impl Mutation<'_> {
                         self.write_at(serial, moved(found[k], k), new.as_bytes())?;
                     }
                     let (start, mut end) = segment(k);
+                    const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
                     while k > 0 && end > start {
-                        let from = start.max(end.saturating_sub(32768));
+                        let from = start.max(end.saturating_sub(EDIT_WINDOW));
                         let bytes = self.read(serial, from, (end - from) as u32)?;
                         self.write_at(serial, moved(from, k), &bytes)?;
                         end = from;

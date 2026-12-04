@@ -50,8 +50,9 @@ pub enum NamedBindFailure {
 /// Private Workspaces one open Store's calls may bind at once: the admission
 /// of the SDK binding, whose Node front end runs a thread per call.
 pub const CALLS: usize = 64;
-/// The Store's shared immutable-object cache, as a daemon's.
-const CACHE_BYTES: usize = 64 * 1024;
+/// The Store's shared immutable-object cache, sized to enable VFS sequential
+/// read-ahead (`READ_AHEAD_CACHE = 16 MiB`) while bounding pooled worker RSS.
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Each private overlay's page cache, as a daemon's: 4 MiB, four 4 KiB pages
 /// per byte of one write window's payload, so a window's transaction does not
 /// spill half way through it.
@@ -203,10 +204,10 @@ impl StoreService {
             ReservationBlocks::default(),
         )
         .map_err(open_refusal)?;
-        // #818 W4: one flight, so a first create prepares nothing. Only
-        // this writable open: SQLite's deferred writer and the read-only
-        // sessions have no writer statements to prepare.
-        opened.prepare_sdk_writes().map_err(open_refusal)?;
+        // #818 W4 / #274: defer `prepare_sdk_writes()` to `owner()` when the
+        // first file-changing call starts the private overlay owner, so
+        // metadata-only writes (`branch.*`, `project.hide_path`) and fallback
+        // reads pay zero unused statement prepares at open.
         Ok(Self::later(opened, template))
     }
 
@@ -239,6 +240,11 @@ impl StoreService {
             Overlay::Started { client, .. } => return Ok(client.clone()),
             Overlay::Later(template) => template,
         };
+        // Prepare PostgreSQL SDK write statements once, right before the first
+        // file-changing call binds a private Workspace (#818 W4 / #274).
+        self.opened
+            .prepare_sdk_writes()
+            .map_err(|error| format!("prepare sdk writes: {error}"))?;
         let profile = ProfileConfig {
             pager_kib: PAGER_KIB,
             max_pages: None,

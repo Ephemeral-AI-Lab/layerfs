@@ -181,6 +181,15 @@ pub(crate) fn arrays(key: &str) -> Option<&'static str> {
         "digest_roots" => Some(include_str!(
             "../../../../sql/postgresql/history/index/digest_roots.sql"
         )),
+        "commit_roots_by_ids" => Some(include_str!(
+            "../../../../sql/postgresql/history/node/commit_roots_by_ids.sql"
+        )),
+        "layer_roots_by_ids" => Some(include_str!(
+            "../../../../sql/postgresql/history/node/layer_roots_by_ids.sql"
+        )),
+        "hint_blocks_of_groups" => Some(include_str!(
+            "../../../../sql/postgresql/history/index/hint_blocks_of_groups.sql"
+        )),
         _ => None,
     }
 }

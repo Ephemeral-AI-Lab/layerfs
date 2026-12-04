@@ -353,7 +353,7 @@ impl Session {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = Connection::open_with_flags(path, flags).map_err(rows::error)?;
-        connection.set_prepared_statement_cache_capacity(64);
+        connection.set_prepared_statement_cache_capacity(256);
         connection
             .busy_timeout(std::time::Duration::ZERO)
             .map_err(rows::error)?;
@@ -413,10 +413,20 @@ impl Session {
             .first()
             .ok_or(BackendError::Integrity)?
             .get::<String>(0)?;
-        let compile_options = query::run(&connection, "PRAGMA compile_options", vec![], &work)?
-            .iter()
-            .map(|r| r.get::<String>(0))
-            .collect::<Result<Vec<_>, _>>()?;
+        static COMPILE_OPTIONS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let compile_options = match COMPILE_OPTIONS.get() {
+            Some(cached) => cached.clone(),
+            None => {
+                let mem = Connection::open_in_memory().map_err(rows::error)?;
+                let mut stmt = mem.prepare("PRAGMA compile_options").map_err(rows::error)?;
+                let options = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(rows::error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(rows::error)?;
+                COMPILE_OPTIONS.get_or_init(|| options).clone()
+            }
+        };
         let mut profile = ConnectionProfile {
             persistence: selected,
             pack_layout: layout,

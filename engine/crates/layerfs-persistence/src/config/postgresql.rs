@@ -69,6 +69,7 @@ impl PostgresHandles {
             Some(&history.binding_key),
             history.cursor_key,
             false,
+            false,
         )
         .map(|(_, handles)| handles)
     }
@@ -143,6 +144,7 @@ impl PostgresHandles {
                 Some(binding),
                 cursor_key,
                 false,
+                false,
             )
         })??;
         session
@@ -163,7 +165,7 @@ impl PostgresHandles {
         cursor_key: [u8; 32],
     ) -> Result<(Vec<u8>, Self), PersistenceError> {
         let session = Arc::new(Session::connect(selection, false)?);
-        Self::validated(session, selection.check, None, cursor_key, false)
+        Self::validated(session, selection.check, None, cursor_key, false, false)
     }
 
     /// The binding key recorded in the schema `selection.schema`, read in one
@@ -191,6 +193,7 @@ impl PostgresHandles {
             Some(binding),
             cursor_key,
             writable,
+            writable && selection.defer_pooler_probe,
         )
         .map(|(_, handles)| handles)
     }
@@ -204,6 +207,7 @@ impl PostgresHandles {
         binding: Option<&[u8]>,
         cursor_key: [u8; 32],
         probe_pooler: bool,
+        defer_pooler_probe: bool,
     ) -> Result<(Vec<u8>, Self), PersistenceError> {
         if cursor_key == [0; 32] {
             return Err(PersistenceError::Malformed);
@@ -226,7 +230,15 @@ impl PostgresHandles {
                 .store(checked.backend.0, std::sync::atomic::Ordering::SeqCst);
             if probe_pooler {
                 if let Some(nonce) = checked.probe.as_deref() {
-                    session.probe_transaction_pooler(checked.backend.0, nonce)?;
+                    if defer_pooler_probe {
+                        *session
+                            .pending_pooler_probe
+                            .lock()
+                            .map_err(|_| PersistenceError::Uncertain)? =
+                            Some((checked.backend.0, nonce.to_owned()));
+                    } else {
+                        session.probe_transaction_pooler(checked.backend.0, nonce)?;
+                    }
                 }
             }
         }

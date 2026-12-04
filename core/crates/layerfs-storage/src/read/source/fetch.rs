@@ -352,7 +352,7 @@ impl Fetch {
             || self.serve_published.get() && self.published.borrow().get(id).is_some()
     }
     pub(crate) fn locate(&self, ids: &[ObjectId]) -> StorageResult<()> {
-        self.locate_inner(ids, None)
+        self.locate_inner(ids, None, false)
     }
     pub(crate) fn locate_for_save(
         &self,
@@ -360,12 +360,21 @@ impl Fetch {
         packs: &mut crate::encoding::PackCache,
     ) -> StorageResult<()> {
         let packs = (ids.len() > 1 && self.metadata.batched_chain_reads()).then_some(packs);
-        self.locate_inner(ids, packs)
+        self.locate_inner(ids, packs, false)
+    }
+    pub(crate) fn locate_with_packs(
+        &self,
+        ids: &[ObjectId],
+        packs: &mut crate::encoding::PackCache,
+    ) -> StorageResult<()> {
+        let packs = self.metadata.batched_chain_reads().then_some(packs);
+        self.locate_inner(ids, packs, true)
     }
     fn locate_inner(
         &self,
         ids: &[ObjectId],
         mut packs: Option<&mut crate::encoding::PackCache>,
+        all_domains: bool,
     ) -> StorageResult<()> {
         let mut missing = BTreeSet::new();
         for id in ids {
@@ -413,7 +422,7 @@ impl Fetch {
             let mut bodies = Vec::new();
             if let Some((kept, closure)) = self.retained_locators(page) {
                 (rows, chains) = (kept, closure);
-            } else if let Some(packs) = packs.as_deref().filter(|_| page.len() > 1) {
+            } else if let Some(packs) = packs.as_deref().filter(|_| all_domains || page.len() > 1) {
                 self.note(|c| c.locate += 1);
                 let published = self.published.borrow();
                 let resident: Vec<_> = packs
@@ -422,13 +431,23 @@ impl Fetch {
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                self.metadata.locate_chains_with_packs(
-                    page,
-                    &resident,
-                    &mut rows,
-                    &mut chains,
-                    &mut bodies,
-                )?;
+                if all_domains {
+                    self.metadata.locate_chains_with_all_packs(
+                        page,
+                        &resident,
+                        &mut rows,
+                        &mut chains,
+                        &mut bodies,
+                    )?;
+                } else {
+                    self.metadata.locate_chains_with_packs(
+                        page,
+                        &resident,
+                        &mut rows,
+                        &mut chains,
+                        &mut bodies,
+                    )?;
+                }
                 if bodies
                     .iter()
                     .any(|body| resident.binary_search(&body.info().pack_id).is_ok())
@@ -479,7 +498,7 @@ impl Fetch {
                 let packs = packs
                     .as_deref_mut()
                     .ok_or(StorageError::Integrity("unsolicited packs"))?;
-                self.admit_joined_packs(packs, &rows, bodies)?;
+                self.admit_joined_packs(packs, &rows, bodies, all_domains)?;
             }
             self.install_chains(&seen, &rows, chains)?;
             for row in rows {

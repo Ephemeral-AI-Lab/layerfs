@@ -495,11 +495,14 @@ $ layerfs store doctor shop-pg
 {"ok":true}
 ```
 
-On macOS and Linux, the CLI sends `file read`, `file stat` and `file list`
-on a PostgreSQL Store to the host worker on this computer, which keeps
+On macOS and Linux, the CLI sends its reads (`file read`, `stat`, `list`,
+`glob`, `grep`, `history` and `blame`, `commit get`, `list` and `diff`,
+`branch get` and `list`, `project stats` and `store get --with stats`) on a
+PostgreSQL Store to the host worker on this computer, which keeps
 read-only PostgreSQL connections open between calls, so a later read logs
 in nothing. The CLI's file writes (`write`, `edit`, `mkdir`, `rm`, `cp`,
-`mv`, `apply`) go there too and run on writable sessions the worker keeps
+`mv`, `apply`) and `branch fork`, `remove`, `merge` and `publish` and
+`project hide-path` go there too and run on writable sessions the worker keeps
 open the same way; each holds a few connections (its writer, its
 publication lane, a control reader and the readers its writes open). The CLI sends the saved password in its request; the worker
 saves it nowhere, overwrites its own copies once a call no longer needs

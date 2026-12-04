@@ -13,9 +13,11 @@ const IDLE_SOCKETS: usize = 5;
 #[test]
 fn a_killed_cli_caller_does_not_strand_the_other_nine() {
     let home = proof::create();
-    let before = proof::commits(&home);
     let mut worker = home.start();
     home.ping();
+    // commit.list takes the host route: read it only once this worker is up,
+    // or the CLI would start a worker of its own.
+    let before = proof::commits(&home);
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     #[cfg(target_os = "linux")]
     proof::wait_for("the idle worker sockets", || {
@@ -47,9 +49,11 @@ fn a_killed_cli_caller_does_not_strand_the_other_nine() {
 #[test]
 fn worker_death_distinguishes_sent_work_from_the_unsent_queue() {
     let home = proof::create();
-    let before = proof::commits(&home);
     let mut worker = home.start();
     home.ping();
+    // commit.list takes the host route: read it only once this worker is up,
+    // or the CLI would start a worker of its own.
+    let before = proof::commits(&home);
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     let old_lease = proof::lease_file(&home, worker.pid());
     assert!(old_lease.is_file());

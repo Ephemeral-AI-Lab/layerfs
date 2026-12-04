@@ -85,6 +85,27 @@ const LINEAGE_BASE: &str = include_str!("../../../../sql/postgresql/fused/lineag
 const ADVANCE: &str = include_str!("../../../../sql/postgresql/fused/advance.sql");
 const EPOCH: &str = include_str!("../../../../sql/postgresql/fused/epoch.sql");
 
+/// All prepared statements executed by a fused Workspace Commit (#274 WS5A),
+/// so `Session::prepare_mount_writes` can pipeline them in its single startup
+/// prepare flight (zero extra round trips) and eliminate cold Parse RTs on the
+/// first and second Workspace Commits.
+pub(crate) fn texts(schema: &str) -> Vec<String> {
+    [
+        PACK,
+        ROWS,
+        HEAD,
+        HINTS,
+        COMMIT,
+        LINEAGE_PARENT,
+        LINEAGE_BASE,
+        ADVANCE,
+        EPOCH,
+    ]
+    .into_iter()
+    .map(|sql| sql.replace("{s}", schema))
+    .collect()
+}
+
 /// What a request's refusal means, by its place in the message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {

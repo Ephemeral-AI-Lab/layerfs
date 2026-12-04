@@ -92,7 +92,7 @@ fn facts(entry: Option<EntryFacts>) -> SdkValue {
 
 /// One listed change, or `None` for a directory whose children changed.
 pub(crate) fn change(
-    reader: &StorePorts,
+    reader: &dyn AuthenticatedObjects,
     change: &PathChange,
     budget: &mut usize,
     with_hunks: bool,
@@ -256,7 +256,7 @@ pub(crate) fn changes(
     // \`Added\`/\`Removed\` change, never a spurious \`Modified\`.
     let left_seen = Visibility::for_snap(store, left)?;
     let right_seen = Visibility::for_snap(store, right)?;
-    emit(reader, &mut walk, &request, &left_seen, &right_seen)
+    emit(&memo, &mut walk, &request, &left_seen, &right_seen)
 }
 
 /// The component of `cursor` right below directory `path`, when `cursor`
@@ -282,7 +282,7 @@ fn component(cursor: &str, path: &str) -> Result<Option<PathName>, SdkRefusal> {
 /// over and only the directories on its path are entered, so a later page
 /// does not walk what earlier pages listed.
 fn emit(
-    reader: &StorePorts,
+    reader: &dyn AuthenticatedObjects,
     walk: &mut ChangeWalk<'_>,
     request: &Request,
     left_seen: &Visibility,

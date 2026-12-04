@@ -17,17 +17,19 @@ impl Fetch {
         packs: &mut PackCache,
         rows: &[LocatedObject],
         bodies: Vec<PersistedPack>,
+        all_domains: bool,
     ) -> StorageResult<()> {
         let bad = || StorageError::Integrity("joined locator pack reply");
         let mut demand: BTreeMap<i64, (Option<PackInfo>, BTreeSet<usize>)> = BTreeMap::new();
         for row in rows.iter().filter(|row| {
-            matches!(
-                row.location.role,
-                ObjectRole::InodeLeaf
-                    | ObjectRole::InodeBranch
-                    | ObjectRole::DirectoryLeaf
-                    | ObjectRole::DirectoryBranch
-            )
+            all_domains
+                || matches!(
+                    row.location.role,
+                    ObjectRole::InodeLeaf
+                        | ObjectRole::InodeBranch
+                        | ObjectRole::DirectoryLeaf
+                        | ObjectRole::DirectoryBranch
+                )
         }) {
             let (info, groups) = demand.entry(row.pack.pack_id).or_default();
             if info.replace(row.pack).is_some_and(|old| old != row.pack) {
@@ -46,8 +48,12 @@ impl Fetch {
                 .get(8..12)
                 .and_then(|bytes| bytes.try_into().ok())
                 .map(u32::from_le_bytes);
+            let domain_ok = match all_domains {
+                false => info.domain == PackDomain::Metadata,
+                true => matches!(info.domain, PackDomain::Metadata | PackDomain::Payload),
+            };
             if *expected != Some(info)
-                || info.domain != PackDomain::Metadata
+                || !domain_ok
                 || !matches!(
                     version,
                     Some(VERSION_ORDINARY_SIZED | VERSION_ORDINARY_PAGES)

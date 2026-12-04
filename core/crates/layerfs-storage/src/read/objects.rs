@@ -103,7 +103,7 @@ impl ReadState {
         }
         source.begin_demand(true);
         self.pool.forget_prepared();
-        source.locate(ids)?;
+        source.locate_with_packs(ids, &mut self.packs)?;
         let roots = ids
             .iter()
             .map(|id| {

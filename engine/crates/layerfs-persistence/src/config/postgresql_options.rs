@@ -70,6 +70,10 @@ pub struct PostgresSelection {
     /// round trip, in milliseconds ([`READER_IDLE_CHECK_MS`] by default; see
     /// `PostgresStorage::usable`).
     pub reader_idle_check_ms: u32,
+    /// When true, a writable open defers the #813 transaction-pooler second-connection
+    /// check to the dedicated mount admission peer (`open_mount_peer`), avoiding a
+    /// throwaway TCP connection when `prepare_mounts()` runs immediately (#274 WS5C).
+    pub defer_pooler_probe: bool,
 }
 /// The default silence after which a pooled Workspace reader is checked
 /// with an empty query (answer within [`READER_CHECK_TIMEOUT`]) before a
@@ -95,7 +99,13 @@ impl PostgresSelection {
             lock_timeout_ms: 30_000,
             check: PostgresCheck::Full,
             reader_idle_check_ms: READER_IDLE_CHECK_MS,
+            defer_pooler_probe: false,
         }
+    }
+    /// Defers the #813 transaction-pooler probe onto the mount admission peer.
+    pub fn with_deferred_pooler_probe(mut self) -> Self {
+        self.defer_pooler_probe = true;
+        self
     }
     /// Selects what an open checks.
     pub fn with_check(mut self, check: PostgresCheck) -> Self {

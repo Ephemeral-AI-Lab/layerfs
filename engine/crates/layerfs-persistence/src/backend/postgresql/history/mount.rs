@@ -144,15 +144,31 @@ pub(crate) fn writer_texts(schema: &str) -> Result<Vec<String>, BackendError> {
 /// admission peer (#862), so it never queues behind a mount, and a
 /// quarantined writer reopens (ending its lost backends) before it reads.
 pub(crate) fn commit_texts(schema: &str) -> Result<Vec<String>, BackendError> {
-    Ok(vec![qualified("branch_snapshot", schema)?])
+    let mut texts = vec![
+        qualified("branch_snapshot", schema)?,
+        super::reserve::text(schema),
+        crate::backend::postgresql::metadata::allocation::ALLOCATE.to_owned(),
+    ];
+    texts.extend(super::fused::texts(schema));
+    texts.extend(reader_texts(schema));
+    let joined_meta = format!("{}\n{}", chains::ROOTS, chains::WHOLE_PACKS);
+    texts.push(fenced(&joined_meta.replace("{schema}", schema), schema));
+    for key in ["digest_insert_rows", "digest_roots"] {
+        if let Some(sql) = statements::arrays(key) {
+            texts.push(sql.replace("{s}", schema));
+        }
+    }
+    Ok(texts)
 }
 
 /// A Workspace reader's statements at mount, each a fenced autocommit read:
 /// the first demand of the root (the chain locate, the pack ranges and the
 /// inode value blocks). The snapshot and the markers are the writer's.
 fn reader_texts(schema: &str) -> Vec<String> {
+    let joined_all = format!("{}\n{}", chains::ROOTS, chains::WHOLE_PACKS_ALL);
     vec![
         fenced(&chains::ROOTS.replace("{schema}", schema), schema),
+        fenced(&joined_all.replace("{schema}", schema), schema),
         fenced(&read::ranges_sql(schema), schema),
         fenced(&values::values_sql(schema), schema),
     ]
@@ -209,10 +225,24 @@ impl Session {
     /// here so mounts pay zero connects and zero prepares. The writer keeps
     /// the Commit's head read ([`commit_texts`]), prepared on it first.
     pub(crate) fn prepare_mount_writes(&self) -> Result<(), BackendError> {
+        // #274 WS5A: pipeline Commit head read + fused Commit write + Save read
+        // statements in the writer's single startup prepare flight (1 RTT),
+        // eliminating cold Parse round trips on the first and second Commits.
         self.prepare(&commit_texts(&self.settings.schema)?)?;
-        // A reopened writer prepares it again (`Session::reopen`).
+        // A reopened writer prepares them again (`Session::reopen`).
         self.commit_reads.store(true, Ordering::SeqCst);
         let peer = self.mount_session()?;
+        // A pooler probe deferred to the peer's first query
+        // (`with_deferred_pooler_probe`) that an earlier peer never ran runs
+        // now, on its own connection, before any mount.
+        let pending = self
+            .pending_pooler_probe
+            .lock()
+            .map_err(|_| BackendError::Unknown)?
+            .take();
+        if let Some((opened_pid, nonce)) = pending {
+            self.probe_transaction_pooler(opened_pid, &nonce)?;
+        }
         peer.prepare(&writer_texts(&peer.settings.schema)?)?;
         // A reopened admission session prepares them again (`Session::reopen`).
         peer.mount_writes.store(true, Ordering::SeqCst);

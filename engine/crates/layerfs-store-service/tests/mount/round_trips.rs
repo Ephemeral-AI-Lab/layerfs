@@ -74,19 +74,19 @@ const SQLITE: &[Pin] = &[
         scenario: "mount.by_id.first",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 47, 4],
+        workspace: [0, 0, 46, 4],
     },
     Pin {
         scenario: "mount.by_id.again",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 42, 4],
+        workspace: [0, 0, 41, 4],
     },
     Pin {
         scenario: "mount.by_name.first",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 47, 4],
+        workspace: [0, 0, 46, 4],
     },
 ];
 
@@ -118,12 +118,15 @@ const SQLITE: &[Pin] = &[
 // is 9 round trips -> 2. A first mount's reader still opens (connect, light
 // check, prepare flight) and reads the root's five dependent objects: 15 ->
 // 9 (writer 6 -> 2, reader [1, 9, 8, 1] -> [1, 7, 6, 1]).
+// #274 WS4B: cold root read fetches locator + bounded whole pack inline
+// (`whole_packs_all`), cutting first mount workspace reads from [1, 7, 6, 1]
+// to [1, 6, 5, 1] (-1 round trip, -1 statement).
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "mount.by_id.first",
         writer: [0, 2, 6, 1],
         control: [0, 0, 0, 0],
-        workspace: [1, 7, 6, 1],
+        workspace: [1, 6, 5, 1],
     },
     Pin {
         scenario: "mount.by_id.again",
@@ -135,7 +138,7 @@ const POSTGRESQL: &[Pin] = &[
         scenario: "mount.by_name.first",
         writer: [0, 2, 6, 1],
         control: [0, 0, 0, 0],
-        workspace: [1, 7, 6, 1],
+        workspace: [1, 6, 5, 1],
     },
 ];
 
@@ -290,16 +293,20 @@ const SQLITE_COMMIT: &[Pin] = &[
 // the Commits were fused, so its statements are first prepared here. Measured alternative, not taken: a
 // handle that keeps no ordinal sends nothing at close, but its second Commit
 // reserves again: [0, 6, 13, 2] instead of [0, 3, 12, 1].
+// #274 WS5A: `prepare_mount_writes` pipelines the fused Commit + Save read
+// statements in its existing single startup flight (zero extra RTs on
+// `store.prepare`), cutting `commit.first` from 23 -> 18 RTs (-5 RTs) and
+// `commit.second` from 3 -> 2 RTs (0 cold prepares).
 const POSTGRESQL_COMMIT: &[Pin] = &[
     Pin {
         scenario: "commit.first",
-        writer: [0, 23, 21, 3],
+        writer: [0, 18, 21, 3],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
     Pin {
         scenario: "commit.second",
-        writer: [0, 3, 12, 1],
+        writer: [0, 2, 12, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -339,8 +346,8 @@ const POSTGRESQL_COMMIT: &[Pin] = &[
 const SQLITE_CYCLE: &[Pin] = &[
     Pin {
         scenario: "store.open",
-        writer: [0, 0, 42, 4],
-        control: [0, 0, 36, 2],
+        writer: [0, 0, 41, 4],
+        control: [0, 0, 35, 2],
         workspace: [0, 0, 0, 0],
     },
     Pin {
@@ -359,7 +366,7 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.prefilled",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 47, 4],
+        workspace: [0, 0, 46, 4],
     },
     Pin {
         scenario: "cycle.commit",
@@ -377,7 +384,7 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.after_commit",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 42, 4],
+        workspace: [0, 0, 41, 4],
     },
 ];
 
@@ -446,15 +453,16 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
         control: [0, 0, 0, 0],
         workspace: [1, 2, 1, 1],
     },
+    // #274 WS4B (-1 RT, -1 stmt) and WS5A (-5 RTs on first Commit).
     Pin {
         scenario: "mount.prefilled",
         writer: [0, 2, 6, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 5, 5, 0],
+        workspace: [0, 4, 4, 0],
     },
     Pin {
         scenario: "cycle.commit",
-        writer: [0, 23, 21, 3],
+        writer: [0, 18, 21, 3],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },

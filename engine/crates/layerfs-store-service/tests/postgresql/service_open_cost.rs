@@ -135,3 +135,42 @@ fn postgresql_open_alone() {
     );
     service.stop();
 }
+
+/// #274 remote-latency arm: compares open + `branch.list` across 0 ms, +2 ms
+/// and +10 ms simulated RTT through [`FaultProxy::set_rtt`], asserting that
+/// round-trip counts stay invariant across RTT arms while wall latency grows
+/// with wire turns.
+#[test]
+fn postgresql_remote_rtt_scaling() {
+    let Some(store) = TestStore::postgres("t274-rtt", &[("/seed", b"seed\n")]) else {
+        return;
+    };
+    let (url, _) = store.postgres.clone().unwrap();
+    let (proxy, proxied) = FaultProxy::start(&url);
+    let mut ready_counts = Vec::new();
+    for rtt_ms in [0_u64, 2, 10] {
+        proxy.set_rtt(std::time::Duration::from_millis(rtt_ms));
+        let selection = store.selection_via(&proxied);
+        let service = Service::open(&store, selection);
+        proxy.arm(None);
+        let started = Instant::now();
+        let listed = service.call("branch.list", vec![]);
+        let call_ms = started.elapsed().as_secs_f64() * 1e3;
+        let call_wire = proxy.disarm();
+        assert!(
+            listed.is_ok(),
+            "branch.list at +{rtt_ms}ms failed: {listed:?}"
+        );
+        let ready = call_wire.log.iter().filter(|(_, k)| *k == 'Z').count();
+        ready_counts.push(ready);
+        println!(
+            "T274_RTT {{\"rtt_ms\":{rtt_ms},\"call_ms\":{call_ms:.1},\"ready\":{ready},\"wire\":\"{}\"}}",
+            wire(&call_wire)
+        );
+        service.stop();
+    }
+    assert!(
+        ready_counts.iter().all(|&r| r == ready_counts[0]),
+        "RT count invariant across RTT: {ready_counts:?}"
+    );
+}

@@ -76,7 +76,7 @@ machine's worker, or in a Sandbox's daemon.
 
 | Call | Caller's process | Machine's worker (when the Store's or Sandbox's machine is not local) | Sandbox daemon | Source |
 | --- | --- | --- | --- | --- |
-| `branch.*`, `commit.*`, `file.*` on a PostgreSQL Store | all of it: URL from the record, password resolved now, under the Store's lease; except the CLI's `file.read`, `file.stat` and `file.list` on a Store whose record holds a `login_revision`, which go to the host worker's held sessions (#819 P-B) | — | — | [`call.rs`](../../../control/crates/layerfs-store/src/admin/route/call.rs), [`postgresql.rs`](../../../control/crates/layerfs-store/src/admin/host_worker/postgresql.rs) |
+| `branch.*`, `commit.*`, `file.*` on a PostgreSQL Store | all of it: URL from the record, password resolved now, under the Store's lease; except the CLI's bounded reads, file writes and metadata writes on a Store whose record holds a `login_revision`, which go to the host worker's held sessions (#819 P-B, layerfs-project#274; the lists are in [Host worker bootstrap](#host-worker-bootstrap)) | — | — | [`call.rs`](../../../control/crates/layerfs-store/src/admin/route/call.rs), [`postgresql.rs`](../../../control/crates/layerfs-store/src/admin/host_worker/postgresql.rs) |
 | the same on a sqlite Store, machine local | all of it, on `store/<s>/store.sqlite` | — | — | [`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
 | the same on a sqlite Store, other machine | holds the lease, sends the record | `store.call`: opens `<root>/store/<s>/store.sqlite`, holds the lease there | — | `place.rs`, [`serve.rs`](../../../api/crates/layerfs-api/src/worker/serve.rs) |
 | `project.init` | checks; walks and copies the folder | `project.stage` (parts), then `project.init` | — | [`init/run.rs`](../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`init/send.rs`](../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
@@ -147,7 +147,7 @@ kind or kernel route is an engine change.
 
 | Rule | Enforced by |
 | --- | --- |
-| sqlite Store calls run in a process on the Store's kernel (the caller on the local host machine, else that machine's worker); PostgreSQL Store calls and bucket I/O run in the caller's process (the CLI's PostgreSQL file reads in the host worker on this computer); a sqlite Store is on exactly one machine; a PostgreSQL Store is on no machine: its Sandboxes run on every machine whose platform runs them | [`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`support.rs`](../../../control/crates/layerfs-machine/src/table/support.rs) |
+| sqlite Store calls run in a process on the Store's kernel (the caller on the local host machine, else that machine's worker); PostgreSQL Store calls and bucket I/O run in the caller's process (the CLI's PostgreSQL reads and writes in the host worker on this computer); a sqlite Store is on exactly one machine; a PostgreSQL Store is on no machine: its Sandboxes run on every machine whose platform runs them | [`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`support.rs`](../../../control/crates/layerfs-machine/src/table/support.rs) |
 | Workers listen on loopback behind a secret; one attempt per call, no retry, no replay; an uncertain outcome is reported, never resent | [`guest/client.rs`](../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 | A PostgreSQL password is resolved only in the caller, travels only in one worker request and the Sandbox's private daemon setup file, and is never written to a record, log, trace or `Debug` output; the host worker holds one only while a call or a session of that Store needs it, never on disk, with core dumps off (and, on Linux, not dumpable) | [`keys.rs`](../../../control/crates/layerfs-home/src/secret/keys.rs), [SQLite and PostgreSQL](stores-and-projects/sqlite-and-postgresql.md#credentials) |
 | Drivers know nothing of the home and write no records | [`src/platform/mod.rs`](../../../control/crates/layerfs-machine/src/platform/mod.rs) |
@@ -177,8 +177,15 @@ The idle drain starts after 60 seconds without an admitted call, checked every
 five seconds. Connections that never submit an authenticated operation leave
 the idle deadline unchanged.
 
-The CLI can route bounded local SQLite `file.read`, `file.stat`, and
-`file.list` calls to the host worker after argument and scope checks.
+The CLI can route bounded local SQLite reads to the host worker after
+argument and scope checks: `file.read`, `file.stat`, `file.list`,
+`file.glob`, `file.grep`, `file.history`, `file.blame`, `commit.get`,
+`commit.list`, `commit.diff`, `branch.list` (which also answers
+`branch.get`), `project.stats` and the Store-wide `store.stats`
+(`ReadMethod`: one list, with its argument and answer checks, for both
+Store kinds; layerfs-project#274). Each answers within the engine's own
+reply budget (48 KiB, 64 KiB for commit and branch list pages), far below
+the worker's 1 MiB reply frame.
 The envelope contains the Store and project names and the allowlisted
 read arguments. The worker resolves the binding and checks the current
 Store record under its admission lock. An endpoint path or request that
@@ -188,7 +195,7 @@ bytes may have been sent and no valid reply arrives, the caller reports
 `Unknown` with a request ID, including when a success payload fails the
 requested method’s schema. The caller owns the single public audit line.
 A stdout failure after a complete result reports the known call outcome.
-The CLI's `file.read`, `file.stat` and `file.list` on a PostgreSQL Store
+The same reads on a PostgreSQL Store
 whose record holds a `login_revision` go to the same worker
 (`store.postgresql_read`, #819 P-B) with the saved password and that
 revision in the authenticated request. The worker re-reads the record under
@@ -213,4 +220,11 @@ answer is `Unknown` with the request ID. An engine-uncertain outcome and
 an answer the worker could not deliver are kept under
 `machine/<host>/retained/` and reported by `machine.worker.retained`.
 SDK calls, PostgreSQL writes and guest Stores use their existing routes.
+The non-streaming metadata writes `branch.fork`, `branch.remove`,
+`branch.merge`, `branch.publish` and `project.hide_path` go to the worker
+the same way on both Store kinds, as one `store.write` request with no body
+(`METADATA_METHODS`); `branch.remove` and `project.hide_path` run under the
+home's place view there, as they do directly. Each answer is checked
+against its method's success shape; one that fails it is `Unknown` with
+the request ID, never run again.
 See the [host exchange](machines/workers-and-reach.md#host-worker-exchange-20-implementation-plan).

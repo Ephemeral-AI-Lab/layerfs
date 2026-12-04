@@ -144,11 +144,9 @@ impl Application {
                 synchronous_commit,
                 authority,
             } => Some((
-                layerfs_persistence::StoreSelection::Postgres(postgres(
-                    url,
-                    schema,
-                    synchronous_commit,
-                )),
+                layerfs_persistence::StoreSelection::Postgres(
+                    postgres(url, schema, synchronous_commit).with_deferred_pooler_probe(),
+                ),
                 authority.binding.as_slice(),
                 authority.cursor_key,
             )),

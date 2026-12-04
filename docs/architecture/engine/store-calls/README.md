@@ -93,7 +93,7 @@ PostgreSQL writer's Store plans them (`Store::batched_reads`, #818 R/H).
 StoreService::open_direct(store, binding, cursor_key, template)
   1 kernel_guard::check(store)              -> Unsupported (nothing opened)
   2 store.is_file()                         -> Missing
-  3 open_sqlite_for_calls(Normal, CALLS=64, cache 64 KiB)
+  3 open_sqlite_for_calls(Normal, CALLS=64, cache 16 MiB)
        validated read-only control reader
        writer opens on the first mutation or explicit writer maintenance
        overlay owner starts at the first file-changing call
@@ -130,7 +130,7 @@ See [SQLite open](../store/sqlite.md) and
 | Field or constant | Meaning | Source |
 | --- | --- | --- |
 | `CALLS` = 64 | Private Workspaces one open Store binds at once (per `StoreService`, not per process): the admission of the SDK binding's concurrent Workspace binds (the Node front end runs a thread per call); `bind` refuses `Failed` with `Capacity: …` at the limit. | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
-| `CACHE_BYTES` = 64 KiB | The Store's shared immutable-object cache. | same |
+| `CACHE_BYTES` = 16 MiB | The Store's shared immutable-object cache, as large as the VFS needs for sequential read-ahead (`READ_AHEAD_CACHE`); it fills only as calls read. | same |
 | `PAGER_KIB` = 4096 | Each private overlay's page cache, so one write window's transaction does not spill. | same |
 | `retained` | Private Workspaces whose Commit outcome is uncertain, kept with their failure until `close`. | same |
 | `opened` | The Store plus writer and reader SQL observations (`SqlSessions::totals`, `diagnostics`). | [`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
@@ -198,7 +198,7 @@ files::commit(service, project, branch, changes, message)
 | --- | --- | --- | --- |
 | `write` | `path`, `content` or `bytes`, `mode?` | Replace bytes; a new file is 0o644, an existing one keeps its mode. Applied in pieces of `MAX_PLAINTEXT_BYTES` (65,519); an equal piece is not rewritten. | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 | `write`, streamed | `path`, `streamed: true`, `mode?` | The same, its bytes from the source (`Mutation::write_stream`). Its length is known only at the end: a piece within the old length is compared while every byte before it was equal; after the first difference the rest is written; the file is truncated to the streamed length when anything differed. | same |
-| `edit` | `path`, `oldText`, `newText` | Replace the one occurrence; scans and shifts in 32 KiB windows. `NoMatch`, `AmbiguousMatch`, `Binary`, `NotFile`. | [`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs) |
+| `edit` | `path`, `oldText`, `newText` | Replace the one occurrence; scans and shifts in 128 KiB windows (`READ_WINDOW`). `NoMatch`, `AmbiguousMatch`, `Binary`, `NotFile`. | [`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs) |
 | `mkdir` | `path`, `mode?` | Create with missing parents; `mode` default 0o755, parents 0o755. | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 | `chmod` | `path`, `mode` | Set permission bits. | same |
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |

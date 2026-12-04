@@ -240,8 +240,9 @@ is refused `InvalidInput` with `layerfs store connect <store> <url>
 
 A Store record written by `store connect` (new or updated) carries
 `login_revision`: 16 random bytes in hex, not a secret, new on every such
-write and never reused. The CLI's `file.read`, `file.stat` and `file.list`
-send the saved password with that revision to the host worker
+write and never reused. The CLI's bounded reads (the host worker's read
+list, [Host worker bootstrap](../README.md#host-worker-bootstrap)) send the
+saved password with that revision to the host worker
 (`store.postgresql_read`). Under the Store's lock the worker re-reads the
 record and refuses `Conflict` unless the revision matches, the record is
 unblocked and the host is admitted. It then takes a held read-only session
@@ -271,7 +272,8 @@ session, or for its probe, holds no lease, so `store disconnect` and
 #### Held write sessions (#819 P-B writes)
 
 The CLI's file writes (`write`, `edit`, `mkdir`, `rm`, `cp`, `mv`, `apply`)
-on a PostgreSQL Store whose record holds a login revision go to the host
+and metadata writes (`branch fork`, `remove`, `merge`, `publish`, `project
+hide-path`) on a PostgreSQL Store whose record holds a login revision go to the host
 worker as `store.write`, the request the SQLite host route sends, with the
 record's `login_revision` and the saved password added
 ([`write.rs`](../../../../control/crates/layerfs-store/src/admin/host_worker/write.rs)).
@@ -296,8 +298,9 @@ session is in hand) and runs it once on a held write session
 | Password copies | the CLI's request value and trial frame as for a read; the encoded request frame once sent on the write socket; the worker's decoded request and each held write's arguments once answered or dropped. A write session's reader factory keeps one copy of the dialled address for the readers it opens, while the session lives |
 | Connections | one write session holds its writer and, while used, its lane connection and control reader, plus the readers its calls open and keep idle; up to 4 write sessions per process (8 with idle ones) on top of the read sessions. All of them count against the server's `max_connections` |
 
-Memory: a write session keeps its Store service's caches (64 KiB of
-immutable objects) and, while a call runs, that call's private overlay
+Memory: a held session keeps its Store service's caches (up to 16 MiB of
+immutable objects, filled only as its calls read: at most 128 MiB for a
+worker's 8 sessions) and, while a call runs, that call's private overlay
 (4 MiB page cache); a write's streamed input is read in bounded frames as
 on the SQLite route. No buffer grows with the file, the list of changes or
 the number of writes.

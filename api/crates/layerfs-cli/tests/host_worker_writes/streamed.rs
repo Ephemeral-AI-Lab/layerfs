@@ -368,7 +368,8 @@ fn ten_concurrent_writes_each_commit_once() {
     for index in 0..10 {
         assert_eq!(commits(path, &format!("s{index}/p"), "work"), fresh + 1);
     }
-    assert_eq!(routed(path), 20);
+    // 10 initial file writes + 10 branch forks + 10 concurrent file writes.
+    assert_eq!(routed(path), 30);
     drain(&home);
 }
 

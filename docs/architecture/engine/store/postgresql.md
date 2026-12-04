@@ -66,14 +66,14 @@ There is no `postgresql` cargo feature: every build serves both Store kinds.
 | Call | What it answers | Source |
 | --- | --- | --- |
 | `create` | A new empty Store with Init's acquisition tables; projects reach it only by Init, nothing converts a SQLite Store | [`config/postgresql.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql.rs) |
-| `Full` check (default) | Init, Store connect, the host's Store service and the CLI's one-shot file reads; the only check that finds a column changed by hand | [`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
+| `Full` check (default) | Init, Store connect, the host's Store service and the CLI's one-shot Store reads; the only check that finds a column changed by hand | [`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
 | `Light` check | A Sandbox daemon's writer, Workspace and control readers, and `attach_read_only`; a hand-changed column fails the statement that uses it instead | [`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs), [`lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | `binding(selection)` | The binding key a schema records, read in one read-only session, so a home that did not create it can open it | [`config/postgresql.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql.rs) |
 | `attach_read_only(selection)` | One read-only session under the recorded binding, returned for the caller to compare with its own | same |
 | `postgresql_access(url, schema)` | Server version, one round trip's latency, `current_user`, whether the schema exists, and each privilege a Sandbox's reads and writes need that the role lacks: the schema's `USAGE` and `CREATE`, the database's `TEMP` (merges stage in temporary tables), each table's `SELECT`/`INSERT`/`UPDATE`/`DELETE` and each sequence's `USAGE`. What only a compaction needs (the database's `CREATE`, `pg_read_all_stats`) is not asked: `compaction_missing` checks it when a compaction starts | [`access.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/server/access.rs) |
 | `postgresql_status(url, schemas)` | Server version, one round trip's latency and each named schema's size | [`status.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/server/status.rs) |
 
-Each direct CLI `file read`, `file stat` and `file list` holds the Store's lease
+Each direct CLI one-shot read (`is_one_shot_read`, the host worker's read list) holds the Store's lease
 while one read-only PostgreSQL session checks the live schema and binding and
 serves the entire query. Each invocation performs the Full check with the
 configured TLS mode. It closes the session before releasing the lease.
@@ -303,7 +303,12 @@ dial, login and statement all within the connect limit, so a paused or
 full pooler is `Closed` rather than a wait); if the probe sees the same
 `pg_backend_pid()` or the probe token, the call is refused as
 `Unsupported("transaction-pooled PostgreSQL connection")` before writing
-anything. The probe is best effort: a pooler that hands it another idle
+anything. A Sandbox daemon's writable open (`with_deferred_pooler_probe`,
+layerfs-project#274) opens no probe connection of its own: the probe's read
+rides on the first query of its mount admission peer, the second connection
+it opens at once (`prepare_mount_writes`), and a probe that peer did not
+run (one opened earlier) runs on its own connection there, before any
+mount. The probe is best effort: a pooler that hands it another idle
 backend passes. The guards are what hold: every session lock and unlock
 statement (`mount/lock.sql`, `gc/lock_session.sql`, `mount/unlock.sql`,
 `gc/unlock_session.sql`) guards on the session's expected backend pid so a

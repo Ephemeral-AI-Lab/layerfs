@@ -1,10 +1,10 @@
-//! The CLI's PostgreSQL file reads, and the worker's side of its
-//! PostgreSQL file writes ([`serve_write`]), through the host worker
-//! (#819 P-B).
+//! The CLI's PostgreSQL Store reads, and the worker's side of its
+//! PostgreSQL file and metadata writes ([`serve_write`]), through the host
+//! worker (#819 P-B, layerfs-project#274).
 //!
 //! The CLI chooses this route after its argument and scope checks, before
-//! taking a lease, for `file.read`, `file.stat` and `file.list` on a
-//! PostgreSQL Store whose record holds a login revision, while the host
+//! taking a lease, for the bounded read-only methods of [`ReadMethod`] (the
+//! same list the SQLite host route serves) on a PostgreSQL Store whose record holds a login revision, while the host
 //! machine is not stopped and the request fits the host envelope; any
 //! other call stays on the direct route (P-A), chosen before dialing. The
 //! CLI resolves the Store's saved password and sends it, with the record's
@@ -20,14 +20,14 @@
 //! route does, and holds it for the call alone: no lease is held between
 //! calls, so `store disconnect`, compaction and upgrade see a warm worker
 //! as idle. The call then runs once on a held session
-//! ([`crate::backend::postgresql::pool`]). Only [`READS`] are served by [`serve`],
-//! never a method the SQLite host route may add.
+//! ([`crate::backend::postgresql::pool`]). Only [`ReadMethod`]s are served by [`serve`],
+//! never a write.
 //!
 //! A write (`store.write` with the same `login_revision` and `password`,
 //! routed by [`crate::host_write`]) is admitted the same way and runs once
 //! on a held write session: a writable Store service, never a read
 //! session.
-use crate::admin::host_worker::read::Method;
+use crate::admin::host_worker::read::ReadMethod;
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease;
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
@@ -43,35 +43,35 @@ pub const OP: &str = "store.postgresql_read";
 /// of a Store's held PostgreSQL sessions.
 pub const RETIRE: &str = "store.postgresql_retire";
 
-/// The methods this route serves: its own list, so that a method the
-/// SQLite host route adds (a write) never reaches a PostgreSQL read-only
-/// session.
-const READS: [&str; 3] = ["file.read", "file.stat", "file.list"];
-
 /// Whether read request `args` passes [`serve`]'s checks of the request
 /// alone: six fields, a method this route serves, its accepted `fields`
-/// and non-empty Store, project, login revision and password texts. The
-/// host worker checks it before it hands a read to its PostgreSQL lane,
-/// so a held read is small: every field text but `fields`, whose at most
-/// eight fields are scalar. [`serve`] refuses whatever fails it, before
+/// and non-empty Store, login revision and password texts (and non-empty
+/// project text except for Store-wide `store.stats`, whose project is `""`).
+/// The host worker checks it before it hands a read to its PostgreSQL lane,
+/// so a held read is small. [`serve`] refuses whatever fails it, before
 /// any session is taken.
 pub fn checks(args: &SdkValue) -> bool {
     let text = |name| args.get_text(name).is_some_and(|text| !text.is_empty());
+    let Some(method) = args.get_text("method").and_then(read_method) else {
+        return false;
+    };
+    let project_ok = match method.store_wide() {
+        true => args.get_text("project") == Some(""),
+        false => text("project"),
+    };
     matches!(args, SdkValue::Map(envelope) if envelope.len() == 6)
-        && (args.get_text("method").and_then(read_method))
-            .zip(args.get("fields"))
-            .is_some_and(|(method, fields)| method.accepts(fields))
-        && ["store", "project", "login_revision", "password"]
+        && args
+            .get("fields")
+            .is_some_and(|fields| method.accepts(fields))
+        && project_ok
+        && ["store", "login_revision", "password"]
             .into_iter()
             .all(text)
 }
 
 /// `method`'s argument and answer checks when this route serves it.
-fn read_method(method: &str) -> Option<Method> {
-    READS
-        .contains(&method)
-        .then(|| Method::of(method))
-        .flatten()
+fn read_method(method: &str) -> Option<ReadMethod> {
+    ReadMethod::of(method)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -166,7 +166,8 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
             "invalid or unbounded PostgreSQL read arguments",
         ));
     };
-    let (store, revision, mut open, fields) = prepared(home, request, fields, &invalid)?;
+    let (store, revision, mut open, fields) =
+        prepared(home, request, fields, &invalid, allowed.store_wide())?;
     let outcome = crate::backend::postgresql::pool::run(home, &store, revision, &open, |service| {
         // the lease only once a session is in hand, the record checked again
         let lease = admit(home, &store, revision)?;
@@ -178,11 +179,13 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
     outcome
 }
 
-/// Runs one authenticated PostgreSQL write request (#819 P-B writes) on
+/// Runs one authenticated PostgreSQL write request (#819 P-B writes / #274 WS1) on
 /// the host worker, its header already checked
 /// ([`crate::admin::host_worker::write::header`]): `method` with `fields`, its content or
 /// changes read from `source` when the request streams them. It is
-/// admitted as a read is, on a held write session, and runs once.
+/// admitted as a read is, on a held write session, and runs once. Admitting
+/// removals (`branch.remove`, `project.hide_path`) install the home's bounded
+/// place view before dispatch, identically to direct calls.
 pub(crate) fn serve_write(
     home: &Path,
     request: &SdkValue,
@@ -191,51 +194,68 @@ pub(crate) fn serve_write(
 ) -> Outcome {
     harden();
     let invalid = || refused("InvalidInput", "invalid host PostgreSQL write request");
-    let (store, revision, mut open, fields) = prepared(home, request, fields, &invalid)?;
+    let (store, revision, mut open, fields) = prepared(home, request, fields, &invalid, false)?;
+    let run_call = |service: &layerfs_store_service::StoreService| {
+        let lease = admit(home, &store, revision)?;
+        let call = || match source {
+            Some(source) => {
+                crate::admin::open::service::dispatch_streamed(service, method, fields, source)
+            }
+            None => crate::admin::open::service::dispatch(service, method, fields),
+        };
+        let outcome = match crate::admin::route::place_view::admits(method) {
+            true => crate::admin::route::place_view::scoped(&open, call),
+            false => call(),
+        };
+        drop(lease);
+        outcome
+    };
     let outcome =
-        crate::backend::postgresql::pool::run_write(home, &store, revision, &open, |service| {
-            // the lease only once a session is in hand, the record checked again
-            let lease = admit(home, &store, revision)?;
-            let outcome = match source {
-                Some(source) => {
-                    crate::admin::open::service::dispatch_streamed(service, method, fields, source)
-                }
-                None => crate::admin::open::service::dispatch(service, method, fields),
-            };
-            drop(lease);
-            outcome
-        });
+        crate::backend::postgresql::pool::run_write(home, &store, revision, &open, run_call);
     wipe_dial(&mut open);
     outcome
 }
 
 /// What a PostgreSQL request names, checked: its Store, its login
 /// revision, the open arguments with the address dialled with the login it
-/// sent, and `fields` with its project, once the Store's record admitted
-/// it ([`admitted`]).
+/// sent, and `fields` with its project (omitted for Store-wide `store.stats`),
+/// once the Store's record admitted it ([`admitted`]).
 fn prepared<'a>(
     home: &Path,
     request: &'a SdkValue,
     fields: &SdkValue,
     invalid: &dyn Fn() -> SdkRefusal,
+    store_wide: bool,
 ) -> Result<(StoreName, &'a str, OpenArgs, SdkValue), SdkRefusal> {
     let text = |name: &str| request.get_text(name).filter(|text| !text.is_empty());
     let store = text("store")
         .ok_or_else(invalid)
         .and_then(StoreName::parse)?;
-    let project = text("project")
-        .ok_or_else(invalid)
-        .and_then(ProjectName::parse)?;
     let revision = text("login_revision").ok_or_else(invalid)?;
     let password = text("password").ok_or_else(invalid)?;
     let SdkValue::Map(fields) = fields else {
         return Err(invalid());
     };
+    if store_wide {
+        if request.get_text("project") != Some("") {
+            return Err(invalid());
+        }
+        let record = admitted(home, &store, revision)?;
+        let dial = crate::backend::postgresql::login::dial_sent(&record, password)?;
+        let selection = crate::backend::postgresql::connect::selection_at(&record, dial);
+        let mut open = OpenArgs::dialled(home, &store, &record, selection);
+        open.home = Some(home.to_path_buf());
+        return Ok((store, revision, open, SdkValue::Map(fields.clone())));
+    }
+    let project = text("project")
+        .ok_or_else(invalid)
+        .and_then(ProjectName::parse)?;
     resolve::target(home, &format!("{store}/{project}"))?;
     let record = admitted(home, &store, revision)?;
     let dial = crate::backend::postgresql::login::dial_sent(&record, password)?;
     let selection = crate::backend::postgresql::connect::selection_at(&record, dial);
-    let open = OpenArgs::dialled(home, &store, &record, selection).with_project(&project);
+    let mut open = OpenArgs::dialled(home, &store, &record, selection).with_project(&project);
+    open.home = Some(home.to_path_buf());
     let mut fields = fields.clone();
     fields.retain(|(name, _)| name != "project");
     fields.push(("project".to_owned(), SdkValue::text(project.as_str())));

@@ -196,11 +196,17 @@ pub fn patterned(len: usize) -> Vec<u8> {
 }
 
 pub fn drain(home: &Fixture) {
+    let mut drained = false;
     if home.paths.control.exists() {
         home.drain();
+        drained = true;
     }
     let end = Instant::now() + Duration::from_secs(10);
     while home.paths.socket.exists() {
+        if !drained && home.paths.control.exists() {
+            home.drain();
+            drained = true;
+        }
         assert!(Instant::now() < end, "worker did not drain");
         std::thread::sleep(Duration::from_millis(10));
     }

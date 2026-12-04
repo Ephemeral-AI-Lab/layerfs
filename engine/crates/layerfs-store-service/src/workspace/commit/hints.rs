@@ -343,4 +343,31 @@ impl BindingHints for CatalogHints<'_> {
             }
         }
     }
+
+    fn bindings_of_many(
+        &self,
+        children: &[u64],
+    ) -> ContentResult<std::collections::HashMap<u64, Vec<(u64, PathName)>>> {
+        match self.catalog.bindings_of_many(children) {
+            Ok(map) => Ok(map
+                .into_iter()
+                .map(|(child, rows)| {
+                    (
+                        child,
+                        rows.into_iter()
+                            .filter_map(|row| {
+                                Some((row.parent, PathName::from_bytes(&row.name).ok()?))
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()),
+            Err(error) => {
+                *self.failure.borrow_mut() = Some(error);
+                Err(ContentError::ProviderFailure {
+                    what: "binding hints",
+                })
+            }
+        }
+    }
 }
