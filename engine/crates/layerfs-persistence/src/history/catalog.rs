@@ -54,8 +54,6 @@ impl HistoryCatalog for HistoryProvider {
         &self,
         nodes: &[NodeId],
     ) -> HistoryResult<std::collections::BTreeMap<NodeId, layerfs_content::ObjectId>> {
-        use super::statement::rows::{cell, commit_column, layer_column, required};
-        use crate::backend::Column;
         let mut commits: Vec<CommitId> = Vec::new();
         let mut layers: Vec<LayerId> = Vec::new();
         for &node in nodes {
@@ -70,52 +68,10 @@ impl HistoryCatalog for HistoryProvider {
         layers.dedup();
         let mut out = std::collections::BTreeMap::new();
         if !commits.is_empty() {
-            let found = self.read_statement(|tx| {
-                let cols = vec![Column::Bytes(commits.iter().map(|id| id.as_slice().to_vec()).collect())];
-                if let Some(result) = tx.arrays("commit_roots_by_ids", cols) {
-                    let mut rows = Vec::new();
-                    for row in result? {
-                        let id = required(commit_column(&row, 0)?, "Commit id")?;
-                        let root_bytes: Vec<u8> = cell(&row, 1)?;
-                        let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
-                            .map_err(|_| layerfs_history::HistoryError::Integrity("Commit root"))?;
-                        rows.push((NodeId::Commit(id), root));
-                    }
-                    return Ok(rows);
-                }
-                let mut rows = Vec::new();
-                for &id in &commits {
-                    if let Some(rec) = commit::commit(tx, id)? {
-                        rows.push((NodeId::Commit(id), rec.root));
-                    }
-                }
-                Ok(rows)
-            })?;
-            out.extend(found);
+            out.extend(self.read_statement(|tx| commit_roots(tx, &commits))?);
         }
         if !layers.is_empty() {
-            let found = self.read_statement(|tx| {
-                let cols = vec![Column::Bytes(layers.iter().map(|id| id.as_slice().to_vec()).collect())];
-                if let Some(result) = tx.arrays("layer_roots_by_ids", cols) {
-                    let mut rows = Vec::new();
-                    for row in result? {
-                        let id = required(layer_column(&row, 0)?, "Layer id")?;
-                        let root_bytes: Vec<u8> = cell(&row, 1)?;
-                        let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
-                            .map_err(|_| layerfs_history::HistoryError::Integrity("Layer root"))?;
-                        rows.push((NodeId::Layer(id), root));
-                    }
-                    return Ok(rows);
-                }
-                let mut rows = Vec::new();
-                for &id in &layers {
-                    if let Some(rec) = layerstack::layer(tx, id)? {
-                        rows.push((NodeId::Layer(id), rec.root));
-                    }
-                }
-                Ok(rows)
-            })?;
-            out.extend(found);
+            out.extend(self.read_statement(|tx| layer_roots(tx, &layers))?);
         }
         Ok(out)
     }
@@ -586,4 +542,63 @@ impl HistoryCatalog for HistoryProvider {
     fn gc_reconcile_machine(&self, machine: &str, incarnation: &str) -> HistoryResult<GcReconcile> {
         super::super::gc::admission::intents::reconcile_machine(self, machine, incarnation)
     }
+}
+
+
+fn commit_roots(
+    tx: &super::statement::transaction::Transaction<'_>,
+    commits: &[CommitId],
+) -> HistoryResult<Vec<(NodeId, layerfs_content::ObjectId)>> {
+    use super::statement::rows::{cell, commit_column, required};
+    use crate::backend::Column;
+    let cols = vec![Column::Bytes(
+        commits.iter().map(|id| id.as_slice().to_vec()).collect(),
+    )];
+    if let Some(result) = tx.arrays("commit_roots_by_ids", cols) {
+        let mut rows = Vec::new();
+        for row in result? {
+            let id = required(commit_column(&row, 0)?, "Commit id")?;
+            let root_bytes: Vec<u8> = cell(&row, 1)?;
+            let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
+                .map_err(|_| layerfs_history::HistoryError::Integrity("Commit root"))?;
+            rows.push((NodeId::Commit(id), root));
+        }
+        return Ok(rows);
+    }
+    let mut rows = Vec::new();
+    for &id in commits {
+        if let Some(rec) = commit::commit(tx, id)? {
+            rows.push((NodeId::Commit(id), rec.root));
+        }
+    }
+    Ok(rows)
+}
+
+fn layer_roots(
+    tx: &super::statement::transaction::Transaction<'_>,
+    layers: &[LayerId],
+) -> HistoryResult<Vec<(NodeId, layerfs_content::ObjectId)>> {
+    use super::statement::rows::{cell, layer_column, required};
+    use crate::backend::Column;
+    let cols = vec![Column::Bytes(
+        layers.iter().map(|id| id.as_slice().to_vec()).collect(),
+    )];
+    if let Some(result) = tx.arrays("layer_roots_by_ids", cols) {
+        let mut rows = Vec::new();
+        for row in result? {
+            let id = required(layer_column(&row, 0)?, "Layer id")?;
+            let root_bytes: Vec<u8> = cell(&row, 1)?;
+            let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
+                .map_err(|_| layerfs_history::HistoryError::Integrity("Layer root"))?;
+            rows.push((NodeId::Layer(id), root));
+        }
+        return Ok(rows);
+    }
+    let mut rows = Vec::new();
+    for &id in layers {
+        if let Some(rec) = layerstack::layer(tx, id)? {
+            rows.push((NodeId::Layer(id), rec.root));
+        }
+    }
+    Ok(rows)
 }
