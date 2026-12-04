@@ -2,6 +2,7 @@
 //!
 //! Entry module: declarations and re-exports only.
 
+mod batch;
 pub mod contract;
 pub mod path;
 pub mod query;

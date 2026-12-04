@@ -1,4 +1,5 @@
 mod host_cache;
+mod host_worker_allowlist;
 mod lease_race;
 mod lease_release;
 mod lease_stale;
