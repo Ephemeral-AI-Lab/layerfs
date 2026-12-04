@@ -117,9 +117,11 @@ fn conflict_markers_are_found_across_windows_and_keep_text_semantics() {
 
 /// One predicate (#272 P3): a merge seeds a conflicted file's verdict from
 /// its whole bytes, and a later check scans a file past one window in
-/// windows. They agree on every window case, on CRLF lines, and on a block
-/// with or without a final newline that ends a file of one window or
-/// straddles its end by a byte.
+/// windows. They agree on every window case; on CRLF lines, unmarked under
+/// both (a CRLF separator is not a marker line), one with its separator
+/// across the first window's end; and on a marked block that ends at or
+/// straddles the first window's end in a file longer than one window, with
+/// and without a final newline.
 #[test]
 fn the_windowed_scan_agrees_with_the_whole_file_predicate() {
     let window = MAXIMUM_TEXT_BYTES as usize;
@@ -128,19 +130,26 @@ fn the_windowed_scan_agrees_with_the_whole_file_predicate() {
     crlf_split.extend_from_slice(b"\r\n");
     crlf_split.extend_from_slice(crlf);
     let mut cases = window_cases();
+    let added = cases.len();
     cases.extend([("crlf", crlf.to_vec()), ("crlf-split", crlf_split)]);
-    let ends = [
-        ("end", 0, ""),
-        ("past-end", 1, ""),
-        ("end-lf", 0, "\n"),
-        ("past-end-lf", 1, "\n"),
+    // The block starts this many bytes before the first window's end.
+    let edges = [
+        ("block-ends-at-window", BLOCK.len(), "\nafter"),
+        ("block-ends-at-window-lf", BLOCK.len(), "\nafter\n"),
+        ("block-straddles-window", 20, ""),
+        ("block-straddles-window-lf", 20, "\n"),
     ];
-    for (name, past, tail) in ends {
-        let mut bytes = vec![b'x'; window + past - BLOCK.len() - tail.len() - 1];
+    for (name, before, tail) in edges {
+        let mut bytes = vec![b'x'; window - before - 1];
         bytes.push(b'\n');
         bytes.extend_from_slice(BLOCK);
         bytes.extend_from_slice(tail.as_bytes());
+        assert!(bytes.len() > window, "{name}");
         cases.push((name, bytes));
+    }
+    for (name, bytes) in &cases[added..] {
+        let marked = !name.starts_with("crlf");
+        assert_eq!(text_has_markers(bytes), marked, "{name}");
     }
     let (tree, root) = saved(&cases);
     let paths: Vec<String> = cases.iter().map(|(name, _)| format!("/{name}")).collect();
