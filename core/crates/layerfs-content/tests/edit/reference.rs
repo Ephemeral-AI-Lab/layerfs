@@ -695,11 +695,13 @@ fn an_interior_join_reads_its_boundary_child_once() {
     // page memo lowered the first two from 4 to 3 (the comparison pass's page is
     // the one the construction pass would have re-demanded); each row states the
     // current count and the bound the case protects, so a rise is still a failure.
+    // #272 P3: the page cache keys a page by identity alone, so join-80-100's
+    // base page read in root and in child context is demanded once: 9 -> 8.
     for (case, now, bound) in [
         ("unequal-height-join", 3_u64, 4_u64),
         ("height-growth", 3, 4),
         ("root-collapse", 4, 4),
-        ("join-80-100", 9, 9),
+        ("join-80-100", 8, 9),
     ] {
         let (nodes, _) = edited_nodes(case);
         assert_eq!(nodes, now, "{case}: the current count");

@@ -172,7 +172,7 @@ writes into one pre-sized object.
 | `READ_WAVE_OBJECTS`, `READ_WAVE_BYTES` | 32 chunks, 32 × 32 KiB = 1 MiB per payload wave when no lengths are known; demands served per wave at most 128; every call's payload stays within `READ_WAVE_BYTES` | same |
 | `ReadBudget::STREAM` | lookahead of 1,024 chunks and 4,096 demands; calls of at most 32 × 32,789 B canonical (one wave of the largest chunks) | [`object/batch.rs`](../../../../core/crates/layerfs-content/src/object/batch.rs) |
 | `ReadBudget::SMALL` | lookahead of 256 chunks and 1,024 demands; calls of at most 256 KiB | same |
-| `READ_NAVIGATION_CACHE_PAGES` | 64 pages per default `PageCache`. On overflow, navigation keeps the current call's hits and evicts the other pages. | same |
+| `READ_NAVIGATION_CACHE_PAGES` | 64 pages per default `PageCache` (an `ObjectLru`): when full, the least recently used page is evicted, never one the current navigation call uses (#272). | same |
 
 A chunk demanded several times in one call is read once; demanded again
 after its call, it is read again by a later call. No bound grows with file
@@ -214,6 +214,7 @@ of at most 120 s.
 | --- | --- | --- | --- |
 | [`complete.rs`](../../../../core/crates/layerfs-content/tests/file/complete.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file complete` | any | Representation boundaries (0, 1, cutoff − 1, cutoff), the frozen chunk partition, slice and stream agreeing, an `Io` failure after early chunks |
 | [`read.rs`](../../../../core/crates/layerfs-content/tests/file/read.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file read` | any | Ranges across pages, invalid ranges, one provider call per navigation level, wave ceilings, refused non-canonical pages |
+| [`walk.rs`](../../../../core/crates/layerfs-content/tests/file/walk.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file walk` | any | Navigation calls (#272): a leaf call filled from the next branch, a cursor reading ahead, a cursor skipping between ranges on a two-level tree, a page named by many entries read once |
 | [`batch.rs`](../../../../core/crates/layerfs-content/tests/file/batch.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file batch` | any | Without lengths a read's calls equal a wave read's (a model of the wave rule); with lengths, calls cut by bytes within the budget, a wrong length, a failed lookup or an object longer than the budget refused; a lookahead budget below one wave still ends |
 | [`cdc_zeros.rs`](../../../../core/crates/layerfs-content/tests/file/cdc_zeros.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test file cdc_zeros` | any | A zero stream is cut into full 32 KiB chunks: the period the zero-run path relies on |
 | [`edit_timing_c1.rs`](../../../../core/crates/layerfs-content/examples/edit_timing_c1.rs) | `cargo +1.85.1 run --release --locked -p layerfs-content --example edit_timing_c1 -- --case shrink` | any | One edit on a 3.3 MB chunked base: elapsed time, root and objects demanded and written (diagnostic, not a measurement) |

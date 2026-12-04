@@ -98,9 +98,8 @@ impl<'a> Engine<'a> {
         if !object.predecessors().is_empty() {
             return Ok(object);
         }
-        let found = crate::file::mapping::page_at(&base, level, start, &mut |id, root| {
-            self.read_page(id, root)
-        })?;
+        let found =
+            crate::file::mapping::page_at(&base, level, start, &mut |id, _| self.read_page(id))?;
         match found {
             Some(hint) if hint != object.id() => {
                 let mut predecessors = crate::object::AdvisoryPredecessors::new();
@@ -112,20 +111,19 @@ impl<'a> Engine<'a> {
     }
     /// One stored mapping page's canonical bytes, through this operation's page
     /// memo, so a page the edit already read is not demanded again.
-    pub fn read_page(&mut self, id: ObjectId, root: bool) -> ContentResult<Vec<u8>> {
-        if let Some(canonical) = self.pages.get(id, root) {
+    pub fn read_page(&mut self, id: ObjectId) -> ContentResult<Vec<u8>> {
+        if let Some(canonical) = self.pages.get(id) {
             return Ok(canonical.to_vec());
         }
         self.counters.nodes_read = self.counters.nodes_read.saturating_add(1);
         let canonical = self.reader.read_canonical(id)?;
-        self.pages.make_room_for(1);
-        self.pages.insert(id, root, canonical.clone());
+        self.pages.insert(id, canonical.clone());
         Ok(canonical)
     }
     pub fn load_node(&mut self, summary: Summary, root: bool) -> ContentResult<Node> {
         let node = match summary.id {
             EditRef::Stored(id) => {
-                if let Some(canonical) = self.pages.get(id, root) {
+                if let Some(canonical) = self.pages.get(id) {
                     Node::from_canonical(decode_node_with_context(canonical, root)?, false)
                 } else {
                     self.counters.nodes_read = self.counters.nodes_read.saturating_add(1);
@@ -133,8 +131,7 @@ impl<'a> Engine<'a> {
                     let node =
                         Node::from_canonical(decode_node_with_context(&canonical, root)?, false);
                     Self::check_summary(&node, summary)?;
-                    self.pages.make_room_for(1);
-                    self.pages.insert(id, root, canonical);
+                    self.pages.insert(id, canonical);
                     node
                 }
             }

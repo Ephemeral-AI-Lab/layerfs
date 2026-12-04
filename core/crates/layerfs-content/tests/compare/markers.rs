@@ -235,3 +235,49 @@ fn a_binary_scan_reads_no_payload_past_the_window_with_its_first_nul() {
         );
     }
 }
+
+/// A scan reads its mapping pages ahead in full calls, not one call per window
+/// (#272): the root page alone, then the leaves in calls of up to 32.
+#[test]
+fn a_scan_fetches_its_mapping_pages_in_full_calls_not_per_window() {
+    let windows = 8;
+    let bytes = plain_text(windows * MAXIMUM_TEXT_BYTES as usize);
+    let (tree, root) = save_files(&[("text", &bytes)]);
+    let pages = |wanted: ObjectRole| -> std::collections::BTreeSet<_> {
+        let order = tree.store.order();
+        order
+            .iter()
+            .filter(|(_, role)| *role == wanted)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let (branches, leaves) = (
+        pages(ObjectRole::ExtentBranch),
+        pages(ObjectRole::ExtentLeaf),
+    );
+    assert!(
+        branches.len() == 1 && leaves.len() > 1,
+        "one branch over the leaves"
+    );
+    let provider = CountingProvider::new(&tree.store);
+    let found =
+        disabled_scope(|scope| paths_with_markers(&provider, root, &["/text".to_owned()], scope))
+            .unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    let navigation: Vec<usize> = provider
+        .calls()
+        .iter()
+        .filter(|call| {
+            call.iter()
+                .any(|id| branches.contains(id) || leaves.contains(id))
+        })
+        .map(Vec::len)
+        .collect();
+    let mut expected = vec![1];
+    expected.extend(
+        (0..leaves.len())
+            .step_by(32)
+            .map(|at| (leaves.len() - at).min(32)),
+    );
+    assert_eq!(navigation, expected, "{} leaves", leaves.len());
+}

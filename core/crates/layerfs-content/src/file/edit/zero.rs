@@ -77,7 +77,7 @@ impl ZeroEvidence {
                 _ => Err(ContentError::InvalidRecord("zero mapping witness")),
             };
         }
-        let node = if let Some(canonical) = pages.get(summary.id, root) {
+        let node = if let Some(canonical) = pages.get(summary.id) {
             let node = decode_node_with_context(canonical, root)?;
             Self::summary(&node, summary)?;
             node
@@ -87,8 +87,7 @@ impl ZeroEvidence {
             let node = decode_node_with_context(&canonical, root)?;
             Self::summary(&node, summary)?;
             // Invalid summaries cannot evict or poison the existing memo.
-            pages.make_room_for(1);
-            pages.insert(summary.id, root, canonical);
+            pages.insert(summary.id, canonical);
             node
         };
         let nonroot = node.entry_count() >= MIN_ENTRIES;
