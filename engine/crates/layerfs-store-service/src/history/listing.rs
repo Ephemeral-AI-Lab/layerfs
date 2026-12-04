@@ -115,7 +115,16 @@ impl Page {
 /// alone, for callers that need the Branch's own Commit.
 fn branch_item(store: &Arc<Store>, branch: &BranchRecord) -> Result<SdkValue> {
     let node = args::branch_node(branch);
-    Ok(SdkValue::map([
+    let root = args::root(store, node)?;
+    Ok(branch_item_with_root(branch, node, root))
+}
+
+fn branch_item_with_root(
+    branch: &BranchRecord,
+    node: NodeId,
+    root: layerfs_content::ObjectId,
+) -> SdkValue {
+    SdkValue::map([
         ("branch", SdkValue::text(branch.name.as_str())),
         ("commit", SdkValue::text(node_text(node))),
         (
@@ -124,15 +133,12 @@ fn branch_item(store: &Arc<Store>, branch: &BranchRecord) -> Result<SdkValue> {
         ),
         ("id", SdkValue::text(hex(branch.id.as_slice()))),
         ("base", SdkValue::text(hex(branch.base_layer.as_slice()))),
-        (
-            "root",
-            SdkValue::text(hex(args::root(store, node)?.as_bytes())),
-        ),
+        ("root", SdkValue::text(hex(root.as_bytes()))),
         (
             "head",
             SdkValue::opt_text(branch.head_commit.map(|id| hex(id.as_slice()))),
         ),
-    ]))
+    ])
 }
 
 /// The project's main line as a list shows it: its head Layer. `main` is the
@@ -212,6 +218,25 @@ pub fn branches(
             })
             .map_err(args::published)?;
         let last = found.len() < usize::from(MAXIMUM_PAGE_RECORDS);
+        // #274 WS3A: resolve tree roots for the whole page batch in one query
+        // instead of one `args::root()` round trip per Branch.
+        let batch_nodes: Vec<NodeId> = found
+            .iter()
+            .filter(|r| {
+                let name = r.name.as_str();
+                name != MAIN
+                    && names.prefix.is_none_or(|p| name.starts_with(p))
+                    && !names.exclude.is_some_and(|ex| name.starts_with(ex))
+            })
+            .map(args::branch_node)
+            .collect();
+        let roots = if batch_nodes.is_empty() {
+            BTreeMap::new()
+        } else {
+            store
+                .published(|history| history.node_roots(&batch_nodes))
+                .map_err(args::published)?
+        };
         for record in found {
             let name = record.name.as_str();
             (from, inclusive) = (name.to_owned(), false);
@@ -233,7 +258,12 @@ pub fn branches(
                 (from, inclusive) = (format!("{exclude}{ABOVE}"), true);
                 continue 'read;
             }
-            if !page.add(branch_item(store, &record)?) {
+            let node = args::branch_node(&record);
+            let item = match roots.get(&node) {
+                Some(&root) => branch_item_with_root(&record, node, root),
+                None => branch_item(store, &record)?,
+            };
+            if !page.add(item) {
                 break 'read;
             }
         }
@@ -538,7 +568,32 @@ pub fn commits(
     };
     let mut page = Page::new(limit);
     let mut names = BranchNames::default();
-    while let Some(node) = current {
+    'walk: while let Some(node) = current {
+        // #274 WS3B: fetch Commit first-parent chains in one lineage_chain_window
+        // query per window instead of one `resolve::saved()` round trip per Commit.
+        if let NodeId::Commit(head_id) = node {
+            let want = limit
+                .saturating_sub(page.items.len())
+                .saturating_add(1)
+                .clamp(1, 128);
+            let window = store
+                .published(|history| history.first_parent_window(head_id, want))
+                .map_err(args::published)?;
+            if !window.is_empty() {
+                for entry in window {
+                    let record = entry.map_err(args::history)?.record;
+                    if record.stack != stack.id {
+                        return Err(refuse("NoSuchCommit", "Commit is not in this project", SdkValue::Null));
+                    }
+                    let saved = Saved::Commit(Box::new(record));
+                    current = parent(&saved).and_then(chain);
+                    if !page.add(row(store, &mut names, &saved, Use::List)?) {
+                        break 'walk;
+                    }
+                }
+                continue;
+            }
+        }
         let saved = resolve::saved(store, stack, node)?;
         current = parent(&saved).and_then(chain);
         if !page.add(row(store, &mut names, &saved, Use::List)?) {

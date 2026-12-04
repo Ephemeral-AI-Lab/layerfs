@@ -45,6 +45,20 @@ const WINDOW_BYTES: usize = 8192;
 pub trait BindingHints {
     /// Every recorded `(parent directory serial, name)` binding of `child`.
     fn bindings_of(&self, child: u64) -> ContentResult<Vec<(u64, PathName)>>;
+
+    /// Batched [`Self::bindings_of`] for a slice of child serials (#274 WS3C).
+    fn bindings_of_many(
+        &self,
+        children: &[u64],
+    ) -> ContentResult<HashMap<u64, Vec<(u64, PathName)>>> {
+        let mut out = HashMap::with_capacity(children.len());
+        for &child in children {
+            if let std::collections::hash_map::Entry::Vacant(slot) = out.entry(child) {
+                slot.insert(self.bindings_of(child)?);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// One path and its entry on each side.
@@ -129,15 +143,21 @@ impl Plan {
             hints,
             recorded: HashMap::new(),
         };
+        // #274 WS3C: prefetch recorded bindings for all changed serials at once
+        // and climb parent frontiers level-by-level in batched hint queries.
+        let initial: Vec<u64> = changed.keys().copied().collect();
+        locator.prefetch(&initial)?;
         for (side, tree) in [left, right].into_iter().enumerate() {
             let mut marked = HashSet::new();
-            for (serial, values) in &changed {
-                let Some(value) = values[side] else { continue };
-                let need = value.namespace_ref_count.max(1);
-                let dirty = &mut plan.dirty[side];
-                if !locator.locate(tree, dirty, &mut marked, *serial, need)? {
-                    return Ok(None);
-                }
+            let frontier: Vec<(u64, u64)> = changed
+                .iter()
+                .filter_map(|(serial, values)| {
+                    values[side].map(|v| (*serial, v.namespace_ref_count.max(1)))
+                })
+                .collect();
+            let dirty = &mut plan.dirty[side];
+            if !locator.locate_batch(tree, dirty, &mut marked, frontier)? {
+                return Ok(None);
             }
         }
         Ok(Some(plan))
@@ -153,38 +173,65 @@ struct Locator<'r> {
 }
 
 impl Locator<'_> {
-    /// Marks the paths of `serial` in `tree` up to the root into `dirty`;
-    /// false when fewer than `need` of its bindings check against the tree.
-    fn locate(
+    fn prefetch(&mut self, children: &[u64]) -> ContentResult<()> {
+        let missing: Vec<u64> = children
+            .iter()
+            .copied()
+            .filter(|c| !self.recorded.contains_key(c))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let fetched = self.hints.bindings_of_many(&missing)?;
+        for child in missing {
+            self.recorded
+                .entry(child)
+                .or_insert_with(|| fetched.get(&child).cloned().unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// Marks the paths of `frontier` in `tree` up to the root into `dirty`,
+    /// batching binding-hint lookups once per depth level; false when any
+    /// inode has fewer checked bindings than `need`.
+    fn locate_batch(
         &mut self,
         tree: &TreeTable,
         dirty: &mut HashMap<u64, BTreeSet<PathName>>,
         marked: &mut HashSet<u64>,
-        serial: u64,
-        need: u64,
+        mut frontier: Vec<(u64, u64)>,
     ) -> ContentResult<bool> {
-        let mut todo = vec![(serial, need)];
-        while let Some((child, need)) = todo.pop() {
-            if child == tree.root_serial() || !marked.insert(child) {
-                continue;
-            }
-            let bindings = match self.recorded.entry(child) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(self.hints.bindings_of(child)?)
-                }
-            };
-            let mut found = 0;
-            for (parent, name) in bindings.iter() {
-                if tree.lookup(self.reader, *parent, name)? == Some(child) {
-                    found += 1;
-                    dirty.entry(*parent).or_default().insert(name.clone());
-                    todo.push((*parent, 1));
+        let root = tree.root_serial();
+        while !frontier.is_empty() {
+            let mut current = Vec::with_capacity(frontier.len());
+            for (child, need) in frontier.drain(..) {
+                if child != root && marked.insert(child) {
+                    current.push((child, need));
                 }
             }
-            if found < need {
-                return Ok(false);
+            if current.is_empty() {
+                break;
             }
+            let ids: Vec<u64> = current.iter().map(|(c, _)| *c).collect();
+            self.prefetch(&ids)?;
+            let mut next_frontier = Vec::new();
+            for (child, need) in current {
+                let bindings = self.recorded.get(&child).map(Vec::as_slice).unwrap_or(&[]);
+                let mut found = 0;
+                for (parent, name) in bindings {
+                    if tree.lookup(self.reader, *parent, name)? == Some(child) {
+                        found += 1;
+                        dirty.entry(*parent).or_default().insert(name.clone());
+                        if *parent != root && !marked.contains(parent) {
+                            next_frontier.push((*parent, 1));
+                        }
+                    }
+                }
+                if found < need {
+                    return Ok(false);
+                }
+            }
+            frontier = next_frontier;
         }
         Ok(true)
     }

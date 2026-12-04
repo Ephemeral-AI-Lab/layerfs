@@ -270,7 +270,7 @@ impl Mutation<'_> {
         if source.kind == InodeKind::RegularFile {
             let mut offset = 0;
             while offset < source.logical_len {
-                let bytes = self.read(serial, offset, 32768)?;
+                let bytes = self.read(serial, offset, layerfs_overlay::READ_WINDOW as u32)?;
                 if bytes.is_empty() {
                     return Err(args::failed("copy shortened"));
                 }

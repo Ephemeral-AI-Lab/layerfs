@@ -41,6 +41,84 @@ impl HistoryCatalog for HistoryProvider {
     fn bindings_of(&self, child: u64) -> HistoryResult<Vec<BindingHint>> {
         self.read(|tx| hints::of(tx, child))
     }
+    fn bindings_of_many(
+        &self,
+        children: &[u64],
+    ) -> HistoryResult<std::collections::BTreeMap<u64, Vec<BindingHint>>> {
+        if children.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        self.read_statement(|tx| hints::of_many(tx, children))
+    }
+    fn node_roots(
+        &self,
+        nodes: &[NodeId],
+    ) -> HistoryResult<std::collections::BTreeMap<NodeId, layerfs_content::ObjectId>> {
+        use super::statement::rows::{cell, commit_column, layer_column, required};
+        use crate::backend::Column;
+        let mut commits: Vec<CommitId> = Vec::new();
+        let mut layers: Vec<LayerId> = Vec::new();
+        for &node in nodes {
+            match node {
+                NodeId::Commit(id) => commits.push(id),
+                NodeId::Layer(id) => layers.push(id),
+            }
+        }
+        commits.sort_unstable();
+        commits.dedup();
+        layers.sort_unstable();
+        layers.dedup();
+        let mut out = std::collections::BTreeMap::new();
+        if !commits.is_empty() {
+            let found = self.read_statement(|tx| {
+                let cols = vec![Column::Bytes(commits.iter().map(|id| id.as_slice().to_vec()).collect())];
+                if let Some(result) = tx.arrays("commit_roots_by_ids", cols) {
+                    let mut rows = Vec::new();
+                    for row in result? {
+                        let id = required(commit_column(&row, 0)?, "Commit id")?;
+                        let root_bytes: Vec<u8> = cell(&row, 1)?;
+                        let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
+                            .map_err(|_| layerfs_history::HistoryError::Integrity("Commit root"))?;
+                        rows.push((NodeId::Commit(id), root));
+                    }
+                    return Ok(rows);
+                }
+                let mut rows = Vec::new();
+                for &id in &commits {
+                    if let Some(rec) = commit::commit(tx, id)? {
+                        rows.push((NodeId::Commit(id), rec.root));
+                    }
+                }
+                Ok(rows)
+            })?;
+            out.extend(found);
+        }
+        if !layers.is_empty() {
+            let found = self.read_statement(|tx| {
+                let cols = vec![Column::Bytes(layers.iter().map(|id| id.as_slice().to_vec()).collect())];
+                if let Some(result) = tx.arrays("layer_roots_by_ids", cols) {
+                    let mut rows = Vec::new();
+                    for row in result? {
+                        let id = required(layer_column(&row, 0)?, "Layer id")?;
+                        let root_bytes: Vec<u8> = cell(&row, 1)?;
+                        let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
+                            .map_err(|_| layerfs_history::HistoryError::Integrity("Layer root"))?;
+                        rows.push((NodeId::Layer(id), root));
+                    }
+                    return Ok(rows);
+                }
+                let mut rows = Vec::new();
+                for &id in &layers {
+                    if let Some(rec) = layerstack::layer(tx, id)? {
+                        rows.push((NodeId::Layer(id), rec.root));
+                    }
+                }
+                Ok(rows)
+            })?;
+            out.extend(found);
+        }
+        Ok(out)
+    }
     fn record_file_digests(&self, rows: &[layerfs_history::FileDigest]) -> HistoryResult<()> {
         // A window of only small files records nothing: no write transaction,
         // so no lane row and no round trips (#768).

@@ -932,6 +932,43 @@ pub trait HistoryCatalog: Send + Sync {
     ) -> HistoryResult<GcBranchAuditPage> {
         Err(crate::error::HistoryError::Unsupported("GC done audit"))
     }
+
+    /// Every recorded binding of each inode serial in `children`, batched into
+    /// one group-block lookup when the backend supports array queries (#274 WS3C).
+    fn bindings_of_many(
+        &self,
+        children: &[u64],
+    ) -> HistoryResult<std::collections::BTreeMap<u64, Vec<crate::records::BindingHint>>> {
+        let mut out = std::collections::BTreeMap::new();
+        for &child in children {
+            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(child) {
+                slot.insert(self.bindings_of(child)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tree roots of `nodes` in one batched lookup per node kind when the
+    /// backend supports array queries (#274 WS3A). Missing nodes are omitted.
+    fn node_roots(
+        &self,
+        nodes: &[NodeId],
+    ) -> HistoryResult<std::collections::BTreeMap<NodeId, layerfs_content::ObjectId>> {
+        let mut out = std::collections::BTreeMap::new();
+        for &node in nodes {
+            if out.contains_key(&node) {
+                continue;
+            }
+            let root = match node {
+                NodeId::Commit(id) => self.commit(id)?.map(|c| c.root),
+                NodeId::Layer(id) => self.layer(id)?.map(|l| l.root),
+            };
+            if let Some(root) = root {
+                out.insert(node, root);
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl std::fmt::Debug for HistoryCatalogConfig {

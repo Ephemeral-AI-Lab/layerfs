@@ -89,7 +89,18 @@ pub fn stats(home: &Path, events: &mut Events<'_>, record: &StoreRecord) -> Resu
         _ => SdkValue::Null,
     };
     Ok(SdkValue::map([
-        ("size", size(home, record)),
+        (
+            "size",
+            if postgresql {
+                counters
+                    .get("file")
+                    .filter(|v| matches!(v, SdkValue::Int(_)))
+                    .cloned()
+                    .unwrap_or_else(|| size(home, record))
+            } else {
+                size(home, record)
+            },
+        ),
         (
             "logical_bytes",
             logical.map_or(SdkValue::Null, SdkValue::Int),
