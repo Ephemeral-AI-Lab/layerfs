@@ -294,6 +294,35 @@ keep any branch that is the base of an open PR; only its owner deletes it.
 Record the name and tip of each branch deleted in a sweep (in the PR or
 issue that did it), so one can be restored from its tip if needed.
 
+## Issue intake and planning
+
+[LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues) accepts
+public product bugs and feature requests. Maintainers file internal
+implementation, verification and planning work in
+[layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues).
+When a public report needs a private task, link the task to the original
+report and post progress and the outcome on the public issue.
+
+Use **Track** on the [LayerFS project board](https://github.com/orgs/Ephemeral-AI-Lab/projects/2)
+to record the sprint, **Lane** for the owning area and **Status** for progress.
+Place work awaiting a sprint decision in **Staging**. Apply `v2.0.0` to planned
+**Sprint 2** issues and `v3.0.0` to planned **Sprint 3** issues. When an issue
+changes between these tracks, update its version label in the same triage
+step. Work without a release assignment can remain unversioned in Staging.
+
+Move a task to **Ready** after assigning one accountable owner, recording its
+outcome and giving it a checkable acceptance criterion. Start with one
+active implementation task per assignee. Use **In Progress**
+for work underway, **In Review** when the change or evidence is ready to review
+and **Blocked** with the dependency and who can clear it. The `workstream`
+label identifies parent issues that belong in planning views. Use sub-issues
+for independently owned tasks and checklists for smaller steps.
+
+Close work as completed after recording the accepted result and its evidence.
+For a duplicate or superseded task, link the issue that carries the work.
+Keep benchmark failures and unrun cases in the evidence when closing a
+completed campaign task.
+
 ## Issue priority
 
 An issue's priority comes from **impact first** (severity), then exposure

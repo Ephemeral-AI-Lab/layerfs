@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Maintainer planning (team access)
+    url: https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/new/choose
+    about: File internal implementation, verification, and planning tasks.
+  - name: Security reporting
+    url: https://github.com/Ephemeral-AI-Lab/layerfs/security
+    about: Check the repository's Security page before reporting a vulnerability.

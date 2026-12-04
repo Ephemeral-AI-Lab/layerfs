@@ -258,6 +258,11 @@ checkouts on one machine, Btrfs snapshots or Git worktrees may be all you need.
 
 ## Community
 
+Report product bugs and request features in [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues/new/choose).
+Maintainers file internal implementation, verification and planning work in
+[layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/new/choose).
+See the [issue intake policy](docs/policy/code-review.md#issue-intake-and-planning).
+
 Questions, ideas and show-and-tell are welcome in either place.
 
 <table>

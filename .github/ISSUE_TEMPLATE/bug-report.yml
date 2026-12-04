@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a problem with the LayerFS product.
+labels:
+  - bug
+body:
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected LayerFS to do.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and reproduction
+      description: Give the smallest set of steps that reproduces the problem and the output you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the LayerFS version, platform, interface, and Store type if relevant.
+    validations:
+      required: true

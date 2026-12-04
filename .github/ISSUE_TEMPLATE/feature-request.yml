@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a user-facing improvement to LayerFS.
+labels:
+  - new feature
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: Describe what you are trying to accomplish and where the current workflow falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe what LayerFS should let you do.
+    validations:
+      required: true
