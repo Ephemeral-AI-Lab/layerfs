@@ -1,11 +1,12 @@
 //! Bounded one-attempt file streaming; the host never opens the installed Store.
 use super::{InstallError, InstallFailure, InstallWork, Installed, SealedProject};
-use layerfs_bridge::{
-    control::{ControlError, InstallPhase, InstallReply, INSTALL_FINISH},
+use layerfs_protocol::{
     duplex::{Connection, MAX_PLAINTEXT_BYTES},
-    provision::StoreProfile,
+    provision::{
+        install::{ControlError, InstallPhase, InstallReply, INSTALL_FINISH},
+        manifest::StoreProfile,
+    },
 };
-use layerfs_persistence::SqlitePersistenceProfile;
 use std::{
     fs::File,
     io::{self, Read},
@@ -24,7 +25,7 @@ pub fn install(
 /// Installs the same sealed input after reopening its private discovery record.
 pub fn install_file(
     store: &layerfs_persistence::SealedStore,
-    manifest: &layerfs_bridge::provision::StoreManifest,
+    manifest: &layerfs_protocol::provision::manifest::StoreManifest,
     connection: &mut Connection,
 ) -> Result<Installed, Box<InstallFailure>> {
     let mut phase = InstallPhase::Request;
@@ -33,11 +34,9 @@ pub fn install_file(
     let mut accepted = false;
     let mut acknowledged = None;
     let result = (|| {
-        if manifest.profile != StoreProfile::Disposable
-            || store.profile != SqlitePersistenceProfile::Disposable
-        {
+        if manifest.profile != StoreProfile::Normal || !store.profile.permitted() {
             return Err(InstallError::Protocol(ControlError(
-                "explicit Disposable Store profile required",
+                "explicit Normal Store profile required",
             )));
         }
         if manifest.daemon_sqlite.is_some() {

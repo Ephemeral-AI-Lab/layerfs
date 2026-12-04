@@ -1,11 +1,11 @@
 //! Original kernel inputs retained even when request service creation fails.
-use crate::{
-    operations::{MutationInput, ReadDataInput},
-    ports::ServiceError,
-    RequestDisposition,
-};
+use crate::RequestDisposition;
 use layerfs_overlay::KernelMount;
-use layerfs_workspace::KernelReadOperation;
+use layerfs_vfs::KernelReadOperation;
+use layerfs_vfs::{
+    ports::mount::ServiceError,
+    requests::{MutationInput, ReadDataInput},
+};
 use std::fmt;
 
 #[derive(Debug)]

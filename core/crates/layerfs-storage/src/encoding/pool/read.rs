@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::source::Source;
+use crate::location::Source;
 
 use layerfs_content::inode_leaf::{
     decode_pooled_body, rebuild_leaf, INODE_VALUE_BYTES, MAXIMUM_LEAF_ROWS,
@@ -19,6 +19,7 @@ use layerfs_content::inode_leaf::{
 use layerfs_content::ObjectId;
 
 use crate::encoding::codec::DecompressionWorkspace;
+use crate::encoding::pool::memo::{ChainMemo, Known};
 use crate::encoding::pool::{delta, leaf, PoolReadCounters};
 use crate::encoding::GroupCache;
 use crate::error::{StorageError, StorageResult};
@@ -41,13 +42,90 @@ pub struct PoolReader {
     values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
     chain_encoded: u64,
     chain_canonical: u64,
+    /// Chains rebuilt ahead by [`Self::prepare_leaves`], by root, whose
+    /// ordinals all have their values in `values`; taken by the leaf's own
+    /// reconstruction. At most one window ([`PREPARED_LEAVES`]).
+    prepared: BTreeMap<ObjectId, Rebuilt>,
+    /// Chain elements this reader rebuilt and authenticated, when its owner
+    /// asked for them to be kept ([`Self::with_chain_memo`]).
+    pub(super) memo: Option<ChainMemo>,
     pub(super) counters: PoolReadCounters,
+    /// The last program-page reconstruction failed at an element a chain
+    /// hint located (#758, [`Self::hint_blamed`]).
+    pub(super) hint_blamed: bool,
 }
+
+/// One pooled chain rebuilt to physical bodies, root last, with the work it
+/// charged.
+#[derive(Debug)]
+struct Rebuilt {
+    /// The elements this rebuild read, root first.
+    chain: Vec<ObjectLocation>,
+    /// The body of every element of `chain`, root last, after the body of
+    /// the known base when the walk stopped at one.
+    bodies: Vec<Vec<u8>>,
+    /// Whether `bodies` starts with a base the reader had already rebuilt
+    /// and authenticated, which `chain` does not list.
+    known: bool,
+    /// For every element of `chain`, root last: the chain facts a full walk
+    /// measures down from it.
+    facts: Vec<Facts>,
+    root: Option<ObjectId>,
+    canonical_work: u64,
+    encoded_work: u64,
+}
+
+/// What a full walk measures from one element down to the end of its chain.
+#[derive(Clone, Copy, Debug)]
+struct Facts {
+    depth: u8,
+    canonical: u64,
+    encoded: u64,
+    highest_pack: i64,
+}
+
+impl Rebuilt {
+    /// The bodies this rebuild read itself, base first: those whose
+    /// canonical identity is still to be checked.
+    fn read_bodies(&self) -> &[Vec<u8>] {
+        &self.bodies[usize::from(self.known)..]
+    }
+}
+
+/// Stored values the reader retains at most.
+const VALUE_ROOM: usize = POOLED_VALUE_CACHE_BYTES / INODE_VALUE_BYTES;
+
+/// Leaves one [`PoolReader::prepare_leaves`] window rebuilds ahead at most.
+pub(crate) const PREPARED_LEAVES: usize = 128;
+
+/// Physical body bytes one window keeps at most (each chain is itself
+/// bounded by its canonical work allowance, 64 KiB).
+const PREPARED_BYTES: usize = 1024 * 1024;
 
 impl PoolReader {
     /// Empty reader.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty reader that keeps up to `limit` bytes of the chain elements
+    /// it rebuilds and authenticates, so a later chain through one of them
+    /// stops there. For an owner that reads many versions of the same pages
+    /// in one operation; every answer and every refusal is the same with or
+    /// without it.
+    pub fn with_chain_memo(limit: usize) -> Self {
+        Self {
+            memo: Some(ChainMemo::new(limit)),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the chain memo holds the rebuilt element `id` right now, so a
+    /// chain that reaches it would stop there. A hint for a caller that
+    /// prepares the lookups below an element: the answer may change with the
+    /// next reconstruction, and no read depends on it.
+    pub fn remembers(&self, id: &ObjectId) -> bool {
+        self.memo.as_ref().is_some_and(|memo| memo.holds(id))
     }
 
     /// Actual work accumulated over this reader's lifetime.
@@ -120,21 +198,9 @@ impl PoolReader {
         Ok(values)
     }
 
-    /// The physical body and the authenticated canonical bytes of one pooled
-    /// locator, for a Save that reuses the ordinals of the leaf's values.
-    pub(crate) fn leaf_parts_with_caches(
-        &mut self,
-        connection: &dyn Source,
-        capacities: &StorageCapacities,
-        ceiling: i64,
-        workspace: &mut DecompressionWorkspace,
-        root: ObjectLocation,
-        caches: Option<PooledCaches<'_>>,
-    ) -> StorageResult<(Vec<u8>, Vec<u8>)> {
-        self.reconstruct_leaf(connection, capacities, ceiling, workspace, root, caches)
-    }
-
-    fn reconstruct_leaf(
+    /// Walks one pooled leaf's chain and rebuilds its physical bodies, root
+    /// last, charging the chain's work allowance.
+    fn rebuild(
         &mut self,
         connection: &dyn Source,
         capacities: &StorageCapacities,
@@ -142,15 +208,14 @@ impl PoolReader {
         workspace: &mut DecompressionWorkspace,
         root: ObjectLocation,
         mut caches: Option<PooledCaches<'_>>,
-    ) -> StorageResult<(Vec<u8>, Vec<u8>)> {
-        if root.role != layerfs_content::ObjectRole::InodeLeaf {
-            return Err(StorageError::Integrity("pooled record role"));
-        }
-        self.chain_encoded = 0;
-        self.chain_canonical = 0;
-        let mut chain: Vec<ObjectLocation> =
-            Vec::with_capacity(usize::from(capacities.metadata_delta_max_depth) + 1);
+    ) -> StorageResult<Rebuilt> {
+        let cap = usize::from(capacities.metadata_delta_max_depth);
+        let mut chain: Vec<ObjectLocation> = Vec::with_capacity(cap + 1);
         let mut current = root;
+        // The base the walk stopped at because this reader already rebuilt
+        // and authenticated it. The root is always read: its canonical bytes
+        // are rebuilt and checked by the caller either way.
+        let mut known: Option<Known> = None;
         loop {
             if current.pack_id > ceiling {
                 return Err(StorageError::VisibilityCeiling {
@@ -161,6 +226,21 @@ impl PoolReader {
             if chain.iter().any(|row| row.object_id == current.object_id) {
                 return Err(StorageError::Integrity("pooled dependency cycle"));
             }
+            if !chain.is_empty() {
+                let held = self
+                    .memo
+                    .as_mut()
+                    .and_then(|memo| memo.get(&current.object_id, root.role, ceiling));
+                if let Some(held) = held {
+                    // The depth a full walk would have reached, under the
+                    // same cap.
+                    if chain.len() + usize::from(held.depth) > cap {
+                        return Err(StorageError::Integrity("pooled chain depth"));
+                    }
+                    known = Some(held);
+                    break;
+                }
+            }
             chain.push(current);
             let record = self.record(connection, workspace, &current, caches.as_mut())?;
             let Some(base) = pooled_base(&record)? else {
@@ -169,6 +249,7 @@ impl PoolReader {
             if chain.len() > usize::from(capacities.metadata_delta_max_depth) {
                 return Err(StorageError::Integrity("pooled chain depth"));
             }
+            self.locate_ahead(connection, workspace, &current, base, caches.as_ref())?;
             let location = connection
                 .base_location(base, ceiling)?
                 .ok_or(StorageError::ObjectMissing(base))?;
@@ -187,7 +268,7 @@ impl PoolReader {
             self.counters.chain_edges = self.counters.chain_edges.saturating_add(1);
             current = location;
         }
-        let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(chain.len());
+        let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(chain.len() + 1);
         // Identity of the element decoded immediately before this one, which is
         // this element's base whenever the record says it has one. The record's
         // own base identity is checked against it, so the edge the walk followed
@@ -195,6 +276,20 @@ impl PoolReader {
         let mut decoded_id: Option<ObjectId> = None;
         let mut canonical_work = 0_u64;
         let mut encoded_work = 0_u64;
+        let mut facts: Vec<Facts> = Vec::with_capacity(chain.len());
+        let mut depth = 0_u8;
+        let mut highest_pack = 0_i64;
+        let stopped = known.is_some();
+        if let Some(held) = known {
+            // A known base brings the work its own chain charged, so the
+            // allowance checks below are those of a full walk.
+            decoded_id = Some(current.object_id);
+            canonical_work = held.canonical;
+            encoded_work = held.encoded;
+            depth = held.depth.saturating_add(1);
+            highest_pack = held.highest_pack;
+            bodies.push(held.bytes);
+        }
         for location in chain.iter().rev() {
             let record = self.record(connection, workspace, location, caches.as_mut())?;
             canonical_work = canonical_work.saturating_add(location.canonical_length as u64);
@@ -204,8 +299,6 @@ impl PoolReader {
             {
                 return Err(StorageError::Integrity("pooled chain work"));
             }
-            self.chain_canonical = canonical_work;
-            self.chain_encoded = encoded_work;
             let body = match leaf::parse(&record)? {
                 leaf::PooledRecord::Full(stored) => stored.to_vec(),
                 leaf::PooledRecord::Delta {
@@ -229,29 +322,296 @@ impl PoolReader {
             };
             bodies.push(body);
             decoded_id = Some(location.object_id);
+            highest_pack = highest_pack.max(location.pack_id);
+            facts.push(Facts {
+                depth,
+                canonical: canonical_work,
+                encoded: encoded_work,
+                highest_pack,
+            });
+            depth = depth.saturating_add(1);
         }
-        // One lookup resolves the ordinals of every body of the chain. Each
-        // element is then rebuilt to canonical bytes and checked against its
-        // own identity, the root last: a valid dependent cannot hide a wrong
-        // base, and a wrong stored value can only fail the read.
-        let mut ordinals = BTreeSet::new();
-        for body in &bodies {
-            let (_, rows) = decode_pooled_body(body)?;
-            if rows.len() > MAXIMUM_LEAF_ROWS {
-                return Err(StorageError::Integrity("pooled row count"));
+        Ok(Rebuilt {
+            chain,
+            bodies,
+            known: stopped,
+            facts,
+            root: decoded_id,
+            canonical_work,
+            encoded_work,
+        })
+    }
+
+    /// Drops every chain rebuilt ahead (a demand that failed may leave some).
+    pub(crate) fn forget_prepared(&mut self) {
+        self.prepared.clear();
+    }
+
+    /// Whether [`Self::prepare_leaves`] rebuilt `id` and it is not read yet.
+    pub(crate) fn is_prepared(&self, id: &ObjectId) -> bool {
+        self.prepared.contains_key(id)
+    }
+
+    /// Rebuilds ahead the pooled leaves among `roots`, in order, from the first
+    /// not yet prepared, and looks up the stored values all of them need in
+    /// one lookup (#95): a demand of many leaves then costs one value lookup
+    /// per window instead of one per leaf. A window ends before the leaf
+    /// whose values would pass what the reader retains ([`VALUE_ROOM`]) or
+    /// whose bodies would pass [`PREPARED_BYTES`], or at [`PREPARED_LEAVES`]
+    /// leaves; every one of its values is kept until
+    /// those leaves are read. Every leaf in the window is one the caller's
+    /// demand reads, so a failure here is that demand's failure, returned
+    /// once and never attempted again. Nothing here is authenticated: each
+    /// leaf's reconstruction still checks its canonical identity.
+    pub(crate) fn prepare_leaves(
+        &mut self,
+        connection: &dyn Source,
+        capacities: &StorageCapacities,
+        ceiling: i64,
+        workspace: &mut DecompressionWorkspace,
+        roots: &[ObjectLocation],
+        mut caches: Option<PooledCaches<'_>>,
+    ) -> StorageResult<()> {
+        self.prepared.clear();
+        let mut wanted = BTreeSet::new();
+        let mut bytes = 0usize;
+        for root in roots {
+            if self.prepared.len() == PREPARED_LEAVES {
+                break;
             }
-            ordinals.extend(rows.iter().map(|row| row.ordinal));
+            if root.role != layerfs_content::ObjectRole::InodeLeaf
+                || self.prepared.contains_key(&root.object_id)
+            {
+                continue;
+            }
+            let caches = caches.as_mut().map(|caches| PooledCaches {
+                encoded: &mut *caches.encoded,
+                decoded: &mut *caches.decoded,
+            });
+            let rebuilt =
+                self.rebuild(connection, capacities, ceiling, workspace, *root, caches)?;
+            let ordinals = body_ordinals(rebuilt.read_bodies())?;
+            let more: Vec<u32> = ordinals.difference(&wanted).copied().collect();
+            let size: usize = rebuilt.bodies.iter().map(Vec::len).sum();
+            if !self.prepared.is_empty()
+                && (wanted.len() + more.len() > VALUE_ROOM || bytes + size > PREPARED_BYTES)
+            {
+                break;
+            }
+            wanted.extend(more);
+            bytes += size;
+            self.prepared.insert(root.object_id, rebuilt);
         }
-        let ordinals: Vec<u32> = ordinals.into_iter().collect();
+        if self.prepared.len() < 2 {
+            // One leaf looks up its own values, as before.
+            return Ok(());
+        }
+        let missing: Vec<u32> = wanted
+            .iter()
+            .copied()
+            .filter(|ordinal| !self.values.contains_key(ordinal))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if self.values.len() + missing.len() > VALUE_ROOM {
+            // Dropped whole, as `stored_values` does, then the window's values
+            // are fetched together.
+            self.counters.value_cache_evictions = self
+                .counters
+                .value_cache_evictions
+                .saturating_add(self.values.len() as u64);
+            self.values.clear();
+        }
+        let missing: Vec<u32> = wanted
+            .iter()
+            .copied()
+            .filter(|ordinal| !self.values.contains_key(ordinal))
+            .collect();
+        let found = connection.inode_values(&missing)?;
+        if found.len() != missing.len() {
+            return Err(StorageError::Integrity("metadata value count"));
+        }
+        self.counters.value_lookups = self.counters.value_lookups.saturating_add(1);
+        self.counters.value_rows = self.counters.value_rows.saturating_add(found.len() as u64);
+        self.values.extend(missing.into_iter().zip(found));
+        Ok(())
+    }
+
+    /// [`Self::prepare_leaves`] for a per-object demand (#818 H5), with the
+    /// same window, bounds and calls. A leaf whose rebuild fails, or one of
+    /// whose ordinals the window's lookup finds no stored value for, leaves
+    /// the window and is returned with the failure its own read meets there
+    /// (its read rebuilds it, then looks its values up, the same way); the
+    /// other leaves stay prepared. A failure `ends_demand` names (session,
+    /// transport) and a failed lookup call fail the call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_leaves_each(
+        &mut self,
+        source: &crate::read::Fetch,
+        capacities: &StorageCapacities,
+        ceiling: i64,
+        workspace: &mut DecompressionWorkspace,
+        roots: &[ObjectLocation],
+        mut caches: Option<PooledCaches<'_>>,
+        ends_demand: fn(&StorageError) -> bool,
+    ) -> StorageResult<Vec<(ObjectId, StorageError)>> {
+        self.prepared.clear();
+        let mut failed: Vec<(ObjectId, StorageError)> = Vec::new();
+        let mut window = Vec::new();
+        let mut wanted = BTreeSet::new();
+        let mut bytes = 0usize;
+        for root in roots {
+            if self.prepared.len() == PREPARED_LEAVES {
+                break;
+            }
+            if root.role != layerfs_content::ObjectRole::InodeLeaf
+                || self.prepared.contains_key(&root.object_id)
+                || failed.iter().any(|(id, _)| *id == root.object_id)
+            {
+                continue;
+            }
+            let caches = caches.as_mut().map(|caches| PooledCaches {
+                encoded: &mut *caches.encoded,
+                decoded: &mut *caches.decoded,
+            });
+            let rebuilt = self
+                .rebuild(source, capacities, ceiling, workspace, *root, caches)
+                .and_then(|rebuilt| Ok((body_ordinals(rebuilt.read_bodies())?, rebuilt)));
+            let (ordinals, rebuilt) = match rebuilt {
+                Ok(rebuilt) => rebuilt,
+                Err(error) if ends_demand(&error) => return Err(error),
+                Err(error) => {
+                    failed.push((root.object_id, error));
+                    continue;
+                }
+            };
+            let more: Vec<u32> = ordinals.difference(&wanted).copied().collect();
+            let size: usize = rebuilt.bodies.iter().map(Vec::len).sum();
+            if !self.prepared.is_empty()
+                && (wanted.len() + more.len() > VALUE_ROOM || bytes + size > PREPARED_BYTES)
+            {
+                break;
+            }
+            wanted.extend(more);
+            bytes += size;
+            self.prepared.insert(root.object_id, rebuilt);
+            window.push((root.object_id, ordinals));
+        }
+        if self.prepared.len() < 2 {
+            // One leaf looks up its own values, as before.
+            return Ok(failed);
+        }
+        let missing: Vec<u32> = wanted
+            .iter()
+            .copied()
+            .filter(|ordinal| !self.values.contains_key(ordinal))
+            .collect();
+        if missing.is_empty() {
+            return Ok(failed);
+        }
+        if self.values.len() + missing.len() > VALUE_ROOM {
+            self.counters.value_cache_evictions = self
+                .counters
+                .value_cache_evictions
+                .saturating_add(self.values.len() as u64);
+            self.values.clear();
+        }
+        let missing: Vec<u32> = wanted
+            .iter()
+            .copied()
+            .filter(|ordinal| !self.values.contains_key(ordinal))
+            .collect();
+        let found = source.inode_values_found(&missing)?;
+        self.counters.value_lookups = self.counters.value_lookups.saturating_add(1);
+        self.counters.value_rows = self.counters.value_rows.saturating_add(found.len() as u64);
+        self.values.extend(found);
+        for (id, ordinals) in window {
+            if ordinals
+                .iter()
+                .any(|ordinal| !self.values.contains_key(ordinal))
+            {
+                self.prepared.remove(&id);
+                failed.push((id, StorageError::Integrity("metadata ordinal missing")));
+            }
+        }
+        Ok(failed)
+    }
+
+    /// The physical body and the authenticated canonical bytes of one pooled
+    /// locator, for a Save that reuses the ordinals of the leaf's values.
+    pub(crate) fn leaf_parts_with_caches(
+        &mut self,
+        connection: &dyn Source,
+        capacities: &StorageCapacities,
+        ceiling: i64,
+        workspace: &mut DecompressionWorkspace,
+        root: ObjectLocation,
+        caches: Option<PooledCaches<'_>>,
+    ) -> StorageResult<(Vec<u8>, Vec<u8>)> {
+        self.reconstruct_leaf(connection, capacities, ceiling, workspace, root, caches)
+    }
+
+    fn reconstruct_leaf(
+        &mut self,
+        connection: &dyn Source,
+        capacities: &StorageCapacities,
+        ceiling: i64,
+        workspace: &mut DecompressionWorkspace,
+        root: ObjectLocation,
+        caches: Option<PooledCaches<'_>>,
+    ) -> StorageResult<(Vec<u8>, Vec<u8>)> {
+        if root.role != layerfs_content::ObjectRole::InodeLeaf {
+            return Err(StorageError::Integrity("pooled record role"));
+        }
+        self.chain_encoded = 0;
+        self.chain_canonical = 0;
+        let rebuilt = match self.prepared.remove(&root.object_id) {
+            Some(rebuilt) if rebuilt.chain.first() == Some(&root) => rebuilt,
+            _ => self.rebuild(connection, capacities, ceiling, workspace, root, caches)?,
+        };
+        self.chain_canonical = rebuilt.canonical_work;
+        self.chain_encoded = rebuilt.encoded_work;
+        // One lookup resolves the ordinals of every body this rebuild read.
+        // Each of those elements is then rebuilt to canonical bytes and
+        // checked against its own identity, the root last: a valid dependent
+        // cannot hide a wrong base, and a wrong stored value can only fail
+        // the read. A known base passed the same check when it was kept.
+        let ordinals: Vec<u32> = body_ordinals(rebuilt.read_bodies())?.into_iter().collect();
         let values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]> = ordinals
             .iter()
             .copied()
             .zip(self.stored_values(connection, &ordinals)?)
             .collect();
         let mut canonical = None;
-        for (location, body) in chain.iter().rev().zip(&bodies) {
+        for ((location, body), facts) in rebuilt
+            .chain
+            .iter()
+            .rev()
+            .zip(rebuilt.read_bodies())
+            .zip(&rebuilt.facts)
+        {
             canonical = Some(canonical_from_body(*location, body, &values)?);
+            if let Some(memo) = self.memo.as_mut() {
+                // Authenticated just above, with the chain facts up to here.
+                memo.insert(
+                    location.object_id,
+                    Known {
+                        role: root.role,
+                        bytes: body.clone(),
+                        depth: facts.depth,
+                        canonical: facts.canonical,
+                        encoded: facts.encoded,
+                        highest_pack: facts.highest_pack,
+                    },
+                );
+            }
         }
+        let Rebuilt {
+            mut bodies,
+            root: decoded_id,
+            ..
+        } = rebuilt;
         if decoded_id != Some(root.object_id) {
             return Err(StorageError::Integrity("pooled canonical root"));
         }
@@ -284,7 +644,27 @@ impl PoolReader {
         mut caches: Option<PooledCaches<'_>>,
     ) -> StorageResult<Option<ObjectId>> {
         let record = self.record(connection, workspace, location, caches.as_mut())?;
-        pooled_base(&record)
+        let base = pooled_base(&record)?;
+        if let Some(base) = base {
+            // The depth walk locates `base` next (`DepthCache::cost_of`).
+            self.locate_ahead(connection, workspace, location, base, caches.as_ref())?;
+        }
+        Ok(base)
+    }
+
+    /// Before the walk locates `base`, the base `child`'s record names: lets
+    /// the source locate the deeper bases with it (#768,
+    /// [`Source::locate_ahead`]), from the walk's own pack cache.
+    pub(super) fn locate_ahead(
+        &self,
+        connection: &dyn Source,
+        workspace: &mut DecompressionWorkspace,
+        child: &ObjectLocation,
+        base: ObjectId,
+        caches: Option<&PooledCaches<'_>>,
+    ) -> StorageResult<()> {
+        let packs = caches.map_or(&self.packs, |caches| &*caches.encoded);
+        connection.locate_ahead(child, base, packs, workspace)
     }
 
     pub(super) fn record(
@@ -304,6 +684,16 @@ impl PoolReader {
                 Some(caches) => (&mut *caches.encoded, Some(&mut *caches.decoded)),
                 None => (&mut self.packs, None),
             };
+            // A group the walk has to fetch comes with the groups of its
+            // recorded chain, in one read where the source batches chains
+            // (#768), as the ordinary walk's `group_of` does. A held group
+            // asks nothing, so a walk that a known base stops reads no more.
+            if packs
+                .held(location.pack_id, location.group_number)
+                .is_none()
+            {
+                connection.prefetch_chain(location, packs)?;
+            }
             let (fetched, bytes) =
                 packs.acquire_groups(connection, location.pack_id, &[location.group_number])?;
             if fetched {
@@ -355,7 +745,14 @@ impl PoolReader {
                 return Err(StorageError::Integrity("group body length"));
             }
             let record = crate::encoding::decode::framed_record(&body, location.record_number)?;
-            if record.len() > METADATA_RECORD_LIMIT {
+            // A whole program page is its tag and a canonical page that may itself
+            // reach the metadata record limit (#92).
+            let limit = if crate::encoding::pool::program_page::is_program_role(location.role) {
+                crate::encoding::pool::program_page::PAGE_RECORD_LIMIT
+            } else {
+                METADATA_RECORD_LIMIT
+            };
+            if record.len() > limit {
                 return Err(StorageError::Integrity("pooled record limit"));
             }
             Ok(record.to_vec())
@@ -422,4 +819,17 @@ fn pooled_base(record: &[u8]) -> StorageResult<Option<ObjectId>> {
         leaf::PooledRecord::Full(_) => None,
         leaf::PooledRecord::Delta { base, .. } => Some(base),
     })
+}
+
+/// Every ordinal the pooled bodies name.
+fn body_ordinals(bodies: &[Vec<u8>]) -> StorageResult<BTreeSet<u32>> {
+    let mut ordinals = BTreeSet::new();
+    for body in bodies {
+        let (_, rows) = decode_pooled_body(body)?;
+        if rows.len() > MAXIMUM_LEAF_ROWS {
+            return Err(StorageError::Integrity("pooled row count"));
+        }
+        ordinals.extend(rows.iter().map(|row| row.ordinal));
+    }
+    Ok(ordinals)
 }

@@ -106,7 +106,7 @@ pub fn genesis(stack: LayerStackId, root: ObjectId) -> LayerId {
 pub mod sqlite {
     use layerfs_history::{HistoryCatalogConfig, HistoryError, HistoryResult};
     use layerfs_persistence::{
-        Handles, HistoryProvider, PersistenceConfig, SqlitePersistenceProfile,
+        HistoryProvider, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
     };
     use layerfs_storage::StoragePolicy;
     pub type SqliteCatalog = HistoryProvider;
@@ -114,9 +114,8 @@ pub mod sqlite {
         path: &std::path::Path,
         config: &HistoryCatalogConfig,
     ) -> HistoryResult<SqliteCatalog> {
-        Handles::create(
-            PersistenceConfig::sqlite(path)
-                .with_sqlite_profile(SqlitePersistenceProfile::Disposable),
+        SqliteHandles::create(
+            PersistenceConfig::sqlite(path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
             StoragePolicy::frozen_default(),
             config,
         )
@@ -128,9 +127,8 @@ pub mod sqlite {
         binding: &[u8],
         cursor: [u8; 32],
     ) -> HistoryResult<SqliteCatalog> {
-        Handles::open_read_only(
-            PersistenceConfig::sqlite(path)
-                .with_sqlite_profile(SqlitePersistenceProfile::Disposable),
+        SqliteHandles::open_read_only(
+            PersistenceConfig::sqlite(path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
             binding,
             cursor,
         )
@@ -138,3 +136,9 @@ pub mod sqlite {
         .map_err(|_| HistoryError::Integrity("persistence open"))
     }
 }
+
+pub mod doctor;
+pub mod marks;
+pub mod metrics;
+pub mod pg;
+pub mod upgrade;

@@ -62,6 +62,18 @@ impl ObjectRole {
         }
     }
 
+    /// Whether a canonical body of this role names other objects.
+    ///
+    /// A role without logical references is fully described by its identity,
+    /// stored width and delta base, so a mark never decodes its payload. This
+    /// is what makes the object closure metadata-only for file payloads.
+    pub const fn has_references(self) -> bool {
+        !matches!(
+            self,
+            Self::WholeFile | Self::Chunk | Self::Symlink | Self::DirectoryLeaf
+        )
+    }
+
     /// Rebuilds a role from its persisted code.
     pub const fn from_code(code: u8) -> ContentResult<Self> {
         match code {
@@ -127,7 +139,7 @@ impl FinalizedObject {
         timing: layerfs_telemetry::timer::TimingScope<'_>,
     ) -> ContentResult<Self> {
         let references =
-            super::admission::references(id, role, &canonical, policy, inode_scope, timing)?;
+            crate::verify::decode::references(id, role, &canonical, policy, inode_scope, timing)?;
         Ok(Self {
             id,
             role,
@@ -160,7 +172,20 @@ impl FinalizedObject {
         root_serial: u64,
         timing: layerfs_telemetry::timer::TimingScope<'_>,
     ) -> ContentResult<()> {
-        super::context::validate(self, provider, policy, inode_scope, root_serial, timing)
+        crate::verify::validate(self, provider, policy, inode_scope, root_serial, timing)
+    }
+
+    /// Validates direct stored children even when no owning history survives.
+    /// Checks roles, grammar, child summaries, content kinds and attributes.
+    /// Root-serial binding rules require separate whole-root qualification;
+    /// this method neither fabricates that context nor asserts reachability.
+    pub fn validate_stored_children(
+        &self,
+        provider: &dyn crate::object::AuthenticatedObjects,
+        policy: crate::policy::ConstructionPolicy,
+        timing: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<()> {
+        crate::verify::validate_unbound(self, provider, policy, timing)
     }
 
     /// Attaches the direct logical references this object was built from.

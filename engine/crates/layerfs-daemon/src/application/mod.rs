@@ -1,16 +1,14 @@
 //! Production direct-Store daemon startup/control, with no command supervisor.
-mod bodies;
-mod cli;
-mod config;
-mod connection;
-mod diagnostics;
+pub(crate) mod connection;
 mod failure;
-mod filesystem;
-mod idle;
-mod owner;
-mod serve;
-pub use cli::main;
-pub use diagnostics::resources::{ResourceDiagnosticError, ResourceFailure, ResourceObservation};
-pub(crate) use diagnostics::{commit_parts, namespace_values, storage_values};
+#[doc(hidden)]
+pub mod internals;
+pub(crate) mod observed;
+pub(crate) mod startup;
+pub use connection::retained::{RetainedFailure, RetainedSnapshot};
 pub use failure::{ApplicationError, ConnectionFailure};
-pub use owner::Application;
+pub(crate) use observed::records::{commit_parts, namespace_values, storage_values};
+pub use observed::resources::{ResourceDiagnosticError, ResourceFailure, ResourceObservation};
+pub use startup::cli::{main, NEW_SESSION};
+pub use startup::idle::IDLE_EXIT;
+pub use startup::lifecycle::Application;

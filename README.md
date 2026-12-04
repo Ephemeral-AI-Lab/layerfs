@@ -24,36 +24,93 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <a href="https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/version-1.1.0-2f6fde.svg" alt="1.1.0"></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20via%20DSH%20%7C%20Windows%20via%20WSL2-555.svg" alt="Linux, macOS through DSH, and Windows through WSL2 on current main">
+  <a href="https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2"><img src="https://img.shields.io/badge/version-2.0.0--rc.2%20pre--release-2f6fde.svg" alt="2.0.0-rc.2 pre-release"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20via%20WSL2%20(no%20Sandbox)-555.svg" alt="Linux and macOS; Windows through WSL2 for Store calls, with no Sandbox">
   <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-> [!NOTE]
-> LayerFS 2.0.0 development happens on the
-> [`layerfs_v2_0_0`](https://github.com/Ephemeral-AI-Lab/layerfs/tree/layerfs_v2_0_0) branch.
-> Check there for the latest 2.0.0 work.
-
 https://github.com/user-attachments/assets/70c25887-86a1-4d81-bd78-571cf1c09a18
 
-> **Status:** [LayerFS 1.1.0](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.1.0),
-> released as source: the JavaScript API split into `@layerfs/agent`, `@layerfs/backend`
-> and `@layerfs/runtime` under [`api/`](api/README.md), plus the `layerfs` command. It breaks
-> code written for 1.0.0; see the [release record](docs/release-notes/1.1.0/README.md).
-> The results below are 1.0.0's, measured on `main` at `e5c7aaae05`. The Store runs in its Disposable profile only, with no
-> crash or power-loss durability: use LayerFS for agent work and its history, not
-> as the only copy of data you cannot rebuild.
+> **Status:** this is **LayerFS 2.0.0, out as the pre-release
+> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)**
+> ([release record](docs/release-notes/2.0.0/README.md)). Not every release gate has run
+> yet; the record says what was verified and what was not. 2.0 breaks 1.1.0 code, homes
+> and Stores, with no conversion: see the [migration guide](docs/versioned/2.0.0/migration.md).
+> The last stable release is [LayerFS 1.1.0](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.1.0).
+>
+> A SQLite Store opens with the Normal profile (WAL, `synchronous=NORMAL`), whose safety
+> gate has not run, so no power-loss durability is claimed: use LayerFS for agent work and
+> its history, not as the only copy of data you cannot rebuild.
 
-Since 1.1.0, LayerFS also supports native Windows dsh Live through WSL2 and its own Linux Docker Engine; see the [Windows setup](https://github.com/Ephemeral-AI-Lab/dsh-layerfs#windows-live).
+## What's new in 2.0
+
+- **Machines: your host, Docker, Apple container and Lima.** Sandboxes run on this host
+  with no VM, in Docker, or in Apple container and Lima VMs that LayerFS creates, starts
+  and stops by name, each with its own CPUs, memory and disk (macOS). One `machine`
+  family covers them all: images, usage, logs, files and a doctor.
+- **A control plane with no server.** Machines, Stores, projects, Sandboxes and backups
+  are records in one home. Every call finds its route from those records: Store calls
+  run in your process or in the right machine's worker, Workspace calls reach the right
+  daemon, and workers and daemons start when a call needs them.
+- **Two Store backends: SQLite and PostgreSQL.** A SQLite Store is one file, opened
+  in-process with no database server. A PostgreSQL Store is one shared database that
+  every attached machine works on, with a Workspace Commit in 3 round trips. Projects,
+  Branches, files and Workspaces work the same on both.
+- **Compaction.** `store compact` rebuilds a Store from its live history and gives back
+  its dead bytes, on SQLite and PostgreSQL alike, in bounded memory, with progress, and
+  without changing the Store format.
+- **Backups to Cloudflare R2 and MinIO.** Back up a SQLite Store to a bucket from
+  whichever machine holds it, and restore it on this host; the restore verifies what it
+  downloaded before installing it, and a doctor checks each bucket.
+- **Host mode.** `workspace mount <project> <branch> --host` mounts a full writable
+  Workspace on this host as you, with no Sandbox to start: loopback NFS on macOS, FUSE
+  on Linux.
+- **Sandboxes as named environments.** A Sandbox is bound to no project and runs one
+  daemon for each Store mounted in it. It reports CPU, memory and pids per Workspace,
+  cancels running commands on request, and every Sandbox outside `macos-host` gets a
+  network of its own.
+- **One call table, every language.** 85 calls in ten families with the same arguments,
+  answers and refusals in the native `layerfs` command, Node (`@layerfs/node`) and an
+  MCP server ([`api/`](api/README.md)). The 2.0.0 release also shipped a Python package;
+  it has since been removed. A
+  refusal comes with its fix where there is one, and six doctors check a home without
+  changing it.
+
+The [2.0.0 manual](docs/versioned/2.0.0/README.md) has the details, and its
+[limitations](docs/versioned/2.0.0/limitations.md) what is not built or not verified.
 
 <a id="get-started"></a>
-## Try it with LayerFS × DSH
+## Get started
+
+Build the `layerfs` command from this checkout (`cargo +1.85.1 build -p layerfs-cli`),
+then, in a private root:
+
+```bash
+export LAYERFS_ROOT=/tmp/demo
+layerfs home init
+layerfs store create shop
+layerfs project init shop/api /tmp/demo/src          # import a folder as project api of Store shop
+layerfs branch fork shop/api agent main
+echo "# Shop API" | layerfs file write shop/api agent /README.md -m "Update the title"
+layerfs workspace mount shop/api agent --host        # a full writable tree, no Sandbox
+layerfs workspace exec host:agent 'echo hello > out.txt'
+layerfs workspace commit host:agent -m "test output"
+layerfs workspace unmount host:agent
+layerfs branch publish shop/api agent
+```
+
+Every call answers JSON; `layerfs help` lists them all. The
+[quickstart](docs/versioned/2.0.0/quickstart.md) walks through the same steps with their
+answers, Sandboxes, and the same flow in JavaScript and Python. Host mode and Sandboxes
+need the LayerFS daemon of the same build.
+
+### Try it with LayerFS × DSH
 
 <p align="center">
   <a href="https://github.com/Ephemeral-AI-Lab/dsh-layerfs#readme"><img src="docs/assets/readme/layerfs-x-dsh.svg" alt="LayerFS × DSH: the LayerFS logo and the DeepSeek Harness logo" width="220"></a>
 </p>
 
-LayerFS runs today through **LayerFS × DSH**, the `dsh-layerfs` plugin for
+To see agents use it, try **LayerFS × DSH**, the `dsh-layerfs` plugin for
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). Agents in a dsh
 session fork Branches, test them in Sandboxes, merge and publish, and the **Work** and
 **History** tabs show every agent's Branch, live.
@@ -117,10 +174,12 @@ session fork Branches, test them in Sandboxes, merge and publish, and the **Work
 </p>
 <p align="center"><sub>Agents fork Branches, work in Workspaces inside Sandboxes, commit, merge and publish to <code>main</code>. The history grows as they go.</sub></p>
 
-## Results
+## Results (1.0.0)
 
-Every suite ran once on `main` at `e5c7aaae05` through the JavaScript SDK. Each
-row links to its method, environment and receipts.
+Every suite ran once on `main` at `e5c7aaae05` through the 1.0.0 JavaScript SDK, with
+the then-Disposable Store profile (`synchronous=OFF`). They have not been re-run on 2.0,
+which makes no new performance claim. Each row links to its method, environment and
+receipts.
 
 | Suite | What it measures | LayerFS 1.0.0 |
 | --- | --- | --- |
@@ -144,14 +203,19 @@ measurements, not a guarantee for your workload. Earlier fs-bench-pro results:
 
 ```text
 agent tool call
- ├─ file tool (read, write, edit, grep …) ── SDK, in process ──────► Store
+ ├─ file tool (read, write, edit, grep …) ── file calls ───────────► Store
  └─ Bash ── mount ─► exec ─► commit ─► unmount                       ▲
-             └─ Workspace: FUSE view in a Sandbox's daemon ───────────┘
+             └─ Workspace: a FUSE or NFS view served by the daemon ───┘
+                of its Store, in a Sandbox or on the host
                 (committed root + its own overlay)
 ```
 
-- **Store.** One SQLite file holds every Branch, Commit and content object. Each
-  daemon and SDK process opens it directly; there is no database server.
+- **Store.** One database holds every Branch, Commit and content object: a SQLite
+  file on one machine, or a PostgreSQL database. Daemons and callers open it
+  directly; a SQLite Store needs no database server.
+- **Machine and Sandbox.** A machine is where commands run: this host, `docker`,
+  or an Apple container or Lima VM. A Sandbox is a named environment on a machine;
+  host mode mounts with no Sandbox.
 - **Branch, Commit, Layer.** A Branch is a writable line of Commits. Publishing a
   Branch to `main` adds a Layer. Content is chunked and stored once.
 - **Workspace.** A mount binds the whole committed tree without copying it. Writes
@@ -160,7 +224,7 @@ agent tool call
 - **Conflict.** Two Commits that change the same file are refused with
   `Conflict`, unless a `.lww` rule says the newest edit wins. Publishing a
   stale Branch is different: it may skip newer `main` Layers; merge `main` into
-  the Branch first ([publish semantics](.agents/skills/layerfs-js-sdk/references/methods/branch.md)).
+  the Branch first ([publish semantics](docs/architecture/api/sdk/branch.md#branchpublish)).
 
 ## Prior art
 
@@ -177,8 +241,8 @@ writable tree, and every result becomes a Commit on a Branch in one shared Store
 | **[try](https://github.com/binpash/try)** | Run a command against an overlay of your system, then inspect, apply or discard what it changed | `try` works on one machine with one overlay at a time. LayerFS keeps every result as a Commit, and lets many agents branch from any of them and share one Store |
 | **Apiary and virtual layered file systems** (Potter and Nieh, [USENIX ATC 2010](https://www.usenix.org/conference/usenix-atc-10/apiary-easy-use-desktop-application-fault-containment-commodity-operating), [LISA 2011](https://www.usenix.org/legacy/event/lisa11/tech/full_papers/Potter.pdf)) | Ephemeral containers that start instantly over shared layered filesystems | Apiary isolates desktop applications. LayerFS's target is agent tool calls whose results are kept, branched and merged as history |
 
-**Use something else** if you need crash or power-loss durability (the Store runs
-in its Disposable profile only), full POSIX node types, or top sequential I/O
+**Use something else** if you need power-loss durability (the Store's Normal
+profile claims none yet), full POSIX node types, or top sequential I/O
 bandwidth ([fio](https://layerfs.ai/benchmarks/fio/)). For a few long-lived
 checkouts on one machine, Btrfs snapshots or Git worktrees may be all you need.
 
@@ -186,10 +250,11 @@ checkouts on one machine, Btrfs snapshots or Git worktrees may be all you need.
 
 | | |
 | --- | --- |
-| Docs | [LayerFS × DSH guide](https://github.com/Ephemeral-AI-Lab/dsh-layerfs#readme) · [layerfs.ai/docs](https://layerfs.ai/docs/) · [Core ideas](https://layerfs.ai/docs/core-ideas/) · [JavaScript SDK guide](api/README.md) |
+| 2.0 | [Manual](docs/versioned/2.0.0/README.md) · [Quickstart](docs/versioned/2.0.0/quickstart.md) · [All calls](docs/versioned/2.0.0/calls.md) · [Limitations](docs/versioned/2.0.0/limitations.md) · [Migrating from 1.1.0](docs/versioned/2.0.0/migration.md) · [Node, Python and the command](api/README.md) |
+| Docs | [LayerFS × DSH guide](https://github.com/Ephemeral-AI-Lab/dsh-layerfs#readme) · [layerfs.ai/docs](https://layerfs.ai/docs/) · [Core ideas](https://layerfs.ai/docs/core-ideas/) · [Architecture](docs/architecture/README.md) |
 | Concepts | [Core concepts](docs/general/concepts.md) · [Documentation index](docs/README.md) |
 | Benchmarks | [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/) |
-| Release | [1.1.0 release record](docs/release-notes/1.1.0/README.md) · Previous: [1.0.0 release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.0.0) and its [plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/1.0/README.md); [0.1.7 release record](docs/release-notes/0.1.7/README.md) and its [manual](docs/versioned/0.1.7/README.md) |
+| Release | [2.0.0 pre-release record](docs/release-notes/2.0.0/README.md) · Previous: [1.1.0 release record](docs/release-notes/1.1.0/README.md); [1.0.0 release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.0.0) and its [plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/1.0/README.md); [0.1.7 release record](docs/release-notes/0.1.7/README.md) and its [manual](docs/versioned/0.1.7/README.md) |
 
 ## Community
 

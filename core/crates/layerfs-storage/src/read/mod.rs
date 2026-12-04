@@ -1,14 +1,17 @@
 //! Authenticated bounded reads over the persistence ports.
 
-mod counters;
-mod fetch;
 mod length;
-mod locator_cache;
 mod objects;
-mod prefetch;
+pub(crate) mod prefetch;
 mod provider;
-mod units;
+pub(crate) mod source;
 
-pub use counters::Diagnostics;
-pub(crate) use fetch::Fetch;
+pub(crate) use length::canonical as canonical_lengths;
+pub use objects::call_failure;
+pub(crate) use prefetch::chains as prefetch_chains;
 pub use provider::{KeptReads, ReadCache, Reader};
+pub use source::captured::CapturedLocators;
+pub(crate) use source::captured::LocatorMode;
+pub use source::counters::Diagnostics;
+pub(crate) use source::fetch::Fetch;
+pub(crate) use source::hints::hint_failure;

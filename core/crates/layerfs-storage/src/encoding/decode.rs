@@ -55,8 +55,22 @@ impl GroupCache {
         Some(&entry.body)
     }
 
-    /// Retains authenticated decoded input within the same byte allowance.
-    /// Duplicate immutable input is idempotent; changed or oversized input fails.
+    /// Borrows retained input without recording recency: for a guess that
+    /// must leave the cache as it found it (`read/hints.rs` `chain_ahead`).
+    pub(crate) fn peek(&self, pack_id: i64, group_number: usize) -> Option<&[u8]> {
+        self.bodies
+            .get(&(pack_id, group_number))
+            .map(|entry| entry.body.as_slice())
+    }
+
+    /// Retains decoded input within the same byte allowance, evicting the least
+    /// recently used bodies. What the input is depends on the owner: a reader's
+    /// or Save's cache holds bodies its decoding authenticated, while the
+    /// private per-call cache of `read/hints.rs` `chain_ahead` (filled through
+    /// `delta::read::cached_base`) holds unauthenticated bytes for guesses that
+    /// nothing trusts; no other owner reads it and it is dropped when that call
+    /// returns. Duplicate immutable input is idempotent; changed or oversized
+    /// input fails.
     pub fn insert(
         &mut self,
         pack_id: i64,
@@ -275,6 +289,24 @@ fn decode_payload(
         (true, None) => Err(StorageError::Integrity("prefix record without base bytes")),
         (false, Some(_)) => Err(StorageError::Integrity("FULL record with base bytes")),
     }
+}
+
+/// Number of framed records in one group body, with the group directory
+/// validated exactly as [`framed_record`] validates it.
+pub fn framed_record_count(group: &[u8]) -> StorageResult<usize> {
+    if group.len() < 4 {
+        return Err(StorageError::Integrity("group framing"));
+    }
+    let count = u32::from_le_bytes(
+        group[..4]
+            .try_into()
+            .map_err(|_| StorageError::Integrity("group record count"))?,
+    ) as usize;
+    let ends = group
+        .get(4..4 + 4 * count)
+        .ok_or(StorageError::Integrity("group record directory"))?;
+    record_range(count, ends, group.len(), 0)?;
+    Ok(count)
 }
 
 /// Extracts one framed record from a group body.

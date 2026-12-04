@@ -1,0 +1,101 @@
+//! Real native runtime lifecycle and partial launch custody through the
+//! Runtime enum (records layout 4: an environment, then one Store's daemon
+//! in it). Native is macOS only (#533 O27).
+#![cfg(target_os = "macos")]
+use layerfs_sandbox::process::ProcessProvider;
+use layerfs_sandbox::{
+    CommandIdentity, Daemon, Image, LaunchPhase, LaunchRequest, ProviderLaunchOptions, Runtime,
+};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+/// The native runtime this host offers, over `root`.
+fn native(root: &std::path::Path) -> Runtime {
+    Runtime::Process(ProcessProvider::new(root).unwrap())
+}
+
+#[test]
+fn runtime_preserves_partial_launch_owner_and_reopens_the_exact_process() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("layerfs-provider-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    let binary = base.join("daemon");
+    fs::write(
+        &binary,
+        "#!/bin/sh\necho LAYERFS_DAEMON_LISTEN 127.0.0.1:40404\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let provider = native(&base);
+    assert_eq!(provider.capabilities().unwrap().name, "process-macos");
+    let request = |name: &str| LaunchRequest {
+        name: name.into(),
+        daemon_executable: binary.clone(),
+        daemon_config: b"private setup".to_vec(),
+        labels: vec![],
+        startup_timeout: Duration::from_secs(2),
+        options: ProviderLaunchOptions::Local {
+            command_identity: CommandIdentity {
+                uid: nix::unistd::Uid::effective().as_raw(),
+                gid: nix::unistd::Gid::effective().as_raw(),
+            },
+            environment: vec![],
+            mount_home: Some(base.join("home")),
+        },
+    };
+    // the environment: folders only, no daemon of its own
+    let mut env = provider.launch(request("box")).unwrap();
+    env.live().unwrap();
+    // one Store's daemon in it, reopened as that exact process
+    let mut daemon = provider.start_daemon(&env, request("shop")).ok().unwrap();
+    assert!(daemon.directory().ends_with("daemon/shop"));
+    let id = daemon.identity();
+    let record = daemon.local_record().unwrap();
+    let reopened = Daemon::reopen(daemon.directory().to_path_buf(), id, &record, true).unwrap();
+    assert_eq!(reopened.identity(), id);
+    assert_eq!(reopened.endpoint().unwrap(), daemon.endpoint().unwrap());
+    drop(reopened);
+    daemon.stop(1).unwrap();
+    let directory = daemon.directory().to_path_buf();
+    assert!(Daemon::reopen(directory, id, &record, true)
+        .err()
+        .unwrap()
+        .container_stopped());
+    daemon.delete().unwrap();
+    // a daemon that does not listen keeps what it made for one stop
+    fs::write(&binary, "#!/bin/sh\nexit 3\n").unwrap();
+    let failure = provider
+        .start_daemon(&env, request("failure"))
+        .err()
+        .unwrap();
+    assert_eq!(failure.phase, LaunchPhase::Listener);
+    let mut partial = failure.daemon.expect("created resource retained");
+    partial.stop(1).unwrap();
+    partial.delete().unwrap();
+    let mut invalid = request("../escape");
+    invalid.daemon_config = b"NEVER_PRINT_THIS_SECRET".to_vec();
+    assert!(!format!("{invalid:?}").contains("NEVER_PRINT_THIS_SECRET"));
+    assert_eq!(
+        provider.start_daemon(&env, invalid).err().unwrap().phase,
+        LaunchPhase::Validate
+    );
+    let mut wrong_options = request("wrong-options");
+    wrong_options.options = ProviderLaunchOptions::Namespaces {
+        command_identity: CommandIdentity { uid: 501, gid: 20 },
+        environment: vec![],
+        image: Image::parse(&format!("sha256:{}", "b".repeat(64))).unwrap(),
+        archive: "/does-not-exist/image.tar".into(),
+        closed_ports: Vec::new(),
+        image_environment: Vec::new(),
+    };
+    assert_eq!(
+        provider.launch(wrong_options).err().unwrap().phase,
+        LaunchPhase::Validate
+    );
+    env.stop(1).unwrap();
+    env.delete().unwrap();
+    assert!(env.live().is_err());
+    fs::remove_dir_all(base).unwrap();
+}

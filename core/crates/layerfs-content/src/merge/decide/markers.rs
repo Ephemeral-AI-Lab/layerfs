@@ -1,0 +1,175 @@
+//! Unresolved marker blocks in named files of one root.
+
+use std::io::{self, Write};
+use std::str;
+
+use layerfs_telemetry::timer::{Active, TimingScope};
+
+use super::text::{has_markers, MarkerBlock};
+use crate::compare::memo::Memo;
+use crate::compare::text::{as_text, MAXIMUM_TEXT_BYTES};
+use crate::compare::tree::TreeTable;
+use crate::error::{ContentError, ContentResult};
+use crate::file::mapping::{PageCache, RangeCursor};
+use crate::file::FileView;
+use crate::filesystem::name::path::PathName;
+use crate::filesystem::FilesystemRootId;
+use crate::object::inode_leaf::InodeKind;
+use crate::object::{AuthenticatedObjects, ObjectId};
+
+/// Bounds what a scan reads past its first NUL or invalid UTF-8 byte (#981);
+/// the windows share one mapping walk, so none descends from the root again.
+const SCAN_WINDOW_BYTES: u64 = 1 << 20;
+
+/// The named paths that are text files holding a complete marker block in
+/// `root`, in the given order. Absent and other paths are skipped.
+pub fn paths_with_markers(
+    reader: &dyn AuthenticatedObjects,
+    root: FilesystemRootId,
+    paths: &[String],
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<Vec<String>> {
+    // Path lookups share their upper tree pages through one memo (#272);
+    // file payload is read past it, so it never holds file bytes.
+    let pages = Memo::new(reader);
+    let tree = TreeTable::open(&pages, root)?;
+    let mut out = Vec::new();
+    'paths: for path in paths {
+        let mut serial = tree.root_serial();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            match tree.lookup(&pages, serial, &PathName::new(name)?)? {
+                Some(child) => serial = child,
+                None => continue 'paths,
+            }
+        }
+        let Some(value) = tree.value(&pages, serial)? else {
+            continue;
+        };
+        if value.kind != InodeKind::RegularFile {
+            continue;
+        }
+        let marked = timing
+            .child("markers.read")
+            .run(|scope| file_has_markers(reader, value.content_root, scope))?;
+        if marked {
+            out.push(path.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn file_has_markers(
+    reader: &dyn AuthenticatedObjects,
+    root: ObjectId,
+    scope: &TimingScope<'_, Active>,
+) -> ContentResult<bool> {
+    let canonical = scope
+        .child("content.acquire")
+        .run(|_| reader.read_canonical(root))?;
+    let view = FileView::from_canonical(root, canonical)?;
+    if let Some(bytes) = view.whole_file_bytes()? {
+        return Ok(as_text(bytes).is_some_and(has_markers));
+    }
+    let len = view.logical_len();
+    if len <= MAXIMUM_TEXT_BYTES {
+        let mut bytes = Vec::new();
+        scope
+            .child("content.traverse")
+            .run(|traverse| view.read_range(reader, 0..len, &mut bytes, traverse))?;
+        return Ok(as_text(&bytes).is_some_and(has_markers));
+    }
+
+    scope.child("content.traverse").run(|traverse| {
+        let state = view.file_state()?.ok_or(ContentError::WrongLogicalRole)?;
+        let mut pages = PageCache::new();
+        let mut cursor = RangeCursor::new(reader, state, &mut pages, traverse)?;
+        // Mapping pages are fetched ahead to the end; payload never is.
+        cursor.read_ahead_to(len);
+        let mut scan = MarkerScan::default();
+        let mut start = 0;
+        // A NUL or invalid UTF-8 byte settles the answer: stop after its window.
+        while start < len && !scan.binary {
+            let end = start.saturating_add(SCAN_WINDOW_BYTES).min(len);
+            cursor.read_segment(start..end, &mut scan, &mut pages)?;
+            start = end;
+        }
+        Ok(scan.finished())
+    })
+}
+
+/// Validates the file as text and drains every range after a complete block,
+/// so a late provider error still refuses. The caller stops at the first
+/// window with a NUL or invalid UTF-8 byte: no later byte can make it text.
+#[derive(Default)]
+struct MarkerScan {
+    block: MarkerBlock,
+    line: [u8; MarkerBlock::LINE_PREFIX],
+    line_len: usize,
+    utf8: [u8; 4],
+    utf8_len: usize,
+    binary: bool,
+}
+
+impl MarkerScan {
+    fn validate_utf8(&mut self, mut bytes: &[u8]) -> bool {
+        if self.utf8_len != 0 {
+            // An incomplete suffix accepted by from_utf8 starts with a valid
+            // leading byte. Finish that character with at most three bytes.
+            let width = self.utf8[0].leading_ones() as usize;
+            let take = (width - self.utf8_len).min(bytes.len());
+            let end = self.utf8_len + take;
+            self.utf8[self.utf8_len..end].copy_from_slice(&bytes[..take]);
+            if let Err(error) = str::from_utf8(&self.utf8[..end]) {
+                self.utf8_len = end;
+                return error.error_len().is_none();
+            }
+            self.utf8_len = 0;
+            bytes = &bytes[take..];
+        }
+        match str::from_utf8(bytes) {
+            Ok(_) => true,
+            Err(error) if error.error_len().is_none() => {
+                let tail = &bytes[error.valid_up_to()..];
+                self.utf8[..tail.len()].copy_from_slice(tail);
+                self.utf8_len = tail.len();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn finished(mut self) -> bool {
+        !self.binary && self.utf8_len == 0 && self.block.line(&self.line[..self.line_len])
+    }
+}
+
+impl Write for MarkerScan {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.binary || bytes.contains(&0) || !self.validate_utf8(bytes) {
+            self.binary = true;
+            return Ok(bytes.len());
+        }
+        if matches!(self.block, MarkerBlock::Complete) {
+            return Ok(bytes.len());
+        }
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            let line_end = part.strip_suffix(b"\n");
+            let part = line_end.unwrap_or(part);
+            let end = self.line_len + part.len().min(self.line.len() - self.line_len);
+            self.line[self.line_len..end].copy_from_slice(&part[..end - self.line_len]);
+            self.line_len = end;
+            if line_end.is_some() {
+                let complete = self.block.line(&self.line[..self.line_len]);
+                self.line_len = 0;
+                if complete {
+                    break;
+                }
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

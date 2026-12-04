@@ -12,7 +12,27 @@
   `792715f00a` (see [the docs entry point](../README.md#removed-roadmap-and-raw-evidence)).
   Do not commit raw run output (`.json`, `.jsonl`, logs, databases) as
   documentation; keep the `.md` record and link to retained evidence.
+- `core/docs/` was removed by #671; its records stay at commit `af2ad92bce`.
+  New issue, fix and decision records go in the GitHub issue or pull request,
+  not in the tree. One exception, by owner decision (2026-11-14): the
+  garbage-collection design for layerfs-project#41 lives at
+  `core/docs/issues/project-41/LayerFS-GC-spec.md` until the feature lands
+  and its architecture pages replace it.
+- `docs/architecture/<layer>/` is the maintained design reference for the
+  current source, one folder per topic of `core`, `engine`, `control` and
+  `api`, with cross-layer flows under `docs/architecture/flows/`. A change that
+  alters a component's boundary, format, algorithm or named limit updates its
+  page in the same commit.
 - `docs/general/` contains maintained project practices and concepts.
+- `docs/lesson/<category>/` contains lessons: one short rule per file, learned
+  in merged work or a measured finding (open ones marked open) and indexed by
+  category and symptom in
+  [the lesson index](../lesson/README.md). Lessons are informative, never
+  override AGENTS.md or a policy, and are not product contracts.
+- `docs/recursive_development/` is a skill (`SKILL.md` and `references/`) for
+  developing projects inside LayerFS, LayerFS itself included: layouts per
+  language, the workflow and measured costs. Informative, not a product
+  contract.
 - `docs/plugins/` contains the plugin listing guide, its template and checker;
   the listings themselves are `plugins/<plugin-id>/` at the repository root.
 - `docs/research/` contains informative studies and historical design material.
@@ -30,8 +50,11 @@ Status: Release candidate for LayerFS <release>.
 Status: Current planning checklist; no release candidate exists.
 Status: Dated planning checkpoint; not release evidence or a product contract.
 Status: Current general guide.
+Status: Current architecture guide for LayerFS <release>; maintained with the source.
+Status: Outline; planned architecture page, not yet written. Not a product contract.
 Status: Proposal; target LayerFS <release>; not a released contract.
 Status: Research; informative and not a product contract.
+Status: Lesson; distilled from merged work, informative and not a product contract.
 Status: Archived; retained for historical evidence only.
 ```
 

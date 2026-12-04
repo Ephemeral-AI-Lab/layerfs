@@ -1,384 +1,399 @@
 ---
 name: layerfs-js-sdk
-description: Use when building, editing, testing or inspecting a project through LayerFS with the JavaScript SDK (`@layerfs/agent`) from the command line. Activates on LayerFS projects, Branches, Commits, Workspaces or Sandboxes; `LayerFS.open`, `LayerFS.init`, `layerfs.project.*`, `layerfs.fs.*`, `layerfs.branch.*`, `layerfs.sandbox.*` or `layerfs.workspace.*` calls; running npm install, build or tests inside a mounted Workspace; or resolving LayerFS Conflict, Dirty or Busy refusals.
+description: Use when building, editing, testing or inspecting a project through LayerFS 2.0 with the `@layerfs/node` package (`import layerfs from "@layerfs/node"`) or the `layerfs` command. Activates on LayerFS projects (`<store>/<project>`), Branches, Commits, Workspaces or Sandboxes; `layerfs.file.*`, `layerfs.branch.*`, `layerfs.commit.*`, `layerfs.sandbox.*`, `layerfs.workspace.*` or `layerfs.project.*` calls such as `layerfs.file.edit`, `layerfs.commit.diff`, `layerfs.sandbox.create`, `layerfs.workspace.mount`, `layerfs.workspace.exec`, `layerfs.workspace.status`, `layerfs.workspace.commit` or `layerfs.branch.publish`; `layerfs file read …`-style commands; running npm install, build or tests inside a mounted Workspace; or resolving LayerFS `Conflict`, `Dirty`, `InUse`, `Busy` or `InvalidInput` refusals (`LayerFSError`).
 ---
 
-# LayerFS JavaScript SDK
+# LayerFS: working on a project
 
-> **Status:** Current general guide for the current SDK source. Base example
-> outputs were captured live in issue #334 Phase A at `b30e4fb8f`; the
-> Workspace API and idle close are #373's (section 8 of
-> [its design](../../../core/docs/issues/373/README.md)). The `@layerfs/agent`
-> package, its client factories and the `sandbox` methods are #428's
-> ([its design](../../../core/docs/issues/428/layerfs-agent.md)). There is no
-> placement since 2026-10-23 (owner): a mount names its Sandbox.
+> **Status:** Current general guide for the LayerFS 2.0 call surface: 83
+> calls in 10 families. Sources: the built call table (`layerfs help --json`;
+> one file per call, `api/crates/layerfs-api/src/<family>/<call>.rs`), the
+> frozen spec rows
+> ([calls.json](../../../core/docs/issues/call-surface-2-0/calls.json),
+> [decisions](../../../core/docs/issues/call-surface-2-0/DECISIONS.md)), the
+> package (`api/node/src/index.js`) and the manual's
+> [calls page](../../../docs/versioned/2.0.0/calls.md). Outputs below were
+> printed by the built `layerfs` command (2.0.0) on a throwaway home on
+> macOS (`native` machine) on 2026-11-18; ids are shortened. The Node
+> package makes the same call into the same library and answers the same
+> objects; the Node snippets themselves were not run in that pass.
 
-Your project lives in LayerFS, not on your local disk. You read and change it through
-the SDK, from small Node scripts you run with `node`.
+Your project lives in LayerFS, not on your local disk. You read and change it
+through LayerFS calls: from a Node script, or one call at a time with
+the `layerfs` command. Both make the same call into the same library, so
+arguments, answers and refusals are the same.
 
 ## Inside an integration: start here
 
-An integration is a host that runs you with a LayerFS project already set up. When it
-has, its own instructions name the project, how to import the SDK and how to run the
-`layerfs` command. Use those, and skip [Import the SDK](#import-the-sdk),
-[Connect to a project](#connect-to-a-project) and `LayerFS.init`:
+An integration is a host that runs you with a LayerFS project already set up. Its
+instructions name the project (`<store>/<project>`, such as `shop/api`), your
+Branch, your Sandbox and how to reach the package or the command.
 
-- The SDK reads every setting from `LAYERFS_*` variables, which the integration provides.
-  `LayerFS.open(<project>)` needs nothing else.
-- If the SDK's location is given in a variable, import it with `await import(<path>)` in a
-  module script. A static `import` of a variable is a syntax error.
-- Don't look into Docker, Store containers, Store files or the integration host's source.
-  Nothing there helps, and the SDK is the only way in.
-- Your current folder is for temporary files only: your scripts, notes and scratch output.
-  Files you find there may be an old copy, not the project. Do all work on the project
-  through the SDK: `fs.*` and Workspaces for files and commands, and `project.*` and
-  `branch.*` for versioning, as you would use git.
-- The `layerfs` command makes one SDK call per command, for example
-  `layerfs project list_branches` or `layerfs fs read <branch> <path>`. Use it for single
-  steps and an SDK script for anything more.
-- **Always unmount.** Put every `workspace.unmount` in a `finally` block. A forgotten
-  Workspace stays mounted, and its Sandbox never closes. To clear idle, clean leftovers,
-  see [Clearing idle Workspaces](references/methods/workspace.md#clearing-idle-workspaces).
-  End every script with `await layerfs.close()`, in a `finally` block too.
-- **`main` is read-only.** It's published, not a Branch: read it and fork from it, but
-  don't write, edit, mount or commit to it. Those calls, and `branch.list_commits("main")`,
-  are refused with `NoSuchBranch`. Fork a Branch, work there, and publish it. A new
-  project's `main` is empty.
+- **One setting:** `LAYERFS_ROOT`, the LayerFS root (default `~/.layerfs`)
+  whose home, `<root>/home` (or the root while it holds `layerfs.json`),
+  holds every record. Nothing else is needed.
+- **The integration may give you a folder scope** (`--scope <folder>
+  --scope-project <store>/<project>`, or `client({ scope })`). Then you work
+  in that one project, your paths must stay inside that folder, your Branch
+  names are relative to a namespace, and only file, Branch and Workspace
+  calls are allowed. See [folder scope](#folder-scope).
+- Don't look into Docker, Store files, the home's records or the integration's
+  source. The calls are the only way in.
+- Your current folder is for scratch files only: your scripts and notes. Files
+  you find there may be an old copy, not the project.
+- **`main` is read-only.** Read it and fork from it. A write to it, a merge
+  into it (without `into`) and a mount of it are refused `InvalidInput`; the
+  mount's refusal gives a runnable `fix`
+  (`"layerfs branch fork shop/api work && layerfs workspace mount <sandbox> work"`).
+  Work on a Branch, then `branch.publish` it.
+- **Always unmount.** Put every `workspace.unmount` in a `finally` block. A
+  forgotten Workspace stays mounted and its Sandbox cannot be removed.
 
 ## How an agent works in LayerFS
 
-Every tool call an agent makes is one **step**, and every step that changes files becomes
-a Commit on the agent's Branch. The Branch's history is the record of what the agent
-did, step by step.
+Every tool call an agent makes is one **step**. Every step that changes files
+becomes a Commit on the agent's Branch, so the Branch's history is the record of
+what the agent did.
 
 | Agent tool | LayerFS calls | Recorded as |
 | --- | --- | --- |
-| File read: read, list, search, diff | `fs.read`, `fs.list`, `fs.grep`, `fs.glob`, `fs.diff_files` | Nothing: reads don't change history |
-| File change: write, edit, many-file change | `fs.write`, `fs.edit`, `fs.apply`, `fs.mkdir`, `fs.mv`, `fs.cp`, `fs.rm` | One Commit per call. Atomic: the whole change lands, or nothing does |
-| Bash | A Workspace per call: `workspace.mount` → `workspace.exec` → `workspace.commit` → `workspace.unmount` | One Commit with everything the command changed: sources, lockfiles, `node_modules`, build output |
+| File read: read, list, search, history | `file.read`, `file.list`, `file.stat`, `file.grep`, `file.glob`, `file.history`, `file.blame`, `commit.diff` | Nothing: reads don't change history |
+| File change: write, edit, many-file change | `file.write`, `file.edit`, `file.apply`, `file.mkdir`, `file.mv`, `file.cp`, `file.rm` | One Commit per call. All or nothing |
+| Bash | A Workspace: `workspace.mount` → `workspace.exec` → `workspace.commit` → `workspace.unmount` | One Commit with everything the command changed |
 
-Two ways in: **`fs.*` for cheap, targeted file work; a Workspace for Bash commands**,
-which often change files too, and for file work too heavy for single calls.
+**`file.*` for cheap, targeted file work; a Workspace for Bash commands.**
 
-### Cheap file work: `fs.*`
+### Cheap file work: `file.*`
 
-Use `fs.*` for the reads and small changes your own file tools make: read a file, list a
-folder, search, diff, write or edit one file, move or delete a path, or a handful of
-related changes as one Commit (`fs.apply`).
-
-- **Why:** an `fs.*` call runs in your process on the project's Store, without a
-  Workspace or kernel mount, so it avoids the Bash mount lifecycle. A change is atomic and is exactly one Commit with your
-  message, so the Branch records each edit as its own step. A read returns the Branch's
-  latest Commit, so it sees what every Workspace and every other writer has committed.
-- **When:** reading code before you change it, creating a file, editing source, renaming
-  or deleting a path.
-- **No merge:** if another writer committed on the Branch during the call, it's refused
-  with `HeadMoved` and nothing is written. Read the file again, then redo your change.
-- **Reads see committed state only**, never a mounted Workspace's uncommitted changes.
+- A `file` call runs on the project's Store, in your process or in the worker
+  of the machine that holds the Store. No Workspace of yours, no mount.
+- A write is atomic and is exactly one Commit with your message. Without a
+  message the Commit says `Apply filesystem changes`.
+- A read sees the Branch's latest Commit (or `at`, one Commit of its
+  history): what every Workspace and writer has committed, never a mounted
+  Workspace's uncommitted changes.
+- **A moved Branch merges:** if another writer committed on the Branch during
+  the write, the change is merged with the new head and the answer says
+  `merged: true`; a path both changed is a `Conflict` and nothing is written.
+  Pass `expected: <commit>` to refuse `Conflict` instead unless the head is
+  still the one you read.
 
 ### Bash commands: a Workspace
 
-Use a Workspace to run Bash commands. Most of them change files as well, and all of
-those changes are recorded:
+Use a Workspace for commands, which usually change files too: `npm install`
+(`node_modules`, the lockfile), builds, generators, formatters, `git`, tests
+that write snapshots. Also use one for large changes across many files, and to
+reach a Workspace's uncommitted state, such as conflict markers.
 
-- **Commands that change files as a side effect:** `npm install` (`node_modules`,
-  the lockfile), builds (`dist/`), code generators, formatters, `git`, tests that write
-  snapshots or coverage. The Commit holds everything the command changed.
-- **Heavier file work:** changes across many files or a large tree (`find … | xargs
-  sed -i …`, a scaffolder, unpacking an archive), where one command beats many `fs.*`
-  calls.
-- **Files `fs.*` can't reach:** a mounted Workspace's uncommitted state, such as
-  conflict markers after a Commit merge ([resolving conflicts](references/rules/conflicts.md)).
-
-A mount costs more than an `fs.*` call, and its changes are recorded only at the
-Commit, so for one small read or edit prefer `fs.*`.
-
-- **A Workspace per Bash call is the default.** Mounting is cheap: it doesn't copy or
-  scan the tree. Each call sees the Branch as it is right now, and its Commit holds
-  exactly what that call did.
-- **Each mount is a new Workspace.** `workspace.mount(sandbox, branch)` returns a fresh
-  Workspace, `{ sandbox, path }` (such as `{ sandbox: "1", path: "/workspaces/3" }`);
-  pass it to `exec`, `commit` and `unmount`. Two mounts of one Branch are two
-  separate Workspaces, and a Workspace is never valid after its unmount.
-- **You name the Sandbox.** A project's Sandboxes are numbered `1`, `2`, …, each a
-  container holding up to 16 Workspaces on one image (`LAYERFS_IMAGE`, or
-  `sandbox.create({ image })`). `sandbox.create()` starts one and returns its number;
-  `workspace.mount(sandbox, branch)` mounts there and never starts one. When a mount
-  is refused `NoSuchSandbox` (it closed itself) or `Capacity` (16 Workspaces), do what
-  its message says: `sandbox.create()` a new one, or `sandbox.list_workspaces(sandbox)`
-  and unmount Workspaces you're done with. A Sandbox closes itself two minutes after
-  its last Workspace is unmounted; `sandbox.close(sandbox)` stops it now
-  ([sandbox](references/methods/sandbox.md)).
-- **Inside a command, use relative paths.** `exec` starts in the Workspace root, so
-  write `npm test` or `cat src/cart.js`, never the mount path. The path changes with
-  every mount, and a mount path written into a file would be committed with it.
-- **Longer and parallel work is supported.** A Workspace can stay mounted across calls
-  for a long-running command (a dev server, a watcher, a long build) and commit at any
-  point. Several Workspaces can be mounted at once, on one Branch or several; when their
-  Commits touch the same lines, the later one merges or reports a `Conflict`.
-- **Commit after every Bash call, even a failing one,** with a message naming the step
-  and its result, such as `"step 12: npm test (exit 1)"`. The Branch then shows exactly
-  what each step did, failures included. Discard only a Workspace you're deliberately
-  abandoning. `main` is unaffected until you publish.
-- **A step that changes nothing makes no Commit.** `workspace.commit` returns `UpToDate`,
-  and a message alone never creates history: a read or a passing `npm test` that writes
-  nothing leaves no trace on the Branch, by design.
+- **You name the Sandbox.** A Sandbox is created once with
+  `sandbox.create(project, name, { machine })`, holds up to 16 Workspaces,
+  and runs on the machine that holds the project's sqlite Store (else
+  `native`). `workspace.mount(sandbox, branch)` never starts one. See
+  [sandbox](references/methods/sandbox.md).
+- **A Workspace per Bash call is the default.** Mounting does not copy or
+  scan the tree. A Workspace is named `<sandbox>:<name>`, such as
+  `tests:agent`: `mount` answers it as `workspace` (the name defaults to the
+  Branch's, made valid; `{ name }` picks another). Pass that handle to
+  `exec`, `commit`, `unmount`, `status` and `cancel`.
+- **Inside a command, use relative paths.** `exec` starts in the Workspace
+  root (or `cwd`, a folder of the Workspace). The mount path changes with
+  every mount.
+- **Commit after every Bash call, even a failing one,** with a message naming
+  the step and its result, such as `"step 12: npm test (exit 1)"`.
+- **A step that changes nothing makes no Commit.** `workspace.commit`
+  answers `{ commit, unchanged: true }`, `commit` being the head.
 
 ## Merge rules: `/.lww`
 
-Parallel Workspaces and Branches meet in a merge, either when a `workspace.commit` finds
-that its Branch moved or in `branch.merge`. Source files merge line by line, and
-overlaps become a `Conflict` you resolve by reading. Generated state (`node_modules`,
-lockfiles, build output) can't be merged that way, so list it in a `/.lww` file at the
-project root. Both kinds of merge then keep the **newer** version of those paths whole
-and report each decision in the result's `lww` list.
+Changes meet in a merge: in `workspace.commit` and the `file.*` writes when
+the Branch moved, and in `branch.merge`. Source files merge line by line;
+overlaps become a `Conflict` you resolve by reading. Generated state
+(`node_modules`, lockfiles, build output) can't merge that way, so list it in
+`/.lww` at the project root:
 
 ```
 %include .gitignore
 ```
 
-Treat it as your `.gitignore`: `%include .gitignore` is normally the whole file. Add a
-line only in the extreme case, for a generated file you keep in Git that keeps
-conflicting, such as a lockfile. Never list source files. Create it in the project's
-first step; syntax and which `/.lww` each merge reads are in [merge
-rules](references/rules/lww.md). When a merge does conflict, [resolving
-conflicts](references/rules/conflicts.md) covers each case: fix it, rule it, or
-overwrite it.
+Merges then keep the newer version of those paths whole and name each such
+path in the answer's `overwritten` list (the first 20; `overwritten_count`
+only when it was cut). Never list source files. Details:
+[merge rules](references/rules/lww.md) and
+[resolving conflicts](references/rules/conflicts.md).
 
 ## The pieces
 
-| Piece | What it is | SDK group |
+| Piece | What it is | Family |
 | --- | --- | --- |
-| Project | One Store holding all files and their whole history. `LayerFS.init` copies a folder into it, once; `LayerFS.open` connects to it | `project` |
-| Branch | A named line of Commits. `main` changes only through `branch.publish`; work on your own Branch | `branch` |
-| Files | Read and change files on a Branch directly. Every write is one immutable Commit; `fs.apply` makes many changes as one | `fs` |
-| Workspace | A complete, writable view of a Branch where ordinary commands run, `{ sandbox, path }`. `workspace.commit` saves **everything** in it: `node_modules`, `.git`, build output, caches | `workspace` |
-| Sandbox | A numbered container running one LayerFS daemon, holding up to 16 Workspaces. LayerFS starts one when a mount needs it, or you `create` one; it closes itself when idle | `sandbox`, `project.list_sandboxes` |
+| Home | the home in `LAYERFS_ROOT`: the records of every machine, Store, project, Sandbox and bucket, and the call log | `home` |
+| Store | One database holding projects and all their history: a sqlite file on one machine, or a PostgreSQL database | `store` |
+| Project | `<store>/<project>`, imported once from a host folder | `project` |
+| Branch | A named line of Commits. `main` changes only through `branch.publish` | `branch` |
+| Commit | One saved change on a Branch, named by a 66-hex id (a prefix of 8 or more is accepted where a call takes a Commit) | `commit` |
+| Files | Read and change files on a Branch directly | `file` |
+| Sandbox | Named, bound to one project, running on one machine; holds up to 16 Workspaces | `sandbox` |
+| Workspace | A Branch mounted in a Sandbox, `<sandbox>:<name>`; commands run there | `workspace` |
+| Machine | Where Sandboxes run: `native`, `docker`, VMs (`apple-container`, `lima`) | `machine` |
+| Bucket | An r2 or S3 bucket holding backups of sqlite Stores | `backup` |
 
-## Import the SDK
-
-The SDK is the `api/agent` folder of the LayerFS checkout. Link it into
-your folder once:
-
-```bash
-npm init -y >/dev/null && npm pkg set type=module
-npm install --no-audit --no-fund "file:$LAYERFS_REPO/api/agent"   # LAYERFS_REPO: the LayerFS checkout
-```
-
-Then, in any `.mjs` file:
+## The three front ends
 
 ```js
-import { LayerFS, isRefusal } from "@layerfs/agent";
+// Node 22+, ES module
+import layerfs, { LayerFSError } from "@layerfs/node";
+const { text } = await layerfs.file.read("shop/api", "agent", "/README.md");
 ```
 
-## Connect to a project
+```bash
+layerfs file read shop/api agent /README.md --text
+```
 
-The client reads its settings from the environment. They're set up for you; every
-process of one run must see the same values.
-
-| Variable | Meaning |
+| Shell | Node |
 | --- | --- |
-| `LAYERFS_HOME` | Private folder where LayerFS records your project and its Sandboxes |
-| `LAYERFS_DOCKER` | Docker daemon Unix socket/endpoint, such as `/var/run/docker.sock`; use the `docker` executable for log collection |
-| `LAYERFS_IMAGE` | Runtime image digest, `sha256:…`, that a new Sandbox runs |
-| `LAYERFS_VOLUME` | Existing named Docker volume for this project's Store |
-| `LAYERFS_DAEMON` | Host path to the built Linux daemon executable |
-| `LAYERFS_STORE_PATH` | The project's Store file, which `fs.*`, Branch and project calls open in your process (Linux only) |
+| `layerfs <family> <call> <a> <b> [<c>] --opt <v> --flag` | `family.call(a, b, c?, { opt: v, flag: true })` |
+| `-m <text>` | `{ message }` |
+| `--old-string S` | `{ old_string: "S" }` |
+| `--detail` (long form) | `{ detail: true }` |
+| `--with live,stats` | `{ with: ["live", "stats"] }` |
+| `--progress` | `{ on_progress: (e) => … }` |
+| one line of JSON on stdout (`--text`: readable) | a plain object |
+| a refusal: JSON on stderr, exit 125 | throws `LayerFSError` |
+
+- **Positionals go from the outside in:** project, Branch, path, other
+  inputs. Everything optional is an option, except a few optional trailing
+  positionals (`branch.fork`'s `from`, `file.glob`/`file.grep`'s `path`,
+  `sandbox.files`/`machine.files`'s `path`, `machine.prune`'s `image`).
+- **Every call takes its project** (or its Sandbox, Workspace, machine,
+  Store). There is no client to open and no default project.
+  `layerfs.client({ root, scope })` returns the same ten families bound to
+  another LayerFS root or a folder scope. `layerfs.close()` releases the Stores this
+  process holds open; call it before a script exits.
+- **Node calls return promises.**
+- **Answers are snake_case** in every front end. Bytes are `Buffer` in Node.
+- An unknown option or a wrong argument count is a usage error: exit 2 in the
+  shell (seen: `layerfs: file.read takes 3 positional arguments, not 1`),
+  `InvalidInput` in Node, before any effect.
+- `layerfs help`, `layerfs help <family>`, `layerfs help <family> <call>` and
+  `layerfs help --json` print the table. `layerfs.table` holds it in code.
+
+In this worktree the package is `api/node` (import `api/node/src/index.js` by
+path until it is installed; it needs the addon built with
+`npm --prefix api run build:native`). The command is `target/debug/layerfs`
+after `cargo +1.85.1 build -p layerfs-cli`.
+
+### The form of an answer
+
+- **Short form by default:** the few keys an agent needs; a key is left out
+  when it is null, false or empty. A call that changed something and has
+  nothing to say answers `{"ok":true}`. **Long form** with `{ detail: true }`:
+  every key the call declares, in a fixed order, null where there is no value.
+  Seen: `file stat` → `{"type":"file","size":8,"mode":"0644"}`; with
+  `--detail` it adds `commit`, `root`, `path`, `inode`, `modified_at`.
+- **Sections:** `with: [...]` adds a named part that costs a read of its own.
+  A call takes only the sections its row lists (`live`, `stats`, `space`,
+  `docker`, `platforms`, `tree`, `patch`); another is refused (seen:
+  `home.get: --with names \`live\`; this call takes platforms, tree`).
+- **Lists:** every list takes `{ limit, cursor }` and answers
+  `{ items, next_cursor }`. `next_cursor` is left out on the last page; pass
+  it back as `cursor`, with the same filters. Defaults: 100 rows for lists,
+  200 lines for logs, 2000 lines for text windows; at most 1000; a page also
+  ends early past 64 KiB, with a cursor.
+- **Counts:** a list inside an answer (`overwritten`, `conflicts`,
+  `changes`, `projects`) holds its first 20 entries; `<list>_count` is set
+  only when it was cut.
+- **States:** a thing's `state` is `ready`, `busy` (with
+  `op { name, phase, started_at }`), `stopped`, `blocked` (with
+  `blocked_by { <machine|store|sandbox>, reason }`), `broken` (with `reason`
+  and `fix`, one shell line) or `unknown` (with `observed_at`). `ready` is
+  left out of most short forms.
+- **Refusals:** `{ error, message }`, `fix` when there is one, and the fields
+  the next call needs, flat beside them (a `Conflict` names the head as
+  `commit`; a `Dirty` lists `changes`). `error` is one of thirteen codes:
+  `NotFound`, `Exists`, `InUse`, `Busy`, `Unresolved`, `Conflict`, `Dirty`,
+  `Capacity`, `InvalidInput`, `Unsupported`, `Unavailable`, `Failed`,
+  `Unknown`. With `detail: true` a refusal also has `fix` (null when none)
+  and `detail`, which holds the raised code as `detail.code` (seen:
+  `{"error":"NotFound","message":"no Store named nope","fix":null,"detail":{"code":"NoSuchStore"}}`).
+- **Exit codes:** 0 done; 2 the command line is wrong and nothing was
+  called; 125 refused or failed. `workspace exec` exits with the command's
+  own code and prints its answer on stdout (seen: `exit 3` →
+  `{"exit_code":3}`, exit 3). A doctor exits 0 once its report is made.
 
 ```js
-const layerfs = await LayerFS.open("shop");   // opens the project's Store; NoSuchProject if it doesn't exist
+import layerfs, { LayerFSError } from "@layerfs/node";
 try {
-  // … calls …
-} finally {
-  await layerfs.close();
+  await layerfs.file.edit("shop/api", "agent", "/docs/a.txt", { old_string: "nope", new_string: "three" });
+} catch (e) {
+  if (!(e instanceof LayerFSError)) throw e;
+  // e.error ("NotFound"; also e.code), e.message, e.fix, e.detail (null unless
+  // the call passed detail: true) and each flat field as a property
+  console.log(e.error, e.message);   // seen in the shell: NotFound "the old text is not in /docs/a.txt"
 }
 ```
 
-A new project needs `LayerFS.init("shop", folder)` once, which returns an open client;
-it starts no Sandbox. After that, `LayerFS.open("shop")` in any later process connects
-to the same project. There is no `new LayerFS(…)`: it's refused `InvalidInput`. Store calls
-(`fs.*`, Branch calls and branch listing) run in your process. Workspace calls go to
-the Sandbox that holds the Workspace. Several agents each mount their own Workspaces,
-each in a Sandbox they name, so agents share nothing but the project. Finish each client with
-`await layerfs.close()` in a `finally` block; a closed client refuses every call
-`InvalidInput`, and its Workspaces stay mounted.
+## One script: fork, edit, test, publish
 
-## One script for each group
+```js
+// step.mjs: run with `node step.mjs`
+import layerfs from "@layerfs/node";
 
-The four scripts run in this order; each is complete and runs with `node <file>`.
+const P = "shop/api";
+await layerfs.branch.fork(P, "agent", "main");                       // { commit }
+await layerfs.file.write(P, "agent", "/hello.js", "console.log('hello');\n", { message: "add hello.js" });
+await layerfs.file.edit(P, "agent", "/hello.js", { old_string: "'hello'", new_string: "'hello, shop'", message: "greet the shop" });
+console.log((await layerfs.file.read(P, "agent", "/hello.js")).text);
 
-### project.mjs: create the project
+// a Bash step; the Sandbox "tests" was made once with sandbox.create(P, "tests")
+const { workspace } = await layerfs.workspace.mount("tests", "agent");   // "tests:agent"
+try {
+  const run = await layerfs.workspace.exec(workspace, "timeout 110 node hello.js | tee hello.txt");
+  await layerfs.workspace.commit(workspace, { message: `step 3: node hello.js (exit ${run.exit_code})` });
+} finally {
+  await layerfs.workspace.unmount(workspace);
+}
+await layerfs.branch.publish(P, "agent");                             // { commit }: main's new head
+layerfs.close();
+```
+
+The same file steps in the shell (content comes from stdin or `--from <file>`):
 
 ```bash
-mkdir -p /work/shop/.git
-printf 'ref: refs/heads/main\n' > /work/shop/.git/HEAD
-printf '# Shop\n' > /work/shop/README.md
-printf 'node_modules/\ndist/\ncoverage/\n*.log\n' > /work/shop/.gitignore
-printf '%%include .gitignore\n' > /work/shop/.lww
-```
-
-```js
-// project.mjs
-import { LayerFS } from "@layerfs/agent";
-
-const layerfs = await LayerFS.init("shop", "/work/shop");   // once per project
-try {
-  console.log(layerfs.created.kind);
-  const branches = await layerfs.project.list_branches();
-  console.log(branches.items.map((b) => b.name));
-} finally {
-  await layerfs.close();
-}
-```
-
-```
-Initialized
-[ 'main' ]
-```
-
-### branch.mjs: make your own Branch
-
-```js
-// branch.mjs
-import { LayerFS } from "@layerfs/agent";
-
-const layerfs = await LayerFS.open("shop");
-try {
-  const forked = await layerfs.branch.fork("work");   // from main
-  console.log(forked.kind, forked.branch, forked.head); // head: null until the first Commit
-  const branches = await layerfs.project.list_branches();
-  console.log(branches.items.map((b) => b.name));
-} finally {
-  await layerfs.close();
-}
-```
-
-```
-Forked work null
-[ 'main', 'work' ]
-```
-
-### fs.mjs: write and read files on the Branch
-
-```js
-// fs.mjs
-import { LayerFS } from "@layerfs/agent";
-
-const layerfs = await LayerFS.open("shop");
-try {
-  await layerfs.fs.write("work", "/hello.js", "console.log('hello');\n", "add hello.js");
-  await layerfs.fs.edit("work", "/hello.js", "'hello'", "'hello, shop'", "greet the shop");
-  const file = await layerfs.fs.read("work", "/hello.js");
-  console.log(file.text);
-  const listing = await layerfs.fs.list("work", "/");
-  console.log(listing.items.map((e) => `${e.type} ${e.name}`));
-} finally {
-  await layerfs.close();
-}
-```
-
-```
-console.log('hello, shop');
-
-[ 'dir .git', 'file .gitignore', 'file .lww', 'file README.md', 'file hello.js' ]
-```
-
-### workspace.mjs: run a command, commit, publish
-
-```js
-// workspace.mjs
-import { LayerFS } from "@layerfs/agent";
-
-const layerfs = await LayerFS.open("shop");
-try {
-  const { sandbox } = await layerfs.sandbox.create();   // or one from project.list_sandboxes() with room
-  const ws = await layerfs.workspace.mount(sandbox, "work");   // { sandbox: "1", path: "/workspaces/1" }: never hard-code it
-  try {
-    const run = await layerfs.workspace.exec(ws, "node hello.js | tee hello.txt", "run hello");
-    console.log(run.exitCode, run.stdout);
-    const saved = await layerfs.workspace.commit(ws, "save hello.txt");
-    console.log(saved.kind);
-  } finally {
-    await layerfs.workspace.unmount(ws);
-  }
-  const published = await layerfs.branch.publish("work");
-  console.log(published.kind);
-} finally {
-  await layerfs.close();
-}
-```
-
-```
-0 hello, shop
-
-Committed
-Added
+layerfs branch fork shop/api agent main
+printf "console.log('hello');\n" | layerfs file write shop/api agent /hello.js -m "add hello.js"
+layerfs file edit shop/api agent /hello.js --old-string "'hello'" --new-string "'hello, shop'" -m "greet the shop"
+layerfs file read shop/api agent /hello.js --text
 ```
 
 ## Rules
 
-1. **Read before you retry.** A refused call throws a `LayerFSError` with a stable
-   `code`, a `message` and a `detail`; `isRefusal(error, "Dirty")` tests for one code.
-   Look at the project, then decide; never resend the same call blindly. On `Unknown`
-   or `Failed` the outcome is uncertain: stop, check with `branch.list_commits` and
-   `fs.read`, and report. A mount refused `Failed` with `detail.removed` started a
-   Sandbox that failed and left nothing behind; report its message, which carries the
-   cause.
-2. **A non-zero exit is not a refusal.** `workspace.exec` returns normally; check
-   `exitCode`.
-3. **Keep each command under 2 minutes.** `workspace.exec` has no timeout: wrap long
-   commands inside it, `timeout 110 npm test`.
-4. **A Workspace shows its Branch as it was at mount.** After `fs.*` changes, mount
-   again before you build or test.
-5. **Commit every step that changes files, with a message naming the step and its
-   result**, failures included; publish to `main` at milestones.
-6. **Workspaces are reusable across processes.** A `{ sandbox, path }` works from any
-   later process with the same `LAYERFS_HOME`, so a long task can be split into small
-   scripts. Keep each Workspace's operations sequential.
-7. **Clean up:** commit or discard, then unmount every Workspace. Its Sandbox closes
-   itself two minutes after its last Workspace is gone; `sandbox.close` a Sandbox you
-   created. With `LAYERFS_TRACE` set, save a Sandbox's daemon log while it runs with
-   `backend.daemon.sandbox.get_log`, as described in
-   [daemon logs](references/methods/workspace.md#daemon-logs); its closing deletes it.
+1. **Read before you retry.** Every call is one attempt; nothing is retried for
+   you. On a refusal, read its `fix` and look at the project, then decide. On
+   `Unknown` the outcome is not known: check with `commit.list`, `file.read`
+   or `workspace.status`, and report.
+2. **A non-zero exit is not a refusal.** `workspace.exec` answers normally;
+   check `exit_code`.
+3. **Keep each command under 2 minutes.** `workspace.exec` has no timeout: wrap
+   long commands, `timeout 110 npm test`. `workspace.cancel(workspace)` ends
+   what still runs.
+4. **A Workspace shows its Branch as it was at mount.** After `file.*` changes
+   `workspace.status` answers `branch_moved: true` and the next
+   `workspace.commit` merges them in; mount again to see them before you
+   build or test.
+5. **Commit every step that changes files**, failures included; publish to
+   `main` at milestones.
+6. **Workspaces outlive your process.** The handle works from any later
+   process with the same `LAYERFS_ROOT`. Keep each Workspace's calls
+   sequential.
+7. **Clean up:** commit or discard, then unmount every Workspace;
+   `sandbox.remove` a Sandbox you created when you are done with it.
 
-## Which method for which job
+## Folder scope
+
+A scope `{ project, folder, branch? }` binds a client to one project, one
+folder of it and one Branch namespace. It guards calls; it is not isolation (a
+command in a Workspace can still `cd` anywhere).
+
+```js
+const lfs = layerfs.client({ scope: { project: "shop/api", folder: "/web", branch: "agent" } });
+await lfs.file.read("shop/api", "main", "/web/index.html");   // reads Branch agent.main
+```
+
+```bash
+layerfs file read shop/api main /web/index.html --scope /web --scope-project shop/api --scope-branch agent
+```
+
+From the manual (the scope was checked live before it named its project; not
+re-run on this build):
+
+- It is an allow list: the `file` calls, `branch` `list`, `get`, `fork`,
+  `merge` and `publish`, and the `workspace` calls. Every other call is
+  refused `InvalidInput` `out of scope: <call>`, such as
+  `out of scope: store.remove`; the `commit` calls are refused
+  `out of scope: history`.
+- Every `file` and `branch` call must name the scope's project
+  (`out of scope: project`); a `workspace` call's Sandbox must be one of that
+  project's (`out of scope: sandbox`).
+- Paths must be the folder or beneath it (`out of scope: path`).
+- Branch names become `<branch>.<name>`: `main` means `agent.main`. A Commit
+  id passes through unchanged. `branch.list` shows only the namespace's
+  Branches, named without the prefix. Without `scope.branch`, every call
+  that names a Branch is refused (`out of scope: branch`).
+- `workspace.mount` under a scope mounts only the namespace's `main`, and
+  `workspace.exec` starts the command in the folder.
+- The namespace's `main` must exist first, and the Sandbox too: create them
+  without a scope (`branch.fork(project, "agent.main", "main")`).
+- `--scope` without `--scope-project` is a usage error (exit 2).
+
+## Which call for which job
 
 | Job | Use |
 | --- | --- |
-| Create or change one file | `fs.write`, or `fs.edit` (exactly one match of `oldText`) |
-| Create or change a few related files at once | `fs.apply(branch, [{op:"write",…}, …], message)`, one Commit |
-| Change many files or a whole tree | A command in a Workspace (`sed`, a generator, a formatter), then `workspace.commit` |
-| Create folders, copy, move, delete | `fs.mkdir`, `fs.cp`, `fs.mv`, `fs.rm` (recursive) |
-| Install, build, test, run anything | `workspace.mount`, then `workspace.exec`, then `workspace.commit` |
-| Look at files | `fs.read` (line ranges), `fs.list`, `fs.stat`, `fs.grep`, `fs.glob` |
-| Compare | `fs.diff_files`, `branch.diff_commits`, `branch.diff_branches` |
-| History | `branch.list_commits`, `fs.blame` |
-| Check a Workspace | `backend.daemon.workspace.status` from `@layerfs/backend` (base, whether the head moved, overlay counts; see [resolving conflicts](references/rules/conflicts.md), Scenario 5) |
-| Sandboxes | `sandbox.create`, `project.list_sandboxes`, `workspace.mount(sandbox, branch)`, `sandbox.close` |
-| Combine Branches | `branch.merge(a, b, name)`, then `branch.publish(name)` |
+| Create or change one file | `file.write`, or `file.edit` with `{ old_string, new_string }` (exactly one match, or `replace_all`) |
+| Several related changes as one Commit | `file.apply(project, branch, changes)` |
+| Folders, copy, move, delete | `file.mkdir`, `file.cp`, `file.mv`, `file.rm` (`recursive` for a folder) |
+| Install, build, test, run anything | `workspace.mount`, `exec`, `commit`, `unmount` |
+| Look at files | `file.read` (line windows), `file.list`, `file.stat`, `file.grep` (literal text), `file.glob` |
+| Compare | `commit.diff(project, ref, { from, path, with: ["patch"] })` |
+| History | `commit.list`, `commit.get`, `file.history`, `file.blame` |
+| Check a Workspace before Commit | `workspace.status` (changed paths, whether the Branch moved) |
+| Sandboxes | `sandbox.create`, `sandbox.list`, `sandbox.get`, `sandbox.remove`, `workspace.list` |
+| Combine Branches | `branch.merge(project, branch, from)`, then `branch.publish(project, branch)` |
 | Resolve a `Conflict` | [resolving conflicts](references/rules/conflicts.md) |
+| Is something wrong in the home? What is in it? | the doctors and trees, check codes and remedies ([doctors](references/methods/doctor.md)) |
 
-For Rust projects, follow the live-checked [Cargo workflow](references/rules/cargo.md).
+For Rust projects, follow the [Cargo workflow](references/rules/cargo.md).
 
-## Methods
+## Calls
 
-Copied from [`api/docs/agent.md`](../../../api/docs/agent.md#methods), which is the source of truth.
-Every method is positional and returns a Promise. Each group's page has, for every
-method, its arguments, result fields, refusals with what to do, limits and examples.
+85 calls in ten families. Each family's page has arguments, answers,
+refusals and examples. Every option object may also carry `detail`, `with`
+(only where listed) and `log_tag`.
 
-| Group | Methods |
+| Family | Calls |
 | --- | --- |
-| [project](references/methods/project.md) | `LayerFS.init(name, sourcePath, timeout?)`, `LayerFS.open(name)`, `close()`, `list_branches(pageSize?, pagePos?)`, `list_sandboxes(pageSize?, pagePos?)` |
-| [fs reads](references/methods/fs-read.md) | `read(ref, path, startLine?, endLine?)`, `list(ref, path?, pageSize?, pagePos?)`, `stat(ref, path)`, `grep(ref, pattern, path?, pageSize?, pagePos?)`, `glob(ref, pattern, path?, pageSize?, pagePos?)`, `diff_files(leftRef, leftPath, rightRef, rightPath)`, `blame(ref, path, fromLine?)` |
-| [fs writes](references/methods/fs-write.md) | `write(branch, path, content, message?)`, `edit(branch, path, oldText, newText, message?)`, `apply(branch, changes, message?)`, `mkdir(branch, path, message?)`, `rm(branch, path, message?)`, `cp(branch, from, to, message?)`, `mv(branch, from, to, message?)` |
-| [branch](references/methods/branch.md) | `fork(name, fromRef?)`, `list_commits(branch, pageSize?, pagePos?)`, `diff_commits(from, to, pageSize?, pagePos?)`, `diff_branches(from, to, pageSize?, pagePos?)`, `merge(a, b, name, message?)`, `publish(branch, commit?)` |
-| [sandbox](references/methods/sandbox.md) | `create(options?)`, `list_workspaces(sandbox, pageSize?, pagePos?)`, `close(sandbox)` |
-| [workspace](references/methods/workspace.md) | `mount(sandbox, branch)` → `{ sandbox, path, image }`, `exec(ws, command, message?)`, `commit(ws, message?, force?)`, `unmount(ws, discard?, force?)` |
+| [home](references/methods/home.md) | `init()`, `get({ with: ["platforms", "tree"] })`, `log({ call, project, client, tag, outcome, since, limit, cursor })`, `clear_log()`, `doctor({ full, on_progress })` |
+| [project](references/methods/project.md) | `init(project, folder, { timeout, on_progress })`, `list({ store, limit, cursor, with: ["stats"] })`, `get(project)`, `stats(project, { branch, at })`, `export(project, destination, { branch, at, on_progress })`, `delete(project)`, `hide_path(project, path)`, `doctor(project, { on_progress })` |
+| [branch](references/methods/branch.md) | `list(project, { prefix, exclude_prefix, limit, cursor })`, `get(project, branch)`, `fork(project, name, from?, { at })`, `merge(project, branch, from, { into, units, expected, message })`, `publish(project, branch, { at, expected, force })`, `remove(project, branch)` |
+| [commit](references/methods/commit.md) | `list(project, branch, { at, limit, cursor })`, `get(project, commit, { branch })`, `diff(project, ref, { from, path, limit, cursor, with: ["patch"] })` |
+| [file](references/methods/file.md) | reads `read(project, branch, path, { at, line, limit })`, `stat(project, branch, path, { at })`, `list(project, branch, path, { at, limit, cursor })`, `glob(project, branch, pattern, path?, { exclude, at, limit, cursor })`, `grep(project, branch, pattern, path?, { include, exclude, ignore_case, at, limit, cursor })`, `history(project, branch, path, { at, traversal, limit, cursor })`, `blame(project, branch, path, { at, line, limit })`; writes `write(project, branch, path, content, { mode, expected, message })`, `edit(project, branch, path, { old_string, new_string, replace_all, expected, message })`, `rm(project, branch, path, { recursive, expected, message })`, `mkdir(project, branch, path, { mode, expected, message })`, `mv(project, branch, from, to, { expected, message })`, `cp(project, branch, from, to, { expected, message })`, `apply(project, branch, changes, { expected, message })` |
+| [sandbox](references/methods/sandbox.md) | `create(project, name, { machine, image, mount, on_progress })`, `list({ project, machine, limit, cursor })`, `get(sandbox, { with: ["stats"] })`, `remove(sandbox, { force, on_progress })`, `files(sandbox, path?, { depth, limit, cursor, byte_offset, byte_length })`, `log(sandbox, { limit, cursor })`, `doctor(sandbox, { full, on_progress })`, `tree(sandbox, { full })` |
+| [workspace](references/methods/workspace.md) | `list({ sandbox, limit, cursor })`, `mount(sandbox, branch, { name })`, `exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })`, `cancel(workspace, { exec })`, `commit(workspace, { message, expected, force })`, `unmount(workspace, { discard, force })`, `status(workspace, { path })`, `doctor(workspace)` |
+| [machine](references/methods/machine.md) | `list({ with: ["live"] })`, `get(machine, { with: ["live"] })`, `images(machine, { with: ["docker"] })`, `load_image(machine, image, { on_progress })`, `prune(machine, image?, { unused })`, `stats(machine, { with: ["space"] })`, `files(machine, path?, { depth, limit, cursor, byte_offset, byte_length })`, `log(machine, { limit, cursor })`, `start(machine, { on_progress })`, `stop(machine, { force, on_progress })`, `create(name, platform, { cpus, memory, disk, image, os_image, on_progress })`, `remove(machine, { on_progress })`, `update(machine, { cpus, memory, image, docker, wsl, daemon })`, `doctor(machine, { full, on_progress })`, `tree(machine, { full })` |
+| [store](references/methods/store.md) | `list({ machine, with: ["stats"] })`, `get(store, { with: ["live", "stats"] })`, `create(name, { machine })`, `connect(store, url, { user, password, synchronous_commit })`, `disconnect(store)`, `attach(store, { machine })`, `detach(store, { machine })`, `move(store, machine, { on_progress })`, `remove(store)`, `compact(store, { on_progress })`, `doctor(store, { machine, full, on_progress })`, `tree(store, { full })` |
+| [backup](references/methods/backup.md) | `connect(name, url, { access_key, secret_key })`, `disconnect(bucket)`, `list({ bucket })`, `create(store, bucket, { file, on_progress })`, `restore(bucket, file, store, { on_progress })`, `doctor(bucket)`, `test_write(bucket)` |
 
-A `ref` is `main`, a Branch name, a Commit id or a Layer id. Paths are absolute in the
-view (`/src/index.js`). Pages are `{ items, hasMore }`; advance with
-`pagePos + items.length`.
+`home`, `machine`, `store` and `backup` set up where things live; an agent
+working on a project rarely needs them. Reading state, the call log and
+tracing are the [`layerfs-sdk-observe`](../layerfs-sdk-observe/SKILL.md) skill.
 
-Deeper material: the [SDK guide](../../../api/docs/agent.md), the
-[`layerfs` command](../../../api/docs/agent.md#the-layerfs-command) and the
-[0.1.7 SDK and UI guide](../../../docs/versioned/0.1.7/sdk-and-ui.md).
+Paths are absolute in the project (`/src/index.js`).
+
+## From 1.x
+
+Removed names have no alias: they are not in the table (Node has no such
+function; the shell has no such command).
+
+| 1.x | 2.0 |
+| --- | --- |
+| `branch.commits`, `branch.get_commit` | `commit.list`, `commit.get(project, commit, { branch })` |
+| `branch.diff`, `file.diff` | `commit.diff(project, ref, { from, path, with: ["patch"] })` |
+| `branch.fork(project, name, from_branch, from_commit?)` | `branch.fork(project, name, from?, { at })` |
+| `branch.merge(project, name, a, b)` | `branch.merge(project, a, b, { into: name })` |
+| `branch.publish(project, branch, commit?, { expected_base, expected_head })` | `branch.publish(project, branch, { at, expected })` |
+| `file.revision` | `file.history` |
+| `file.read(…, commit?, { start_line, end_line })`, `file.blame(…, { from_line, line_count })` | `file.read(…, { at, line, limit })`, `file.blame(…, { at, line, limit })` |
+| `file.glob(project, branch, path, pattern)`, `file.grep(…path, pattern)` | `file.glob(project, branch, pattern, path?)`, `file.grep(project, branch, pattern, path?)` |
+| `file.edit(…, { old, new })` | `file.edit(…, { old_string, new_string })` |
+| `project.remove_file` | `project.hide_path` |
+| `project.list(store?)`, `project.stats(project, branch?, commit?)` | `project.list({ store })`, `project.stats(project, { branch, at })` |
+| `sandbox.close(name)` | `sandbox.remove(sandbox)` |
+| `sandbox.create(project, name, machine?)` | `sandbox.create(project, name, { machine })` |
+| `workspace.exec_cancel(ws, exec_id)` | `workspace.cancel(workspace, { exec })` |
+| `ws` (`<sandbox>:<path>`), `kind: "UpToDate"`, `lww` | `workspace` (`<sandbox>:<name>`), `unchanged: true`, `overwritten` |
+| `logs.list`, `logs.reset` | `home.log`, `home.clear_log` |
+| `logs.sandbox`, `logs.machine` | `sandbox.log`, `machine.log` |
+| `layerfs doctor` / `doctor()`, `doctor.fix(id)` | `home.doctor()` and the other family doctors; a proven `remedy` per finding, never run by the doctor; leftovers are removed by LayerFS itself |
+| `machine.status`, `machine.space`, `machine.load`, `machine.platforms` | `machine.get(m, { with: ["live"] })`, `machine.stats(m, { with: ["space"] })`, `machine.load_image`, `home.get({ with: ["platforms"] })` |
+| `store.status`, `store.stats`, `store.push`, `store.pull` | `store.get(s, { with: ["live"] })`, `store.get(s, { with: ["stats"] })`, `store.move(s, machine)` |
+| `page`, `page_size`, `page_pos`, `has_more`, `next_page_pos`, `continuation` | `{ limit, cursor }` in, `{ items, next_cursor }` out |
+| `LayerFSError { code, message, detail }` with raised codes (`HeadMoved`, `NoSuchPath`, `ReadOnly`, …) | `LayerFSError { error, message, fix, … }` with 13 public codes; the raised code is `detail.code` under `detail: true` |

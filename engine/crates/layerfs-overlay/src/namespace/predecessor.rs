@@ -5,7 +5,9 @@
 //! base file of its own to offer its chunks as delta bases. The rename records
 //! the replaced serial here instead, for that construction. It is advisory: it
 //! offers a delta base, says nothing about bytes, and a predecessor that is
-//! gone by Commit offers nothing.
+//! gone by Commit offers nothing. A file of any size asks for it (#88). A
+//! file replaced without a rename (`rm f` then writing `f`) records nothing
+//! here: Commit offers it the file the base holds at its path instead.
 //!
 //! When the replaced file is itself fresh (created since the installed base)
 //! and a rename put it in place, its own predecessor is inherited, so a chain
@@ -13,14 +15,20 @@
 //! replaced file the base holds is the predecessor itself, whatever row it
 //! kept from before the install. The replaced file's row is removed either
 //! way: one row per file a rename put in place.
+//!
+//! Commit asks only for a file created since the installed base, and such a
+//! file has an inode row. So a moved file with no row records nothing, and
+//! `Overlay::drop_inode` removes the record with the file's last row.
 use crate::{db::integer, CapturedReader, Overlay, OverlayResult, StatementKind};
 
 /// A file never stands as its own predecessor: a hard-linked file renamed
 /// back over the one that replaced it records nothing.
 const INHERIT: &str = "INSERT OR REPLACE INTO fs_predecessor(inode,predecessor)
     SELECT ?1,p FROM (SELECT coalesce((SELECT predecessor FROM fs_predecessor
-    WHERE inode=?2),?2) AS p) WHERE p<>?1";
-const RECORD: &str = "INSERT OR REPLACE INTO fs_predecessor(inode,predecessor) VALUES(?1,?2)";
+    WHERE inode=?2),?2) AS p) WHERE p<>?1
+    AND EXISTS(SELECT 1 FROM fs_inode WHERE inode=?1)";
+const RECORD: &str = "INSERT OR REPLACE INTO fs_predecessor(inode,predecessor)
+    SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM fs_inode WHERE inode=?1)";
 const RELEASE: &str = "DELETE FROM fs_predecessor WHERE inode=?1";
 const READ: &str = "SELECT predecessor FROM fs_predecessor WHERE inode=?1";
 

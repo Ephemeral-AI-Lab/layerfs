@@ -1,11 +1,26 @@
 # LayerFS documentation
 
-> **Status:** Current documentation entry point; v0.1.7 release documentation.
+> **Status:** Current documentation entry point; LayerFS 2.0 is out as the pre-release `v2.0.0-rc.2`.
 
-## LayerFS 1.1.0 (release candidate)
+## LayerFS 2.0 (pre-release `v2.0.0-rc.2`)
+
+- [2.0.0 pre-release record](release-notes/2.0.0/README.md): what changed since
+  1.1.0, compatibility, checks and what is still open; the
+  [GitHub release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)
+- [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
+- [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and the MCP server
+- [Architecture](architecture/README.md): how 2.0 is built, one page per
+  component in core, engine, control and api, plus flows across them
+- [Lessons](lesson/README.md): short rules learned in merged work, by category
+- [Recursive development](recursive_development/SKILL.md): building projects inside
+  LayerFS (LayerFS itself included), a skill with Rust and Node layouts
+- [Work order](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md) and [decisions](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md)
+
+## LayerFS 1.1.0
 
 - [Release record, compatibility and the owner waiver](release-notes/1.1.0/README.md)
-- [JavaScript packages wiki](../api/README.md) and its [how-to guides](../api/docs/)
+- JavaScript packages wiki and how-to guides: `api/README.md` and `api/docs/` at the
+  [v1.1.0 tag](https://github.com/Ephemeral-AI-Lab/layerfs/tree/v1.1.0/api) (replaced in 2.0)
 
 ## Use LayerFS v0.1.7
 
@@ -55,21 +70,26 @@
 ## Plan and build
 
 - [Roadmap](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/README.md), [0.1.1 history](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/0.1.1/README.md), [0.1.3 completed checkpoint](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/0.1.3/README.md) and [0.1.x development](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/development.md): archived, see [removed roadmap](#removed-roadmap-and-raw-evidence)
-- [Complete cluster-two implementation plan](../core/docs/issues/307/IMPLEMENTATION-PLAN-S7-S13-20261007.md): current S7–S13 ordering, iterative exits, optimization decisions, FUSE experiment readiness and expected source structure
-- [Cluster-two performance acceptance](../core/docs/issues/307/PERFORMANCE-ACCEPTANCE-S7-S12-20261007.md): existing numerical gates, required work/resource bounds, prospective registration and retained failures
-- [Historical S7–S9 continuation prompt](../core/docs/issues/307/HANDOFF-S7-S9.md): retained source and stopping-boundary context; use the complete plan for current remaining-work ordering
+- [Complete cluster-two implementation plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/IMPLEMENTATION-PLAN-S7-S13-20261007.md): current S7–S13 ordering, iterative exits, optimization decisions, FUSE experiment readiness and expected source structure
+- [Cluster-two performance acceptance](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/PERFORMANCE-ACCEPTANCE-S7-S12-20261007.md): existing numerical gates, required work/resource bounds, prospective registration and retained failures
+- [Historical S7–S9 continuation prompt](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/HANDOFF-S7-S9.md): retained source and stopping-boundary context; use the complete plan for current remaining-work ordering
 - [Core concepts](general/concepts.md)
+- [Back up a Store to MinIO or Cloudflare R2](general/backups-minio-r2.md): tested setup, commands, limits, permissions, troubleshooting and cleanup
 - [Sandbox cache design](general/sandbox-cache-design.md): cluster-two ownership, branch sharing, source structure and remaining qualification
 - [Workspace filesystem view](general/workspace-filesystem-view.md): global Store base, daemon overlay, lazy FUSE read path and ASCII diagrams
+- [SQLite in macOS NFS Workspaces](general/sqlite-on-network-filesystems.md): imported WAL databases, local conversion and cache placement
 - [Workspace queue scheduling](general/workspace-queue-scheduling.md): archived; the shared-database queue and credits removed by #321
 - [Optimization guide](general/optimization-guide.md): binding performance-engineering rules
 - [Optimization handbook](general/optimization-handbook.md): diagnostic groups, existing counters, scaling checks, procedure and the current candidate list
 - [Benchmark rules](general/benchmark_rules.md)
 - [Benchmark instruction: the optimization iteration and its metrics](general/benchmark_instruction.md)
 - [Release policy](general/release-policy.md)
+- [Publishing the `layerfs` Node package to npm](general/npm-release.md): release build, tarball checks, the first prerelease, verification and rollback
 - [Documentation policy](general/documentation-policy.md)
+- [Code review and triage policy](policy/code-review.md): PR tiers P0–P3, gate risks, evidence, issue priority and labels
 - [Development workspace cleanup](general/cleanup.md): ownership checks, verified recovery, evidence retention, and disk-space reporting
 - [Parallel worktree development](general/parallel-worktrees.md): private Cargo resources, prepared dependencies, pinned SDK builds, and per-run Docker E2E state
+- [Test speed-ups](general/test-speed.md): loop runs scoped to the diff, the full run once at final identity, grouped test commands and warm caches
 - [Plugin listings](plugins/README.md): how a plugin built on LayerFS is listed in `plugins/<plugin-id>/`, with the template to copy and the checker
 
 ## Explore
@@ -80,6 +100,7 @@ The directory classes are deliberately small:
 
 ```text
 versioned/    immutable released manuals
+architecture/ maintained design reference, one page per component
 general/      version-independent concepts and policies
 plugins/      the plugin listing guide, its template and checker
 research/     informative studies and historical design material
@@ -88,6 +109,19 @@ assets/       images used by maintained documentation
 
 Release announcements, proof, artifacts, limitations, and performance evidence
 remain under [`docs/release-notes/`](release-notes/).
+
+## Removed core/docs
+
+Issue #671 removed all of `core/docs/` from the tree: issue records and their
+receipts, the numbered architecture papers, benchmark notes, the old API
+notes and proposals. The maintained design reference is
+[`docs/architecture/`](architecture/README.md); the fuser patch decision
+records remain at [the pre-fork dependency snapshot](https://github.com/Ephemeral-AI-Lab/layerfs/tree/8cfb6e273470d0bb2a4ec5a9256fcf4972441eb5/engine/patches/fuser-0.18.0/records/).
+The current [FUSE dependency](architecture/engine/kernel-routes/fuse.md#fuser-git-dependency)
+is a pinned Git fork; the local vendor and patch mechanism have been removed.
+Nothing was rewritten in history. Every removed file is at commit
+[`af2ad92bce`](https://github.com/Ephemeral-AI-Lab/layerfs/tree/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs),
+and links that pointed into it now use pinned URLs at that commit.
 
 ## Removed roadmap and raw evidence
 

@@ -1,12 +1,14 @@
 //! Independent full host-import oracle over public C1, C2 and C5 reads.
 use layerfs_content::{
-    filesystem::attributes::portable::PortableMetadata,
-    filesystem::attributes::read::{read_portable, AttributeReadWork},
+    filesystem::tree::attribute::{
+        portable::PortableMetadata,
+        read::{read_portable, AttributeReadWork},
+    },
     inode_leaf::{InodeKind, InodeValue},
     read_all, FilesystemRead, LogicalPath, ObjectId,
 };
 use layerfs_history::{HistoryCatalog, LayerStackId};
-use layerfs_persistence::{Handles, PersistenceConfig, SqlitePersistenceProfile};
+use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_storage::{Reader, Storage};
 use layerfs_telemetry::timer::Timing;
 use sha2::{Digest, Sha256};
@@ -170,7 +172,7 @@ fn verify_files(
         for _ in 0..VERIFY_WORKERS {
             let queue = &queue;
             workers.push(scope.spawn(move || -> Result<(u64, u64, u64), String> {
-                let handles=Handles::open_read_only(configs.clone(),b"layerfs-bench-pro",[0x28;32]).map_err(|e|e.to_string())?;
+                let handles=SqliteHandles::open_read_only(configs.clone(),b"layerfs-bench-pro",[0x28;32]).map_err(|e|e.to_string())?;
                 let storage=Storage::new(handles.storage.clone()).map_err(|e|e.to_string())?;
                 let provider = storage.reader().map_err(|e|e.to_string())?;
                 let mut attributes = AttributeReadWork::default();
@@ -227,7 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if !matches!(args.len(), 7 | 8) {
         return Err(
-            "store history root-hex stack-body-hex manifest-tsv manifest-sha256 [durable|disposable] required".into(),
+            "store history root-hex stack-body-hex manifest-tsv manifest-sha256 [durable|normal] required".into(),
         );
     }
     let raw = fs::read(&args[5])?;
@@ -252,14 +254,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "cursor key width")?;
     let selected = match args.get(7).map(String::as_str).unwrap_or("durable") {
         "durable" => SqlitePersistenceProfile::Durable,
-        "disposable" => SqlitePersistenceProfile::Disposable,
-        _ => return Err("explicit durable/disposable profile required".into()),
+        "normal" => SqlitePersistenceProfile::Normal,
+        _ => return Err("explicit durable/normal profile required".into()),
     };
     let config = PersistenceConfig::sqlite(&args[1]).with_sqlite_profile(selected);
     // Provisioning order: a writable opener establishes missing WAL sidecars
     // before the independent read set. It performs no logical mutation.
-    let writer = Handles::open_writable(config.clone(), b"layerfs-bench-pro", cursor)?;
-    let handles = Handles::open_read_only(config.clone(), b"layerfs-bench-pro", cursor)?;
+    let writer = SqliteHandles::open_writable(config.clone(), b"layerfs-bench-pro", cursor)?;
+    let handles = SqliteHandles::open_read_only(config.clone(), b"layerfs-bench-pro", cursor)?;
     let history = &handles.history;
     let record = history
         .layer_stack(LayerStackId::from_authority(stack))?

@@ -1,0 +1,166 @@
+# Checks
+
+> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+
+The check-code catalogue of the [doctor](README.md): every code a probe can
+give, what each kind's probe reads, the invariants the codes stand for, what
+left the doctor, and where LayerFS removes leftovers itself. The codes have
+one source, `CHECKS` in
+[`probe/checks.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/checks.rs);
+this page, the JS SDK skill's
+[`doctor.md`](../../../../.agents/skills/layerfs-js-sdk/references/methods/doctor.md)
+and `calls.json` `doctor.checks` are tested against it
+([`check_codes.rs`](../../../../control/crates/layerfs-inspect/tests/doctor/check_codes.rs)).
+
+| | |
+| --- | --- |
+| Source | [`layerfs-inspect/src/doctor/probe`](../../../../control/crates/layerfs-inspect/src/doctor/probe): one file per kind, a folder for a probe with helpers (`home/`, `machine/`, `store/`) |
+
+## Check codes
+
+A code is `<kind word>.<check>`. Rows are in `CHECKS` order: by kind in the
+order of the [ten kinds](README.md#the-ten-kinds), each kind's codes in the
+order its probe runs them. A node with several findings answers the first in
+this order; the next shows once that one is fixed.
+
+| Code | Kind | Statuses | Meaning |
+| --- | --- | --- | --- |
+| `home.layout` | home | error | the home's folder layout is not current: not a LayerFS 2.0 home, a machine's worker root, a home's data with no `layerfs.json`, or an id its records' provider names disagree with |
+| `home.record` | home | error | a record cannot be read (one finding, the first unreadable record); a record rewritten during the read can show once, and a rerun clears it |
+| `home.disk` | home | warning | under 2 GiB free at the home |
+| `machine.provider` | machine | error, notice | the provider is silent (an Engine that does not answer), the VM missing or broken (error), or stopped (notice); a machine a Store or Sandbox names with no record and not built in is missing |
+| `machine.daemon` | machine | error, warning | on `host` and `native`: the daemon executable is missing (error) or of another build (warning); on a worker machine: the recorded daemon executable is missing |
+| `machine.bundle` | machine | error | on a worker machine: the sealed bundle for this version is missing |
+| `machine.disk` | machine | warning | under 2 GiB free on the data disk |
+| `worker.answer` | worker | error | the worker does not answer an authenticated hello within 5 s |
+| `worker.build` | worker | error | the worker answers and is of another build (protocol or bundle); its Sandboxes are `not_checked`, blocked by it |
+| `worker.retained` | worker | notice | the worker retains write records (outcomes a caller may not know) |
+| `sandbox.runtime` | sandbox | error | the runtime is not the recorded one: pid, start time and boot, never pid alone |
+| `sandbox.network` | sandbox | error | a running namespaces Sandbox's network is not there: its own namespace, its host end `lfs<id12>` with its recorded address |
+| `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello within 5 s |
+| `daemon.phase` | daemon | warning, error | the daemon is installing or starting (warning) or retains a startup failure (error) |
+| `daemon.store_session` | daemon | error | Hello's `store_session` is quarantined, uncertain or stale (`StaleStore`): the daemon cannot read its Store |
+| `workspace.listed` | workspace | error | a recorded Workspace is not listed by its daemon, or a listed one is not recorded |
+| `workspace.root` | workspace | error | the daemon does not report a ready kernel mount for the Workspace |
+| `workspace.activity` | workspace | error | an uncertain outcome or retained custody (Ephemeral-AI-Lab/layerfs#747) |
+| `store.connection` | store | error | the Store cannot be connected to or logged in to within 5 s (a sqlite file not where its record says; a PostgreSQL server silent, refusing the user or the saved password) |
+| `store.identity` | store | error | the Store's id does not match its record |
+| `store.format` | store | error | the Store's format is not this build's |
+| `store.mount_holders` | store | error, notice, not_checked | a live mount holder this home owns whose `liveness` is not `live` (error); holders of another home on a shared Store (notice); more than 64 rows (`not_checked`, `reason: incomplete`) |
+| `store.backup` | store | notice | a linked bucket's backup heads are behind the Store's |
+| `store_reach.connection` | store_reach | error | the machine cannot reach the PostgreSQL Store (worker op `store.reach`, 5 s) |
+| `project.record` | project | error | the project's record cannot be read |
+| `project.listed` | project | notice | the Store lists a project the home does not record (a stray entry) |
+| `project.manifest` | project | error | the project's manifest, in the copy its Sandboxes read, is missing or incomplete (Ephemeral-AI-Lab/layerfs#749) |
+| `bucket.reach` | bucket | error | the bucket does not answer one signed request within 5 s |
+| `bucket.credentials` | bucket | error | the bucket refuses the credentials, or they cannot be read |
+
+A `not_checked` verdict names a code only when one check was tried
+(`store.mount_holders` past 64 rows); a blocked node or a node whose probe
+gave no verdict (`timeout`, `busy`, `lost`, `cancelled`) carries
+`blocked_by` or `reason` instead ([findings](findings.md#the-finding)).
+
+## What each probe reads
+
+Probes are thin: the facts come from the entity crates, and a probe maps them
+to one verdict. None takes a lock, writes a record or scans data (D1).
+
+| Kind | Reads | Budget | Source |
+| --- | --- | --- | --- |
+| home | the layout (`layerfs.json`, the folder's shape), every record parsed, the provider-name cross-check, the host install and its build stamp, `df` at the home | 5 s | [`probe/home/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/home) |
+| machine | provider state (`layerfs_machine::status::{live, state}`), the daemon executable and stamp (host, native) or the sealed bundle and recorded daemon (worker machines), free space on the data disk | 5 s | [`probe/machine/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/machine) |
+| worker | one authenticated hello (protocol, bundle), the retained write records | 5 s | [`probe/worker.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/worker.rs) |
+| sandbox | runtime match by pid, start time and boot; a namespaces Sandbox's network | 2 s | [`probe/sandbox.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/sandbox.rs) |
+| daemon | channel connect, auth, Hello with `store_session` | 5 s | [`probe/daemon.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/daemon.rs) |
+| workspace | the paged `sandbox.doctor_workspaces` list (32 rows a page) with the daemon's recorded kernel mount phase | 5 s | [`probe/workspace.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/workspace.rs) |
+| store | connect, login, id and format (a sqlite Store on a worker machine through the worker op `store.diagnose` cut `schema`); live mount holders with the `liveness` `store repair-mount-holders … preview` gives; linked buckets' backup heads | 5 s | [`probe/store/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store) |
+| store_reach | the worker op `store.reach` on that machine | 5 s | [`probe/store_reach.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store_reach.rs) |
+| project | its record, the Store's project list, the manifest its Sandboxes read (the worker's copy for a sqlite Store on a worker machine) | 2 s | [`probe/project.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/project.rs) |
+| bucket | one signed request (`layerfs_store::backup::bucket::probe`) | 5 s | [`probe/bucket.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/bucket.rs) |
+
+A mount holder is "owned by this home" when its row names a Sandbox this
+home records or recorded; only those can be orphan, and whether one is
+orphan is the repair call's own `liveness`, not a second rule in the
+doctor, so a healthy docker Workspace's holder is never reported. An orphan holder raises an error on the Store while project checks continue.
+The doctor offers settle and release only when the preview proves the holder
+is dead. An uncertain holder may still protect a live mount.
+
+## Invariant catalogue
+
+Each invariant the doctor stands for, the node that owns it and the code
+that reports a breach.
+
+| Invariant | Owner node | Check |
+| --- | --- | --- |
+| Every record parses and names a known machine | home | `home.record` |
+| A machine named by a Store or Sandbox has a record or is built in | machine | `machine.provider` (missing) |
+| The worker is this build's | worker | `worker.build` |
+| A Sandbox's runtime is the recorded one (pid, start, boot) | sandbox | `sandbox.runtime` |
+| A daemon's Store session is usable | daemon | `daemon.store_session` |
+| Every recorded Workspace is listed by its daemon, and every listed one is recorded | workspace | `workspace.listed` |
+| No Workspace holds an uncertain outcome | workspace | `workspace.activity` |
+| The Store's id and format match its record | store | `store.identity`, `store.format` |
+| Every live mount holder this home owns has a Sandbox and Workspace | store | `store.mount_holders` |
+| Every attached machine reaches the PostgreSQL Store | store_reach | `store_reach.connection` |
+| Every project record is listed by its Store, with a complete manifest | project | `project.listed`, `project.manifest` |
+
+## What is not a doctor check
+
+| Fact | Where it is |
+| --- | --- |
+| A project's or Store's data (missing or damaged objects) | [`project verify` and `store verify`](../../../versioned/2.0.0/calls.md#data-verification) |
+| A bucket's write, read and delete | `backup test-write <bucket>`, which changes the bucket |
+| Leftover `lfs*` links, forwarding, the firewall table, Docker volume labels | `machine get --with live`: `network` and `volumes` ([`network.rs`](../../../../control/crates/layerfs-inspect/src/machine/network.rs), [`volumes.rs`](../../../../control/crates/layerfs-inspect/src/machine/volumes.rs)); the worker op `network.inspect` feeds it |
+| A SQLite Store's retained operator-audit rows | `store get --with live`: `gc_audit` |
+| A machine's recorded state against the observed one | the machine probe reports what it observes; `machine get --with live` refreshes |
+| Exec records and orphan Workspace folders | swept by LayerFS ([Leftovers](#leftovers)) |
+
+## Leftovers
+
+What an interrupted operation left on disk, LayerFS removes itself: a later
+call sweeps it at a fixed point, and only an entry it can prove nothing
+owns. No call lists or removes them and no doctor's answer holds them.
+`machine stats --with space` still counts run folders as `other_runs`.
+
+```text
+ machine start (worker serve)  ----------> run root sweep (worker root)
+ sandbox create on a machine (worker) ---> run root sweep (worker root)
+ sandbox create on host machine (this process) -> run root sweep (the home)
+ machine load-image, sandbox create --image, when it copies an image:
+   PruneGate, own ImageLock -> export containers of free images (Docker)
+                            -> image.artifact step "sweep": free images' .tmp-*
+ backup create (Creating lock + lease) ---> backup.staging, store.sqlite.backup
+ backup restore replacing the Store (lease) -> the same, in the home
+ the call that settles an Init ----------> its incoming/init-<id> copy
+ each removal or failure -> one line of <side root>/log/sweep.jsonl
+```
+
+Each sweep is one attempt and never fails the call it rides on: a removal
+that fails is logged (`{ at, kind, path, outcome: "failed", message }`) and
+left for the next sweep, and a removed entry is logged with
+`outcome: "removed"` (and `bytes` when measured). The run root sweep stops
+after 20,000 directory entries or 2 s (`BOUNDS`); the image sweep gets the
+same time bound; a removal already started finishes. A sweep takes no lease
+or daemon connection of its own, follows no link, never opens a Store's
+files, a lock file or an overlay database, never enters a run folder's
+`workspaces/` while only listing it, and does not descend into a directory
+on another device. What an integration keeps in a home (`secret/`,
+`runtime/`, `job/`, `stat/`, `preset/`) is never swept.
+
+| Kind | Entry | Swept by | Removed when (else kept) |
+| --- | --- | --- | --- |
+| `run_folder` | `run/<name>/` in a side's run root | a worker when it starts serving and before each `sandbox create` it runs; on the host machine, before `sandbox create`; all through [`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/record/sweep.rs) `run_root` | no Sandbox record of that side names it and none is being created; its `owner` marker is older than 60 s (`OWNER_QUIET`); the record that marker names has no live daemon (pid, start time and boot), or is gone; the mount table lists nothing at or under it or its `<name>.root` |
+| `empty_root` | `run/<name>.root/` | the same sweep | it is empty, its run folder is gone and it is not a mount point; `rmdir` only |
+| `image_tmp` | `run/images/.tmp-<hex>.2-<id>/` | a copy of an image to that machine, under its prune gate ([`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/sweep.rs)) | the image's copy lock is free and its unpack lock can be taken without waiting |
+| `export_container` | an image export container labelled `layerfs.role=image-export` with this home's id | the same copy, before the step | the copy lock of its image can be taken without waiting |
+| `backup_staging` | `store/<s>/backup.staging`, `store.sqlite.backup` | the next `backup create` of that Store, or a `backup restore` that replaces it ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)) | the Store's `backup.lock` is held by the sweeping call |
+| `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`) | nothing holds the copy's folder lock |
+
+## Related
+
+- [Doctor](README.md): the node model, the walk, budgets and statuses
+- [Findings](findings.md): the finding contract, remedies and safety
+- [Home](../home/README.md): the records and layout the home probe reads
+- [Workers and reach](../machines/workers-and-reach.md): the hello frame and worker ops
+- [Sandboxes](../sandboxes/README.md): Sandbox records and the daemon channel
+- [Stores and projects](../stores-and-projects/README.md): mount holders and their repair

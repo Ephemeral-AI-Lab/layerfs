@@ -1,0 +1,8 @@
+mod daemon_slots;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+#[path = "../support/install/host.rs"]
+mod host;
+mod lifetime;
+mod slot_state;
+mod telemetry_recording;

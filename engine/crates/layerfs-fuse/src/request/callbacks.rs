@@ -2,18 +2,11 @@
 use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
-    mutate::MutationReply,
+    mutation::{Appended, MutationReply, Writeout},
     reply::ReadReply,
     state::KernelFilesystem,
 };
-use crate::{
-    operations::{
-        create, flush, link, remove, rename, unsupported,
-        write::{self, AttributeChange, Stamp},
-        Declined, MutationInput,
-    },
-    RequestDisposition,
-};
+use crate::RequestDisposition;
 use fuser::{
     AccessFlags, BsdFileFlags, CopyFileRangeFlags, Errno, FileHandle, Filesystem, INodeNo,
     IoctlFlags, KernelConfig, LockOwner, OpenAccMode, OpenFlags, PollEvents, PollFlags,
@@ -22,7 +15,12 @@ use fuser::{
     ReplyPoll, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 use layerfs_content::filesystem::PathName;
-use layerfs_workspace::KernelReadOperation;
+use layerfs_vfs::requests::{
+    create, flush, link, remove, rename, unsupported,
+    write::{self, AttributeChange, Stamp},
+    Declined, MutationInput,
+};
+use layerfs_vfs::{KernelReadOperation, Position};
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path, time::SystemTime};
 
 /// FLUSH, FSYNC and FSYNCDIR: the declared answer, with no work.
@@ -40,7 +38,7 @@ fn absent() -> Errno {
 
 impl Filesystem for KernelFilesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let negotiated = crate::mount::negotiate(config)?;
+        let negotiated = crate::mount::negotiate(config, self.writeback)?;
         self.negotiation
             .set(negotiated)
             .map_err(|_| io::Error::other("duplicate kernel initialization"))
@@ -131,7 +129,7 @@ impl Filesystem for KernelFilesystem {
             return;
         };
         // The descriptor's access mode is its engine custody. O_TRUNC arrives
-        // separately as a size-0 SETATTR; O_APPEND is resolved by the kernel.
+        // separately as a size-0 SETATTR; O_APPEND arrives with each WRITE.
         self.submit(
             permit,
             req.unique().0,
@@ -206,7 +204,7 @@ impl Filesystem for KernelFilesystem {
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
                     let services = services.request(&fence)?;
                     drop(services.close_file(mount, serial, handle.0).await?);
-                    Ok::<_, crate::ports::ServiceError>(())
+                    Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
                 }
                 .await;
                 match outcome {
@@ -273,9 +271,11 @@ impl Filesystem for KernelFilesystem {
         self.release_directory(req, inode, handle, reply);
     }
 
-    // Declared in operations/flush.rs: nothing is buffered here to flush and
+    // Declared in requests/flush.rs: nothing is buffered here to flush and
     // no durability is claimed. `ENOSYS` is sticky per connection: the kernel
-    // answers every later one itself, with success.
+    // answers every later one itself, with success. On a writeback mount the
+    // kernel writes its dirty pages out (and reports a refused write-out to
+    // the caller) before it would send FLUSH or FSYNC, so the answer stays.
     fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         let _timed = self.accounting.timed(Opcode::Flush);
         self.refuse(Opcode::Flush, reply, ReplyEmpty::error, unsynchronized());
@@ -550,7 +550,7 @@ impl Filesystem for KernelFilesystem {
         offset: u64,
         data: &[u8],
         flags: WriteFlags,
-        _: OpenFlags,
+        file: OpenFlags,
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
@@ -559,7 +559,37 @@ impl Filesystem for KernelFilesystem {
         if data.len() > layerfs_overlay::WRITE_WINDOW {
             return self.refuse(Opcode::Write, reply, ReplyWrite::error, Errno::EINVAL);
         }
-        let reply = MutationReply::Written(reply, data.len());
+        // On a writeback mount every WRITE writes cached pages out: the
+        // kernel owns the size and resolved O_APPEND itself, so the bytes go
+        // where it says, with no mapped-store clip and no append handling.
+        // A merge never changes a file it references (store-service
+        // `live.rs`), so its cached size is never behind the Workspace's.
+        // Without writeback, a store from a shared mapping carries the
+        // per-request page-cache flag and is accepted as such, at its own
+        // offset.
+        let cached = !self.writeback && flags.contains(WriteFlags::FUSE_WRITE_CACHE);
+        // Without writeback the kernel resolved O_APPEND against the size it
+        // caches, which a merged install can leave behind the Workspace's:
+        // it refreshes no attributes before a write. The engine resolves it
+        // at the file's end inside the job. The file's flags arrive with
+        // every WRITE (ABI 7.9). A large write reaches here as sequential
+        // windows under the kernel's inode lock (no async direct I/O is
+        // negotiated), so each lands after the one before.
+        let append = !self.writeback && !cached && file.0 & libc::O_APPEND != 0;
+        let appended = append.then(|| Appended {
+            offset,
+            pages: self.deferred.clone(),
+        });
+        // Only a write-out (a WRITE from cached pages) has no caller: a
+        // direct WRITE's error is its writer's answer.
+        let writeout = (self.writeback && flags.contains(WriteFlags::FUSE_WRITE_CACHE))
+            .then(|| self.identity.serial(inode).ok())
+            .flatten()
+            .map(|serial| Writeout {
+                serial,
+                failures: self.writeouts.clone(),
+            });
+        let reply = MutationReply::Written(reply, data.len(), appended, writeout);
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Write, data.len(), reply, MutationReply::error)
         else {
@@ -568,13 +598,16 @@ impl Filesystem for KernelFilesystem {
         let Some((serial, reply)) = self.serial(inode, reply, MutationReply::error) else {
             return;
         };
-        // The one copy of the window. A store from a shared mapping carries
-        // the per-request page-cache flag and is accepted as such.
-        let cached = flags.contains(WriteFlags::FUSE_WRITE_CACHE);
+        // The one copy of the window.
         if cached {
             self.accounting.store_unit();
         }
-        let input = write::write(offset, data, cached);
+        let position = if append {
+            Position::End
+        } else {
+            Position::At(offset)
+        };
+        let input = write::write(position, data, cached);
         self.mutate(
             permit,
             req.unique().0,

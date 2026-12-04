@@ -1,0 +1,947 @@
+{
+ "family": "sandbox",
+ "who": "agents",
+ "old_count": 5,
+ "blurb": "A place to run commands. One call can start it and mount a Branch.",
+ "reasons": [
+  "<b>Why <code>--mount</code> on create:</b> an agent's first calls are create, mount, exec. One call that answers the handle <code>exec</code> takes saves a round trip, and the mount is <code>workspace mount</code> itself, so it adds no second way to mount.",
+  "<b>Why <code>remove</code>, not <code>close</code>:</b> the call deletes the Sandbox, its runtime and its record. Every other thing is removed with <code>remove</code>.",
+  "<b>Why list rows carry Workspace handles:</b> the handle is what every Workspace call takes. Where the home records it, the list gives it for nothing; where a machine's worker keeps it, the row says so and <code>workspace list</code> asks.",
+  "<b>Why <code>sandbox list</code> asks no machine:</b> a state comes from records and costs no probe. <code>sandbox get</code> is the call that asks one Sandbox."
+ ],
+ "calls": [
+  {
+   "call": "sandbox.create",
+   "badge": "reshaped",
+   "note": "starts a Sandbox: an environment on a machine, bound to no project (records layout 4). It runs no daemon until a mount names a project: <code>workspace mount &lt;project&gt; &lt;branch&gt; --sandbox S</code> starts that project's Store daemon in it when none runs, and one daemon serves every project of its Store. <code>--machine</code> defaults to this host's machine. <code>--workspaces K</code> (1 to 256) is the Workspaces each of its daemons holds at most; without it, its machine's (<code>machine update --workspaces</code>), else 16. The names <code>native</code>, <code>docker</code> and <code>*.root</code> stay refused. With <code>--image</code> the image is copied as <code>machine load-image</code> copies it, and the call refuses what that call refuses, with the same shapes (<code>Capacity</code> included); the copy's lock is held until the Sandbox is built on the image. A Sandbox recorded by an earlier build (one project, one daemon) is refused with a message to remove and create it again. Progress phases: <code>inspect</code>, <code>lock</code>, <code>export</code>, <code>send</code> (bytes), <code>unpack</code>, <code>start</code>",
+   "today": [
+    "sandbox.create"
+   ],
+   "help": "start a named Sandbox on a machine; mounts start each project's Store daemon in it",
+   "cli": "layerfs sandbox create <name> [--machine M] [--image I] [--workspaces K]",
+   "positionals": [
+    {
+     "name": "name",
+     "kind": "Name"
+    }
+   ],
+   "options": [
+    {
+     "name": "machine",
+     "kind": "Name",
+     "help": "the machine to run on; default: this host's machine"
+    },
+    {
+     "name": "image",
+     "kind": "Image",
+     "help": "the image the Sandbox runs; default: the machine's own"
+    },
+    {
+     "name": "workspaces",
+     "kind": "Int",
+     "help": "the Workspaces each of its daemons holds at most, 1 to 256; default: its machine's, else 16"
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": null,
+   "progress": true,
+   "quiet": false,
+   "profile": "agent",
+   "short": {
+    "always": [],
+    "sometimes": [
+     "ok"
+    ]
+   },
+   "long": [
+    "ok",
+    "outcome",
+    "sandbox",
+    "machine",
+    "platform",
+    "image",
+    "backend",
+    "route",
+    "state",
+    "created_at",
+    "workspaces"
+   ],
+   "item": null,
+   "examples": {
+    "short": [
+     "{\"ok\":true}"
+    ],
+    "long": "{\"ok\":true,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
+   },
+   "dropped": [
+    {
+     "today": "<project>",
+     "now": "workspace mount <project> <branch> --sandbox S",
+     "why": "a Sandbox is bound to no project: each mount names its project and starts that Store's daemon"
+    },
+    {
+     "today": "[machine]",
+     "now": "--machine M",
+     "why": "anything optional is an option"
+    }
+   ],
+   "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`.",
+   "refusals": [
+    {
+     "error": "InvalidInput",
+     "when": "--workspaces is not 1 to 256, or the name is a built-in machine's or ends in .root",
+     "adds": []
+    },
+    {
+     "error": "Unsupported",
+     "when": "a Sandbox of this name was recorded by an earlier build (one project, one daemon): remove it and create it again",
+     "adds": [
+      "fix"
+     ]
+    }
+   ],
+   "states": {
+    "reasons": [],
+    "ops": []
+   }
+  },
+  {
+   "call": "sandbox.list",
+   "badge": "extended",
+   "note": "records only: the call asks no machine. A row leaves <code>state</code> out when <code>ready</code>; the state is the last one a record holds, so <code>lost</code> or <code>not_answering</code> shows here only after a <code>sandbox get</code> saw it. <code>workspaces</code> are its mounted Workspaces, each <code>{workspace, branch}</code>, listed only where the home keeps the Workspace records (a Sandbox on <code>native</code>, or one reached directly) and the Sandbox is not <code>blocked</code>. Elsewhere the machine's worker keeps them: the row says <code>workspaces_not_listed:true</code> while that machine is ready, and <code>workspace list --sandbox S</code> asks it. A Sandbox on a stopped machine answers <code>blocked</code> with <code>blocked_by</code> naming the machine, and no Workspaces (long form: <code>workspaces</code> is null). <code>[project]</code> &rarr; <code>--project</code>; <code>--live</code> is gone: <code>sandbox get</code> asks one Sandbox, and <code>machine stats</code> counts a machine's running daemons",
+   "today": [
+    "sandbox.list"
+   ],
+   "help": "every Sandbox in the home, or one project's or one machine's",
+   "cli": "layerfs sandbox list [--project P] [--machine M] [--limit 100] [--cursor C]",
+   "positionals": [],
+   "options": [
+    {
+     "name": "project",
+     "kind": "Project",
+     "help": "list only this project's Sandboxes"
+    },
+    {
+     "name": "machine",
+     "kind": "Name",
+     "help": "list only the Sandboxes on this machine"
+    },
+    {
+     "name": "limit",
+     "kind": "Int",
+     "help": "the most rows in one page, 1 to 1000",
+     "default": 100
+    },
+    {
+     "name": "cursor",
+     "kind": "Text",
+     "help": "the `next_cursor` of the page before; it carries the filters"
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": "cursor",
+   "progress": false,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [
+     "items"
+    ],
+    "sometimes": [
+     "next_cursor"
+    ]
+   },
+   "long": [
+    "items",
+    "next_cursor"
+   ],
+   "item": {
+    "short": {
+     "always": [
+      "sandbox",
+      "stores"
+     ],
+     "sometimes": [
+      "workspaces",
+      "workspaces_not_listed",
+      "state",
+      "op",
+      "blocked_by",
+      "reason",
+      "fix"
+     ]
+    },
+    "long": [
+     "sandbox",
+     "stores",
+     "workspaces",
+     "workspaces_not_listed",
+     "state",
+     "op",
+     "blocked_by",
+     "reason",
+     "fix",
+     "message",
+     "machine",
+     "platform",
+     "image",
+     "created_at"
+    ]
+   },
+   "examples": {
+    "short": [
+     "{\"items\":[{\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]},{\"sandbox\":\"build-1\",\"stores\":[\"shop\"],\"workspaces_not_listed\":true},{\"sandbox\":\"sim-1\",\"stores\":[\"sim-website\"],\"state\":\"blocked\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
+     "more pages: {\"items\":[{\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]}],\"next_cursor\":\"dGVzdHM\"}"
+    ],
+    "long": "{\"items\":[{\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"workspaces_not_listed\":false,\"state\":\"ready\",\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"message\":null,\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"created_at\":\"2026-11-18T09:02:11Z\"},{\"sandbox\":\"sim-1\",\"stores\":[\"sim-website\"],\"workspaces\":null,\"workspaces_not_listed\":false,\"state\":\"blocked\",\"op\":null,\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"reason\":null,\"fix\":null,\"message\":\"machine docker is stopped\",\"machine\":\"docker\",\"platform\":\"docker\",\"image\":\"node:22\",\"created_at\":\"2026-11-18T09:02:11Z\"}],\"next_cursor\":null}"
+   },
+   "dropped": [
+    {
+     "today": "[project]",
+     "now": "--project P",
+     "why": "anything optional is an option"
+    },
+    {
+     "today": "--page-size",
+     "now": "--limit",
+     "why": "one paging convention"
+    },
+    {
+     "today": "--page-pos",
+     "now": "--cursor",
+     "why": "one paging convention"
+    },
+    {
+     "today": "--live",
+     "now": "",
+     "why": "a state comes from records; `sandbox get` asks one Sandbox and `machine stats` counts a machine's running daemons"
+    }
+   ],
+   "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a recorded `op` is `busy` (`op.name` is `create` or `remove`), an operation whose outcome is not known is `broken` with `reason: unresolved`, a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
+   "nested": {
+    "workspaces": {
+     "short": {
+      "always": [
+       "workspace",
+       "branch"
+      ],
+      "sometimes": []
+     },
+     "long": [
+      "workspace",
+      "branch"
+     ]
+    }
+   },
+   "states": {
+    "reasons": [
+     "unresolved",
+     "missing",
+     "unsupported",
+     "lost",
+     "not_answering"
+    ],
+    "ops": [
+     "create",
+     "remove"
+    ]
+   }
+  },
+  {
+   "call": "sandbox.get",
+   "badge": "reshaped",
+   "note": "asks the Sandbox's own side, as today: its daemon lists the Workspaces. Every daemon of the Sandbox (one per Store) is asked, one with no Workspace for its capacity model; <code>daemons</code> (long form) is one row per daemon: its <code>store</code>, its K (<code>workspaces</code>), <code>started</code>, how many Workspaces it <code>mounted</code>, <code>ended</code> for a host daemon that ended itself idle, and the <code>message</code> of one that did not answer (the Sandbox is <code>broken</code> only when none answered). No paging: each daemon holds at most K Workspaces (<code>workspace_capacity</code>: the create's <code>--workspaces</code>, else its machine's, else 16). Each Workspace answers its handle, its Branch and the exec ids of the commands <code>running</code> in it; a Workspace leaves <code>state</code> out when <code>ready</code> (<code>busy</code> while it mounts, commits or unmounts; <code>broken</code> after a failure). On a machine that is not ready the Sandbox answers <code>blocked</code> and no Workspaces (long form: <code>workspaces</code> is null); when its machine does not answer the Sandbox is <code>unknown</code> with <code>observed_at</code> (when its state was last known) and no Workspaces, never <code>blocked</code>; a Sandbox whose machine says it does not run is <code>broken</code> with <code>reason: lost</code>, and one whose daemon admits no connection is <code>broken</code> with <code>reason: not_answering</code>. <code>--with stats</code> adds the daemon's process, the Sandbox's CPU and memory and each Workspace's overlay size. The long form's <code>network</code> is a namespaces Sandbox's own network as recorded at create: its host end on the machine and its commands' address, <code>lfs&lt;id12&gt; &lt;address&gt;/31</code>; null for a native Sandbox and for one created before Sandboxes had their own network",
+   "today": [
+    "sandbox.get"
+   ],
+   "help": "one Sandbox: its state and its Workspaces",
+   "cli": "layerfs sandbox get <sandbox> [--with stats]",
+   "positionals": [
+    {
+     "name": "sandbox",
+     "kind": "Name"
+    }
+   ],
+   "options": [],
+   "stdin": null,
+   "with": {
+    "stats": {
+     "keys": [
+      "daemon",
+      "usage",
+      "usage_reason",
+      "daemon_capacity",
+      "workspaces"
+     ],
+     "help": "live numbers from the Sandbox's side: `daemon` is {pid, started_at}; `usage` is the Sandbox's own {cpu_ms, memory_bytes, memory_peak_bytes, memory_file_bytes, pid_count, oom_kill_count}, or null with `usage_reason` (no_controller, no_command, host_process, not_supported, cgroup_v1, no_cgroup, not_observed); `daemon_capacity` is the daemon's connection read model {admission, retained}, as today; `workspaces` is one row per Workspace: {workspace, overlay_bytes, usage, usage_reason}. The whole section is null when the Sandbox is not ready",
+     "nested": {
+      "daemon": [
+       "pid",
+       "started_at"
+      ],
+      "usage": [
+       "cpu_ms",
+       "memory_bytes",
+       "memory_peak_bytes",
+       "memory_file_bytes",
+       "pid_count",
+       "oom_kill_count"
+      ],
+      "daemon_capacity": [
+       "admission",
+       "retained"
+      ],
+      "workspaces": [
+       "workspace",
+       "overlay_bytes",
+       "usage",
+       "usage_reason"
+      ]
+     }
+    }
+   },
+   "paging": null,
+   "progress": false,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [
+     "state"
+    ],
+    "sometimes": [
+     "workspaces",
+     "op",
+     "blocked_by",
+     "reason",
+     "fix",
+     "observed_at"
+    ]
+   },
+   "long": [
+    "state",
+    "workspaces",
+    "op",
+    "blocked_by",
+    "reason",
+    "fix",
+    "observed_at",
+    "message",
+    "sandbox",
+    "stores",
+    "machine",
+    "platform",
+    "image",
+    "backend",
+    "route",
+    "created_at",
+    "workspace_capacity",
+    "daemons",
+    "network"
+   ],
+   "item": null,
+   "examples": {
+    "short": [
+     "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"]}]}",
+     "no Workspace: {\"state\":\"ready\"}",
+     "its machine is stopped: {\"state\":\"blocked\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}",
+     "its machine does not answer: {\"state\":\"unknown\",\"observed_at\":\"2026-11-18T09:02:11Z\"}",
+     "being created: {\"state\":\"busy\",\"op\":{\"name\":\"create\",\"phase\":\"unpack\",\"started_at\":\"2026-11-18T09:16:59Z\"}}",
+     "its daemon is gone: {\"state\":\"broken\",\"reason\":\"lost\",\"fix\":\"layerfs sandbox remove tests\"}",
+     "a Workspace mid-Commit: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}]}",
+     "--with stats: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"stats\":{\"daemon\":{\"pid\":4121,\"started_at\":\"2026-11-18T09:02:11Z\"},\"usage\":{\"cpu_ms\":8120,\"memory_bytes\":48234496,\"memory_peak_bytes\":61865984,\"memory_file_bytes\":12582912,\"pid_count\":3,\"oom_kill_count\":0},\"workspaces\":[{\"workspace\":\"tests:agent\",\"overlay_bytes\":8675328}]}}"
+    ],
+    "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"daemons\":[{\"store\":\"shop\",\"workspaces\":16,\"started\":true,\"mounted\":1,\"ended\":false,\"message\":null}],\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
+   },
+   "dropped": [
+    {
+     "today": "<name>",
+     "now": "<sandbox>",
+     "why": "a thing goes by its own word"
+    },
+    {
+     "today": "--page-size · --page-pos",
+     "now": "",
+     "why": "no paging: a Sandbox holds at most 16 Workspaces"
+    }
+   ],
+   "new_work": "The state table is new: today the call answers the record's word (`creating`, `closing`, `unresolved`, `gone`, `lost`, `running`) with `down_reason` and `down`. The mapping: a live `op` is `busy` (`op.name` `create` or `remove`; today's op carries `started` in milliseconds and `uncertain`); an uncertain op is `broken`/`unresolved`; no runtime id, or a confirmed stop, is `broken`/`missing`; the retired docker backend is `broken`/`unsupported`; a machine that is stopped, busy or broken makes it `blocked`; a machine that does not answer makes it `unknown` with `observed_at` and `workspaces` null (the call is a live read; today it is refused or answers `down_reason`); a machine that says the Sandbox does not run is `broken`/`lost`; a daemon that admits no connection is `broken`/`not_answering` (today's `down {code, resource, pool_vacant, reserved_vacant, retained}` becomes the long form's `message`, the sentence behind a `blocked` or `broken` state). Every `fix` is `layerfs sandbox remove <sandbox>`. As a live read the call writes the Sandbox's record only when the state word or its reason changes (that write moves `generation`), so `sandbox list` and the tree then show `lost` or `not_answering` from records; `observed_at` is kept beside the record in an observation file that `generation` does not cover. A Workspace's `state` is new, from the daemon's `activity`: `idle` is `ready`; `attaching`, `committing` and `closing` are `busy` with `op.name` `mount`, `commit` and `unmount` (the daemon records no start time for them today); `uncertain` is `broken`/`unresolved` and `local_failure` is `broken`/`failed`, each with `fix: layerfs workspace unmount <workspace> --discard --force`. `mounted_at` is the Workspace record's `created`; where the worker keeps that record the reply must carry it. `--with stats` regroups what the call always answers today (`daemon`, `usage`, `usage_reason`, `daemon_capacity`, and each Workspace's `overlay_bytes` and `usage`), with `cpu_usec` as `cpu_ms`, `memory_current` as `memory_bytes`, `pids` as `pid_count` and `oom_kills` as `oom_kill_count`. Renames per Workspace: `ws` to `workspace`, the 64-hex `workspace` to `id`, `base` to `commit`, `head_moved_since_mount` to `branch_moved`, `running[].exec_id` to `commands[].exec` with `started` as `started_at`. `namespace`, `root`, `revision`, `directory`, `mounted`, `dirty`, `activity`, `name` and `next_page_pos` leave the answer (`workspace status` answers the overlay counts).",
+   "nested": {
+    "workspaces": {
+     "short": {
+      "always": [
+       "workspace",
+       "branch"
+      ],
+      "sometimes": [
+       "running",
+       "state",
+       "op",
+       "reason",
+       "fix"
+      ]
+     },
+     "long": [
+      "workspace",
+      "branch",
+      "running",
+      "state",
+      "op",
+      "reason",
+      "fix",
+      "path",
+      "commit",
+      "base_layer",
+      "mounted_at",
+      "branch_moved",
+      "pending_merge",
+      "commands",
+      "id"
+     ],
+     "states": {
+      "reasons": [
+       "unresolved",
+       "failed"
+      ],
+      "ops": [
+       "mount",
+       "commit",
+       "unmount"
+      ]
+     }
+    },
+    "workspaces[].running": {
+     "scalar": "exec"
+    },
+    "workspaces[].commands": {
+     "long": [
+      "exec",
+      "started_at",
+      "program",
+      "tag"
+     ]
+    },
+    "daemons": {
+     "short": {
+      "always": [
+       "store",
+       "workspaces"
+      ],
+      "sometimes": [
+       "mounted",
+       "ended",
+       "message"
+      ]
+     },
+     "long": [
+      "store",
+      "workspaces",
+      "started",
+      "mounted",
+      "ended",
+      "message"
+     ]
+    }
+   },
+   "states": {
+    "reasons": [
+     "unresolved",
+     "missing",
+     "unsupported",
+     "lost",
+     "not_answering"
+    ],
+    "ops": [
+     "create",
+     "remove"
+    ]
+   }
+  },
+  {
+   "call": "sandbox.remove",
+   "badge": "renamed",
+   "note": "renamed from <code>close</code>: it stops the Sandbox and deletes its runtime and its record. Without <code>--force</code> it is refused <code>Busy</code> while a command runs (the refusal lists the exec ids as <code>running</code>) and <code>InUse</code> while a Workspace is mounted (it lists <code>workspaces</code>). With <code>--force</code> each running command is cancelled first; one whose cancel is not confirmed refuses the call <code>Unknown</code> and nothing more is done. <code>unmounted</code> lists the Workspaces a forced removal ended: their uncommitted changes are gone. Of a Sandbox of the retired docker backend only the records go (<code>already_gone</code>): its container is not touched, and <code>left</code> names it when its record keeps the name (this build computes no older name). A Sandbox whose record names a run folder this home does not give it (an earlier build's <code>lfs-</code> name) also goes by its records alone (<code>already_gone</code>); <code>left</code> names that folder and its daemon process, neither touched. <code>left</code> says what may remain on its machine unrecorded. A lost reply leaves the record <code>broken</code> with <code>reason: unresolved</code>; another <code>sandbox remove</code> settles it",
+   "today": [
+    "sandbox.close"
+   ],
+   "help": "stop a Sandbox and remove it",
+   "cli": "layerfs sandbox remove <sandbox> [--force]",
+   "positionals": [
+    {
+     "name": "sandbox",
+     "kind": "Name"
+    }
+   ],
+   "options": [
+    {
+     "name": "force",
+     "kind": "Bool",
+     "help": "remove it even while Workspaces are mounted or commands run; uncommitted changes are lost"
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": null,
+   "progress": true,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [],
+    "sometimes": [
+     "ok",
+     "unmounted",
+     "left"
+    ]
+   },
+   "long": [
+    "ok",
+    "unmounted",
+    "left",
+    "outcome",
+    "sandbox"
+   ],
+   "item": null,
+   "examples": {
+    "short": [
+     "{\"ok\":true}",
+     "forced, with a Workspace mounted: {\"unmounted\":[\"tests:agent\"]}"
+    ],
+    "long": "{\"ok\":true,\"unmounted\":[],\"left\":[],\"outcome\":\"removed\",\"sandbox\":\"tests\"}"
+   },
+   "dropped": [
+    {
+     "today": "<name>",
+     "now": "<sandbox>",
+     "why": "a thing goes by its own word"
+    }
+   ],
+   "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` and `delete`.",
+   "refusals": [
+    {
+     "error": "Busy",
+     "when": "a command runs in one of its Workspaces and --force is not given",
+     "adds": [
+      "running"
+     ]
+    },
+    {
+     "error": "InUse",
+     "when": "a Workspace is mounted and --force is not given",
+     "adds": [
+      "workspaces"
+     ]
+    },
+    {
+     "error": "Unknown",
+     "when": "--force, and a command's cancel was not confirmed",
+     "adds": [
+      "running"
+     ]
+    }
+   ]
+  },
+  {
+   "call": "sandbox.files",
+   "badge": "reshaped",
+   "note": "UI only; the same shape as <code>machine files</code>. Without <code>path</code>: the Sandbox's roots, each with a <code>role</code> (<code>workspace</code> with its handle, <code>home</code>, <code>log</code>, and <code>root</code> where it has one). A folder answers <code>items</code>, one page in tree order to <code>--depth</code> levels; a file answers one byte window: <code>text</code>, with <code>next_byte_offset</code> while more follows, or <code>binary:true</code> with its <code>size</code> when it is not text. <code>type</code> is file, dir or symlink, and <code>other</code> for a device, socket or pipe; <code>not_read</code> says why an entry is listed and not read (<code>mount</code>, <code>restricted</code>, <code>system</code>, <code>unreadable</code>). Limits as today: depth 32, 1000 entries, a 1 MiB window. Writes no call-log line. On a machine that is not ready the call is refused <code>Unavailable</code>",
+   "today": [
+    "sandbox.files"
+   ],
+   "help": "a Sandbox's files: its roots, one page of a folder, or one byte window of a file",
+   "cli": "layerfs sandbox files <sandbox> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]",
+   "positionals": [
+    {
+     "name": "sandbox",
+     "kind": "Name"
+    },
+    {
+     "name": "path",
+     "kind": "Text",
+     "optional": true,
+     "redact": true
+    }
+   ],
+   "options": [
+    {
+     "name": "depth",
+     "kind": "Int",
+     "help": "how many levels of a folder a page walks, 1 to 32",
+     "default": 1
+    },
+    {
+     "name": "limit",
+     "kind": "Int",
+     "help": "the most rows in one page, 1 to 1000",
+     "default": 100
+    },
+    {
+     "name": "cursor",
+     "kind": "Text",
+     "help": "the `next_cursor` of the page before"
+    },
+    {
+     "name": "byte_offset",
+     "kind": "Int",
+     "help": "where a file's window starts",
+     "default": 0
+    },
+    {
+     "name": "byte_length",
+     "kind": "Int",
+     "help": "the window's length in bytes, at most 1048576",
+     "default": 262144
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": "cursor",
+   "progress": false,
+   "quiet": true,
+   "profile": "full",
+   "short": {
+    "always": [],
+    "sometimes": [
+     "items",
+     "next_cursor",
+     "text",
+     "binary",
+     "size",
+     "next_byte_offset"
+    ]
+   },
+   "long": [
+    "items",
+    "next_cursor",
+    "text",
+    "binary",
+    "size",
+    "next_byte_offset",
+    "type"
+   ],
+   "item": {
+    "short": {
+     "always": [
+      "path",
+      "type"
+     ],
+     "sometimes": [
+      "size",
+      "not_read"
+     ]
+    },
+    "long": [
+     "path",
+     "type",
+     "size",
+     "not_read",
+     "role",
+     "depth",
+     "mode",
+     "modified_at",
+     "target",
+     "fs",
+     "workspace"
+    ]
+   },
+   "examples": {
+    "short": [
+     "its roots: {\"items\":[{\"path\":\"/run/layerfs/tests/workspaces/1\",\"type\":\"dir\",\"not_read\":\"mount\"},{\"path\":\"/run/layerfs/tests/tmp\",\"type\":\"dir\"},{\"path\":\"/run/layerfs/tests/daemon.log\",\"type\":\"file\",\"size\":81234}]}",
+     "a folder, more pages: {\"items\":[{\"path\":\"/run/layerfs/tests/tmp/.npm\",\"type\":\"dir\"},{\"path\":\"/run/layerfs/tests/tmp/out.json\",\"type\":\"file\",\"size\":5120}],\"next_cursor\":\"L3J1bi9sYXllcmZzL3Rlc3RzL3RtcC9vdXQuanNvbg\"}",
+     "a file: {\"text\":\"daemon ready\\nmounted /workspaces/1\\n\"}",
+     "a file, more follows: {\"text\":\"daemon ready\\n\",\"next_byte_offset\":262144}",
+     "not text: {\"binary\":true,\"size\":90112}"
+    ],
+    "long": "{\"items\":[{\"path\":\"/run/layerfs/tests/workspaces/1\",\"type\":\"dir\",\"size\":null,\"not_read\":\"mount\",\"role\":\"workspace\",\"depth\":1,\"mode\":null,\"modified_at\":null,\"target\":null,\"fs\":\"fuse\",\"workspace\":\"tests:agent\"},{\"path\":\"/run/layerfs/tests/daemon.log\",\"type\":\"file\",\"size\":81234,\"not_read\":null,\"role\":\"log\",\"depth\":1,\"mode\":\"0644\",\"modified_at\":\"2026-11-18T09:16:59Z\",\"target\":null,\"fs\":null,\"workspace\":null}],\"next_cursor\":null,\"text\":null,\"binary\":null,\"size\":null,\"next_byte_offset\":null,\"type\":\"dir\"}"
+   },
+   "dropped": [
+    {
+     "today": "--offset",
+     "now": "--byte-offset",
+     "why": "a byte window says bytes"
+    },
+    {
+     "today": "--length",
+     "now": "--byte-length",
+     "why": "a byte window says bytes"
+    }
+   ],
+   "new_work": "Renames only, on the code that exists: `entries` to `items`, `next`/`has_more` to `next_cursor`, `kind` to `type` (`folder` is `dir`; `mount`, `restricted`, `system` and `unreadable` are a `dir` with `not_read`), `content` to `text` and a file's `next` to `next_byte_offset`, `mtime` (milliseconds) to `modified_at`, `mode` to octal text. A root's `workspace` is the handle (the 64-hex id today). The default page is 100 entries (500 today). A page the walk ends early (`reason: limit` or `deadline` today) ends with a `next_cursor`."
+  },
+  {
+   "call": "sandbox.log",
+   "badge": "moved",
+   "note": "was <code>logs.sandbox</code>: the Sandbox's daemon log, the same shape as <code>machine log</code>. Records layout 4: each daemon (one per Store) keeps its own log; <code>--store</code> names which, and may be left out when the Sandbox runs one daemon (with several it is refused <code>InvalidInput</code> naming them; with none the environment's own log, if any, is read). The first call answers the last <code>--limit</code> lines, oldest first; <code>next_cursor</code> continues with the lines before them and is left out at the start of the log. A call reads at most 64 KiB, so it may answer fewer lines; a line longer than that comes in pieces, each but the last with <code>continued:true</code>. A line is raw text: the daemon writes no time or level. Reading the lines after a cursor (to follow a log) is gone: a log pages backwards only, and a client that follows one reads the newest page again. On a machine that is not ready the call is refused <code>Unavailable</code>. Writes no call-log line, as today",
+   "today": [
+    "logs.sandbox"
+   ],
+   "help": "a Sandbox's daemon log: its last lines, or the lines before a cursor",
+   "cli": "layerfs sandbox log <sandbox> [--store S] [--limit 200] [--cursor C]",
+   "positionals": [
+    {
+     "name": "sandbox",
+     "kind": "Name"
+    }
+   ],
+   "options": [
+    {
+     "name": "store",
+     "kind": "Name",
+     "help": "which daemon's log: its Store (records layout 4); needed when the Sandbox runs daemons of several Stores"
+    },
+    {
+     "name": "limit",
+     "kind": "Int",
+     "help": "the most lines in one page, 1 to 1000",
+     "default": 200
+    },
+    {
+     "name": "cursor",
+     "kind": "Text",
+     "help": "the `next_cursor` of the page before: the lines before it"
+    }
+   ],
+   "stdin": null,
+   "with": {},
+   "paging": "cursor",
+   "progress": false,
+   "quiet": true,
+   "profile": "full",
+   "short": {
+    "always": [
+     "items"
+    ],
+    "sometimes": [
+     "next_cursor"
+    ]
+   },
+   "long": [
+    "items",
+    "next_cursor"
+   ],
+   "item": {
+    "short": {
+     "always": [
+      "text"
+     ],
+     "sometimes": [
+      "continued"
+     ]
+    },
+    "long": [
+     "text",
+     "continued"
+    ]
+   },
+   "examples": {
+    "short": [
+     "{\"items\":[{\"text\":\"daemon ready\"},{\"text\":\"mounted /workspaces/1\"}],\"next_cursor\":\"MTgyNDQ\"}",
+     "the whole log fits: {\"items\":[{\"text\":\"daemon ready\"}]}"
+    ],
+    "long": "{\"items\":[{\"text\":\"daemon ready\",\"continued\":false},{\"text\":\"mounted /workspaces/1\",\"continued\":false}],\"next_cursor\":\"MTgyNDQ\"}"
+   },
+   "dropped": [
+    {
+     "today": "--before",
+     "now": "--cursor",
+     "why": "one paging convention: the cursor reads the lines before a page; today's `--cursor` read the lines after it"
+    }
+   ],
+   "new_work": "The call moves from the `logs` family; the reader is today's (last lines, oldest first, 64 KiB a call). Changes: one cursor that reads older lines (`before` today), `lines` to `items`, `has_more` and `before` to `next_cursor`. Following (today's `cursor`, the lines after) is not in 2.0."
+  },
+  {
+   "call": "sandbox.doctor",
+   "badge": "new",
+   "note": "checks the Sandbox (its record, its runtime, its daemon), then each of its Workspaces from the daemon's list (<code>workspace.mounted</code>, <code>workspace.activity</code>); a Workspace has no doctor of its own. Short: <code>{\"ok\":true}</code>, or <code>findings</code> and <code>not_checked</code>. A <code>not_checked</code> entry carries <code>blocked_by</code> (its machine is not ready: no live check is tried) or <code>reason</code> (<code>timeout</code>, <code>busy</code>, <code>lost</code>). No <code>--timeout</code>: each thing has its own time budget. <code>--progress</code> sends one event per finished thing, the Sandbox (<code>self</code>) then each Workspace (<code>workspaces</code>). The call repairs nothing and exits 0 once its report is made",
+   "today": [],
+   "help": "check one Sandbox: its record, runtime and daemon, then each of its Workspaces",
+   "cli": "layerfs sandbox doctor <sandbox>",
+   "positionals": [
+    {
+     "name": "sandbox",
+     "kind": "Name"
+    }
+   ],
+   "options": [],
+   "stdin": null,
+   "with": {},
+   "paging": null,
+   "progress": true,
+   "quiet": false,
+   "profile": "full",
+   "short": {
+    "always": [],
+    "sometimes": [
+     "ok",
+     "findings",
+     "not_checked"
+    ]
+   },
+   "long": [
+    "ok",
+    "findings",
+    "not_checked",
+    "status",
+    "counts",
+    "observed_at",
+    "tree"
+   ],
+   "item": null,
+   "examples": {
+    "short": [
+     "{\"ok\":true}",
+     "a problem: {\"findings\":[{\"workspace\":\"tests:agent\",\"check\":\"workspace.activity\",\"severity\":\"error\",\"message\":\"a local failure stopped its writes\",\"fix\":\"layerfs workspace unmount tests:agent --discard --force\"}]}",
+     "its machine is stopped: {\"not_checked\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}]}",
+     "its daemon did not answer in time: {\"not_checked\":[{\"sandbox\":\"tests\",\"check\":\"sandbox.daemon_ready\",\"reason\":\"timeout\"}]}"
+    ],
+    "long": "{\"ok\":true,\"findings\":[],\"not_checked\":[],\"status\":\"ok\",\"counts\":{\"ok\":2,\"notice\":0,\"warning\":0,\"error\":0,\"not_checked\":0},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"sandbox\":\"tests\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"sandbox.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.runtime\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.route\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_connect\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_auth\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"sandbox.daemon_ready\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"workspaces\":[{\"workspace\":\"tests:agent\",\"status\":\"ok\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"workspace.mounted\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"workspace.activity\",\"outcome\":\"pass\",\"from\":null}],\"blocked_by\":null,\"reason\":null}]}}"
+   },
+   "dropped": [
+    {
+     "today": "--timeout (layerfs doctor sandbox)",
+     "now": "",
+     "why": "each thing has its own time budget (30 s for the whole call today)"
+    },
+    {
+     "today": "--text (layerfs doctor sandbox)",
+     "now": "--text",
+     "why": "the global option, as on every call"
+    }
+   ],
+   "new_work": "The table call and the one doctor shape are new: today `layerfs doctor sandbox <sandbox>` is a shell command outside the call table, with its own report (`checks` with outcomes pass, fail, unknown, skipped and blocked). The Sandbox's checks exist and keep their ids (`checks.sandbox`, in the order they run); the ids that go are in `off_table`; `unknown` and `skipped` become `not_checked` with a `reason`, `blocked` becomes `not_checked` with `blocked_by`. Per-Workspace nodes are new: today one check, `sandbox.workspaces`, covers the daemon's whole list (`sandbox.doctor_workspaces` rows carry `mounted` and `activity`); it becomes `workspace.mounted` and `workspace.activity` on one node per Workspace, which needs each row's handle. Progress events are new. A per-thing time budget replaces the call's one budget.",
+   "off_table": [
+    {
+     "today": "layerfs doctor sandbox <sandbox>",
+     "now": "layerfs sandbox doctor <sandbox>",
+     "why": "one doctor per thing, a call of its family (no alias, R1)"
+    },
+    {
+     "today": "sandbox.daemon",
+     "now": "sandbox.daemon_connect",
+     "why": "it only ever said the daemon was not observed; that is a not_checked entry on the connection check"
+    },
+    {
+     "today": "sandbox.workspaces · sandbox.workspace_retained",
+     "now": "workspace.mounted · workspace.activity",
+     "why": "one node per Workspace in place of one check over the daemon's whole list"
+    },
+    {
+     "today": "sandbox.worker_report",
+     "now": "",
+     "why": "a worker report that is malformed or cut is a not_checked entry on the Sandbox with reason lost"
+    },
+    {
+     "today": "sandbox.filesystem_serving · sandbox.overlay_state · sandbox.runtime_containment · sandbox.runtime_placement",
+     "now": "",
+     "why": "always skipped today: a check that is never made is left out"
+    }
+   ],
+   "checks": {
+    "sandbox": [
+     {
+      "check": "sandbox.record",
+      "what": "its record exists, parses and has a supported version",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.machine_reference",
+      "what": "the machine its record names has a record",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.store_reference",
+      "what": "the Store of its project has a readable record",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.project_reference",
+      "what": "its project has a record",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.store_placement",
+      "what": "a sqlite Store and the Sandbox are on the same machine",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.operation",
+      "what": "no operation of an ended owner is left on its record",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.runtime",
+      "what": "its recorded runtime process runs, by id, start time and boot",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.network",
+      "what": "its commands' network namespace is its own, not the machine's",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.route",
+      "what": "the saved route to its daemon can be used: its machine's worker, or its forward",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.forward_process",
+      "what": "the forward's process runs, where the route has one",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.worker_compatibility",
+      "what": "its machine's worker is from this build, where the worker makes the report",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.daemon_keys",
+      "what": "the saved daemon endpoint and identities are readable and match the route",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.daemon_connect",
+      "what": "the daemon accepts a connection",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.daemon_auth",
+      "what": "the daemon accepts the saved identities",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.daemon_instance",
+      "what": "the daemon is the instance the Sandbox was started with",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.daemon_ready",
+      "what": "the daemon reports that it is ready for calls",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.session",
+      "what": "the doctor's own session with the daemon ended cleanly",
+      "full_only": false
+     },
+     {
+      "check": "sandbox.observation",
+      "what": "the daemon's record did not change while it was read",
+      "full_only": false
+     }
+    ],
+    "workspace": [
+     {
+      "check": "workspace.mounted",
+      "what": "the daemon reports its mount as present",
+      "full_only": false
+     },
+     {
+      "check": "workspace.activity",
+      "what": "no failed or uncertain operation is kept on it",
+      "full_only": false
+     }
+    ]
+   }
+  }
+ ]
+}

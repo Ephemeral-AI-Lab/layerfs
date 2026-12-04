@@ -147,11 +147,20 @@ def environment(record, platform):
     for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_BUILD_RUSTFLAGS", "RUSTC"):
         if os.environ.get(name):
             raise Refused(f"Unset {name}; this launcher uses the repository's native ARM64 profile")
+    identity = {
+        "LAYERFS_BUILD_COMMIT": git(Path(record["worktree"]), "rev-parse", "HEAD").decode().strip(),
+        "LAYERFS_BUILD_DIRTY": str(bool(git(Path(record["worktree"]), "status", "--porcelain"))).lower(),
+    }
     if platform == "macos":
         if os.uname().sysname != "Darwin":
             raise Refused("macos builds require a macOS host")
-        return {**os.environ, "CARGO_HOME": record["macos_cargo_home"], "CARGO_TARGET_DIR": record["macos_target"]}
-    return {"CARGO_HOME": "/cargo-home", "CARGO_TARGET_DIR": "/work/target"}
+        return {
+            **os.environ,
+            **identity,
+            "CARGO_HOME": record["macos_cargo_home"],
+            "CARGO_TARGET_DIR": record["macos_target"],
+        }
+    return {**identity, "CARGO_HOME": "/cargo-home", "CARGO_TARGET_DIR": "/work/target"}
 
 
 def docker_build(record, command, extra=(), network="none"):
@@ -175,6 +184,12 @@ def docker_build(record, command, extra=(), network="none"):
         f"type=volume,src={record['linux_target_volume']},dst=/work/target,volume-nocopy",
         "--mount",
         f"type=volume,src={record['linux_cargo_volume']},dst=/cargo-home,volume-nocopy",
+        # an anonymous volume (ext4 in the Docker VM, removed with the
+        # container by `docker rm -v` in execute): a Store opened under the
+        # temp folder needs a filesystem LayerFS supports, and the image's
+        # own /tmp is overlayfs
+        "--mount",
+        "type=volume,dst=/tmp",
         *[v for k, value in env.items() for v in ("-e", k + "=" + value)],
         *extra,
         "-w",
@@ -215,9 +230,11 @@ def execute(command, cwd, env=None, timeout=None, log=None):
                 run(["docker", "kill", container], timeout=5)
             elif "status" in locals() and status == 0 and info["State"]["ExitCode"] != 0:
                 raise Refused(f"Container exited {info['State']['ExitCode']}; inspect {log}")
-            # Failed/interrupted containers remain stopped for diagnosis.
+            # Failed/interrupted containers remain stopped for diagnosis, with
+            # their anonymous /tmp volume. -v removes that volume with the
+            # container; named cache volumes are never removed by it.
             if "status" in locals() and status == 0:
-                run(["docker", "rm", container], timeout=5)
+                run(["docker", "rm", "-v", container], timeout=5)
 
 
 def inputs(record):
@@ -227,15 +244,11 @@ def inputs(record):
         "Cargo.toml",
         "Cargo.lock",
         "core/crates",
-        "engine/vendor",
         "engine/crates",
-        "api/agent",
-        "api/backend",
-        "api/runtime",
+        "control/crates",
+        "api/crates",
+        "api/node",
         "api/package.json",
-        "api/cli/src",
-        "api/cli/test",
-        "api/cli/package.json",
     ]
     result = {}
     for relative in selected:
@@ -258,6 +271,7 @@ def inputs(record):
     encoded = json.dumps(result, sort_keys=True).encode()
     return {
         "head": git(root, "rev-parse", "HEAD").decode().strip(),
+        "dirty": bool(git(root, "status", "--porcelain", "--", *selected)),
         "files": result,
         "sha256": hashlib.sha256(encoded).hexdigest(),
     }

@@ -6,10 +6,12 @@ mod align;
 mod build;
 mod codec;
 mod extents;
+mod hints;
+pub(crate) mod node;
 mod predecessor;
 mod read;
 mod repeated;
-mod types;
+mod walk;
 
 pub(crate) use align::Aligner;
 pub(crate) use build::build_streaming_with_predecessor;
@@ -20,13 +22,14 @@ pub use codec::{
     ChunkIdentity, CHUNK_MAGIC, FILE_STATE_CANONICAL_BYTES,
 };
 pub use extents::{Extent, ExtentCursor};
+pub use hints::{page_at, PageHints, PAGE_HINT_BRANCH_READS};
+pub use node::{
+    ChildDescriptor, ExtentNode, ExtentSlice, FileState, NodeSummary, MAX_ENTRIES, MAX_LEVEL,
+    MAX_NODE_OBJECT_BYTES, MIN_ENTRIES,
+};
 pub use predecessor::PredecessorBase;
 pub(crate) use predecessor::PredecessorCursor;
 pub use read::{
-    read_range, PageCache, RangeCursor, ReadCounters, READ_NAVIGATION_CACHE_PAGES,
-    READ_NAVIGATION_WAVE, READ_WAVE_BYTES, READ_WAVE_OBJECTS,
-};
-pub use types::{
-    ChildDescriptor, ExtentNode, ExtentSlice, FileState, NodeSummary, MAX_ENTRIES, MAX_LEVEL,
-    MAX_NODE_OBJECT_BYTES, MIN_ENTRIES,
+    read_range, read_range_within, PageCache, RangeCursor, ReadCounters,
+    READ_NAVIGATION_CACHE_PAGES, READ_NAVIGATION_WAVE, READ_WAVE_BYTES, READ_WAVE_OBJECTS,
 };

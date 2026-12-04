@@ -14,6 +14,7 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 use crate::error::{ContentError, ContentResult};
 use crate::file::content::{self, FileContent};
 use crate::file::mapping::{self, FileState};
+use crate::object::batch::ReadBudget;
 use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Immutable, already-authenticated base of one operation.
@@ -106,6 +107,19 @@ impl FileView {
         sink: &mut dyn Write,
         scope: &TimingScope<'_, Active>,
     ) -> ContentResult<()> {
+        self.read_range_within(reader, range, sink, ReadBudget::STREAM, scope)
+    }
+
+    /// [`Self::read_range`] within `budget`: [`ReadBudget::SMALL`] for a
+    /// reader that may stop before the range's end (#272).
+    pub fn read_range_within(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        range: Range<u64>,
+        sink: &mut dyn Write,
+        budget: ReadBudget,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<()> {
         if range.start > range.end || range.end > self.logical_len() {
             return Err(ContentError::InvalidRange {
                 start: range.start,
@@ -127,7 +141,7 @@ impl FileView {
                 sink.write_all(slice).map_err(|_| ContentError::Io)
             }
             FileContent::Chunked(state) => {
-                mapping::read_range(reader, state, range, sink, scope).map(|_| ())
+                mapping::read_range_within(reader, state, range, sink, budget, scope).map(|_| ())
             }
         }
     }

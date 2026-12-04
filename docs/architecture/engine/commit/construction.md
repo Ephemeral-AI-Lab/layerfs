@@ -1,0 +1,336 @@
+# Construction
+
+> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+
+How one captured generation becomes one canonical filesystem root in the Commit's Save, within [Commit](README.md).
+
+| | |
+| --- | --- |
+| Source | [`layerfs-vfs/src/construction`](../../../../engine/crates/layerfs-vfs/src/construction), [`src/workspace/commit/captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs), [`producer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/producer.rs) |
+
+## Driver (`store/captured.rs`)
+
+```text
+ BoundWorkspace::commit_captured(options)
+   admit_commit
+   commit_admitted( construct = |save, capture, _| {
+       acquire_captured_reader, acquire_operation      (two owner jobs)
+       pipeline::construct(save, Staging{save.sink()}, |objects, sink|
+           CapturedNamespace::new(workspace, overlay, reader, owner)
+               .with_digests(StoreDigests)              (producer thread)
+               .construct(policy, capacities, objects, sink))
+       classify(result, first original cause)
+   })
+   release_captured   (reader, then operation owner; their reclamation
+                       stays queued; handed to the reclaim thread
+                       after the answer)
+```
+
+| Piece | What it does | Source |
+| --- | --- | --- |
+| `commit_captured`, `commit_captured_via` | Product constructor: the driver plus owner acquisition and release | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| `commit` | Same driver with a caller-supplied constructor (driver tests, `Service::execute`) | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs) |
+| `Staging` | On the Commit thread, forwards each `FinalizedObject` to the Save's sink and offers it to `ConstructedObjects` for the shared cache | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| `classify` | Turns a Content label back into the first original cause (`Owner`, `Content` with provider, `Workspace`) | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| Policy | `store.policy().construction()`: the same policy Init uses | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+
+The request number of both owners is the capture's generation number; only
+Commit acquires them, one capture at a time, so it is unique.
+
+## Namespace construction (`construction/namespace`, `driver.rs`)
+
+```text
+ CapturedNamespace::construct
+  1 bind     reader engine == route engine; base rebound to reader.root()
+  2 begin    CONTEXT record (unsealed)
+  3 names    pass over captured names  -> HEADER per changed parent;
+             remember same-path base files (at most 65,536 hints)
+  4 values   pass over captured inodes -> VALUE, FRESH; changed files built
+  5 seal     CONTEXT record with totals
+  6 update   Cursor over sealed records -> Content
+             update_filesystem_streamed_backed -> new FilesystemRootId
+  7 counts   remember_constructed_counts (cache fill only)
+```
+
+| Inode row | Value built | Content entry point | Source |
+| --- | --- | --- | --- |
+| Fresh file whose digest names a saved root | That root, reused | none | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Fresh file | New file root from captured runs; a rename predecessor, else the base file at the same path, is offered as delta base | `construct_runs_with_predecessor` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
+| Base file whose bytes the capture left (mode, mtime or link count only) | Base content root kept: no Store read, no construction (`files_kept`) | none | [`namespace/base_files.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/base_files.rs), [`file/kept.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/kept.rs) |
+| Changed base file | Indexed edits over the retained `FileView`; its length and root come from its page's window. Draft records stay in an 8 MiB [record cache](../../core/files/edits.md#record-cache); the file's record scope holds only what does not fit | `apply_indexed_edits_view_backed` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
+| Fresh symlink | Target from the capture | `emit_symlink` | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Fresh directory | Page built by Content from its header | streamed update | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Base inode whose only change is mtime | Base row kept; live row carried past install (`keep_live_row`) | none | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Changed mode or time | Fresh metadata tree, or base tree patched | attribute build or patch | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Non-root row with `nlink` 0 | Skipped (tombstone) | none | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
+
+### Base files of one inode page (#810 F5)
+
+Before its rows are built, each captured inode page (at most `PAGE_ROWS` =
+1,024 rows) decides its live base regular files together
+([`namespace/base_files.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/base_files.rs)):
+
+```text
+ page rows + their base records (one lookup_inodes demand, as before)
+   for each live base regular file:
+     kept::inherited(overlay)  one shapes-only captured run step from 0
+       Gap{Inherited, 0, size}, no pieces  and  size == base length -> kept
+   base length: remembered for that root, else in the one length demand
+   one length demand  (FileLengths::file_lengths: undecided + to open)
+   BaseView::base_files: their roots fetched into the cache in batches
+     of at most 4 MiB (and 1/4 of the allowance) by the lengths' bound
+   per row: kept -> base content root; opened -> captured_file_in(window)
+```
+
+| Rule | Detail | Source |
+| --- | --- | --- |
+| When a file is kept | Every byte of `[0, size)` is the lower view's byte at the same offset (one inherited gap from offset 0: no live cell in any retained layer, no cutoff or end making a byte zero, no reference piece) **and** `size` equals the base file's length. A shrink leaves an inherited gap over the shorter size, so the length check is what rejects it; any other overlay state is constructed as before | [`file/kept.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/kept.rs) |
+| Why it is exact | With those facts the existing path normalizes zero edits and returns the base root; keeping that root gives the same value, and mode and mtime are still decided by the row (`unchanged`, `metadata`) | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Base length | A pure function of the immutable content root: the cache's remembered length (only provider answers and a published Commit's own whole-file objects are remembered), else the window's provided length | [`base/batch.rs`](../../../../engine/crates/layerfs-vfs/src/base/batch.rs) |
+| Opened files | One length demand per page (the provider's answer, checked against the opened view as before) and one or more bounded prefetch batches; a root over the batch bound is read on its own when opened | same |
+| Failures | One attempt. A failed overlay question is that file's custody (as a failed preparation keeps it); a failed length demand or batch is the namespace's original failure | [`namespace/base_files.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/base_files.rs) |
+| Memory | One page's lengths and at most one batch in flight; fetched roots live in the existing bounded cache allowance | [`base/batch.rs`](../../../../engine/crates/layerfs-vfs/src/base/batch.rs) |
+
+### Acknowledged Save bodies
+
+While a PostgreSQL captured Commit accepts output, payload packs with
+acknowledged winning locators may occupy the unused portion of the existing
+2 MiB published-body cache. Metadata keeps its existing priority. Save
+reads authenticate a retained body through the same complete-pack checks as
+a fetched body. A missing or evicted body is fetched by its winning locator. For
+single-group reads of a multi-group whole-file pack, the Save retains the
+authenticated requested group in its existing dependency pack allowance.
+Once the retained groups of a pack cover half its bytes, the next read keeps
+the whole authenticated pack instead, so its remaining groups are served from
+the cache. Other pack formats and multi-group demands keep their ordinary
+admission.
+
+[Published body admission and eviction](../../../../core/crates/layerfs-storage/src/read/source/fetch.rs)
+
+### Batched inode leaf reads
+
+On captured Commits whose provider supports batched chain reads, the sorted
+inode merge uses the next 1,024 checked final serials to identify stored
+leaf siblings that the edit reaches. It requests up to 64 leaves through
+the existing authenticated read port. Canonical pages, IDs, inline
+change records and one decode slot fit within 1 MiB. The pages also
+charge the existing sorted scratch budget. The merge consumes the
+pages in serial order and fetches newly required neighbours on demand.
+Once the sealed input exceeds one 64-row record job, validation, reference
+reduction, and the inode-leaf and directory-root cohorts consult the
+captured base's existing authenticated cache, reusing up to 2 MiB of
+resident canonical bytes per demand. Only missing pages go
+through the Save read port. Reads of newly accepted Save objects keep
+their separate capability. A failed group returns its original provider
+error. A failed captured PostgreSQL construction drops its unsent
+producer batch. Earlier acknowledged Save batches remain registered
+under the normal Save custody rules.
+
+[Read planning and consumption](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/read_ahead.rs)
+
+### Pooled values on the PostgreSQL writer
+
+When a captured Save needs more than 4,096 stored ordinals for one existing
+512 KiB pooled-value window, the writer sends the first 4,096 and the
+remainder as two ordinary immutable statements in one flight. The
+published, held, and Save-private values stay on their existing paths.
+Each statement checks the Store generation. Replies are decoded in order
+through the existing checked packed-block reader.
+
+The flight asks for at most 7,182 values, or 524,286 bytes of decoded
+payload. Each requested ordinal can select at most one packed-block row,
+counting the predecessor at the start of each run. The existing 4,000-byte
+body cap and wire framing bound both replies below 32 MiB even for sparse
+requests or malformed block contents. Retained caches and publication
+are unchanged. SQLite, Init, and a demand of at most 4,096 ordinals
+keep one ordinary statement per slice.
+
+### Logical accounting after construction
+
+For a captured PostgreSQL Commit whose sealed headers and values exceed
+one record job, the sorted inode merge observes each changed serial's
+original and final canonical values. That includes link-count changes,
+fresh values and removals released with a dropped directory. It records
+the same file roots and signed weights as the inode-table difference.
+Full windows of 1,024 weighted roots occupy 48 KiB each in the existing
+operation record scope. Its partial window is resident, together with
+the existing bounded changed-directory hints. The count reads one
+window at a time.
+
+After Save finish, the Commit uses these observations only when the
+selected before and after roots match the construction roots. It resolves
+lengths through the authoritative Storage reader, including for a held
+Save. Merge and whiteout rewrites with different roots use the immutable
+inode-table difference. Small captured Commits, SQLite, and Namespace
+Init retain their existing count paths. The Commit retains the operation
+owner through accounting and its existing outcome and release boundaries.
+A record or length refusal ends that attempt before history publication.
+
+### Captured directory binding hints
+
+The wide PostgreSQL capture route records each new or changed name binding
+as the canonical directory merge consumes it. The final inode merge checks
+each contributing parent's rebuilt root against its surviving directory
+value. A parent with a final tombstone contributes no binding hints. A mismatched proof fails the capture. If a final inode replaces a
+directory listing without an observed directory merge, Commit uses the
+canonical binding comparison for that root pair. The operation owner keeps the provisional and certified records in
+its existing Overlay database until reclamation.
+
+One record holds at most 64 events and 17,408 bytes of encoded payload.
+A binding uses 17 bytes plus the full name in each stream. A provisional
+end-of-parent marker uses 41 bytes. The reader checks order across records
+and carries one write batch of at most 4,096 hints. An indexed keyset
+read holds up to 64 record blocks and 64 KiB of encoded bytes. Writes group
+up to three record blocks under the existing operation envelope. An exact root-pair match
+allows Commit to use the certified rows after Save completion. For a larger
+batch, Commit acknowledges the held Save before opening the ordered record
+reader. A different root pair selects the canonical directory comparison.
+A failed record job returns the original error with any acknowledged writes
+in their existing custody.
+
+[Record format and proof](../../../../core/crates/layerfs-content/src/filesystem/construction/captured_bindings.rs)
+
+### Base directory reads (#810 F3)
+
+Step 6 rewrites every changed base directory from its stored root page, and
+step 7 reads the new root page of each remembered directory. Neither reads
+one page at a time:
+
+| Read | Grouping | Bound | Source |
+| --- | --- | --- | --- |
+| Base root pages the update rewrites | Content's directories phase takes rows a window of whole base-read batches at a time (`batch × max(1, 256 / batch)`; 256 at the default batch 32). One inode demand per level resolves the existing parents of the window; the base roots of its rewritten directories are then read in row order in grouped demands of at most `PAGES_AHEAD` = 256 ids, and each row decodes the page handed to it (`Engine::fetched_root`) instead of a point read | 256 pages of at most 8,192 bytes (2 MiB) and one window of rows; deeper pages of a large directory are still read as the merge reaches them | [`directory/read_ahead.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/directory/read_ahead.rs), [`operation.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/operation.rs), [`pages/finish.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/finish.rs) |
+| Chains of a grouped demand's stored objects | The Save's read (`Save::read_objects`) locates the chains of the stored objects of a demand of more than one a level at a time, one locate per level for all of them (`read::prefetch::chains`, as the Store's own reads do), before rebuilding each object | The Save's pack cache | [`save/provider.rs`](../../../../core/crates/layerfs-storage/src/save/provider.rs) |
+| Remembered directories' new root pages (step 7) | One grouped demand (`directory::root_shapes`) | `REMEMBERED_DIRECTORIES` = 256 pages | [`base/link_counts.rs`](../../../../engine/crates/layerfs-vfs/src/base/link_counts.rs) |
+
+A grouped demand runs once. On failure it returns the provider's original
+error at the group's first row and ends construction before history
+publication. Earlier acknowledged Save batches remain in the Store. Each
+batch uses a transaction separate from history publication. See
+[Save wave registration](../../../../core/crates/layerfs-storage/src/save/prepare/wave.rs)
+and the [Commit driver](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs).
+Save reads begin with locator hint binding disabled. The pooled leaf
+preparation reuses the grouped chain walk for the same demand and prepares
+another window at the first unresolved leaf outside the current one. The
+retained value budget stays 512 KiB. Wave selection walks the chains of
+its own stored leaf bases after the guarded base verification has ended.
+The captured PostgreSQL Save's canonical inode chain reads may keep complete
+metadata packs up to 128 KiB each. The same 2 MiB dependency cache pays for
+their full encoded length and holds nearby groups for subsequent chain steps.
+Promotion checks the range plan's directory first, and complete bodies use
+the existing pack authentication. The grouped PostgreSQL reply identifies
+each pack's result. A missing or malformed pack named only by a chain hint
+can invalidate that hint. The same failure on a pack named by an
+authoritative locator, or an error of the whole query, ends the read.
+The reads preserve the resulting roots and stored objects. `commit_batched_directories.rs` pins the counts and
+`commit_fault_directories.rs` faults every message of a grouped read
+([Demonstration](README.md#demonstration)).
+
+Backed validation reads the existing parent inodes of up to 128 streamed
+directory headers in one demand per level. It holds only header descriptors
+until processing their names and keeps placement guards in the original
+64-row classification windows.
+
+The indexed release seed groups the immutable base-inode lookups of whole
+backing waves into a window of up to 256 rows. It writes the original guarded
+jobs in FIFO order. The final pass shares each level’s base reads across up
+to 128 rows and emits final rows in serial order. Descendant release
+advances its frontier after each page.
+
+Validation keeps the consecutive suffix of the fresh inode serials whose
+absence was checked against the base. Binding classification reuses that proof
+for children in the suffix, charging the same logical demand without reading
+the inode table again. The proof holds two serials across allocation batches
+and leaves the classification window and memo bounds in place.
+
+Every read goes through the captured reader, the attempt's sealed records or
+the immutable base bound to the reader's root; current active state is never
+read, so mutations made after the capture are absent from this root and
+present in the next. A Commit never materializes a native tree or calls
+Project Init.
+
+## Records (`namespace/records.rs`, `cursor.rs`)
+
+```text
+ operation_record scope (owner = OperationOwner, file_scope = 0)
+ key = kind (u32) .. serial (u64, big-endian)  -> key order = serial order
+ +---------------------+-------------------------------------------+
+ | CONTEXT 0x434E_0000 | reader identity, base, totals, sealed     |
+ | HEADER  0x434E_0001 | parent serial -> changed-name count       |
+ | VALUE   0x434E_0002 | serial -> typed final inode value         |
+ | FRESH   0x434E_0003 | fresh serial -> dense rank                |
+ +---------------------+-------------------------------------------+
+ each changed file: same owner, file_scope = its serial
+```
+
+| Rule | Value | Source |
+| --- | --- | --- |
+| Changes per guarded job | At most `RECORD_ROWS` = 64, ordered by kind then serial | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs), [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
+| Cursor windows held | `WINDOWS` = 16 per record kind, each at most `PAGE_ROWS` (1,024) rows | [`cursor.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/cursor.rs) |
+| Second attempt in the same scope | Refused by the existing `CONTEXT` record | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
+| Digest lookups | `FILE_DIGEST_WINDOW` = 1,024: one `file_roots` and one `record_file_digests` call per captured inode page | [`digests.rs`](../../../../engine/crates/layerfs-vfs/src/ports/digests.rs) |
+
+Records live in the Workspace's overlay file as operation records
+([Overlay](../overlay/README.md)). No namespace-sized collection is held in
+memory; Content's own filesystem state uses the same scope through `Backing`
+([`records.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
+
+## Outcome (`outcome.rs`)
+
+| Type | Holds | Source |
+| --- | --- | --- |
+| `CapturedNamespaceAttempt` | `result` (`FilesystemResult` or a Content label) and `custody` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
+| `CapturedNamespaceCustody` | `reader`, `operation`, `records`, failing `file`, first `failure`, `work` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
+| `CapturedNamespaceWork` | Counted work: rows, pages, headers, values, files, reuse, record jobs, phase times | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
+| `CapturedConstruction` | Store-side receipt: work, counters, unreleased owners, release error | [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs) |
+
+Exactly one of `file`, `failure` and `records.failure` holds the first
+failure. `construct` consumes the attempt, so a failed attempt cannot run
+again; the custody value releases nothing on `Drop`.
+
+## One producer (`store/pipeline.rs`, `store/producer.rs`)
+
+```text
+ Commit thread: capture -> begin_save -> spawn producer --.  (holds the Save)
+                accept batches, answer reads  <-----------+-- queue: 32 msgs
+                join -> finish -> publish -> install       |
+ producer:      names -> values (one file at a time) -> update   (no Save)
+```
+
+| Rule | How the source holds it | Source |
+| --- | --- | --- |
+| One `Storage` handle per Commit | `Producer::take` returns the Workspace's idle handle, else the Store's idle one, else a new one (`keeping_ordinals`); a taken handle is in no slot. A completed Commit keeps its handle for the next. A handle dropped in order first returns the ordinals it kept (`release_kept_ordinals`, one write, never retried): a Workspace close whose handle finds the Store's idle slot taken (the one of the two whose kept ordinals end later is released, the other kept) or whose overlay close fails (the handle stays idle), a Store close (`Store::release_producer`, also when an SDK release finds a call still running) and a Commit that failed definitely, with the unused rest of a Save that failed; a Commit refused `Busy` or by a lock timeout keeps its handle for the next Commit instead; an unknown outcome leaves them lost (#768) | [`producer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/producer.rs) |
+| One file under construction | The values pass builds each changed file in turn on the one producer thread | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
+| Objects in emission order | One FIFO queue; the Commit thread, which owns the `!Send` Save, accepts each batch in order | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
+| Same-Save reads see every earlier object | A read hands over the pending batch, then asks on the same queue and waits. No canonical-length lookup (#272) crosses it: the pipe keeps the default no-answer, so a read through it is served in today's waves. Construction reads a chunked base through the base's `CanonicalClient`, which asks lengths of its own upstream (one lookup per segment lookahead of more than 32 objects); the merge marker scan asks the Save on the calling thread | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
+| Bounded memory | `QUEUE_SLOTS` = 32 messages; a batch holds at most `BATCH_BYTES` 256 KiB and `BATCH_OBJECTS` 512, or one larger object alone: 8 MiB in flight at the default small-file threshold, 32 MiB at its largest, as for Init | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
+| Captured ports off kernel workers | The producer thread runs the captured ports, each one short owner job; it is never a kernel receive or request-service worker | [`captured_namespace.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/ports/captured_namespace.rs) |
+| No lock across Store I/O | Neither thread holds the Workspace lock between jobs | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
+| Shared encoder | Content builds objects, Storage `SaveSink` saves them, Persistence writes them | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+
+| Failure | What happens |
+| --- | --- |
+| The Save refuses an object | The Commit thread stops accepting and closes the queue; the producer's next hand-over is refused. The Save's error is the first cause (`CommitError::Construction` with the producer's result as `original`); later objects are dropped |
+| A same-Save read fails | The Save keeps the read's error; the producer gets the read's Content error |
+| Construction fails | The producer ends with its first original cause; the Commit thread drops the Save unfinished |
+| The producer panics | Its sender closes, the Commit thread stops waiting, and the panic resumes on the Commit thread |
+| The thread cannot be started | `CommitError::Context`, before any construction |
+
+Nothing is retried or replayed. Each wait polls its queue for `POLL` (200 µs)
+before it parks, because a small Commit makes only about a dozen hand-overs.
+Commit has no deadline or cancellation of its own; the no-change `UpToDate`
+shortcut runs before any thread is spawned. Traced, the producer's own
+`construct` tree is attached below `captured.namespace`, beside `save.accept`
+(the Commit thread's time accepting objects and answering reads).
+
+One producer per Commit holds by construction, and no setting or environment
+variable changes it, as
+[`producer_profile.rs`](../../../../engine/crates/layerfs-daemon/tests/store/producer_profile.rs)
+checks. Project Init keeps its own parallel profile
+([Project Init](../project-init/README.md)).
+
+## Related
+
+- [Commit](README.md): capture before, publish and install after.
+- [Overlay](../overlay/README.md): captured generations and operation records.
+- [Core: Files](../../core/files/README.md), [Core: Filesystem trees](../../core/filesystem-trees/README.md): the Content algorithms called here.
+- [Core: Physical storage](../../core/physical-storage/README.md): the Save the objects go to.

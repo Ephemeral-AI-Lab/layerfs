@@ -1,20 +1,24 @@
 //! Bounded extent traversal and ordered payload demand.
 //!
-//! Navigation is batched by level: every mapping page the requested range can
-//! reach at one level is demanded in one provider call, so a read issues one
-//! navigation call per bounded level wave instead of one point call per visited
-//! page. Payload reads are grouped the same way: every distinct payload demanded
-//! inside a bounded wave is acquired by one call, then each demand is served from
-//! the wave in logical order. A payload demanded more than once is read once and
-//! borrowed; it is never cloned per demand. The wave is released before the next
-//! one, so a long read never holds the whole file payload.
+//! A read walks the mapping with one [`MappingWalk`]: on a miss it asks for the
+//! page and the following pages of its level that the range reaches, at most
+//! [`READ_NAVIGATION_WAVE`] per provider call, so navigation costs no more calls
+//! than a level-by-level read and never one point call per visited page. Payload
+//! demands go through an [`ObjectBatcher`] (#272): a lookahead of
+//! extents is looked up by canonical length once and fetched in calls cut by
+//! exact bytes within the read's [`ReadBudget`]; a provider with no lengths is
+//! read in waves of [`READ_WAVE_OBJECTS`] payloads, as before. Each call's
+//! demands are then served in logical order. A payload demanded more than once
+//! in a call is read once and borrowed; it is never cloned per demand. A call is
+//! released before the next one, so a long read never holds the whole file
+//! payload.
 //!
 //! A caller that reads several ascending ranges of the same file - the retained
 //! runs of one known edit are the case this exists for - uses [`RangeCursor`]
-//! instead of calling [`read_range`] once per range. The cursor keeps the mapping
-//! pages it has already acquired, so a page shared by several ranges is demanded
-//! once for the whole sequence instead of once per range; every other part of the
-//! traversal is the bounded one above, unchanged.
+//! instead of calling [`read_range`] once per range. The cursor keeps one walk
+//! for the whole sequence, so a range resumes where the previous one stopped and
+//! never descends from the root again, and the pages it acquires go through the
+//! caller's [`PageCache`]; every other part of the read is the bounded one above.
 
 use std::io::Write;
 use std::ops::Range;
@@ -23,12 +27,14 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use crate::error::{ContentError, ContentResult};
 use crate::file::cdc;
-use crate::file::mapping::codec::{decode_chunk_payload, decode_node_with_context};
-use crate::file::mapping::types::{ExtentNode, ExtentSlice, FileState};
+use crate::file::mapping::codec::decode_chunk_payload;
+use crate::file::mapping::node::{ExtentSlice, FileState};
+use crate::file::mapping::walk::{MappingWalk, PageSource};
+use crate::object::batch::{BatchCounters, ObjectBatcher, ReadBudget, Served};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
-/// Distinct payloads a single wave may hold.
-pub const READ_WAVE_OBJECTS: usize = 32;
+/// Distinct payloads a single wave may hold when no lengths are known.
+pub const READ_WAVE_OBJECTS: usize = crate::object::batch::WAVE_OBJECTS;
 /// Declared byte ceiling of one wave.
 ///
 /// Both halves of the wave are enforced, not just the count: the objects a wave
@@ -38,12 +44,16 @@ pub const READ_WAVE_OBJECTS: usize = 32;
 /// is therefore refused at the wave boundary instead of being copied through,
 /// which is what makes the object bound and the byte bound the same claim.
 pub const READ_WAVE_BYTES: usize = READ_WAVE_OBJECTS * cdc::MAXIMUM_CHUNK_BYTES;
-/// Navigation pages one level wave may hold at once.
+// A streaming call's canonical bytes are one wave of the largest chunks.
+const _: () = assert!(
+    ReadBudget::STREAM.bytes
+        == READ_WAVE_OBJECTS * crate::file::mapping::chunk_canonical_len(cdc::MAXIMUM_CHUNK_BYTES)
+);
+/// Navigation pages one provider call names at most.
 ///
-/// A level is demanded in waves of this many pages, so the pages themselves are
-/// capped at READ_NAVIGATION_WAVE * MAX_NODE_OBJECT_BYTES. The frontier retains
-/// one 56-byte entry per mapping node the range still has to reach at the next
-/// level; the same read visits those nodes and pays for them either way.
+/// A walk holds fetched pages only for entries still on its stack, and its
+/// stack holds about one page's entries per level, so what it holds is capped
+/// by the tree's depth times a page's entries times `MAX_NODE_OBJECT_BYTES`.
 pub const READ_NAVIGATION_WAVE: usize = 32;
 
 /// Work performed by a logical read.
@@ -63,22 +73,31 @@ pub struct ReadCounters {
     pub max_payload_batch: u64,
     /// Payload bytes emitted to the sink.
     pub payload_bytes_read: u64,
+    /// Payload length lookups asked (#272), answered or not.
+    pub length_lookups: u64,
+    /// Payload objects those lookups named.
+    pub length_ids: u64,
+    /// Most canonical bytes one payload call returned.
+    pub max_payload_bytes: u64,
 }
 
-/// One ordered payload demand inside a wave.
+impl ReadCounters {
+    /// Takes a batcher's payload calls.
+    fn payload(&mut self, calls: BatchCounters) {
+        self.payload_batches_read = calls.calls;
+        self.payload_ids_read = calls.ids;
+        self.max_payload_batch = calls.max_ids;
+        self.length_lookups = calls.lookups;
+        self.length_ids = calls.looked_up;
+        self.max_payload_bytes = calls.max_bytes;
+    }
+}
+
+/// One ordered payload demand: the slice of its object a read emits.
+#[derive(Clone, Copy)]
 struct Demand {
-    id: ObjectId,
     source_offset: u32,
     length: u32,
-}
-
-/// One mapping node the traversal has still to reach.
-struct Frontier {
-    id: ObjectId,
-    root: bool,
-    level: u8,
-    origin: u64,
-    expected_root: Option<(u64, u64)>,
 }
 
 /// Mapping pages one operation has already acquired, keyed by identity.
@@ -87,9 +106,9 @@ struct Frontier {
 /// later range of one cursor, or by the pass that follows the one that read it -
 /// is served from here, so the provider demand (and the `nodes_read` charge that
 /// goes with it) happens once. The cache is bounded by
-/// [`READ_NAVIGATION_CACHE_PAGES`] and emptied wholesale when it overflows, which
-/// keeps a long operation's retained pages inside a declared ceiling instead of
-/// growing with the file.
+/// [`READ_NAVIGATION_CACHE_PAGES`]. On overflow a navigation call preserves its
+/// active hits and releases all other cached pages, keeping retained pages
+/// inside a declared ceiling.
 #[derive(Default)]
 pub struct PageCache {
     pages: std::collections::HashMap<(ObjectId, bool), Vec<u8>>,
@@ -118,21 +137,24 @@ impl PageCache {
 
     /// Holds one page.
     ///
-    /// The bound is enforced by [`PageCache::make_room_for`] before a batch is
-    /// inserted, never here: a page this call has just been handed must stay
-    /// readable by the pass that is about to use it.
+    /// The bound is enforced before a batch is inserted. A page this call
+    /// has just been handed must stay readable by the pass about to use it.
     pub fn insert(&mut self, id: ObjectId, root: bool, canonical: Vec<u8>) {
         self.pages.insert((id, root), canonical);
     }
 
     /// Empties the cache when `incoming` more pages would exceed the bound.
     ///
-    /// The eviction is wholesale rather than per page: a page is only useful
-    /// through the traversal that reached it, so dropping all of them is the state
-    /// that keeps the bound honest without a replacement policy.
+    /// Use this when none of the existing pages are needed by the active read.
     pub fn make_room_for(&mut self, incoming: usize) {
         if self.pages.len() + incoming > self.limit {
             self.pages.clear();
+        }
+    }
+
+    fn make_room_for_wave(&mut self, incoming: usize, wanted: &[(ObjectId, bool)]) {
+        if self.pages.len() + incoming > self.limit {
+            self.pages.retain(|key, _| wanted.contains(key));
         }
     }
 
@@ -145,58 +167,52 @@ impl PageCache {
 /// Pages one cursor may retain.
 pub const READ_NAVIGATION_CACHE_PAGES: usize = 2 * READ_NAVIGATION_WAVE;
 
-struct Wave<'a, 'r, 's> {
+/// Mapping pages through a [`PageCache`]: hits are served from it, the misses
+/// of one call are read in one provider call and kept in it.
+struct CachedPages<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
-    sink: &'a mut dyn Write,
     scope: &'s TimingScope<'r, Active>,
     cache: &'a mut PageCache,
-    demands: Vec<Demand>,
-    distinct: Vec<ObjectId>,
     counters: ReadCounters,
 }
 
-impl<'a, 'r, 's> Wave<'a, 'r, 's> {
+impl<'a, 'r, 's> CachedPages<'a, 'r, 's> {
     fn new(
         reader: &'a dyn AuthenticatedObjects,
-        sink: &'a mut dyn Write,
         scope: &'s TimingScope<'r, Active>,
         cache: &'a mut PageCache,
     ) -> Self {
         Self {
             reader,
-            sink,
             scope,
             cache,
-            demands: Vec::with_capacity(READ_WAVE_OBJECTS * 2),
-            distinct: Vec::with_capacity(READ_WAVE_OBJECTS),
             counters: ReadCounters::default(),
         }
     }
 
-    /// Acquires one level's pages, serving what the cache already holds.
-    ///
-    /// The returned pages are in demand order; each is either a cache hit or a
-    /// page this call read, and only the read ones are charged - the same order
-    /// and the same grouping one uncached navigation wave produces. A page is
-    /// cached as it is decoded, so a later range of the same cursor never asks
-    /// the provider for it again; the cache is emptied wholesale rather than
-    /// page by page once it would exceed [`READ_NAVIGATION_CACHE_PAGES`].
-    fn pages(&mut self, nodes: &[&Frontier]) -> ContentResult<Vec<Vec<u8>>> {
-        let mut wanted: Vec<(ObjectId, bool)> = Vec::new();
-        for node in nodes {
-            let key = (node.id, node.root);
-            if !wanted.contains(&key) {
-                wanted.push(key);
-            }
-        }
-        let mut missing: Vec<(ObjectId, bool)> = Vec::new();
-        for key in &wanted {
-            if self.cache.get(key.0, key.1).is_none() {
-                missing.push(*key);
-            }
-        }
+    /// Puts the navigation work done into a read's `counters`.
+    fn charge(&self, counters: &mut ReadCounters) {
+        counters.nodes_read = self.counters.nodes_read;
+        counters.node_batches_read = self.counters.node_batches_read;
+        counters.max_node_batch = self.counters.max_node_batch;
+    }
+}
+
+impl PageSource for CachedPages<'_, '_, '_> {
+    fn width(&self) -> usize {
+        READ_NAVIGATION_WAVE
+    }
+
+    /// Only the pages read are charged. Overflow releases pages outside the
+    /// call.
+    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Vec<u8>>> {
+        let missing: Vec<(ObjectId, bool)> = wanted
+            .iter()
+            .copied()
+            .filter(|key| self.cache.get(key.0, key.1).is_none())
+            .collect();
         if !missing.is_empty() {
-            self.cache.make_room_for(missing.len());
+            self.cache.make_room_for_wave(missing.len(), wanted);
             let ids: Vec<ObjectId> = missing.iter().map(|(id, _)| *id).collect();
             let values = self
                 .reader
@@ -207,62 +223,84 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
                     returned: values.len(),
                 });
             }
-            for (index, key) in missing.iter().enumerate() {
-                self.cache.insert(key.0, key.1, values[index].clone());
+            for (key, value) in missing.iter().zip(values) {
+                self.cache.insert(key.0, key.1, value);
             }
-            self.counters.nodes_read = self.counters.nodes_read.saturating_add(ids.len() as u64);
-            self.counters.node_batches_read = self.counters.node_batches_read.saturating_add(1);
-            self.counters.max_node_batch = self.counters.max_node_batch.max(ids.len() as u64);
+            let counters = &mut self.counters;
+            counters.nodes_read = counters.nodes_read.saturating_add(ids.len() as u64);
+            counters.node_batches_read = counters.node_batches_read.saturating_add(1);
+            counters.max_node_batch = counters.max_node_batch.max(ids.len() as u64);
         }
-        nodes
+        wanted
             .iter()
-            .map(|node| {
+            .map(|(id, root)| {
                 self.cache
-                    .get(node.id, node.root)
+                    .get(*id, *root)
                     .map(<[u8]>::to_vec)
                     .ok_or(ContentError::MissingObject)
             })
             .collect()
     }
+}
 
-    fn push(&mut self, id: ObjectId, source_offset: u32, length: u32) -> ContentResult<()> {
-        if !self.distinct.contains(&id) {
-            if self.distinct.len() >= READ_WAVE_OBJECTS {
-                self.flush()?;
-            }
-            self.distinct.push(id);
+/// The payload side of a read: its demands, batched, and the sink.
+struct Wave<'a, 'r, 's> {
+    scope: &'s TimingScope<'r, Active>,
+    batcher: ObjectBatcher<'a, Demand>,
+    emit: Emit<'a>,
+}
+
+impl<'a, 'r, 's> Wave<'a, 'r, 's> {
+    fn new(
+        reader: &'a dyn AuthenticatedObjects,
+        sink: &'a mut dyn Write,
+        scope: &'s TimingScope<'r, Active>,
+        budget: ReadBudget,
+    ) -> Self {
+        Self {
+            scope,
+            batcher: ObjectBatcher::new(reader, budget),
+            emit: Emit {
+                sink,
+                payload_bytes_read: 0,
+            },
         }
-        self.demands.push(Demand {
-            id,
-            source_offset,
-            length,
-        });
-        if self.demands.len() >= READ_WAVE_OBJECTS * 4 {
-            self.flush()?;
-        }
-        Ok(())
     }
 
-    fn flush(&mut self) -> ContentResult<()> {
-        if self.demands.is_empty() {
-            return Ok(());
-        }
-        let values = self
-            .reader
-            .read_canonical_batch_scoped(&self.distinct, self.scope.child("mapping.payload"))?;
-        if values.len() != self.distinct.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: self.distinct.len(),
-                returned: values.len(),
-            });
-        }
+    fn push(&mut self, id: ObjectId, source_offset: u32, length: u32) -> ContentResult<()> {
+        let demand = Demand {
+            source_offset,
+            length,
+        };
+        self.batcher.push(id, demand, self.scope, &mut self.emit)
+    }
+
+    /// Serves every held demand and returns the read's payload counters.
+    fn finish(mut self) -> ContentResult<ReadCounters> {
+        self.batcher.finish(self.scope, &mut self.emit)?;
+        let mut counters = ReadCounters::default();
+        counters.payload(self.batcher.counters());
+        counters.payload_bytes_read = self.emit.payload_bytes_read;
+        Ok(counters)
+    }
+}
+
+/// The sink side of a read: decodes each call's payloads and emits its
+/// demands' slices in order.
+struct Emit<'a> {
+    sink: &'a mut dyn Write,
+    payload_bytes_read: u64,
+}
+
+impl Served<Demand> for Emit<'_> {
+    fn serve(&mut self, objects: &[Vec<u8>], demands: &[(usize, Demand)]) -> ContentResult<()> {
         // Every demanded object is a CHUNK; its role decoder owns the role
-        // check, and the wave owns the size check: an oversized payload is refused
-        // here rather than sliced, so `READ_WAVE_BYTES` is a bound on bytes this
-        // read actually acquired.
-        let mut payloads: Vec<&[u8]> = Vec::with_capacity(values.len());
+        // check, and the call owns the size check: an oversized payload is
+        // refused here rather than sliced, so `READ_WAVE_BYTES` is a bound on
+        // bytes this read actually acquired.
+        let mut payloads: Vec<&[u8]> = Vec::with_capacity(objects.len());
         let mut wave_bytes = 0_usize;
-        for value in &values {
+        for value in objects {
             let inner = crate::object::decode_bytes_object(value)?;
             let payload = decode_chunk_payload(inner)?;
             if payload.len() > cdc::MAXIMUM_CHUNK_BYTES {
@@ -280,22 +318,10 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
                 actual: wave_bytes,
             });
         }
-        self.counters.payload_batches_read = self.counters.payload_batches_read.saturating_add(1);
-        self.counters.payload_ids_read = self
-            .counters
-            .payload_ids_read
-            .saturating_add(self.distinct.len() as u64);
-        self.counters.max_payload_batch = self
-            .counters
-            .max_payload_batch
-            .max(self.distinct.len() as u64);
-        for demand in &self.demands {
-            let index = self
-                .distinct
-                .iter()
-                .position(|candidate| *candidate == demand.id)
+        for (index, demand) in demands {
+            let payload = payloads
+                .get(*index)
                 .ok_or(ContentError::InvalidRecord("demand index"))?;
-            let payload = payloads[index];
             let start = demand.source_offset as usize;
             let end = start
                 .checked_add(demand.length as usize)
@@ -304,13 +330,8 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
                 .get(start..end)
                 .ok_or(ContentError::InvalidRecord("extent outside payload"))?;
             self.sink.write_all(slice).map_err(|_| ContentError::Io)?;
-            self.counters.payload_bytes_read = self
-                .counters
-                .payload_bytes_read
-                .saturating_add(slice.len() as u64);
+            self.payload_bytes_read = self.payload_bytes_read.saturating_add(slice.len() as u64);
         }
-        self.demands.clear();
-        self.distinct.clear();
         Ok(())
     }
 }
@@ -329,6 +350,19 @@ pub fn read_range(
     sink: &mut dyn Write,
     scope: &TimingScope<'_, Active>,
 ) -> ContentResult<ReadCounters> {
+    read_range_within(reader, state, range, sink, ReadBudget::STREAM, scope)
+}
+
+/// [`read_range`] within `budget`: [`ReadBudget::SMALL`] for a reader that
+/// may stop before the range's end.
+pub fn read_range_within(
+    reader: &dyn AuthenticatedObjects,
+    state: FileState,
+    range: Range<u64>,
+    sink: &mut dyn Write,
+    budget: ReadBudget,
+    scope: &TimingScope<'_, Active>,
+) -> ContentResult<ReadCounters> {
     if range.start > range.end || range.end > state.logical_len {
         return Err(ContentError::InvalidRange {
             start: range.start,
@@ -341,23 +375,32 @@ pub fn read_range(
     }
     let requested = range.end - range.start;
     let mut cache = PageCache::new();
-    let mut wave = Wave::new(reader, sink, scope, &mut cache);
-    traverse(state, &range, &mut wave)?;
-    wave.flush()?;
-    if wave.counters.payload_bytes_read != requested {
+    let mut pages = CachedPages::new(reader, scope, &mut cache);
+    let mut wave = Wave::new(reader, sink, scope, budget);
+    push_range(
+        &mut MappingWalk::new(state),
+        &mut None,
+        &range,
+        range.end,
+        &mut pages,
+        &mut wave,
+    )?;
+    let mut counters = wave.finish()?;
+    pages.charge(&mut counters);
+    if counters.payload_bytes_read != requested {
         return Err(ContentError::InvalidRecord("mapping coverage"));
     }
-    Ok(wave.counters)
+    Ok(counters)
 }
 
 /// Ordered reader of ascending ranges of one chunked file.
 ///
-/// Each range is served by the same bounded traversal [`read_range`] uses, but the
-/// pages that traversal acquires are retained: a mapping page two ranges share is
-/// demanded once for the whole sequence instead of once per range, so a caller
-/// reading R retained runs pays for the union of their paths rather than R paths.
-/// Ranges must be ascending and inside the file, and each one is served exactly or
-/// refused - never partly served under an `Ok`.
+/// Each range is served as [`read_range`] serves it, but by one walk for the
+/// whole sequence: a range resumes where the previous one stopped, so a mapping
+/// page two ranges share is demanded once and a caller reading R retained runs
+/// pays for the union of their paths rather than R paths. Ranges must be
+/// ascending and inside the file, and each one is served exactly or refused -
+/// never partly served under an `Ok`. A cursor that refused a range is done.
 pub struct RangeCursor<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
     state: FileState,
@@ -365,6 +408,11 @@ pub struct RangeCursor<'a, 'r, 's> {
     counters: ReadCounters,
     /// Position the range before the active one ended at.
     segment_start: u64,
+    walk: MappingWalk,
+    /// The extent the previous range ended inside, or before.
+    held: Option<(u64, u64, ExtentSlice)>,
+    /// How far mapping pages may be fetched ahead of a range's end.
+    ahead: u64,
 }
 
 impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
@@ -386,7 +434,17 @@ impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
             scope,
             counters: ReadCounters::default(),
             segment_start: 0,
+            walk: MappingWalk::new(state),
+            held: None,
+            ahead: 0,
         })
+    }
+
+    /// Lets later ranges fetch mapping pages ahead up to `until`, not only up
+    /// to their own end, for a caller that reads on to there. A page fetched
+    /// ahead waits until the walk reaches it; no payload is read ahead.
+    pub fn read_ahead_to(&mut self, until: u64) {
+        self.ahead = until;
     }
 
     /// Reads the next range, appending it to `sink`.
@@ -415,10 +473,19 @@ impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
             return Ok(self.counters);
         }
         let requested = range.end - range.start;
-        let mut wave = Wave::new(self.reader, sink, self.scope, pages);
-        traverse(self.state, &range, &mut wave)?;
-        wave.flush()?;
-        let segment = wave.counters;
+        let mut source = CachedPages::new(self.reader, self.scope, pages);
+        let mut wave = Wave::new(self.reader, sink, self.scope, ReadBudget::STREAM);
+        let ahead = range.end.max(self.ahead);
+        push_range(
+            &mut self.walk,
+            &mut self.held,
+            &range,
+            ahead,
+            &mut source,
+            &mut wave,
+        )?;
+        let mut segment = wave.finish()?;
+        source.charge(&mut segment);
         if segment.payload_bytes_read != requested {
             return Err(ContentError::InvalidRecord("mapping coverage"));
         }
@@ -442,123 +509,53 @@ fn merge(total: &mut ReadCounters, wave: ReadCounters) {
     total.payload_bytes_read = total
         .payload_bytes_read
         .saturating_add(wave.payload_bytes_read);
+    total.length_lookups = total.length_lookups.saturating_add(wave.length_lookups);
+    total.length_ids = total.length_ids.saturating_add(wave.length_ids);
+    total.max_payload_bytes = total.max_payload_bytes.max(wave.max_payload_bytes);
 }
 
-/// Walks the mapping tree one level per bounded navigation wave.
-///
-/// The recursion the previous form used is unrolled into a frontier so that one
-/// level's demands become one grouped call: the frontier holds the nodes still to
-/// reach, in logical order, and each wave of at most READ_NAVIGATION_WAVE pages is
-/// acquired, decoded and released before the next. A child whose subtree starts
-/// at or after range.end is never demanded - that is where the recursive form
-/// stopped descending - and neither is any node after it, because the frontier is
-/// in logical order. Every comparison is in absolute file offsets: a page's child
-/// summaries are cumulative from the page's own start, so each is rebased on the
-/// frontier's origin before it is compared with the range.
-fn traverse(
-    state: FileState,
+/// Pushes the demands of `range`, walking on from `held`: the extent an earlier
+/// range of the same walk stopped inside or before. The walk stops at the extent
+/// that reaches the range's end; pages are fetched ahead up to `ahead`.
+fn push_range(
+    walk: &mut MappingWalk,
+    held: &mut Option<(u64, u64, ExtentSlice)>,
     range: &Range<u64>,
+    ahead: u64,
+    pages: &mut CachedPages<'_, '_, '_>,
     wave: &mut Wave<'_, '_, '_>,
 ) -> ContentResult<()> {
-    let mut level = vec![Frontier {
-        id: state.mapping_root,
-        root: true,
-        level: state.tree_level,
-        origin: 0,
-        expected_root: Some((state.logical_len, state.extent_count)),
-    }];
-    let mut depth = 0_u8;
-    while !level.is_empty() {
-        if depth > crate::file::mapping::types::MAX_LEVEL {
-            return Err(ContentError::MappingDepthExceeded);
+    loop {
+        let next = match held.take() {
+            Some(extent) => Some(extent),
+            None => walk.next(range.start, ahead, pages)?,
+        };
+        let Some((from, to, extent)) = next else {
+            return Ok(());
+        };
+        if from >= range.end {
+            *held = Some((from, to, extent));
+            return Ok(());
         }
-        depth = depth.saturating_add(1);
-        let mut next: Vec<Frontier> = Vec::new();
-        let mut finished = false;
-        for chunk in level.chunks(READ_NAVIGATION_WAVE) {
-            let nodes: Vec<&Frontier> = chunk.iter().collect();
-            let pages = wave.pages(&nodes)?;
-            for (node, canonical) in chunk.iter().zip(pages.iter()) {
-                let page = decode_node_with_context(canonical, node.root)?;
-                if page.level() != node.level {
-                    return Err(ContentError::InvalidRecord("mapping level"));
-                }
-                if let Some((logical_len, extent_count)) = node.expected_root {
-                    if page.logical_len() != logical_len || page.extent_count() != extent_count {
-                        return Err(ContentError::InvalidRecord("mapping coverage"));
-                    }
-                }
-                match page {
-                    ExtentNode::Leaf { extents, .. } => {
-                        let mut position = node.origin;
-                        for extent in extents {
-                            position = push_extent(extent, position, range, wave)?;
-                        }
-                    }
-                    ExtentNode::Branch { children, .. } => {
-                        let child_level = node
-                            .level
-                            .checked_sub(1)
-                            .ok_or(ContentError::MappingDepthExceeded)?;
-                        let mut previous = node.origin;
-                        for child in children {
-                            // A child's cumulative end is cumulative within *this*
-                            // page, so it is relative to the page's own origin while
-                            // the range and the frontier carry absolute offsets. A
-                            // page whose origin is zero - the root, and every page of
-                            // a one-level tree - hides the difference; a non-root
-                            // branch of a deeper tree does not, and reading it through
-                            // the relative value prunes children the range covers.
-                            let end = node
-                                .origin
-                                .checked_add(child.cumulative_logical_end)
-                                .ok_or(ContentError::LengthOverflow)?;
-                            if end <= range.start {
-                                previous = end;
-                                continue;
-                            }
-                            if previous >= range.end {
-                                finished = true;
-                                break;
-                            }
-                            next.push(Frontier {
-                                id: child.child_object_id,
-                                root: false,
-                                level: child_level,
-                                origin: previous,
-                                expected_root: None,
-                            });
-                            previous = end;
-                        }
-                    }
-                }
-                if finished {
-                    break;
-                }
-            }
-            if finished {
-                break;
-            }
+        push_extent(extent, from..to, range, wave)?;
+        if to >= range.end {
+            *held = (to > range.end).then_some((from, to, extent));
+            return Ok(());
         }
-        level = next;
     }
-    Ok(())
 }
 
 fn push_extent(
     extent: ExtentSlice,
-    position: u64,
+    at: Range<u64>,
     range: &Range<u64>,
     wave: &mut Wave<'_, '_, '_>,
-) -> ContentResult<u64> {
-    let end = position
-        .checked_add(u64::from(extent.logical_length()))
-        .ok_or(ContentError::LengthOverflow)?;
-    if end <= range.start || position >= range.end {
-        return Ok(end);
+) -> ContentResult<()> {
+    if at.end <= range.start || at.start >= range.end {
+        return Ok(());
     }
-    let local_start = range.start.max(position) - position;
-    let local_end = range.end.min(end) - position;
+    let local_start = range.start.max(at.start) - at.start;
+    let local_end = range.end.min(at.end) - at.start;
     let source = u64::from(extent.source_offset())
         .checked_add(local_start)
         .ok_or(ContentError::LengthOverflow)?;
@@ -568,6 +565,5 @@ fn push_extent(
     }
     let source_offset = u32::try_from(source).map_err(|_| ContentError::LengthOverflow)?;
     let demand_length = u32::try_from(length).map_err(|_| ContentError::LengthOverflow)?;
-    wave.push(extent.payload_object_id(), source_offset, demand_length)?;
-    Ok(end)
+    wave.push(extent.payload_object_id(), source_offset, demand_length)
 }

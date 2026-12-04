@@ -1,0 +1,15 @@
+[package]
+name = "layerfs-home"
+description = "The LayerFS home and its records, knowing no entity (layerfs-project#103): layout, paths, record files, locks, the one in-flight op intent, typed names, call outcomes, secrets and the call trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
+libc = "=0.2.189"
+nix = { version = "=0.31.3", default-features = false, features = ["fs", "user", "signal", "socket", "poll"] }
+# Also this process as a record names it (pid, kernel start time, boot):
+# `layerfs_os::process`, below the drivers (layerfs-project#112).
+layerfs-os = { path = "../../../engine/crates/layerfs-os" }

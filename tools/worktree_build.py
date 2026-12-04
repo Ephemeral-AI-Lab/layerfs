@@ -134,47 +134,14 @@ def cargo(args):
 
 
 def copy_sdk(root, bundle):
-    """The JavaScript packages and the `layerfs` command, in the repository's
-    own layout: api/package.json, api/agent (@layerfs/agent),
-    api/backend, api/runtime and api/cli. A bundle holds no symlink, so
-    each package resolves by name through a re-export shim under
-    api/node_modules/@layerfs/<name> that imports its one real copy."""
+    """The one JavaScript package `layerfs` (#533), in the repository's own
+    layout: api/package.json and api/node. It loads the native addon from the
+    bundle root, beside the daemon, so a bundle holds no symlink or shim."""
     destination = bundle / "api"
     destination.mkdir(parents=True)
-    ignore = shutil.ignore_patterns("node_modules", "__pycache__", "target")
-    packages = [destination / folder for folder in ("agent", "backend", "runtime")]
-    for package in packages:
-        shutil.copytree(root / "api" / package.relative_to(destination), package, ignore=ignore)
+    ignore = shutil.ignore_patterns("node_modules", "__pycache__", "target", "*.node")
+    shutil.copytree(root / "api/node", destination / "node", ignore=ignore)
     shutil.copy2(root / "api/package.json", destination / "package.json")
-    for package in sorted(packages):
-        shim(destination / "node_modules", package)
-    if (root / "api/cli/package.json").is_file():
-        cli = destination / "cli"
-        cli.mkdir()
-        for folder in ("src", "test"):
-            if (root / "api/cli" / folder).is_dir():
-                shutil.copytree(root / "api/cli" / folder, cli / folder, ignore=ignore)
-        shutil.copy2(root / "api/cli/package.json", cli / "package.json")
-        shim(cli / "node_modules", destination / "agent")
-
-
-def shim(node_modules, package):
-    """node_modules/<name>: re-exports each of `package`'s JavaScript exports."""
-    manifest = json.loads((package / "package.json").read_text())
-    name = manifest["name"]
-    shim = node_modules / name
-    shim.mkdir(parents=True)
-    exports = {}
-    for subpath, target in manifest.get("exports", {}).items():
-        if not target.endswith(".js"):
-            continue
-        file = "index.js" if subpath == "." else subpath.removeprefix("./") + ".js"
-        real = os.path.relpath(package / target, shim)
-        (shim / file).write_text(f'export * from "{real}";\n')
-        exports[subpath] = f"./{file}"
-    (shim / "package.json").write_text(
-        json.dumps({"name": name, "type": "module", "exports": exports}, indent=2) + "\n"
-    )
 
 
 def verify_bundle(path):
@@ -219,9 +186,19 @@ def build(args):
             "layerfs-daemon",
             "-p",
             "layerfs-node",
+            # the `layerfs` command; a machine's guest runs `layerfs worker` (#533)
+            "-p",
+            "layerfs-cli",
+            # the namespaces Sandbox backend runs this beside the daemon (#515 §4.5)
+            "-p",
+            "layerfs-sandbox",
             "-j",
             str(args.jobs),
         ]
+        # e.g. layerfs-node/tls for https:// remotes
+        features = getattr(args, "features", None)
+        if features:
+            command += ["--features", features]
         if args.profile == "release":
             command.append("--release")
         try:
@@ -230,8 +207,11 @@ def build(args):
                 execute(docker_build(record, command), record["worktree"], log=receipt / "output.log")
                 script = (
                     'set -eu; cp "/work/target/$1/layerfs-daemon" /export/layerfs-daemon; '
+                    'cp "/work/target/$1/layerfs-sandbox-helper" /export/layerfs-sandbox-helper; '
                     'cp "/work/target/$1/liblayerfs_node.so" /export/layerfs.node; '
-                    'chown "$2:$3" /export/layerfs-daemon /export/layerfs.node'
+                    'cp "/work/target/$1/layerfs" /export/layerfs; '
+                    'chown "$2:$3" /export/layerfs-daemon /export/layerfs-sandbox-helper /export/layerfs.node '
+                    "/export/layerfs"
                 )
                 export = docker_build(
                     record,
@@ -244,6 +224,7 @@ def build(args):
                 profile = Path(record["macos_target"]) / args.profile
                 shutil.copy2(profile / "layerfs-daemon", bundle / "layerfs-daemon")
                 shutil.copy2(profile / "liblayerfs_node.dylib", bundle / "layerfs.node")
+                shutil.copy2(profile / "layerfs", bundle / "layerfs")
             copy_sdk(Path(record["worktree"]), bundle)
             if inputs(record) != before:
                 raise Refused("Source changed during build; partial bundle is not eligible for E2E")

@@ -13,11 +13,11 @@ the [measurement workflow](agent-measurement-policy.md) and
 this handbook and one of those disagree, they govern.
 
 Numbers quoted here are counts from functional receipts in the
-[R4](../../core/docs/issues/307/R4-COMPLETION-20261008.md),
-[R5](../../core/docs/issues/307/R5-COMPLETION-20261009.md) and
-[R6](../../core/docs/issues/307/R6-COMPLETION-20261009.md) records, or context
+[R4](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/R4-COMPLETION-20261008.md),
+[R5](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/R5-COMPLETION-20261009.md) and
+[R6](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/R6-COMPLETION-20261009.md) records, or context
 from the #305 experiment as summarized in the
-[proof plan](../../core/docs/issues/307/S8-PROOF-PLAN-20261008.md). Experiment
+[proof plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/S8-PROOF-PLAN-20261008.md). Experiment
 numbers are not comparison arms.
 
 ## 1. The one idea
@@ -60,15 +60,17 @@ situations.
 - **Keep a change only if** the counts drop, every affected proof still passes,
   and speed and storage are reported together.
 - **Do not trade correctness.** Permissions, stable identity, cache coherence,
-  kernel writeback off, one attempted operation and original failures stay.
+  kernel writeback off by default (a Workspace may opt in per mount), one
+  attempted operation and original failures stay.
 - **No test hooks in product source.** Use the existing counters. An
   observation that is unavailable is reported unavailable, not zero.
 - **One change per commit**, each with its counts and its production LOC line.
 - **Stop and write a proposal** for anything that changes an interface between
   crates, the canonical format, a persistence profile, the negotiated FUSE
   profile, a public contract or a threshold. Those belong to the owner.
-- **Global Store profile is Disposable / WAL / synchronous=OFF only.** Durable
-  is `NOT_RUN — disabled by owner until explicit reauthorization`.
+- **Global Store profile is Normal / WAL / synchronous=NORMAL** (owner,
+  2026-11-17), the only SQLite Store profile; Disposable / WAL / OFF was
+  removed (owner, 2026-11-23). Durable is `NOT_RUN — disabled by owner until explicit reauthorization`.
 
 ## 3. Instruments that already exist
 
@@ -80,14 +82,14 @@ Start here. None of these needs new product code.
 | A mount's live request state | `NativeWork`: `received`, `admitted`, `queued`, `running`, `parked`, `retained`, `completed`, loop counts | [`control_native.rs`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/2b4dc28a6d93aace6405a6baa5271e344b1cf5c2/core/crates/layerfs-bridge/src/control_native.rs) | Control Status while mounted; the unmount receipt afterwards |
 | The dispatcher as a whole | `DispatchWork`: workers, mounts, `queued`, `running`, `parked`, `retained` | [`layerfs-fuse/src/dispatch`](../../engine/crates/layerfs-fuse/src/dispatch) | Through the native serving assembly |
 | Owner jobs per class | `OwnerWork`: `admitted`, `completed[6]`, `queue_wait_ns[6]`, `service_ns[6]`, `outstanding`, `queued`, `peak_queued`, maintenance jobs and rows | [`overlay/queue.rs`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/2b4dc28a6d93aace6405a6baa5271e344b1cf5c2/core/crates/layerfs-daemon/src/overlay/queue.rs) | The six classes are Read, Mutation, Capture, Lifecycle, OperationRecord and Source ([`commands.rs`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/2b4dc28a6d93aace6405a6baa5271e344b1cf5c2/core/crates/layerfs-daemon/src/overlay/commands.rs)) |
-| SQL work per statement family | `StatementWork`: `executions`, `rows_returned`, `rows_changed`, `vm_steps`, `fullscan_steps`, `sorts`, `autoindex_rows`, `reprepares`, bytes, `elapsed_ns` | [`diagnostics/metrics.rs`](../../engine/crates/layerfs-overlay/src/diagnostics/metrics.rs) | Fourteen families (`StatementKind`); foreground and maintenance are separate in `OwnerWork`; each job's completion carries its own receipt |
+| SQL work per statement family | `StatementWork`: `executions`, `rows_returned`, `rows_changed`, `vm_steps`, `fullscan_steps`, `sorts`, `autoindex_rows`, `reprepares`, bytes, `elapsed_ns` | [`backing/metrics.rs`](../../engine/crates/layerfs-overlay/src/backing/metrics.rs) | Fourteen families (`StatementKind`); foreground and maintenance are separate in `OwnerWork`; each job's completion carries its own receipt |
 | Query plans of the overlay | `explain_*` functions per family | [`layerfs-overlay/src`](../../engine/crates/layerfs-overlay/src) | Reached through owner commands that return plans |
-| Stored rows and pages | `StoredCounts` | [`database/accounting.rs`](../../engine/crates/layerfs-overlay/src/database/accounting.rs) | Plateau and leak checks |
+| Stored rows and pages | `StoredCounts` | [`backing/accounting.rs`](../../engine/crates/layerfs-overlay/src/backing/accounting.rs) | Plateau and leak checks |
 | Base demands on the Store | `StoreWork`: `object_batches`, `object_ids`, `length_batches`, `length_ids`, `serial_reservations` | [`store/open.rs`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/2b4dc28a6d93aace6405a6baa5271e344b1cf5c2/core/crates/layerfs-daemon/src/store/open.rs) | A warm phase must show zero object demands |
 | Store reader pool | `ReadServiceWork`: `readers`, `quarantined`, `waiting`, `leased`, `peak_outstanding`, `grants`, `queue_wait_ns`, `maximum_queue_wait_ns` | [`store/read_service.rs`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/2b4dc28a6d93aace6405a6baa5271e344b1cf5c2/core/crates/layerfs-daemon/src/store/read_service.rs) | Reader contention and quarantine |
-| Namespace construction in a Commit | `CapturedNamespaceWork`: rows, pages, `parent_points`, `base_lookups`, headers, values, `files_constructed`, record jobs | [`construction/outcome.rs`](../../engine/crates/layerfs-workspace/src/construction/outcome.rs) | In the Commit success or failure |
-| Storage read and save path | `Diagnostics`: locate, pack reads and selections, reservations, publish, payload reads, locator and pack cache hits and evictions | [`read/counters.rs`](../../core/crates/layerfs-storage/src/read/counters.rs) | In the Commit outcome |
-| Global Store SQL | `SqlWork`: statements, actual VM steps, transactions | [`sqlite/connection.rs`](../../engine/crates/layerfs-persistence/src/backend/sqlite/connection.rs) | Separate from the overlay engine |
+| Namespace construction in a Commit | `CapturedNamespaceWork`: rows, pages, `parent_points`, `base_lookups`, headers, values, `files_constructed`, record jobs | [`construction/outcome.rs`](../../engine/crates/layerfs-vfs/src/construction/outcome.rs) | In the Commit success or failure |
+| Storage read and save path | `Diagnostics`: locate, pack reads and selections, reservations, publish, payload reads, locator and pack cache hits and evictions | [`source/counters.rs`](../../core/crates/layerfs-storage/src/read/source/counters.rs) | In the Commit outcome |
+| Global Store SQL | `SqlWork`: statements, actual VM steps, transactions; on PostgreSQL also `round_trips`, `prepares`, `connects` | [`sqlite/connection.rs`](../../engine/crates/layerfs-persistence/src/backend/sqlite/connection.rs) | Separate from the overlay engine |
 | Kernel queue of one connection | `waiting`, `max_background`, `congestion_threshold` | the mount's own entry under the fusectl filesystem | Read only your own connection. Nothing writes there except the product's own abort |
 
 Existing count tests show the pattern for asserting work instead of time:
@@ -184,12 +186,13 @@ The cheapest request is one the kernel never sends.
   inode number, change time and modification time are identical across mounts:
   in the experiment a second-mount `git status` took 0.58 s when identity
   survived and 4.4 s when it did not.
-- **Do not.** Lengthen a lifetime, drop permissions, or enable kernel
-  writeback to cut requests. Do not treat lifetime expiry as correctness.
+- **Do not.** Lengthen a lifetime, drop permissions, or turn on kernel
+  writeback for default mounts to cut requests (it is a per-mount opt-in). Do not treat lifetime expiry as correctness.
 - **Current profile.** 60 s entry and attribute lifetime, cached reads,
-  writeback off, `default_permissions`, background depth 1
+  writeback off unless the mount opted in, `default_permissions`, background
+  depth 1
   ([`reply.rs`](../../engine/crates/layerfs-fuse/src/request/reply.rs),
-  [`profile.rs`](../../engine/crates/layerfs-fuse/src/mount/profile.rs)).
+  [`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)).
   Changing it is an owner decision.
 - **Proofs.** `native_coherence`, `native_mutation`, `native_mount`,
   `mounted_install`.
@@ -235,7 +238,7 @@ Counts are normal but time is spent waiting.
   dependency that caused it. A wait is never turned into a retry.
 - **Limits today.** Per namespace: 16 ordinary, 16 Source and 2 Lifecycle
   slots. Per mount: 16 admitted and 2 received.
-  See [the owner](../../core/docs/architecture/21-daemon-owner.md) and
+  See [the owner](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/21-daemon-owner.md) and
   [queue scheduling](workspace-queue-scheduling.md).
 - **Proofs.** `owner`, `install_slots`, `admission_future`,
   `mounted_concurrency`, `mounted_parking`, `finite_service`.
@@ -288,17 +291,18 @@ Slow on first touch, fast afterwards.
 
 - **Count.** WRITE requests against bytes written; Mutation jobs; payload
   statements and `PayloadWork`; `AllocationWork`.
-- **Tell apart.** Writeback is off by contract, so every `write(2)` is one
-  publishing job and one transaction. Ten thousand 100-byte appends are ten
+- **Tell apart.** Writeback is off by default, so every `write(2)` on a
+  default mount is one publishing job and one transaction (a writeback mount
+  sends the kernel's write-out instead). Ten thousand 100-byte appends are ten
   thousand jobs. Bytes copied above bytes written point to partial-cell
   rewrite. Statement work that grows with file length for a fixed append is a
   scaling defect (section 6).
 - **Direction.** Cheaper single mutation: fewer statements per write, no
   rewrite of unchanged cell bytes, fixed append tails.
-- **Do not.** Enable kernel writeback or acknowledge a write before it is
-  published.
+- **Do not.** Enable kernel writeback on default mounts or acknowledge a
+  write before it is published.
 - **Proofs.** `native_mutation`, `native_coherence`, `edit_backing`, the
-  `layerfs-workspace` write and truncate tests.
+  `layerfs-vfs` write and truncate tests.
 
 ### H. Commit: capture and namespace construction
 
@@ -325,7 +329,6 @@ The largest known cost.
   owner.
 - **Do not.** Walk the base; add a second construction producer; change the
   canonical format to carry a parent pointer without a ruling.
-  `LAYERFS_CONSTRUCTION_WORKERS=1`.
 - **Proofs.** `captured_namespace`, `captured_commit`, `product_commit`,
   `mounted_commit`, `mounted_install`, `mounted_commit_failures`,
   `product_commit_cost`, and the Init proofs when shared Content code changes.
@@ -530,20 +533,20 @@ production LOC comparison.
 - Rules: [optimization guide](optimization-guide.md),
   [measurement workflow](agent-measurement-policy.md),
   [benchmark rules](benchmark_rules.md).
-- Design: [FUSE contract](../../core/docs/issues/303/fuse.md),
-  [FUSE optimization investigation](../../core/docs/issues/303/fuse-optimization-investigation.md)
-  (research), [engine](../../core/docs/issues/303/daemon-sqlite.md),
+- Design: [FUSE contract](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/fuse.md),
+  [FUSE optimization investigation](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/fuse-optimization-investigation.md)
+  (research), [engine](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/daemon-sqlite.md),
   [cache design](sandbox-cache-design.md).
-- Architecture: [owner](../../core/docs/architecture/21-daemon-owner.md),
-  [request service](../../core/docs/architecture/75-native-request-service.md),
-  [mount session](../../core/docs/architecture/76-native-mount-session.md),
-  [mutation coherence](../../core/docs/architecture/77-native-mutation-coherence.md),
-  [namespace construction](../../core/docs/architecture/78-captured-namespace-construction.md),
-  [product Commit](../../core/docs/architecture/79-product-commit.md),
-  [Store Commit](../../core/docs/architecture/65-store-commit-composition.md),
-  [forced teardown](../../core/docs/architecture/80-forced-teardown.md).
+- Architecture: [owner](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/21-daemon-owner.md),
+  [request service](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/75-native-request-service.md),
+  [mount session](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/76-native-mount-session.md),
+  [mutation coherence](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/77-native-mutation-coherence.md),
+  [namespace construction](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/78-captured-namespace-construction.md),
+  [product Commit](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/79-product-commit.md),
+  [Store Commit](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/65-store-commit-composition.md),
+  [forced teardown](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/80-forced-teardown.md).
 - Scenario matrix, cache classes and owner rulings:
-  [proof plan](../../core/docs/issues/307/S8-PROOF-PLAN-20261008.md).
+  [proof plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/S8-PROOF-PLAN-20261008.md).
 - Priorities and component candidates: issues
   [#314](https://github.com/Ephemeral-AI-Lab/layerfs/issues/314) and
   [#313](https://github.com/Ephemeral-AI-Lab/layerfs/issues/313).

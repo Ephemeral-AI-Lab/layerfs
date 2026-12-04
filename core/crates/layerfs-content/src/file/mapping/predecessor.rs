@@ -19,8 +19,8 @@
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use crate::error::{ContentError, ContentResult};
-use crate::file::mapping::extents::Walk;
-use crate::file::mapping::types::ExtentSlice;
+use crate::file::mapping::node::ExtentSlice;
+use crate::file::mapping::walk::{MappingWalk, SinglePage};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Extent descriptors one cursor walks before it stops offering hints.
@@ -54,7 +54,8 @@ impl<'a> PredecessorBase<'a> {
 pub struct PredecessorCursor<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
     scope: &'s TimingScope<'r, Active>,
-    walk: Walk,
+    state: crate::file::mapping::FileState,
+    walk: MappingWalk,
     current: Option<(u64, u64, ExtentSlice)>,
     descriptors: usize,
     exhausted: bool,
@@ -82,7 +83,8 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
         Ok(Some(Self {
             reader: base.reader,
             scope,
-            walk: Walk::new(state),
+            state,
+            walk: MappingWalk::new(state),
             current: None,
             descriptors: 0,
             exhausted: false,
@@ -127,12 +129,27 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
         }
     }
 
+    /// The base's branch levels, collected once for positional page hints (#92).
+    ///
+    /// Reads at most [`crate::file::mapping::PAGE_HINT_BRANCH_READS`] branch pages
+    /// and never a leaf or a payload.
+    pub fn page_hints(&self) -> ContentResult<crate::file::mapping::PageHints> {
+        let (reader, scope) = (self.reader, self.scope);
+        crate::file::mapping::PageHints::collect(&self.state, &mut |id, _| {
+            reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
+        })
+    }
+
     /// Advances the frontier to the next extent at or after `start`.
     fn next_extent(&mut self, start: u64) -> ContentResult<Option<(u64, u64, ExtentSlice)>> {
         let (reader, scope) = (self.reader, self.scope);
-        let found = self.walk.next(start, &mut |id, _| {
-            reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
-        })?;
+        let found = self.walk.next(
+            start,
+            u64::MAX,
+            &mut SinglePage(|id, _| {
+                reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
+            }),
+        )?;
         if found.is_some() {
             self.descriptors += 1;
         }

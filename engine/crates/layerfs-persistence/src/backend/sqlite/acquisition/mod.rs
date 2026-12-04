@@ -5,10 +5,11 @@
 pub(crate) mod accounting;
 pub(crate) mod cleanup;
 mod entry_windows;
-mod metadata;
+pub(crate) mod placement;
 pub(crate) mod reads;
 mod root_windows;
 pub(crate) mod statements;
 pub(crate) mod writes;
 
-pub(crate) use metadata::{metadata_blob, metadata_parse};
+mod provider;
+pub use provider::AcquisitionProvider;

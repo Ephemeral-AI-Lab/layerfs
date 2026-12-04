@@ -43,6 +43,9 @@ pub enum OverlayError {
     Consolidating,
     ReplyAttemptsPending,
     BaseSourcesPending,
+    /// Capture refused: a writeback mount's file open for writing gained a
+    /// name since the Commit's drain began (`Overlay::watch_renames`).
+    RenamedWhileOpen,
     Quarantined,
     Close(Box<CloseFailure>),
     /// A write I/O error on an identity-verified full device, returned only

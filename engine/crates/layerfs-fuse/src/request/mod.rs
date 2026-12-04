@@ -1,16 +1,17 @@
 //! Kernel callback entry and single owned reply attempts.
 mod accounting;
 mod callbacks;
+pub mod coherence;
 mod directory;
 mod failure;
 mod inline;
-mod mutate;
+mod mutation;
 mod reply;
 mod state;
 mod terminal;
 
-pub(crate) use crate::phase::charge;
-pub use crate::phase::{Phase, PHASES};
 pub use accounting::{Accounting, Disposal, Opcode, OpcodeWork, Timed, OPCODES};
 pub use failure::{KernelInput, RequestFailure};
+pub(crate) use layerfs_vfs::requests::phase::charge;
+pub use layerfs_vfs::requests::phase::{Phase, PHASES};
 pub use state::KernelFilesystem;

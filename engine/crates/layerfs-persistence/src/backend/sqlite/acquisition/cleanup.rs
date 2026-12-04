@@ -5,10 +5,11 @@
 //! shared tables and indexes are never dropped.
 use super::accounting::{credit, owner};
 use super::statements::{
-    signed, unsigned, Failure, ABANDONED, DISCARD_ENTRIES, DISCARD_ENTRY_KEYS, DISCARD_ENTRY_TAIL,
-    DISCARD_HOST_FILE, DISCARD_HOST_FILE_KEYS, DISCARD_HOST_FILE_TAIL, RELEASE, RELEASE_ABANDONED,
+    ABANDONED, DISCARD_ENTRIES, DISCARD_ENTRY_KEYS, DISCARD_ENTRY_TAIL, DISCARD_HOST_FILE,
+    DISCARD_HOST_FILE_KEYS, DISCARD_HOST_FILE_TAIL, RELEASE, RELEASE_ABANDONED,
 };
-use crate::backend::{records::BackendError, Transaction};
+use crate::acquisition::failure::{signed, unsigned, Failure};
+use crate::backend::{error::BackendError, Transaction};
 use layerfs_storage::port::acquisition::{
     Abandoned, AcquisitionWork, Discarded, Disposal, Owner, Phase,
 };
@@ -134,9 +135,9 @@ pub(crate) fn release_validated(
 fn maintain(tx: &Transaction<'_>, removed: bool, released: bool) -> Result<(), Failure> {
     if tx.reclamation_enabled() {
         if released {
-            super::super::reclamation::job(tx, crate::RECLAMATION_PAGE_LIMIT)?;
+            crate::backend::sqlite::lifecycle::reclamation::job(tx, crate::RECLAMATION_PAGE_LIMIT)?;
         } else if removed {
-            super::super::reclamation::job_when(
+            crate::backend::sqlite::lifecycle::reclamation::job_when(
                 tx,
                 crate::RECLAMATION_PAGE_LIMIT,
                 u64::from(crate::RECLAMATION_PAGE_LIMIT),

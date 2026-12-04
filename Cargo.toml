@@ -1,29 +1,33 @@
-# LayerFS workspace: core algorithms, engine composition and public API.
+# LayerFS workspace: core algorithms, engine composition, machine/network
+# control crates and public API.
 
 [workspace]
 resolver = "2"
 members = [
     "core/crates/*",
     "engine/crates/*",
-]
-exclude = [
-    "engine/vendor/fuser-0.18.0",
+    "control/crates/*",
+    "api/crates/*",
 ]
 
 [workspace.package]
 edition = "2021"
-version = "1.1.0"
+version = "2.0.0"
 rust-version = "1.85"
 license = "MIT"
 
+# Development builds keep file:line debug info only: backtraces stay useful,
+# targets are smaller and links faster. For full debugger variables set
+# CARGO_PROFILE_DEV_DEBUG=2 (or CARGO_PROFILE_TEST_DEBUG=2). The release
+# profile is unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
 # Keep the large boundary fixtures cheap without removing cases or assertions.
-# Product dev/release profiles and test debug assertions stay unchanged.
+# Test debug assertions stay unchanged.
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.test.package.zstd-sys]
 opt-level = 3
-
-# Owner-authorized signed-timestamp correction to the crates.io 0.18.0 archive.
-[patch.crates-io]
-fuser = { version = "=0.18.0", path = "engine/vendor/fuser-0.18.0" }

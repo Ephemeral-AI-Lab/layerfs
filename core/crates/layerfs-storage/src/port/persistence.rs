@@ -1,7 +1,9 @@
 //! Bounded atomic physical persistence; one transaction attempt per operation.
 
-use super::{PackReadPlan, PersistedPack, PersistedPackRead};
-use crate::location::{InodeValueRow, LocatedObject, ObjectLocation, PackInfo, SignatureRow};
+use super::{ObjectKey, PackRange, PackReadPlan, PersistedPack, PersistedPackRead};
+use crate::location::{
+    InodeValueRow, LocatedChains, LocatedObject, ObjectLocation, PackDomain, PackInfo, SignatureRow,
+};
 use crate::policy::StoragePolicy;
 use layerfs_content::ObjectId;
 use std::{fmt, sync::Arc};
@@ -25,12 +27,55 @@ pub struct Reserved {
 }
 
 /// Immutable pack registration; all domains carry a body.
+///
+/// The digest is computed once, when Storage seals the pack: [`Self::seal`]
+/// is the only constructor and hashes the body it is given. Private fields
+/// keep the descriptor bound to those exact bytes, so Persistence trusts
+/// `info().key` and does not hash the body again.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublishedPack {
-    /// Digest, size and routing domain.
-    pub info: PackInfo,
+    info: PackInfo,
+    body: Arc<Vec<u8>>,
+}
+impl PublishedPack {
+    /// Seals `body` as pack `pack_id` in `domain`: its length and SHA-256.
+    pub fn seal(pack_id: i64, domain: PackDomain, body: Arc<Vec<u8>>) -> Self {
+        let info = PackInfo {
+            pack_id,
+            domain,
+            key: ObjectKey::for_bytes(&body),
+            length: body.len(),
+        };
+        Self { info, body }
+    }
+    /// Digest, size and routing domain of [`Self::body`].
+    pub const fn info(&self) -> PackInfo {
+        self.info
+    }
     /// Complete immutable bytes, acknowledged atomically with locators.
-    pub body: Arc<Vec<u8>>,
+    pub fn body(&self) -> &Arc<Vec<u8>> {
+        &self.body
+    }
+}
+
+/// Whole encoded groups of one pack (#758): sorted, disjoint ranges that each
+/// cover complete groups, or no ranges for the whole pack.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroupRead {
+    /// The pack, as a locate or chain locate named it.
+    pub pack: PackInfo,
+    /// Requested extents; empty asks for the whole pack.
+    pub ranges: Vec<PackRange>,
+}
+
+/// One [`GroupRead`]'s bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GroupReadAnswer {
+    /// The complete pack, length and SHA-256 checked.
+    Whole(PersistedPack),
+    /// The bytes of each requested range, in request order. Unauthenticated
+    /// until the objects rebuilt from them pass their id hash.
+    Ranges(Vec<Vec<u8>>),
 }
 
 /// One atomic batch, closed under direct references before this call.
@@ -91,6 +136,96 @@ pub trait PackPersistence: Send + Sync {
         ids: &[ObjectId],
         out: &mut Vec<LocatedObject>,
     ) -> Result<(), PersistenceError>;
+    /// Locates `roots` like [`Self::locate`] and, for each located delta root
+    /// whose chain the provider records, returns its members and, where it
+    /// has them, the directories of the packs rows and members name, in one
+    /// provider call. The reader calls it for every locate wave. Default:
+    /// `locate` and no chains.
+    fn locate_chains(
+        &self,
+        roots: &[ObjectId],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+    ) -> Result<(), PersistenceError> {
+        chains.chains.clear();
+        chains.directories.clear();
+        self.locate(roots, rows)
+    }
+    /// A chain locate for a Save's canonical body demand. Providers may also
+    /// return whole eligible metadata packs, omitting the supplied resident
+    /// pack IDs and returning at most PACK_LIMIT total body bytes. Providers
+    /// without the combined query return just the usual location results.
+    fn locate_chains_with_packs(
+        &self,
+        roots: &[ObjectId],
+        _resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        bodies.clear();
+        self.locate_chains(roots, rows, chains)
+    }
+    /// [`Self::locate_chains`] for a per-object demand (#818 H5): a located
+    /// root whose pack row is gone goes to `unpacked` (that id's failure)
+    /// instead of failing the call; every other row and chain is answered as
+    /// `locate_chains` answers it. Default: `locate_chains`, reporting none.
+    fn locate_chains_each(
+        &self,
+        roots: &[ObjectId],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        unpacked: &mut Vec<ObjectId>,
+    ) -> Result<(), PersistenceError> {
+        unpacked.clear();
+        self.locate_chains(roots, rows, chains)
+    }
+    /// Whole encoded groups of several packs, one answer per read in request
+    /// order, at most DEPENDENCY_PACK_CACHE_BYTES requested in all. `Ranges`
+    /// answers are unauthenticated physical units, as `read_scoped_pack`
+    /// returns. Default: `read_packs` on the packs, answered `Whole`, one
+    /// call per cache bound of whole packs.
+    fn read_groups(
+        &self,
+        reads: &[GroupRead],
+        out: &mut Vec<GroupReadAnswer>,
+    ) -> Result<(), PersistenceError> {
+        out.clear();
+        let mut rest = reads;
+        while !rest.is_empty() {
+            // `read_packs` takes whole packs within one cache bound per call.
+            let mut bytes = 0;
+            let take = rest
+                .iter()
+                .take_while(|read| {
+                    bytes += read.pack.length;
+                    bytes <= crate::policy::DEPENDENCY_PACK_CACHE_BYTES
+                })
+                .count()
+                .max(1);
+            let ids: Vec<i64> = rest[..take].iter().map(|read| read.pack.pack_id).collect();
+            let mut packs = Vec::new();
+            self.read_packs(&ids, &mut packs)?;
+            out.extend(packs.into_iter().map(GroupReadAnswer::Whole));
+            rest = &rest[take..];
+        }
+        Ok(())
+    }
+    /// Same bounded group demand, with missing or malformed bodies reported
+    /// for the particular pack that failed. Transport and invalid reply
+    /// framing fail the whole call. A provider without classified replies
+    /// returns its original call-level result, which cannot soften a hint.
+    fn read_groups_classified(
+        &self,
+        reads: &[GroupRead],
+        out: &mut Vec<Result<GroupReadAnswer, PersistenceError>>,
+    ) -> Result<(), PersistenceError> {
+        out.clear();
+        let mut answers = Vec::new();
+        self.read_groups(reads, &mut answers)?;
+        out.extend(answers.into_iter().map(Ok));
+        Ok(())
+    }
     /// Reads complete packs totalling at most DEPENDENCY_PACK_CACHE_BYTES,
     /// or one separately bounded singleton up to SINGLETON_PACK_LIMIT.
     /// Results use `PersistedPack::authenticate`: length/digest verified once,
@@ -126,10 +261,50 @@ pub trait PackPersistence: Send + Sync {
         ordinals: &[u32],
         out: &mut Vec<InodeValueRow>,
     ) -> Result<(), PersistenceError>;
+    /// Optional single flight for two ordinary inode-value requests. Each
+    /// slice obeys the same bound and ordering as `inode_values`. False means
+    /// the provider declined before issuing either request.
+    fn inode_values_pair(
+        &self,
+        _ordinals: [&[u32]; 2],
+        _out: &mut [Vec<InodeValueRow>; 2],
+    ) -> Result<bool, PersistenceError> {
+        Ok(false)
+    }
     /// Reads at most 8,192 signature rows, in insertion order, once per handle.
     fn signatures(&self, out: &mut Vec<SignatureRow>) -> Result<(), PersistenceError>;
     /// Allocates one block of pack ids and/or pooled ordinals.
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError>;
+    /// Largest pack a localized acquisition takes whole and keeps for later
+    /// demands. A provider whose every ranged read is a network round trip
+    /// raises it to the pack limit; the default takes only packs no larger
+    /// than their control prefix. Bounded caches still bound what is kept.
+    fn whole_pack_bytes(&self) -> usize {
+        super::PACK_READ_PREFIX_BYTES
+    }
+    /// Whether the reader also fetches the chains it knows from its own
+    /// cache in one `read_groups` wave (#758): the bases this handle
+    /// published, followed through its authoritative locators. A provider
+    /// whose every read is a network round trip returns true; the default
+    /// reads each level when the walk reaches it.
+    fn batched_chain_reads(&self) -> bool {
+        false
+    }
+
+    /// The checked catalog generation for captured immutable locator sharing.
+    fn captured_locator_generation(&self) -> Option<u64> {
+        None
+    }
+    /// Canonical bytes one preparation wave holds and one publication carries,
+    /// and the sealed bytes it publishes. The default is the shared
+    /// transaction bound, 4 MiB less one byte; a provider whose every
+    /// statement is a network round trip may take more, within
+    /// [`crate::policy::PUBLICATION_BYTES_MAX`], so fewer publications carry
+    /// the same Save. The Save holds up to this many bytes of pending objects
+    /// and sealed packs before it publishes them.
+    fn publication_bytes(&self) -> u64 {
+        crate::policy::TRANSACTION_CANONICAL_BYTES_LIMIT
+    }
     /// Prospective physical rows and submitted bytes for one immutable pack.
     /// Monolithic providers use one row and the original body-byte charge.
     /// Providers with unit fanout return its exact cost before publication.
@@ -137,10 +312,20 @@ pub trait PackPersistence: Send + Sync {
         &self,
         pack: &PublishedPack,
     ) -> Result<(usize, u64), PersistenceError> {
-        Ok((1, pack.body.len() as u64))
+        Ok((1, pack.body().len() as u64))
     }
     /// Atomically registers at most TRANSACTION_ROW_LIMIT rows and the canonical
     /// byte budget, with first-wins object insertion. All sealed bodies, inode
     /// value rows, signature changes and ordinal changes belong to this unit.
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError>;
+    /// Publishes a wave while accepting captured Commit output, before the
+    /// history lane and before finish. Providers may select a bounded flight.
+    fn publish_captured(&self, batch: &Publication) -> Result<Published, PersistenceError> {
+        self.publish(batch)
+    }
+    /// Publishes the held tail of captured Commit before binding continuation,
+    /// with the ordinary standalone publication's outcome and custody.
+    fn publish_captured_tail(&self, batch: &Publication) -> Result<Published, PersistenceError> {
+        self.publish(batch)
+    }
 }

@@ -1,0 +1,171 @@
+//! `backup.create` killed between the upload that replaced the bucket's copy
+//! and the record write that names it in the Store's link. The real
+//! `layerfs` process is parked there: the test takes the Store's record lock
+//! once the upload starts, so the create's last record write waits for it,
+//! sees the bucket hold the new copy, and `SIGKILL`s the process. The next
+//! `backup create` of the Store must replace that copy, which this home
+//! made, instead of refusing it as a copy this home did not last move.
+//!
+//! Needs the `LAYERFS_REMOTE_*` variables `layerfs-store`'s
+//! `tests/minio_service.sh` prints; without them the test says NOT_RUN and
+//! passes.
+use crate::common;
+
+use common::{layerfs, run, run_with_stdin, tempdir, text, LAYERFS};
+use layerfs_home::disk::paths;
+use layerfs_home::json;
+use layerfs_protocol::sdk::SdkValue;
+use std::io::BufRead;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// How long each wait of the test may take before it is a hang.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A child process, killed and reaped if the test ends before it does.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `layerfs <words>` on `home`, parsing the one-line JSON result.
+fn call(home: &Path, words: &[&str]) -> SdkValue {
+    let out = run(&mut layerfs(home, words));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{words:?}: {}",
+        text(&out.stderr)
+    );
+    json::parse(text(&out.stdout).trim())
+        .unwrap_or_else(|error| panic!("{words:?}: {error:?}: {}", text(&out.stdout)))
+}
+
+/// The sha256 of the bucket's copy of file `s`, as `backup list` reads it.
+fn listed_sha256(home: &Path) -> Option<String> {
+    let listed = call(home, &["backup", "list", "--bucket", "b", "--detail"]);
+    let Some(SdkValue::List(items)) = listed.get("items") else {
+        panic!("backup list: {listed:?}");
+    };
+    items
+        .iter()
+        .find(|item| item.get_text("file") == Some("s"))
+        .and_then(|item| item.get_text("sha256").map(str::to_owned))
+}
+
+#[test]
+fn a_create_killed_after_its_upload_leaves_a_copy_the_next_create_replaces() {
+    let (Ok(endpoint), Ok(bucket), Ok(access), Ok(secret)) = (
+        std::env::var("LAYERFS_REMOTE_ENDPOINT"),
+        std::env::var("LAYERFS_REMOTE_BUCKET"),
+        std::env::var("LAYERFS_REMOTE_ACCESS_KEY"),
+        std::env::var("LAYERFS_REMOTE_SECRET_KEY"),
+    ) else {
+        eprintln!("NOT_RUN: LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
+        return;
+    };
+    let home = tempdir("backup-kill-home");
+    let source = tempdir("backup-kill-src");
+    std::fs::write(
+        source.join("a.txt"),
+        b"a project the second backup carries\n",
+    )
+    .unwrap();
+    call(&home, &["store", "create", "s"]);
+    let url = format!("{endpoint}/{bucket}/kill-{}", std::process::id());
+    let connected = run_with_stdin(
+        &mut layerfs(
+            &home,
+            &[
+                "backup",
+                "connect",
+                "b",
+                &url,
+                "--access-key",
+                &access,
+                "--key-stdin",
+            ],
+        ),
+        secret.as_bytes(),
+    );
+    assert!(connected.status.success(), "{}", text(&connected.stderr));
+    let first = call(&home, &["backup", "create", "s", "b", "--detail"]);
+    let first_sha = first.get_text("sha256").expect("sha256").to_owned();
+    // the Store changes, so the next snapshot is another copy
+    call(&home, &["project", "init", "s/p", source.to_str().unwrap()]);
+
+    let mut child = Reaped(
+        Command::new(LAYERFS)
+            .args(["backup", "create", "s", "b", "--progress"])
+            .env("LAYERFS_ROOT", crate::root::root_of(&home))
+            .env("LAYERFS_PROGRESS_JSON", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the real backup.create process"),
+    );
+    let (lines, seen) = mpsc::channel();
+    let stderr = child.0.stderr.take().expect("its stderr");
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { return };
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + WAIT;
+    let mut output = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = seen
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no upload phase within {WAIT:?}: {output:?}"));
+        let phase = json::parse(&line)
+            .ok()
+            .and_then(|event| event.get_text("phase").map(str::to_owned));
+        output.push(line);
+        if phase.as_deref() == Some("upload") {
+            break;
+        }
+    }
+    // the create's last record write now waits for this lock
+    let store_lock = paths::store_dir(&home, "s").join("lock");
+    let held = layerfs_home::lock::entity::take(&store_lock, WAIT, "the test's hold")
+        .expect("the Store's record lock");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if listed_sha256(&home).is_some_and(|sha| sha != first_sha) {
+            break;
+        }
+        if let Some(status) = child.0.try_wait().expect("the child's status") {
+            panic!("backup.create ended before it was killed: {status}: {output:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the bucket never held the new copy"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.0.kill().expect("SIGKILL the backup.create process");
+    let status = child.0.wait().expect("the killed process exits");
+    assert_eq!(status.signal(), Some(9), "{status:?}");
+    drop(held);
+
+    // the copy in the bucket is the one this home made: the next create
+    // replaces it
+    let next = call(&home, &["backup", "create", "s", "b", "--detail"]);
+    assert_eq!(next.get_text("outcome"), Some("created"), "{next:?}");
+    let next_sha = next.get_text("sha256").expect("sha256").to_owned();
+    assert_eq!(listed_sha256(&home).as_deref(), Some(next_sha.as_str()));
+    let store = call(&home, &["store", "get", "s"]);
+    assert_eq!(store.get_text("state"), Some("ready"), "{store:?}");
+}

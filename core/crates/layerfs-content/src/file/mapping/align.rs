@@ -19,8 +19,8 @@ use std::collections::VecDeque;
 
 use crate::error::ContentResult;
 use crate::file::cdc::MAXIMUM_CHUNK_BYTES;
-use crate::file::mapping::extents::Walk;
-use crate::file::mapping::types::FileState;
+use crate::file::mapping::node::FileState;
+use crate::file::mapping::walk::{MappingWalk, SinglePage};
 use crate::object::ObjectId;
 
 /// Acquires one mapping page: its identity, and whether it is the tree's root.
@@ -35,7 +35,7 @@ type Old = (u64, u64, ObjectId);
 
 /// Byte-range correspondence between a stored chunked base and its edit.
 pub(crate) struct Aligner {
-    walk: Walk,
+    walk: MappingWalk,
     /// Old extents read and not yet passed, in base order.
     window: VecDeque<Old>,
     /// Base offset the walk has read up to.
@@ -51,7 +51,7 @@ pub(crate) struct Aligner {
 impl Aligner {
     pub(crate) fn new(base: FileState) -> Self {
         Self {
-            walk: Walk::new(base),
+            walk: MappingWalk::new(base),
             window: VecDeque::new(),
             walked: 0,
             exhausted: false,
@@ -130,7 +130,10 @@ impl Aligner {
             }
             // From the byte before the boundary, so its neighbour is read too.
             let start = self.walked.max(self.boundary.saturating_sub(1));
-            match self.walk.next(start, read)? {
+            match self
+                .walk
+                .next(start, u64::MAX, &mut SinglePage(&mut *read))?
+            {
                 Some((from, to, extent)) => {
                     self.walked = self.walked.max(to);
                     self.window
