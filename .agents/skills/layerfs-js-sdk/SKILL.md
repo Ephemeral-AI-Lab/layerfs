@@ -5,14 +5,11 @@ description: Use when building, editing, testing or inspecting a project through
 
 # LayerFS: working on a project
 
-> **Status:** Current general guide for the LayerFS 2.0 call surface: 83
-> calls in 10 families. Sources: the built call table (`layerfs help --json`;
-> under `api/crates/layerfs-api/src/families/`), the
-> frozen spec rows
-> ([calls.json](../../../core/docs/issues/call-surface-2-0/calls.json),
-> [decisions](../../../core/docs/issues/call-surface-2-0/DECISIONS.md)), the
-> package (`api/node/src/index.js`) and the manual's
-> [calls page](../../../docs/versioned/2.0.0/calls.md). Outputs below were
+> **Status:** Current general guide for the LayerFS 2.0 call surface.
+> The [call table](../../../docs/architecture/api/calls/coverage.md) covers 92
+> calls in ten families. The [SDK reference](../../../docs/architecture/api/sdk/README.md)
+> gives the current signatures and refusal rules. The built command lists the
+> same calls with `layerfs help --json`. Outputs below were
 > printed by the built `layerfs` command (2.0.0) on a throwaway home on
 > macOS (`native` machine) on 2026-11-18; ids are shortened. The Node
 > package makes the same call into the same library and answers the same
@@ -345,21 +342,21 @@ For Rust projects, follow the [Cargo workflow](references/rules/cargo.md).
 
 ## Calls
 
-85 calls in ten families. Each family's page has arguments, answers,
+92 calls in ten families. Each family's page has arguments, answers,
 refusals and examples. Every option object may also carry `detail`, `with`
 (only where listed) and `log_tag`.
 
 | Family | Calls |
 | --- | --- |
-| [home](references/methods/home.md) | `init()`, `get({ with: ["platforms", "tree"] })`, `log({ call, project, client, tag, outcome, since, limit, cursor })`, `clear_log()`, `doctor({ full, on_progress })`, `move(to)` |
-| [project](references/methods/project.md) | `init(project, folder, { timeout, on_progress })`, `list({ store, limit, cursor, with: ["stats"] })`, `get(project)`, `stats(project, { branch, at })`, `export(project, destination, { branch, at, on_progress })`, `delete(project)`, `hide_path(project, path)`, `doctor(project, { on_progress })` |
+| [home](references/methods/home.md) | `init({ adopt })`, `get({ with })`, `log({ call, project, client, tag, outcome, since, limit, cursor })`, `clear_log()`, `doctor({ full, on_progress })`, `move(to)` |
+| [project](references/methods/project.md) | `init(project, folder, { timeout, on_progress })`, `list({ store, limit, cursor, with })`, `get(project)`, `stats(project, { branch, at })`, `doctor(project, { on_progress })`, `verify(project, { on_progress, signal })`, `export(project, destination, { branch, at, build_against, on_progress })`, `delete(project)`, `hide_path(project, path)` |
 | [branch](references/methods/branch.md) | `list(project, { prefix, exclude_prefix, limit, cursor })`, `get(project, branch)`, `fork(project, name, from?, { at })`, `merge(project, branch, from, { into, units, expected, message })`, `publish(project, branch, { at, expected, force })`, `remove(project, branch)` |
-| [commit](references/methods/commit.md) | `list(project, branch, { at, limit, cursor })`, `get(project, commit, { branch })`, `diff(project, ref, { from, path, limit, cursor, with: ["patch"] })` |
-| [file](references/methods/file.md) | reads `read(project, branch, path, { at, line, limit })`, `stat(project, branch, path, { at })`, `list(project, branch, path, { at, limit, cursor })`, `glob(project, branch, pattern, path?, { exclude, at, limit, cursor })`, `grep(project, branch, pattern, path?, { include, exclude, ignore_case, at, limit, cursor })`, `history(project, branch, path, { at, traversal, limit, cursor })`, `blame(project, branch, path, { at, line, limit })`; writes `write(project, branch, path, content, { mode, expected, message })`, `edit(project, branch, path, { old_string, new_string, replace_all, expected, message })`, `rm(project, branch, path, { recursive, expected, message })`, `mkdir(project, branch, path, { mode, expected, message })`, `mv(project, branch, from, to, { expected, message })`, `cp(project, branch, from, to, { expected, message })`, `apply(project, branch, changes, { expected, message })` |
-| [sandbox](references/methods/sandbox.md) | `create(project, name, { machine, image, mount, on_progress })`, `list({ project, machine, limit, cursor })`, `get(sandbox, { with: ["stats"] })`, `remove(sandbox, { force, on_progress })`, `files(sandbox, path?, { depth, limit, cursor, byte_offset, byte_length })`, `log(sandbox, { limit, cursor })`, `doctor(sandbox, { full, on_progress })`, `tree(sandbox, { full })` |
-| [workspace](references/methods/workspace.md) | `list({ sandbox, limit, cursor })`, `mount(sandbox, branch, { name })`, `exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })`, `cancel(workspace, { exec })`, `commit(workspace, { message, expected, force })`, `unmount(workspace, { discard, force })`, `status(workspace, { path })`, `doctor(workspace)` |
-| [machine](references/methods/machine.md) | `list({ with: ["live"] })`, `get(machine, { with: ["live"] })`, `images(machine, { with: ["docker"] })`, `load_image(machine, image, { on_progress })`, `prune(machine, image?, { unused })`, `stats(machine, { with: ["space"] })`, `files(machine, path?, { depth, limit, cursor, byte_offset, byte_length })`, `log(machine, { limit, cursor })`, `start(machine, { on_progress })`, `stop(machine, { force, on_progress })`, `create(name, platform, { cpus, memory, disk, image, os_image, on_progress })`, `remove(machine, { on_progress })`, `update(machine, { cpus, memory, image, docker, wsl, daemon })`, `doctor(machine, { full, on_progress })`, `tree(machine, { full })` |
-| [store](references/methods/store.md) | `list({ machine, with: ["stats"] })`, `get(store, { with: ["live", "stats"] })`, `create(name, { machine })`, `connect(store, url, { user, password, synchronous_commit })`, `disconnect(store)`, `attach(store, { machine })`, `detach(store, { machine })`, `move(store, machine, { on_progress })`, `remove(store)`, `compact(store, { on_progress })`, `upgrade(store, { on_progress })`, `repair_mount_holders(project, branch, action, { op, legacy, force, operator, limit, cursor })`, `doctor(store, { machine, full, on_progress })`, `tree(store, { full })` |
+| [commit](references/methods/commit.md) | `list(project, branch, { at, limit, cursor })`, `get(project, commit, { branch })`, `diff(project, ref, { from, path, limit, cursor, with })` |
+| [file](references/methods/file.md) | reads `read(project, branch, path, { at, line, limit })`, `stat(project, branch, path, { at })`, `list(project, branch, path, { at, limit, cursor })`, `glob(project, branch, pattern, path?, { exclude, at, limit, cursor })`, `grep(project, branch, pattern, path?, { include, exclude, ignore_case, fixed, after_context, before_context, context, files_only, count, paths, at, limit, cursor })`, `history(project, branch, path, { at, traversal, limit, cursor })`, `blame(project, branch, path, { at, line, limit })`; writes `write(project, branch, path, content, { mode, expected, message })`, `edit(project, branch, path, { old_string, new_string, replace_all, expected, message })`, `rm(project, branch, path, { recursive, expected, message })`, `mkdir(project, branch, path, { mode, expected, message })`, `mv(project, branch, from, to, { expected, message })`, `cp(project, branch, from, to, { expected, message })`, `apply(project, branch, changes, { expected, message })` |
+| [sandbox](references/methods/sandbox.md) | `create(name, { machine, image, workspaces, on_progress })`, `list({ project, machine, limit, cursor })`, `get(sandbox, { with })`, `remove(sandbox, { force, on_progress })`, `files(sandbox, path?, { depth, limit, cursor, byte_offset, byte_length })`, `log(sandbox, { store, limit, cursor })`, `tree(sandbox, { full })`, `doctor(sandbox, { full, on_progress })` |
+| [workspace](references/methods/workspace.md) | `list({ sandbox, limit, cursor })`, `mount(project, branch, { sandbox, host, path, name, writeback })`, `exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })`, `cancel(workspace, { exec })`, `commit(workspace, { message, expected, force })`, `unmount(workspace, { discard, force })`, `status(workspace, { path })`, `changes(workspace, { path, limit, cursor })`, `doctor(workspace, { on_progress })` |
+| [machine](references/methods/machine.md) | `list({ with })`, `get(machine, { with })`, `images(machine, { with })`, `load_image(machine, image, { on_progress })`, `prune(machine, image?, { unused })`, `stats(machine, { with })`, `files(machine, path?, { depth, limit, cursor, byte_offset, byte_length })`, `log(machine, { limit, cursor })`, `start(machine, { on_progress })`, `stop(machine, { force, on_progress })`, `create(name, platform, { cpus, memory, disk, image, os_image, on_progress })`, `remove(machine, { on_progress })`, `update(machine, { cpus, memory, image, docker, wsl, daemon, workspaces })`, `tree(machine, { full })`, `doctor(machine, { full, on_progress })` |
+| [store](references/methods/store.md) | `list({ machine, with })`, `get(store, { with })`, `create(name, { machine })`, `connect(store, url, { user, password, synchronous_commit, dry_run })`, `disconnect(store)`, `attach(store, { machine, dry_run })`, `detach(store, { machine })`, `move(store, machine, { on_progress })`, `remove(store)`, `compact(store, { on_progress })`, `upgrade(store, { on_progress })`, `repair_mount_holders(project, branch, action, { op, legacy, force, expect_dead, operator, limit, cursor })`, `tree(store, { full })`, `doctor(store, { machine, full, on_progress })`, `verify(store, { on_progress, signal })` |
 | [backup](references/methods/backup.md) | `connect(name, url, { access_key, secret_key })`, `disconnect(bucket)`, `list({ bucket })`, `create(store, bucket, { file, on_progress })`, `restore(bucket, file, store, { on_progress })`, `doctor(bucket)`, `test_write(bucket)` |
 
 `home`, `machine`, `store` and `backup` set up where things live; an agent
