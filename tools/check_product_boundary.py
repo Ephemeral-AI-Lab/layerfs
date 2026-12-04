@@ -6,6 +6,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from production_loc import api_packages, kept
+
 ATTR = re.compile(r"#\s*!?\s*\[([^\]]*)\]", re.DOTALL)
 TEST_ATTR = re.compile(r"^(?:\w+\s*::\s*)*(?:test|bench)\b")
 TEST_CFG = re.compile(r'\btest\b|"[^"\n]*(?:test|bench|mock|fixture|fault)[^"\n]*"')
@@ -719,14 +721,10 @@ def production_files(root, include_sdk=True):
         files.update(path for path in (package / "sql").rglob("*.sql") if path.is_file())
     if not include_sdk:
         return sorted(files)
-    api = root / "api"
-    for directory in (
-        api / "agent" / "src",
-        api / "cli" / "src",
-        api / "backend" / "src",
-        api / "runtime" / "src",
-    ):
-        files.update(directory.rglob("*.js"))
+    # found the way tools/production_loc.py counts them: both tools must agree
+    # on what a package is
+    for package in api_packages(root / "api"):
+        files.update(kept(sorted((package / "src").rglob("*.js")), package))
     return sorted(files)
 
 

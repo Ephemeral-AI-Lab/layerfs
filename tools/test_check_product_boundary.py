@@ -710,18 +710,69 @@ class ProductBoundaryTests(unittest.TestCase):
             for path in (
                 core / "crates/store/src/lib.rs",
                 root / "api/crates/layerfs-node/src/lib.rs",
-                root / "api/agent/src/index.js",
+                root / "api/node/src/index.js",
+                root / "api/mcp/src/server.js",
             ):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("")
             (root / "api/crates/layerfs-node/Cargo.toml").write_text('[package]\nname="layerfs-node"\n')
+            for package in ("node", "mcp"):
+                (root / "api" / package / "package.json").write_text('{"name":"x"}\n')
             everything = [str(p.relative_to(root)) for p in production_files(core.parent)]
             self.assertIn("api/crates/layerfs-node/src/lib.rs", everything)
-            self.assertIn("api/agent/src/index.js", everything)
+            self.assertIn("api/node/src/index.js", everything)
+            self.assertIn("api/mcp/src/server.js", everything)
             self.assertEqual(
                 [str(p.relative_to(root)) for p in production_files(core.parent, include_sdk=False)],
                 ["core/crates/store/src/lib.rs"],
             )
+
+    def test_javascript_packages_are_found_by_manifest(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in (
+                "api/node/package.json",
+                "api/node/src/index.js",
+                "api/node/src/deep/values.js",
+                "api/mcp/package.json",
+                "api/mcp/src/server.js",
+                "api/cli/package.json",
+                "api/node/test/calls.test.js",
+                "api/node/src/node_modules/dep/index.js",
+                "api/node/src/index.d.ts",
+                "api/tools/src/extra.js",
+                "api/node_modules/dep/package.json",
+                "api/node_modules/dep/src/index.js",
+                "tools/devkit/package.json",
+                "tools/devkit/src/plot.js",
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("")
+            self.assertEqual(
+                [str(p.relative_to(root)) for p in production_files(root)],
+                ["api/mcp/src/server.js", "api/node/src/deep/values.js", "api/node/src/index.js"],
+            )
+            self.assertEqual(production_files(root, include_sdk=False), [])
+
+    def test_javascript_packages_obey_the_production_file_limit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for package, name, lines in (
+                ("node", "index.js", 1000),
+                ("mcp", "server.js", 1000),
+                ("mcp", "tools.js", 999),
+            ):
+                source = root / "api" / package / "src"
+                source.mkdir(parents=True, exist_ok=True)
+                (root / "api" / package / "package.json").write_text('{"name":"x"}\n')
+                (source / name).write_text("// line\n" * lines)
+            reported = {}
+            for path in production_files(root):
+                reasons = violations(path, path.read_text())
+                if reasons:
+                    reported[str(path.relative_to(root))] = [line for line, _ in reasons]
+            self.assertEqual(reported, {"api/mcp/src/server.js": [1000], "api/node/src/index.js": [1000]})
 
 
 class LayerBoundaryTests(unittest.TestCase):
