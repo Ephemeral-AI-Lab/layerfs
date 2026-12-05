@@ -335,7 +335,9 @@ impl Overlay {
                 let fresh_active = layers
                     .iter()
                     .find(|(owner, _)| *owner == inode.serial)
-                    .is_some_and(|(_, l)| l.gen == state.active.0 && l.sequence < 0);
+                    .is_some_and(|(_, l)| {
+                        l.gen == state.active.0 && l.sequence < 0 && l.height == 0
+                    });
                 let clean_active_only = fresh_active
                     && state.active.0 == state.installed + 1
                     && changes

@@ -503,8 +503,10 @@ impl Overlay {
                 self.put_cell(integer(inode.serial)?, &layer, cell)?;
             }
             if inode.kind == InodeKind::File {
-                let clean_active_only =
-                    layer.sequence < 0 && cell.is_none() && state.active.0 == state.installed + 1;
+                let clean_active_only = layer.sequence < 0
+                    && layer.height == 0
+                    && cell.is_none()
+                    && state.active.0 == state.installed + 1;
                 self.detach_orphan(&state, inode, clean_active_only)?;
             }
             self.settle(&state, i64::from(added), directory_entries)

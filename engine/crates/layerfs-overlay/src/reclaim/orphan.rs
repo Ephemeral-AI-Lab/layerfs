@@ -77,9 +77,9 @@ impl Overlay {
     /// read after the reference count reached zero.
     pub(crate) fn finish_release(&self, serial: i64, mut orphan: Orphan) -> OverlayResult<()> {
         // Fast path for a deferred lookup-only orphan whose only lower layer
-        // is the active generation's freshly inserted tombstone (zero payload
-        // rows, no generation-(-1) row, no cleanup_task item): reclaim purely
-        // in memory without beginning a SQLite transaction.
+        // is the active generation's freshly inserted tombstone without
+        // payload or shrink steps: reclaim in memory, with no orphan-domain
+        // row or cleanup task to remove.
         if self.open.borrow().orphans.clean_active_only(serial) {
             let state = self.state()?;
             if orphan.top == state.active.0

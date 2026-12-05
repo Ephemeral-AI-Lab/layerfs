@@ -781,6 +781,58 @@ fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) 
 }
 
 #[test]
+fn forget_reclaims_shrink_written_by_first_compound_publish() {
+    forget_after_first_publish_shrinks(true);
+}
+
+#[test]
+fn forget_reclaims_shrink_written_by_first_inode_publish() {
+    forget_after_first_publish_shrinks(false);
+}
+
+fn forget_after_first_publish_shrinks(compound: bool) {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([178; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let serial = 8;
+    let old_size = (2 * CELL_BYTES) as u64;
+    kernel_lookup_file(&db, mount, serial, old_size);
+    let removed = Inode {
+        inherited_cutoff: old_size,
+        ..plain(serial, CELL_BYTES as u64, 0)
+    };
+    let published = if compound {
+        db.apply(
+            source,
+            &Changes {
+                inodes: vec![removed],
+                ..Changes::default()
+            },
+        )
+    } else {
+        db.publish(&removed, None, None)
+    }
+    .unwrap();
+    db.reply_attempted(published).unwrap();
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.resources().unwrap().counts.shrink_rows, 1);
+
+    db.kernel_forget(mount, serial, 1).unwrap();
+    maintain(&db);
+    let end = db.resources().unwrap();
+    assert_eq!(end.open.orphan_files, 0);
+    assert_eq!(end.counts.shrink_rows, 0);
+    assert_eq!(
+        end.counts.inode_rows, 1,
+        "the active tombstone still masks the base"
+    );
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
 fn readlink_keeps_lookup_only_orphan_deferred() {
     let temp = Temp::new();
     let db = temp.db();
