@@ -35,6 +35,7 @@ struct Mark {
     payload_bytes: u64,
     speculative_unused_evictions: u64,
     metadata_redemands: u64,
+    metadata_batches: u64,
 }
 fn mark(opened: &OpenedStore) -> Mark {
     let sql = opened.diagnostics().unwrap();
@@ -58,6 +59,7 @@ fn mark(opened: &OpenedStore) -> Mark {
         payload_bytes: cache.payload_bytes,
         speculative_unused_evictions: cache.speculative_unused_evictions,
         metadata_redemands: cache.metadata_redemands,
+        metadata_batches: cache.metadata_batches,
     }
 }
 /// VmRSS and VmHWM of this process, in KiB.
@@ -137,7 +139,7 @@ fn ls_l_of_ten_thousand_committed_entries() {
             "LS_L pass={pass} entries={FILES} digest={digest:016x} statements={statements} \
              statements_per_entry={:.2} object_batches={} object_ids={} length_batches={} \
              pack_selections={} pack_bytes={pack_bytes} pack_bytes_per_entry={:.0} \
-             payload_batches={} payload_bytes={} spec_unused_evictions={} metadata_redemands={} \
+             payload_batches={} payload_bytes={} spec_unused_evictions={} metadata_redemands={} metadata_batches={} \
              vm_rss_kib={}->{} vm_hwm_kib={}->{}",
             statements as f64 / FILES as f64,
             after.object_batches - before.object_batches,
@@ -149,6 +151,7 @@ fn ls_l_of_ten_thousand_committed_entries() {
             after.payload_bytes - before.payload_bytes,
             after.speculative_unused_evictions - before.speculative_unused_evictions,
             after.metadata_redemands - before.metadata_redemands,
+            after.metadata_batches - before.metadata_batches,
             rss.0,
             rss_after.0,
             rss.1,

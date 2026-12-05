@@ -271,6 +271,7 @@ SECTIONS = {
             "payload_bytes",
             "speculative_unused_evictions",
             "metadata_redemands",
+            "metadata_batches",
         ],
         None,
     ),

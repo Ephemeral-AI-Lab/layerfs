@@ -1,11 +1,15 @@
 //! Sequential read-ahead streams (#97/#272) and directory-keyed small-file
 //! sibling prefetch groups (#288 A2), kept alongside the shared cache allowance.
-use layerfs_content::ObjectId;
-use std::collections::BTreeMap;
+use layerfs_content::{policy::WHOLE_FILE_CANONICAL_OVERHEAD, ObjectId};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Small-file sibling prefetch bounds (#288 A2, disjoint from chunked read-ahead).
 pub(crate) const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
-pub(crate) const SIBLING_ENTRY_CHARGE: usize = 64;
+const SIBLING_ENTRY_CHARGE: usize = 192;
+const SIBLING_GROUP_CHARGE: usize = 256;
 pub(crate) const SIBLING_BUDGET_DIVISOR: usize = 16;
 pub(crate) const SIBLING_RAMP_START: usize = 8;
 const SIBLING_RAMP_MID: usize = 32;
@@ -24,28 +28,50 @@ struct Ahead {
     until: u64,
 }
 
+/// A directory or inode serial in a particular immutable filesystem view.
+pub(crate) type Binding = (ObjectId, u64);
+
+pub(crate) struct Sibling<'a> {
+    pub name: &'a [u8],
+    pub serial: u64,
+    pub root: ObjectId,
+}
+
+#[derive(Clone, Copy)]
+struct SmallFile {
+    serial: u64,
+    root: ObjectId,
+    length: u64,
+}
+
 struct SiblingGroup {
-    /// Small regular files in directory listing order: `(content_root, len)`.
-    entries: Vec<(ObjectId, u32)>,
-    /// Index of each `content_root` inside `entries` for O(log n) lookup.
-    positions: BTreeMap<ObjectId, usize>,
-    /// Index in `entries` of the most recently read file in this directory.
-    last_index: Option<usize>,
-    /// Next speculative batch size (`8 -> 32 -> 128`); reset to `8` on any
-    /// non-sequential read in this directory.
+    entries: BTreeMap<Arc<[u8]>, SmallFile>,
+    last: Option<Arc<[u8]>>,
     ramp: usize,
-    /// LRU epoch for directory-group eviction under the 1/16 budget.
     last_use: u64,
+    bytes: usize,
 }
 impl SiblingGroup {
     fn new(epoch: u64) -> Self {
         Self {
-            entries: Vec::new(),
-            positions: BTreeMap::new(),
-            last_index: None,
+            entries: BTreeMap::new(),
+            last: None,
             ramp: SIBLING_RAMP_START,
             last_use: epoch,
+            bytes: SIBLING_GROUP_CHARGE,
         }
+    }
+
+    fn sequential(&self, name: &Arc<[u8]>) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            self.entries
+                .range::<[u8], _>((
+                    std::ops::Bound::Excluded(last.as_ref()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|(next, _)| next == name)
+        })
     }
 }
 
@@ -56,14 +82,12 @@ impl SiblingGroup {
 #[derive(Default)]
 pub(crate) struct Streams {
     ahead: Vec<Ahead>,
-    sibling_groups: BTreeMap<ObjectId, SiblingGroup>,
-    sibling_lru: BTreeMap<(u64, ObjectId), ()>,
-    /// Reverse index `file_root -> latest directory content_root`.
-    file_to_dir: BTreeMap<ObjectId, ObjectId>,
-    /// Directory of the most recent small-file read (checked first when the
-    /// same `file_root` appears in multiple directories).
-    last_dir: Option<ObjectId>,
-    sibling_entries: usize,
+    sibling_groups: BTreeMap<Binding, SiblingGroup>,
+    sibling_lru: BTreeMap<(u64, Binding), ()>,
+    /// A singly linked inode's parent and name, within its own base.
+    sibling_bindings: BTreeMap<Binding, (u64, Arc<[u8]>)>,
+    last_dir: Option<Binding>,
+    sibling_bytes: usize,
     sibling_epoch: u64,
 }
 impl Streams {
@@ -107,7 +131,7 @@ impl Streams {
             ahead.until = ahead.until.min(stop);
         }
     }
-    fn touch_dir(&mut self, dir: ObjectId) {
+    fn touch_dir(&mut self, dir: Binding) {
         self.sibling_epoch = self.sibling_epoch.saturating_add(1);
         let epoch = self.sibling_epoch;
         if let Some(group) = self.sibling_groups.get_mut(&dir) {
@@ -116,194 +140,160 @@ impl Streams {
             self.sibling_lru.insert((epoch, dir), ());
         }
     }
-    fn evict_dir(&mut self, dir: ObjectId) {
+
+    fn evict_dir(&mut self, dir: Binding) {
         if let Some(group) = self.sibling_groups.remove(&dir) {
             self.sibling_lru.remove(&(group.last_use, dir));
-            self.sibling_entries = self.sibling_entries.saturating_sub(group.entries.len());
-            for (id, _) in group.entries {
-                if self.file_to_dir.get(&id) == Some(&dir) {
-                    self.file_to_dir.remove(&id);
-                }
+            self.sibling_bytes -= group.bytes;
+            for entry in group.entries.values() {
+                self.sibling_bindings.remove(&(dir.0, entry.serial));
             }
             if self.last_dir == Some(dir) {
                 self.last_dir = None;
             }
         }
     }
-    /// Merges one listing window of `(file_root, len)` into the group keyed by
-    /// `dir_root`, bounded by `max_entries` (`capacity / 16 / 64`). Returns the
-    /// updated total byte charge (`sibling_entries * 64`).
+
+    /// Merges a listing window by name and charges the bindings and group
+    /// indexes to the sibling allowance, including the actual name bytes.
     pub(crate) fn remember_directory_siblings(
         &mut self,
-        dir_root: ObjectId,
-        window: &[(ObjectId, u64)],
-        max_entries: usize,
+        dir: Binding,
+        window: impl IntoIterator<Item = (Arc<[u8]>, u64, ObjectId, u64)>,
+        budget: usize,
     ) -> usize {
-        if max_entries == 0 {
-            return self.sibling_entries * SIBLING_ENTRY_CHARGE;
-        }
-        let mut small = Vec::new();
-        for &(id, len) in window {
-            if len > 0 && len <= SIBLING_SMALL_FILE_MAX_BYTES {
-                small.push((id, len as u32));
-            }
-        }
-        if small.is_empty() {
-            return self.sibling_entries * SIBLING_ENTRY_CHARGE;
-        }
-        self.sibling_epoch = self.sibling_epoch.saturating_add(1);
-        let epoch = self.sibling_epoch;
-        let group = self
-            .sibling_groups
-            .entry(dir_root)
-            .or_insert_with(|| SiblingGroup::new(epoch));
-        self.sibling_lru.remove(&(group.last_use, dir_root));
-        group.last_use = epoch;
-        self.sibling_lru.insert((epoch, dir_root), ());
-
-        for (id, len) in small {
-            if group.positions.contains_key(&id) {
+        self.touch_dir(dir);
+        for (name, serial, root, length) in window {
+            if length == 0
+                || length > SIBLING_SMALL_FILE_MAX_BYTES
+                || self.sibling_bindings.contains_key(&(dir.0, serial))
+            {
                 continue;
             }
-            let pos = group.entries.len();
-            group.entries.push((id, len));
-            group.positions.insert(id, pos);
-            self.file_to_dir.insert(id, dir_root);
-            self.sibling_entries = self.sibling_entries.saturating_add(1);
-        }
-
-        while self.sibling_entries > max_entries {
-            let victim = self
-                .sibling_lru
-                .keys()
-                .find(|(_, d)| *d != dir_root)
-                .map(|(_, d)| *d);
-            if let Some(victim) = victim {
-                self.evict_dir(victim);
-            } else {
-                let excess = self.sibling_entries - max_entries;
-                if let Some(group) = self.sibling_groups.get_mut(&dir_root) {
-                    let drop_n = excess.min(group.entries.len());
-                    for (id, _) in group.entries.drain(..drop_n) {
-                        if self.file_to_dir.get(&id) == Some(&dir_root) {
-                            self.file_to_dir.remove(&id);
-                        }
-                    }
-                    group.positions.clear();
-                    for (idx, (id, _)) in group.entries.iter().enumerate() {
-                        group.positions.insert(*id, idx);
-                    }
-                    group.last_index = group.last_index.and_then(|i| i.checked_sub(drop_n));
-                    self.sibling_entries = self.sibling_entries.saturating_sub(drop_n);
+            let charge = SIBLING_ENTRY_CHARGE + name.len();
+            if charge + SIBLING_GROUP_CHARGE > budget {
+                continue;
+            }
+            // Do not evict the active group's observed prefix to remember
+            // more of the same directory. Unremembered positions read normally.
+            while self.sibling_bytes + charge + self.group_charge(dir) > budget {
+                let Some((_, oldest)) = self.sibling_lru.keys().next().copied() else {
+                    break;
+                };
+                if oldest == dir {
+                    break;
                 }
-                break;
+                self.evict_dir(oldest);
             }
-        }
-        self.sibling_entries * SIBLING_ENTRY_CHARGE
-    }
-    fn locate_dir(&self, root: ObjectId) -> Option<ObjectId> {
-        if let Some(last) = self.last_dir {
-            if self
-                .sibling_groups
-                .get(&last)
-                .is_some_and(|g| g.positions.contains_key(&root))
-            {
-                return Some(last);
+            let overhead = self.group_charge(dir);
+            if self.sibling_bytes + charge + overhead > budget {
+                continue;
             }
+            let group = self.sibling_groups.entry(dir).or_insert_with(|| {
+                let epoch = self.sibling_epoch;
+                self.sibling_lru.insert((epoch, dir), ());
+                SiblingGroup::new(epoch)
+            });
+            group.entries.insert(
+                name.clone(),
+                SmallFile {
+                    serial,
+                    root,
+                    length,
+                },
+            );
+            group.bytes += charge;
+            self.sibling_bytes += charge + overhead;
+            self.sibling_bindings.insert((dir.0, serial), (dir.1, name));
         }
-        self.file_to_dir.get(&root).copied()
+        self.sibling_bytes
     }
-    /// Advances sequential tracking when `root` is served from cache (so a
-    /// prefetched hit keeps the directory cursor moving for the next miss).
-    pub(crate) fn note_small_file_read(&mut self, root: ObjectId) {
-        let Some(dir) = self.locate_dir(root) else {
-            return;
-        };
-        let Some(group) = self.sibling_groups.get_mut(&dir) else {
-            return;
-        };
-        let Some(&idx) = group.positions.get(&root) else {
-            return;
-        };
-        let sequential = group.last_index.is_some_and(|prev| idx == prev + 1);
-        if !sequential && group.last_index != Some(idx) {
-            group.ramp = SIBLING_RAMP_START;
+
+    fn group_charge(&self, dir: Binding) -> usize {
+        if self.sibling_groups.contains_key(&dir) {
+            0
+        } else {
+            SIBLING_GROUP_CHARGE
         }
-        group.last_index = Some(idx);
+    }
+
+    /// Advances a known binding when its payload is served from memory.
+    pub(crate) fn note_small_file_read(&mut self, binding: Binding) {
+        let Some((parent, name)) = self.sibling_bindings.get(&binding).cloned() else {
+            self.last_dir = None;
+            return;
+        };
+        let dir = (binding.0, parent);
+        if let Some(group) = self.sibling_groups.get_mut(&dir) {
+            if !group.sequential(&name) && group.last.as_ref() != Some(&name) {
+                group.ramp = SIBLING_RAMP_START;
+            }
+            group.last = Some(name);
+        }
         self.last_dir = Some(dir);
         self.touch_dir(dir);
     }
-    /// Plans a sibling batch when `root` is uncached and continues a sequential
-    /// walk in its directory group (`8 -> 32 -> 128`, `<= 1 MiB`). Returns an
-    /// empty vector on the first file or any non-sequential read (resetting the
-    /// group's ramp to `8`).
+
+    /// Plans a bounded batch for a sequential read of a known binding.
+    /// The demanded object is first and each object ID appears once even
+    /// when distinct sibling names share an identical payload.
     pub(crate) fn plan_sibling_batch(
         &mut self,
-        root: ObjectId,
+        binding: Binding,
         max_bytes: u64,
         is_cached: impl Fn(ObjectId) -> bool,
     ) -> Vec<ObjectId> {
-        let Some(dir) = self.locate_dir(root) else {
+        let Some((parent, name)) = self.sibling_bindings.get(&binding).cloned() else {
+            self.last_dir = None;
             return Vec::new();
         };
+        let dir = (binding.0, parent);
         let carried_ramp = self
             .last_dir
-            .filter(|&prev| prev != dir)
+            .filter(|prev| *prev != dir && prev.0 == dir.0)
             .and_then(|prev| self.sibling_groups.get(&prev))
             .filter(|prev| {
-                prev.entries.len() >= 2 && prev.last_index == Some(prev.entries.len() - 1)
+                prev.entries.len() >= 2
+                    && prev.entries.last_key_value().map(|(name, _)| name) == prev.last.as_ref()
             })
             .map(|prev| prev.ramp);
-        let (idx, sequential, k) = {
-            let Some(group) = self.sibling_groups.get_mut(&dir) else {
-                return Vec::new();
-            };
-            let Some(&idx) = group.positions.get(&root) else {
-                return Vec::new();
-            };
-            let in_dir_seq = group.last_index.is_some_and(|prev| idx == prev + 1);
-            let cross_dir_seq = idx == 0 && carried_ramp.is_some();
-            let sequential = in_dir_seq || cross_dir_seq;
-            group.last_index = Some(idx);
-            let k = if sequential {
-                let current = if in_dir_seq {
-                    group.ramp
-                } else {
-                    carried_ramp.unwrap_or(SIBLING_RAMP_START)
-                };
-                group.ramp = match current {
-                    SIBLING_RAMP_START => SIBLING_RAMP_MID,
-                    _ => SIBLING_RAMP_MAX,
-                };
-                current
-            } else {
-                group.ramp = SIBLING_RAMP_START;
-                0
-            };
-            (idx, sequential, k)
-        };
+
         self.last_dir = Some(dir);
         self.touch_dir(dir);
-        if !sequential || k == 0 {
-            return Vec::new();
-        }
-        let Some(group) = self.sibling_groups.get(&dir) else {
+        let Some(group) = self.sibling_groups.get_mut(&dir) else {
             return Vec::new();
         };
-        let end = idx.saturating_add(k).min(group.entries.len());
+        let sequential = group.sequential(&name);
+        let inherited = carried_ramp
+            .filter(|_| group.entries.first_key_value().map(|(first, _)| first) == Some(&name));
+        group.last = Some(name.clone());
+        let count = if sequential {
+            group.ramp
+        } else if let Some(ramp) = inherited {
+            ramp
+        } else {
+            group.ramp = SIBLING_RAMP_START;
+            return Vec::new();
+        };
+        group.ramp = if count == SIBLING_RAMP_START {
+            SIBLING_RAMP_MID
+        } else {
+            SIBLING_RAMP_MAX
+        };
         let budget = SIBLING_PREFETCH_BYTES.min(max_bytes);
-        let mut ids = Vec::with_capacity(end - idx);
+        let mut ids = Vec::with_capacity(count);
+        let mut distinct = BTreeSet::new();
         let mut bytes = 0_u64;
-        for &(id, len) in &group.entries[idx..end] {
-            if id != root && is_cached(id) {
+        for (_, entry) in group.entries.range(name..).take(count) {
+            if !ids.is_empty() && is_cached(entry.root) || !distinct.insert(entry.root) {
                 continue;
             }
-            let len = u64::from(len);
-            if !ids.is_empty() && bytes.saturating_add(len) > budget {
+            let width = entry.length + WHOLE_FILE_CANONICAL_OVERHEAD as u64;
+            if bytes + width > budget {
                 break;
             }
-            bytes = bytes.saturating_add(len);
-            ids.push(id);
+            bytes += width;
+            ids.push(entry.root);
         }
         ids
     }

@@ -284,12 +284,12 @@ pub(crate) struct Cache {
     portable: BTreeMap<(ObjectId, u8), (PortableMetadata, u64)>,
     /// Age, what the entry is, and its identity.
     ages: BTreeMap<(u64, u8, ObjectId), ()>,
-    /// Bounded FIFO of recently evicted normal-segment object ids.
+    /// Bounded FIFO of recently evicted canonical metadata object ids.
     evicted_normal: BTreeSet<ObjectId>,
     evicted_normal_order: VecDeque<ObjectId>,
     evicted_ghost_limit: usize,
-    /// Bytes currently charged to sibling-group metadata (`64 B/entry`, capped
-    /// at `capacity / 16`).
+    /// Bytes charged to sibling groups, bindings, indexes and names (at most
+    /// `capacity / 16`).
     sibling_bytes: usize,
     capacity: usize,
     charged: usize,
@@ -403,19 +403,22 @@ impl Cache {
                 continue;
             };
             let freed = match tag {
-                OBJECT => self
-                    .objects
-                    .remove(&id)
-                    .map(|(old, _)| old.len() + OBJECT_CHARGE),
+                OBJECT => self.objects.remove(&id).map(|(old, _)| {
+                    let charge = old.len() + OBJECT_CHARGE;
+                    if super::fetch::is_canonical_metadata(&old) {
+                        self.charged -= charge;
+                        self.note_evicted_normal(id);
+                        0
+                    } else {
+                        charge
+                    }
+                }),
                 LENGTH => self.lengths.remove(&id).map(|_| LENGTH_CHARGE),
                 _ => self.portable.remove(&(id, tag)).map(|_| PORTABLE_CHARGE),
             };
             if let Some(freed) = freed {
                 self.charged -= freed;
                 evicted = evicted.saturating_add(1);
-                if tag == OBJECT {
-                    self.note_evicted_normal(id);
-                }
             }
         }
         (evicted, unused_spec)
@@ -597,7 +600,12 @@ impl Cache {
     /// Places one speculative small-file prefetch into the bounded FIFO
     /// probation segment (`<= capacity / 4`). Returns
     /// `(evictions, speculative_unused_evictions)`.
-    pub(crate) fn insert_probation(&mut self, id: ObjectId, value: &[u8]) -> (u64, u64) {
+    pub(crate) fn insert_probation(
+        &mut self,
+        id: ObjectId,
+        value: &[u8],
+        used: bool,
+    ) -> (u64, u64) {
         let Some(charge) = value.len().checked_add(OBJECT_CHARGE) else {
             return (0, 0);
         };
@@ -636,7 +644,7 @@ impl Cache {
         self.probation_charged += charge;
         self.charged += charge;
         self.probation
-            .insert(id, (value.to_vec(), self.epoch, false));
+            .insert(id, (value.to_vec(), self.epoch, used));
         self.probation_order.insert(self.epoch, id);
         (evicted, unused_spec)
     }

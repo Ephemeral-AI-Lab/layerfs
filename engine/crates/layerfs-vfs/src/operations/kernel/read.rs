@@ -111,10 +111,12 @@ impl KernelDataVisit {
             if let Some(value) = base {
                 if value.kind == BaseKind::RegularFile && length.is_none_or(|end| self.offset < end)
                 {
-                    match self
-                        .resident
-                        .resident_whole_file(value, self.offset, self.length)
-                    {
+                    match self.resident.resident_whole_file(
+                        self.serial,
+                        value,
+                        self.offset,
+                        self.length,
+                    ) {
                         Ok(Some((bytes, total))) => {
                             resident_data = Some(bytes);
                             length = Some(total);
@@ -247,7 +249,7 @@ impl KernelWindow {
             ),
             (None, Some(value), false) => match base {
                 Some(base) => {
-                    let plan = base.plan_file(value, offset, length)?;
+                    let plan = base.plan_file(serial, value, offset, length)?;
                     let mut data = Vec::with_capacity(plan.length() as usize);
                     plan.emit(&mut data)?;
                     (data, Some(plan.logical_len()))

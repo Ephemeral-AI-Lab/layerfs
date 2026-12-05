@@ -325,6 +325,23 @@ impl AuthenticatedObjects for StorePorts {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.objects(ids, usize::MAX)
     }
+    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        let results = self
+            .attempt(|| {
+                let reader = self.reader()?;
+                let mut cache = layerfs_storage::ReadCache::new()
+                    .map_err(|e| Arc::new(PortError::Storage(e)))?;
+                each(ids.len(), reader.objects_each_with(&mut cache, ids)?)
+            })
+            .map_err(|error| error.object_demand())?;
+        Ok(results
+            .into_iter()
+            .map(|result| result.map_err(|error| error.object_demand()))
+            .collect())
+    }
+    fn reads_each_at_once(&self) -> bool {
+        true
+    }
     fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
         StorePorts::canonical_lengths(self, ids).map_err(|error| error.object_demand())
     }

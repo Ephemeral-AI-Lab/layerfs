@@ -9,11 +9,11 @@ use layerfs_content::filesystem::{
     FilesystemResources, InodeUpdate,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
-use layerfs_content::{AuthenticatedObjects, ObjectId};
+use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 use layerfs_vfs::{
     BaseView, CanonicalCache, CanonicalClient, FileLengths, Need, VisitFacts, WorkspaceResult,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
 const FILES: u64 = 300;
 /// The window: the looked-up file and this many listed after it.
@@ -146,8 +146,8 @@ fn a_lookup_supplies_its_siblings_lengths_in_one_demand() {
 #[test]
 fn sibling_small_file_prefetch_ramps_1_8_32_128_and_resets_on_non_sequential_read() {
     let (_store, base, cache, _lengths) = base();
-    // Supply all three windows of directory 2 (300 files -> single merged group).
-    for start in ["f000", "f129", "f258"] {
+    // Supply all three windows out of order: the group still follows names.
+    for start in ["f129", "f258", "f000"] {
         let mut facts = VisitFacts::default();
         facts
             .supply(&base, &[Need::Name(2, name(start))], None)
@@ -217,6 +217,65 @@ fn sibling_small_file_prefetch_ramps_1_8_32_128_and_resets_on_non_sequential_rea
     // f209 must miss (proving the jump reset ramp from 128 back to 8).
     read_one(209);
     assert_eq!(payload_batches() - b0, 7);
+}
+
+#[test]
+fn sibling_prefetch_keeps_only_the_demanded_objects_failure() {
+    for demanded_missing in [false, true] {
+        let (store, base, _, _) = base();
+        let mut facts = VisitFacts::default();
+        facts
+            .supply(&base, &[Need::Name(2, name("f000"))], None)
+            .unwrap();
+        let serial = if demanded_missing { 4 } else { 5 };
+        let root = base.inode(serial).unwrap().value.content_root;
+        store.objects.lock().unwrap().remove(&root);
+        let mut bytes = Vec::new();
+        base.plan_read(3, 0, 4096)
+            .unwrap()
+            .emit(&mut bytes)
+            .unwrap();
+        let before = store.batches.load(Ordering::Relaxed);
+        let answer = base.plan_read(4, 0, 4096);
+        assert_eq!(store.batches.load(Ordering::Relaxed) - before, 1);
+
+        if demanded_missing {
+            assert!(matches!(answer, Err(ContentError::MissingObject)));
+        } else {
+            bytes.clear();
+            answer.unwrap().emit(&mut bytes).unwrap();
+            assert_eq!(bytes, b"file 1 of the sibling window");
+            assert_eq!(store.batches.load(Ordering::Relaxed) - before, 1);
+            assert!(matches!(
+                base.plan_read(5, 0, 4096),
+                Err(ContentError::MissingObject)
+            ));
+        }
+    }
+}
+
+#[test]
+fn object_batches_distinguish_whole_files_chunks_and_metadata() {
+    let store = Store::default();
+    let whole = file(&store, b"a complete file");
+    let bytes = layerfs_content::file::mapping::encode_chunk_object(b"a chunk").unwrap();
+    let chunk = ObjectId::for_bytes(&bytes);
+    store.objects.lock().unwrap().insert(chunk, bytes);
+    let metadata = metadata(&store, InodeKind::RegularFile);
+    let reader = CanonicalClient::new(Arc::new(store), 0);
+    reader
+        .read_canonical_batch(&[whole, chunk, metadata])
+        .unwrap();
+    let mixed = reader.diagnostics().unwrap();
+    assert_eq!(mixed.upstream_batches, 1);
+    assert_eq!(mixed.payload_batches, 1);
+    assert_eq!(mixed.metadata_batches, 1);
+
+    reader.read_canonical(chunk).unwrap();
+    let chunk_only = reader.diagnostics().unwrap();
+    assert_eq!(chunk_only.upstream_batches, 2);
+    assert_eq!(chunk_only.payload_batches, 1);
+    assert_eq!(chunk_only.metadata_batches, 1);
 }
 
 #[test]
@@ -319,8 +378,8 @@ fn dual_window_relist_merges_without_duplicates_and_respects_cross_dir_identical
     ));
     let base = BaseView::open(client, root, scope).unwrap();
 
-    // List dir B first, then dir A (so file_to_dir[shared_root] points to dir A),
-    // and also re-list dir B to confirm zero duplicate growth in charged bytes.
+    // Supply overlapping windows and distinct bindings with identical payloads.
+    // Re-listing a directory does not add duplicate charges.
     let mut facts = VisitFacts::default();
     facts
         .supply(&base, &[Need::Name(3, name("b00"))], None)
@@ -340,8 +399,7 @@ fn dual_window_relist_merges_without_duplicates_and_respects_cross_dir_identical
         .supply(&base, &[Need::Name(2, name("a00"))], None)
         .unwrap();
 
-    // Reading b00 -> b01 (shared_root) -> b02..b08 must stay in dir B's group
-    // (last_dir == dir B), NOT jump to dir A!
+    // Reading b00 -> b01 (shared_root) -> b02..b08 follows dir B's names.
     let before = cache.diagnostics().unwrap().payload_batches;
     let mut out = Vec::new();
     base.plan_read(b_start, 0, 4096)
@@ -374,15 +432,15 @@ fn dual_window_relist_merges_without_duplicates_and_respects_cross_dir_identical
 
 #[test]
 fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_works() {
-    // 16 MiB (Store-service CACHE_BYTES): 1/16 = 1 MiB -> at most 16,384 entries.
-    // 4 MiB (minimum): 1/16 = 256 KiB -> at most 4,096 entries.
+    // Allowances for sibling names and indexes: 1 MiB at 16 MiB,
+    // and 256 KiB at the 4 MiB minimum.
     let (_store, _base_default, _cache, _lengths) = base();
     let store = Store::default();
     let scope = scope_for_seed([29; 32]);
     let dir_meta = metadata(&store, InodeKind::Directory);
     let file_meta = metadata(&store, InodeKind::RegularFile);
     let dirs = 60_u64;
-    let per_dir = 100_u64; // 6,000 total > 4,096 cap at 4 MiB allowance
+    let per_dir = 100_u64; // 6,000 total exceed the group allowance at 4 MiB.
     let mut inodes = vec![InodeUpdate {
         serial: 1,
         value: InodeValue {
@@ -477,7 +535,7 @@ fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_work
             "allowance={allowance} charged={}",
             work.charged_cache_bytes
         );
-        // On 4 MiB cache, 6,000 entries exceeded the 4,096 (1/16) cap so the
+        // On a 4 MiB cache, 6,000 entries exceed the sibling-byte cap, so the
         // oldest directory (d00) was evicted from sibling tracking and falls
         // back to single-file reads, while the newest directory (d59) ramps.
         if allowance == 4 * 1024 * 1024 {

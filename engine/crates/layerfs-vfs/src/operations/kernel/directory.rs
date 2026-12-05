@@ -383,12 +383,7 @@ fn facts(
         .map(|entry| entry.serial)
         .filter(|serial| seen.insert(*serial))
         .collect();
-    let dir_root = base
-        .inode(page.directory().serial())
-        .ok()
-        .filter(|found| found.value.kind == InodeKind::Directory)
-        .map(|found| found.value.content_root);
-    let found = inherited_values(base, dir_root, &inherited)?;
+    let found = inherited_values(base, page, entries, &inherited)?;
     for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
         entry.stat = Some(match local_row(page, entry.serial) {
             Some(row) => ViewStat::from(row.clone()),
@@ -424,7 +419,8 @@ fn inode_values(base: &BaseView, serials: &[u64]) -> WorkspaceResult<BTreeMap<u6
 /// after one length demand remembered the window's ordinary file lengths.
 fn inherited_values(
     base: &BaseView,
-    dir_root: Option<ObjectId>,
+    page: &KernelDirectoryPage,
+    entries: &[KernelDirectoryEntry],
     serials: &[u64],
 ) -> WorkspaceResult<BTreeMap<u64, InodeValue>> {
     let values = inode_values(base, serials)?;
@@ -437,8 +433,25 @@ fn inherited_values(
         .map(|value| value.content_root)
         .collect();
     if !roots.is_empty() {
-        base.client()
-            .provide_lengths_in_directory(dir_root, &roots)?;
+        let siblings: Vec<_> = entries
+            .iter()
+            .filter(|entry| page.inherited_binding(&entry.name))
+            .filter_map(|entry| {
+                let value = values.get(&entry.serial)?;
+                (value.kind == InodeKind::RegularFile && value.namespace_ref_count == 1).then_some(
+                    crate::base::streams::Sibling {
+                        name: &entry.name,
+                        serial: entry.serial,
+                        root: value.content_root,
+                    },
+                )
+            })
+            .collect();
+        base.client().provide_lengths_in_directory(
+            (base.identity().0, page.directory().serial()),
+            &roots,
+            &siblings,
+        )?;
     }
     Ok(values)
 }
