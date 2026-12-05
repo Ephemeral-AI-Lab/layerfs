@@ -468,6 +468,52 @@ pub(crate) fn branches_from(
     )
 }
 
+const BRANCH_FROM_PAGE_CHECKED: &str = "branch_from_page_checked";
+const BRANCH_NEXT_PAGE_CHECKED: &str = "branch_next_page_checked";
+
+/// PostgreSQL single-statement [`branches_from`] (layerfs-project#290 R2):
+/// checks stack visibility and reads the ordered Branch page in one fenced
+/// autocommit snapshot, avoiding `BEGIN`/`COMMIT` round trips.
+pub(crate) fn branches_from_checked(
+    tx: &Transaction<'_>,
+    stack: LayerStackId,
+    from: &str,
+    inclusive: bool,
+    limit: u16,
+) -> HistoryResult<Vec<BranchRecord>> {
+    if limit == 0 || limit > layerfs_history::records::MAXIMUM_PAGE_RECORDS {
+        return Err(HistoryError::InvalidInput("page limit"));
+    }
+    let statement = if inclusive {
+        BRANCH_FROM_PAGE_CHECKED
+    } else {
+        BRANCH_NEXT_PAGE_CHECKED
+    };
+    let rows = tx.query(
+        statement,
+        params![stack.as_slice(), from.to_owned(), i64::from(limit)],
+    )?;
+    let mut stack_found = false;
+    let mut records = Vec::new();
+    for row in rows {
+        let kind = cell::<i64>(&row, 0)?;
+        match kind {
+            0 => stack_found = true,
+            1 => {
+                let slice = Row {
+                    cells: row.cells[1..].to_vec(),
+                };
+                records.push(branch_row(&slice)?);
+            }
+            _ => return Err(HistoryError::Integrity("branch page row")),
+        }
+    }
+    if !stack_found {
+        return Err(HistoryError::Missing(Missing::LayerStack));
+    }
+    Ok(records)
+}
+
 /// Creates one Branch that shares the selected ancestry.
 pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
     // Spec 5: a fork is a write and takes the project epoch fence. The stack

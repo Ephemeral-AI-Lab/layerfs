@@ -53,6 +53,17 @@ pub(crate) enum Mode {
     Bare,
 }
 
+/// One bounded, schema-qualified typed read statement for
+/// [`Transaction::typed_flight`].
+pub struct TypedQuery<'a> {
+    /// Statement SQL text (without generation fence; `typed_flight` wraps it).
+    pub sql: &'a str,
+    /// Bound binary parameters matching the statement's placeholders.
+    pub params: &'a [&'a (dyn ToSql + Sync)],
+    /// Bound input byte count for `SqlWork::bound_bytes`.
+    pub bytes: u64,
+}
+
 pub(crate) struct Transaction<'a> {
     state: RefCell<&'a mut State>,
     uncertain: Cell<bool>,
@@ -286,6 +297,8 @@ impl Transaction<'_> {
         result
     }
 
+    /// One bounded, schema-qualified typed read statement sent in a
+    /// [`Transaction::typed_flight`].
     /// Two bounded typed immutable requests in one flight. Each statement has
     /// its ordinary generation fence. Both replies are inspected for a lost
     /// connection before the caller consumes them in statement order.
@@ -295,38 +308,99 @@ impl Transaction<'_> {
         params: [&[&(dyn ToSql + Sync)]; 2],
         bytes: [u64; 2],
     ) -> Result<[Result<Vec<Row>, BackendError>; 2], BackendError> {
+        let queries = [
+            TypedQuery {
+                sql,
+                params: params[0],
+                bytes: bytes[0],
+            },
+            TypedQuery {
+                sql,
+                params: params[1],
+                bytes: bytes[1],
+            },
+        ];
+        self.typed_flight(&queries)?
+            .try_into()
+            .map_err(|_| BackendError::Integrity)
+    }
+
+    /// N independent bounded typed read statements sent in one autocommit
+    /// flight (layerfs-project#290 R2).
+    ///
+    /// Every statement carries its own trailing generation column and fence
+    /// check (`check_typed_fence`); any uncached statements are prepared
+    /// together in one prepare flight before sending. Refused inside
+    /// `Mode::Statement`/`Mode::Bare` (`single.is_some()`) and on diagnostic
+    /// sessions. Parameter counts are checked before sending anything. One
+    /// attempt, zero retries: an unsent statement past an encoding error fails
+    /// definitely without quarantining; any sent statement with an unknown
+    /// outcome (lost reply / dropped connection) quarantines the session.
+    pub(crate) fn typed_flight(
+        &self,
+        queries: &[TypedQuery<'_>],
+    ) -> Result<Vec<Result<Vec<Row>, BackendError>>, BackendError> {
         use super::pipeline::{Bound, Reply};
         if self.single.is_some() || self.diagnostic {
             return Err(BackendError::Integrity);
         }
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         let started = Instant::now();
         let mut state = self.state.borrow_mut();
-        let statement = self.checked(state.statement(&self.fenced(sql)))?;
-        let requests = params.map(|params| Bound::Prepared(&statement, params));
+        let fenced: Vec<std::borrow::Cow<'_, str>> =
+            queries.iter().map(|q| self.fenced(q.sql)).collect();
+        let sqls: Vec<&str> = fenced.iter().map(std::borrow::Cow::as_ref).collect();
+        let prepared = self.checked(state.statements_in(&sqls, None))?;
+        for (statement, query) in prepared.iter().zip(queries) {
+            if statement.params().len() != query.params.len() {
+                return Err(BackendError::Integrity);
+            }
+        }
+        let requests: Vec<Bound<'_>> = prepared
+            .iter()
+            .zip(queries)
+            .map(|(statement, query)| Bound::Prepared(statement, query.params))
+            .collect();
         let flight = self.checked(state.client.pipeline(&requests))?;
         let sent = flight.sent;
         let work = &mut state.work;
         work.round_trips += u64::from(sent != 0);
         work.statements += sent as u64;
-        work.bound_bytes += bytes[..sent].iter().sum::<u64>();
+        work.bound_bytes += queries[..sent].iter().map(|q| q.bytes).sum::<u64>();
         work.statement_ns += started.elapsed().as_nanos() as u64;
-        let replies: [_; 2] = flight
-            .replies
-            .try_into()
-            .map_err(|_| BackendError::Integrity)?;
-        let replies = replies.map(|reply| match reply.map_err(|error| error.backend())? {
-            Reply::Rows(rows) => {
-                check_typed_fence(&rows, self.fence)?;
-                work.returned_rows += rows.len() as u64;
-                work.returned_bytes += rows.iter().map(rows::row_bytes).sum::<u64>();
-                Ok(rows)
-            }
-            Reply::Messages(_) => Err(BackendError::Integrity),
-        });
-        if replies
-            .iter()
-            .any(|reply| matches!(reply, Err(BackendError::Unknown)))
-        {
+        let mut lost = false;
+        let mut replies = Vec::with_capacity(queries.len());
+        for (index, reply) in flight.replies.into_iter().enumerate() {
+            let outcome = if index >= sent {
+                match reply {
+                    Err(error) => Err(error.unsent().backend()),
+                    Ok(_) => Err(BackendError::Integrity),
+                }
+            } else {
+                match reply.map_err(|error| error.backend()) {
+                    Ok(Reply::Rows(rows)) => match check_typed_fence(&rows, self.fence) {
+                        Ok(()) => {
+                            work.returned_rows += rows.len() as u64;
+                            work.returned_bytes += rows.iter().map(rows::row_bytes).sum::<u64>();
+                            Ok(rows)
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Ok(Reply::Messages(_)) => Err(BackendError::Integrity),
+                    Err(err) => {
+                        if err == BackendError::Unknown {
+                            lost = true;
+                        }
+                        Err(err)
+                    }
+                }
+            };
+            replies.push(outcome);
+        }
+        if lost {
+            self.uncertain.set(true);
             state.quarantine();
         }
         Ok(replies)

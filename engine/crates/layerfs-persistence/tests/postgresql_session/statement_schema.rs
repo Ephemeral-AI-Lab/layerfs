@@ -51,8 +51,18 @@ struct Read {
 /// PostgreSQL statements agree.
 const READS: &[Read] = &[
     Read {
+        called: "layer_stack",
+        keys: &["layerstack_stack_by_id"],
+        pg_only: false,
+    },
+    Read {
         called: "layer_stack_named",
         keys: &["layerstack_stack_by_name"],
+        pg_only: false,
+    },
+    Read {
+        called: "branch",
+        keys: &["branch_branch_by_id"],
         pg_only: false,
     },
     Read {
@@ -63,6 +73,11 @@ const READS: &[Read] = &[
     Read {
         called: "branch_named",
         keys: &["branch_branch_by_name"],
+        pg_only: false,
+    },
+    Read {
+        called: "branches_from_checked",
+        keys: &["branch_from_page_checked", "branch_next_page_checked"],
         pg_only: false,
     },
     Read {
