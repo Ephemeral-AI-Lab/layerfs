@@ -49,7 +49,7 @@ impl Overlay {
         }
         let state = self.source_state(source)?;
         let parent_key = integer(parent)?;
-        if !self.overlay_written.get() {
+        if !self.overlay_write_seen() {
             return Ok(None);
         }
         self.query(
@@ -91,7 +91,7 @@ impl Overlay {
             return Err(OverlayError::Invalid("source name cursor"));
         }
         let parent_key = integer(parent)?;
-        if !self.overlay_written.get() {
+        if !self.overlay_write_seen() {
             return Ok(Vec::new());
         }
         self.query(

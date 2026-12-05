@@ -32,7 +32,7 @@ fn stmt_executions(work: &DatabaseWork, kind: StatementKind) -> u64 {
 }
 
 #[test]
-fn fresh_mount_reaches_first_read_with_zero_begin_executions_and_parity() {
+fn fresh_mount_reaches_first_read_without_a_write_attempt_and_has_parity() {
     let temp = Temp::new();
     let db = Overlay::create(
         &temp.0.join("overlay.sqlite"),
@@ -48,8 +48,8 @@ fn fresh_mount_reaches_first_read_with_zero_begin_executions_and_parity() {
     let mount = db.create_kernel_mount(1).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
-    // Fresh mount reaches first command with zero BEGIN executions.
-    assert_eq!(stmt_executions(&db.diagnostics(), StatementKind::Begin), 0);
+    // The hook detects autocommit writes as well as writes inside a job.
+    assert!(!db.overlay_write_seen());
 
     // Open root directory and lookup serial 2 so GETATTR/OPEN/READ/READDIR can run.
     let dir_obs = db.opendir_kernel_visit(mount, 100, 1, |rows, _| {
@@ -141,6 +141,7 @@ fn fresh_mount_reaches_first_read_with_zero_begin_executions_and_parity() {
         0,
         "untouched overlay must execute zero BEGIN statements before any write"
     );
+    assert!(!db.overlay_write_seen());
 
     db.resolve_failed_capture(capture).unwrap();
     let mut cursor = MaintenanceCursor::default();
@@ -168,6 +169,7 @@ fn fresh_mount_reaches_first_read_with_zero_begin_executions_and_parity() {
         )
         .unwrap();
     db.reply_attempted(pub_token).unwrap();
+    assert!(db.overlay_write_seen());
 
     // Re-run every skipped read on the same untouched target (parent=1, name="a", serial=2)
     // and assert parity with the skipped answers.
@@ -320,6 +322,7 @@ fn rolled_back_first_write_restores_empty_overlay_hint() {
         stmt_attempts(&db.diagnostics(), StatementKind::Inode) >= 1,
         "first write must have executed at least one Inode write statement before failing"
     );
+    assert!(!db.overlay_write_seen());
 
     let before = db.diagnostics();
     assert_eq!(db.source_inode(source, 50).unwrap(), None);

@@ -117,7 +117,7 @@ impl Overlay {
         let after = after.or(cursor.after_name()).map(<[u8]>::to_vec);
         let start = after.as_deref().unwrap_or(&[]);
         let serial_key = integer(serial)?;
-        let (active, captured, local_inodes) = if !self.overlay_written.get() {
+        let (active, captured, local_inodes) = if !self.overlay_write_seen() {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             let window = |generation: i64| {

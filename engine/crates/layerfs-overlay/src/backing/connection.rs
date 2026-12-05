@@ -121,6 +121,11 @@ impl Overlay {
     pub fn diagnostics(&self) -> DatabaseWork {
         *self.work.borrow()
     }
+    /// Whether the empty-overlay shortcuts have been disabled by a write
+    /// attempt. A known whole-job rollback restores the previous answer.
+    pub fn overlay_write_seen(&self) -> bool {
+        self.overlay_written.get()
+    }
     /// Whether an uncertain outcome closed this engine to every later job and
     /// maintenance step. It is never cleared.
     pub fn quarantined(&self) -> bool {

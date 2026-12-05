@@ -153,7 +153,7 @@ impl Overlay {
         gen: Generation,
         installed: i64,
     ) -> OverlayResult<Option<LocalRow>> {
-        if !self.overlay_written.get() {
+        if !self.overlay_write_seen() {
             self.available()?;
             return Ok(None);
         }
@@ -336,7 +336,7 @@ impl Overlay {
         top: i64,
         floor: i64,
     ) -> OverlayResult<NameLayers> {
-        if !self.overlay_written.get() {
+        if !self.overlay_write_seen() {
             self.available()?;
             return Ok(NameLayers {
                 active: None,
@@ -518,7 +518,7 @@ impl Overlay {
     ) -> OverlayResult<Option<DirectoryEntry>> {
         let state = self.live()?;
         let parent = integer(parent)?;
-        if !self.overlay_written.get() {
+        if !self.overlay_write_seen() {
             return Ok(None);
         }
         Ok(self

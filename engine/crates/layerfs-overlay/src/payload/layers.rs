@@ -32,7 +32,7 @@ impl Overlay {
         top: i64,
         installed: i64,
     ) -> OverlayResult<Vec<Layer>> {
-        if !self.overlay_written.get() {
+        if !self.overlay_write_seen() {
             self.available()?;
             return Ok(Vec::new());
         }
