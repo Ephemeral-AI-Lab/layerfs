@@ -25,6 +25,13 @@ struct State {
     quiescent_waiters: usize,
     finished: bool,
 }
+impl State {
+    fn retain(&mut self, failure: Failure) {
+        self.failures.push(failure);
+        self.work.retained += 1;
+        self.work.terminal = true;
+    }
+}
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
@@ -251,14 +258,23 @@ impl RequestOwner {
             }))
         });
         let failure = match result {
-            Ok(disposition) => {
-                // The future can still release request resources on drop.
-                // Keep its permit active until that work finishes.
+            Ok(RequestDisposition::Complete) => {
                 drop(future);
-                match disposition {
-                    RequestDisposition::Complete => None,
-                    RequestDisposition::Retained(error) => Some(Failure::Request(error)),
-                }
+                None
+            }
+            Ok(RequestDisposition::Retained(error)) => {
+                // Refuse further receives and preserve the original failure
+                // before running the destructor outside the mount lock.
+                self.received
+                    .mount
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(Failure::Request(error));
+                drop(future);
+                // Received's drop releases the permit on return or unwind.
+                return Ok(());
             }
             Err(payload) => Some(Failure::Panic {
                 payload,
@@ -274,12 +290,7 @@ impl RequestOwner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(failure) = failure {
-                // The mount is terminal: later receives are refused. A request that
-                // is already running keeps its own original disposition and can add
-                // at most its own failure, retained exactly and never replayed.
-                state.failures.push(failure);
-                state.work.retained += 1;
-                state.work.terminal = true;
+                state.retain(failure);
             } else {
                 state.work.completed = state.work.completed.saturating_add(1);
             }

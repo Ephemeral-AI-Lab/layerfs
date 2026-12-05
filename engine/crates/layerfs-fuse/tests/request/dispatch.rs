@@ -217,6 +217,7 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
         disposition: Option<RequestDisposition>,
         dropping: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
+        panic_on_drop: bool,
     }
     impl Future for DropProbe {
         type Output = RequestDisposition;
@@ -228,16 +229,31 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
         fn drop(&mut self) {
             self.dropping.send(()).unwrap();
             self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+            if self.panic_on_drop {
+                panic!("ready future destructor panic");
+            }
+        }
+    }
+    fn original_error(failure: FailureView<'_>) -> bool {
+        match failure {
+            FailureView::Request(error) => error.to_string() == "original request error",
+            FailureView::Panic(_) => false,
         }
     }
 
-    let fixture = Fixture::new("drop-before-quiescent");
     let cases = [
-        RequestDisposition::Complete,
-        RequestDisposition::Retained(Box::new(std::io::Error::other("retained reply"))),
+        ("drop-complete", false, false),
+        ("drop-retained", true, false),
+        ("drop-retained-panic", true, true),
     ];
-    for (mount, disposition) in fixture.mounts.iter().zip(cases) {
-        let retained = matches!(disposition, RequestDisposition::Retained(_));
+    for (label, retained, panic_on_drop) in cases {
+        let fixture = Fixture::new(label);
+        let mount = &fixture.mounts[0];
+        let disposition = if retained {
+            RequestDisposition::Retained(Box::new(std::io::Error::other("original request error")))
+        } else {
+            RequestDisposition::Complete
+        };
         let (dropping, entered) = mpsc::sync_channel(1);
         let (release, released) = mpsc::sync_channel(1);
         let worker_mount = mount.clone();
@@ -251,22 +267,39 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
                     disposition: Some(disposition),
                     dropping,
                     release: released,
+                    panic_on_drop,
                 }))
                 .unwrap();
         });
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
         let during = mount.wait_quiescent(Instant::now()).unwrap();
+        let admission = retained.then(|| mount.receive().err());
+        let failure_during_drop = retained.then(|| mount.inspect_failure(0, original_error));
         release.send(()).unwrap();
-        worker.join().unwrap();
+        let result = worker.join();
+        if panic_on_drop {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"ready future destructor panic"),
+            );
+        } else {
+            result.unwrap();
+        }
         assert_eq!(
             (during.active, during.completed, during.retained),
-            (1, 0, 0)
+            (1, 0, usize::from(retained)),
         );
+        assert_eq!(during.terminal, retained);
         let after = mount.work().unwrap();
         assert_eq!(
             (after.active, after.completed, after.retained),
             (0, u64::from(!retained), usize::from(retained)),
         );
+        if retained {
+            assert_eq!(admission.unwrap(), Some(DispatchError::Stopped));
+            assert!(failure_during_drop.unwrap().unwrap());
+            assert!(mount.inspect_failure(0, original_error).unwrap());
+        }
     }
 }
 
