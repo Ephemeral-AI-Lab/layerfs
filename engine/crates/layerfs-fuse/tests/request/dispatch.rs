@@ -201,3 +201,46 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .unwrap();
     assert_eq!(f.mounts[1].work().unwrap().completed, 1);
 }
+#[test]
+fn last_request_completion_after_stop_receive_wakes_wait_quiescent_promptly() {
+    let f = Fixture::new("quiescent-wake");
+    let mount = f.mounts[0].clone();
+    let event = Arc::new(Event::default());
+    let release = Release(event.clone());
+    let (entered, receive) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        mount
+            .receive()
+            .unwrap()
+            .request(0)
+            .unwrap()
+            .serve(Box::pin(Wait {
+                event,
+                entered: Some(entered),
+                fence: None,
+            }))
+            .unwrap();
+    });
+    receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(f.mounts[0].work().unwrap().active, 1);
+    f.mounts[0].stop_receive().unwrap();
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(release);
+    });
+    let started = Instant::now();
+    let work = f.mounts[0]
+        .wait_quiescent(started + Duration::from_secs(10))
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    releaser.join().unwrap();
+    worker.join().unwrap();
+    assert_eq!((work.active, work.completed, work.retained), (0, 1, 0));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wait_quiescent must wake promptly once the last request finishes, elapsed={elapsed:?}"
+    );
+    f.mounts[0].finish().unwrap();
+}
