@@ -412,8 +412,9 @@ Nothing copies a home.
    not inside a moved entry                         else refused, no effect
    take layerfs.lock; same id again
    nothing runs: host worker locks free, no live Store lease,
-   no host-machine Sandbox with a runtime id or op (the host
-   environment only while a daemon of it runs)     else InUse, no effect
+   no restore folder's lock held (backup.restore), no host-machine
+   Sandbox with a runtime id or op (the host environment only
+   while a daemon of it runs)                          else InUse, no effect
    rename each own entry into <to> (layerfs.json last)
      a rename fails -> put back what moved, Failed
    rewrite paths into moved entries:
