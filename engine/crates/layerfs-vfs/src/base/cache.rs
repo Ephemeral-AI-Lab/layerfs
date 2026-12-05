@@ -14,7 +14,7 @@ pub(crate) struct State {
     pub(crate) counts: crate::base::link_counts::DirectoryCounts,
     pub(crate) work: crate::ClientWork,
     /// Sequential read streams its clients follow, for read-ahead.
-    pub(crate) streams: crate::base::fetch::Streams,
+    pub(crate) streams: crate::base::streams::Streams,
 }
 
 /// One bounded immutable cache allowance shared by operation-scoped providers.
@@ -276,13 +276,16 @@ pub(crate) struct Cache {
     evicted_normal: BTreeSet<ObjectId>,
     evicted_normal_order: VecDeque<ObjectId>,
     evicted_ghost_limit: usize,
+    /// Bytes currently charged to sibling-group metadata (`64 B/entry`, capped
+    /// at `capacity / 16`).
+    sibling_bytes: usize,
     capacity: usize,
     charged: usize,
     epoch: u64,
 }
 impl Cache {
     pub(crate) fn new(capacity: usize) -> Self {
-        let evicted_ghost_limit = if capacity >= crate::base::fetch::SIBLING_PREFETCH_MIN_CACHE {
+        let evicted_ghost_limit = if capacity >= crate::base::streams::SIBLING_PREFETCH_MIN_CACHE {
             EVICTED_GHOST_LIMIT
         } else {
             0
@@ -295,10 +298,26 @@ impl Cache {
             evicted_normal: BTreeSet::new(),
             evicted_normal_order: VecDeque::new(),
             evicted_ghost_limit,
+            sibling_bytes: 0,
             capacity,
             charged: 0,
             epoch: 0,
         }
+    }
+    /// Updates the byte charge held for directory-keyed sibling groups so
+    /// `self.charged <= self.capacity` always holds.
+    pub(crate) fn set_sibling_bytes(&mut self, bytes: usize) -> u64 {
+        let target = bytes.min(self.capacity);
+        if target <= self.sibling_bytes {
+            self.charged = self.charged.saturating_sub(self.sibling_bytes - target);
+            self.sibling_bytes = target;
+            return 0;
+        }
+        let delta = target - self.sibling_bytes;
+        let evicted = self.make_room(delta);
+        self.charged = self.charged.saturating_add(delta);
+        self.sibling_bytes = target;
+        evicted
     }
     fn note_evicted_normal(&mut self, id: ObjectId) {
         if self.evicted_ghost_limit == 0 || !self.evicted_normal.insert(id) {

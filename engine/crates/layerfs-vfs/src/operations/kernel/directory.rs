@@ -376,14 +376,19 @@ fn facts(
     page: &KernelDirectoryPage,
     entries: &mut [KernelDirectoryEntry],
 ) -> WorkspaceResult<()> {
+    let mut seen = BTreeSet::new();
     let inherited: Vec<u64> = entries
         .iter()
         .filter(|entry| entry.stat.is_none() && local_row(page, entry.serial).is_none())
         .map(|entry| entry.serial)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .filter(|serial| seen.insert(*serial))
         .collect();
-    let found = inherited_values(base, &inherited)?;
+    let dir_root = base
+        .inode(page.directory().serial())
+        .ok()
+        .filter(|found| found.value.kind == InodeKind::Directory)
+        .map(|found| found.value.content_root);
+    let found = inherited_values(base, dir_root, &inherited)?;
     for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
         entry.stat = Some(match local_row(page, entry.serial) {
             Some(row) => ViewStat::from(row.clone()),
@@ -419,17 +424,21 @@ fn inode_values(base: &BaseView, serials: &[u64]) -> WorkspaceResult<BTreeMap<u6
 /// after one length demand remembered the window's ordinary file lengths.
 fn inherited_values(
     base: &BaseView,
+    dir_root: Option<ObjectId>,
     serials: &[u64],
 ) -> WorkspaceResult<BTreeMap<u64, InodeValue>> {
     let values = inode_values(base, serials)?;
-    // Every ordinary file's length, from the one demand this window makes.
-    let roots: Vec<ObjectId> = values
-        .values()
+    // Every ordinary file's length, in directory listing order, from the one
+    // demand this window makes.
+    let roots: Vec<ObjectId> = serials
+        .iter()
+        .filter_map(|serial| values.get(serial))
         .filter(|value| value.kind == InodeKind::RegularFile)
         .map(|value| value.content_root)
         .collect();
     if !roots.is_empty() {
-        base.client().provide_lengths(&roots)?;
+        base.client()
+            .provide_lengths_in_directory(dir_root, &roots)?;
     }
     Ok(values)
 }

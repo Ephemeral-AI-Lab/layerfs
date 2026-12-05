@@ -1,4 +1,7 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
+use crate::base::streams::{
+    SIBLING_BUDGET_DIVISOR, SIBLING_ENTRY_CHARGE, SIBLING_PREFETCH_MIN_CACHE,
+};
 use crate::cache::CanonicalCache;
 use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
 use layerfs_content::file::mapping::{
@@ -56,91 +59,6 @@ struct Page {
     bytes: u64,
     extents: u64,
     level: u8,
-}
-
-/// One followed stream: a read of content `root` that starts at `next`
-/// continues it. `until` is how far it has fetched: the planned end of its
-/// last read-ahead, lowered to where that read-ahead stopped once it
-/// succeeded.
-#[derive(Clone, Copy)]
-struct Ahead {
-    root: ObjectId,
-    next: u64,
-    until: u64,
-}
-
-/// The sequential streams one cache allowance follows, least recently read
-/// first. They live with the cache, not with a client: the daemon gives each
-/// kernel request its own operation client, so a stream must outlive the
-/// client that read it (layerfs-project #97). At most allowance / two
-/// windows are followed, so every followed stream's two windows fit the
-/// allowance together; another read takes the least recently read slot.
-/// Small-file sibling prefetch bounds (#274 WS4A, disjoint from chunked read-ahead).
-const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
-const SIBLING_SMALL_GROUP_MAX_FILES: usize = 128;
-const SIBLING_SMALL_GROUPS: usize = 32;
-const SIBLING_PREFETCH_BYTES: u64 = 256 * 1024;
-pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
-
-#[derive(Default)]
-pub(crate) struct Streams {
-    ahead: Vec<Ahead>,
-    siblings: Vec<Vec<(ObjectId, u64)>>,
-}
-impl Streams {
-    /// Records a read of `start..end` of `root` and returns how far its
-    /// stream had fetched when it continues one.
-    fn follow(&mut self, root: ObjectId, start: u64, end: u64, most: usize) -> Option<u64> {
-        let found = self
-            .ahead
-            .iter()
-            .position(|last| last.root == root && last.next == start);
-        let until = found.map(|index| self.ahead.remove(index).until);
-        self.ahead.push(Ahead {
-            root,
-            next: end,
-            until: until.unwrap_or(end).max(end),
-        });
-        let excess = self.ahead.len().saturating_sub(most.max(1));
-        self.ahead.drain(..excess);
-        until
-    }
-    /// The latest read's stream has fetched up to `until`.
-    fn fetched(&mut self, until: u64) {
-        if let Some(last) = self.ahead.last_mut() {
-            last.until = last.until.max(until);
-        }
-    }
-    /// The stream that a read of `root` ending at `read` continued, with a
-    /// read-ahead planned up to `planned`, fetched only up to `stop`. Reads
-    /// the kernel sent while that read-ahead waited may have moved it past
-    /// `read`, so it is found by its planned end; a later read-ahead that
-    /// raised `until` is left alone. Lowering `until` costs at most one
-    /// earlier read-ahead, of chunks the cache lacks (layerfs-project#272).
-    fn stopped(&mut self, root: ObjectId, planned: u64, read: u64, stop: u64) {
-        if let Some(ahead) = self
-            .ahead
-            .iter_mut()
-            .find(|ahead| ahead.root == root && ahead.until == planned && ahead.next >= read)
-        {
-            ahead.until = ahead.until.min(stop);
-        }
-    }
-    fn remember_siblings(&mut self, group: Vec<(ObjectId, u64)>) {
-        if group.len() < 2 {
-            return;
-        }
-        self.siblings.push(group);
-        let excess = self.siblings.len().saturating_sub(SIBLING_SMALL_GROUPS);
-        self.siblings.drain(..excess);
-    }
-    fn take_siblings(&mut self, root: ObjectId) -> Option<Vec<(ObjectId, u64)>> {
-        let pos = self
-            .siblings
-            .iter()
-            .rposition(|g| g.iter().any(|(id, _)| *id == root))?;
-        Some(self.siblings.remove(pos))
-    }
 }
 
 /// Bounded cumulative object observations; no hidden namespace inventory.
@@ -272,9 +190,13 @@ impl CanonicalClient {
             .is_ok_and(|mut state| state.cache.length(id).is_some())
     }
     /// Remembers the lengths of those `ids` not remembered yet, asked of the
-    /// provider in one demand (#356 F-032). A memory-only client, or one
-    /// without a length provider, asks nothing.
-    pub(crate) fn provide_lengths(&self, ids: &[ObjectId]) -> crate::WorkspaceResult<()> {
+    /// provider in one demand (#356 F-032), and merges small files in `ids`
+    /// listing order into `dir_root`'s sibling group when `dir_root` is given.
+    pub(crate) fn provide_lengths_in_directory(
+        &self,
+        dir_root: Option<ObjectId>,
+        ids: &[ObjectId],
+    ) -> crate::WorkspaceResult<()> {
         let Some(provider) = self.lengths.as_ref().filter(|_| !self.resident) else {
             return Ok(());
         };
@@ -289,66 +211,68 @@ impl CanonicalClient {
             wanted.dedup();
             wanted
         };
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        let values = provider.file_lengths(&wanted)?;
-        if values.len() != wanted.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: wanted.len(),
-                returned: values.len(),
+        if !wanted.is_empty() {
+            let values = provider.file_lengths(&wanted)?;
+            if values.len() != wanted.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: wanted.len(),
+                    returned: values.len(),
+                }
+                .into());
             }
-            .into());
-        }
-        let mut state = self.state()?;
-        let mut small_group = Vec::new();
-        for (id, length) in wanted.into_iter().zip(values) {
-            let evictions = state.cache.remember_length(id, length).unwrap_or(0);
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
-            if length > 0
-                && length <= SIBLING_SMALL_FILE_MAX_BYTES
-                && small_group.len() < SIBLING_SMALL_GROUP_MAX_FILES
-            {
-                small_group.push((id, length));
+            let mut state = self.state()?;
+            for (id, length) in wanted.into_iter().zip(values) {
+                let evictions = state.cache.remember_length(id, length).unwrap_or(0);
+                state.work.evictions = state.work.evictions.saturating_add(evictions);
             }
         }
-        state.streams.remember_siblings(small_group);
+        if let Some(dir_root) = dir_root {
+            let mut state = self.state()?;
+            let cap = state.cache.capacity();
+            let max_entries = if cap >= SIBLING_PREFETCH_MIN_CACHE {
+                (cap / SIBLING_BUDGET_DIVISOR) / SIBLING_ENTRY_CHARGE
+            } else {
+                0
+            };
+            if max_entries > 0 {
+                let mut window = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    if let Some(length) = state.cache.length(id) {
+                        window.push((id, length));
+                    }
+                }
+                let charged =
+                    state
+                        .streams
+                        .remember_directory_siblings(dir_root, &window, max_entries);
+                let evictions = state.cache.set_sibling_bytes(charged);
+                state.work.evictions = state.work.evictions.saturating_add(evictions);
+            }
+        }
         Ok(())
     }
     /// Prefetches bounded uncached sibling small `WholeFile` objects from the
-    /// same directory listing in one upstream batch (#274 WS4A). Never runs on
-    /// `stat` and stays disjoint from chunked-file read-ahead.
+    /// same directory group in one upstream batch (#288 A2) when the read
+    /// continues a sequential walk (`8 -> 32 -> 128`, `<= 1 MiB`). When `root`
+    /// is already cached, still advances the directory's sequential cursor.
     pub(crate) fn prefetch_sibling_small_files(&self, root: ObjectId) -> ContentResult<()> {
         if self.resident {
             return Ok(());
         }
         let batch: Vec<ObjectId> = {
             let mut state = self.state()?;
-            if state.cache.capacity() < SIBLING_PREFETCH_MIN_CACHE
-                || state.cache.within(root, usize::MAX)
-            {
+            if state.cache.capacity() < SIBLING_PREFETCH_MIN_CACHE {
                 return Ok(());
             }
-            let Some(group) = state.streams.take_siblings(root) else {
+            if state.cache.within(root, usize::MAX) {
+                state.streams.note_small_file_read(root);
                 return Ok(());
-            };
-            let mut ids = Vec::with_capacity(group.len());
-            let mut bytes = 0_u64;
-            if let Some((_, root_len)) = group.iter().find(|(id, _)| *id == root) {
-                bytes = bytes.saturating_add(*root_len);
-                ids.push(root);
             }
-            for (id, len) in group {
-                if id == root || state.cache.within(id, usize::MAX) {
-                    continue;
-                }
-                if !ids.is_empty() && bytes.saturating_add(len) > SIBLING_PREFETCH_BYTES {
-                    break;
-                }
-                bytes = bytes.saturating_add(len);
-                ids.push(id);
-            }
-            ids
+            let state = &mut *state;
+            let cache = &state.cache;
+            state
+                .streams
+                .plan_sibling_batch(root, |id| cache.within(id, usize::MAX))
         };
         if batch.len() > 1 {
             self.fetch_ahead_inner(&batch, true)?;

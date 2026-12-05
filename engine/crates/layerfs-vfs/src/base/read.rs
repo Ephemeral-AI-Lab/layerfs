@@ -147,7 +147,8 @@ impl BaseView {
                 roots.push(value.content_root);
             }
         }
-        self.client.provide_lengths(&roots)
+        self.client
+            .provide_lengths_in_directory(Some(directory.content_root), &roots)
     }
     /// [`Self::provide_sibling_lengths`] for one looked-up base child that is
     /// a regular file whose length is not remembered yet.

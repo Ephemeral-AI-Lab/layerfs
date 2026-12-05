@@ -144,36 +144,372 @@ fn a_lookup_supplies_its_siblings_lengths_in_one_demand() {
 }
 
 #[test]
-fn sibling_small_file_prefetch_runs_before_opening_the_requested_file() {
+fn sibling_small_file_prefetch_ramps_1_8_32_128_and_resets_on_non_sequential_read() {
     let (_store, base, cache, _lengths) = base();
-    let mut facts = VisitFacts::default();
-    facts
-        .supply(&base, &[Need::Name(2, name("f000"))], None)
-        .unwrap();
-    let before = cache.diagnostics().unwrap();
-    // Reading f000 at offset 0 prefetches f000 together with its siblings in
-    // one upstream payload batch before FileView::open demands f000 alone.
-    let mut out = Vec::new();
-    base.plan_read(3, 0, 4096).unwrap().emit(&mut out).unwrap();
-    assert_eq!(out, b"file 0 of the sibling window");
-    let after_first = cache.diagnostics().unwrap();
-    assert_eq!(
-        after_first.payload_batches - before.payload_batches,
-        1,
-        "f000 and siblings should share one payload batch"
-    );
-    // Subsequent siblings in the same window are already cached: zero new batches.
-    for n in 1..8_u64 {
+    // Supply all three windows of directory 2 (300 files -> single merged group).
+    for start in ["f000", "f129", "f258"] {
+        let mut facts = VisitFacts::default();
+        facts
+            .supply(&base, &[Need::Name(2, name(start))], None)
+            .unwrap();
+    }
+    let read_one = |n: u64| {
         let mut buf = Vec::new();
         base.plan_read(3 + n, 0, 4096)
             .unwrap()
             .emit(&mut buf)
             .unwrap();
         assert_eq!(buf, format!("file {n} of the sibling window").as_bytes());
+    };
+    let payload_batches = || cache.diagnostics().unwrap().payload_batches;
+    let b0 = payload_batches();
+
+    // 1st file (f000): fetches 1 (no speculative prefetch yet).
+    read_one(0);
+    assert_eq!(payload_batches() - b0, 1);
+
+    // 2nd sequential file (f001): triggers batch of 8 (f001..=f008).
+    read_one(1);
+    assert_eq!(payload_batches() - b0, 2);
+    for n in 2..=8 {
+        read_one(n);
     }
-    let after_siblings = cache.diagnostics().unwrap();
     assert_eq!(
-        after_siblings.payload_batches, after_first.payload_batches,
-        "prefetched siblings must hit cache without further upstream batches"
+        payload_batches() - b0,
+        2,
+        "f002..=f008 must be served from the 8-file batch"
     );
+
+    // Next sequential miss (f009): ramps to 32 (f009..=f040).
+    read_one(9);
+    assert_eq!(payload_batches() - b0, 3);
+    for n in 10..=40 {
+        read_one(n);
+    }
+    assert_eq!(
+        payload_batches() - b0,
+        3,
+        "f010..=f040 must be served from the 32-file batch"
+    );
+
+    // Next sequential miss (f041): ramps to 128 (f041..=f168).
+    read_one(41);
+    assert_eq!(payload_batches() - b0, 4);
+    for n in 42..=168 {
+        read_one(n);
+    }
+    assert_eq!(
+        payload_batches() - b0,
+        4,
+        "f042..=f168 must be served from the 128-file batch"
+    );
+
+    // Non-sequential jump to f200: resets ramp to 8 and fetches 1 only.
+    read_one(200);
+    assert_eq!(payload_batches() - b0, 5);
+    // f201 (sequential after f200) prefetches 8 (f201..=f208), NOT 128!
+    read_one(201);
+    assert_eq!(payload_batches() - b0, 6);
+    for n in 202..=208 {
+        read_one(n);
+    }
+    assert_eq!(payload_batches() - b0, 6);
+    // f209 must miss (proving the jump reset ramp from 128 back to 8).
+    read_one(209);
+    assert_eq!(payload_batches() - b0, 7);
+}
+
+#[test]
+fn dual_window_relist_merges_without_duplicates_and_respects_cross_dir_identical_roots() {
+    let store = Store::default();
+    let scope = scope_for_seed([19; 32]);
+    let dir_meta = metadata(&store, InodeKind::Directory);
+    let file_meta = metadata(&store, InodeKind::RegularFile);
+    let mut inodes = vec![];
+    for serial in 1..=3 {
+        inodes.push(InodeUpdate {
+            serial,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(format!("dir-{serial}").as_bytes()),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        });
+    }
+    // Shared content root present in both dir A (serial 2) and dir B (serial 3).
+    let shared_root = file(&store, b"identical small payload across dirs");
+    let mut dir_a = vec![];
+    let mut dir_b = vec![];
+    let mut next_serial = 4_u64;
+    for i in 0..16_u64 {
+        let root_a = if i == 1 {
+            shared_root
+        } else {
+            file(&store, format!("dir-a-file-{i:02}").as_bytes())
+        };
+        inodes.push(InodeUpdate {
+            serial: next_serial,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                content_root: root_a,
+                metadata_root: InodeMetadata::Root(file_meta),
+                namespace_ref_count: 0,
+            },
+        });
+        dir_a.push((name(&format!("a{i:02}")), Some(next_serial)));
+        next_serial += 1;
+    }
+    let b_start = next_serial;
+    for i in 0..16_u64 {
+        let root_b = if i == 1 {
+            shared_root
+        } else {
+            file(&store, format!("dir-b-file-{i:02}").as_bytes())
+        };
+        inodes.push(InodeUpdate {
+            serial: next_serial,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                content_root: root_b,
+                metadata_root: InodeMetadata::Root(file_meta),
+                namespace_ref_count: 0,
+            },
+        });
+        dir_b.push((name(&format!("b{i:02}")), Some(next_serial)));
+        next_serial += 1;
+    }
+    let directories = vec![
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name("da"), Some(2)), (name("db"), Some(3))],
+        },
+        DirectoryUpdate {
+            parent: 2,
+            changes: dir_a,
+        },
+        DirectoryUpdate {
+            parent: 3,
+            changes: dir_b,
+        },
+    ];
+    let new: Vec<_> = (1..next_serial).collect();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &directories,
+            inodes: &inodes,
+            new_inodes: &new,
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+    let cache = Arc::new(CanonicalCache::new(8 * 1024 * 1024));
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(Arc::new(store)),
+        cache.clone(),
+    ));
+    let base = BaseView::open(client, root, scope).unwrap();
+
+    // List dir B first, then dir A (so file_to_dir[shared_root] points to dir A),
+    // and also re-list dir B to confirm zero duplicate growth in charged bytes.
+    let mut facts = VisitFacts::default();
+    facts
+        .supply(&base, &[Need::Name(3, name("b00"))], None)
+        .unwrap();
+    let charged_after_b = cache.diagnostics().unwrap().charged_cache_bytes;
+    let mut facts = VisitFacts::default();
+    facts
+        .supply(&base, &[Need::Name(3, name("b02"))], None)
+        .unwrap();
+    assert_eq!(
+        cache.diagnostics().unwrap().charged_cache_bytes,
+        charged_after_b,
+        "overlapping re-list of the same directory must not duplicate sibling entries"
+    );
+    let mut facts = VisitFacts::default();
+    facts
+        .supply(&base, &[Need::Name(2, name("a00"))], None)
+        .unwrap();
+
+    // Reading b00 -> b01 (shared_root) -> b02..b08 must stay in dir B's group
+    // (last_dir == dir B), NOT jump to dir A!
+    let before = cache.diagnostics().unwrap().payload_batches;
+    let mut out = Vec::new();
+    base.plan_read(b_start, 0, 4096)
+        .unwrap()
+        .emit(&mut out)
+        .unwrap();
+    assert_eq!(out, b"dir-b-file-00");
+    out.clear();
+    base.plan_read(b_start + 1, 0, 4096)
+        .unwrap()
+        .emit(&mut out)
+        .unwrap();
+    assert_eq!(out, b"identical small payload across dirs");
+    assert_eq!(cache.diagnostics().unwrap().payload_batches - before, 2);
+    // b02..b08 were prefetched with b01 in dir B!
+    for i in 2..=8_u64 {
+        out.clear();
+        base.plan_read(b_start + i, 0, 4096)
+            .unwrap()
+            .emit(&mut out)
+            .unwrap();
+        assert_eq!(out, format!("dir-b-file-{i:02}").as_bytes());
+    }
+    assert_eq!(
+        cache.diagnostics().unwrap().payload_batches - before,
+        2,
+        "shared root in dir B must prefetch dir B siblings, not jump to dir A"
+    );
+}
+
+#[test]
+fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_works() {
+    // 16 MiB (Store-service CACHE_BYTES): 1/16 = 1 MiB -> at most 16,384 entries.
+    // 4 MiB (minimum): 1/16 = 256 KiB -> at most 4,096 entries.
+    let (_store, _base_default, _cache, _lengths) = base();
+    let store = Store::default();
+    let scope = scope_for_seed([29; 32]);
+    let dir_meta = metadata(&store, InodeKind::Directory);
+    let file_meta = metadata(&store, InodeKind::RegularFile);
+    let dirs = 60_u64;
+    let per_dir = 100_u64; // 6,000 total > 4,096 cap at 4 MiB allowance
+    let mut inodes = vec![InodeUpdate {
+        serial: 1,
+        value: InodeValue {
+            kind: InodeKind::Directory,
+            content_root: ObjectId::for_bytes(b"budget-root"),
+            metadata_root: InodeMetadata::Root(dir_meta),
+            namespace_ref_count: 0,
+        },
+    }];
+    let mut root_changes = vec![];
+    let mut directories = vec![];
+    let mut next_serial = 2_u64;
+    let mut dir_serials = vec![];
+    for d in 0..dirs {
+        let ds = next_serial;
+        next_serial += 1;
+        dir_serials.push(ds);
+        inodes.push(InodeUpdate {
+            serial: ds,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(format!("budget-dir-{d}").as_bytes()),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        });
+        root_changes.push((name(&format!("d{d:02}")), Some(ds)));
+        let mut entries = vec![];
+        for f in 0..per_dir {
+            let fs = next_serial;
+            next_serial += 1;
+            let root = file(&store, format!("d{d:02}-f{f:02}").as_bytes());
+            inodes.push(InodeUpdate {
+                serial: fs,
+                value: InodeValue {
+                    kind: InodeKind::RegularFile,
+                    content_root: root,
+                    metadata_root: InodeMetadata::Root(file_meta),
+                    namespace_ref_count: 0,
+                },
+            });
+            entries.push((name(&format!("f{f:02}")), Some(fs)));
+        }
+        directories.push(DirectoryUpdate {
+            parent: ds,
+            changes: entries,
+        });
+    }
+    directories.insert(
+        0,
+        DirectoryUpdate {
+            parent: 1,
+            changes: root_changes,
+        },
+    );
+    let new: Vec<_> = (1..next_serial).collect();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &directories,
+            inodes: &inodes,
+            new_inodes: &new,
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+
+    for allowance in [4 * 1024 * 1024, 16 * 1024 * 1024] {
+        let cache = Arc::new(CanonicalCache::new(allowance));
+        let client = Arc::new(CanonicalClient::with_cache(
+            Arc::new(store.clone()),
+            Some(Arc::new(store.clone())),
+            cache.clone(),
+        ));
+        let view = BaseView::open(client, root, scope).unwrap();
+        for &ds in &dir_serials {
+            let mut facts = VisitFacts::default();
+            facts
+                .supply(&view, &[Need::Name(ds, name("f00"))], None)
+                .unwrap();
+        }
+        let work = cache.diagnostics().unwrap();
+        assert!(
+            work.charged_cache_bytes <= allowance,
+            "allowance={allowance} charged={}",
+            work.charged_cache_bytes
+        );
+        // On 4 MiB cache, 6,000 entries exceeded the 4,096 (1/16) cap so the
+        // oldest directory (d00) was evicted from sibling tracking and falls
+        // back to single-file reads, while the newest directory (d59) ramps.
+        if allowance == 4 * 1024 * 1024 {
+            let d00_first = dir_serials[0] + 1;
+            let b0 = cache.diagnostics().unwrap().payload_batches;
+            for f in 0..3_u64 {
+                let mut buf = Vec::new();
+                view.plan_read(d00_first + f, 0, 4096)
+                    .unwrap()
+                    .emit(&mut buf)
+                    .unwrap();
+            }
+            assert_eq!(
+                cache.diagnostics().unwrap().payload_batches - b0,
+                3,
+                "evicted oldest directory group must fall back to single-file reads"
+            );
+        }
+        // Newest directory (d59) is retained at both 4 MiB and 16 MiB and ramps.
+        let d59_first = *dir_serials.last().unwrap() + 1;
+        let b1 = cache.diagnostics().unwrap().payload_batches;
+        for f in 0..9_u64 {
+            let mut buf = Vec::new();
+            view.plan_read(d59_first + f, 0, 4096)
+                .unwrap()
+                .emit(&mut buf)
+                .unwrap();
+        }
+        assert_eq!(
+            cache.diagnostics().unwrap().payload_batches - b1,
+            2,
+            "newest directory must prefetch 1 + 8 on 9 sequential reads (allowance={allowance})"
+        );
+    }
 }
