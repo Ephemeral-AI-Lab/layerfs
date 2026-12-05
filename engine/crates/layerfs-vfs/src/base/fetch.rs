@@ -515,6 +515,41 @@ impl CanonicalClient {
     pub(crate) const fn is_resident(&self) -> bool {
         self.resident
     }
+    /// Answers one bounded slice of a resident whole-file payload (`<= 64 KiB`)
+    /// in a single copy without touching the Store. Counts as a demand hit
+    /// (participating in probation promotion) and advances sequential sibling
+    /// tracking when `offset == 0 && length > 0`. Returns `Ok(None)` if not
+    /// resident, larger than `RESIDENT_BYTES`, or chunked; framing errors
+    /// propagate instead of being swallowed.
+    pub(crate) fn resident_whole_file_slice(
+        &self,
+        root: ObjectId,
+        offset: u64,
+        length: u32,
+    ) -> ContentResult<Option<(Vec<u8>, u64)>> {
+        if !self.resident {
+            return Ok(None);
+        }
+        let mut state = self.state()?;
+        let found = state
+            .cache
+            .visit_resident(root, RESIDENT_BYTES, |canonical| {
+                let Some(payload) = layerfs_content::file::whole_file_payload(canonical)? else {
+                    return Ok(None);
+                };
+                let total = payload.len() as u64;
+                let start = offset.min(total) as usize;
+                let end = offset.saturating_add(u64::from(length)).min(total) as usize;
+                Ok(Some((payload[start..end].to_vec(), total)))
+            })?;
+        if found.is_some() {
+            state.work.cache_hits = state.work.cache_hits.saturating_add(1);
+            if offset == 0 && length > 0 {
+                state.streams.note_small_file_read(root);
+            }
+        }
+        Ok(found)
+    }
     pub(super) fn state(&self) -> ContentResult<std::sync::MutexGuard<'_, crate::cache::State>> {
         self.cache
             .state

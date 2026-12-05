@@ -357,6 +357,21 @@ impl BaseView {
             .flatten();
         (Some(value), length)
     }
+    /// Single-copy slice of a resident whole-file payload (`<= 64 KiB`) when
+    /// this view uses a memory-only client. Returns `Ok(None)` when absent,
+    /// oversized, or chunked; errors propagate.
+    pub(crate) fn resident_whole_file(
+        &self,
+        value: InodeValue,
+        offset: u64,
+        length: u32,
+    ) -> ContentResult<Option<(Vec<u8>, u64)>> {
+        if value.kind != InodeKind::RegularFile || length > 128 * 1024 {
+            return Ok(None);
+        }
+        self.client
+            .resident_whole_file_slice(value.content_root, offset, length)
+    }
     /// Plans a bounded file read, clamps EOF and retains its immutable source.
     pub fn plan_read(&self, serial: u64, offset: u64, length: u32) -> ContentResult<BaseRead> {
         if length > 128 * 1024 {

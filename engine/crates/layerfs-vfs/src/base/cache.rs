@@ -524,6 +524,55 @@ impl Cache {
         }
         Ok(None)
     }
+    /// Borrows a resident cached object no larger than `limit`, running `read`
+    /// with zero canonical buffer copy. When `read` returns `Ok(Some(_))`,
+    /// counts as a demand hit (refreshing normal LRU, marking probation used on
+    /// 1st hit, and promoting probation to normal LRU on 2nd hit). Errors from
+    /// `read` propagate without altering cache state.
+    pub(crate) fn visit_resident<T>(
+        &mut self,
+        id: ObjectId,
+        limit: usize,
+        read: impl FnOnce(&[u8]) -> ContentResult<Option<T>>,
+    ) -> ContentResult<Option<T>> {
+        if let Some((value, age)) = self.objects.get_mut(&id) {
+            if value.len() > limit {
+                return Ok(None);
+            }
+            let Some(out) = read(value)? else {
+                return Ok(None);
+            };
+            self.epoch = self.epoch.saturating_add(1);
+            self.ages.remove(&(*age, OBJECT, id));
+            *age = self.epoch;
+            self.ages.insert((*age, OBJECT, id), ());
+            return Ok(Some(out));
+        }
+        let outcome = match self.probation.get_mut(&id) {
+            Some((value, _, used)) if value.len() <= limit => {
+                let Some(out) = read(value)? else {
+                    return Ok(None);
+                };
+                if !*used {
+                    *used = true;
+                    return Ok(Some(out));
+                }
+                Some(out)
+            }
+            _ => None,
+        };
+        if let Some(out) = outcome {
+            let (value, seq, _) = self.probation.remove(&id).expect("probation entry");
+            self.probation_order.remove(&seq);
+            let charge = value.len() + OBJECT_CHARGE;
+            self.probation_charged = self.probation_charged.saturating_sub(charge);
+            self.epoch = self.epoch.saturating_add(1);
+            self.objects.insert(id, (value, self.epoch));
+            self.ages.insert((self.epoch, OBJECT, id), ());
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
     /// A cached object's canonical length, without a copy or a recency
     /// update (#272).
     pub(crate) fn canonical_len(&self, id: ObjectId) -> Option<usize> {
