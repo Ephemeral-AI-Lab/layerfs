@@ -4,12 +4,158 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::admin::route::resolve::{self, Target};
 use crate::data::file::{MAX_LINES, MAX_SAFE};
 
 /// One native worker call asks for one Store method.
 pub const OP: &str = "store.call";
+
+/// Why a CLI Store call eligible for host-worker inspection took the direct route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectReason {
+    NoLoginRevision,
+    ArgumentsRejected,
+    HostStopped,
+    EnvelopeExceeded,
+    MissingProject,
+    MethodNotAllowlisted,
+    StoreNotHostRoutable,
+    InputMaterialized,
+    UnexpectedDeferredInput,
+    SpoolFailed,
+    ChangesExceedBudget,
+}
+
+impl DirectReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLoginRevision => "no login_revision",
+            Self::ArgumentsRejected => "arguments not allowlisted",
+            Self::HostStopped => "host machine stopped",
+            Self::EnvelopeExceeded => "request exceeds host envelope",
+            Self::MissingProject => "missing project",
+            Self::MethodNotAllowlisted => "method not allowlisted",
+            Self::StoreNotHostRoutable => "store not host-routable",
+            Self::InputMaterialized => "input already materialized",
+            Self::UnexpectedDeferredInput => "unexpected deferred input",
+            Self::SpoolFailed => "spool failed",
+            Self::ChangesExceedBudget => "changes exceed worker budget",
+        }
+    }
+}
+
+/// Process-wide host-worker route counts by outcome and direct-fallback reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteCounts {
+    /// Calls served by the host worker.
+    pub worker: u64,
+    /// Direct fallbacks because a PostgreSQL Store record lacked `login_revision`.
+    pub direct_no_login_revision: u64,
+    /// Direct fallbacks because arguments fell outside the bounded allowlist.
+    pub direct_arguments_rejected: u64,
+    /// Direct fallbacks because the host machine was stopped.
+    pub direct_host_stopped: u64,
+    /// Direct fallbacks because the request exceeded the host envelope limit.
+    pub direct_envelope_exceeded: u64,
+    /// Direct fallbacks because a project-scoped read had an empty project.
+    pub direct_missing_project: u64,
+    /// Direct fallbacks because the Store method is not host-worker allowlisted.
+    pub direct_method_not_allowlisted: u64,
+    /// Direct fallbacks because the Store is not routable on this host.
+    pub direct_store_not_host_routable: u64,
+    /// Direct fallbacks because a `file.write`/`file.apply` input was already materialized.
+    pub direct_input_materialized: u64,
+    /// Direct fallbacks because a non-streaming write carried a deferred input.
+    pub direct_unexpected_deferred_input: u64,
+    /// Direct fallbacks because spooling a streamed input failed.
+    pub direct_spool_failed: u64,
+    /// Direct fallbacks because a `file.apply` list exceeded the worker budget.
+    pub direct_changes_exceed_budget: u64,
+    /// Direct fallbacks because no ready host worker was available (#833).
+    pub direct_worker_unavailable: u64,
+}
+
+struct AtomicRouteCounts {
+    worker: AtomicU64,
+    direct_no_login_revision: AtomicU64,
+    direct_arguments_rejected: AtomicU64,
+    direct_host_stopped: AtomicU64,
+    direct_envelope_exceeded: AtomicU64,
+    direct_missing_project: AtomicU64,
+    direct_method_not_allowlisted: AtomicU64,
+    direct_store_not_host_routable: AtomicU64,
+    direct_input_materialized: AtomicU64,
+    direct_unexpected_deferred_input: AtomicU64,
+    direct_spool_failed: AtomicU64,
+    direct_changes_exceed_budget: AtomicU64,
+    direct_worker_unavailable: AtomicU64,
+}
+
+static ROUTE_COUNTS: AtomicRouteCounts = AtomicRouteCounts {
+    worker: AtomicU64::new(0),
+    direct_no_login_revision: AtomicU64::new(0),
+    direct_arguments_rejected: AtomicU64::new(0),
+    direct_host_stopped: AtomicU64::new(0),
+    direct_envelope_exceeded: AtomicU64::new(0),
+    direct_missing_project: AtomicU64::new(0),
+    direct_method_not_allowlisted: AtomicU64::new(0),
+    direct_store_not_host_routable: AtomicU64::new(0),
+    direct_input_materialized: AtomicU64::new(0),
+    direct_unexpected_deferred_input: AtomicU64::new(0),
+    direct_spool_failed: AtomicU64::new(0),
+    direct_changes_exceed_budget: AtomicU64::new(0),
+    direct_worker_unavailable: AtomicU64::new(0),
+};
+
+/// Snapshot of process-wide host-worker route counts.
+pub fn route_counts() -> RouteCounts {
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    RouteCounts {
+        worker: load(&ROUTE_COUNTS.worker),
+        direct_no_login_revision: load(&ROUTE_COUNTS.direct_no_login_revision),
+        direct_arguments_rejected: load(&ROUTE_COUNTS.direct_arguments_rejected),
+        direct_host_stopped: load(&ROUTE_COUNTS.direct_host_stopped),
+        direct_envelope_exceeded: load(&ROUTE_COUNTS.direct_envelope_exceeded),
+        direct_missing_project: load(&ROUTE_COUNTS.direct_missing_project),
+        direct_method_not_allowlisted: load(&ROUTE_COUNTS.direct_method_not_allowlisted),
+        direct_store_not_host_routable: load(&ROUTE_COUNTS.direct_store_not_host_routable),
+        direct_input_materialized: load(&ROUTE_COUNTS.direct_input_materialized),
+        direct_unexpected_deferred_input: load(&ROUTE_COUNTS.direct_unexpected_deferred_input),
+        direct_spool_failed: load(&ROUTE_COUNTS.direct_spool_failed),
+        direct_changes_exceed_budget: load(&ROUTE_COUNTS.direct_changes_exceed_budget),
+        direct_worker_unavailable: load(&ROUTE_COUNTS.direct_worker_unavailable),
+    }
+}
+
+pub(crate) fn record_worker() {
+    ROUTE_COUNTS.worker.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_worker_unavailable() {
+    ROUTE_COUNTS
+        .direct_worker_unavailable
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_direct(worker: &str, op: &str, reason: DirectReason) {
+    let counter = match reason {
+        DirectReason::NoLoginRevision => &ROUTE_COUNTS.direct_no_login_revision,
+        DirectReason::ArgumentsRejected => &ROUTE_COUNTS.direct_arguments_rejected,
+        DirectReason::HostStopped => &ROUTE_COUNTS.direct_host_stopped,
+        DirectReason::EnvelopeExceeded => &ROUTE_COUNTS.direct_envelope_exceeded,
+        DirectReason::MissingProject => &ROUTE_COUNTS.direct_missing_project,
+        DirectReason::MethodNotAllowlisted => &ROUTE_COUNTS.direct_method_not_allowlisted,
+        DirectReason::StoreNotHostRoutable => &ROUTE_COUNTS.direct_store_not_host_routable,
+        DirectReason::InputMaterialized => &ROUTE_COUNTS.direct_input_materialized,
+        DirectReason::UnexpectedDeferredInput => &ROUTE_COUNTS.direct_unexpected_deferred_input,
+        DirectReason::SpoolFailed => &ROUTE_COUNTS.direct_spool_failed,
+        DirectReason::ChangesExceedBudget => &ROUTE_COUNTS.direct_changes_exceed_budget,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    layerfs_home::log::trace::route(worker, op, "direct", reason.as_str());
+}
 
 thread_local! {
     static CLI: Cell<bool> = const { Cell::new(false) };
@@ -355,9 +501,11 @@ pub(crate) fn routed(
     let checked = ReadMethod::of(method)?;
     let fields = SdkValue::Map(fields.to_vec());
     if !checked.accepts(&fields) {
+        record_direct(machine, method, DirectReason::ArgumentsRejected);
         return None;
     }
     if !checked.store_wide() && target.project.is_empty() {
+        record_direct(machine, method, DirectReason::MissingProject);
         return None;
     }
 
@@ -383,11 +531,21 @@ pub(crate) fn routed(
         Ok(paths) => paths,
         Err(error) => return Some(Err(error)),
     };
+    if !paths.request_fits(OP, &args) {
+        record_direct(machine, method, DirectReason::EnvelopeExceeded);
+        return None;
+    }
     // None also when no worker is ready: the read goes direct (#833)
-    paths
-        .request_fits(OP, &args)
-        .then(|| paths.call_validated(OP, args, |value| checked.valid_answer(value)))
-        .flatten()
+    match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
+        Some(outcome) => {
+            record_worker();
+            Some(outcome)
+        }
+        None => {
+            record_worker_unavailable();
+            None
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

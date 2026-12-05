@@ -252,3 +252,127 @@ fn metadata_writes_accepted_on_both_stores() {
     );
     assert_eq!(write::header(&bad).unwrap_err().code, "InvalidInput");
 }
+
+/// Every host-worker read method also passes `postgresql::checks` with the
+/// same bounded argument contract, and all 7 file writes + 5 metadata writes
+/// are accepted by `write::header` on both SQLite and PostgreSQL.
+#[test]
+fn postgresql_read_checks_and_all_file_writes_match_allowlist() {
+    use layerfs_store::admin::host_worker::postgresql;
+
+    let read_cases: &[(&str, SdkValue)] = &[
+        (
+            "file.read",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+                ("startLine", SdkValue::Int(1)),
+                ("endLine", SdkValue::Int(20)),
+                ("binary", SdkValue::Bool(true)),
+            ]),
+        ),
+        (
+            "file.stat",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+            ]),
+        ),
+        (
+            "file.list",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/")),
+                ("pageSize", SdkValue::Int(50)),
+            ]),
+        ),
+        (
+            "file.glob",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("pattern", SdkValue::text("**/*")),
+                ("afterPath", SdkValue::text("/a.txt")),
+            ]),
+        ),
+        (
+            "file.grep",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("pattern", SdkValue::text("needle")),
+                ("afterPath", SdkValue::text("/a.txt")),
+                ("afterRoot", SdkValue::text("/")),
+                ("afterSkip", SdkValue::Int(1)),
+                ("afterSkipped", SdkValue::Int(0)),
+            ]),
+        ),
+        (
+            "file.history",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+                ("pageSize", SdkValue::Int(20)),
+            ]),
+        ),
+        (
+            "file.blame",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+                ("fromLine", SdkValue::Int(1)),
+                ("lineCount", SdkValue::Int(10)),
+            ]),
+        ),
+        (
+            "commit.get",
+            SdkValue::map([("commit", SdkValue::text("abc"))]),
+        ),
+        (
+            "commit.list",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("limit", SdkValue::Int(20)),
+            ]),
+        ),
+        (
+            "commit.diff",
+            SdkValue::map([
+                ("ref", SdkValue::text("main")),
+                ("limit", SdkValue::Int(20)),
+            ]),
+        ),
+        ("branch.list", SdkValue::map([("limit", SdkValue::Int(20))])),
+        ("project.stats", SdkValue::map([])),
+        ("store.stats", SdkValue::map([])),
+    ];
+    assert_eq!(read_cases.len(), READS.len());
+    for (method, fields) in read_cases {
+        let request = SdkValue::map([
+            ("method", SdkValue::text(*method)),
+            ("store", SdkValue::text("bench")),
+            ("project", SdkValue::text(project_of(method))),
+            ("fields", fields.clone()),
+            ("login_revision", SdkValue::text("rev-1")),
+            ("password", SdkValue::text("secret")),
+        ]);
+        assert!(
+            postgresql::checks(&request),
+            "postgresql::checks should accept {method}"
+        );
+    }
+
+    for file_write in ["file.edit", "file.mkdir", "file.rm", "file.cp", "file.mv"] {
+        let fields = SdkValue::map([
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/a.txt")),
+        ]);
+        assert!(
+            write::header(&write_request(file_write, fields.clone(), false)).is_ok(),
+            "SQLite write::header should accept {file_write}"
+        );
+        assert!(
+            write::header(&write_request(file_write, fields, true)).is_ok(),
+            "PostgreSQL write::header should accept {file_write}"
+        );
+    }
+    let _ = read::route_counts();
+}

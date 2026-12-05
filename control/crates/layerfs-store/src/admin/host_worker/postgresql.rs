@@ -81,6 +81,9 @@ pub(crate) fn routed(
     method: &str,
     fields: &[(String, SdkValue)],
 ) -> Option<Outcome> {
+    use crate::admin::host_worker::read::{
+        record_direct, record_worker, record_worker_unavailable, DirectReason,
+    };
     use layerfs_machine::route::HostPaths;
 
     if !crate::admin::host_worker::read::cli() || layerfs_machine::in_process().is_none() {
@@ -91,16 +94,19 @@ pub(crate) fn routed(
     };
     let checked = read_method(method)?;
     let fields = SdkValue::Map(fields.to_vec());
+    let worker = layerfs_home::names::HOST_MACHINE;
     // a record connected before login revisions stays direct
-    let revision = target.record.login_revision()?;
-    if !checked.accepts(&fields)
-        || layerfs_machine::record::machine::MachineRecord::admit_host(
-            home,
-            layerfs_home::names::HOST_MACHINE,
-        )
-        .is_err()
-    {
+    let Some(revision) = target.record.login_revision() else {
+        record_direct(worker, method, DirectReason::NoLoginRevision);
+        return None;
+    };
+    if !checked.accepts(&fields) {
+        record_direct(worker, method, DirectReason::ArgumentsRejected);
+        return None;
+    }
+    if layerfs_machine::record::machine::MachineRecord::admit_host(home, worker).is_err() {
         // a stopped host machine keeps PostgreSQL calls direct (§8.1)
+        record_direct(worker, method, DirectReason::HostStopped);
         return None;
     }
     let saved = match crate::backend::postgresql::login::saved(&target.record) {
@@ -125,11 +131,21 @@ pub(crate) fn routed(
     if !paths.request_fits(OP, &args) {
         // it goes direct: the copy of the password it carries goes now
         layerfs_home::secret::wipe::value(args);
+        record_direct(worker, method, DirectReason::EnvelopeExceeded);
         return None;
     }
     // None: no ready worker, so the read goes direct (#833); the copy of
     // the password the request held went with it
-    paths.call_validated(OP, args, |value| checked.valid_answer(value))
+    match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
+        Some(outcome) => {
+            record_worker();
+            Some(outcome)
+        }
+        None => {
+            record_worker_unavailable();
+            None
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
