@@ -147,8 +147,12 @@ impl BaseView {
             });
         }
         let work = &mut InodeReadWork::default();
-        let values = lookup_many(self.client.as_ref(), self.table(), &serials, work)?;
+        let table = self.table();
+        let values = lookup_many(self.client.as_ref(), table, &serials, work)?;
         for ((name, serial), value) in page.entries.iter().zip(values) {
+            if let Some(value) = value {
+                self.client.remember_inode(table.root, *serial, value);
+            }
             let Some(value) = value.filter(|value| value.kind == InodeKind::RegularFile) else {
                 continue;
             };
@@ -180,9 +184,18 @@ impl BaseView {
         Ok(())
     }
     /// A serial the table does not hold is a logical absence.
+    /// A value a walk of this table already checked is answered from the
+    /// cache's inode memo, without walking the pages again.
     pub fn inode(&self, serial: u64) -> ContentResult<Resolved> {
+        let table = self.table();
+        if let Some(value) = self.client.remembered_inode(table.root, serial) {
+            return Ok(Resolved { serial, value });
+        }
         let work = &mut InodeReadWork::default();
-        let value = lookup(self.client.as_ref(), self.table(), serial, work)?;
+        let value = lookup(self.client.as_ref(), table, serial, work)?;
+        if let Some(value) = value {
+            self.client.remember_inode(table.root, serial, value);
+        }
         Ok(Resolved {
             serial,
             value: value.ok_or(ContentError::PathNotFound)?,

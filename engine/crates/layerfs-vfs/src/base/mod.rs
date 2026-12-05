@@ -3,6 +3,7 @@ pub(crate) mod batch;
 pub(crate) mod cache;
 pub(crate) mod fetch;
 pub(crate) mod file_facts;
+pub(crate) mod inode_memo;
 pub(crate) mod link_counts;
 pub(crate) mod read;
 pub(crate) mod streams;

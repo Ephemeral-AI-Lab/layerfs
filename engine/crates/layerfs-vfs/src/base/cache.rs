@@ -27,6 +27,9 @@ pub struct CanonicalCache {
     /// Decoded pages of objects this cache's clients authenticated, within
     /// their own fixed budget (#364).
     pub(crate) decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages,
+    /// Inode values walks of an inode table checked, by table and serial,
+    /// within their own fixed share of this allowance (#287).
+    pub(crate) inodes: crate::base::inode_memo::InodeMemo,
 }
 impl CanonicalCache {
     /// Selects one allowance, shared across all clients retaining this owner.
@@ -47,6 +50,7 @@ impl CanonicalCache {
                 work: crate::ClientWork::default(),
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),
+            inodes: crate::base::inode_memo::InodeMemo::new(bytes),
         }
     }
     /// Cumulative shared-owner counters and current logical cache charge.
