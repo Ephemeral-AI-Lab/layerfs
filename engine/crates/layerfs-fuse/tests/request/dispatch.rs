@@ -203,7 +203,20 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
 }
 #[test]
 fn last_request_completion_after_stop_receive_wakes_wait_quiescent_promptly() {
-    let f = Fixture::new("quiescent-wake");
+    wait_for_last_request(true);
+}
+
+#[test]
+fn last_request_completion_wakes_wait_quiescent_while_receiving() {
+    wait_for_last_request(false);
+}
+
+fn wait_for_last_request(stop_first: bool) {
+    let f = Fixture::new(if stop_first {
+        "quiescent-wake-stopped"
+    } else {
+        "quiescent-wake-receiving"
+    });
     let mount = f.mounts[0].clone();
     let event = Arc::new(Event::default());
     let release = Release(event.clone());
@@ -223,7 +236,9 @@ fn last_request_completion_after_stop_receive_wakes_wait_quiescent_promptly() {
     });
     receive.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(f.mounts[0].work().unwrap().active, 1);
-    f.mounts[0].stop_receive().unwrap();
+    if stop_first {
+        f.mounts[0].stop_receive().unwrap();
+    }
 
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(30));
@@ -242,5 +257,9 @@ fn last_request_completion_after_stop_receive_wakes_wait_quiescent_promptly() {
         elapsed < Duration::from_secs(2),
         "wait_quiescent must wake promptly once the last request finishes, elapsed={elapsed:?}"
     );
+    assert_eq!(work.terminal, stop_first);
+    if !stop_first {
+        f.mounts[0].stop_receive().unwrap();
+    }
     f.mounts[0].finish().unwrap();
 }

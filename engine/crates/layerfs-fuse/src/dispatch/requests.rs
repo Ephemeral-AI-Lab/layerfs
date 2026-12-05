@@ -22,6 +22,7 @@ struct State {
     work: MountWork,
     failures: Vec<Failure>,
     threads: Vec<thread::Thread>,
+    quiescent_waiters: usize,
     finished: bool,
 }
 struct Shared {
@@ -73,6 +74,7 @@ impl MountRequests {
                     work: MountWork::default(),
                     failures: Vec::new(),
                     threads: Vec::new(),
+                    quiescent_waiters: 0,
                     finished: false,
                 }),
                 changed: Condvar::new(),
@@ -140,15 +142,18 @@ impl MountRequests {
     }
     /// Waits until no request is active or `deadline` elapses.
     ///
-    /// Precondition: returns promptly only once `stop_receive` or `stop_service`
-    /// has run. Without that, it still returns `active == 0`, but only at its
-    /// deadline.
+    /// Before receiving stops, this observes an idle point and new requests
+    /// can still arrive.
     pub fn wait_quiescent(&self, deadline: Instant) -> Result<MountWork, DispatchError> {
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
+        if state.work.active == 0 {
+            return Ok(state.work);
+        }
+        state.quiescent_waiters += 1;
         while state.work.active != 0 && Instant::now() < deadline {
             state = self
                 .shared
@@ -157,6 +162,7 @@ impl MountRequests {
                 .map_err(|_| DispatchError::Failed)?
                 .0;
         }
+        state.quiescent_waiters -= 1;
         Ok(state.work)
     }
     pub fn finish(&self) -> Result<(), DispatchError> {
@@ -202,7 +208,7 @@ impl Received {
         {
             state.threads.swap_remove(index);
         }
-        state.work.active == 0 && state.work.terminal
+        state.work.active == 0 && state.quiescent_waiters != 0
     }
     pub fn request(self, input_bytes: usize) -> Result<RequestOwner, InputFailure> {
         if input_bytes > super::MAX_INPUT_BYTES {
