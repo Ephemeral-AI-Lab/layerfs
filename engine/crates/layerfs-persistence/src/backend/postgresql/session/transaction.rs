@@ -234,7 +234,9 @@ impl Transaction<'_> {
         }
         let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b.as_ref()).collect();
         let result = state.client.query(&statement, &refs);
+        let mut returned_bytes = 0u64;
         let result = self.checked(result).and_then(|rows| {
+            returned_bytes = rows.iter().map(rows::row_bytes).sum();
             let mut records = rows
                 .iter()
                 .map(rows::record)
@@ -249,6 +251,7 @@ impl Transaction<'_> {
         work.statement_ns += start.elapsed().as_nanos() as u64;
         if let Ok(rows) = &result {
             work.returned_rows += rows.len() as u64;
+            work.returned_bytes += returned_bytes;
         }
         result
     }
@@ -278,6 +281,7 @@ impl Transaction<'_> {
         work.statement_ns += start.elapsed().as_nanos() as u64;
         if let Ok(rows) = &result {
             work.returned_rows += rows.len() as u64;
+            work.returned_bytes += rows.iter().map(rows::row_bytes).sum::<u64>();
         }
         result
     }
@@ -314,6 +318,7 @@ impl Transaction<'_> {
             Reply::Rows(rows) => {
                 check_typed_fence(&rows, self.fence)?;
                 work.returned_rows += rows.len() as u64;
+                work.returned_bytes += rows.iter().map(rows::row_bytes).sum::<u64>();
                 Ok(rows)
             }
             Reply::Messages(_) => Err(BackendError::Integrity),

@@ -499,10 +499,13 @@ pub(crate) struct Session {
 /// it was taken shared.
 pub(crate) type SessionKey = (i64, bool);
 
-/// Connections opened and round trips made on the lane connection.
+/// Connections opened and round trips made outside the session state lock
+/// (the publication-lane connection and short-lived pooler probes).
 #[derive(Default)]
 pub(crate) struct LaneWork {
     pub(crate) connects: AtomicU64,
+    pub(crate) connect_ns: AtomicU64,
+    pub(crate) probe_connects: AtomicU64,
     pub(crate) round_trips: AtomicU64,
 }
 
@@ -510,6 +513,15 @@ impl LaneWork {
     pub(crate) fn add(&self, connects: u64, round_trips: u64) {
         self.connects.fetch_add(connects, Ordering::Relaxed);
         self.round_trips.fetch_add(round_trips, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_connect_ns(&self, connect_ns: u64) {
+        self.connect_ns.fetch_add(connect_ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_probe(&self, connect_ns: u64) {
+        self.probe_connects.fetch_add(1, Ordering::Relaxed);
+        self.connect_ns.fetch_add(connect_ns, Ordering::Relaxed);
     }
 }
 
@@ -523,13 +535,16 @@ impl Session {
     ) -> Result<Self, BackendError> {
         let settings = Settings::new(selection)?;
         let connector = Connector::new(selection, false)?;
+        let started = Instant::now();
         let client = super::driver::Driver::diagnostic_admitted(
             selection, deadline, admission, resolver, cancelled,
         )
         .map_err(|error| error.backend())?;
+        let mut state = State::diagnostic(client);
+        state.work.connect_ns = started.elapsed().as_nanos() as u64;
         Ok(Self {
             admission: Admission::default(),
-            state: Mutex::new(State::diagnostic(client)),
+            state: Mutex::new(state),
             lane: Mutex::new(None),
             writable: false,
             paired_immutable_reads: false,
@@ -559,7 +574,9 @@ impl Session {
     ) -> Result<Self, BackendError> {
         let settings = Settings::new(selection)?;
         let connector = Connector::new(selection, writable)?;
+        let started = Instant::now();
         let client = connector.connect_ordinary()?;
+        let connect_ns = started.elapsed().as_nanos() as u64;
         Ok(Self {
             admission: Admission::default(),
             state: Mutex::new(State {
@@ -569,6 +586,7 @@ impl Session {
                 // The connection; the open's check reads the server version.
                 work: SqlWork {
                     connects: 1,
+                    connect_ns,
                     ..SqlWork::default()
                 },
                 backend: None,
@@ -630,6 +648,11 @@ impl Session {
         }
         let work = &mut state.work;
         work.returned_rows += groups.iter().map(|g| g.len() as u64).sum::<u64>();
+        work.returned_bytes += groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .map(rows::simple_row_bytes)
+            .sum::<u64>();
         if transaction {
             work.transactions += 1;
             work.commits += 1;
@@ -713,9 +736,13 @@ impl Session {
         opened_pid: i64,
         nonce: &str,
     ) -> Result<(), BackendError> {
+        let started = Instant::now();
         let row = self.connector.one_row(
             "SELECT pg_backend_pid()::bigint, current_setting('layerfs.session_probe', true)",
-        )?;
+        );
+        self.lane_work
+            .add_probe(started.elapsed().as_nanos() as u64);
+        let row = row?;
         let probe_pid: i64 = row.try_get(0).map_err(|_| BackendError::Integrity)?;
         let probe_value: Option<String> = row.try_get(1).map_err(|_| BackendError::Integrity)?;
         if probe_pid == opened_pid || probe_value.as_deref() == Some(nonce) {
@@ -791,7 +818,9 @@ impl Session {
 
     /// One new mount admission peer: its connection and its backend read.
     fn open_mount_peer(&self) -> Result<Arc<Session>, BackendError> {
+        let started = Instant::now();
         let client = self.connector.connect_ordinary()?;
+        let connect_ns = started.elapsed().as_nanos() as u64;
         let peer = Arc::new(Session {
             admission: Admission::default(),
             state: Mutex::new(State {
@@ -800,6 +829,7 @@ impl Session {
                 quarantined: false,
                 work: SqlWork {
                     connects: 1,
+                    connect_ns,
                     ..SqlWork::default()
                 },
                 backend: None,
@@ -856,6 +886,8 @@ impl Session {
             let state = self.state.lock().map_err(|_| BackendError::Unknown)?;
             let mut work = state.work;
             work.connects += self.lane_work.connects.load(Ordering::Relaxed);
+            work.connect_ns += self.lane_work.connect_ns.load(Ordering::Relaxed);
+            work.probe_connects += self.lane_work.probe_connects.load(Ordering::Relaxed);
             work.round_trips += self.lane_work.round_trips.load(Ordering::Relaxed);
             work
         };

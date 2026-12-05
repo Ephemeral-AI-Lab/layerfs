@@ -8,7 +8,8 @@
 //! `work`, 100 `file.write` Commits. Then each case runs on a **new Store
 //! open** (`.cold`: every session connects and prepares at first use, no
 //! object cached), and the same call once more on that open (`.warm`: what a
-//! repeated call costs with today's 64 KiB object cache and the sessions'
+//! repeated call costs with this harness's 64 KiB object cache — production
+//! `StoreService` uses `SDK_CACHE_BYTES` = 16 MiB — and the sessions'
 //! prepared statements). Last, one `project.hide_path` puts a marker on
 //! the project, and three `hidden.*` cases run cold with markers present,
 //! so a skipped walk cannot hide a regression.

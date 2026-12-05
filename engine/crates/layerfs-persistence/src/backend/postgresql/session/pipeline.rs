@@ -381,6 +381,20 @@ impl Session {
                 Err(_) => 0,
             })
             .sum::<u64>();
+        work.returned_bytes += replies
+            .iter()
+            .map(|reply| match reply {
+                Ok(Reply::Rows(rows)) => rows.iter().map(super::rows::row_bytes).sum::<u64>(),
+                Ok(Reply::Messages(messages)) => messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        SimpleQueryMessage::Row(row) => Some(super::rows::simple_row_bytes(row)),
+                        _ => None,
+                    })
+                    .sum::<u64>(),
+                Err(_) => 0,
+            })
+            .sum::<u64>();
         let partial = flight.sent < requests.len();
         let failed = replies.iter().any(Result::is_err);
         let ending = match lost_reply {
