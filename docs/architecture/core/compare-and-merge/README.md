@@ -146,6 +146,11 @@ Paths are not stored in the tree, so a changed inode must be named.
 | `locate` | no hints, or hints could not name every inode | `limit` directories listed (breadth first); unnamed serials are absent | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `name_from_hints` | caller passes `BindingHints` (the engine's history catalog) | fewer checked bindings than `namespace_ref_count`, depth 4,096, or more than 1,024 paths per inode | [`named.rs`](../../../../core/crates/layerfs-content/src/compare/named.rs) |
 
+The breadth-first walk checks candidate serials as each 256-name window arrives.
+It constructs paths only for requested serials and directories it can still visit
+and stops as soon as every requested serial has its first name. At most 4,096
+pending names share a child-kind lookup when the walk still needs directories.
+
 A hint counts only when the tree binds that name to that serial, so a stale
 hint can make naming give up, never give a wrong path.
 

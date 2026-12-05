@@ -95,6 +95,29 @@ A Sandbox whose machine, or which itself, is not ready is named in
 the daemon. Rows are ordered by Sandbox, then name; the cursor carries
 `--sandbox`.
 
+The caller passes the cursor and page budget to each record owner. Each
+returns its ordered prefix and whether it found another row. The caller
+merges those prefixes, since Sandbox names on different machines can
+interleave. A failure is reported on the page that reaches its Sandbox,
+including when the Sandbox that supplied the cursor becomes unavailable.
+
+The owner seeks the name (the path for a legacy unnamed Workspace) in
+a private, rebuildable ordered index beside the Sandbox's `workspace/`
+folder. The ID-named mount records remain authoritative. Atomic record
+replacement and removal change the directory's identity or timestamps.
+On Linux and macOS the disposable index is an offset table followed by
+ordered filename/name pairs. A page binary-searches this file. Its builder
+sorts up to 256 keys and 32 KiB of name/filename bytes in memory, spilling
+larger inventories to a private temporary SQLite sorter with a 256 KiB
+pager cache target. A rename publishes the complete file; a seal names the
+source directory and the exact index file. Only a matching index written
+on a strictly later filesystem tick is reused. Mounts and unmounts continue
+while a stable inventory is indexed; an ambiguous start tick requires the
+Sandbox lock to build that index. A read-only or busy home can answer from
+the records, keeping only enough keys for the remaining page and lookahead.
+The same scan serves platforms without these directory identity and time
+facts. A matching index needs payload reads only for the page and lookahead.
+
 ```console
 $ layerfs workspace list
 {"items":[{"workspace":"tests:agent","branch":"agent"}]}
@@ -555,8 +578,9 @@ state holds. A Drain the daemon refuses (phase `drain`: `Busy` for an open
 file renamed or removed, `Failed` for a failed write-out) does not fail the
 status: the Status is still read,
 and the long form's `drain` carries the refusal's message (null otherwise)
-([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer to one folder within the same
-read. It changes nothing, is answered while a `sandbox create` or `remove`
+([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer within the same read. An inode change uses one
+visible name within the selection. Binding additions, removals and replacements
+are reported by the changed name. `partial` also marks incomplete path searches. It changes nothing, is answered while a `sandbox create` or `remove`
 holds the Sandbox, and is the read after an uncertain `exec` or `commit`.
 
 Run on macOS (`macos-host`) with a debug build:
@@ -604,8 +628,11 @@ while `next_cursor` still leads on; read until it is null. A page that
 holds only some bindings streams the rest of them (at most 262,144),
 keeping only which inode each binds, so a name whose folder was made or
 renamed on another page still has its path, and a changed inode a binding
-names is listed once, by that binding. `partial: true` when a row's path
-was not found. A base file changed and then removed can be listed twice,
+names is listed once, by that binding when it is in scope. A changed inode
+without an in-scope binding row is reported by one visible name under `--path`,
+including when another hard link to that inode lies outside the selected path.
+A completed search with no visible name yields no row. `partial: true` reports
+an incomplete path search or unread bindings. A base file changed and then removed can be listed twice,
 `removed` on its whiteout's page and `modified` on a later one; the first
 listed is the change. Like `status`, it is answered while a `sandbox
 create` or `remove` holds the Sandbox and starts no machine; a worker of an

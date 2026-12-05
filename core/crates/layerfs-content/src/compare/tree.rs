@@ -23,6 +23,8 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Names one listing request returns.
 const LISTING_WINDOW: usize = 256;
+/// At most sixteen name windows share one batched child-kind lookup.
+const KIND_WINDOW: usize = LISTING_WINDOW * 16;
 
 /// One checked root's inode table, decoded once.
 #[derive(Clone, Copy, Debug)]
@@ -496,21 +498,48 @@ pub fn locate(
         let Some(value) = tree.value(reader, directory)? else {
             continue;
         };
+        let mut after = None;
         let mut children = Vec::new();
-        list_directory(reader, value.content_root, |name, serial| {
-            children.push((join(&path, name), serial));
-            Ok(true)
-        })?;
-        let serials = children
-            .iter()
-            .map(|(_, serial)| *serial)
-            .collect::<Vec<_>>();
-        for ((child, serial), value) in children.into_iter().zip(tree.values(reader, &serials)?) {
-            if wanted.contains(&serial) {
-                found.entry(serial).or_insert_with(|| child.clone());
+        let mut work = DirectoryReadWork::default();
+        loop {
+            let page = list_after(
+                reader,
+                DirectoryRoot(value.content_root),
+                after.as_ref(),
+                LISTING_WINDOW,
+                LISTING_WINDOW * 300,
+                &mut work,
+            )?;
+            for (name, serial) in &page.entries {
+                if wanted.contains(serial) {
+                    found.entry(*serial).or_insert_with(|| join(&path, name));
+                    if found.len() == wanted.len() {
+                        return Ok(found);
+                    }
+                }
             }
-            if value.is_some_and(|value| value.kind == InodeKind::Directory) {
-                queue.push_back((serial, child));
+            // Name matches stop on their own page. Classify remaining children
+            // in bounded groups so a late hit or miss on a remote Store does
+            // not demand the inode table anew for every name window.
+            if queue.len() < limit - listed {
+                children.extend(page.entries);
+                if children.len() >= KIND_WINDOW || page.continuation.is_none() {
+                    let serials: Vec<_> = children.iter().map(|(_, serial)| *serial).collect();
+                    for ((name, serial), value) in
+                        children.drain(..).zip(tree.values(reader, &serials)?)
+                    {
+                        if value.is_some_and(|value| value.kind == InodeKind::Directory) {
+                            queue.push_back((serial, join(&path, &name)));
+                            if queue.len() == limit - listed {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            match page.continuation {
+                Some(next) => after = Some(next),
+                None => break,
             }
         }
     }
