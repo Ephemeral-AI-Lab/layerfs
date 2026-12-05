@@ -20,7 +20,8 @@
 //! Refused before any effect while anything runs in the home: an open
 //! host-machine Sandbox (its record has a runtime `id` or an `op`; the
 //! host environment only while a daemon of it runs), a live
-//! Store lease, or the host worker. It holds the home lock throughout.
+//! Store lease, a backup restore downloading into it, or the host worker.
+//! It holds the home lock throughout.
 use layerfs_home::disk::layout::{detect, Layout, INTEGRATION, LAYOUT_VERSION, OWN};
 use layerfs_home::disk::{paths, private_dir, read_record, write_record};
 use layerfs_home::reply::outcome::{failed, refused, with_fix, Outcome};
@@ -268,7 +269,7 @@ fn same_filesystem(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Refuses while anything runs in the home: the host worker, a live Store
-/// lease or an open host-machine Sandbox.
+/// lease, a restore downloading into it or an open host-machine Sandbox.
 fn nothing_runs(home: &Path) -> Result<()> {
     for lock in [
         paths::host_worker_startup_lock(home),
@@ -298,6 +299,15 @@ fn nothing_runs(home: &Path) -> Result<()> {
                 ),
             ));
         }
+    }
+    if let Some(dir) = layerfs_store::backup::jobs::restore::downloading(home)? {
+        return Err(refused(
+            "InUse",
+            format!(
+                "a backup restore is downloading into {}; let it end, then move the home",
+                dir.display()
+            ),
+        ));
     }
     let mut open = Vec::new();
     for name in paths::names(&home.join("sandbox")).map_err(failed)? {

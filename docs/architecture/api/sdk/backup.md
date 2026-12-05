@@ -266,6 +266,8 @@ a Store leaves it `broken` `unresolved` until `layerfs store get <store>
 --with live` settles it; a killed restore's staging folder is removed by the
 next restore
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
+A restore holds the lock of its staging folder until it ends, and
+`home.move` refuses `InUse` while it is held.
 
 | Refusal | When |
 | --- | --- |
