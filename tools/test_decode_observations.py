@@ -119,9 +119,12 @@ class DecoderTests(unittest.TestCase):
         new = list(range(14))
         current = list(range(15))
         lines = [
-            *group(10), row(10, 10, 0, old),
-            *group(11), row(11, 10, 0, new),
-            *group(12), row(12, 10, 0, current),
+            *group(10),
+            row(10, 10, 0, old),
+            *group(11),
+            row(11, 10, 0, new),
+            *group(12),
+            row(12, 10, 0, current),
         ]
         decoded = {g["call"]: g["sections"]["immutable_cache"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[10]["seeded_lengths"], 9)
