@@ -27,6 +27,10 @@ pub(crate) fn inode_values_pair(
     let [(left_lo, left_hi), (right_lo, right_hi)] = ordinals.map(value_ranges);
     let skip: [i64; 0] = [];
     let sql = values_sql(tx.schema);
+    // At most one returned block per named ordinal. Charge extra for the
+    // scalar fields and row framing, as in the paired provider admission.
+    let reply_bytes =
+        ordinals.map(|asked| (asked.len() * (crate::storage::blocks::BODY_LIMIT + 64)) as u64);
     let replies = tx.typed_pair(
         &sql,
         [
@@ -34,6 +38,7 @@ pub(crate) fn inode_values_pair(
             &[&right_lo, &right_hi, &skip.as_slice()],
         ],
         [(left_lo.len() * 16) as u64, (right_lo.len() * 16) as u64],
+        reply_bytes,
     )?;
     for ((asked, out), answer) in ordinals.into_iter().zip(out).zip(replies) {
         let rows = answer?;
