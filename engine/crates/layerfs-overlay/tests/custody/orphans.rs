@@ -1005,7 +1005,7 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
     assert_eq!(db.deferred_orphan_counts(), (0, 1));
     assert_eq!(db.resources().unwrap().open.orphan_files, 0);
 
-    // 2) Rollback of an UNLINK job after deferring restores entry and deferred count.
+    // 2) A payload failure before deferral leaves no orphan entry.
     let temp_tight = Temp::new();
     let tight = Overlay::create(
         &temp_tight.0.join("overlay.sqlite"),
@@ -1020,8 +1020,7 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
     let tsource = tight.acquire_base_source(1).unwrap();
     kernel_lookup_file(&tight, tmount, 21, 64);
 
-    // Include an oversized payload write on a second serial so the UNLINK
-    // job fails and rolls back after `put_inode_domain` / `detach_orphan`.
+    // The oversized payload on another serial fails before the detach pass.
     let mut big = plain(22, WRITE_WINDOW as u64, 1);
     big.born = 1;
     let err = tight.apply(
@@ -1044,6 +1043,97 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
     tight.release_base_source(tsource).unwrap();
     tight.close().unwrap();
 
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn rejected_kernel_entry_rolls_back_a_lookup_only_detach() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([186; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    // A different orphan already occupies the deferred index.
+    kernel_lookup_file(&db, mount, 20, 128);
+    unlink_with_lookup(&db, source, 20, 128);
+    let retained = db.source_inode(source, 20).unwrap().unwrap();
+    assert_eq!((retained.nlink, retained.size), (0, 128));
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+
+    let serial = 21;
+    let name = b"victim";
+    let linked = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![plain(serial, 64, 1)],
+                directory_entries: vec![DirectoryEntryChange {
+                    parent: 1,
+                    name: name.to_vec(),
+                    binding: Binding::Bound {
+                        serial,
+                        inherited: false,
+                    },
+                }],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(linked).unwrap();
+    kernel_lookup_file(&db, mount, serial, 64);
+    let before_inode = db.source_inode(source, serial).unwrap().unwrap();
+    let before_binding = db.directory_entry(1, name).unwrap().unwrap();
+    let before_revision = db.state().unwrap().revision;
+    let before_work = db.diagnostics();
+
+    // The mutation unlinks the inode, then attempts an entry reply. Entry
+    // validation runs after apply_checked has staged the lookup-only detach.
+    let failed = db.mutate_kernel_visit(mount, 1, 1, None, |rows, _| {
+        let mut removed = rows.inode(serial)?.unwrap();
+        removed.nlink = 0;
+        Ok(Some((
+            Changes {
+                detached: Some(serial),
+                inodes: vec![removed],
+                directory_entries: vec![DirectoryEntryChange {
+                    parent: 1,
+                    name: name.to_vec(),
+                    binding: Binding::Removed { inherited: false },
+                }],
+                ..Changes::default()
+            },
+            KernelEffect::Entry {
+                serial,
+                parent: 1,
+                directory: false,
+            },
+        )))
+    });
+    assert!(matches!(
+        failed,
+        Err(OverlayError::Invalid("kernel entry final"))
+    ));
+    let work = db.diagnostics().since(&before_work);
+    assert_eq!(work.statements[StatementKind::Begin as usize].executions, 1);
+    assert_eq!(
+        work.statements[StatementKind::Rollback as usize].executions,
+        1
+    );
+
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.source_inode(source, 20).unwrap(), Some(retained));
+    assert_eq!(db.source_inode(source, serial).unwrap(), Some(before_inode));
+    assert_eq!(db.directory_entry(1, name).unwrap(), Some(before_binding));
+    assert_eq!(db.state().unwrap().revision, before_revision);
+    let now = db.resources().unwrap();
+    assert_eq!(now.open.orphan_files, 1);
+    assert_eq!(now.counts.reply_tickets, 0);
+
+    db.kernel_forget(mount, serial, 1).unwrap();
+    db.kernel_forget(mount, 20, 1).unwrap();
+    maintain(&db);
     db.release_base_source(source).unwrap();
     db.close().unwrap();
 }
