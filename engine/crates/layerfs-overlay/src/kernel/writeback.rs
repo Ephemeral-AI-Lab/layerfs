@@ -55,7 +55,7 @@ impl Overlay {
         let mut serials = self.kernel_write_handles()?;
         let open = self.open.borrow();
         serials.retain(|serial| {
-            i64::try_from(*serial).is_ok_and(|key| !open.orphans.rows.contains_key(&key))
+            i64::try_from(*serial).is_ok_and(|key| !open.orphans.owners.rows.contains_key(&key))
         });
         Ok(serials)
     }

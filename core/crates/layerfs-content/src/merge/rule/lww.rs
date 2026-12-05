@@ -37,6 +37,8 @@ pub struct Rule {
     pub pattern: String,
     negated: bool,
     anchored: bool,
+    name_only: bool,
+    literal_name: bool,
     tokens: Vec<Token>,
 }
 
@@ -129,7 +131,7 @@ impl Rules {
         let mut rows = Rows::default();
         self.rules
             .iter()
-            .rfind(|rule| rule.matches(&path, false, &mut rows))
+            .rfind(|rule| rule.matches_path_or_parent(&path, &mut rows))
             .filter(|rule| !rule.negated)
     }
 }
@@ -162,6 +164,8 @@ fn parse(line: &str) -> Rule {
     let body = body.strip_suffix('/').unwrap_or(body);
     let anchored = body.contains('/');
     let body = body.strip_prefix('/').unwrap_or(body);
+    let name_only = !anchored && !body.contains("**");
+    let literal_name = name_only && !body.contains(['*', '?']);
     let mut tokens = Vec::new();
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
@@ -188,6 +192,8 @@ fn parse(line: &str) -> Rule {
         pattern: line.to_owned(),
         negated,
         anchored,
+        name_only,
+        literal_name,
         tokens,
     }
 }
@@ -201,32 +207,54 @@ impl Rule {
     /// True when the pattern matches the whole absolute path, not only one
     /// of its parent directories.
     pub fn matches_path(&self, path: &str) -> bool {
-        let path: Vec<char> = path.trim_start_matches('/').chars().collect();
-        self.matches(&path, true, &mut Rows::default())
-    }
-
-    /// Matches a whole run of names: starting at the path start (anchored) or
-    /// after any `/`, ending at the path end or, unless `whole`, before a `/`.
-    fn matches(&self, path: &[char], whole: bool, rows: &mut Rows) -> bool {
-        if self.matches_from(path, 0, whole, rows) {
-            return true;
+        let mut path = path.trim_start_matches('/');
+        if self.name_only {
+            // Only the last name can reach the path end without consuming a slash.
+            path = path.rsplit('/').next().unwrap_or_default();
+            if self.literal_name {
+                return self.matches_literal(path.chars());
+            }
         }
-        !self.anchored
-            && (0..path.len())
-                .filter(|&i| path[i] == '/')
-                .any(|i| self.matches_from(path, i + 1, whole, rows))
+        let path: Vec<char> = path.chars().collect();
+        self.matches_positions(&path, true, &mut Rows::default())
     }
 
-    /// The positions each token reaches from `start`, in two rows reused
-    /// across tokens, starts and rules; it stops at the first token that
-    /// reaches none, after which no later token can reach one (#273).
-    fn matches_from(&self, path: &[char], start: usize, whole: bool, rows: &mut Rows) -> bool {
+    fn matches_path_or_parent(&self, path: &[char], rows: &mut Rows) -> bool {
+        if self.name_only {
+            return path.split(|&c| c == '/').any(|name| {
+                if self.literal_name {
+                    self.matches_literal(name.iter().copied())
+                } else {
+                    self.matches_positions(name, true, rows)
+                }
+            });
+        }
+        self.matches_positions(path, false, rows)
+    }
+
+    fn matches_literal(&self, mut name: impl Iterator<Item = char>) -> bool {
+        self.tokens
+            .iter()
+            .all(|token| matches!(token, Token::Char(c) if name.next() == Some(*c)))
+            && name.next().is_none()
+    }
+
+    /// Every token advances the union of the eligible starts in two reused rows.
+    /// If a token reaches no position, later tokens cannot reach one.
+    fn matches_positions(&self, path: &[char], whole: bool, rows: &mut Rows) -> bool {
         let n = path.len();
         let Rows { current, next } = rows;
         current.clear();
         current.resize(n + 1, false);
-        current[start] = true;
-        let mut first = Some(start);
+        current[0] = true;
+        if !self.anchored && !self.name_only {
+            for (p, &c) in path.iter().enumerate() {
+                if c == '/' {
+                    current[p + 1] = true;
+                }
+            }
+        }
+        let mut first = Some(0);
         for token in &self.tokens {
             let Some(from) = first else {
                 return false;
@@ -245,18 +273,13 @@ impl Rule {
                     }
                 }
                 Token::Name => {
-                    let mut p = from;
-                    while p <= n {
-                        if current[p] {
-                            next[p] = true;
-                            let mut q = p;
-                            while q < n && path[q] != '/' {
-                                q += 1;
-                                next[q] = true;
-                            }
-                        }
-                        p += 1;
+                    let mut reached = false;
+                    for p in from..n {
+                        reached |= current[p];
+                        next[p] = reached;
+                        reached &= path[p] != '/';
                     }
+                    next[n] = reached || current[n];
                 }
                 Token::Any => next[from..].fill(true),
                 Token::Directories => {

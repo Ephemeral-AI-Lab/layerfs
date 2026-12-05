@@ -186,6 +186,12 @@ It serves until `machine.stop`: it never stops by itself
 | answer lost (the connection closed: the operation panicked, or the caller read nothing for 30 s) | `Unknown`, "it may have run, and was not resent" | yes |
 | a read-only operation panicked before its first event | `Failed`, naming `worker.log` | yes |
 
+A bounded read keeps the cause through the ordinary worker route. An expired
+socket wait, a connection lost before a usable answer, and a refusal frame
+are distinct. Workspace listing reports `timeout`, `lost`, or the refusal
+(`busy` for `Busy`, otherwise `refused`) for each affected Sandbox. A
+worker-supplied message remains available verbatim.
+
 Only `Unreached` lets `machine start` (and `layerfs_machine::running`)
 start a machine, and then only when no worker is recorded or the provider
 reports the machine not running ([Lifecycle](#lifecycle)). A ping

@@ -5,6 +5,7 @@ pub(crate) mod fetch;
 pub(crate) mod file_facts;
 pub(crate) mod link_counts;
 pub(crate) mod read;
+pub(crate) mod streams;
 pub(crate) use batch::BaseFiles;
 pub use link_counts::DIRECTORY_COUNT_CAPACITY;
 pub(crate) use link_counts::REMEMBERED_DIRECTORIES;

@@ -1,5 +1,62 @@
 //! §8 compaction types and constants: the dead totals, the op row and the built/swapped run.
 
+use layerfs_history::error::HistoryError;
+
+/// A PostgreSQL compaction failure, including the known result of a round
+/// whose final intent release refused or did not answer.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PostgresCompactError {
+    /// A failure before the final intent release.
+    History(HistoryError),
+    /// The mark-only result or rebuild is settled, but release did not succeed.
+    Release {
+        /// The settled round's operation ID.
+        op_id: [u8; 16],
+        /// The installed Store generation, unchanged on the mark-only path.
+        generation: u64,
+        /// The original release failure.
+        error: HistoryError,
+    },
+}
+
+impl PostgresCompactError {
+    pub(crate) fn history(&self) -> &HistoryError {
+        match self {
+            Self::History(error) | Self::Release { error, .. } => error,
+        }
+    }
+
+    pub(crate) fn into_history(self) -> HistoryError {
+        match self {
+            Self::History(error) | Self::Release { error, .. } => error,
+        }
+    }
+}
+
+impl From<HistoryError> for PostgresCompactError {
+    fn from(error: HistoryError) -> Self {
+        Self::History(error)
+    }
+}
+
+impl std::fmt::Display for PostgresCompactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::History(error) => error.fmt(f),
+            Self::Release { op_id, generation, error } => write!(
+                f, "compaction {} settled at generation {generation}, but intent release did not finish: {error}",
+                super::op::hex(op_id)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PostgresCompactError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.history())
+    }
+}
+
 /// The §3 rebuild threshold: rebuild when dead * 10 >= stored.
 pub(crate) const THRESHOLD: u64 = 10;
 
@@ -28,6 +85,7 @@ pub(crate) struct DeadTotals {
 /// One compaction op row, as the next call judges it.
 #[derive(Clone, Debug)]
 pub(crate) struct OpRow {
+    pub(crate) op_id: Option<[u8; 16]>,
     pub(crate) generation: i64,
     pub(crate) phase: String,
     pub(crate) artifact: Option<String>,

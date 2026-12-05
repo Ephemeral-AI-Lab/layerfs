@@ -12,6 +12,8 @@ use super::op::stage;
 use super::receipt::report;
 use super::types::DeadTotals;
 use super::types::OpRow;
+use super::types::PostgresCompactError;
+use crate::backend::postgresql::history::release::release_compaction;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::seam::Param;
 use crate::gc::compact::CompactPath;
@@ -20,13 +22,11 @@ use crate::gc::compact::CompactResidue;
 use crate::gc::metrics::CompactPhase;
 use crate::gc::metrics::RunMetrics;
 use crate::HistoryProvider;
-use crate::PostgresHandles;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
 use layerfs_history::error::OpConflict;
 use layerfs_history::records::GcIntentKind;
 use layerfs_history::records::GcScopeKind;
-use layerfs_history::HistoryCatalog;
 use std::sync::Arc;
 
 /// The recorded owner backend's `pg_stat_activity` state: `Some` while a
@@ -123,6 +123,10 @@ pub(crate) fn resolve_lost_commit(
     let Some(op) = read_op(session, schema)? else {
         return Ok(());
     };
+    // The mark or swap already settled. This owner is for live status only.
+    if op.phase == "release" {
+        return Ok(());
+    }
     let (Some(pid), Some(start), Some(usename)) =
         (op.pid, op.backend_start.as_deref(), op.usename.as_deref())
     else {
@@ -244,11 +248,10 @@ pub(crate) fn compaction_intent(
 /// op; `G + 1` finishes Phase C and answers the installed outcome. `None`
 /// means there was nothing to resume.
 pub(crate) fn settle_leftover(
-    handles: &PostgresHandles,
     session: &Arc<Session>,
     schema: &str,
     metrics: &mut RunMetrics,
-) -> HistoryResult<Option<CompactReceipt>> {
+) -> Result<Option<CompactReceipt>, PostgresCompactError> {
     let Some(op) = read_op(session, schema)? else {
         return Ok(None);
     };
@@ -259,7 +262,7 @@ pub(crate) fn settle_leftover(
         u64::try_from(current).unwrap_or(0),
         std::sync::atomic::Ordering::SeqCst,
     );
-    if current == op.generation {
+    if current == op.generation && op.phase != "release" {
         // The caller's own session is the recorded owner when it retries its
         // own uncertain round: adopt it without terminating itself.
         if op.pid != Some(current_backend_pid(session)?) {
@@ -291,7 +294,7 @@ pub(crate) fn settle_leftover(
                 };
                 if state != "idle" {
                     // A live owner stays Busy, naming the op and the backend.
-                    return Err(conflict()?);
+                    return Err(conflict()?.into());
                 }
                 // The backend is alive but not executing the op: it is a
                 // healthy pooled connection, so poll it until it ends and
@@ -303,7 +306,7 @@ pub(crate) fn settle_leftover(
         if let Some(artifact) = &op.artifact {
             drop_scratch(session, artifact)?;
         }
-        clear_round(session, schema)?;
+        clear_round(session, schema, None)?;
         stage(session, |tx| {
             tx.batch(&format!(
                 "DELETE FROM {schema}.gc_intent WHERE kind='compaction' AND state <> 'done'"
@@ -314,42 +317,77 @@ pub(crate) fn settle_leftover(
         metrics.leftover_settled = true;
         return Ok(None);
     }
-    if current != op.generation + 1 {
-        return Err(HistoryError::Integrity("compaction op generation"));
+    if current != op.generation && op.generation.checked_add(1) != Some(current) {
+        return Err(HistoryError::Integrity("compaction op generation").into());
     }
     metrics.begin_phase(CompactPhase::PostgresCleanup);
-    let op_id = compaction_intent(session, schema)?;
-    // §11: the swap persisted its own `physical_after`, so a save that lands
-    // after the swap (AC-28) does not inflate the resumed `G + 1` report's
-    // `physicalShrink`. The op carries the rest of the original report too.
+    let generation = u64::try_from(current).unwrap_or(0);
+    let path = if current == op.generation {
+        CompactPath::None
+    } else {
+        CompactPath::Rebuild
+    };
     let rows = history_rows(session, schema)?;
-    cleanup(
-        handles,
-        session,
-        schema,
-        op.dead,
-        op.totals_applied,
-        op_id,
-        op.artifact.as_deref(),
-    )?;
+    let op_id = if op.phase == "release" {
+        let op_id = op
+            .op_id
+            .ok_or(HistoryError::Integrity("compaction release op id"))?;
+        stage(session, |tx| {
+            tx.batch(&format!(
+                "UPDATE {schema}.gc_op SET {} WHERE id=1",
+                super::op::RELEASE_BACKEND
+            ))?;
+            Ok(())
+        })?;
+        Some(op_id)
+    } else {
+        let op_id = match op.op_id {
+            Some(op_id) => Some(op_id),
+            None => compaction_intent(session, schema)?,
+        };
+        cleanup(
+            session,
+            schema,
+            op.dead,
+            op.totals_applied,
+            op_id,
+            op.artifact.as_deref(),
+        )?;
+        op_id
+    };
+    if let Some(op_id) = op_id {
+        release_completed(session, op_id, generation)?;
+    }
     metrics.end_phase();
     metrics.leftover_settled = true;
     let dead_bytes = u64::try_from(op.dead.stored).unwrap_or(0);
     Ok(Some(report(
-        CompactPath::Rebuild,
+        path,
         u64::try_from(op.generation).unwrap_or(0),
-        u64::try_from(current).unwrap_or(0),
+        generation,
         dead_bytes,
         dead_bytes,
         u64::try_from(op.dead.canonical).unwrap_or(0),
         0,
         op.physical_before.saturating_sub(op.physical_after),
-        op.kept_waste.clone(),
+        op.kept_waste,
         op.peak_temp,
         CompactResidue::default(),
         u64::try_from(op.total_stored).unwrap_or(0),
         u64::try_from(rows).unwrap_or(0),
     )))
+}
+
+pub(crate) fn release_completed(
+    session: &Session,
+    op_id: [u8; 16],
+    generation: u64,
+) -> Result<(), PostgresCompactError> {
+    release_compaction(session, &op_id).map_err(|error| PostgresCompactError::Release {
+        op_id,
+        generation,
+        error,
+    })
 }
 
 /// The mark-time watermarks recorded in `gc_op`, used only as guards: a row
@@ -624,6 +662,7 @@ fn settle(
     schema: &str,
     dead: DeadTotals,
     totals_applied: bool,
+    op_id: Option<[u8; 16]>,
 ) -> HistoryResult<()> {
     // §6.1: the mark's `kept_node` closure is working state, not
     // retained history. The settle clears it with the dead set so the installed
@@ -686,7 +725,18 @@ fn settle(
                 ],
             )?;
         }
-        tx.batch(&format!("DELETE FROM {schema}.gc_op"))?;
+        if let Some(op_id) = op_id {
+            tx.query(
+                &format!(
+                    "UPDATE {schema}.gc_op SET phase='release',totals_applied=TRUE, \
+                     artifact=NULL,{},op_id=$1 WHERE id=1",
+                    super::op::RELEASE_BACKEND
+                ),
+                vec![Param::Bytes(op_id.to_vec())],
+            )?;
+        } else {
+            tx.batch(&format!("DELETE FROM {schema}.gc_op"))?;
+        }
         Ok(())
     })
 }
@@ -708,7 +758,6 @@ fn settle(
 /// owns that cleanup: its release empties the tables under the lane,
 /// `ACCESS EXCLUSIVE`, the emptiness check and a savepoint.
 pub(crate) fn cleanup(
-    handles: &PostgresHandles,
     session: &Arc<Session>,
     schema: &str,
     dead: DeadTotals,
@@ -731,16 +780,5 @@ pub(crate) fn cleanup(
     }
     delete_dead_signatures(session, schema, mark_stamp)?;
     delete_dead_digests(session, schema)?;
-    settle(session, schema, dead, totals_applied)?;
-    if let Some(op) = op_id {
-        let _ = handles.history.gc_release(&op);
-    } else {
-        stage(session, |tx| {
-            tx.batch(&format!(
-                "DELETE FROM {schema}.gc_intent WHERE kind='compaction' AND state <> 'done'"
-            ))?;
-            Ok(())
-        })?;
-    }
-    Ok(())
+    settle(session, schema, dead, totals_applied, op_id)
 }

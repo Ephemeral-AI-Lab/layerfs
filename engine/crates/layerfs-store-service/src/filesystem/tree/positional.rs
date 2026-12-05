@@ -20,6 +20,7 @@ use layerfs_content::{
     },
     merge::Rule,
     object::inode_leaf::InodeKind,
+    AuthenticatedObjects,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,11 +143,10 @@ pub fn stat(cached: &Cached, snap: &Snap, path: &str, entry: Option<EntryFacts>)
 /// One page of the directory at `path`, the call's one lookup (#818 R3),
 /// `paging` (limit, offset) from the caller.
 ///
-/// One memo for the call (#352 011.a1), the one its lookup used: the
-/// entries' inode lookups share the inode table's upper pages, read once,
-/// so an entry costs its leaf.
+/// The call's shared listing reader supplies previously decoded pages to the
+/// directory and inode lookups.
 pub fn list(
-    memo: &Memo,
+    pages: &dyn AuthenticatedObjects,
     snap: &Snap,
     path: &str,
     entry: Option<EntryFacts>,
@@ -167,7 +167,7 @@ pub fn list(
     let (mut skipped, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
     'pages: loop {
         let page = list_after(
-            memo,
+            pages,
             DirectoryRoot(dir.value.content_root),
             after.as_ref(),
             64,
@@ -198,7 +198,7 @@ pub fn list(
         }
         // The page's entries are looked up together, one descent per level.
         let serials: Vec<u64> = taken.iter().map(|(_, serial)| *serial).collect();
-        let values = snap.tree.values(memo, &serials).map_err(args::content)?;
+        let values = snap.tree.values(pages, &serials).map_err(args::content)?;
         for ((name, serial), value) in taken.into_iter().zip(values) {
             let value = value.ok_or_else(|| args::failed("missing bound inode"))?;
             items.push(SdkValue::map([

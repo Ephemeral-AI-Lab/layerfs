@@ -80,8 +80,24 @@ pub fn read_frame(input: &mut impl Read) -> Result<Option<SdkValue>, SdkRefusal>
     read_frame_within(input, MAX_FRAME)
 }
 
-fn lost(error: std::io::Error) -> SdkRefusal {
-    refused("Unavailable", format!("worker connection: {error}"))
+pub(super) enum FrameFailure {
+    Io(std::io::Error),
+    Invalid(SdkRefusal),
+}
+
+impl From<SdkRefusal> for FrameFailure {
+    fn from(refusal: SdkRefusal) -> Self {
+        Self::Invalid(refusal)
+    }
+}
+
+impl FrameFailure {
+    pub(super) fn into_refusal(self) -> SdkRefusal {
+        match self {
+            Self::Io(error) => refused("Unavailable", format!("worker connection: {error}")),
+            Self::Invalid(refusal) => refusal,
+        }
+    }
 }
 
 fn malformed(what: &str) -> SdkRefusal {
@@ -96,20 +112,27 @@ pub fn read_frame_within(
     input: &mut impl Read,
     max: usize,
 ) -> Result<Option<SdkValue>, SdkRefusal> {
+    receive(input, max).map_err(FrameFailure::into_refusal)
+}
+
+/// Keeps the I/O kind available to a caller with a deadline.
+pub(super) fn receive(input: &mut impl Read, max: usize) -> Result<Option<SdkValue>, FrameFailure> {
     let mut header = [0u8; 4];
     match input.read(&mut header[..1]) {
         Ok(0) => return Ok(None),
         Ok(_) => {}
-        Err(error) => return Err(lost(error)),
+        Err(error) => return Err(FrameFailure::Io(error)),
     }
-    input.read_exact(&mut header[1..]).map_err(lost)?;
+    input
+        .read_exact(&mut header[1..])
+        .map_err(FrameFailure::Io)?;
     let header = u32::from_be_bytes(header);
     let length = (header & !ATTACHED) as usize;
     if length > max {
-        return Err(refused("TooLarge", "a worker frame is larger than allowed"));
+        return Err(refused("TooLarge", "a worker frame is larger than allowed").into());
     }
     if header & ATTACHED == 0 {
-        return parse(read_bytes(input, length)?).map(Some);
+        return Ok(Some(parse(read_bytes(input, length)?)?));
     }
     let mut body = Body {
         input,
@@ -120,7 +143,7 @@ pub fn read_frame_within(
     let count = body.u32()? as usize;
     // each attachment takes at least its 8 length bytes
     if count > body.left / 8 {
-        return Err(malformed("more attachments than its length holds"));
+        return Err(malformed("more attachments than its length holds").into());
     }
     let mut attachments = Vec::with_capacity(count);
     for _ in 0..count {
@@ -128,19 +151,19 @@ pub fn read_frame_within(
         attachments.push(Some(body.bytes(len)?));
     }
     if body.left != 0 {
-        return Err(malformed("bytes after its last attachment"));
+        return Err(malformed("bytes after its last attachment").into());
     }
     attach(&mut value, &mut attachments)?;
     if attachments.iter().any(Option::is_some) {
-        return Err(malformed("an attachment no value names"));
+        return Err(malformed("an attachment no value names").into());
     }
     Ok(Some(value))
 }
 
 /// `length` bytes read into a buffer of that size.
-fn read_bytes(input: &mut impl Read, length: usize) -> Result<Vec<u8>, SdkRefusal> {
+fn read_bytes(input: &mut impl Read, length: usize) -> Result<Vec<u8>, FrameFailure> {
     let mut bytes = vec![0u8; length];
-    input.read_exact(&mut bytes).map_err(lost)?;
+    input.read_exact(&mut bytes).map_err(FrameFailure::Io)?;
     Ok(bytes)
 }
 
@@ -158,21 +181,21 @@ struct Body<'a, R> {
 impl<R: Read> Body<'_, R> {
     /// `len` more bytes of the body; a part longer than what is left is
     /// refused before anything is allocated for it.
-    fn bytes(&mut self, len: usize) -> Result<Vec<u8>, SdkRefusal> {
+    fn bytes(&mut self, len: usize) -> Result<Vec<u8>, FrameFailure> {
         if len > self.left {
-            return Err(malformed("a part longer than its length holds"));
+            return Err(malformed("a part longer than its length holds").into());
         }
         self.left -= len;
         read_bytes(self.input, len)
     }
 
-    fn u32(&mut self) -> Result<u32, SdkRefusal> {
+    fn u32(&mut self) -> Result<u32, FrameFailure> {
         let mut four = [0u8; 4];
         four.copy_from_slice(&self.bytes(4)?);
         Ok(u32::from_be_bytes(four))
     }
 
-    fn u64(&mut self) -> Result<u64, SdkRefusal> {
+    fn u64(&mut self) -> Result<u64, FrameFailure> {
         let mut eight = [0u8; 8];
         eight.copy_from_slice(&self.bytes(8)?);
         Ok(u64::from_be_bytes(eight))

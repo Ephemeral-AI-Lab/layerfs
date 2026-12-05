@@ -6,7 +6,7 @@ use std::cell::RefCell;
 /// Daemon-wide resource settings selected before open.
 #[derive(Clone, Copy, Debug)]
 pub struct ProfileConfig {
-    /// Suggested aggregate pager KiB; not a process/OS resident ceiling.
+    /// Suggested per-connection SQLite pager KiB; a hint, not a process/OS resident ceiling.
     pub pager_kib: u32,
     /// Optional explicitly selected physical database quota. None uses SQLite's
     /// format ceiling, without a LayerFS total-state limit. Device headroom and

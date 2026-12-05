@@ -130,7 +130,7 @@ See [SQLite open](../store/sqlite.md) and
 | Field or constant | Meaning | Source |
 | --- | --- | --- |
 | `CALLS` = 64 | Private Workspaces one open Store binds at once (per `StoreService`, not per process): the admission of the SDK binding's concurrent Workspace binds (the Node front end runs a thread per call); `bind` refuses `Failed` with `Capacity: …` at the limit. | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
-| `CACHE_BYTES` = 16 MiB | The Store's shared immutable-object cache, as large as the VFS needs for sequential read-ahead (`READ_AHEAD_CACHE`); it fills only as calls read. | same |
+| `CACHE_BYTES` = 16 MiB | The Store's shared immutable-object cache, as large as the VFS needs for sequential read-ahead (`READ_AHEAD_CACHE`); speculative small-file sibling prefetches are capped in its probation segment (`<= 4 MiB`, `1/4` of the allowance) and sibling-group metadata at `<= 1 MiB` (`1/16`); it fills only as calls read. | same |
 | `PAGER_KIB` = 4096 | Each private overlay's page cache, so one write window's transaction does not spill. | same |
 | `retained` | Private Workspaces whose Commit outcome is uncertain, kept with their failure until `close`. | same |
 | `opened` | The Store plus writer and reader SQL observations (`SqlSessions::totals`, `diagnostics`). | [`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |

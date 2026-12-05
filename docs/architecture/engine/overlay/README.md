@@ -93,7 +93,7 @@ Workspace's `WorkspaceState` lives in memory.
 | `page_size`, `auto_vacuum` | 4096, `NONE` | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
 | `journal_mode`, `synchronous`, `locking_mode` | `MEMORY`, `OFF`, `EXCLUSIVE` | same |
 | `mmap_size`, `temp_store`, `foreign_keys` | 0, `MEMORY`, `ON` | same |
-| `cache_size` | `-pager_kib` (default 2048 KiB), per connection; a hint, not a resident ceiling | same |
+| `cache_size` | `-pager_kib` (library default 2048 KiB; Sandbox sets 4096 KiB = 4 MiB per mounted Workspace, 64 MiB at 16 Workspaces, 1 GiB at the 256 maximum), per connection; SQLite's target; pinned/dirty pages and statement/schema memory can exceed it briefly | same, [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |
 | `max_page_count` | `max_pages`, or `u32::MAX - 1` (SQLite's format ceiling) when `None`, which the daemon passes | same, [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | `busy_timeout` | 0 | same |
 
@@ -102,7 +102,7 @@ Every value is read back; a difference is `Invalid("profile readback differs")`.
 | Job rule | Source |
 | --- | --- |
 | A job that writes nothing begins no transaction; the first write begins `BEGIN IMMEDIATE`; success commits SQL and the open-state journal together | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) `transaction` |
-| A failed job rolls back once and restores open state, `WorkspaceState`, hints and its reply tickets; a nested job is refused | same |
+| A failed job rolls back once and restores open state, `WorkspaceState`, hints (`orphan_seen`, `pieces_seen`, `overlay_written`) and its reply tickets; a nested job is refused | same |
 | SQL text is a fixed set of constants under a 256-entry prepared cache; every statement is counted under one of twelve `StatementKind` families | [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs), [`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs), [`metrics.rs`](../../../../engine/crates/layerfs-overlay/src/backing/metrics.rs) |
 | `resources()` projects row counts, bytes, open-state counts, pages, freelist and `debt_upper_bytes` (an upper bound, not exclusive debt) on demand; ordinary jobs keep no accounting row | [`accounting.rs`](../../../../engine/crates/layerfs-overlay/src/backing/accounting.rs) |
 
@@ -182,7 +182,7 @@ release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Job windows (bound one job, not a file or Workspace) | `WRITE_WINDOW` 256 KiB, `READ_WINDOW` 128 KiB, `PAGE_ROWS` 1,024, `RECORD_ROWS` 64, `OPERATION_RECORD_BYTES` 65 536 | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
-| Open state | Grows with open files, lookups, readers and kernel references; no cap (the one resident exception) | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
+| Open state | Grows with open files, lookups, readers and kernel references; no cap (the one resident exception). Deferred lookup-only orphan payloads inside `open.orphans` are capped at `MAX_DEFERRED_ORPHANS` (4,096 per Workspace; ~360 KiB extra); unlinks past the cap materialize their `fs_inode (generation = -1)` row immediately | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs), [`custody/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | Admitted Workspaces | `OwnerConfig.namespaces` (daemon: `DaemonLimits.namespaces`; library default 16); one more is `AdmissionFull` | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | Full device | Job rolled back, then `OverlayError::NoSpace`. Near full, a mutation first runs queued reclamation ([Lifetimes](lifetimes.md#maintenance)) | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs), [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs) |
 | Unknown outcome | `Uncertain`; later jobs `Quarantined` | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |

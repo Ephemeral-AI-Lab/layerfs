@@ -1,8 +1,10 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
+use crate::base::streams::{Binding, Sibling, SIBLING_BUDGET_DIVISOR, SIBLING_PREFETCH_MIN_CACHE};
 use crate::cache::CanonicalCache;
 use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
 use layerfs_content::file::mapping::{
-    chunk_canonical_len, decode_node_with_context, ExtentNode, FileState, READ_NAVIGATION_WAVE,
+    chunk_canonical_len, decode_node_with_context, ExtentNode, FileState, CHUNK_MAGIC,
+    READ_NAVIGATION_WAVE,
 };
 use layerfs_content::filesystem::tree::attribute::{
     read_portable, AttributeReadWork, PortableMetadata,
@@ -58,91 +60,6 @@ struct Page {
     level: u8,
 }
 
-/// One followed stream: a read of content `root` that starts at `next`
-/// continues it. `until` is how far it has fetched: the planned end of its
-/// last read-ahead, lowered to where that read-ahead stopped once it
-/// succeeded.
-#[derive(Clone, Copy)]
-struct Ahead {
-    root: ObjectId,
-    next: u64,
-    until: u64,
-}
-
-/// The sequential streams one cache allowance follows, least recently read
-/// first. They live with the cache, not with a client: the daemon gives each
-/// kernel request its own operation client, so a stream must outlive the
-/// client that read it (layerfs-project #97). At most allowance / two
-/// windows are followed, so every followed stream's two windows fit the
-/// allowance together; another read takes the least recently read slot.
-/// Small-file sibling prefetch bounds (#274 WS4A, disjoint from chunked read-ahead).
-const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
-const SIBLING_SMALL_GROUP_MAX_FILES: usize = 128;
-const SIBLING_SMALL_GROUPS: usize = 32;
-const SIBLING_PREFETCH_BYTES: u64 = 256 * 1024;
-const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
-
-#[derive(Default)]
-pub(crate) struct Streams {
-    ahead: Vec<Ahead>,
-    siblings: Vec<Vec<(ObjectId, u64)>>,
-}
-impl Streams {
-    /// Records a read of `start..end` of `root` and returns how far its
-    /// stream had fetched when it continues one.
-    fn follow(&mut self, root: ObjectId, start: u64, end: u64, most: usize) -> Option<u64> {
-        let found = self
-            .ahead
-            .iter()
-            .position(|last| last.root == root && last.next == start);
-        let until = found.map(|index| self.ahead.remove(index).until);
-        self.ahead.push(Ahead {
-            root,
-            next: end,
-            until: until.unwrap_or(end).max(end),
-        });
-        let excess = self.ahead.len().saturating_sub(most.max(1));
-        self.ahead.drain(..excess);
-        until
-    }
-    /// The latest read's stream has fetched up to `until`.
-    fn fetched(&mut self, until: u64) {
-        if let Some(last) = self.ahead.last_mut() {
-            last.until = last.until.max(until);
-        }
-    }
-    /// The stream that a read of `root` ending at `read` continued, with a
-    /// read-ahead planned up to `planned`, fetched only up to `stop`. Reads
-    /// the kernel sent while that read-ahead waited may have moved it past
-    /// `read`, so it is found by its planned end; a later read-ahead that
-    /// raised `until` is left alone. Lowering `until` costs at most one
-    /// earlier read-ahead, of chunks the cache lacks (layerfs-project#272).
-    fn stopped(&mut self, root: ObjectId, planned: u64, read: u64, stop: u64) {
-        if let Some(ahead) = self
-            .ahead
-            .iter_mut()
-            .find(|ahead| ahead.root == root && ahead.until == planned && ahead.next >= read)
-        {
-            ahead.until = ahead.until.min(stop);
-        }
-    }
-    fn remember_siblings(&mut self, group: Vec<(ObjectId, u64)>) {
-        if group.len() < 2 {
-            return;
-        }
-        self.siblings.push(group);
-        let excess = self.siblings.len().saturating_sub(SIBLING_SMALL_GROUPS);
-        self.siblings.drain(..excess);
-    }
-    fn take_siblings(&mut self, root: ObjectId) -> Option<Vec<(ObjectId, u64)>> {
-        let pos = self
-            .siblings
-            .iter()
-            .rposition(|g| g.iter().any(|(id, _)| *id == root))?;
-        Some(self.siblings.remove(pos))
-    }
-}
-
 /// Bounded cumulative object observations; no hidden namespace inventory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientWork {
@@ -175,14 +92,35 @@ pub struct ClientWork {
     /// Whole-file lengths a published Commit constructed that were
     /// remembered without a Store demand.
     pub seeded_lengths: u64,
+    /// Upstream batches issued by the read path to fetch whole-file payload
+    /// roots (demand miss or sibling prefetch).
+    pub payload_batches: u64,
+    /// Authenticated canonical bytes fetched in those whole-file payload batches.
+    pub payload_bytes: u64,
+    /// Speculative probation entries evicted without ever receiving a demand hit.
+    pub speculative_unused_evictions: u64,
+    /// Demand misses on previously evicted canonical metadata objects (a
+    /// bounded 4,096-id history, charged to the cache).
+    pub metadata_redemands: u64,
+    /// Successful object batches containing metadata. Mixed batches can also
+    /// count as payload batches. File lengths use the Store's length port.
+    pub metadata_batches: u64,
     /// The shared decoded-page cache's hits, misses, evictions and charge.
     pub decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedWork,
 }
+/// A Store port where the first ID is demanded by the caller and the rest
+/// are speculative. The port retains the original demanded or batch-wide
+/// failure in the operation's custody; sibling-only errors stay per object.
+pub trait SiblingReads: Send + Sync {
+    fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>>;
+}
+
 /// A runtime-backed authenticated object provider with bounded immutable caching.
 /// Upstream implements its public demand-window/authority contract; allocation
 /// before upstream returns remains that provider's responsibility.
 pub struct CanonicalClient {
     source: Arc<dyn AuthenticatedObjects + Send + Sync>,
+    sibling_reads: Option<Arc<dyn SiblingReads>>,
     pub(super) cache: Arc<CanonicalCache>,
     pub(super) lengths: Option<Arc<dyn crate::FileLengths + Send + Sync>>,
     /// Answers only from the cache: no upstream demand is ever made.
@@ -206,6 +144,7 @@ impl CanonicalClient {
     pub fn resident(cache: Arc<CanonicalCache>) -> Self {
         Self {
             source: Arc::new(NoUpstream),
+            sibling_reads: None,
             cache,
             lengths: None,
             resident: true,
@@ -241,11 +180,18 @@ impl CanonicalClient {
     ) -> Self {
         Self {
             source,
+            sibling_reads: None,
             cache,
             lengths,
             resident: false,
         }
     }
+    /// Supplies the admitted operation's grouped read port.
+    pub fn with_sibling_reads(mut self, reads: Arc<dyn SiblingReads>) -> Self {
+        self.sibling_reads = Some(reads);
+        self
+    }
+
     /// The length provider's own answer, asked every time: nothing is
     /// remembered and nothing remembered is used. Commit construction checks
     /// a captured file against it.
@@ -260,10 +206,13 @@ impl CanonicalClient {
         self.state()
             .is_ok_and(|mut state| state.cache.length(id).is_some())
     }
-    /// Remembers the lengths of those `ids` not remembered yet, asked of the
-    /// provider in one demand (#356 F-032). A memory-only client, or one
-    /// without a length provider, asks nothing.
-    pub(crate) fn provide_lengths(&self, ids: &[ObjectId]) -> crate::WorkspaceResult<()> {
+    /// Batches missing lengths and remembers singly linked base bindings.
+    pub(crate) fn provide_lengths_in_directory(
+        &self,
+        dir: Binding,
+        ids: &[ObjectId],
+        siblings: &[Sibling<'_>],
+    ) -> crate::WorkspaceResult<()> {
         let Some(provider) = self.lengths.as_ref().filter(|_| !self.resident) else {
             return Ok(());
         };
@@ -278,68 +227,129 @@ impl CanonicalClient {
             wanted.dedup();
             wanted
         };
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        let values = provider.file_lengths(&wanted)?;
-        if values.len() != wanted.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: wanted.len(),
-                returned: values.len(),
+        if !wanted.is_empty() {
+            let values = provider.file_lengths(&wanted)?;
+            if values.len() != wanted.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: wanted.len(),
+                    returned: values.len(),
+                }
+                .into());
             }
-            .into());
+            let mut state = self.state()?;
+            for (id, length) in wanted.into_iter().zip(values) {
+                let evictions = state.cache.remember_length(id, length).unwrap_or(0);
+                state.work.evictions = state.work.evictions.saturating_add(evictions);
+            }
         }
         let mut state = self.state()?;
-        let mut small_group = Vec::new();
-        for (id, length) in wanted.into_iter().zip(values) {
-            let evictions = state.cache.remember_length(id, length).unwrap_or(0);
+        let cap = state.cache.capacity();
+        if cap >= SIBLING_PREFETCH_MIN_CACHE {
+            let window: Vec<_> = siblings
+                .iter()
+                .filter_map(|entry| {
+                    let length = state.cache.length(entry.root)?;
+                    Some((Arc::from(entry.name), entry.serial, entry.root, length))
+                })
+                .collect();
+            let charged = state.streams.remember_directory_siblings(
+                dir,
+                window,
+                cap / SIBLING_BUDGET_DIVISOR,
+            );
+            let evictions = state.cache.set_sibling_bytes(charged);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            if length > 0
-                && length <= SIBLING_SMALL_FILE_MAX_BYTES
-                && small_group.len() < SIBLING_SMALL_GROUP_MAX_FILES
-            {
-                small_group.push((id, length));
-            }
         }
-        state.streams.remember_siblings(small_group);
         Ok(())
     }
-    /// Prefetches bounded uncached sibling small `WholeFile` objects from the
-    /// same directory listing in one upstream batch (#274 WS4A). Never runs on
-    /// `stat` and stays disjoint from chunked-file read-ahead.
-    pub(crate) fn prefetch_sibling_small_files(&self, root: ObjectId) -> ContentResult<()> {
-        if self.resident {
-            return Ok(());
+
+    /// When a sequential sibling batch owns the requested root, its exact
+    /// result belongs to the read. Only successful siblings enter probation.
+    pub(crate) fn sibling_file_root(
+        &self,
+        binding: Binding,
+        root: ObjectId,
+    ) -> ContentResult<Option<Vec<u8>>> {
+        if self.resident || (self.sibling_reads.is_none() && !self.source.reads_each_at_once()) {
+            return Ok(None);
         }
-        let batch: Vec<ObjectId> = {
+        let batch = {
             let mut state = self.state()?;
-            if state.cache.capacity() < SIBLING_PREFETCH_MIN_CACHE
-                || state.cache.within(root, usize::MAX)
-            {
-                return Ok(());
+            if state.cache.capacity() < SIBLING_PREFETCH_MIN_CACHE {
+                return Ok(None);
             }
-            let Some(group) = state.streams.take_siblings(root) else {
-                return Ok(());
-            };
-            let mut ids = Vec::with_capacity(group.len());
-            let mut bytes = 0_u64;
-            for (id, len) in group {
-                if state.cache.within(id, usize::MAX) {
-                    continue;
-                }
-                if !ids.is_empty() && bytes.saturating_add(len) > SIBLING_PREFETCH_BYTES {
-                    break;
-                }
-                bytes = bytes.saturating_add(len);
-                ids.push(id);
+            if state.cache.within(root, usize::MAX) {
+                state.streams.note_small_file_read(binding);
+                return Ok(None);
             }
+            let state = &mut *state;
+            let cache = &state.cache;
+            let ids =
+                state
+                    .streams
+                    .plan_sibling_batch(binding, cache.probation_limit() as u64, |id| {
+                        cache.within(id, usize::MAX)
+                    });
+            if ids.len() < 2 || ids[0] != root {
+                return Ok(None);
+            }
+            state.work.cache_misses = state.work.cache_misses.saturating_add(ids.len() as u64);
+            state.work.upstream_batches = state.work.upstream_batches.saturating_add(1);
             ids
         };
-        if batch.len() > 1 {
-            self.fetch_ahead(&batch)?;
+        // One attempt, outside the cache lock. A demand-wide failure cannot
+        // be attributed to a sibling and is returned without resending.
+        let values = match &self.sibling_reads {
+            Some(reads) => reads.read_siblings(&batch)?,
+            None => self.source.read_canonical_each(&batch)?,
+        };
+        if values.len() != batch.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: batch.len(),
+                returned: values.len(),
+            });
         }
-        Ok(())
+        let mut items = batch.into_iter().zip(values);
+        let (_, demanded) = items.next().ok_or(ContentError::MissingObject)?;
+        let canonical = demanded?;
+        authenticate(root, &canonical)?;
+        let whole = layerfs_content::whole_file_payload(&canonical)?.is_some();
+        let mut bytes = canonical.len();
+        let siblings: Vec<_> = items
+            .filter_map(|(id, result)| {
+                let value = result.ok()?;
+                if bytes.saturating_add(value.len())
+                    > super::streams::SIBLING_PREFETCH_BYTES as usize
+                    || authenticate(id, &value).is_err()
+                    || layerfs_content::whole_file_payload(&value)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                {
+                    return None;
+                }
+                bytes += value.len();
+                Some((id, value))
+            })
+            .collect();
+
+        let mut state = self.state()?;
+        let mut observed = Acquired::default();
+        observed.add(&canonical);
+        if whole {
+            retain_probation(&mut state, root, &canonical, true);
+        } else {
+            let evictions = state.cache.insert(root, &canonical);
+            state.work.evictions = state.work.evictions.saturating_add(evictions);
+        }
+        for (id, value) in siblings {
+            observed.add(&value);
+            retain_probation(&mut state, id, &value, false);
+        }
+        observed.record(&mut state.work);
+        Ok(Some(canonical))
     }
+
     /// Bounded cumulative acquisition counters and logical cache charge.
     pub fn diagnostics(&self) -> ContentResult<ClientWork> {
         self.cache.diagnostics()
@@ -525,12 +535,7 @@ impl CanonicalClient {
         }
         let mut bytes = 0_usize;
         for (id, value) in wanted.iter().zip(&fetched) {
-            if value.len() > CANONICAL_BYTES {
-                return Err(ContentError::ObjectLimitExceeded {
-                    limit: CANONICAL_BYTES,
-                    actual: value.len(),
-                });
-            }
+            authenticate(*id, value)?;
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(ContentError::LengthOverflow)?;
@@ -541,24 +546,56 @@ impl CanonicalClient {
                     actual: bytes as u64,
                 });
             }
-            if ObjectId::for_bytes(value) != *id {
-                return Err(ContentError::IdentityMismatch);
-            }
         }
         let mut state = self.state()?;
+        let mut observed = Acquired::default();
         for (id, value) in wanted.into_iter().zip(fetched) {
             let evictions = state.cache.insert(id, &value);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            state.work.authenticated_bytes = state
-                .work
-                .authenticated_bytes
-                .saturating_add(value.len() as u64);
+            observed.add(&value);
         }
+        observed.record(&mut state.work);
         Ok(())
     }
     /// Whether this client answers from memory only.
     pub(crate) const fn is_resident(&self) -> bool {
         self.resident
+    }
+    /// Answers one bounded slice of a resident whole-file payload (`<= 64 KiB`)
+    /// in a single copy without touching the Store. Counts as a demand hit
+    /// (participating in probation promotion) and advances sequential sibling
+    /// tracking when `offset == 0 && length > 0`. Returns `Ok(None)` if not
+    /// resident, larger than `RESIDENT_BYTES`, or chunked; framing errors
+    /// propagate instead of being swallowed.
+    pub(crate) fn resident_whole_file_slice(
+        &self,
+        binding: Binding,
+        root: ObjectId,
+        offset: u64,
+        length: u32,
+    ) -> ContentResult<Option<(Vec<u8>, u64)>> {
+        if !self.resident {
+            return Ok(None);
+        }
+        let mut state = self.state()?;
+        let found = state
+            .cache
+            .visit_resident(root, RESIDENT_BYTES, |canonical| {
+                let Some(payload) = layerfs_content::file::whole_file_payload(canonical)? else {
+                    return Ok(None);
+                };
+                let total = payload.len() as u64;
+                let start = offset.min(total) as usize;
+                let end = offset.saturating_add(u64::from(length)).min(total) as usize;
+                Ok(Some((payload[start..end].to_vec(), total)))
+            })?;
+        if found.is_some() {
+            state.work.cache_hits = state.work.cache_hits.saturating_add(1);
+            if offset == 0 && length > 0 {
+                state.streams.note_small_file_read(binding);
+            }
+        }
+        Ok(found)
     }
     pub(super) fn state(&self) -> ContentResult<std::sync::MutexGuard<'_, crate::cache::State>> {
         self.cache
@@ -731,6 +768,10 @@ impl CanonicalClient {
                 } else {
                     misses.push((index, *id));
                     state.work.cache_misses = state.work.cache_misses.saturating_add(1);
+                    if state.cache.take_evicted_normal(*id) {
+                        state.work.metadata_redemands =
+                            state.work.metadata_redemands.saturating_add(1);
+                    }
                 }
             }
             if !misses.is_empty() {
@@ -748,15 +789,7 @@ impl CanonicalClient {
                 });
             }
             for ((index, id), value) in misses.iter().zip(fetched) {
-                if value.len() > CANONICAL_BYTES {
-                    return Err(ContentError::ObjectLimitExceeded {
-                        limit: CANONICAL_BYTES,
-                        actual: value.len(),
-                    });
-                }
-                if ObjectId::for_bytes(&value) != *id {
-                    return Err(ContentError::IdentityMismatch);
-                }
+                authenticate(*id, &value)?;
                 values[*index] = Some(value);
             }
         }
@@ -786,15 +819,69 @@ impl CanonicalClient {
             .map_err(|_| ContentError::ProviderFailure {
                 what: "base cache owner",
             })?;
+        let mut observed = Acquired::default();
         for (index, id) in misses {
             let evictions = state.cache.insert(id, &result[index]);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            state.work.authenticated_bytes = state
-                .work
-                .authenticated_bytes
-                .saturating_add(result[index].len() as u64);
+            observed.add(&result[index]);
         }
+        observed.record(&mut state.work);
         Ok(result)
+    }
+}
+
+fn authenticate(id: ObjectId, bytes: &[u8]) -> ContentResult<()> {
+    if bytes.len() > CANONICAL_BYTES {
+        return Err(ContentError::ObjectLimitExceeded {
+            limit: CANONICAL_BYTES,
+            actual: bytes.len(),
+        });
+    }
+    if ObjectId::for_bytes(bytes) != id {
+        return Err(ContentError::IdentityMismatch);
+    }
+    Ok(())
+}
+
+fn retain_probation(state: &mut crate::cache::State, id: ObjectId, value: &[u8], used: bool) {
+    let evicted = state.cache.insert_probation(id, value, used);
+    state.work.evictions = state.work.evictions.saturating_add(evicted);
+}
+
+pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {
+    let Ok(value) = layerfs_content::object::codec::decode_bytes_object(bytes) else {
+        return false;
+    };
+    !value.starts_with(CHUNK_MAGIC)
+        && layerfs_content::whole_file_payload(bytes).is_ok_and(|payload| payload.is_none())
+}
+
+#[derive(Default)]
+struct Acquired {
+    authenticated_bytes: u64,
+    whole_file_bytes: u64,
+    metadata: bool,
+}
+impl Acquired {
+    fn add(&mut self, bytes: &[u8]) {
+        self.authenticated_bytes += bytes.len() as u64;
+        if layerfs_content::whole_file_payload(bytes).is_ok_and(|payload| payload.is_some()) {
+            self.whole_file_bytes += bytes.len() as u64;
+        } else {
+            self.metadata |= is_canonical_metadata(bytes);
+        }
+    }
+    fn record(self, work: &mut ClientWork) {
+        work.authenticated_bytes = work
+            .authenticated_bytes
+            .saturating_add(self.authenticated_bytes);
+        work.payload_batches = work
+            .payload_batches
+            .saturating_add(u64::from(self.whole_file_bytes > 0));
+        work.payload_bytes = work.payload_bytes.saturating_add(self.whole_file_bytes);
+        work.metadata_batches = work
+            .metadata_batches
+            .saturating_add(u64::from(self.metadata));
     }
 }
 
