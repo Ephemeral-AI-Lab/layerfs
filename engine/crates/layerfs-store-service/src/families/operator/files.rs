@@ -58,6 +58,8 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
         ),
     ]);
     let after = cursor::after(store, args, &query)?;
+    let budget =
+        crate::filesystem::text::window::BYTES.saturating_sub(cursor::reserve(&query, snap.node)?);
     let (mut rows, mut carried) = (Rows::new(store), None);
     let (mut next, effective_pos) = match after {
         Some(after_node) => {
@@ -98,14 +100,11 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
             seen += 1;
             continue;
         }
-        let cost = record.get_text("message").map_or(0, str::len) + 1024;
-        if items.len() == limit || spent + cost > crate::filesystem::text::window::BYTES {
+        if items.len() == limit {
             more = true;
             break;
         }
-        spent += cost;
-        last_node = Some(node);
-        items.push(SdkValue::map([
+        let item = SdkValue::map([
             ("commit", SdkValue::text(args::node_text(node))),
             (
                 "message",
@@ -133,7 +132,17 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
             ),
             ("newCanonical", SdkValue::Null),
             ("newStored", SdkValue::Null),
-        ]));
+        ]);
+        let cost = crate::filesystem::facts::value_bytes(&item) + 1;
+        if !args::admit(items.len(), limit, spent, cost, budget, || {
+            format!("revision {}", args::node_text(node))
+        })? {
+            more = true;
+            break;
+        }
+        spent += cost;
+        last_node = Some(node);
+        items.push(item);
     }
     // A keyed page continues by `nextAfter` alone: its position is not a count.
     let next = args::next_page(pos, items.len(), more && after.is_none());

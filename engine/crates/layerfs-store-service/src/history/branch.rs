@@ -8,8 +8,8 @@
 //! head by default, and reports the main Layers a forced publication skipped.
 use super::resolve::{self, Named};
 use crate::lookup::{
-    self as args, branch_node, commit_value, hex, history, invalid, layer_value, node_text, refuse,
-    root, short, Answer,
+    self as args, branch_node, hex, history, invalid, layer_value, node_text, refuse, root, short,
+    Answer,
 };
 use crate::store::{CommitError, Store};
 use layerfs_content::{
@@ -20,8 +20,8 @@ use layerfs_content::{
 };
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId, LayerStackRecord,
-    MergeCommit, MergeHead, MergeSide, NodeId, MAXIMUM_PAGE_RECORDS,
+    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
+    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
@@ -137,14 +137,17 @@ pub fn fork(
     ]))
 }
 
-/// A Branch's Commits, newest first: one page of `limit` from `pos`, or
-/// strictly after `after` (keyset resume, avoiding O(N^2) rescanning).
+/// A Branch's Commits, newest first, each as `project` shows it: one page of
+/// `limit` from `pos`, or strictly after `after` (keyset resume, avoiding
+/// O(N^2) rescanning). Each item is charged its encoded size against the
+/// `budget` bytes the answer leaves its items.
 pub fn list_commits(
     store: &Arc<Store>,
     branch: &layerfs_history::BranchRecord,
-    limit: usize,
-    pos: u64,
+    (limit, pos): (usize, u64),
     after: Option<layerfs_history::CommitId>,
+    budget: usize,
+    project: impl Fn(&CommitRecord) -> SdkValue,
 ) -> Answer {
     let (start_commit, effective_pos) = match after {
         Some(after_id) => {
@@ -183,16 +186,21 @@ pub fn list_commits(
                     seen += 1;
                     continue;
                 }
-                let cost = record.meta.message.as_ref().map_or(0, String::len) + 1024;
-                if items.len() == limit
-                    || spent + cost > crate::filesystem::tree::positional::REPLY_BUDGET
-                {
+                if items.len() == limit {
+                    more = true;
+                    break 'pages;
+                }
+                let item = project(&record);
+                let cost = crate::filesystem::facts::value_bytes(&item) + 1;
+                if !args::admit(items.len(), limit, spent, cost, budget, || {
+                    format!("Commit {}", hex(record.id.as_slice()))
+                })? {
                     more = true;
                     break 'pages;
                 }
                 spent += cost;
                 last_commit = Some(record.id);
-                items.push(commit_value(&record, Some(branch.name.as_str())));
+                items.push(item);
             }
             match page.continuation {
                 Some(next) => cursor = Some(next),
