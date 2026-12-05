@@ -72,7 +72,31 @@ pub fn finish(mut fields: Vec<(String, SdkValue)>) -> args::Answer {
         true => SdkValue::Int(start + count),
         false => SdkValue::Null,
     };
+    let next_offset = if matches!(next, SdkValue::Int(_)) && !answer.get_bool("lineTruncated") {
+        let text_end_offset = answer
+            .get_int("nextOffset")
+            .or_else(|| answer.get_int("size"));
+        text_end_offset.and_then(|end_off| {
+            let dropped = if partial {
+                let nl = rest.find('\n')?;
+                (rest.len() - (nl + 1)) as i64
+            } else {
+                rest.len() as i64
+            };
+            let off = end_off - dropped;
+            (off >= 0).then_some(SdkValue::Int(off))
+        })
+    } else {
+        None
+    };
     set(&mut fields, "nextLine", next);
+    if answer.get("nextOffset").is_some() {
+        set(
+            &mut fields,
+            "nextOffset",
+            next_offset.unwrap_or(SdkValue::Null),
+        );
+    }
     set(
         &mut fields,
         "lineTruncated",

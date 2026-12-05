@@ -186,11 +186,23 @@ pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome
         Some(limit) => window("file.read", request.line, Some(limit))?,
         None => (window("file.read", request.line, Some(1))?.0, MAX_SAFE),
     };
+    if let Some(offset) = request.offset {
+        if offset < 0 {
+            return Err(refused(
+                "InvalidInput",
+                "offset must be a non-negative integer",
+            ));
+        }
+        if request.at.is_none() {
+            return Err(refused("InvalidInput", "offset requires --at <commit>"));
+        }
+    }
     let mut args = Args::default();
     args.at(&request.branch, request.at.as_deref())
         .text("path", &request.path)
         .int("startLine", Some(start))
         .int("endLine", Some(end))
+        .int("startOffset", request.offset)
         .boolean("binary", Some(true));
     let value = run(home, events, &request.project, "file.read", args)?;
     let binary = value.get_bool("binary");
@@ -201,6 +213,7 @@ pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome
     Ok(SdkValue::map([
         ("text", unless_binary("text")),
         ("next_line", take(&value, "nextLine")),
+        ("next_offset", take(&value, "nextOffset")),
         (
             "line_truncated",
             SdkValue::Bool(value.get_bool("lineTruncated")),

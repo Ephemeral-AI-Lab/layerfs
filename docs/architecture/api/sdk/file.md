@@ -57,7 +57,7 @@ Shared rules:
 | Version | a read reads the Branch's head, or `--at C`: a full Commit id or a prefix of 8 or more characters (a prefix more than one Commit starts with is `InvalidInput` with `matches`; a Branch name or a shorter prefix is `InvalidInput`, never read as a Branch). Every long form names the Commit read as `commit` (its full id), its `root` and the `path`. Reads never see a live Workspace | [`filesystem/root.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/root.rs) |
 | Paths | absolute, starting with `/`, at most 4096 bytes, no NUL, no trailing `/`, no empty, `.` or `..` component | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Pages | `list`, `glob`, `grep` and `history` answer `items` and `next_cursor`; `limit` is 1 to 1000 (100 by default), and a page also ends early at the reply budget, with a cursor. The cursor carries the call's filters and the Commit its first page read, so a later page reads the same tree while the Branch moves on. A cursor given with other filters or another pin, or to another call, is `InvalidInput`; one whose Commit is gone, `NotFound` | [`read.rs`](../../../../control/crates/layerfs-store/src/data/file/read.rs), [`cursor.rs`](../../../../control/crates/layerfs-home/src/reply/cursor.rs) |
-| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (1 to 2,000). With no line limit, a read returns up to 48 KiB and blame returns up to 2,000 lines. Both answer `next_line` while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
+| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a verified line byte offset. With no line limit, a read returns up to 48 KiB and blame returns up to 2,000 lines. Both answer `next_line` (and `read` answers `next_offset`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
 | Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish` | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Write answer | `commit`, the new Commit's full id; `unchanged` when nothing changed (`commit` is then the head); `merged` when the Branch moved during the call and the change was merged; `overwritten` (the first 20, then `overwritten_count`) for the paths `.lww` rules took. The long form adds `outcome` (`committed`, `merged` or `unchanged`), `branch`, `parent`, `root`, `message` and `created_at` | [`write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
 | Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit` | same |
@@ -70,8 +70,8 @@ Shared rules:
 Read a text file, or a window of its lines.
 
 ```text
-CLI     layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N]
-Node    await layerfs.file.read(project, branch, path, { at, line, limit })
+CLI     layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N] [--offset B]
+Node    await layerfs.file.read(project, branch, path, { at, line, limit, offset })
 ```
 
 | Argument | Kind | Rule |
@@ -82,19 +82,21 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit })
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `line` option | int | the first line, 1-based; default `1` |
 | `limit` option | int | explicit window of 1 to 2,000 lines. The default window ends at EOF or 48 KiB |
+| `offset` option | int | byte offset matching `line` at a pinned Commit (`--at`); must be `0` or immediately follow `\n` |
 
 | Answer | Keys |
 | --- | --- |
-| short | `text` for text files, including an empty string. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `line_truncated`, `binary`, `size` |
-| long | `text, next_line, line_truncated, binary, size, commit, root, path, start_line, end_line` |
-| call | a line window: `line` and `limit`; writes one call-log line; MCP `work` |
+| short | `text` for text files, including an empty string. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `next_offset`, `line_truncated`, `binary`, `size` |
+| long | `text, next_line, next_offset, line_truncated, binary, size, commit, root, path, start_line, end_line` |
+| call | a line window: `line`, `limit` and optional `offset`; writes one call-log line; MCP `work` |
 
-`text` is the window's lines (an empty file is `""`); `next_line` is the
-line to read next while lines are left; `line_truncated` says a long line
-was cut. A file that is not text answers `binary: true` and its `size`
-instead of `text` (the short form shows `size` only then; the long form
-always). The CLI numbers each displayed line and prints the pinned next
-command on stderr. In JSON, resume with `next_line` and the returned
+`text` is the window's lines (an empty file is `""`); `next_line` and
+`next_offset` give the next line and its byte offset while lines are left;
+`line_truncated` says a long line was cut. A file that is not text answers
+`binary: true` and its `size` instead of `text` (the short form shows `size`
+only then; the long form always). The CLI numbers each displayed line and
+prints the pinned next command (`--at`, `--offset`, `--line`) on stderr. In
+JSON, resume with `next_line`, `next_offset` as `offset`, and the returned
 `commit` as `at`. The long form also includes `end_line`.
 
 Run on macOS (`macos-host`) with a debug build:

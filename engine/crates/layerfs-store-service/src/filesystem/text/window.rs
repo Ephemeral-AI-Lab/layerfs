@@ -343,6 +343,33 @@ pub fn lines(
     lines_bounded(reader, entry, prefix, from, u64::MAX, visit).map(|_| ())
 }
 
+/// [`lines`] resumed at a verified `(start_offset, start_line)` line boundary
+/// with an optional prefetched [`FileView`].
+#[allow(clippy::too_many_arguments)]
+pub fn lines_from(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    start_offset: u64,
+    start_line: u64,
+    prefix: usize,
+    from: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    lines_in_from(
+        reader,
+        entry,
+        view,
+        start_offset,
+        start_line,
+        prefix,
+        from,
+        u64::MAX,
+        visit,
+    )
+    .map(|_| ())
+}
+
 /// Same line semantics with an admitted logical read prefix, never a file-size cap.
 pub fn lines_bounded(
     reader: &dyn AuthenticatedObjects,

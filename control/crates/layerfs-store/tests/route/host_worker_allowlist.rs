@@ -189,6 +189,24 @@ fn glob_and_grep_resume_arguments_are_accepted() {
         ("afterSkipped", SdkValue::Int(1)),
     ]);
     assert!(!refused("file.grep", grep_done));
+
+    let read_offset = |commit: Option<&str>, offset: i64| {
+        let mut fields = vec![
+            ("branch", main()),
+            ("path", SdkValue::text("/big.log")),
+            ("startLine", SdkValue::Int(100)),
+            ("endLine", SdkValue::Int(200)),
+            ("startOffset", SdkValue::Int(offset)),
+            ("binary", SdkValue::Bool(true)),
+        ];
+        if let Some(c) = commit {
+            fields.push(("commit", SdkValue::text(c)));
+        }
+        SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    };
+    assert!(!refused("file.read", read_offset(Some("abcdef01"), 4096)));
+    assert!(refused("file.read", read_offset(None, 4096)));
+    assert!(refused("file.read", read_offset(Some("abcdef01"), -1)));
     let _ = std::fs::remove_dir_all(&home);
 }
 

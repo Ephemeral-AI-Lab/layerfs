@@ -63,6 +63,9 @@ impl Method {
             "startLine" | "endLine" => {
                 matches!(self, Self::Read) && matches!(value, SdkValue::Int(_))
             }
+            "startOffset" => {
+                matches!(self, Self::Read) && matches!(value, SdkValue::Int(n) if *n >= 0)
+            }
             "pageSize" | "pagePos" => {
                 matches!(self, Self::List) && matches!(value, SdkValue::Int(_))
             }
@@ -80,6 +83,9 @@ impl Method {
                         && (end == MAX_SAFE || end.saturating_sub(start) < MAX_LINES)
                         && end <= MAX_SAFE
                         && args.get_bool("binary")
+                        && args
+                            .get_int("startOffset")
+                            .is_none_or(|offset| offset >= 0 && args.get_text("commit").is_some())
                 }
                 _ => false,
             },
@@ -115,6 +121,7 @@ impl Method {
                         && value.get_int("startLine").is_some()
                         && nullable_int(value, "endLine")
                         && nullable_int(value, "nextLine")
+                        && nullable_int(value, "nextOffset")
                         && matches!(value.get("lineTruncated"), Some(SdkValue::Bool(_)))
                 }
                 Self::Stat => {

@@ -57,8 +57,12 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
     let page = file(&home, "read", &["/wide", "--json"], b"");
     let page = json::parse(&ok(page)).unwrap();
     let start = page.get_int("next_line").expect("page must continue");
+    let next_offset = page
+        .get_int("next_offset")
+        .expect("page must return next_offset");
     let shown = page.get_text("text").unwrap();
     assert_eq!(start, shown.lines().count() as i64 + 1);
+    assert_eq!(next_offset, shown.len() as i64);
     assert!(shown.len() <= 48 * 1024 && start > 1);
     let rest = ok(file(
         &home,
@@ -69,12 +73,15 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
             page.get_text("commit").unwrap(),
             "--line",
             &start.to_string(),
+            "--offset",
+            &next_offset.to_string(),
             "--json",
         ],
         b"",
     ));
     let rest = json::parse(&rest).unwrap();
     assert_eq!(rest.get("next_line"), None);
+    assert_eq!(rest.get("next_offset"), None);
     assert_eq!(
         shown.to_owned() + rest.get_text("text").unwrap(),
         wide.repeat(60)
@@ -168,12 +175,14 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
     let invalid = file(&home, "grep", &["[", "/docs"], b"");
     assert_eq!(invalid.status.code(), Some(125));
     assert!(text(&invalid.stderr).contains("invalid grep pattern"));
+    let blame_offset = file(&home, "blame", &["/docs/a", "--offset", "2"], b"");
+    assert_eq!(blame_offset.status.code(), Some(2));
+    assert!(text(&blame_offset.stderr).contains("did you mean \x60--line\x60"));
+    let unpinned_offset = file(&home, "read", &["/docs/a", "--offset", "2"], b"");
+    assert_eq!(unpinned_offset.status.code(), Some(125));
+    assert!(text(&unpinned_offset.stderr).contains("offset requires --at"));
     for (arguments, diagnostic) in [
-        (
-            &["/docs/a", "--offset", "2"][..],
-            "did you mean \x60--line\x60",
-        ),
-        (&["--path", "/docs/a"], "positional argument"),
+        (&["--path", "/docs/a"][..], "positional argument"),
         (&["docs/a"], "paths are absolute"),
     ] {
         let invalid = file(&home, "read", arguments, b"");

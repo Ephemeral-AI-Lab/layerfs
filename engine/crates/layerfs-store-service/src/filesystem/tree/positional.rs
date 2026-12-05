@@ -12,13 +12,14 @@ use super::{
 use crate::lookup::{self as args, invalid, Answer, Arg};
 use layerfs_content::{
     compare::{memo::Memo, EntryFacts},
+    file::FileView,
     filesystem::tree::{
         attribute::{read_portable, AttributeReadWork},
         directory::read::{list_after, DirectoryReadWork},
         pages::DirectoryRoot,
     },
     merge::Rule,
-    object::inode_leaf::InodeKind,
+    object::{batch::ReadBudget, inode_leaf::InodeKind},
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +40,7 @@ pub fn read(
     entry: Option<EntryFacts>,
     start: Arg<u64>,
     end: Arg<u64>,
+    start_offset: Option<u64>,
     binary: bool,
 ) -> Answer {
     let entry = found(snap, path, entry)?;
@@ -46,24 +48,96 @@ pub fn read(
     if end < start {
         return Err(invalid("endLine must be at least startLine"));
     }
+    let (scan_offset, scan_line, view) = match start_offset {
+        None => (0, 1, None),
+        Some(offset) => {
+            if entry.value.kind != InodeKind::RegularFile {
+                return Err(args::refuse(
+                    if entry.value.kind == InodeKind::Directory {
+                        "IsDirectory"
+                    } else {
+                        "NotFile"
+                    },
+                    "expected a regular file",
+                    SdkValue::Null,
+                ));
+            }
+            if offset == 0 && start != 1 {
+                return Err(invalid("startOffset 0 requires startLine 1"));
+            }
+            if offset > 0 && start == 1 {
+                return Err(invalid("positive startOffset requires startLine >= 2"));
+            }
+            let view = crate::telemetry::timed("sdk.lines", |timing| {
+                FileView::open(
+                    cached,
+                    entry.value.content_root,
+                    timing.child("content.read"),
+                )
+            })
+            .map_err(args::content)?;
+            let size = view.logical_len();
+            if offset > size {
+                return Err(invalid("startOffset exceeds file size"));
+            }
+            if offset > 0 {
+                let prev = match view.whole_file_bytes().map_err(args::content)? {
+                    Some(payload) => payload[offset as usize - 1],
+                    None => {
+                        let mut one = Vec::with_capacity(1);
+                        crate::telemetry::timed("sdk.lines", |timing| {
+                            timing.child("content.read").run(|scope| {
+                                view.read_range_within(
+                                    cached,
+                                    (offset - 1)..offset,
+                                    &mut one,
+                                    ReadBudget::SMALL,
+                                    scope,
+                                )
+                            })
+                        })
+                        .map_err(args::content)?;
+                        *one.first()
+                            .ok_or_else(|| invalid("startOffset exceeds file size"))?
+                    }
+                };
+                if prev != b'\n' {
+                    return Err(invalid(
+                        "startOffset must be 0 or immediately follow a newline",
+                    ));
+                }
+            }
+            (offset, start, Some(view))
+        }
+    };
 
     let (mut content, mut next, mut clipped) = (String::new(), None, false);
     // a line past the asked end is the next line, but the read is whole
-    let (mut last, mut asked) = (None, false);
-    let scanned = window::lines(cached, &entry, REPLY_BUDGET, start, |n, line| {
-        if n > end {
-            (next, asked) = (Some(n), true);
-            return Ok(false);
-        }
-        if !content.is_empty() && content.len() + line.text.len() > REPLY_BUDGET {
-            next = Some(n);
-            return Ok(false);
-        }
-        clipped |= line.truncated;
-        last = Some(n);
-        content.push_str(&line.text);
-        Ok(true)
-    });
+    let (mut last, mut last_end_offset, mut asked) = (None, None, false);
+    let scanned = window::lines_from(
+        cached,
+        &entry,
+        view,
+        scan_offset,
+        scan_line,
+        REPLY_BUDGET,
+        start,
+        |n, line| {
+            if n > end {
+                (next, asked) = (Some(n), true);
+                return Ok(false);
+            }
+            if !content.is_empty() && content.len() + line.text.len() > REPLY_BUDGET {
+                next = Some(n);
+                return Ok(false);
+            }
+            clipped |= line.truncated;
+            last = Some(n);
+            last_end_offset = Some(line.end_offset);
+            content.push_str(&line.text);
+            Ok(true)
+        },
+    );
     match scanned {
         Err(refusal) if binary && refusal.code == "Binary" => {
             let mut fields = header(snap, path);
@@ -75,6 +149,7 @@ pub fn read(
         }
         other => other?,
     }
+    let next_offset = next.and(last_end_offset);
     // Return either aggregate text or per-line data, avoiding duplicate payload on the wire.
     let mut fields = header(snap, path);
     fields.extend([
@@ -92,6 +167,10 @@ pub fn read(
         (
             "nextLine",
             next.map_or(SdkValue::Null, |n| SdkValue::Int(n as i64)),
+        ),
+        (
+            "nextOffset",
+            next_offset.map_or(SdkValue::Null, |o| SdkValue::Int(o as i64)),
         ),
         ("size", SdkValue::Int(size_in(cached, &entry)? as i64)),
     ]);

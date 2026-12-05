@@ -31,9 +31,12 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
             _ => return None,
         };
         let mut command = if flag == "--line" && call.name() == "file.read" {
-            let mut command = again(call, words, &[flag, "--at"]);
+            let mut command = again(call, words, &[flag, "--at", "--offset"]);
             if let Some(commit) = value.get_text("commit") {
                 command.push_str(&format!(" --at {}", quote(commit)));
+            }
+            if let Some(offset) = value.get_int("next_offset") {
+                command.push_str(&format!(" --offset {offset}"));
             }
             command
         } else {

@@ -165,3 +165,90 @@ fn grep_in_file_offset_resume_reads_bounded_chunks_and_supports_legacy_after_ski
     assert_eq!(items[0].get_int("line"), Some(12_000));
     fixture.cleanup();
 }
+
+#[test]
+fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
+    let fixture = Fixture::new("sdk-read-offset-resume", |source| {
+        let mut body = String::with_capacity(2 * 1024 * 1024);
+        for n in 1..=35_000 {
+            writeln!(body, "read line {n:06} payload 0123456789abcdef0123456789").unwrap();
+        }
+        fs::write(source.join("big.txt"), &body).unwrap();
+        1
+    });
+
+    // Page through the entire ~1.8 MiB file using startOffset / nextOffset.
+    let first_before = fixture.work();
+    let first = fixture.call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/big.txt")),
+            ("startLine", SdkValue::Int(1)),
+            ("endLine", SdkValue::Int(9_007_199_254_740_991)),
+        ],
+    );
+    let first_work = fixture.since(first_before);
+    let pin = first
+        .get("at")
+        .and_then(|at| at.get_text("id"))
+        .expect("at.id")
+        .to_owned();
+    let mut assembled = first.get_text("text").unwrap().to_owned();
+    let mut next_line = first.get_int("nextLine");
+    let mut next_offset = first.get_int("nextOffset");
+    assert!(next_line.is_some() && next_offset.is_some());
+
+    // Unpinned branch read with startOffset must be refused InvalidInput.
+    let unpinned = fixture.try_call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/big.txt")),
+            ("startLine", SdkValue::Int(next_line.unwrap())),
+            ("startOffset", SdkValue::Int(next_offset.unwrap())),
+        ],
+    );
+    assert_eq!(unpinned.unwrap_err().code, "InvalidInput");
+
+    // Non-newline offset must be refused InvalidInput.
+    let mid_line = fixture.try_call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("commit", SdkValue::text(&pin)),
+            ("path", SdkValue::text("/big.txt")),
+            ("startLine", SdkValue::Int(next_line.unwrap())),
+            ("startOffset", SdkValue::Int(next_offset.unwrap() - 1)),
+        ],
+    );
+    assert_eq!(mid_line.unwrap_err().code, "InvalidInput");
+
+    let mut last_work = first_work;
+    while let (Some(line), Some(off)) = (next_line, next_offset) {
+        let before = fixture.work();
+        let page = fixture.call(
+            "file.read",
+            vec![
+                ("branch", SdkValue::text("main")),
+                ("commit", SdkValue::text(&pin)),
+                ("path", SdkValue::text("/big.txt")),
+                ("startLine", SdkValue::Int(line)),
+                ("endLine", SdkValue::Int(9_007_199_254_740_991)),
+                ("startOffset", SdkValue::Int(off)),
+            ],
+        );
+        last_work = fixture.since(before);
+        assembled.push_str(page.get_text("text").unwrap());
+        next_line = page.get_int("nextLine");
+        next_offset = page.get_int("nextOffset");
+    }
+    assert_eq!(assembled.lines().count(), 35_000);
+    assert!(assembled.starts_with("read line 000001 "));
+    assert!(assembled.ends_with("read line 035000 payload 0123456789abcdef0123456789\n"));
+    assert!(
+        last_work.object_ids <= first_work.object_ids * 2 + 4,
+        "last file.read page with startOffset must read O(page) objects: first={first_work:?}, last={last_work:?}"
+    );
+    fixture.cleanup();
+}

@@ -17,6 +17,7 @@ const FORM: Form = Form::of(
         "start_line",
         "commit",
         "next_line",
+        "next_offset",
         "line_truncated",
         "binary",
         "size",
@@ -24,6 +25,7 @@ const FORM: Form = Form::of(
     &[
         "text",
         "next_line",
+        "next_offset",
         "line_truncated",
         "binary",
         "size",
@@ -56,7 +58,12 @@ pub(crate) const CALL: Call = call(
         a("branch", Name),
         a("path", Text).redact_path(),
     ],
-    &[opt("at", Name), opt("line", Int), opt("limit", Int)],
+    &[
+        opt("at", Name),
+        opt("line", Int),
+        opt("limit", Int),
+        opt("offset", Int),
+    ],
     "read a text file, or a window of its lines",
     run,
 )
@@ -74,6 +81,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         path: text(args, "path").unwrap_or_default(),
         line: args.get_int("line"),
         limit: args.get_int("limit"),
+        offset: args.get_int("offset"),
     };
     let (home, events) = context.parts();
     read(home, events, &request)

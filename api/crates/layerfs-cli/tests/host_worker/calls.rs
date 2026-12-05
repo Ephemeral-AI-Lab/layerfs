@@ -555,3 +555,95 @@ fn resumed_grep_keyset_pages_route_through_host_worker() {
     );
     cleanup(&home);
 }
+
+#[test]
+fn resumed_file_read_with_offset_routes_through_host_worker() {
+    let home = Fixture::new();
+    let path = &home.paths.home;
+    prepare(path);
+    layerfs_api::call(
+        Some(crate::root::root_of(path)),
+        "branch.fork",
+        SdkValue::map([
+            ("project", t("shop/api")),
+            ("name", t("dev")),
+            ("from", t("main")),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+    let mut content = String::new();
+    for i in 1..=10 {
+        use std::fmt::Write as _;
+        let _ = writeln!(content, "line {i:02}");
+    }
+    layerfs_api::call(
+        Some(crate::root::root_of(path)),
+        "file.write",
+        SdkValue::map([
+            ("project", t("shop/api")),
+            ("branch", t("dev")),
+            ("path", t("/docs/lines.txt")),
+            ("content", t(&content)),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+    warm(&home);
+
+    let first = read_cli(
+        path,
+        &[
+            "file",
+            "read",
+            "shop/api",
+            "dev",
+            "/docs/lines.txt",
+            "--limit",
+            "3",
+        ],
+    );
+    let commit = first.get_text("commit").unwrap().to_owned();
+    let next_line = first.get_int("next_line").unwrap().to_string();
+    let next_offset = first.get_int("next_offset").unwrap().to_string();
+    let second = read_cli(
+        path,
+        &[
+            "file",
+            "read",
+            "shop/api",
+            "dev",
+            "/docs/lines.txt",
+            "--at",
+            &commit,
+            "--line",
+            &next_line,
+            "--offset",
+            &next_offset,
+            "--limit",
+            "4",
+        ],
+    );
+    assert_eq!(
+        second.get_text("text"),
+        Some("line 04\nline 05\nline 06\nline 07\n")
+    );
+    assert_eq!(second.get_int("next_line"), Some(8));
+    assert_eq!(second.get_int("next_offset"), Some(56));
+
+    let trace = lines(&path.join("route.jsonl"));
+    let worker_calls: Vec<_> = trace
+        .iter()
+        .filter(|line| {
+            line.get_text("event") == Some("worker.connection")
+                && line.get_text("op") == Some("store.call")
+                && line.get_bool("sent")
+        })
+        .collect();
+    assert_eq!(
+        worker_calls.len(),
+        2,
+        "both file.read pages (including --offset) must route through host worker: {trace:?}"
+    );
+    cleanup(&home);
+}

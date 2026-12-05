@@ -1128,7 +1128,7 @@
       "file.read"
      ],
      "help": "read a text file, or a window of its lines",
-     "cli": "layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N]",
+     "cli": "layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N] [--offset B]",
      "positionals": [
       {
        "name": "project",
@@ -1160,6 +1160,11 @@
        "name": "limit",
        "kind": "Int",
        "help": "explicit window of 1 to 2000 lines; default: as much of the file as fits 48 KiB"
+      },
+      {
+       "name": "offset",
+       "kind": "Int",
+       "help": "byte offset matching line at a pinned Commit (--at); 0 or immediately after a newline"
       }
      ],
      "stdin": null,
@@ -1176,6 +1181,7 @@
        "start_line",
        "commit",
        "next_line",
+       "next_offset",
        "line_truncated",
        "binary",
        "size"
@@ -1184,6 +1190,7 @@
      "long": [
       "text",
       "next_line",
+      "next_offset",
       "line_truncated",
       "binary",
       "size",
@@ -1196,10 +1203,10 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45}",
+       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420}",
        "binary: {\"binary\":true,\"size\":90112}"
       ],
-      "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
+      "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"next_offset\":1420,\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
      },
      "dropped": [
       {

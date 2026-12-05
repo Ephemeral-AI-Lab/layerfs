@@ -457,6 +457,7 @@ fn grep_and_read_give_the_window_scan_results() {
                 entry,
                 Ok(start),
                 Ok(end.unwrap_or(9_007_199_254_740_991)),
+                None,
                 false,
             );
             match (&public, &got) {
