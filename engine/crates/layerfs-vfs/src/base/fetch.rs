@@ -108,11 +108,19 @@ pub struct ClientWork {
     /// The shared decoded-page cache's hits, misses, evictions and charge.
     pub decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedWork,
 }
+/// A Store port where the first ID is demanded by the caller and the rest
+/// are speculative. The port retains the original demanded or batch-wide
+/// failure in the operation's custody; sibling-only errors stay per object.
+pub trait SiblingReads: Send + Sync {
+    fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>>;
+}
+
 /// A runtime-backed authenticated object provider with bounded immutable caching.
 /// Upstream implements its public demand-window/authority contract; allocation
 /// before upstream returns remains that provider's responsibility.
 pub struct CanonicalClient {
     source: Arc<dyn AuthenticatedObjects + Send + Sync>,
+    sibling_reads: Option<Arc<dyn SiblingReads>>,
     pub(super) cache: Arc<CanonicalCache>,
     pub(super) lengths: Option<Arc<dyn crate::FileLengths + Send + Sync>>,
     /// Answers only from the cache: no upstream demand is ever made.
@@ -136,6 +144,7 @@ impl CanonicalClient {
     pub fn resident(cache: Arc<CanonicalCache>) -> Self {
         Self {
             source: Arc::new(NoUpstream),
+            sibling_reads: None,
             cache,
             lengths: None,
             resident: true,
@@ -171,11 +180,18 @@ impl CanonicalClient {
     ) -> Self {
         Self {
             source,
+            sibling_reads: None,
             cache,
             lengths,
             resident: false,
         }
     }
+    /// Supplies the admitted operation's grouped read port.
+    pub fn with_sibling_reads(mut self, reads: Arc<dyn SiblingReads>) -> Self {
+        self.sibling_reads = Some(reads);
+        self
+    }
+
     /// The length provider's own answer, asked every time: nothing is
     /// remembered and nothing remembered is used. Commit construction checks
     /// a captured file against it.
@@ -254,7 +270,7 @@ impl CanonicalClient {
         binding: Binding,
         root: ObjectId,
     ) -> ContentResult<Option<Vec<u8>>> {
-        if self.resident || !self.source.reads_each_at_once() {
+        if self.resident || (self.sibling_reads.is_none() && !self.source.reads_each_at_once()) {
             return Ok(None);
         }
         let batch = {
@@ -283,7 +299,10 @@ impl CanonicalClient {
         };
         // One attempt, outside the cache lock. A demand-wide failure cannot
         // be attributed to a sibling and is returned without resending.
-        let values = self.source.read_canonical_each(&batch)?;
+        let values = match &self.sibling_reads {
+            Some(reads) => reads.read_siblings(&batch)?,
+            None => self.source.read_canonical_each(&batch)?,
+        };
         if values.len() != batch.len() {
             return Err(ContentError::BatchCardinality {
                 requested: batch.len(),
@@ -825,12 +844,8 @@ fn authenticate(id: ObjectId, bytes: &[u8]) -> ContentResult<()> {
 }
 
 fn retain_probation(state: &mut crate::cache::State, id: ObjectId, value: &[u8], used: bool) {
-    let (evicted, unused) = state.cache.insert_probation(id, value, used);
+    let evicted = state.cache.insert_probation(id, value, used);
     state.work.evictions = state.work.evictions.saturating_add(evicted);
-    state.work.speculative_unused_evictions = state
-        .work
-        .speculative_unused_evictions
-        .saturating_add(unused);
 }
 
 pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {

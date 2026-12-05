@@ -598,6 +598,34 @@ fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_work
 }
 
 #[test]
+fn object_too_large_for_the_unreserved_cache_bypasses_retention() {
+    let (store, base, cache, _) = base();
+    let allowance = 8 * 1024 * 1024;
+    VisitFacts::default()
+        .supply(&base, &[Need::Name(2, name("f000"))], None)
+        .unwrap();
+
+    // This charge fits the total allowance, but is less than 256 bytes away
+    // from its limit. Even one remembered sibling group takes more space.
+    let object = layerfs_content::object::encode_bytes_object(&vec![0; allowance - 512]).unwrap();
+    let id = ObjectId::for_bytes(&object);
+    let bytes = object.len();
+    store.objects.lock().unwrap().insert(id, object);
+    let reader = CanonicalClient::with_cache(Arc::new(store), None, cache.clone());
+    let before = cache.diagnostics().unwrap();
+    for _ in 0..2 {
+        assert_eq!(reader.read_canonical(id).unwrap().len(), bytes);
+        let work = cache.diagnostics().unwrap();
+        assert_eq!(work.charged_cache_bytes, before.charged_cache_bytes);
+        assert_eq!(work.evictions, before.evictions);
+    }
+    assert_eq!(
+        cache.diagnostics().unwrap().upstream_batches - before.upstream_batches,
+        2
+    );
+}
+
+#[test]
 fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit() {
     // Build a directory with 500 distinct 4 KiB files (~2 MiB total) and run
     // against a 4 MiB cache (probation cap = 1 MiB, so ~240 4 KiB files fit in
@@ -762,4 +790,16 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
         batches_before + 1,
         "1-hit p0003 must have been evicted from FIFO probation"
     );
+
+    read_file(450);
+    read_file(451); // Leave the new eight-file batch's siblings unread.
+    let before_pressure = cache.diagnostics().unwrap().speculative_unused_evictions;
+    let object =
+        layerfs_content::object::encode_bytes_object(&vec![0; allowance - 100 * 1024]).unwrap();
+    let pressure = ObjectId::for_bytes(&object);
+    store.objects.lock().unwrap().insert(pressure, object);
+    client.read_canonical(pressure).unwrap();
+    let after_pressure = cache.diagnostics().unwrap();
+    assert!(after_pressure.charged_cache_bytes <= allowance);
+    assert!(after_pressure.speculative_unused_evictions > before_pressure);
 }

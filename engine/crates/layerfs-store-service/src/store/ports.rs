@@ -4,7 +4,8 @@ use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectI
 use layerfs_history::{HistoryError, ReserveRequest, WorkspaceId};
 use layerfs_storage::{read::CapturedLocators, StorageError};
 use layerfs_vfs::{
-    CanonicalClient, FileLengths, InodeSerials, Workspace, WorkspaceError, WorkspaceResult,
+    CanonicalClient, FileLengths, InodeSerials, SiblingReads, Workspace, WorkspaceError,
+    WorkspaceResult,
 };
 use std::{
     fmt,
@@ -156,11 +157,13 @@ impl StorePorts {
         })
     }
     pub fn client(self: &Arc<Self>) -> Arc<CanonicalClient> {
-        Arc::new(CanonicalClient::with_cache(
-            self.clone(),
-            Some(self.clone()),
-            self.store.cache.clone(),
-        ))
+        let client =
+            CanonicalClient::with_cache(self.clone(), Some(self.clone()), self.store.cache.clone());
+        Arc::new(if self.captured_reads.is_none() {
+            client.with_sibling_reads(self.clone())
+        } else {
+            client
+        })
     }
     /// The first exact failure; poison is itself an explicit refusal.
     pub fn failure(&self) -> Result<Option<Arc<PortError>>, PortError> {
@@ -325,21 +328,6 @@ impl AuthenticatedObjects for StorePorts {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.objects(ids, usize::MAX)
     }
-    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
-        if self.captured_reads.is_some() {
-            return Ok(ids.iter().map(|id| self.read_canonical(*id)).collect());
-        }
-        let results = self
-            .attempt(|| each(ids.len(), self.reader()?.objects_each(ids)?))
-            .map_err(|error| error.object_demand())?;
-        Ok(results
-            .into_iter()
-            .map(|result| result.map_err(|error| error.object_demand()))
-            .collect())
-    }
-    fn reads_each_at_once(&self) -> bool {
-        self.captured_reads.is_none()
-    }
     fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
         StorePorts::canonical_lengths(self, ids).map_err(|error| error.object_demand())
     }
@@ -350,6 +338,23 @@ impl AuthenticatedObjects for StorePorts {
         _scope: layerfs_telemetry::timer::TimingScope<'_>,
     ) -> ContentResult<Vec<Vec<u8>>> {
         self.objects(ids, bytes)
+    }
+}
+impl SiblingReads for StorePorts {
+    fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        let results = self
+            .attempt(|| {
+                let results = each(ids.len(), self.reader()?.objects_each(ids)?)?;
+                if let Some(Err(cause)) = results.first() {
+                    return Err(cause.clone());
+                }
+                Ok(results)
+            })
+            .map_err(|error| error.object_demand())?;
+        Ok(results
+            .into_iter()
+            .map(|result| result.map_err(|error| error.object_demand()))
+            .collect())
     }
 }
 impl FileLengths for StorePorts {

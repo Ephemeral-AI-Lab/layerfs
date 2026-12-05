@@ -61,6 +61,7 @@ impl CanonicalCache {
         let mut work = state.work;
         work.charged_cache_bytes = state.cache.charged();
         work.cached_objects = state.cache.entries();
+        work.speculative_unused_evictions = state.cache.speculative_unused_evictions;
         work.directory_counts = state.counts.len();
         work.file_lengths = state.cache.lengths();
         work.portable_metadata = state.cache.portables();
@@ -274,6 +275,7 @@ pub(crate) struct Cache {
     probation_order: BTreeMap<u64, ObjectId>,
     probation_charged: usize,
     probation_limit: usize,
+    speculative_unused_evictions: u64,
     /// Logical lengths of regular files by content root: the Store's own
     /// answer, a pure function of that immutable root. They are charged to
     /// the same allowance and evicted in the same order as the objects.
@@ -308,6 +310,7 @@ impl Cache {
             probation_order: BTreeMap::new(),
             probation_charged: 0,
             probation_limit: capacity / PROBATION_DIVISOR,
+            speculative_unused_evictions: 0,
             lengths: BTreeMap::new(),
             portable: BTreeMap::new(),
             ages: BTreeMap::new(),
@@ -323,13 +326,16 @@ impl Cache {
     pub(crate) fn probation_limit(&self) -> usize {
         self.probation_limit
     }
-    fn evict_one_probation(&mut self) -> Option<bool> {
+    fn evict_one_probation(&mut self) -> Option<()> {
         let (_, id) = self.probation_order.pop_first()?;
         let (bytes, _, used) = self.probation.remove(&id)?;
         let freed = bytes.len() + OBJECT_CHARGE;
         self.probation_charged = self.probation_charged.saturating_sub(freed);
         self.charged = self.charged.saturating_sub(freed);
-        Some(used)
+        if !used {
+            self.speculative_unused_evictions = self.speculative_unused_evictions.saturating_add(1);
+        }
+        Some(())
     }
     /// Updates the byte charge held for directory-keyed sibling groups so
     /// `self.charged <= self.capacity` always holds.
@@ -378,19 +384,11 @@ impl Cache {
     /// Evicts the least recently used entries, of any kind, until `charge`
     /// fits. The caller has checked that it fits the allowance.
     fn make_room(&mut self, charge: usize) -> u64 {
-        self.make_room_tracked(charge).0
-    }
-    /// Like [`Self::make_room`], returning `(evictions, speculative_unused_evictions)`.
-    fn make_room_tracked(&mut self, charge: usize) -> (u64, u64) {
         let mut evicted = 0_u64;
-        let mut unused_spec = 0_u64;
         while self.charged > self.capacity - charge {
             let Some(((_, tag, id), ())) = self.ages.pop_first() else {
-                if let Some(used) = self.evict_one_probation() {
+                if self.evict_one_probation().is_some() {
                     evicted = evicted.saturating_add(1);
-                    if !used {
-                        unused_spec = unused_spec.saturating_add(1);
-                    }
                     continue;
                 }
                 // Drop ghost ids if no live entries remain and room is still needed.
@@ -421,7 +419,7 @@ impl Cache {
                 evicted = evicted.saturating_add(1);
             }
         }
-        (evicted, unused_spec)
+        evicted
     }
     /// The remembered length of one file content root.
     pub(crate) fn length(&mut self, id: ObjectId) -> Option<u64> {
@@ -435,7 +433,7 @@ impl Cache {
     /// Remembers one length the provider answered. An allowance too small
     /// for one entry remembers nothing; the provider is then asked each time.
     pub(crate) fn remember_length(&mut self, id: ObjectId, length: u64) -> Option<u64> {
-        if LENGTH_CHARGE > self.capacity || self.lengths.contains_key(&id) {
+        if !self.fits_entries(LENGTH_CHARGE) || self.lengths.contains_key(&id) {
             return None;
         }
         let evicted = self.make_room(LENGTH_CHARGE);
@@ -467,7 +465,7 @@ impl Cache {
         metadata: PortableMetadata,
     ) -> u64 {
         let tag = portable_tag(kind);
-        if PORTABLE_CHARGE > self.capacity || self.portable.contains_key(&(root, tag)) {
+        if !self.fits_entries(PORTABLE_CHARGE) || self.portable.contains_key(&(root, tag)) {
             return 0;
         }
         let evicted = self.make_room(PORTABLE_CHARGE);
@@ -598,47 +596,36 @@ impl Cache {
         self.place(id, value.len(), || value.to_vec()).unwrap_or(0)
     }
     /// Places one speculative small-file prefetch into the bounded FIFO
-    /// probation segment (`<= capacity / 4`). Returns
-    /// `(evictions, speculative_unused_evictions)`.
-    pub(crate) fn insert_probation(
-        &mut self,
-        id: ObjectId,
-        value: &[u8],
-        used: bool,
-    ) -> (u64, u64) {
+    /// probation segment (`<= capacity / 4`). Returns the number evicted.
+    pub(crate) fn insert_probation(&mut self, id: ObjectId, value: &[u8], used: bool) -> u64 {
         let Some(charge) = value.len().checked_add(OBJECT_CHARGE) else {
-            return (0, 0);
+            return 0;
         };
-        if charge > self.probation_limit
+        if !self.fits_entries(charge)
+            || charge > self.probation_limit
             || self.objects.contains_key(&id)
             || self.probation.contains_key(&id)
         {
-            return (0, 0);
+            return 0;
         }
         let _ = self.take_evicted_normal(id);
         let mut evicted = 0_u64;
-        let mut unused_spec = 0_u64;
         // At 1/4 probation limit, evict only oldest FIFO probation entries so
         // speculative payloads can never displace more than 1/4 of normal LRU.
         while self.probation_charged > self.probation_limit - charge {
-            let Some(used) = self.evict_one_probation() else {
-                return (evicted, unused_spec);
-            };
-            evicted = evicted.saturating_add(1);
-            if !used {
-                unused_spec = unused_spec.saturating_add(1);
+            if self.evict_one_probation().is_none() {
+                return evicted;
             }
+            evicted = evicted.saturating_add(1);
         }
         // Under the 1/4 probation limit, evict normal LRU if total allowance is full.
         if self.charged > self.capacity - charge {
-            let (e, u) = self.make_room_tracked(charge);
-            evicted = evicted.saturating_add(e);
-            unused_spec = unused_spec.saturating_add(u);
+            evicted = evicted.saturating_add(self.make_room(charge));
         }
         if self.charged + charge > self.capacity
             || self.probation_charged + charge > self.probation_limit
         {
-            return (evicted, unused_spec);
+            return evicted;
         }
         self.epoch = self.epoch.saturating_add(1);
         self.probation_charged += charge;
@@ -646,8 +633,14 @@ impl Cache {
         self.probation
             .insert(id, (value.to_vec(), self.epoch, used));
         self.probation_order.insert(self.epoch, id);
-        (evicted, unused_spec)
+        evicted
     }
+    /// Sibling metadata is reserved by the stream owner and cannot be evicted
+    /// by an object, length or decoded portable attribute admission.
+    fn fits_entries(&self, charge: usize) -> bool {
+        charge <= self.capacity - self.sibling_bytes
+    }
+
     /// Retains one object of `length` bytes and returns what it evicted, or
     /// nothing when it is already cached or larger than the allowance.
     /// `value` is taken only when the object is retained.
@@ -660,7 +653,7 @@ impl Cache {
         // Charge canonical bytes and a conservative bookkeeping allowance.
         // This is logical accounting, not a measured allocator/RSS bound.
         let charge = length.checked_add(OBJECT_CHARGE)?;
-        if charge > self.capacity || self.objects.contains_key(&id) {
+        if !self.fits_entries(charge) || self.objects.contains_key(&id) {
             return None;
         }
         if let Some((old, seq, _)) = self.probation.remove(&id) {

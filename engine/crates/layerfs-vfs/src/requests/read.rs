@@ -97,7 +97,12 @@ impl Custody {
         drop(guard);
         let visit = visit?;
         if visit.get().whole(link).is_some() {
-            let logical_len = visit.get().local.as_ref().map(|local| local.size);
+            let window = visit.get();
+            let logical_len = window
+                .local
+                .as_ref()
+                .map(|local| local.size)
+                .or(window.length);
             return Ok(Ok(KernelData {
                 bytes: Bytes::Visit(visit),
                 logical_len,
