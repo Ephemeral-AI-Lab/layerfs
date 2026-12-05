@@ -24,6 +24,7 @@ assignment. Earlier wording of these guides is in the
 | Every commit records production LOC, split by core, engine, control and api | [Production LOC](#production-loc-comparison-for-every-commit) |
 | A warm cache never credits a measured phase; one sample per case | [Measurements](#measurements) |
 | Retired stays retired: the v0.1.6 reference, `layerfs-server`, standalone UI pages, removed platforms; fs-bench-pro is frozen | [Retired and frozen](#retired-and-frozen) |
+| Developing inside LayerFS: keep every task Branch as the record; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
 
 ## Layers
 
@@ -270,6 +271,17 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 | Reviewing, triaging or measuring a performance issue | the [lesson index](docs/lesson/README.md)'s symptom table, then every lesson in [docs/lesson/store-access/](docs/lesson/store-access/) and [docs/lesson/measurement/](docs/lesson/measurement/) |
 | A measurement | [measurement workflow](docs/general/agent-measurement-policy.md), [benchmark rules](docs/general/benchmark_rules.md), [report template](docs/general/benchmark_agent_report.md), the owning harness contract, and every lesson in [docs/lesson/measurement/](docs/lesson/measurement/) |
 | Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [recursive development skill](docs/recursive_development/SKILL.md), then [rust.md](docs/recursive_development/references/postgresql/rust.md) and [workflow.md](docs/recursive_development/references/postgresql/workflow.md); [multi-repo.md](docs/recursive_development/references/postgresql/multi-repo.md) when dsh-layerfs changes too |
+
+**Keep task Branches as the record** (owner, 2026-12-06). When developing
+inside LayerFS, do not remove finished task, probe, measurement or build
+Branches and do not run `store compact`, unless the owner asks. Clean up
+what is not a record: unmount Workspaces (`--discard` for throwaway build
+output), and remove your own containers, volumes and other scratch
+resources. A removed Branch is only soft-removed until the next
+compaction: fork a new Branch from its head Commit to bring it back (the
+old name stays taken until compaction). The plumbing Branches that the
+skill's sync and publish steps remove (`sync-`, `-pub`, `push-`, `pr-`) are
+not records.
 
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.
