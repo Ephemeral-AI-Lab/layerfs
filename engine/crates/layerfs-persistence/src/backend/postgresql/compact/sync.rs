@@ -1,7 +1,6 @@
 //! §8 step 10: synchronous-commit strength and the standby predicate.
 
 use super::op::hex;
-use super::op::stage;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::postgresql::session::transaction::Mode;
 use crate::backend::postgresql::session::transaction::Transaction;
@@ -47,7 +46,7 @@ pub fn effective_rank(server: &str, stored: &str) -> u8 {
 /// `remote_write` and `synchronous_standby_names` names a quorum. The setting
 /// is parsed as PostgreSQL does: `FIRST n (names)`, `ANY n (names)`, a bare
 /// legacy `names` list (which PostgreSQL reads as `FIRST 1 (names)`), and the
-/// lone `*` that matches any standby. A matching standby must be streaming
+/// wildcard `*` that matches any standby. A matching standby must be streaming
 /// with the `sync_state` that form assigns it, so one of an `ANY 2` pair is
 /// still refused.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -58,7 +57,7 @@ pub(crate) struct StandbyRequirement {
     pub(crate) count: usize,
     /// The configured standby names, in priority order.
     pub(crate) members: Vec<String>,
-    /// The lone `*`, which matches any standbys.
+    /// Whether `*` occurs in the list, matching any standby.
     pub(crate) any_name: bool,
 }
 
@@ -99,16 +98,13 @@ pub(crate) fn standby_requirement(names: &str) -> Option<StandbyRequirement> {
         _ if rest.starts_with('(') => (true, 1, rest),
         _ => (false, 1, rest),
     };
-    let members: Vec<String> = list
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .map(str::trim)
-        .filter(|member| !member.is_empty())
-        .map(|member| member.trim_matches('"').to_owned())
-        .collect();
-    let any_name = members.len() == 1 && members[0] == "*";
+    let list = if explicit_count {
+        list.strip_prefix('(')?.strip_suffix(')')?
+    } else {
+        list
+    };
+    let members = standby_members(list);
+    let any_name = members.iter().any(|member| member == "*");
     let count = if explicit_count { count } else { 1 };
     Some(StandbyRequirement {
         first,
@@ -116,6 +112,28 @@ pub(crate) fn standby_requirement(names: &str) -> Option<StandbyRequirement> {
         members,
         any_name,
     })
+}
+
+/// Split on commas outside quotes. PostgreSQL uses two quotes to put one
+/// literal quote inside a standby name.
+fn standby_members(list: &str) -> Vec<String> {
+    let mut quoted = false;
+    list.split(|character| {
+        if character == '"' {
+            quoted = !quoted;
+        }
+        character == ',' && !quoted
+    })
+    .map(str::trim)
+    .filter(|member| !member.is_empty())
+    .map(|member| {
+        member
+            .strip_prefix('"')
+            .and_then(|name| name.strip_suffix('"'))
+            .unwrap_or(member)
+            .replace("\"\"", "\"")
+    })
+    .collect()
 }
 
 /// One `pg_stat_replication` row, as the predicate reads it.
@@ -155,24 +173,19 @@ pub fn standby_satisfied(rank: u8, names: &str, replicas: &[Replica]) -> bool {
     if requirement.count == 0 {
         return true;
     }
-    if requirement.any_name {
-        let matched = replicas
-            .iter()
-            .filter(|replica| replica_counts(replica, requirement.first))
-            .count();
-        return matched >= requirement.count;
-    }
-    let mut matched = 0;
-    for member in &requirement.members {
-        matched += replicas
-            .iter()
-            .filter(|replica| replica.name == *member && replica_counts(replica, requirement.first))
-            .count();
-        if matched >= requirement.count {
-            return true;
-        }
-    }
-    false
+    let matched = replicas
+        .iter()
+        .filter(|replica| {
+            replica_counts(replica, requirement.first)
+                && (requirement.any_name
+                    || requirement
+                        .members
+                        .iter()
+                        .any(|member| replica.name.eq_ignore_ascii_case(member)))
+        })
+        .take(requirement.count)
+        .count();
+    matched == requirement.count
 }
 
 /// The effective `synchronous_commit` and whether the standby predicate
@@ -188,20 +201,19 @@ pub(crate) fn effective_sync_rank(session: &Arc<Session>) -> HistoryResult<u8> {
     })
 }
 
-/// §8 step 10: the standby predicate checked before Phase M.
-pub(crate) fn standby_precheck(
-    session: &Arc<Session>,
-    rank: u8,
-    op_id: &[u8; 16],
-    phase: &str,
-) -> HistoryResult<()> {
-    stage(session, |tx| {
+/// Check before the first write or exclusive claim. A synchronous COMMIT
+/// could otherwise wait for the same standby this check is meant to detect.
+pub(crate) fn standby_precheck(session: &Arc<Session>, op_id: &[u8; 16]) -> HistoryResult<()> {
+    session.run_as(Mode::Read, |tx| {
         let rows = tx.query(
-            "SELECT current_setting('synchronous_standby_names')",
+            "SELECT current_setting('synchronous_commit'), \
+                    current_setting('synchronous_standby_names')",
             Vec::new(),
         )?;
-        let names: String = rows[0].get(0)?;
-        standby_check(tx, rank, &names, op_id, phase)
+        let server: String = rows[0].get(0)?;
+        let names: String = rows[0].get(1)?;
+        let rank = effective_rank(&server, session.settings.synchronous_commit.setting());
+        standby_check(tx, rank, &names, op_id, "mark")
     })
 }
 

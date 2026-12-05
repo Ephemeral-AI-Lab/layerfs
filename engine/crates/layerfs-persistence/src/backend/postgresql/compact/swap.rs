@@ -20,12 +20,12 @@ use crate::backend::postgresql::session::transaction::Transaction;
 use crate::backend::seam::Param;
 use crate::history::GcTuple;
 use crate::MarkResult;
-use crate::PostgresHandles;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
 use layerfs_history::error::OpConflict;
 use layerfs_history::records::GcIntentKind;
 use layerfs_history::records::GcScopeKind;
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Phase B: check the scratch tables' rows against the mark, take the
@@ -46,13 +46,13 @@ use std::sync::Arc;
 /// `55P03` (the lane's `lock_timeout` or a held table) is `Busy`; any tuple
 /// change is `Conflict` with no writes.
 pub(crate) fn swap(
-    _handles: &PostgresHandles,
     session: &Arc<Session>,
     schema: &str,
     tuple: &GcTuple,
     mark: &MarkResult,
     built: &Built,
     op_id: &[u8; 16],
+    standby_refused: &Cell<bool>,
 ) -> HistoryResult<Swapped> {
     let physical_before = relation_bytes(session, schema, &["pack", "object_location"])?;
     let rank = effective_sync_rank(session)?;
@@ -197,7 +197,10 @@ pub(crate) fn swap(
             .first()
             .ok_or(HistoryError::Integrity("standby names"))?
             .get(0)?;
-        standby_check(tx, rank, &names, op_id, "swap")?;
+        if let Err(error) = standby_check(tx, rank, &names, op_id, "swap") {
+            standby_refused.set(matches!(error, HistoryError::BusyOp(_)));
+            return Err(error);
+        }
         Ok(Swapped {
             physical_before,
             physical_after,

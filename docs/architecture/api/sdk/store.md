@@ -735,6 +735,7 @@ Progress phases, sent as each starts with null counts: `mark`, `build`,
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
 | `Unknown` | the reply was lost after the request went out; the Store is `broken` `unresolved` | `fix: layerfs store compact <store>` |
 | `Unresolved` | an earlier run left its outcome unknown | `fix: layerfs store compact <store>` |
+| `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
 | `Capacity` | a real allocation refusal during the rebuild; the old Store is kept | |
 | `Conflict` | the sealed state changed at install | |
 
