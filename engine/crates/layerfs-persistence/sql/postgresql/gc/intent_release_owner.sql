@@ -13,9 +13,9 @@
 -- the generation afterwards.
 WITH attempt AS MATERIALIZED (
     SELECT current_setting('layerfs.attempt', true) IS NOT DISTINCT FROM $4::text AS ok
-), released AS (
+), /* compaction finalizer */ released AS (
     DELETE FROM {s}.gc_intent
-     WHERE (SELECT ok FROM attempt)
+     WHERE (SELECT ok FROM attempt) /* completed round */
        AND op_id = $1 AND state <> 'done'
        AND ($2::bigint = 0
             OR (SELECT catalog_incarnation FROM {s}.history_meta WHERE id = 1) = $2::bigint)
@@ -24,10 +24,10 @@ WITH attempt AS MATERIALIZED (
 SELECT h.catalog_incarnation::bigint AS generation,
        (SELECT count(*) FROM released)::bigint AS released,
        set_config('layerfs.released',
-                  CASE WHEN (SELECT ok FROM attempt)
+                  CASE WHEN (SELECT ok FROM attempt) /* completed round */
                             AND ($2::bigint = 0 OR h.catalog_incarnation = $2::bigint)
                        THEN $3::text ELSE '' END,
                   false) AS token,
-       (SELECT ok FROM attempt) AS attempted
+       (SELECT ok FROM attempt) /* finalization attempted */ AS attempted
   FROM {s}.history_meta h
  WHERE h.id = 1;

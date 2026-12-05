@@ -260,7 +260,14 @@ pub(crate) fn changes(
         None => None,
     };
     let mut walk = match &plan {
-        Some(plan) => ChangeWalk::planned(&memo, &left.tree, &right.tree, plan, first.as_ref()),
+        Some(plan) => ChangeWalk::planned_page(
+            &memo,
+            &left.tree,
+            &right.tree,
+            plan,
+            first.as_ref(),
+            request.limit,
+        ),
         None => ChangeWalk::full(&memo, &left.tree, &right.tree, first.as_ref()),
     }
     .map_err(args::content)?;

@@ -102,14 +102,22 @@ fn list_after_name_resumes_in_constant_work_and_keeps_page_pos_compat() {
         for row in items(&page) {
             seen.push(row.get_text("name").unwrap().to_owned());
         }
+        if after.is_some() {
+            assert_eq!(page.get("nextPagePos"), Some(&SdkValue::Null));
+        }
+        assert_eq!(
+            page.get_bool("hasMore"),
+            page.get_text("nextAfterName").is_some()
+        );
         match page.get_text("nextAfterName") {
             Some(next) => after = Some(next.to_owned()),
             None => break,
         }
     }
     assert_eq!(seen.len(), 2000);
-    assert_eq!(seen[0], "e0000.txt");
-    assert_eq!(seen[1999], "e1999.txt");
+    for (index, name) in seen.iter().enumerate() {
+        assert_eq!(name, &format!("e{index:04}.txt"));
+    }
     let (first, last) = (first_work.unwrap(), last_work.unwrap());
     assert!(
         last.object_ids <= first.object_ids * 2 + 4,

@@ -186,6 +186,12 @@ It serves until `machine.stop`: it never stops by itself
 | answer lost (the connection closed: the operation panicked, or the caller read nothing for 30 s) | `Unknown`, "it may have run, and was not resent" | yes |
 | a read-only operation panicked before its first event | `Failed`, naming `worker.log` | yes |
 
+A bounded read keeps the cause through the ordinary worker route. An expired
+socket wait, a connection lost before a usable answer, and a refusal frame
+are distinct. Workspace listing reports `timeout`, `lost`, or the refusal
+(`busy` for `Busy`, otherwise `refused`) for each affected Sandbox. A
+worker-supplied message remains available verbatim.
+
 Only `Unreached` lets `machine start` (and `layerfs_machine::running`)
 start a machine, and then only when no worker is recorded or the provider
 reports the machine not running ([Lifecycle](#lifecycle)). A ping
@@ -712,12 +718,22 @@ the call starts the worker in the background unless one is starting:
 | Found at route time | Route and start | Trace `reason` |
 | --- | --- | --- |
 | worker ready | the worker, as before | (none: a `worker.connection` line) |
-| host machine stopped (D7) | refused `Unavailable` (SQLite, as before); PostgreSQL calls stay direct, as before | (none) |
+| host machine stopped (D7) | refused `Unavailable` (SQLite, as before); PostgreSQL calls stay direct, as before | `host machine stopped` (PostgreSQL direct) |
 | worker of another build or protocol | refused before the request, as before | (none) |
+| record has no `login_revision` | direct (PostgreSQL connected before login revisions) | `no login_revision` |
+| method or arguments outside host-worker allowlist | direct | `method not allowlisted` / `arguments not allowlisted` / `missing project` |
+| request exceeds host envelope, materialized write input, spool failure or changes over worker budget | direct | `request exceeds host envelope` / `input already materialized` / `spool failed` / `changes exceed worker budget` |
 | startup lock held | direct; nothing started: another caller is starting one | `worker starting` |
 | no lock held, `worker.lock` held | direct; nothing started: a worker without a published endpoint (exiting, or started by hand) | `worker not ready` |
 | both locks free | direct; this caller starts the worker | `worker started` |
 | the start failed | direct; the failure is recorded | `worker start failed: <message>` |
+
+The host-worker planner counts pre-send direct fallbacks in
+`host_worker::read::route_counts()` and records the reason in `LAYERFS_TRACE`
+(`worker.route`, layerfs-project#290 R1). The `worker` counter counts
+successful host-worker replies. Failures during the handshake or request
+do not increment it. SQLite Stores on another machine follow that machine's
+worker route outside the host counters.
 
 The call takes the startup lock without waiting, re-probes (a start that
 finished meanwhile is used), checks that `worker.lock` is free and the host

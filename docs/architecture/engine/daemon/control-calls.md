@@ -80,6 +80,16 @@ mount home, or an adopted target's canonical path) and the negotiated
 
 ## Status
 
+Workspace change reports with a path filter resolve that path against the effective
+Workspace. They walk its visible names in bounded pages, choosing one in-scope
+name per changed inode. A changed binding keeps its own name, including a
+whiteout whose target is gone. When its parent itself was removed, the
+parent's zero-link overlay inode allows the report to recover its committed
+path. A parent still linked elsewhere is named by its live path. A binding
+for the same inode on another page
+suppresses its inode row only if that binding is in scope. Exhausting the subtree
+proves absence. A directory-walk limit leaves the report partial.
+
 | Call | Reads | Settles |
 | --- | --- | --- |
 | `Status(token)` | Registry copy (binding, activity, epoch, last publication, `MountStatus` from maintained counters: no syscall, SQL job or kernel request) and one engine `observe_state()` job, which drains no queued maintenance (#679) | Nothing; a failed engine read goes in `local_failure` |

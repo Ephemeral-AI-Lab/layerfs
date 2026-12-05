@@ -40,6 +40,10 @@ use std::sync::atomic::Ordering;
 
 const UNLOCK: &str = include_str!("../../../../sql/postgresql/mount/unlock.sql");
 
+/// SQL prefix on the finalizer's prepare, delete and commit. Status looks
+/// for an active statement with this prefix on the recorded backend.
+pub(crate) const COMPACTION_RELEASE_MARKER: &str = "/* layerfs compaction release */ ";
+
 /// The release's unlock, its schema named.
 pub(crate) fn unlock_sql(schema: &str) -> String {
     UNLOCK.replace("{s}", schema)
@@ -85,15 +89,55 @@ pub(crate) struct Released {
 /// is an orphan the next reopen deletes (`session/reopen.rs`). `Err` only
 /// when nothing was sent.
 pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, BackendError> {
+    release_inner(session, op_id, false)
+}
+
+/// Atomically removes the completed round and its admission row before
+/// giving back the connection's advisory keys. If the delete aborts, the
+/// round remains recoverable and the release token cannot unlock the keys.
+pub(crate) fn release_compaction(session: &Session, op_id: &[u8; 16]) -> Result<(), HistoryError> {
+    release_inner(session, op_id, true)?.answer
+}
+
+fn release_inner(
+    session: &Session,
+    op_id: &[u8; 16],
+    compaction: bool,
+) -> Result<Released, BackendError> {
     let expected = i64::try_from(session.incarnation.load(Ordering::SeqCst))
         .map_err(|_| BackendError::Integrity)?;
     let schema = session.settings.schema.as_str();
-    let delete = delete_sql(schema)?;
+    let mut delete = delete_sql(schema)?;
+    if compaction {
+        delete = delete
+            .replace(
+                "/* compaction finalizer */",
+                &format!(
+                    "settled AS ( \
+                         DELETE FROM {schema}.gc_op \
+                          WHERE id=1 AND phase='release' AND op_id=$1 \
+                            AND (SELECT ok FROM attempt) \
+                            AND (SELECT catalog_incarnation FROM {schema}.history_meta WHERE id=1)=$2 \
+                       RETURNING id \
+                     ),"
+                ),
+            )
+            .replace("/* completed round */", "AND EXISTS (SELECT 1 FROM settled)")
+            .replace(
+                "/* finalization attempted */",
+                "AND (h.catalog_incarnation <> $2 OR EXISTS (SELECT 1 FROM settled))",
+            );
+    }
     let unlock = unlock_sql(schema);
     let op = op_id.as_slice();
     let attempt = nonce();
     let token = nonce();
-    let begin = begin_sql(session, &attempt);
+    let mut begin = begin_sql(session, &attempt);
+    let commit = compaction.then(|| {
+        delete.insert_str(0, COMPACTION_RELEASE_MARKER);
+        begin.insert_str(0, COMPACTION_RELEASE_MARKER);
+        format!("{COMPACTION_RELEASE_MARKER}COMMIT")
+    });
     let mut transaction = None;
     let released = session.decided_turn(|turn| {
         if let Err(error) = turn.ready() {
@@ -112,7 +156,7 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
                 params: &delete_params,
                 bytes: 24 + token.len() as u64 + attempt.len() as u64,
             },
-            Request::Simple("COMMIT"),
+            Request::Simple(commit.as_deref().unwrap_or("COMMIT")),
         ];
         if !keys.is_empty() {
             requests.push(Request::Statement {
@@ -121,10 +165,15 @@ pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, B
                 bytes: 9 * ids.len() as u64 + token.len() as u64 + 8,
             });
         }
-        let released = turn.send(&requests, |replies, trusted| {
+        let judge = |replies: Vec<Result<Reply, Refusal>>, trusted| {
             transaction = ended(&replies);
             decide(session, keys.len(), expected, replies, trusted)
-        });
+        };
+        let released = if compaction {
+            turn.send_bounded(&requests, COMPACTION_RELEASE_MARKER, judge)
+        } else {
+            turn.send(&requests, judge)
+        };
         let kept = match &released {
             Ok(released) => released.kept,
             // Nothing was sent: the keys stay held unless the connection
@@ -196,7 +245,7 @@ pub(crate) fn release_orphan(
         Request::Simple("COMMIT"),
     ];
     let mut transaction = None;
-    let outcome = session.flight(state, &requests, false, None, |replies, trusted| {
+    let outcome = session.flight(state, &requests, None, None, |replies, trusted| {
         transaction = ended(&replies);
         let (released, unknown) = decide(session, 0, expected, replies, trusted);
         let outcome = if unknown {

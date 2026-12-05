@@ -11,8 +11,10 @@ use layerfs_content::filesystem::tree::attribute::codec::{row_bytes, LEAF_ROW_OV
 use layerfs_content::filesystem::tree::attribute::{
     encode_attribute_page, AttributeEntry, AttributeKey, AttributePage,
 };
+use layerfs_content::filesystem::tree::directory::read::{lookup, lookup_many, DirectoryReadWork};
 use layerfs_content::filesystem::tree::directory::{encode_directory_page, DirectoryPage};
 use layerfs_content::filesystem::tree::inode::{encode_inode_page, InodePage};
+use layerfs_content::filesystem::tree::pages::DirectoryRoot;
 use layerfs_content::filesystem::{profile_id, FilesystemRoot, PathName, SymlinkTarget};
 use layerfs_content::object::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -774,6 +776,154 @@ fn directory_branches_check_fill_level_maximum_and_exact_counts_and_bytes() {
         ),
         Err(ContentError::NonCanonicalOrdering)
     );
+}
+
+#[test]
+fn grouped_directory_lookup_preserves_the_point_lookup_level_and_lower_fence_checks() {
+    let mut store = Store::default();
+    let (left_key, left, left_bytes) = directory_child(&mut store, 10);
+    let (right_key, right, right_bytes) = directory_child(&mut store, 20);
+    for (level, expected) in [
+        (2, ContentError::InvalidRecord("directory child summary")),
+        (1, ContentError::NonCanonicalOrdering),
+    ] {
+        let root = store.put(
+            ObjectRole::DirectoryBranch,
+            encode_directory_page(&DirectoryPage::Branch {
+                level,
+                subtree_count: 32,
+                subtree_bytes: left_bytes + right_bytes,
+                children: vec![
+                    (left_key.clone(), left.id()),
+                    (right_key.clone(), right.id()),
+                ],
+            })
+            .unwrap(),
+        );
+        let root = DirectoryRoot(root.id());
+        assert_eq!(lookup(&store, root, &right_key), Err(expected.clone()));
+        assert_eq!(
+            lookup_many(
+                &store,
+                root,
+                std::slice::from_ref(&right_key),
+                &mut DirectoryReadWork::default()
+            ),
+            Err(expected),
+        );
+    }
+}
+
+#[test]
+fn grouped_directory_lookup_splits_a_level_at_the_provider_limit() {
+    use layerfs_content::filesystem::objects::MAXIMUM_READ_DEMANDS;
+    use layerfs_content::{AuthenticatedObjects, ContentResult};
+
+    struct Limited<'a>(&'a Store);
+
+    impl AuthenticatedObjects for Limited<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            if ids.len() > MAXIMUM_READ_DEMANDS {
+                return Err(ContentError::ObjectLimitExceeded {
+                    limit: MAXIMUM_READ_DEMANDS,
+                    actual: ids.len(),
+                });
+            }
+            self.0.read_canonical_batch(ids)
+        }
+    }
+
+    struct Child {
+        maximum: PathName,
+        id: ObjectId,
+        count: u64,
+        bytes: u64,
+    }
+
+    fn parent(store: &mut Store, level: u8, children: &[Child]) -> Child {
+        let count = children.iter().map(|child| child.count).sum();
+        let bytes = children.iter().map(|child| child.bytes).sum();
+        let object = store.put(
+            ObjectRole::DirectoryBranch,
+            encode_directory_page(&DirectoryPage::Branch {
+                level,
+                subtree_count: count,
+                subtree_bytes: bytes,
+                children: children
+                    .iter()
+                    .map(|child| (child.maximum.clone(), child.id))
+                    .collect(),
+            })
+            .unwrap(),
+        );
+        Child {
+            maximum: children.last().unwrap().maximum.clone(),
+            id: object.id(),
+            count,
+            bytes,
+        }
+    }
+
+    // These long names make each 16-row child satisfy the directory fill rule.
+    // One request per leaf creates a grouped leaf wave wider than the Store limit.
+    const FANOUT: usize = 16;
+    let mut store = Store::default();
+    let leaves = (0..17 * FANOUT * FANOUT)
+        .map(|leaf| {
+            let entries: Vec<_> = (0..FANOUT)
+                .map(|row| {
+                    let index = leaf * FANOUT + row;
+                    (
+                        PathName::new(&format!("{index:06}-{}", "x".repeat(196))).unwrap(),
+                        leaf as u64 + 1,
+                    )
+                })
+                .collect();
+            let maximum = entries.last().unwrap().0.clone();
+            let bytes = entries
+                .iter()
+                .map(|(key, _)| key.as_bytes().len() as u64 + 10)
+                .sum();
+            let object = store.put(
+                ObjectRole::DirectoryLeaf,
+                encode_directory_page(&DirectoryPage::Leaf { entries }).unwrap(),
+            );
+            Child {
+                maximum,
+                id: object.id(),
+                count: FANOUT as u64,
+                bytes,
+            }
+        })
+        .collect::<Vec<_>>();
+    let low: Vec<_> = leaves
+        .chunks(FANOUT)
+        .map(|group| parent(&mut store, 1, group))
+        .collect();
+    let high: Vec<_> = low
+        .chunks(FANOUT)
+        .map(|group| parent(&mut store, 2, group))
+        .collect();
+    let root = DirectoryRoot(parent(&mut store, 3, &high).id);
+    let mut names: Vec<_> = (0..=MAXIMUM_READ_DEMANDS)
+        .rev()
+        .map(|index| leaves[index].maximum.clone())
+        .collect();
+    names.push(leaves[MAXIMUM_READ_DEMANDS].maximum.clone());
+    let mut expected: Vec<_> = (0..=MAXIMUM_READ_DEMANDS)
+        .rev()
+        .map(|index| Some(index as u64 + 1))
+        .collect();
+    expected.push(Some(MAXIMUM_READ_DEMANDS as u64 + 1));
+
+    let mut work = DirectoryReadWork::default();
+    assert_eq!(
+        lookup_many(&Limited(&store), root, &names, &mut work).unwrap(),
+        expected,
+    );
+    let widths: Vec<_> = store.demands.borrow().iter().map(Vec::len).collect();
+    assert_eq!(widths, [1, 17, 257, MAXIMUM_READ_DEMANDS, 1]);
+    assert_eq!(work.read_waves, widths.len() as u64);
 }
 
 #[test]

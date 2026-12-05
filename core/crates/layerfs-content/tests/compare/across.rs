@@ -395,6 +395,47 @@ fn a_kind_change_with_a_new_serial_reads_the_old_serial_once_more() {
 }
 
 #[test]
+fn repeated_names_keep_the_first_slot_when_a_predicted_binding_changes() {
+    let mut shape = Shape::new();
+    let a = shape.dir(ROOT, "same");
+    let b = shape.dir(a, "b");
+    let c = shape.dir(b, "c");
+    let d = shape.dir(c, "d");
+    let parent = shape.dir(d, "same");
+    let original = shape.file(parent, "b");
+    let mut history = History::new(shape);
+    let old = history.tree.root;
+    let replaced = history.allocate();
+    history.push(
+        Rowset::new()
+            .unbind(parent, "b")
+            .fresh(replaced, InodeKind::RegularFile)
+            .bind(parent, "b", replaced),
+    );
+    let new = history.tree.root;
+    let names = names("/same/b/c/d/same/b");
+    let reader = Counting::new(&history.tree.store);
+    let mut path = PathAcross::new(names.clone(), true);
+    let mut memo = DirectoryMemo::new(MEMO);
+
+    for (root, serial, demands, rounds) in [(new, replaced, 14, 13), (old, original, 4, 3)] {
+        let mut work = AcrossWork::default();
+        let before = reader.demands.get();
+        let actual = path
+            .resolve(&reader, &[root], &mut memo, true, &mut work)
+            .unwrap();
+        assert_eq!(
+            actual[0].answer,
+            reference(&history.tree.store, root, &names, true)
+        );
+        assert_eq!(path.chain().last(), Some(&serial));
+        assert_eq!(work.demands(), demands);
+        assert_eq!(reader.demands.get() - before, demands);
+        assert_eq!(work.rounds, rounds);
+    }
+}
+
+#[test]
 fn a_kind_change_on_the_same_serial_costs_nothing_extra() {
     let mut shape = Shape::new();
     let a = shape.dir(ROOT, "a");

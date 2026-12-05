@@ -109,13 +109,16 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, its `Fence`; no daemon-wide dispatcher | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`. A completed future drops before the lock records completion and clears active state. A retained reply records its original error and stops admission before its future drops outside the lock. Its permit stays active through destruction, including unwinding. A poll panic transfers the future to retained custody. The transition to zero active requests notifies any quiescence waiters. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `MountWork` | `active`, `retained`, `requests`, `completed`, `terminal` | [`work.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/work.rs) |
-| `stop_receive`, `stop_service` | Mark terminal; `stop_service` also stops the fence and unparks every running request | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `finish` | Releases the owner only when terminal with nothing active or retained; else `Busy` | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 
 A receive loop runs its request itself, so a request waiting on a Store
 reader holds its loop; two loops let one request proceed while another waits.
+Compare dispatch arms using `OpcodeWork.served_ns / OpcodeWork.served` with
+the same opcode mix. Elapsed time includes time parked waiting for service.
+The mount's `requests` counter also includes inline replies and refusals.
 
 ## Requests and replies (`request/`, `attributes.rs`)
 

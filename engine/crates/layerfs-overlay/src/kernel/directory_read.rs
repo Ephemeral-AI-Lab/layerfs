@@ -116,49 +116,55 @@ impl Overlay {
         let parent_inode = self.inode_at(serial, state.active, state.installed)?;
         let after = after.or(cursor.after_name()).map(<[u8]>::to_vec);
         let start = after.as_deref().unwrap_or(&[]);
-        let window = |generation: i64| {
-            self.query(
-                StatementKind::DirectoryEntry,
-                sql::SOURCE_NAMES_KINDS,
-                &[
-                    &generation,
-                    &integer(serial)?,
-                    &start,
-                    &state.active.0,
-                    &state.installed,
-                ],
-                40 + start.len() as u64,
-                |row| {
-                    let serial = crate::inode::optional_serial(row.get(2)?, 2)?;
-                    let inode = local_inode(row, 4)?;
-                    let entry = DirectoryEntry {
-                        inherited: row.get(3)?,
-                        parent: unsigned(row, 0)?,
-                        name: row.get(1)?,
-                        serial,
-                    };
-                    Ok((entry, serial.zip(inode)))
-                },
-            )
-            .map(|rows| {
-                let (entries, inodes): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-                let inodes: Vec<(u64, Inode)> = inodes.into_iter().flatten().collect();
-                (entries, inodes)
-            })
+        let serial_key = integer(serial)?;
+        let (active, captured, local_inodes) = if !self.overlay_write_seen() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let window = |generation: i64| {
+                self.query(
+                    StatementKind::DirectoryEntry,
+                    sql::SOURCE_NAMES_KINDS,
+                    &[
+                        &generation,
+                        &serial_key,
+                        &start,
+                        &state.active.0,
+                        &state.installed,
+                    ],
+                    40 + start.len() as u64,
+                    |row| {
+                        let serial = crate::inode::optional_serial(row.get(2)?, 2)?;
+                        let inode = local_inode(row, 4)?;
+                        let entry = DirectoryEntry {
+                            inherited: row.get(3)?,
+                            parent: unsigned(row, 0)?,
+                            name: row.get(1)?,
+                            serial,
+                        };
+                        Ok((entry, serial.zip(inode)))
+                    },
+                )
+                .map(|rows| {
+                    let (entries, inodes): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+                    let inodes: Vec<(u64, Inode)> = inodes.into_iter().flatten().collect();
+                    (entries, inodes)
+                })
+            };
+            let (active, active_inodes) = window(state.active.0)?;
+            let (captured, captured_inodes) = match state.captured.or(state.consolidating) {
+                Some(generation) => window(generation.0)?,
+                None => (Vec::new(), Vec::new()),
+            };
+            // One row per serial, ascending by serial: the active window's row is
+            // the view's latest, so a captured row answers only a serial the
+            // active window does not list.
+            let mut local_inodes: std::collections::BTreeMap<u64, Inode> =
+                active_inodes.into_iter().collect();
+            for (serial, inode) in captured_inodes {
+                local_inodes.entry(serial).or_insert(inode);
+            }
+            (active, captured, local_inodes.into_iter().collect())
         };
-        let (active, active_inodes) = window(state.active.0)?;
-        let (captured, captured_inodes) = match state.captured.or(state.consolidating) {
-            Some(generation) => window(generation.0)?,
-            None => (Vec::new(), Vec::new()),
-        };
-        // One row per serial, ascending by serial: the active window's row is
-        // the view's latest, so a captured row answers only a serial the
-        // active window does not list.
-        let mut local_inodes: std::collections::BTreeMap<u64, Inode> =
-            active_inodes.into_iter().collect();
-        for (serial, inode) in captured_inodes {
-            local_inodes.entry(serial).or_insert(inode);
-        }
         Ok(KernelDirectoryPage {
             directory,
             cursor,
@@ -172,7 +178,7 @@ impl Overlay {
                 active,
                 captured,
             },
-            local_inodes: local_inodes.into_iter().collect(),
+            local_inodes,
             // A capture resets dirty_inodes while its lower rows remain
             // visible. A kept-live row is deliberately never counted dirty.
             attributes: (attributes

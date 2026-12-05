@@ -15,6 +15,7 @@ pub use crate::backend::postgresql::session::pipeline::{
     Refusal as PipelineRefusal, Reply as PipelineReply, Request as PipelineRequest, UnitStatements,
 };
 pub use crate::backend::postgresql::session::rows::sqlstate;
+pub use crate::backend::postgresql::session::transaction::TypedQuery;
 pub use crate::backend::sqlite::compact::{
     io_error, peak_temp_bytes, receipt, reserve, source_mmap, staged_windows, trim,
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
@@ -86,6 +87,18 @@ pub fn postgresql_pipeline(
     requests: &[PipelineRequest<'_>],
 ) -> Result<Vec<Result<PipelineReply, PipelineRefusal>>, BackendError> {
     handles.storage.session.pipeline(requests)
+}
+
+/// One read-only autocommit flight of independent fenced queries on `handles`
+/// (layerfs-project#290 R2). Works on read-only and writable sessions alike.
+pub fn postgresql_read_flight(
+    handles: &crate::PostgresHandles,
+    queries: &[TypedQuery<'_>],
+) -> Result<Vec<Result<Vec<postgres::Row>, BackendError>>, BackendError> {
+    handles
+        .storage
+        .session
+        .read_immutable(|tx| tx.typed_flight(queries))
 }
 
 /// The replies of one flight, and whether the session is still trusted.

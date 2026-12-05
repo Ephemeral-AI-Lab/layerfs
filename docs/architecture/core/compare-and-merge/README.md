@@ -128,9 +128,13 @@ intermediate without an inode record is `Unbound`.
 | `lookup_tables` | inode values from several tables in one descent, one demand per level, each page checked where each table found it, answers as `lookup_many` per table | [`inode/read.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/inode/read.rs) |
 
 A prediction never answers: a version's answer comes from its own bindings
-and values, and a wrong prediction only costs the extra wave. Values and
-bindings are dropped when `resolve` returns; what is kept across windows is
-the serial chain (path depth + 1) and the caller's memo. An integrity failure
+and values, and a wrong prediction only costs the extra wave. A window
+indexes only the component prefix reached by its versions. Equal names use
+the earliest component index, while the directory root still identifies
+each binding. Shallow paths resolve slots without allocating a table.
+The slot table, values, and bindings are dropped when `resolve` returns.
+Across windows, the resolver keeps the serial chain (path depth + 1) and
+the caller retains its memo. An integrity failure
 in any version of a batched window fails the window.
 
 ### Naming changed inodes
@@ -141,6 +145,14 @@ Paths are not stored in the tree, so a changed inode must be named.
 | --- | --- | --- | --- |
 | `locate` | no hints, or hints could not name every inode | `limit` directories listed (breadth first); unnamed serials are absent | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `name_from_hints` | caller passes `BindingHints` (the engine's history catalog) | fewer checked bindings than `namespace_ref_count`, depth 4,096, or more than 1,024 paths per inode | [`named.rs`](../../../../core/crates/layerfs-content/src/compare/named.rs) |
+
+The breadth-first walk reads each directory in one traversal of its pages and
+checks candidate serials name by name. It constructs paths only for requested
+serials and directories it can still visit and stops as soon as every requested
+serial has its first name. At most 4,096 pending names share a child-kind lookup
+when the walk still needs directories; a full group is looked up when a further
+name arrives or the directory ends, so a hit right after it that names the last
+requested serial costs no lookup.
 
 A hint counts only when the tree binds that name to that serial, so a stale
 hint can make naming give up, never give a wrong path.
@@ -153,8 +165,11 @@ hint can make naming give up, never give a wrong path.
    per side, per serial: climb checked bindings to /  --> dirty names
    any binding missing --> None (use a full walk)
  ChangeWalk: stack of frames; next_pair() -> (path, L, R)
-   enter(pair): same serial with a plan -> dirty + changed names only
-                otherwise merge both listings, 64 names / 8 KiB per window
+   enter(pair): same serial with a plan -> seek and merge dirty names
+                and differing bindings; equal listing roots share lookups
+                otherwise merge both listings
+   next_pair(): refill names and inode facts per SDK page window
+                or per directory for a full planned walk
 ```
 
 | Mode | Reads | Source |
@@ -165,6 +180,15 @@ hint can make naming give up, never give a wrong path.
 
 A plan depends only on the two immutable roots, so the engine keeps plans by
 root pair ([`compare/plans.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/plans.rs)).
+Planned frames seek the dirty sets and the shared-page binding difference to
+the inclusive cursor component. An SDK refill resolves up to 64 names or
+8 KiB of name and serial data. A small SDK page requests a smaller window
+that allows for the resume component and lookahead, then refills when
+filtering requires more candidates. Full planned consumers batch the inode
+facts per directory. Grouped binding lookups split wide levels into reads
+of at most `MAXIMUM_READ_DEMANDS` pages. Suspended frames share one
+budget for binding-page read-ahead. Both snapshots still read their own
+inode facts.
 
 ### Bytes, text and memo
 

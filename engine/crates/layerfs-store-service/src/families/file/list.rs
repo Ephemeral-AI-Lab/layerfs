@@ -8,21 +8,50 @@ use crate::{
     },
     StoreService,
 };
-use layerfs_content::compare::memo::Memo;
+use layerfs_content::filesystem::{name::path::PathName, tree::pages::decoded::DecodedPages};
+use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
 use layerfs_protocol::sdk::SdkValue;
+
+/// Keep decoded listing pages so marker windows can reuse their upper pages.
+struct ListingPages<'a> {
+    source: &'a dyn AuthenticatedObjects,
+    decoded: DecodedPages,
+}
+
+impl AuthenticatedObjects for ListingPages<'_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.source.read_canonical_batch(ids)
+    }
+
+    fn decoded_pages(&self) -> Option<&DecodedPages> {
+        Some(&self.decoded)
+    }
+}
 
 /// `list(path?, { branch, commit?, pageSize?, pagePos?, afterName? })`: one window of a directory.
 pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
+    let after = match args.get("afterName") {
+        None | Some(SdkValue::Null) => None,
+        Some(SdkValue::Text(name)) => {
+            if args.get("page").is_some() || args.get("pagePos").is_some() {
+                return Err(invalid("afterName cannot be combined with page or pagePos"));
+            }
+            Some(PathName::new(name).map_err(|_| invalid("invalid afterName"))?)
+        }
+        Some(_) => return Err(invalid("afterName must be a nonempty entry name")),
+    };
     let (stack, reader, name) = snapshot_target(service, args)?;
     // The call's caches, from the root's open on (#818 R4).
     let cached = Cached::new(&reader)?;
     let (snap, saved) = snapshot_in(service, &stack, &cached, name)?;
     let path = optional_path(args)?;
     let seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
-    // One path walk for the call (#818 R3), through its caches and memo.
-    let memo = Memo::new(&cached);
-    let entry = visibility::checked(&memo, &snap, &path, &seen)?;
-    let removed = seen.hidden_children(&memo, &snap, &path)?;
+    let pages = ListingPages {
+        source: &cached,
+        decoded: DecodedPages::new(512 * 1024),
+    };
+    let entry = visibility::checked(&pages, &snap, &path, &seen)?;
+    let removed = seen.hidden_children(&pages, &path, entry.as_ref())?;
     let answer = if args.get("page").is_some() {
         results::list(
             &service.store,
@@ -33,12 +62,7 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
             query::result_page(args)?,
         )
     } else {
-        let after_name = match args.get("afterName") {
-            None | Some(SdkValue::Null) => None,
-            Some(SdkValue::Text(name)) if !name.is_empty() => Some(name.as_str()),
-            Some(_) => return Err(invalid("afterName must be a nonempty entry name")),
-        };
-        positional::list(&memo, &snap, &path, entry, &seen, paging(args), after_name)
+        positional::list(&pages, &snap, &path, entry, &seen, paging(args), after)
     }
     .map(|value| visibility::settle(value, &seen, removed));
     results::pin(

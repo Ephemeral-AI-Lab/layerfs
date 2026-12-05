@@ -174,6 +174,7 @@ compaction holds one already and never retains the URL.
 | The guard `SELECT` itself refused with another definite error (a `statement_timeout`, a cancel) | The server skipped the `COMMIT` and left the transaction aborted: the session sends `ROLLBACK` and answers that error, definite. After a refused `COMMIT` (a deferred constraint) the same `ROLLBACK` finds no transaction and only warns. A failed `ROLLBACK` quarantines. Not covered by a test: neither error can be made to hit the instant `SELECT 1` deterministically | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | `round_trips` | each exchange that waits for the server; the handshake is not one | same |
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
+| `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::one_row` pooler-probe connections (separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `reopens`, `last_reopen_ms` | writer reopens that settled and served (a failed attempt is not counted), and the wall-clock time of the last one in ms since the Unix epoch ([Writer reopen](#writer-reopen)) | [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) |
 
 The ordinary driver is a tokio-postgres client on a current-thread runtime
@@ -181,9 +182,10 @@ the session owns, with its connection as a task on it
 ([`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs));
 each call blocks on that runtime, so the socket is served only while a call
 waits, as the synchronous `postgres` client (the same client polled inline)
-did before. Every call except a pipeline waits for its reply before the
-next is sent. `Session::pipeline`
+did before. Every call except a pipeline or read-only autocommit flight waits
+for its reply before the next is sent. `Session::pipeline`
 ([`pipeline.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/pipeline.rs))
+stays writable-only (rejecting read-only sessions with `ReadOnly`) and
 sends several requests (prepared statements with binary parameters, and
 simple-protocol text) before awaiting any reply and collects every reply in
 order, never stopping at the first error: each request ends in its own
@@ -441,8 +443,8 @@ role that can read its own backends' starts (the default) never meets it.
 | `Stage` | `READ COMMITTED` + `synchronous_commit` | no | schema create, merge records |
 | `Publish` | as `Write` | `FOR UPDATE` and the lane barrier after the pack bodies; nested: as a nested `Write` | one Save publication, up to 16 MiB − 1 |
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
-| `Immutable` | none; autocommit statements | no | locates, pack reads, inode values |
-| `Statement` | none; exactly one autocommit statement | no | Init's acquisition reads (owner joined), `branch_snapshot`, a Branch by name, a Commit or Layer by id, a LayerStack by name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
+| `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
+| `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
 | `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
 | Fused | as `Write`, sent in one pipelined message with the generation fence and a per-attempt token | `FOR UPDATE` and the lane barrier in the transaction itself, never nested in a held lane | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
@@ -624,16 +626,39 @@ paths that can observe a compaction swap (spec §5.2, §10):
   The READ COMMITTED ones (`Write`, `Stage`, `Publish`) take a new snapshot
   per statement and need no lock first.
 - **Autocommit reads** (`Statement`, `Immutable`) join
-  `catalog_incarnation` as the trailing column of the read's one statement,
+  `catalog_incarnation` as the trailing column of each read statement,
   under a schema-qualified `history_meta` one-row subquery; the trailing
   column is checked and removed before the row reaches the decoder. A read
   that finds no row needs no generation to answer: the swap retains exactly
   the live set (`live_heads_digest` is unchanged), so an absence at `G` is an
-  absence at `G + 1`. Its snapshot is taken for its one statement; this
+  absence at `G + 1`. Its snapshot is taken per statement; this
   relies on the server's default isolation being READ COMMITTED, as it is
   unless the database or role sets `default_transaction_isolation` higher
   (an autocommit statement under REPEATABLE READ would have the same
   snapshot-before-lock window).
+- **Read-only autocommit flights** (`Transaction::typed_flight`, layerfs-project#290 R2)
+  generalise `typed_pair` to N independent schema-qualified typed read
+  statements in one round trip on `Mode::Immutable` (and inside `Mode::Read`),
+  refused inside `Mode::Statement`/`Mode::Bare` and diagnostic sessions.
+  Uncached statements prepare together in one prepare flight, parameter counts
+  are validated before sending, every statement carries its own trailing
+  generation fence column and check, unsent statements past an encoding error
+  fail definitely without quarantining, a lost reply quarantines the session
+  with zero retries. Before preparing, the flight checks its combined
+  32 MiB request and raw-reply budget. Each caller charges a reply upper
+  bound from the SQL's maximum rows and column widths, including row
+  overhead. Mixed `node_roots` (`commit_roots` + `layer_roots`) uses the
+  flight for bounded ID sets on ordinary drivers and selects separate
+  statements for larger sets and diagnostic drivers before any request. The existing paired `inode_values_pair` read
+  charges one bounded packed block per ordinal. Grouped pack-range reads
+  consume one statement's replies before sending the next statement.
+  Single-snapshot catalog reads `layer_stack`, `branch`, and `branches_from`
+  (`branch_from_page_checked` / `branch_next_page_checked`) also run as fenced
+  `Mode::Statement` autocommit reads on PostgreSQL instead of `Mode::Read`
+  transactions. The fence's join may reorder rows, so the reader sorts the
+  bounded Branch page by name after decoding. These three reads make one
+  attempt and preserve an uncertain result. They do not take the existing
+  single-statement replay exception.
 - **`Bare` statements** are sent as written: each GC admission statement
   that needs the check reads `history_meta` itself and refuses before it
   takes a key or deletes a row ([GC admission](#gc-admission)).
@@ -758,6 +783,25 @@ Commits wait without bound while holding the lane).
 Chosen per Store in `PostgresSelection` and applied with `SET LOCAL` to every
 `Write`, `Stage` and `Publish` transaction
 ([`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs)).
+
+PostgreSQL compaction checks standby availability in a read-only transaction
+before claiming the exclusive key or writing its intent. Recovery that needs
+to write uses the same preflight. The swap rechecks immediately before its
+commit. Both checks match standby names case-insensitively, including quoted
+names, and count each eligible streaming connection once. A missing quorum
+returns `Busy` with the phase and operation ID. A refusal from the swap
+check rolls the swap back and closes the owning connection without a WAL
+write for cleanup. The next explicit compaction can recover those records
+after the quorum returns.
+
+A completed mark-only round or rebuild keeps its `gc_op` record in phase
+`release` until the fenced release deletes that record and its exact intent
+in one transaction. The advisory keys are relinquished after that commit.
+Live status reports cleanup as busy while the recorded backend executes
+the release, and unresolved when the release has returned with records left.
+A refusal preserves the settled generation and the operation ID. A later
+explicit compaction can claim the key and finish the release without
+marking, swapping, or settling the totals again.
 
 ### GC admission
 

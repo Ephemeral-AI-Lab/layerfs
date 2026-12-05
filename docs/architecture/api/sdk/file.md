@@ -211,7 +211,11 @@ Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, 
 
 A row is a path. `--exclude` takes a glob in the `.lww` rules syntax that
 matches a path or one of its folders, so `--exclude node_modules` leaves out
-every `node_modules` folder and the walk does not enter it.
+every `node_modules` folder and the walk does not enter it. In the long
+answer, `skipped_hidden` counts the remaining matches hidden by
+`project hide-path` across the full query. The count is independent of page
+size and cursor position. Each call uses the project's current removal markers.
+See the [Store visibility walk](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs).
 
 ```console
 $ layerfs file glob shop/api agent **/*.txt

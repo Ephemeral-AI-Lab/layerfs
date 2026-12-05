@@ -4,6 +4,7 @@ mod mount_pipeline;
 mod multihost_and_pooler;
 mod open_check;
 mod pipeline;
+mod read_flight;
 mod sqlstate;
 mod statement_schema;
 #[path = "../support/mod.rs"]

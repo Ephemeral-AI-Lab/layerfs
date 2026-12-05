@@ -115,14 +115,23 @@ pub(crate) fn read_op(session: &Arc<Session>, schema: &str) -> HistoryResult<Opt
     stage(session, |tx| {
         let rows = tx.query(
             &format!(
-                "SELECT generation,phase,artifact,dead_canonical,dead_stored,dead_metadata,dead_logical,totals_applied,pid,backend_start,physical_before,physical_after,peak_temp,kept_waste,mark_totals,usename FROM {schema}.gc_op WHERE id=1"
+                "SELECT generation,phase,artifact,dead_canonical,dead_stored,dead_metadata,dead_logical,totals_applied,pid,backend_start,physical_before,physical_after,peak_temp,kept_waste,mark_totals,usename,op_id FROM {schema}.gc_op WHERE id=1"
             ),
             Vec::new(),
         )?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
+        let op_id = row
+            .get::<Option<Vec<u8>>>(16)?
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map_err(|_| HistoryError::Integrity("compaction op id"))
+            })
+            .transpose()?;
         Ok(Some(OpRow {
+            op_id,
             generation: row.get(0)?,
             phase: row.get(1)?,
             artifact: row.get(2)?,
@@ -432,13 +441,29 @@ pub(crate) fn persist_mark(
     })
 }
 
-/// Clears the transient mark state of a round that installs nothing: the dead
-/// set, the op row and the §6.1 `kept_node` closure the mark wrote. A
-/// Store carries no mark state after the call, as its none path promises.
-pub(crate) fn clear_round(session: &Arc<Session>, schema: &str) -> HistoryResult<()> {
+/// The backend about to attempt release, for live status. Recovery already
+/// knows the mark or swap outcome of an operation in this phase.
+pub(crate) const RELEASE_BACKEND: &str = "pid=pg_backend_pid(), \
+    backend_start=(SELECT backend_start::text FROM pg_stat_activity WHERE pid=pg_backend_pid()), \
+    usename=current_user";
+
+/// Clear the working rows. A finished mark-only round keeps its op record
+/// until the intent release; an abandoned round at G clears the record here.
+pub(crate) fn clear_round(
+    session: &Arc<Session>,
+    schema: &str,
+    dead_stored: Option<u64>,
+) -> HistoryResult<()> {
+    let finish = match dead_stored {
+        Some(bytes) => format!(
+            "UPDATE {schema}.gc_op SET phase='release',dead_stored={bytes}, \
+             artifact=NULL,{RELEASE_BACKEND} WHERE id=1"
+        ),
+        None => format!("DELETE FROM {schema}.gc_op"),
+    };
     stage(session, |tx| {
         tx.batch(&format!(
-            "DELETE FROM {schema}.gc_dead; DELETE FROM {schema}.gc_op; DELETE FROM {schema}.kept_node;"
+            "DELETE FROM {schema}.gc_dead; DELETE FROM {schema}.kept_node; {finish}"
         ))?;
         Ok(())
     })
@@ -456,13 +481,14 @@ fn live_stored(tx: &Transaction<'_>, schema: &str) -> HistoryResult<i64> {
     )
 }
 
-/// The Store's retained-plus-collected history row count. Before Phase C it is
-/// the mark's `history_rows`; the resumed report uses it for its zero reasons.
+/// Whether the Store has any history. Recovery only uses this to distinguish
+/// an empty history from a nonempty one in the receipt's zero reasons.
 pub(crate) fn history_rows(session: &Arc<Session>, schema: &str) -> HistoryResult<i64> {
     scalar_session(
         session,
         &format!(
-            "SELECT (SELECT COUNT(*) FROM {schema}.\"commit\")+(SELECT COUNT(*) FROM {schema}.layer)"
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {schema}.\"commit\") OR \
+                     EXISTS (SELECT 1 FROM {schema}.layer) THEN 1::bigint ELSE 0::bigint END"
         ),
         Vec::new(),
     )

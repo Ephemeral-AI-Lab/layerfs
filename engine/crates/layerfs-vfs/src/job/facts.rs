@@ -209,7 +209,7 @@ impl BaseView {
                         if child.value.kind == BaseKind::RegularFile
                             && !self.client().remembers_length(child.value.content_root)
                         {
-                            self.provide_sibling_lengths(parent, &name, child.value.content_root)?;
+                            self.provide_sibling_lengths(parent, &name, child)?;
                         }
                         let stat = self.stat_resolved_with_lengths(child, self.client().as_ref());
                         facts

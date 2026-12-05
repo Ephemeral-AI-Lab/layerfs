@@ -20,13 +20,18 @@
 //! tree binds that name to that inode. When an inode has fewer checked bindings
 //! than its reference count, or more than [`MAXIMUM_CHANGED`] inodes changed,
 //! [`Plan::make`] answers `None` and the caller uses [`ChangeWalk::full`].
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{btree_set, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::iter::Peekable;
+use std::ops::Bound::{Included, Unbounded};
 
-use super::pages::DifferenceWork;
-use super::tree::{binding_changes, inode_differences, join, EntryFacts, TreeTable};
+use super::pages::{Difference, DifferenceWork, ReadAhead, READ_AHEAD_PAGES};
+use super::tree::{inode_differences, join, EntryFacts, TreeTable};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
-use crate::filesystem::tree::directory::read::{list_after, lookup, DirectoryReadWork};
+use crate::filesystem::tree::directory::read::{
+    list_after, lookup, lookup_many, DirectoryReadWork,
+};
+use crate::filesystem::tree::pages::format::CompactDirectory;
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
@@ -78,14 +83,104 @@ struct Listing {
     page: VecDeque<(PathName, u64)>,
 }
 
+type DirtyNames<'a> = Peekable<btree_set::Range<'a, PathName>>;
+
+/// Candidate names from the plan and the ordered difference of the listings.
+struct Planned<'a> {
+    roots: [ObjectId; 2],
+    dirty: [Option<DirtyNames<'a>>; 2],
+    delta: Option<Difference<CompactDirectory>>,
+    next_changed: Option<PathName>,
+}
+
+impl Planned<'_> {
+    fn names(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        ahead: &mut ReadAhead,
+        window: Option<usize>,
+    ) -> ContentResult<Vec<PathName>> {
+        let mut names = Vec::new();
+        let mut bytes = 0;
+        let mut work = DifferenceWork::default();
+        while window.is_none_or(|limit| names.len() < limit) {
+            if self.next_changed.is_none() {
+                if let Some(delta) = &mut self.delta {
+                    self.next_changed = delta
+                        .next(reader, ahead, &mut work)?
+                        .map(|(name, _, _)| name);
+                    if self.next_changed.is_none() {
+                        self.delta = None;
+                    }
+                }
+            }
+            let Some(name) = self
+                .dirty
+                .iter_mut()
+                .flatten()
+                .filter_map(|dirty| dirty.peek().copied())
+                .chain(self.next_changed.as_ref())
+                .min()
+                .cloned()
+            else {
+                break;
+            };
+            if window.is_some() {
+                // Account for the name and both possible serials.
+                bytes += name.as_bytes().len() + 2 * std::mem::size_of::<u64>();
+                if bytes > WINDOW_BYTES {
+                    break;
+                }
+            }
+            for dirty in self.dirty.iter_mut().flatten() {
+                if dirty.peek().copied() == Some(&name) {
+                    dirty.next();
+                }
+            }
+            if self.next_changed.as_ref() == Some(&name) {
+                self.next_changed = None;
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    fn refill(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        ahead: &mut ReadAhead,
+        window: Option<usize>,
+    ) -> ContentResult<Vec<Bound>> {
+        let names = self.names(reader, ahead, window)?;
+        let [left, right] = self.roots;
+        let mut work = DirectoryReadWork::default();
+        let before = lookup_many(reader, DirectoryRoot(left), &names, &mut work)?;
+        if left == right {
+            return Ok(names
+                .into_iter()
+                .zip(before)
+                .map(|(name, serial)| (name, [serial; 2]))
+                .collect());
+        }
+        let after = lookup_many(reader, DirectoryRoot(right), &names, &mut work)?;
+        Ok(names
+            .into_iter()
+            .zip(before.into_iter().zip(after))
+            .map(|(name, (before, after))| (name, [before, after]))
+            .collect())
+    }
+}
+
+enum Children<'a> {
+    Full([Option<Listing>; 2]),
+    Planned(Planned<'a>),
+}
+
 /// One directory pair being visited.
-struct Frame {
+struct Frame<'a> {
     path: String,
     ready: VecDeque<Child>,
-    /// Both sides' full listings, for a directory a full walk lists, whose
-    /// identity differs or that one side lacks; `None` when only `ready`'s
-    /// names are visited.
-    listings: Option<[Option<Listing>; 2]>,
+    children: Children<'a>,
 }
 
 /// The changed entries of two roots: per side, each directory serial on a
@@ -104,7 +199,10 @@ pub struct ChangeWalk<'a> {
     sides: [&'a TreeTable; 2],
     /// The changed entries; `None` lists every directory instead.
     plan: Option<&'a Plan>,
-    stack: Vec<Frame>,
+    stack: Vec<Frame<'a>>,
+    /// SDK page walks batch incrementally; full consumers batch one directory.
+    window: Option<usize>,
+    ahead: ReadAhead,
 }
 
 impl Plan {
@@ -246,7 +344,7 @@ impl<'a> ChangeWalk<'a> {
         right: &'a TreeTable,
         from: Option<&PathName>,
     ) -> ContentResult<Self> {
-        let mut walk = Self::new(reader, left, right, None);
+        let mut walk = Self::new(reader, left, right, None, None);
         walk.start(from)?;
         Ok(walk)
     }
@@ -261,7 +359,24 @@ impl<'a> ChangeWalk<'a> {
         plan: &'a Plan,
         from: Option<&PathName>,
     ) -> ContentResult<Self> {
-        let mut walk = Self::new(reader, left, right, Some(plan));
+        let mut walk = Self::new(reader, left, right, Some(plan), None);
+        walk.start(from)?;
+        Ok(walk)
+    }
+
+    /// A planned walk with read-ahead sized for an output page. The walk can
+    /// refill as often as it needs, including when the caller filters pairs.
+    pub fn planned_page(
+        reader: &'a dyn AuthenticatedObjects,
+        left: &'a TreeTable,
+        right: &'a TreeTable,
+        plan: &'a Plan,
+        from: Option<&PathName>,
+        limit: usize,
+    ) -> ContentResult<Self> {
+        // The resume component and the next qualifying pair can both be needed.
+        let window = limit.saturating_add(2).min(WINDOW);
+        let mut walk = Self::new(reader, left, right, Some(plan), Some(window));
         walk.start(from)?;
         Ok(walk)
     }
@@ -271,12 +386,19 @@ impl<'a> ChangeWalk<'a> {
         left: &'a TreeTable,
         right: &'a TreeTable,
         plan: Option<&'a Plan>,
+        window: Option<usize>,
     ) -> Self {
         Self {
             reader,
             sides: [left, right],
             plan,
             stack: Vec::new(),
+            window,
+            ahead: ReadAhead::new(
+                window
+                    .filter(|&limit| limit < WINDOW)
+                    .unwrap_or(READ_AHEAD_PAGES),
+            ),
         }
     }
 
@@ -367,10 +489,13 @@ impl<'a> ChangeWalk<'a> {
                 return Ok(None);
             };
             if frame.ready.is_empty() {
-                if let Some(listings) = frame.listings.as_mut() {
-                    let names = self.refill(listings)?;
-                    frame.ready = self.bound(names)?;
-                }
+                let names = match &mut frame.children {
+                    Children::Full(listings) => self.refill(listings)?,
+                    Children::Planned(plan) => {
+                        plan.refill(self.reader, &mut self.ahead, self.window)?
+                    }
+                };
+                frame.ready = self.bound(names)?;
             }
             let Some((name, [left, right])) = frame.ready.pop_front() else {
                 continue;
@@ -401,43 +526,24 @@ impl<'a> ChangeWalk<'a> {
         let frame = match (directory(left), directory(right)) {
             (None, None) => return Ok(()),
             (Some(l), Some(r)) if l.serial == r.serial && self.plan.is_some() => {
-                let mut names = BTreeSet::new();
-                for dirty in self.plan.iter().flat_map(|plan| &plan.dirty) {
-                    if let Some(dirty) = dirty.get(&l.serial) {
-                        names.extend(dirty.iter().cloned());
-                    }
-                }
-                if l.value.content_root != r.value.content_root {
-                    binding_changes(
-                        self.reader,
-                        Some(l.value.content_root),
-                        Some(r.value.content_root),
-                        &mut DifferenceWork::default(),
-                        |name, _, _| {
-                            names.insert(name.clone());
-                            Ok(())
-                        },
-                    )?;
-                }
-                if let Some(from) = from {
-                    names.retain(|name| name >= from);
-                }
-                if names.is_empty() {
-                    return Ok(());
-                }
-                let mut bound = Vec::with_capacity(names.len());
-                for name in names {
-                    let mut serials = [None, None];
-                    for (side, entry) in [l, r].into_iter().enumerate() {
-                        serials[side] =
-                            lookup(self.reader, DirectoryRoot(entry.value.content_root), &name)?;
-                    }
-                    bound.push((name, serials));
-                }
+                let plan = self.plan.expect("planned walk");
+                let dirty = plan.dirty.each_ref().map(|dirs| {
+                    let start = from.map_or(Unbounded, Included);
+                    dirs.get(&l.serial)
+                        .map(|names| names.range::<PathName, _>((start, Unbounded)).peekable())
+                });
+                let roots = [l.value.content_root, r.value.content_root];
+                let delta = (roots[0] != roots[1])
+                    .then(|| Difference::new(Some(roots[0]), Some(roots[1]), from.cloned()));
                 Frame {
                     path: path.clone(),
-                    ready: self.bound(bound)?,
-                    listings: None,
+                    ready: VecDeque::new(),
+                    children: Children::Planned(Planned {
+                        roots,
+                        dirty,
+                        delta,
+                        next_changed: None,
+                    }),
                 }
             }
             (l, r) => {
@@ -461,7 +567,7 @@ impl<'a> ChangeWalk<'a> {
                 Frame {
                     path: path.clone(),
                     ready: VecDeque::new(),
-                    listings: Some(listings),
+                    children: Children::Full(listings),
                 }
             }
         };

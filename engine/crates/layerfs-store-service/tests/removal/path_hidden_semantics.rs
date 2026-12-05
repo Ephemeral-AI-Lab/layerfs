@@ -284,6 +284,62 @@ fn glob_removed_count_counts_the_hidden_results_at_any_depth_on_every_page() {
     fixture.cleanup();
 }
 
+#[test]
+fn glob_hidden_count_uses_the_same_exclusion_on_every_page() {
+    let fixture = Fixture::new("t58-glob-filtered-count", |source| {
+        for dir in ["vendor", "hidden/vendor", "project/vendor"] {
+            fs::create_dir_all(source.join(dir)).unwrap();
+        }
+        for file in [
+            "a.txt",
+            "z.txt",
+            "only-hidden.txt",
+            "vendor/root.txt",
+            "hidden/keep.txt",
+            "hidden/vendor/nested.txt",
+            "project/vendor/marked.txt",
+        ] {
+            fs::write(source.join(file), "text\n").unwrap();
+        }
+        12
+    });
+    fixture.fork("work");
+    for path in [
+        "/only-hidden.txt",
+        "/vendor",
+        "/hidden",
+        "/project/vendor/marked.txt",
+    ] {
+        remove(&fixture, path);
+    }
+
+    let all = glob(&fixture, "*.txt", "/");
+    assert_eq!(matched(&all), vec!["/a.txt", "/z.txt"], "{all:?}");
+    assert_eq!(all.get_int("removed_count"), Some(5), "{all:?}");
+
+    let page = |after: Option<&str>| {
+        let mut fields = vec![
+            ("branch", text("work")),
+            ("pattern", text("*.txt")),
+            ("path", text("/")),
+            ("exclude", text("vendor")),
+            ("pageSize", SdkValue::Int(1)),
+        ];
+        if let Some(after) = after {
+            fields.push(("afterPath", text(after)));
+        }
+        fixture.call("file.glob", fields)
+    };
+    let first = page(None);
+    assert_eq!(matched(&first), vec!["/a.txt"], "{first:?}");
+    assert_eq!(first.get_int("removed_count"), Some(2), "{first:?}");
+    let second = page(Some(first.get_text("nextAfterPath").unwrap()));
+    assert_eq!(matched(&second), vec!["/z.txt"], "{second:?}");
+    assert_eq!(second.get_int("removed_count"), Some(2), "{second:?}");
+    assert_eq!(second.get_text("nextAfterPath"), None, "{second:?}");
+    fixture.cleanup();
+}
+
 /// A marker whose ancestor has since become a non-directory names no entry at
 /// this snapshot: it hides and counts nothing, so a listing or glob pages
 /// normally instead of refusing `InvalidInput`. The marker check is lenient
