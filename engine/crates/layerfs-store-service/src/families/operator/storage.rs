@@ -1,5 +1,6 @@
 //! Publication counters and Init's recorded totals; diagnostics never scan the object catalog.
 use super::super::args::{paging, stack, text};
+use super::cursor;
 use crate::{
     history::branch,
     lookup::{self as args, Answer},
@@ -48,13 +49,25 @@ pub fn commits(store: &Arc<Store>, args: &SdkValue) -> Answer {
     let stack = stack(store, args)?;
     let named = args::branch(store, &stack, text(args, "branch")?)?;
     let (limit, pos) = paging(args)?;
-    let after = match args.get("after") {
-        None | Some(SdkValue::Null) => None,
-        Some(SdkValue::Text(s)) => match args::node(s)? {
-            NodeId::Commit(id) => Some(id),
-            NodeId::Layer(_) => return Err(args::invalid("after must be a Commit id")),
-        },
-        Some(_) => return Err(args::invalid("after must be a Commit id")),
+    let query = SdkValue::map([
+        (
+            "method",
+            SdkValue::text("backend.store.branch.list_commit_storage"),
+        ),
+        ("branch", SdkValue::text(args::hex(named.id.as_slice()))),
+        (
+            "head",
+            SdkValue::opt_text(
+                named
+                    .head_commit
+                    .map(|id| args::node_text(NodeId::Commit(id))),
+            ),
+        ),
+    ]);
+    let after = match cursor::after(store, args, &query)? {
+        None => None,
+        Some(NodeId::Commit(id)) => Some(id),
+        Some(NodeId::Layer(_)) => return Err(args::invalid("after must name a Commit position")),
     };
     let value = branch::list_commits(store, &named, limit, pos, after)?;
     let items = match value.get("items") {
@@ -93,7 +106,7 @@ pub fn commits(store: &Arc<Store>, args: &SdkValue) -> Answer {
         ),
         (
             "nextAfter",
-            value.get("nextAfter").cloned().unwrap_or_default(),
+            cursor::next(store, query, value.get_text("nextAfter"))?,
         ),
     ]))
 }

@@ -412,3 +412,78 @@ fn operator_commit_storage_and_revisions_keyset_resume_in_constant_work() {
 
     f.cleanup();
 }
+
+#[test]
+fn operator_history_cursors_reject_raw_ids_and_foreign_lineages() {
+    use layerfs_protocol::sdk::SdkCall;
+    use layerfs_store_service::families::operator;
+
+    let f = Fixture::new("operator-keyset-auth", |source| {
+        fs::write(source.join("f.txt"), "base\n").unwrap();
+        1
+    });
+    f.fork("left");
+    f.fork("right");
+    let write = |branch: &str, content: &str| {
+        f.call(
+            "file.write",
+            vec![
+                ("branch", t(branch)),
+                ("path", t("/f.txt")),
+                ("content", t(content)),
+            ],
+        )
+    };
+    write("left", "left first\n");
+    write("left", "left second\n");
+    write("right", "right first\n");
+    let sibling = write("right", "right second\n");
+    for method in [
+        "backend.store.branch.list_commit_storage",
+        "backend.store.fs.list_revisions",
+    ] {
+        let call = |branch: &str, path: &str, after: Option<&str>| {
+            let mut fields = vec![
+                ("project", t("installed")),
+                ("branch", t(branch)),
+                ("path", t(path)),
+                ("pageSize", integer(1)),
+            ];
+            if let Some(after) = after {
+                fields.push(("after", t(after)));
+            }
+            operator::dispatch(
+                &f.service,
+                &SdkCall {
+                    method: method.into(),
+                    args: SdkValue::Map(
+                        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                    ),
+                },
+            )
+        };
+        assert_eq!(
+            call("left", "/f.txt", Some(id(&sibling))).unwrap_err().code,
+            "InvalidInput"
+        );
+        let page = call("left", "/f.txt", None).unwrap();
+        let cursor = page.get_text("nextAfter").unwrap();
+        assert!(call("left", "/f.txt", Some(cursor)).is_ok());
+        assert_eq!(
+            call("right", "/f.txt", Some(cursor)).unwrap_err().code,
+            "InvalidInput"
+        );
+        if method.ends_with("list_revisions") {
+            assert_eq!(
+                call("left", "/other.txt", Some(cursor)).unwrap_err().code,
+                "InvalidInput"
+            );
+        }
+        write("left", &format!("new head for {method}\n"));
+        assert_eq!(
+            call("left", "/f.txt", Some(cursor)).unwrap_err().code,
+            "InvalidInput"
+        );
+    }
+    f.cleanup();
+}
