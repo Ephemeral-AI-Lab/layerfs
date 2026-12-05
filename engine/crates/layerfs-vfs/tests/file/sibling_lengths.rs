@@ -9,7 +9,7 @@ use layerfs_content::filesystem::{
     FilesystemResources, InodeUpdate,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
-use layerfs_content::ObjectId;
+use layerfs_content::{AuthenticatedObjects, ObjectId};
 use layerfs_vfs::{
     BaseView, CanonicalCache, CanonicalClient, FileLengths, Need, VisitFacts, WorkspaceResult,
 };
@@ -537,4 +537,171 @@ fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_work
             "cross-directory ramp carry-over must fetch all 100 files of d57 in 1 batch"
         );
     }
+}
+
+#[test]
+fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit() {
+    // Build a directory with 500 distinct 4 KiB files (~2 MiB total) and run
+    // against a 4 MiB cache (probation cap = 1 MiB, so ~240 4 KiB files fit in
+    // probation while >= 3 MiB stays protected for normal LRU entries).
+    let store = Store::default();
+    let scope = scope_for_seed([41; 32]);
+    let dir_meta = metadata(&store, InodeKind::Directory);
+    let file_meta = metadata(&store, InodeKind::RegularFile);
+    let total_files = 500_u64;
+    let mut inodes = vec![
+        InodeUpdate {
+            serial: 1,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"prob-root"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 2,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"prob-dir"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+    ];
+    let mut dir_changes = vec![];
+    let mut file_roots = vec![];
+    for n in 0..total_files {
+        let mut payload = vec![b'a' + (n % 26) as u8; 4096];
+        let tag = n.to_le_bytes();
+        payload[..8].copy_from_slice(&tag);
+        let root = file(&store, &payload);
+        file_roots.push(root);
+        inodes.push(InodeUpdate {
+            serial: 3 + n,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                content_root: root,
+                metadata_root: InodeMetadata::Root(file_meta),
+                namespace_ref_count: 0,
+            },
+        });
+        dir_changes.push((name(&format!("p{n:04}")), Some(3 + n)));
+    }
+    let directories = vec![
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name("d"), Some(2))],
+        },
+        DirectoryUpdate {
+            parent: 2,
+            changes: dir_changes,
+        },
+    ];
+    let new: Vec<_> = (1..=2 + total_files).collect();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let fs_root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &directories,
+            inodes: &inodes,
+            new_inodes: &new,
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+
+    let allowance = 4 * 1024 * 1024;
+    let cache = Arc::new(CanonicalCache::new(allowance));
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(Arc::new(store.clone())),
+        cache.clone(),
+    ));
+    let view = BaseView::open(client.clone(), fs_root, scope).unwrap();
+    // Seed ~2.5 MiB of normal-segment objects (well below 3/4 = 3 MiB) so
+    // probation hitting its 1/4 = 1 MiB ceiling must evict ONLY probation
+    // entries and preserve normal objects (metadata_redemands == 0).
+    let mut protected_ids = vec![];
+    for i in 0..100_u32 {
+        let mut blob = vec![0x5a_u8; 20 * 1024];
+        blob[..4].copy_from_slice(&i.to_le_bytes());
+        let id = file(&store, &blob);
+        protected_ids.push(id);
+        let _ = client.read_canonical(id).unwrap();
+    }
+
+    // List all 500 files into dir 2's sibling group.
+    for start in [0, 129, 258, 387] {
+        let mut facts = VisitFacts::default();
+        facts
+            .supply(&view, &[Need::Name(2, name(&format!("p{start:04}")))], None)
+            .unwrap();
+    }
+
+    let read_file = |n: u64| {
+        let mut buf = Vec::new();
+        view.plan_read(3 + n, 0, 8192)
+            .unwrap()
+            .emit(&mut buf)
+            .unwrap();
+        assert_eq!(buf.len(), 4096);
+    };
+
+    // Read p0000 -> p0001 (triggers 8-file probation batch: p0001..=p0008).
+    read_file(0);
+    read_file(1);
+    // Read p0002 TWICE: 1st hit marks used in probation, 2nd hit promotes to normal LRU!
+    read_file(2);
+    read_file(2);
+    // Read p0003 ONCE: 1st hit marks used in probation, NOT promoted.
+    read_file(3);
+    // Leave p0004..=p0008 unread in probation, then walk p0010..p0450 (~1.8 MiB
+    // > 1 MiB probation cap) so p0004..=p0008 are evicted unused while
+    // protected normal-segment objects stay untouched.
+    for n in 10..450_u64 {
+        read_file(n);
+    }
+
+    let after_walk = cache.diagnostics().unwrap();
+    assert!(after_walk.charged_cache_bytes <= allowance);
+    assert!(
+        after_walk.speculative_unused_evictions >= 5,
+        "unread probation entries must increment speculative_unused_evictions, got {}",
+        after_walk.speculative_unused_evictions
+    );
+    // Protected normal-segment objects must STILL be resident (0 redemands)!
+    let hits_before = after_walk.cache_hits;
+    for &id in &protected_ids {
+        let _ = client.read_canonical(id).unwrap();
+    }
+    let after_check = cache.diagnostics().unwrap();
+    assert_eq!(
+        after_check.cache_hits - hits_before,
+        protected_ids.len() as u64,
+        "probation churn past 1/4 cap must not evict protected normal-segment entries"
+    );
+    assert_eq!(after_check.metadata_redemands, 0);
+
+    // p0002 (promoted on 2nd hit) must STILL be cached, whereas p0003 (only 1
+    // hit, stayed in FIFO probation) was evicted by probation churn!
+    let batches_before = after_check.payload_batches;
+    read_file(2);
+    assert_eq!(
+        cache.diagnostics().unwrap().payload_batches,
+        batches_before,
+        "2nd-hit promoted p0002 must survive probation churn in normal LRU"
+    );
+    read_file(3);
+    assert_eq!(
+        cache.diagnostics().unwrap().payload_batches,
+        batches_before + 1,
+        "1-hit p0003 must have been evicted from FIFO probation"
+    );
 }

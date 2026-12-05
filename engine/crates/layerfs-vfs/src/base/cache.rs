@@ -259,9 +259,21 @@ const fn portable_tag(kind: InodeKind) -> u8 {
 /// allowance is at least `SIBLING_PREFETCH_MIN_CACHE`).
 const EVICTED_GHOST_LIMIT: usize = 4_096;
 const EVICTED_GHOST_CHARGE: usize = 32;
+/// Maximum share of the cache allowance speculative sibling prefetches may
+/// occupy (`capacity / 4`: 16 MiB on a 64 MiB daemon, 4 MiB on a 16 MiB
+/// Store-service cache).
+const PROBATION_DIVISOR: usize = 4;
 
 pub(crate) struct Cache {
     objects: BTreeMap<ObjectId, (Vec<u8>, u64)>,
+    /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
+    /// Bounded strictly to `probation_limit` (`capacity / 4`) and evicted in
+    /// insertion FIFO order; 1st demand hit marks `used = true` in place,
+    /// 2nd demand hit promotes into normal LRU (`objects`).
+    probation: BTreeMap<ObjectId, (Vec<u8>, u64, bool)>,
+    probation_order: BTreeMap<u64, ObjectId>,
+    probation_charged: usize,
+    probation_limit: usize,
     /// Logical lengths of regular files by content root: the Store's own
     /// answer, a pure function of that immutable root. They are charged to
     /// the same allowance and evicted in the same order as the objects.
@@ -292,6 +304,10 @@ impl Cache {
         };
         Self {
             objects: BTreeMap::new(),
+            probation: BTreeMap::new(),
+            probation_order: BTreeMap::new(),
+            probation_charged: 0,
+            probation_limit: capacity / PROBATION_DIVISOR,
             lengths: BTreeMap::new(),
             portable: BTreeMap::new(),
             ages: BTreeMap::new(),
@@ -303,6 +319,17 @@ impl Cache {
             charged: 0,
             epoch: 0,
         }
+    }
+    pub(crate) fn probation_limit(&self) -> usize {
+        self.probation_limit
+    }
+    fn evict_one_probation(&mut self) -> Option<bool> {
+        let (_, id) = self.probation_order.pop_first()?;
+        let (bytes, _, used) = self.probation.remove(&id)?;
+        let freed = bytes.len() + OBJECT_CHARGE;
+        self.probation_charged = self.probation_charged.saturating_sub(freed);
+        self.charged = self.charged.saturating_sub(freed);
+        Some(used)
     }
     /// Updates the byte charge held for directory-keyed sibling groups so
     /// `self.charged <= self.capacity` always holds.
@@ -351,9 +378,21 @@ impl Cache {
     /// Evicts the least recently used entries, of any kind, until `charge`
     /// fits. The caller has checked that it fits the allowance.
     fn make_room(&mut self, charge: usize) -> u64 {
+        self.make_room_tracked(charge).0
+    }
+    /// Like [`Self::make_room`], returning `(evictions, speculative_unused_evictions)`.
+    fn make_room_tracked(&mut self, charge: usize) -> (u64, u64) {
         let mut evicted = 0_u64;
+        let mut unused_spec = 0_u64;
         while self.charged > self.capacity - charge {
             let Some(((_, tag, id), ())) = self.ages.pop_first() else {
+                if let Some(used) = self.evict_one_probation() {
+                    evicted = evicted.saturating_add(1);
+                    if !used {
+                        unused_spec = unused_spec.saturating_add(1);
+                    }
+                    continue;
+                }
                 // Drop ghost ids if no live entries remain and room is still needed.
                 let Some(oldest) = self.evicted_normal_order.pop_front() else {
                     break;
@@ -379,7 +418,7 @@ impl Cache {
                 }
             }
         }
-        evicted
+        (evicted, unused_spec)
     }
     /// The remembered length of one file content root.
     pub(crate) fn length(&mut self, id: ObjectId) -> Option<u64> {
@@ -439,36 +478,118 @@ impl Cache {
         self.portable.len()
     }
     pub(crate) fn get(&mut self, id: ObjectId, remaining: usize) -> ContentResult<Option<Vec<u8>>> {
-        let Some((value, age)) = self.objects.get_mut(&id) else {
-            return Ok(None);
-        };
-        if value.len() > remaining {
-            return Err(ContentError::BoundedCapacityExceeded {
-                what: "base cached demand bytes",
-                limit: remaining as u64,
-                actual: value.len() as u64,
-            });
+        if let Some((value, age)) = self.objects.get_mut(&id) {
+            if value.len() > remaining {
+                return Err(ContentError::BoundedCapacityExceeded {
+                    what: "base cached demand bytes",
+                    limit: remaining as u64,
+                    actual: value.len() as u64,
+                });
+            }
+            // Cache policy saturation can lose a hit, never reject filesystem work.
+            self.epoch = self.epoch.saturating_add(1);
+            self.ages.remove(&(*age, OBJECT, id));
+            *age = self.epoch;
+            self.ages.insert((*age, OBJECT, id), ());
+            return Ok(Some(value.clone()));
         }
-        // Cache policy saturation can lose a hit, never reject filesystem work.
-        self.epoch = self.epoch.saturating_add(1);
-        self.ages.remove(&(*age, OBJECT, id));
-        *age = self.epoch;
-        self.ages.insert((*age, OBJECT, id), ());
-        Ok(Some(value.clone()))
+        let promote = match self.probation.get_mut(&id) {
+            Some((value, _, used)) => {
+                if value.len() > remaining {
+                    return Err(ContentError::BoundedCapacityExceeded {
+                        what: "base cached demand bytes",
+                        limit: remaining as u64,
+                        actual: value.len() as u64,
+                    });
+                }
+                if !*used {
+                    // 1st demand hit: mark used in place; keep original FIFO order.
+                    *used = true;
+                    return Ok(Some(value.clone()));
+                }
+                true
+            }
+            None => false,
+        };
+        if promote {
+            let (value, seq, _) = self.probation.remove(&id).expect("probation entry");
+            self.probation_order.remove(&seq);
+            let charge = value.len() + OBJECT_CHARGE;
+            self.probation_charged = self.probation_charged.saturating_sub(charge);
+            self.epoch = self.epoch.saturating_add(1);
+            let out = value.clone();
+            self.objects.insert(id, (value, self.epoch));
+            self.ages.insert((self.epoch, OBJECT, id), ());
+            return Ok(Some(out));
+        }
+        Ok(None)
     }
     /// A cached object's canonical length, without a copy or a recency
     /// update (#272).
     pub(crate) fn canonical_len(&self, id: ObjectId) -> Option<usize> {
-        self.objects.get(&id).map(|(value, _)| value.len())
+        self.objects
+            .get(&id)
+            .map(|(value, _)| value.len())
+            .or_else(|| self.probation.get(&id).map(|(value, _, _)| value.len()))
     }
     /// Whether the object is cached and no longer than `limit`.
     pub(crate) fn within(&self, id: ObjectId, limit: usize) -> bool {
         self.objects
             .get(&id)
             .is_some_and(|(value, _)| value.len() <= limit)
+            || self
+                .probation
+                .get(&id)
+                .is_some_and(|(value, _, _)| value.len() <= limit)
     }
     pub(crate) fn insert(&mut self, id: ObjectId, value: &[u8]) -> u64 {
         self.place(id, value.len(), || value.to_vec()).unwrap_or(0)
+    }
+    /// Places one speculative small-file prefetch into the bounded FIFO
+    /// probation segment (`<= capacity / 4`). Returns
+    /// `(evictions, speculative_unused_evictions)`.
+    pub(crate) fn insert_probation(&mut self, id: ObjectId, value: &[u8]) -> (u64, u64) {
+        let Some(charge) = value.len().checked_add(OBJECT_CHARGE) else {
+            return (0, 0);
+        };
+        if charge > self.probation_limit
+            || self.objects.contains_key(&id)
+            || self.probation.contains_key(&id)
+        {
+            return (0, 0);
+        }
+        let _ = self.take_evicted_normal(id);
+        let mut evicted = 0_u64;
+        let mut unused_spec = 0_u64;
+        // At 1/4 probation limit, evict only oldest FIFO probation entries so
+        // speculative payloads can never displace more than 1/4 of normal LRU.
+        while self.probation_charged > self.probation_limit - charge {
+            let Some(used) = self.evict_one_probation() else {
+                return (evicted, unused_spec);
+            };
+            evicted = evicted.saturating_add(1);
+            if !used {
+                unused_spec = unused_spec.saturating_add(1);
+            }
+        }
+        // Under the 1/4 probation limit, evict normal LRU if total allowance is full.
+        if self.charged > self.capacity - charge {
+            let (e, u) = self.make_room_tracked(charge);
+            evicted = evicted.saturating_add(e);
+            unused_spec = unused_spec.saturating_add(u);
+        }
+        if self.charged + charge > self.capacity
+            || self.probation_charged + charge > self.probation_limit
+        {
+            return (evicted, unused_spec);
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        self.probation_charged += charge;
+        self.charged += charge;
+        self.probation
+            .insert(id, (value.to_vec(), self.epoch, false));
+        self.probation_order.insert(self.epoch, id);
+        (evicted, unused_spec)
     }
     /// Retains one object of `length` bytes and returns what it evicted, or
     /// nothing when it is already cached or larger than the allowance.
@@ -485,6 +606,12 @@ impl Cache {
         if charge > self.capacity || self.objects.contains_key(&id) {
             return None;
         }
+        if let Some((old, seq, _)) = self.probation.remove(&id) {
+            self.probation_order.remove(&seq);
+            let old_charge = old.len() + OBJECT_CHARGE;
+            self.probation_charged = self.probation_charged.saturating_sub(old_charge);
+            self.charged = self.charged.saturating_sub(old_charge);
+        }
         let _ = self.take_evicted_normal(id);
         let evicted = self.make_room(charge);
         self.epoch = self.epoch.saturating_add(1);
@@ -500,6 +627,6 @@ impl Cache {
         self.capacity
     }
     pub(crate) fn entries(&self) -> usize {
-        self.objects.len()
+        self.objects.len() + self.probation.len()
     }
 }

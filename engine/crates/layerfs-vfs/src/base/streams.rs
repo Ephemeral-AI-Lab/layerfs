@@ -240,6 +240,7 @@ impl Streams {
     pub(crate) fn plan_sibling_batch(
         &mut self,
         root: ObjectId,
+        max_bytes: u64,
         is_cached: impl Fn(ObjectId) -> bool,
     ) -> Vec<ObjectId> {
         let Some(dir) = self.locate_dir(root) else {
@@ -290,6 +291,7 @@ impl Streams {
             return Vec::new();
         };
         let end = idx.saturating_add(k).min(group.entries.len());
+        let budget = SIBLING_PREFETCH_BYTES.min(max_bytes);
         let mut ids = Vec::with_capacity(end - idx);
         let mut bytes = 0_u64;
         for &(id, len) in &group.entries[idx..end] {
@@ -297,7 +299,7 @@ impl Streams {
                 continue;
             }
             let len = u64::from(len);
-            if !ids.is_empty() && bytes.saturating_add(len) > SIBLING_PREFETCH_BYTES {
+            if !ids.is_empty() && bytes.saturating_add(len) > budget {
                 break;
             }
             bytes = bytes.saturating_add(len);

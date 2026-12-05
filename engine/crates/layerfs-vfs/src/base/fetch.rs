@@ -270,9 +270,10 @@ impl CanonicalClient {
             }
             let state = &mut *state;
             let cache = &state.cache;
+            let max_bytes = cache.probation_limit() as u64;
             state
                 .streams
-                .plan_sibling_batch(root, |id| cache.within(id, usize::MAX))
+                .plan_sibling_batch(root, max_bytes, |id| cache.within(id, usize::MAX))
         };
         if batch.len() > 1 {
             self.fetch_ahead_inner(&batch, true)?;
@@ -492,8 +493,16 @@ impl CanonicalClient {
         }
         let mut state = self.state()?;
         for (id, value) in wanted.into_iter().zip(fetched) {
-            let evictions = state.cache.insert(id, &value);
+            let (evictions, unused_spec) = if payload {
+                state.cache.insert_probation(id, &value)
+            } else {
+                (state.cache.insert(id, &value), 0)
+            };
             state.work.evictions = state.work.evictions.saturating_add(evictions);
+            state.work.speculative_unused_evictions = state
+                .work
+                .speculative_unused_evictions
+                .saturating_add(unused_spec);
             let len = value.len() as u64;
             state.work.authenticated_bytes = state.work.authenticated_bytes.saturating_add(len);
             if payload {
