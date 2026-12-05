@@ -81,6 +81,11 @@ one.
 ## Walk and search
 
 ```text
+list: checked visible directory -> hiding direct-child markers only
+  windows of HIDDEN_WINDOW = 64 names -> grouped checked bindings
+  -> page-independent hidden count (no inode reads)
+  checked directory and inode reads share a 512 KiB decoded-page budget
+
 walk_within(snap, path)          depth-first, name order, one memo per walk
   directory windows: 64 names / 8 KiB
     (unpaged grep and glob on PostgreSQL: 256 names / 8 KiB, #818 R6)
@@ -95,11 +100,13 @@ grep: files gathered in windows of ROOTS = 64 (PostgreSQL: WIDE_ROOTS = 256)
 
 | Call or part | Rule | Source |
 | --- | --- | --- |
-| `fs.list` | One page of a directory: `name`, `path`, `type`, `inode`. | [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) |
+| `fs.list` | One page of a directory: `name`, `path`, `type`, `inode`. Name cursors use `afterName` and `nextAfterName` to seek in the directory tree. Legacy numeric `pagePos` cursors remain supported. Specify one starting position. Name-keyed requests return `nextPagePos: null` and use `hasMore` with `nextAfterName` to indicate continuation. | [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) |
 | `fs.glob` | Paths matching a `/.lww`-syntax glob. The visible walk follows the pattern's literal leading folders. Both the visible walk and the page-independent hidden count prune folders that match the query exclusion. Unanchored whole-path rules that cannot consume a slash check only the final name. Other unanchored rules advance the union of component starts in one pass per token. | [`walk.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/walk.rs), [`visibility.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs), [`lww.rs`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs) |
 | `fs.grep` | The direct Store method defaults to literal matching. The SDK selects regex by default and can add context or request one result per matching file. All paths are walked at one saved snapshot. | [`search.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/search.rs) |
 | Per-call cache | `Cached` keeps pack bodies, decoded groups and the decode arena for the call's later demands; dropped with the call. The five reads build it before the snapshot resolves, so the root's tree opens through it, and file sizes and grep's lengths read through it too (`lengths_with`, #818 R4). | [`cache.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/cache.rs) |
-| One path walk | `fs.stat`, `fs.read`, `fs.list`, `fs.glob` and `fs.grep` build the call's `Cached` and one `Memo` first and walk the path once, strictly, through them (#818 R3): a symlink component or a read failure refuses there, a hidden entry refuses `Removed`, and the entry found is what the read, listing or walk starts from. An absent path is refused `NoSuchPath` by the read itself, after the arguments it reads first. The marker lookups of `removed_count` go through the same memo; the paged forms keep their own walk. | [`visibility.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs), [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) |
+| One path walk | These reads walk the requested path once, strictly, through their call caches (#818 R3). A symlink component or read failure refuses there, a hidden entry refuses `Removed`, and the entry found is where the read, listing or walk starts. An absent path is refused `NoSuchPath` by the read after checks on the arguments it reads first. The numbered paging forms keep their own walk. | [`visibility.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs), [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) |
+| List page reads | `fs.list` retains up to 512 KiB of charged decoded directory and inode pages for checked path lookup, marker counts and cursor traversal. Kept pages avoid a byte copy and decode on reuse, and the read still checks their position in the tree. | [`list.rs`](../../../../engine/crates/layerfs-store-service/src/families/file/list.rs), [`decoded.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/decoded.rs) |
+| List hidden children | `fs.list` counts existing, hidden direct children on every page. Only markers of direct children whose frontier reaches the snapshot are looked up (an active ancestor marker would have hidden the directory itself), in grouped checked binding lookups of up to `HIDDEN_WINDOW` (64) names from the resolved visible directory, one descent per level, so a window reads at most 64 directory leaves. A bound name is an existing child, the entry the listing returns; the hidden children's inodes are not read (#287 E2: in a 100,000-entry directory with 1,000 hidden names, about 1,000 inode leaves). The work still grows with the number of hiding markers in the directory, since each needs its leaf. | [`visibility.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs) |
 
 ## Numbered pages and continuations
 

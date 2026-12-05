@@ -388,6 +388,21 @@ fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
         .map(|row| row.get_text("path").unwrap().to_owned())
         .collect();
     assert_eq!(names, ["/src/a.ts", "/src/b.js"]);
+    // The worker's wire position changes, and already-issued numeric SDK cursors
+    // still page the original pinned Commit after the Branch has moved.
+    use layerfs_home::reply::cursor;
+    let carried = cursor::resume("file.list", &cursor, &[]).unwrap();
+    assert_eq!(carried.place(), &t("a.ts"));
+    let legacy = cursor::make(
+        "file.list",
+        SdkValue::Int(1),
+        &[
+            ("branch", t("dev")),
+            ("path", t("/src")),
+            ("pin", carried.get("pin")),
+        ],
+    );
+    assert_eq!(list(&[("cursor", t(&legacy))]).unwrap(), second);
     assert!(second.get("next_cursor").is_none(), "{second:?}");
     // another path, or another call's cursor, is refused
     let other = refused(

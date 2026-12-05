@@ -168,7 +168,10 @@ Node    await layerfs.file.list(project, branch, path, { at, limit, cursor })
 
 A row is `{path, type}` (the listing reads no size or mode); the long row
 adds `inode`. The long answer adds `skipped_hidden`, the entries
-`project hide-path` hides.
+`project hide-path` hides. Resumed `file.list` cursors carry the last entry's
+name (`afterName` / `nextAfterName`) so later pages seek directly in the
+directory B-tree without re-scanning earlier entries; legacy numeric cursors
+remain supported.
 
 ```console
 $ layerfs file list shop/api agent /

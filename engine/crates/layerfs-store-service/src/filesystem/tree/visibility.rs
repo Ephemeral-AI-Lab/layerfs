@@ -11,6 +11,9 @@ use super::{super::root, walk};
 use crate::lookup;
 use crate::store::{PortError, Store};
 use layerfs_content::compare::{memo::Memo, EntryFacts};
+use layerfs_content::filesystem::{
+    name::path::PathName, tree::directory::read as directory, tree::pages::DirectoryRoot,
+};
 use layerfs_content::merge::Rule;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::AuthenticatedObjects;
@@ -28,6 +31,11 @@ pub fn unsupported(error: &Arc<PortError>) -> bool {
         PortError::History(HistoryError::Unsupported(_))
     )
 }
+
+/// Hiding marker names a listing's hidden count looks up together: one
+/// directory descent per level, so at most this many directory leaves at
+/// once, the listing's own 64-entry window.
+pub const HIDDEN_WINDOW: usize = 64;
 
 /// The markers and node position one snapshot's reads filter against.
 pub struct Visibility {
@@ -178,38 +186,55 @@ impl Visibility {
     /// matched hidden entries at any depth (`hidden_matches`). Each call
     /// therefore counts exactly the entries its own result would omit.
     ///
-    /// Marker existence is checked leniently ([`snapshot::find`], not
-    /// [`snapshot::entry`]): a marker whose ancestor has since become a
-    /// regular file or a symlink names no entry at this snapshot, so it hides
-    /// and counts nothing and the listing or glob pages normally.
+    /// The caller has already resolved a visible path through [`checked`].
+    /// Only a direct child's own marker can hide it because a governing
+    /// ancestor would also hide the directory, and a marker whose frontier
+    /// is below this snapshot hides nothing, so only the hiding markers of
+    /// direct children are looked up. The child exists when the directory
+    /// binds its name: the binding is the entry the listing would return, so
+    /// its inode is not read (a bound serial without an inode record fails
+    /// the listing where it reaches that entry, as before). The names are
+    /// looked up [`HIDDEN_WINDOW`] at a time, one descent per level for the
+    /// window, so a window reads at most that many directory leaves.
     pub fn hidden_children(
         &self,
         pages: &dyn AuthenticatedObjects,
-        snap: &root::Snap,
         dir: &str,
+        entry: Option<&EntryFacts>,
     ) -> Result<i64, SdkRefusal> {
-        if self.markers.is_empty() {
+        let Some(entry) = entry.filter(|entry| entry.value.kind == InodeKind::Directory) else {
             return Ok(0);
-        }
+        };
+        let directory = DirectoryRoot(entry.value.content_root);
+        let dir = dir.strip_prefix('/').unwrap_or(dir);
+        let mut names = Vec::with_capacity(HIDDEN_WINDOW);
         let mut count = 0;
+        let bound = |names: &mut Vec<PathName>| -> Result<i64, SdkRefusal> {
+            let bindings = directory::lookup_many(pages, directory, names, &mut Default::default())
+                .map_err(lookup::content)?;
+            names.clear();
+            Ok(bindings.into_iter().flatten().count() as i64)
+        };
         for marker in &self.markers {
+            if marker.frontier_serial < self.serial {
+                continue;
+            }
             let Ok(relative) = std::str::from_utf8(&marker.path) else {
                 continue;
             };
-            if relative.is_empty() {
+            let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+            if parent != dir || name.is_empty() {
                 continue;
             }
-            let parent = match relative.rsplit_once('/') {
-                Some((parent, _)) => format!("/{parent}"),
-                None => "/".to_owned(),
-            };
-            if parent != dir {
-                continue;
+            let name = PathName::new(name)
+                .map_err(|_| lookup::invalid(format!("`/{relative}` is not valid")))?;
+            names.push(name);
+            if names.len() == HIDDEN_WINDOW {
+                count += bound(&mut names)?;
             }
-            let full = format!("/{relative}");
-            if root::find(pages, &snap.tree, &full)?.is_some() && self.hidden(&full).is_some() {
-                count += 1;
-            }
+        }
+        if !names.is_empty() {
+            count += bound(&mut names)?;
         }
         Ok(count)
     }

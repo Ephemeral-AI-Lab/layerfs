@@ -66,6 +66,10 @@ impl Method {
             "pageSize" | "pagePos" => {
                 matches!(self, Self::List) && matches!(value, SdkValue::Int(_))
             }
+            "afterName" => {
+                matches!(self, Self::List)
+                    && matches!(value, SdkValue::Text(s) if !s.is_empty() && s.len() <= layerfs_content::filesystem::limits::MAXIMUM_NAME_BYTES)
+            }
             _ => false,
         }) || args.get_text("path").is_none()
             || args.get_text("branch").is_none()
@@ -125,6 +129,15 @@ impl Method {
                 }
                 Self::List => {
                     nullable_int(value, "nextPagePos")
+                        && match value.get("nextAfterName") {
+                            None | Some(SdkValue::Null) => true,
+                            Some(SdkValue::Text(name)) => {
+                                !name.is_empty()
+                                    && name.len()
+                                        <= layerfs_content::filesystem::limits::MAXIMUM_NAME_BYTES
+                            }
+                            _ => false,
+                        }
                         && value.get_int("removed_count").is_some()
                         && matches!(value.get("items"), Some(SdkValue::List(items)) if items.iter().all(|row| {
                             row.get_text("name").is_some() && row.get_text("path").is_some() && inode(row)
