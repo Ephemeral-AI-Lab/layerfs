@@ -474,3 +474,84 @@ fn a_failed_stdout_reports_the_known_result_and_one_audit() {
     assert!(trace.iter().all(|line| line.get_bool("sent")));
     cleanup(&home);
 }
+
+#[test]
+fn resumed_grep_keyset_pages_route_through_host_worker() {
+    let home = Fixture::new();
+    let path = &home.paths.home;
+    prepare(path);
+    // Add a multi-match file so grep exercises both mid-file (afterOffset/afterLine/afterFollowing)
+    // and cross-file (afterDone) keyset cursors through the live warm host worker.
+    layerfs_api::call(
+        Some(crate::root::root_of(path)),
+        "branch.fork",
+        SdkValue::map([
+            ("project", t("shop/api")),
+            ("name", t("dev")),
+            ("from", t("main")),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+    layerfs_api::call(
+        Some(crate::root::root_of(path)),
+        "file.write",
+        SdkValue::map([
+            ("project", t("shop/api")),
+            ("branch", t("dev")),
+            ("path", t("/docs/multi.txt")),
+            ("content", t("hit 1\nafter 1\nmid\nhit 2\nafter 2\n")),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+    warm(&home);
+
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    let mut total_items = 0usize;
+    for _ in 0..16 {
+        let mut args: Vec<String> = vec![
+            "file".into(),
+            "grep".into(),
+            "shop/api".into(),
+            "dev".into(),
+            "hit".into(),
+            "-A".into(),
+            "1".into(),
+            "--limit".into(),
+            "1".into(),
+        ];
+        if let Some(c) = &cursor {
+            args.push("--cursor".into());
+            args.push(c.clone());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let page = read_cli(path, &refs);
+        pages += 1;
+        if let Some(SdkValue::List(items)) = page.get("items") {
+            total_items += items.len();
+        }
+        match page.get_text("next_cursor") {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(total_items, 4, "2 matches + 2 after-context lines");
+    assert_eq!(pages, 4);
+    let trace = lines(&path.join("route.jsonl"));
+    let worker_calls: Vec<_> = trace
+        .iter()
+        .filter(|line| {
+            line.get_text("event") == Some("worker.connection")
+                && line.get_text("op") == Some("store.call")
+                && line.get_bool("sent")
+        })
+        .collect();
+    assert_eq!(
+        worker_calls.len(),
+        pages,
+        "every resumed grep page must be served by the host worker: {trace:?}"
+    );
+    cleanup(&home);
+}

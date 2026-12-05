@@ -62,3 +62,106 @@ fn grep_reads_each_root_once_whatever_its_size() {
     );
     fixture.cleanup();
 }
+
+#[test]
+fn grep_in_file_offset_resume_reads_bounded_chunks_and_supports_legacy_after_skip() {
+    let fixture = Fixture::new("sdk-grep-offset-resume", |source| {
+        // Build a ~2 MiB chunked file with sparse matches across its length.
+        let mut body = String::with_capacity(2 * 1024 * 1024);
+        for n in 1..=40_000 {
+            if n % 4_000 == 0 {
+                writeln!(body, "needle match at line {n:06} padding 0123456789abcdef").unwrap();
+            } else {
+                writeln!(body, "filler entry at line {n:06} padding 0123456789abcdef").unwrap();
+            }
+        }
+        fs::write(source.join("big.log"), &body).unwrap();
+        fs::write(source.join("zzz.log"), "needle in zzz\n").unwrap();
+        2
+    });
+
+    // Page through big.log + zzz.log 1 match per page using nextResume.
+    let mut cursor: Option<SdkValue> = None;
+    let mut works = Vec::new();
+    let mut lines_seen = Vec::new();
+    let mut saw_done = false;
+    for _ in 0..32 {
+        let mut args = vec![
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text("needle")),
+            ("pageSize", SdkValue::Int(1)),
+        ];
+        if let Some(resume) = &cursor {
+            if let Some(p) = resume.get_text("path") {
+                args.push(("afterPath", SdkValue::text(p)));
+            }
+            if let Some(r) = resume.get_text("root") {
+                args.push(("afterRoot", SdkValue::text(r)));
+            }
+            if let Some(off) = resume.get_int("offset") {
+                args.push(("afterOffset", SdkValue::Int(off)));
+            }
+            if let Some(ln) = resume.get_int("line") {
+                args.push(("afterLine", SdkValue::Int(ln)));
+            }
+            if let Some(f) = resume.get_int("following") {
+                args.push(("afterFollowing", SdkValue::Int(f)));
+            }
+            if resume.get_bool("done") {
+                saw_done = true;
+                args.push(("afterDone", SdkValue::Bool(true)));
+            }
+            if let Some(s) = resume.get_int("skipped") {
+                args.push(("afterSkipped", SdkValue::Int(s)));
+            }
+        }
+        let before = fixture.work();
+        let page = fixture.call("file.grep", args);
+        works.push(fixture.since(before));
+        let Some(SdkValue::List(items)) = page.get("items") else {
+            panic!("missing items: {page:?}");
+        };
+        assert_eq!(items.len(), 1);
+        lines_seen.push((
+            items[0].get_text("path").unwrap().to_owned(),
+            items[0].get_int("line").unwrap(),
+        ));
+        match page.get("nextResume") {
+            Some(SdkValue::Map(_)) => cursor = page.get("nextResume").cloned(),
+            _ => break,
+        }
+    }
+    assert_eq!(lines_seen.len(), 11, "{lines_seen:?}");
+    assert_eq!(lines_seen[0], ("/big.log".to_owned(), 4_000));
+    assert_eq!(lines_seen[9], ("/big.log".to_owned(), 40_000));
+    assert_eq!(lines_seen[10], ("/zzz.log".to_owned(), 1));
+    assert!(
+        saw_done,
+        "transition from finished /big.log to /zzz.log must emit done=true"
+    );
+    // Last page inside /big.log (index 9) must read roughly the same bounded
+    // number of objects as the first page (index 0), never scaling linearly
+    // with the whole file.
+    assert!(
+        works[9].object_ids <= works[0].object_ids * 2 + 4,
+        "expected O(page) object reads on last in-file page: first={:?}, last={:?}",
+        works[0],
+        works[9]
+    );
+    // Legacy afterSkip resume remains backward compatible.
+    let legacy = fixture.call(
+        "file.grep",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text("needle")),
+            ("pageSize", SdkValue::Int(1)),
+            ("afterPath", SdkValue::text("/big.log")),
+            ("afterSkip", SdkValue::Int(2)),
+        ],
+    );
+    let Some(SdkValue::List(items)) = legacy.get("items") else {
+        panic!("missing items: {legacy:?}");
+    };
+    assert_eq!(items[0].get_int("line"), Some(12_000));
+    fixture.cleanup();
+}

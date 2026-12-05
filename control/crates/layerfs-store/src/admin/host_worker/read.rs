@@ -222,7 +222,14 @@ impl ReadMethod {
                         matches!(value, SdkValue::Int(_))
                     }
                     "afterPath" | "afterRoot" => matches!(value, SdkValue::Text(_)),
-                    "afterSkip" | "afterSkipped" => matches!(value, SdkValue::Int(n) if *n >= 0),
+                    "afterSkip" | "afterSkipped" | "afterOffset" => {
+                        matches!(value, SdkValue::Int(n) if *n >= 0)
+                    }
+                    "afterLine" => matches!(value, SdkValue::Int(n) if *n >= 1),
+                    "afterFollowing" => {
+                        matches!(value, SdkValue::Int(n) if (0..=MAX_LINES).contains(n))
+                    }
+                    "afterDone" => matches!(value, SdkValue::Bool(_)),
                     "paths" => matches!(
                         value,
                         SdkValue::List(items) if items.len() <= 256

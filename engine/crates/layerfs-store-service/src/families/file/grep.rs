@@ -81,21 +81,65 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
     let (limit, pos) = paging(args)?;
     let resume = match args.get_text("afterPath") {
         Some(after_path) => {
-            let skip = match args.get_int("afterSkip") {
-                Some(n) if n >= 0 => n as u64,
-                None => 0,
+            let skip = match args.get("afterSkip") {
+                None | Some(SdkValue::Null) => 0,
+                Some(SdkValue::Int(n)) if *n >= 0 => *n as u64,
                 Some(_) => return Err(invalid("afterSkip must be a non-negative integer")),
             };
-            let skipped = match args.get_int("afterSkipped") {
-                Some(n) if n >= 0 => n,
-                None => 0,
+            let skipped = match args.get("afterSkipped") {
+                None | Some(SdkValue::Null) => 0,
+                Some(SdkValue::Int(n)) if *n >= 0 => *n,
                 Some(_) => return Err(invalid("afterSkipped must be a non-negative integer")),
             };
+            let offset = match args.get("afterOffset") {
+                None | Some(SdkValue::Null) => None,
+                Some(SdkValue::Int(n)) if *n >= 0 => Some(*n as u64),
+                Some(_) => return Err(invalid("afterOffset must be a non-negative integer")),
+            };
+            let line = match args.get("afterLine") {
+                None | Some(SdkValue::Null) => None,
+                Some(SdkValue::Int(n)) if *n >= 1 => Some(*n as u64),
+                Some(_) => return Err(invalid("afterLine must be a positive integer")),
+            };
+            let following = match args.get("afterFollowing") {
+                None | Some(SdkValue::Null) => 0,
+                Some(SdkValue::Int(n))
+                    if (0..=crate::filesystem::text::grep::MAX_CONTEXT as i64).contains(n) =>
+                {
+                    *n as usize
+                }
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "afterFollowing must be 0 to {}",
+                        crate::filesystem::text::grep::MAX_CONTEXT
+                    )))
+                }
+            };
+            let done = match args.get("afterDone") {
+                None | Some(SdkValue::Null) => false,
+                Some(SdkValue::Bool(done)) => *done,
+                Some(_) => return Err(invalid("afterDone must be a boolean")),
+            };
+            if offset.is_some() != line.is_some() {
+                return Err(invalid("afterOffset and afterLine must be given together"));
+            }
+            if following > 0 && offset.is_none() {
+                return Err(invalid("afterFollowing requires afterOffset and afterLine"));
+            }
+            if done && (offset.is_some() || following > 0) {
+                return Err(invalid(
+                    "afterDone cannot be combined with in-file offset resume",
+                ));
+            }
             Some(positional::GrepResume {
                 root: args.get_text("afterRoot"),
                 path: after_path,
                 skip,
                 skipped,
+                offset,
+                line,
+                following,
+                done,
             })
         }
         None => None,

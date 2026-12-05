@@ -248,6 +248,10 @@ Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed,
 Matching lines print as `path:line:text` and context lines as
 `path-line-text`. A line longer than the displayed prefix is marked
 `line_truncated`. Regex and context scans refuse lines beyond 1 MiB.
+Resumed `file.grep` cursors carry keyset coordinates (`path`, optional `root`,
+either `done: true` when the previous file finished or `offset`/`line` and
+remaining `-A` `following` lines for mid-file splits, plus `skipped`), so later
+pages do not re-scan earlier files or earlier bytes of a large file.
 `--include` and `--exclude` use the same globs as `file glob`. The long
 answer adds `skipped_binary`.
 

@@ -162,6 +162,33 @@ fn glob_and_grep_resume_arguments_are_accepted() {
     };
     assert!(!refused("file.grep", grep(3)));
     assert!(refused("file.grep", grep(-1)));
+
+    let grep_offset = |offset: i64, line: i64, following: i64| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("needle")),
+            ("afterPath", SdkValue::text("/big.log")),
+            ("afterRoot", SdkValue::text("/")),
+            ("afterOffset", SdkValue::Int(offset)),
+            ("afterLine", SdkValue::Int(line)),
+            ("afterFollowing", SdkValue::Int(following)),
+            ("afterSkipped", SdkValue::Int(0)),
+        ])
+    };
+    assert!(!refused("file.grep", grep_offset(4096, 42, 2)));
+    assert!(refused("file.grep", grep_offset(-1, 42, 0)));
+    assert!(refused("file.grep", grep_offset(4096, 0, 0)));
+    assert!(refused("file.grep", grep_offset(4096, 42, 2001)));
+
+    let grep_done = SdkValue::map([
+        ("branch", main()),
+        ("pattern", SdkValue::text("needle")),
+        ("afterPath", SdkValue::text("/d000/f001.py")),
+        ("afterRoot", SdkValue::text("/")),
+        ("afterDone", SdkValue::Bool(true)),
+        ("afterSkipped", SdkValue::Int(1)),
+    ]);
+    assert!(!refused("file.grep", grep_done));
     let _ = std::fs::remove_dir_all(&home);
 }
 

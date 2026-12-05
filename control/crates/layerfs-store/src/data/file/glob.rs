@@ -94,7 +94,11 @@ pub(super) fn search_args(page: &Page) -> Args {
                 .opt("afterPath", place.get_text("path"))
                 .opt("afterRoot", place.get_text("root"))
                 .int("afterSkip", place.get_int("skip"))
-                .int("afterSkipped", place.get_int("skipped"));
+                .int("afterSkipped", place.get_int("skipped"))
+                .int("afterOffset", place.get_int("offset"))
+                .int("afterLine", place.get_int("line"))
+                .int("afterFollowing", place.get_int("following"))
+                .boolean("afterDone", place.get_bool("done").then_some(true));
         }
         _ => positional(page, &mut args),
     }
