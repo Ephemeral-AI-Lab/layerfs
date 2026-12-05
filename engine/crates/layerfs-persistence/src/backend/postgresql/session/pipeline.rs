@@ -266,7 +266,8 @@ impl Session {
         let mut guard = self.state.lock().map_err(|_| BackendError::Unknown)?;
         let state: &mut State = &mut guard;
         self.ready(state, turn.nested)?;
-        self.flight(state, requests, scoped, release, judge)
+        let begin = scoped.then(|| self.settings.read_begin());
+        self.flight(state, requests, begin.as_deref(), release, judge)
     }
 
     /// One flight on `state`, whose turn and lock the caller holds.
@@ -274,7 +275,7 @@ impl Session {
         &self,
         state: &mut State,
         requests: &[Request<'_>],
-        scoped: bool,
+        prepare_begin: Option<&str>,
         release: Option<&str>,
         judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
     ) -> Result<T, BackendError> {
@@ -286,8 +287,7 @@ impl Session {
                 Request::Simple(_) => None,
             })
             .collect();
-        let begin = scoped.then(|| self.settings.read_begin());
-        let statements = match state.statements_in(&texts, begin.as_deref()) {
+        let statements = match state.statements_in(&texts, prepare_begin) {
             Ok(statements) => statements,
             Err(e) => {
                 state.work.statement_ns += start.elapsed().as_nanos() as u64;
@@ -471,11 +471,42 @@ impl DecidedTurn<'_> {
         requests: &[Request<'_>],
         judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
     ) -> Result<T, BackendError> {
+        let begin = self.session.settings.read_begin();
+        self.send_with_prepare(requests, &begin, judge)
+    }
+
+    /// Prepare and send the finalizer under the same turn. The flight keeps
+    /// the prepared handles even if the statement cache rolls over.
+    pub(crate) fn send_bounded<T>(
+        &mut self,
+        requests: &[Request<'_>],
+        marker: &str,
+        judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
+    ) -> Result<T, BackendError> {
+        let begin = format!("{marker}{}", self.session.settings.bounded_read_begin());
+        self.send_with_prepare(requests, &begin, judge)
+    }
+
+    fn send_with_prepare<T>(
+        &mut self,
+        requests: &[Request<'_>],
+        prepare_begin: &str,
+        judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
+    ) -> Result<T, BackendError> {
         if self.unit.is_some() {
             return Err(BackendError::Integrity);
         }
         self.ready()?;
-        self.session.flight(self.state, requests, true, None, judge)
+        self.session
+            .flight(self.state, requests, Some(prepare_begin), None, judge)
+    }
+
+    /// Give back the connection's keys without writing the Store. Drop this
+    /// operation from held custody so a reopen leaves its persisted records
+    /// to an explicit recovery.
+    pub(crate) fn abandon_operation(&mut self, op_id: &[u8; 16]) {
+        self.session.take_op(op_id);
+        self.state.quarantine();
     }
 
     /// Prepares every one of `texts` (a write unit's statements, #818 I3b)

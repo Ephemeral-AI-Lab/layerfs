@@ -759,6 +759,25 @@ Chosen per Store in `PostgresSelection` and applied with `SET LOCAL` to every
 `Write`, `Stage` and `Publish` transaction
 ([`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs)).
 
+PostgreSQL compaction checks standby availability in a read-only transaction
+before claiming the exclusive key or writing its intent. Recovery that needs
+to write uses the same preflight. The swap rechecks immediately before its
+commit. Both checks match standby names case-insensitively, including quoted
+names, and count each eligible streaming connection once. A missing quorum
+returns `Busy` with the phase and operation ID. A refusal from the swap
+check rolls the swap back and closes the owning connection without a WAL
+write for cleanup. The next explicit compaction can recover those records
+after the quorum returns.
+
+A completed mark-only round or rebuild keeps its `gc_op` record in phase
+`release` until the fenced release deletes that record and its exact intent
+in one transaction. The advisory keys are relinquished after that commit.
+Live status reports cleanup as busy while the recorded backend executes
+the release, and unresolved when the release has returned with records left.
+A refusal preserves the settled generation and the operation ID. A later
+explicit compaction can claim the key and finish the release without
+marking, swapping, or settling the totals again.
+
 ### GC admission
 
 A mount registers a shared `gc_intent` row and holds advisory keys on the

@@ -6,6 +6,7 @@
 //! It also reads a Store's compaction op — the `gc_op` row with its
 //! `gc_intent` — for `store.status` (T10.5): one query, with no Store open,
 //! schema change, artifact read or scratch-schema read.
+use crate::backend::postgresql::history::release::COMPACTION_RELEASE_MARKER;
 use crate::backend::postgresql::session::connection::Connector;
 use crate::diagnostic::ConnectionStep;
 use crate::gc::compact::{CompactStatus, POSTGRES_COMPACT_PHASES};
@@ -116,7 +117,7 @@ pub struct PostgresCompactOpStatus {
     pub op_id: [u8; 16],
     /// The generation the run started at.
     pub generation: i64,
-    /// The recorded phase: `mark`, `build`, `swap` or `cleanup`.
+    /// The recorded phase: `mark`, `build`, `swap`, `cleanup` or `release`.
     pub phase: String,
     /// When the run started, in Unix milliseconds.
     pub started_ms: i64,
@@ -147,8 +148,8 @@ pub struct PostgresCompactOpStatus {
     pub uncertain: bool,
     /// True when the recorded owner backend is still alive (its recorded
     /// `(pid, backend_start, usename)` is in `pg_stat_activity`), the same §9
-    /// test a resolving compaction applies. Its `idle` state does not make an
-    /// in-flight run a leftover: the state below also needs the intent.
+    /// test a resolving compaction applies. In the release phase the backend
+    /// must also be executing SQL marked as part of this finalizer.
     pub alive: bool,
     /// True when the projection comes from the registered compaction
     /// `gc_intent` alone: the run is still in Phase M and has not written its
@@ -182,13 +183,23 @@ impl PostgresCompactOpStatus {
             self.owner_boot.as_deref(),
             true,
         );
-        let in_flight = self.intent_state.as_deref() == Some("live")
-            && (self.alive || self.intent_only)
-            && !dead_owner;
+        let in_flight = if self.phase == "release" {
+            // A new backend may be recovering an intent whose original
+            // owner has died, or one whose intent row was already released.
+            self.alive
+        } else {
+            self.intent_state.as_deref() == Some("live")
+                && (self.alive || self.intent_only)
+                && !dead_owner
+        };
         CompactStatus {
             id: format!("op-{}", hex(&self.op_id)),
             name: "store.compact",
-            phase: self.phase.clone(),
+            phase: if self.phase == "release" {
+                "cleanup".to_owned()
+            } else {
+                self.phase.clone()
+            },
             started: self.started_ms,
             uncertain: self.uncertain,
             state: if in_flight { "busy" } else { "unresolved" },
@@ -223,7 +234,9 @@ pub fn compact_status(
                   (SELECT 1 FROM pg_stat_activity a \
                     WHERE a.datname=current_database() AND a.pid=o.pid \
                       AND a.backend_start::text=o.backend_start \
-                      AND (o.usename IS NULL OR a.usename::text=o.usename)) END, \
+                      AND (o.usename IS NULL OR a.usename::text=o.usename) \
+                      AND (o.phase <> 'release' OR (a.state='active' \
+                           AND a.query LIKE '{COMPACTION_RELEASE_MARKER}%'))) END, \
                 COALESCE(o.op_id,i.op_id), \
                 o.id IS NOT NULL, i.op_id IS NOT NULL \
            FROM (SELECT 1 AS id) anchor \
