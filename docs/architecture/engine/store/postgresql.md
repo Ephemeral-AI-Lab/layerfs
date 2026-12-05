@@ -648,14 +648,15 @@ paths that can observe a compaction swap (spec §5.2, §10):
   32 MiB request and raw-reply budget. Each caller charges a reply upper
   bound from the SQL's maximum rows and column widths, including row
   overhead. Mixed `node_roots` (`commit_roots` + `layer_roots`) uses the
-  flight for bounded ID sets and selects separate statements for larger
-  sets before any request. The existing paired `inode_values_pair` read
+  flight for bounded ID sets on ordinary drivers and selects separate
+  statements for larger sets and diagnostic drivers before any request. The existing paired `inode_values_pair` read
   charges one bounded packed block per ordinal. Grouped pack-range reads
   consume one statement's replies before sending the next statement.
   Single-snapshot catalog reads `layer_stack`, `branch`, and `branches_from`
   (`branch_from_page_checked` / `branch_next_page_checked`) also run as fenced
   `Mode::Statement` autocommit reads on PostgreSQL instead of `Mode::Read`
-  transactions.
+  transactions. These three reads make one attempt and preserve an uncertain
+  result. They do not take the existing single-statement replay exception.
 - **`Bare` statements** are sent as written: each GC admission statement
   that needs the check reads `history_meta` itself and refuses before it
   takes a key or deletes a row ([GC admission](#gc-admission)).

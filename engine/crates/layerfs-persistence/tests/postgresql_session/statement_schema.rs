@@ -357,6 +357,7 @@ fn call_sites(sources: &[(PathBuf, String)]) -> BTreeMap<String, BTreeSet<String
     for (path, source) in sources {
         for caller in [
             "read_statement(",
+            "read_statement_once(",
             "read_mount_statement(",
             "read_snapshot_statement(",
             "session_statement(",

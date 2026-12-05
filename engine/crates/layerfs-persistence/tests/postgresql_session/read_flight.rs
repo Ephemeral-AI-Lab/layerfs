@@ -2,15 +2,14 @@
 //! and single-statement `read_statement` catalog reads (`branches_from`, `branch`,
 //! `layer_stack`, `node_roots`).
 //!
-//! Six focused tests covering every invariant required of `typed_flight`:
+//! Coverage for the read flight and the catalog reads that use it:
 //! 1. Multi-statement flight on a read-only session runs in 1 round trip (0
 //!    prepares warm) while `Session::pipeline` still rejects read-only sessions.
 //! 2. Generation fence is appended and checked on every statement in a flight.
 //! 3. Mid-flight connection drop quarantines the session with zero retries.
 //! 4. Parameter mismatch refuses before sending anything; mid-flight encoding
 //!    error leaves later statements unsent without quarantining the session.
-//! 5. `typed_flight` is refused inside `Mode::Statement` with zero statements sent.
-//! 6. `branches_from` (missing & present stack) and `node_roots` (commits + layers)
+//! 5. `branches_from` (missing & present stack) and `node_roots` (commits + layers)
 //!    run with `transactions == 0` and 1 round trip warm.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
@@ -22,8 +21,7 @@ use layerfs_history::{
     HistoryName, LayerStackId, NodeId,
 };
 use layerfs_persistence::internals::{
-    postgresql_pipeline, postgresql_read_flight, postgresql_read_flight_in_statement, BackendError,
-    PipelineRequest, TypedQuery,
+    postgresql_pipeline, postgresql_read_flight, BackendError, PipelineRequest, TypedQuery,
 };
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use layerfs_storage::StoragePolicy;
@@ -365,29 +363,32 @@ fn readonly_flight_unsent_and_param_mismatch_fail_definitely_without_quarantine(
 }
 
 #[test]
-fn readonly_flight_is_refused_inside_mode_statement() {
-    let Some(source) = url() else { return };
-    let (_schema, selection) = init_schema(&source, "rf_stmt");
-    let ro = PostgresHandles::open_read_only(&selection, BINDING, CURSOR).unwrap();
+fn new_single_statement_catalog_read_leaves_a_lost_reply_unknown() {
+    use support::pg::fault_proxy::{Fault, FaultProxy};
 
-    let before = ro.diagnostics().unwrap();
-    let err = postgresql_read_flight_in_statement(
-        &ro,
-        &[TypedQuery {
-            sql: "SELECT 1::bigint",
-            params: &[],
-            bytes: 0,
-            reply_bytes: 256,
-        }],
+    let Some(source) = url() else { return };
+    let (schema, selection) = init_schema(&source, "rf_catalog_once");
+    let rw = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+    let (stack, _, _) = support::pg::project(&rw.history, 1);
+    drop(rw);
+
+    let (proxy, through_proxy) = FaultProxy::start(&source);
+    let reader = PostgresHandles::open_read_only(
+        &PostgresSelection::new(&through_proxy, &schema.name),
+        BINDING,
+        CURSOR,
     )
-    .unwrap_err();
-    let after = ro.diagnostics().unwrap();
-    assert_eq!(err, BackendError::Integrity);
-    assert_eq!(
-        after.since(&before).statements,
-        0,
-        "Mode::Statement refuses typed_flight before sending"
-    );
+    .unwrap();
+    reader.storage.enable_reopen();
+    reader.history.branches_from(stack, "", true, 10).unwrap();
+    let before = reader.diagnostics().unwrap();
+    proxy.arm(Some((1, Fault::Drop)));
+    let answer = reader.history.branches_from(stack, "", true, 10);
+    assert!(proxy.disarm().fired.is_some());
+    assert!(answer.is_err(), "a lost reply cannot become success");
+    let delta = reader.diagnostics().unwrap().since(&before);
+    assert_eq!(delta.statements, 1);
+    assert_eq!(delta.reopens, 0);
 }
 
 #[test]
@@ -454,4 +455,19 @@ fn branches_from_and_node_roots_run_without_transactions_and_in_one_warm_flight(
         "commit_roots + layer_roots fly together in 1 round trip"
     );
     assert_eq!(delta.statements, 2);
+
+    // Observational sessions accept ordinary single statements, not flights.
+    let mut resolve = |host: &str, port: u16, _| {
+        use std::net::ToSocketAddrs;
+        Ok((host, port).to_socket_addrs()?.collect())
+    };
+    let diagnostic = PostgresHandles::open_diagnostic(
+        &selection,
+        BINDING,
+        CURSOR,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+        &mut resolve,
+    )
+    .unwrap();
+    assert_eq!(diagnostic.history.node_roots(&nodes).unwrap(), roots);
 }

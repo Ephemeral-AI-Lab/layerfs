@@ -49,7 +49,7 @@ impl DirectReason {
 /// Process-wide host-worker route counts by outcome and direct-fallback reason.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RouteCounts {
-    /// Calls served by the host worker.
+    /// Calls that returned a successful host-worker reply.
     pub worker: u64,
     /// Direct fallbacks because a PostgreSQL Store record lacked `login_revision`.
     pub direct_no_login_revision: u64,
@@ -129,8 +129,10 @@ pub fn route_counts() -> RouteCounts {
     }
 }
 
-pub(crate) fn record_worker() {
-    ROUTE_COUNTS.worker.fetch_add(1, Ordering::Relaxed);
+pub(crate) fn record_worker(outcome: &Outcome) {
+    if outcome.is_ok() {
+        ROUTE_COUNTS.worker.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn record_worker_unavailable() {
@@ -538,7 +540,7 @@ pub(crate) fn routed(
     // None also when no worker is ready: the read goes direct (#833)
     match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
         Some(outcome) => {
-            record_worker();
+            record_worker(&outcome);
             Some(outcome)
         }
         None => {

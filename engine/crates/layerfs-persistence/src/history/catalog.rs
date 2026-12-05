@@ -74,7 +74,11 @@ impl HistoryCatalog for HistoryProvider {
             const NODE_REPLY_BYTES: u64 = 128;
             const MAX_FLIGHT_NODES: u64 = READ_FLIGHT_BYTES / 256 - 16;
             let count = commits.len().saturating_add(layers.len()) as u64;
-            if !commits.is_empty() && !layers.is_empty() && count <= MAX_FLIGHT_NODES {
+            if session.paired_immutable_reads
+                && !commits.is_empty()
+                && !layers.is_empty()
+                && count <= MAX_FLIGHT_NODES
+            {
                 let commit_bytes: Vec<Vec<u8>> =
                     commits.iter().map(|id| id.as_slice().to_vec()).collect();
                 let layer_bytes: Vec<Vec<u8>> =
@@ -169,7 +173,7 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn layer_stack(&self, id: LayerStackId) -> HistoryResult<Option<LayerStackRecord>> {
-        self.read_statement(|tx| layerstack::layer_stack(tx, id))
+        self.read_statement_once(|tx| layerstack::layer_stack(tx, id))
     }
 
     fn layer_stacks(&self, page: &Page) -> HistoryResult<PageResult<LayerStackRecord>> {
@@ -198,7 +202,7 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn branch(&self, id: BranchId) -> HistoryResult<Option<BranchRecord>> {
-        self.read_statement(|tx| branch::branch(tx, id))
+        self.read_statement_once(|tx| branch::branch(tx, id))
     }
 
     // One statement, no visibility filter: rendering keeps a retired Branch.
@@ -277,7 +281,7 @@ impl HistoryCatalog for HistoryProvider {
     ) -> HistoryResult<Vec<BranchRecord>> {
         match &self.engine {
             // Single fenced autocommit snapshot (layerfs-project#290 R2).
-            crate::backend::Engine::Postgres(_) => self.read_statement(|tx| {
+            crate::backend::Engine::Postgres(_) => self.read_statement_once(|tx| {
                 branch::branches_from_checked(tx, stack, from, inclusive, limit)
             }),
             crate::backend::Engine::Sqlite(_) => {

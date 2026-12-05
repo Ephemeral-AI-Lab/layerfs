@@ -101,18 +101,6 @@ pub fn postgresql_read_flight(
         .read_immutable(|tx| tx.typed_flight(queries))
 }
 
-/// Attempts [`postgresql_read_flight`] inside `Mode::Statement`, which must
-/// refuse with `BackendError::Integrity` and send zero statements.
-pub fn postgresql_read_flight_in_statement(
-    handles: &crate::PostgresHandles,
-    queries: &[TypedQuery<'_>],
-) -> Result<Vec<Result<Vec<postgres::Row>, BackendError>>, BackendError> {
-    handles.storage.session.run_as(
-        crate::backend::postgresql::session::transaction::Mode::Statement,
-        |tx| tx.typed_flight(queries),
-    )
-}
-
 /// The replies of one flight, and whether the session is still trusted.
 pub type FlightReplies = (Vec<Result<PipelineReply, PipelineRefusal>>, bool);
 

@@ -138,7 +138,7 @@ pub(crate) fn routed(
     // the password the request held went with it
     match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
         Some(outcome) => {
-            record_worker();
+            record_worker(&outcome);
             Some(outcome)
         }
         None => {

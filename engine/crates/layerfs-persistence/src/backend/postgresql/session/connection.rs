@@ -312,17 +312,23 @@ impl Connector {
     /// or a session pool with no free server) is `Closed` at the limit
     /// instead of holding the call. It runs on its own thread as
     /// [`Self::connect_raw`] does, and the client closes before it answers.
+    /// Records a successful dial before waiting for the query's reply.
     /// One attempt, no retry.
-    pub(crate) fn one_row(&self, sql: &'static str) -> Result<postgres::Row, BackendError> {
+    fn one_row(&self, sql: &'static str, work: &LaneWork) -> Result<postgres::Row, BackendError> {
         let limit = self.limit();
         let config = postgres::Config::from(self.config.clone());
         let tls = self.tls.clone();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
+        let (connected, dial_report) = std::sync::mpsc::sync_channel(1);
         let run = move || {
+            let started = Instant::now();
             let dialled = match tls {
                 Some(tls) => config.connect(tls),
                 None => config.connect(NoTls),
             };
+            if dialled.is_ok() {
+                let _ = connected.send(started.elapsed().as_nanos() as u64);
+            }
             let row = dialled
                 .map_err(|error| Dial::Driver(error).refused())
                 .and_then(|mut client| {
@@ -334,9 +340,11 @@ impl Connector {
         };
         let thread = std::thread::Builder::new().name("layerfs-pg-probe".to_owned());
         thread.spawn(run).map_err(|_| BackendError::Closed)?;
-        answered
-            .recv_timeout(limit)
-            .map_err(|_| BackendError::Closed)?
+        let reply = answered.recv_timeout(limit);
+        if let Ok(connect_ns) = dial_report.try_recv() {
+            work.add_probe(connect_ns);
+        }
+        reply.map_err(|_| BackendError::Closed)?
     }
     /// One new synchronous client (the lane, recovery and status reads).
     pub(crate) fn connect(&self) -> Result<Client, BackendError> {
@@ -736,13 +744,10 @@ impl Session {
         opened_pid: i64,
         nonce: &str,
     ) -> Result<(), BackendError> {
-        let started = Instant::now();
         let row = self.connector.one_row(
             "SELECT pg_backend_pid()::bigint, current_setting('layerfs.session_probe', true)",
-        );
-        self.lane_work
-            .add_probe(started.elapsed().as_nanos() as u64);
-        let row = row?;
+            &self.lane_work,
+        )?;
         let probe_pid: i64 = row.try_get(0).map_err(|_| BackendError::Integrity)?;
         let probe_value: Option<String> = row.try_get(1).map_err(|_| BackendError::Integrity)?;
         if probe_pid == opened_pid || probe_value.as_deref() == Some(nonce) {

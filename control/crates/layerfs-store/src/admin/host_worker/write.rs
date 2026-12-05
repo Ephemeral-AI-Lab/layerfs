@@ -216,7 +216,7 @@ fn host_postgresql(home: &Path, target: &Target) -> bool {
 }
 
 /// The route of one CLI write, chosen before anything is sent: the host
-/// worker's outcome, or None for the direct route with `args` complete.
+/// worker's outcome, or None for ordinary Store dispatch with `args` complete.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn routed(
     home: &Path,
@@ -235,7 +235,15 @@ pub(crate) fn routed(
         input.and_then(|input| materialize(input, args).err().map(Err))
     };
     let worker = layerfs_home::names::HOST_MACHINE;
-    if !crate::admin::host_worker::read::cli() {
+    // SQLite on another machine is dispatched to that machine's worker.
+    // It has no host-worker fallback to record.
+    if !crate::admin::host_worker::read::cli()
+        || matches!(
+            &target.store_ref,
+            StoreRef::Sqlite { machine, .. }
+                if layerfs_machine::in_process() != Some(machine.as_str())
+        )
+    {
         return direct(args, input);
     }
     let allowed = METHODS.contains(&method) || METADATA_METHODS.contains(&method);
@@ -357,7 +365,7 @@ pub(crate) fn routed(
     match input {
         None => match paths.call_validated(OP, header, |value| valid_answer_for(method, value)) {
             Some(outcome) => {
-                record_worker();
+                record_worker(&outcome);
                 Some(outcome)
             }
             None => {
@@ -388,7 +396,7 @@ pub(crate) fn routed(
                     direct(args, Some(input))
                 }
                 (Some(outcome), _) => {
-                    record_worker();
+                    record_worker(&outcome);
                     Some(outcome)
                 }
                 (None, None) => {
