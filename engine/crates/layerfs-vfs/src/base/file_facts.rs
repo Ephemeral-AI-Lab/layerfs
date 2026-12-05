@@ -48,9 +48,12 @@ impl BaseView {
         if value.kind != InodeKind::RegularFile {
             return Err(ContentError::WrongLogicalRole);
         }
-        let client = self.client();
         Timing::disabled("base.file", |scope| {
-            FileView::open(client.as_ref(), value.content_root, scope.child("file"))
+            FileView::open(
+                self.client().as_ref(),
+                value.content_root,
+                scope.child("file"),
+            )
         })
         .0
     }

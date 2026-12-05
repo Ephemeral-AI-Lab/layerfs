@@ -1,5 +1,5 @@
 //! Demand reads through current public content APIs, without a base-tree mirror.
-use crate::{CanonicalClient, WorkspaceResult};
+use crate::{base::streams::Sibling, CanonicalClient, WorkspaceResult};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::tree::directory::read::{
     list_after, lookup_counted, lookup_many as names_in, root_shapes, DirectoryReadWork,
@@ -125,7 +125,7 @@ impl BaseView {
         &self,
         parent: u64,
         name: &PathName,
-        first: layerfs_content::ObjectId,
+        first: Resolved,
     ) -> WorkspaceResult<()> {
         let directory = self.inode(parent)?.value;
         let page = list_after(
@@ -137,17 +137,32 @@ impl BaseView {
             &mut DirectoryReadWork::default(),
         )?;
         let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
-        let mut roots = vec![first];
+        let mut roots = vec![first.value.content_root];
+        let mut siblings = Vec::new();
+        if first.value.namespace_ref_count == 1 {
+            siblings.push(Sibling {
+                name: name.as_bytes(),
+                serial: first.serial,
+                root: first.value.content_root,
+            });
+        }
         let work = &mut InodeReadWork::default();
-        for value in lookup_many(self.client.as_ref(), self.table(), &serials, work)?
-            .into_iter()
-            .flatten()
-        {
-            if value.kind == InodeKind::RegularFile {
-                roots.push(value.content_root);
+        let values = lookup_many(self.client.as_ref(), self.table(), &serials, work)?;
+        for ((name, serial), value) in page.entries.iter().zip(values) {
+            let Some(value) = value.filter(|value| value.kind == InodeKind::RegularFile) else {
+                continue;
+            };
+            roots.push(value.content_root);
+            if value.namespace_ref_count == 1 {
+                siblings.push(Sibling {
+                    name: name.as_bytes(),
+                    serial: *serial,
+                    root: value.content_root,
+                });
             }
         }
-        self.client.provide_lengths(&roots)
+        self.client
+            .provide_lengths_in_directory((self.identity.0, parent), &roots, &siblings)
     }
     /// [`Self::provide_sibling_lengths`] for one looked-up base child that is
     /// a regular file whose length is not remembered yet.
@@ -160,7 +175,7 @@ impl BaseView {
         if found.value.kind == InodeKind::RegularFile
             && !self.client.remembers_length(found.value.content_root)
         {
-            self.provide_sibling_lengths(parent, name, found.value.content_root)?;
+            self.provide_sibling_lengths(parent, name, *found)?;
         }
         Ok(())
     }
@@ -356,6 +371,26 @@ impl BaseView {
             .flatten();
         (Some(value), length)
     }
+    /// Single-copy slice of a resident whole-file payload (`<= 64 KiB`) when
+    /// this view uses a memory-only client. Returns `Ok(None)` when absent,
+    /// oversized, or chunked; errors propagate.
+    pub(crate) fn resident_whole_file(
+        &self,
+        serial: u64,
+        value: InodeValue,
+        offset: u64,
+        length: u32,
+    ) -> ContentResult<Option<(Vec<u8>, u64)>> {
+        if value.kind != InodeKind::RegularFile || length > 128 * 1024 {
+            return Ok(None);
+        }
+        self.client.resident_whole_file_slice(
+            (self.identity.0, serial),
+            value.content_root,
+            offset,
+            length,
+        )
+    }
     /// Plans a bounded file read, clamps EOF and retains its immutable source.
     pub fn plan_read(&self, serial: u64, offset: u64, length: u32) -> ContentResult<BaseRead> {
         if length > 128 * 1024 {
@@ -365,16 +400,26 @@ impl BaseView {
                 actual: u64::from(length),
             });
         }
-        self.plan_file(self.inode(serial)?.value, offset, length)
+        self.plan_file(serial, self.inode(serial)?.value, offset, length)
     }
     /// The same plan for an inode value already resolved in this base.
     pub(crate) fn plan_file(
         &self,
+        serial: u64,
         value: InodeValue,
         offset: u64,
         length: u32,
     ) -> ContentResult<BaseRead> {
-        let file = self.file(value)?;
+        let batched = if value.kind == InodeKind::RegularFile && offset == 0 && length > 0 {
+            self.client
+                .sibling_file_root((self.identity.0, serial), value.content_root)?
+        } else {
+            None
+        };
+        let file = match batched {
+            Some(canonical) => FileView::from_canonical(value.content_root, canonical)?,
+            None => self.file(value)?,
+        };
         let start = offset.min(file.logical_len());
         let end = start
             .saturating_add(u64::from(length))
@@ -448,25 +493,17 @@ impl BaseRead {
     /// other Store failure.
     pub fn emit(&self, sink: &mut dyn Write) -> ContentResult<()> {
         if self.start < self.end {
-            match self.file.file_state() {
-                Ok(Some(state)) => {
-                    if let Some(ahead) = self.client.read_through(
-                        self.file.root(),
-                        self.start,
-                        self.end,
-                        self.file.logical_len(),
-                    ) {
-                        let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
-                        self.client
-                            .read_ahead_stopped(self.file.root(), planned, self.end, stop);
-                    }
+            if let Ok(Some(state)) = self.file.file_state() {
+                if let Some(ahead) = self.client.read_through(
+                    self.file.root(),
+                    self.start,
+                    self.end,
+                    self.file.logical_len(),
+                ) {
+                    let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
+                    self.client
+                        .read_ahead_stopped(self.file.root(), planned, self.end, stop);
                 }
-                Ok(None) => {
-                    // best effort: a sibling that cannot be fetched now
-                    // fails only its own later read, never this file's
-                    let _ = self.client.prefetch_sibling_small_files(self.file.root());
-                }
-                Err(_) => {}
             }
         }
         Timing::disabled("base.read", |scope| {

@@ -38,6 +38,12 @@ pub struct KernelWindow {
     pub base: Option<InodeValue>,
     /// And that regular file's length, when memory remembered it.
     pub length: Option<u64>,
+    /// Single-copy slice of a resident whole-file payload (`<= 64 KiB`) answered
+    /// directly inside the owner visit without acquiring a Store reader.
+    resident_data: Option<Vec<u8>>,
+    /// Any non-residency content error observed while checking the resident
+    /// whole-file payload, propagated by `finish` instead of swallowed.
+    resident_error: Option<ContentError>,
 }
 impl fmt::Debug for KernelDataVisit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -94,16 +100,40 @@ impl KernelDataVisit {
             self.offset,
             self.length,
         )?;
-        let (base, length) = if local.is_none() && self.resident.identity().0.to_bytes() == root {
+        let (base, mut length) = if local.is_none() && self.resident.identity().0.to_bytes() == root
+        {
             self.resident.extent(self.serial)
         } else {
             (None, None)
         };
+        let (mut resident_data, mut resident_error) = (None, None);
+        if local.is_none() && self.resident.identity().0.to_bytes() == root {
+            if let Some(value) = base {
+                if value.kind == BaseKind::RegularFile && length.is_none_or(|end| self.offset < end)
+                {
+                    match self.resident.resident_whole_file(
+                        self.serial,
+                        value,
+                        self.offset,
+                        self.length,
+                    ) {
+                        Ok(Some((bytes, total))) => {
+                            resident_data = Some(bytes);
+                            length = Some(total);
+                        }
+                        Ok(None) => {}
+                        Err(err) => resident_error = Some(err),
+                    }
+                }
+            }
+        }
         Ok(KernelWindow {
             root,
             local,
             base,
             length,
+            resident_data,
+            resident_error,
         })
     }
 }
@@ -142,6 +172,7 @@ impl KernelWindow {
             {
                 Some(&local.data)
             }
+            None if !link => self.resident_data.as_deref(),
             _ => None,
         }
     }
@@ -153,7 +184,11 @@ impl KernelWindow {
             (None, None) => true,
             _ if self.refusal(link).is_some() => false,
             (Some(local), _) => local.span.is_some() || !local.references.is_empty(),
-            (None, Some(_)) => link || self.length.is_none_or(|length| offset < length),
+            (None, Some(_)) => {
+                link || (self.resident_data.is_none()
+                    && self.resident_error.is_none()
+                    && self.length.is_none_or(|length| offset < length))
+            }
         }
     }
     /// The reply, or its refusal. `base` is the Workspace's base over an
@@ -194,6 +229,14 @@ impl KernelWindow {
         if let Some(refusal) = self.refusal(link) {
             return Ok(Err(refusal));
         }
+        if !link {
+            if let Some(err) = self.resident_error {
+                return Err(err.into());
+            }
+            if let Some(data) = self.resident_data {
+                return Ok(Ok((data, self.length)));
+            }
+        }
         Ok(Ok(match (self.local, self.base, link) {
             (Some(local), _, false) => {
                 let logical_len = local.size;
@@ -206,7 +249,7 @@ impl KernelWindow {
             ),
             (None, Some(value), false) => match base {
                 Some(base) => {
-                    let plan = base.plan_file(value, offset, length)?;
+                    let plan = base.plan_file(serial, value, offset, length)?;
                     let mut data = Vec::with_capacity(plan.length() as usize);
                     plan.emit(&mut data)?;
                     (data, Some(plan.logical_len()))
