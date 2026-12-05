@@ -251,7 +251,8 @@ Node    await layerfs.backup.restore(bucket, file, store, { on_progress })
 
 Reads `file` from the bucket into the sqlite Store `store` on this computer:
 a new Store (`outcome` `created`), or a replacement for an idle Store on
-the host machine unchanged since its last backup or restore through this bucket
+the host machine unchanged, in history and in the paths its projects hide,
+since its last backup or restore through this bucket
 (`outcome` `replaced`), held as the Store's `op` (`restore`). If
 `store/<name>/` already exists, the kernel guard runs before anything is
 staged and again under the home lock before the install. Progress phases:
@@ -267,11 +268,15 @@ a Store leaves it `broken` `unresolved` until `layerfs store get <store>
 next restore
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
 
+The heads a link records cover the paths its projects hide. A link recorded
+without them matches a Store whose projects hide nothing (a hidden path is
+never unhidden) and no Store that hides a path: back it up again first.
+
 | Refusal | When |
 | --- | --- |
 | `Unsupported` | the Store to replace is not on the host machine (move it there first); `store/<name>/` exists and is not a private `0700` folder of this user |
 | `InUse` | a process holds the Store, a Sandbox of it is recorded (the next field `sandboxes` names them; when no process holds it the `fix` removes them, as `store.move`'s), or its `-wal`/`-shm` exists |
-| `Conflict` | the Store changed since its last transfer through this bucket, has no link, or was replaced during the download |
+| `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download |
 | `Exists` | a Store of that name was made during the download |
 | `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read |
 
