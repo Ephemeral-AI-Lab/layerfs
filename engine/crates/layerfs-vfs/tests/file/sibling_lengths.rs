@@ -511,5 +511,30 @@ fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_work
             2,
             "newest directory must prefetch 1 + 8 on 9 sequential reads (allowance={allowance})"
         );
+        // Walking to the end of d58 (100 files -> ramp reaches 128) and then
+        // opening f00 of d57 carries the ramp across, fetching all 100 files of
+        // d57 in a single payload batch (A2b).
+        let d58_first = dir_serials[dirs as usize - 2] + 1;
+        for f in 0..per_dir {
+            let mut buf = Vec::new();
+            view.plan_read(d58_first + f, 0, 4096)
+                .unwrap()
+                .emit(&mut buf)
+                .unwrap();
+        }
+        let d57_first = dir_serials[dirs as usize - 3] + 1;
+        let b2 = cache.diagnostics().unwrap().payload_batches;
+        for f in 0..per_dir {
+            let mut buf = Vec::new();
+            view.plan_read(d57_first + f, 0, 4096)
+                .unwrap()
+                .emit(&mut buf)
+                .unwrap();
+        }
+        assert_eq!(
+            cache.diagnostics().unwrap().payload_batches - b2,
+            1,
+            "cross-directory ramp carry-over must fetch all 100 files of d57 in 1 batch"
+        );
     }
 }

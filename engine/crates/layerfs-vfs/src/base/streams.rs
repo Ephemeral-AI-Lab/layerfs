@@ -245,6 +245,14 @@ impl Streams {
         let Some(dir) = self.locate_dir(root) else {
             return Vec::new();
         };
+        let carried_ramp = self
+            .last_dir
+            .filter(|&prev| prev != dir)
+            .and_then(|prev| self.sibling_groups.get(&prev))
+            .filter(|prev| {
+                prev.entries.len() >= 2 && prev.last_index == Some(prev.entries.len() - 1)
+            })
+            .map(|prev| prev.ramp);
         let (idx, sequential, k) = {
             let Some(group) = self.sibling_groups.get_mut(&dir) else {
                 return Vec::new();
@@ -252,10 +260,16 @@ impl Streams {
             let Some(&idx) = group.positions.get(&root) else {
                 return Vec::new();
             };
-            let sequential = group.last_index.is_some_and(|prev| idx == prev + 1);
+            let in_dir_seq = group.last_index.is_some_and(|prev| idx == prev + 1);
+            let cross_dir_seq = idx == 0 && carried_ramp.is_some();
+            let sequential = in_dir_seq || cross_dir_seq;
             group.last_index = Some(idx);
             let k = if sequential {
-                let current = group.ramp;
+                let current = if in_dir_seq {
+                    group.ramp
+                } else {
+                    carried_ramp.unwrap_or(SIBLING_RAMP_START)
+                };
                 group.ramp = match current {
                     SIBLING_RAMP_START => SIBLING_RAMP_MID,
                     _ => SIBLING_RAMP_MAX,
