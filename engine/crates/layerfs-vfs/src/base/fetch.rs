@@ -334,8 +334,12 @@ impl CanonicalClient {
             };
             let mut ids = Vec::with_capacity(group.len());
             let mut bytes = 0_u64;
+            if let Some((_, root_len)) = group.iter().find(|(id, _)| *id == root) {
+                bytes = bytes.saturating_add(*root_len);
+                ids.push(root);
+            }
             for (id, len) in group {
-                if state.cache.within(id, usize::MAX) {
+                if id == root || state.cache.within(id, usize::MAX) {
                     continue;
                 }
                 if !ids.is_empty() && bytes.saturating_add(len) > SIBLING_PREFETCH_BYTES {

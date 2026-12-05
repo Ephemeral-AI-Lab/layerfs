@@ -142,3 +142,38 @@ fn a_lookup_supplies_its_siblings_lengths_in_one_demand() {
         vec![129, 129, (FILES - 258) as usize]
     );
 }
+
+#[test]
+fn sibling_small_file_prefetch_runs_before_opening_the_requested_file() {
+    let (_store, base, cache, _lengths) = base();
+    let mut facts = VisitFacts::default();
+    facts
+        .supply(&base, &[Need::Name(2, name("f000"))], None)
+        .unwrap();
+    let before = cache.diagnostics().unwrap();
+    // Reading f000 at offset 0 prefetches f000 together with its siblings in
+    // one upstream payload batch before FileView::open demands f000 alone.
+    let mut out = Vec::new();
+    base.plan_read(3, 0, 4096).unwrap().emit(&mut out).unwrap();
+    assert_eq!(out, b"file 0 of the sibling window");
+    let after_first = cache.diagnostics().unwrap();
+    assert_eq!(
+        after_first.payload_batches - before.payload_batches,
+        1,
+        "f000 and siblings should share one payload batch"
+    );
+    // Subsequent siblings in the same window are already cached: zero new batches.
+    for n in 1..8_u64 {
+        let mut buf = Vec::new();
+        base.plan_read(3 + n, 0, 4096)
+            .unwrap()
+            .emit(&mut buf)
+            .unwrap();
+        assert_eq!(buf, format!("file {n} of the sibling window").as_bytes());
+    }
+    let after_siblings = cache.diagnostics().unwrap();
+    assert_eq!(
+        after_siblings.payload_batches, after_first.payload_batches,
+        "prefetched siblings must hit cache without further upstream batches"
+    );
+}
