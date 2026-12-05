@@ -109,7 +109,7 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker` and clears active state under the same lock that records completion. The transition to zero active requests notifies only when a caller is waiting for quiescence. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`, drops a completed future before locking, and clears active state under the same lock that records completion. A poll panic transfers the future to retained custody. The transition to zero active requests notifies only when a caller is waiting for quiescence. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `MountWork` | `active`, `retained`, `requests`, `completed`, `terminal` | [`work.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/work.rs) |
 | `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `finish` | Releases the owner only when terminal with nothing active or retained; else `Busy` | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |

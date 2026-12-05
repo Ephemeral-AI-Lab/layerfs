@@ -211,6 +211,65 @@ fn last_request_completion_wakes_wait_quiescent_while_receiving() {
     wait_for_last_request(false);
 }
 
+#[test]
+fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
+    struct DropProbe {
+        disposition: Option<RequestDisposition>,
+        dropping: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Future for DropProbe {
+        type Output = RequestDisposition;
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Ready(self.disposition.take().unwrap())
+        }
+    }
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.dropping.send(()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+    }
+
+    let fixture = Fixture::new("drop-before-quiescent");
+    let cases = [
+        RequestDisposition::Complete,
+        RequestDisposition::Retained(Box::new(std::io::Error::other("retained reply"))),
+    ];
+    for (mount, disposition) in fixture.mounts.iter().zip(cases) {
+        let retained = matches!(disposition, RequestDisposition::Retained(_));
+        let (dropping, entered) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let worker_mount = mount.clone();
+        let worker = std::thread::spawn(move || {
+            worker_mount
+                .receive()
+                .unwrap()
+                .request(0)
+                .unwrap()
+                .serve(Box::pin(DropProbe {
+                    disposition: Some(disposition),
+                    dropping,
+                    release: released,
+                }))
+                .unwrap();
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let during = mount.wait_quiescent(Instant::now()).unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            (during.active, during.completed, during.retained),
+            (1, 0, 0)
+        );
+        let after = mount.work().unwrap();
+        assert_eq!(
+            (after.active, after.completed, after.retained),
+            (0, u64::from(!retained), usize::from(retained)),
+        );
+    }
+}
+
 fn wait_for_last_request(stop_first: bool) {
     let f = Fixture::new(if stop_first {
         "quiescent-wake-stopped"

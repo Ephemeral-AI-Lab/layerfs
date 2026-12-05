@@ -251,8 +251,15 @@ impl RequestOwner {
             }))
         });
         let failure = match result {
-            Ok(RequestDisposition::Complete) => None,
-            Ok(RequestDisposition::Retained(error)) => Some(Failure::Request(error)),
+            Ok(disposition) => {
+                // The future can still release request resources on drop.
+                // Keep its permit active until that work finishes.
+                drop(future);
+                match disposition {
+                    RequestDisposition::Complete => None,
+                    RequestDisposition::Retained(error) => Some(Failure::Request(error)),
+                }
+            }
             Err(payload) => Some(Failure::Panic {
                 payload,
                 _future: future,
