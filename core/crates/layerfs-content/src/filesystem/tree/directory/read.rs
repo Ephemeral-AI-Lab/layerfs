@@ -56,18 +56,10 @@ pub fn lookup_counted(
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Option<(PathName, u64)>> {
     let mut id = root.0;
-    let mut root_page = true;
-    let mut expected: Option<(u8, Option<PathName>)> = None;
+    let mut expected = None;
     let mut minimum: Option<PathName> = None;
     loop {
-        let decoded = load(
-            reader,
-            id,
-            root_page,
-            expected.as_ref(),
-            minimum.as_ref(),
-            work,
-        )?;
+        let decoded = load(reader, id, expected.as_ref(), minimum.as_ref(), work)?;
         let wire = decoded.directory_wire()?;
         match wire.level {
             0 => {
@@ -94,12 +86,11 @@ pub fn lookup_counted(
                 id = entry
                     .child
                     .ok_or(ContentError::InvalidRecord("directory child"))?;
-                root_page = false;
                 expected = Some((
                     level
                         .checked_sub(1)
                         .ok_or(ContentError::MappingDepthExceeded)?,
-                    Some(entry.key.clone()),
+                    entry.key.clone(),
                 ));
             }
         }
@@ -122,22 +113,33 @@ pub fn lookup_many(
     if names.is_empty() {
         return Ok(answers);
     }
-    let mut level: Vec<(ObjectId, bool, Option<PathName>, Vec<usize>)> =
-        vec![(root.0, true, None, (0..names.len()).collect())];
+    struct Demand {
+        id: ObjectId,
+        expected: Option<(u8, PathName)>,
+        minimum: Option<PathName>,
+        indices: Vec<usize>,
+    }
+    let mut level = vec![Demand {
+        id: root.0,
+        expected: None,
+        minimum: None,
+        indices: (0..names.len()).collect(),
+    }];
     let mut depth = 0_u8;
     while !level.is_empty() {
         if depth > crate::filesystem::limits::MAXIMUM_TREE_LEVEL {
             return Err(ContentError::MappingDepthExceeded);
         }
-        let ids = level.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+        let ids = level.iter().map(|demand| demand.id).collect::<Vec<_>>();
         let pages = decoded::pages(reader, &ids, Role::Directory)?;
         work.read_waves = work.read_waves.saturating_add(1);
         let mut next = Vec::new();
-        for ((_, root_page, maximum, indices), decoded) in level.into_iter().zip(pages) {
+        for (demand, decoded) in level.into_iter().zip(pages) {
             work.pages_read = work.pages_read.saturating_add(1);
-            let wire = checked(&decoded, root_page, None, maximum.as_ref())?;
+            let wire =
+                checked_binding(&decoded, demand.expected.as_ref(), demand.minimum.as_ref())?;
             if wire.level == 0 {
-                for index in indices {
+                for index in demand.indices {
                     if let Ok(position) = wire
                         .entries
                         .binary_search_by(|entry| entry.key.cmp(&names[index]))
@@ -151,7 +153,7 @@ pub fn lookup_many(
                 continue;
             }
             let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            for index in indices {
+            for index in demand.indices {
                 let position = wire
                     .entries
                     .partition_point(|entry| entry.key < names[index]);
@@ -161,16 +163,19 @@ pub fn lookup_many(
             }
             for (position, group) in groups {
                 let entry = &wire.entries[position];
-                next.push((
-                    entry
+                let minimum = position
+                    .checked_sub(1)
+                    .map(|previous| wire.entries[previous].key.clone())
+                    .or_else(|| demand.minimum.clone());
+                next.push(Demand {
+                    id: entry
                         .child
                         .ok_or(ContentError::InvalidRecord("directory child"))?,
-                    false,
-                    Some(entry.key.clone()),
-                    group,
-                ));
+                    expected: Some((wire.level - 1, entry.key.clone())),
+                    minimum,
+                    indices: group,
+                });
             }
-            let _ = level;
         }
         level = next;
         depth = depth.saturating_add(1);
@@ -308,22 +313,17 @@ fn checked<'d>(
     Ok(wire)
 }
 
-fn load(
-    reader: &dyn AuthenticatedObjects,
-    id: ObjectId,
-    root: bool,
-    expected: Option<&(u8, Option<PathName>)>,
+/// Both point-read paths check the queried child's level and key fences.
+fn checked_binding<'d>(
+    decoded: &'d Decoded,
+    expected: Option<&(u8, PathName)>,
     minimum: Option<&PathName>,
-    work: &mut DirectoryReadWork,
-) -> ContentResult<std::sync::Arc<Decoded>> {
-    work.pages_read = work.pages_read.saturating_add(1);
-    work.read_waves = work.read_waves.saturating_add(1);
-    let decoded = decoded::page(reader, id, Role::Directory)?;
+) -> ContentResult<&'d Wire<PathName, u64>> {
     let wire = checked(
-        &decoded,
-        root,
+        decoded,
+        expected.is_none(),
         expected.map(|(level, _)| *level),
-        expected.and_then(|(_, maximum)| maximum.as_ref()),
+        expected.map(|(_, maximum)| maximum),
     )?;
     if minimum.is_some_and(|minimum| {
         wire.entries
@@ -332,6 +332,20 @@ fn load(
     }) {
         return Err(ContentError::NonCanonicalOrdering);
     }
+    Ok(wire)
+}
+
+fn load(
+    reader: &dyn AuthenticatedObjects,
+    id: ObjectId,
+    expected: Option<&(u8, PathName)>,
+    minimum: Option<&PathName>,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<std::sync::Arc<Decoded>> {
+    work.pages_read = work.pages_read.saturating_add(1);
+    work.read_waves = work.read_waves.saturating_add(1);
+    let decoded = decoded::page(reader, id, Role::Directory)?;
+    checked_binding(&decoded, expected, minimum)?;
     Ok(decoded)
 }
 

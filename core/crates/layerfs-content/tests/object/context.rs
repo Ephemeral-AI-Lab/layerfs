@@ -11,8 +11,10 @@ use layerfs_content::filesystem::tree::attribute::codec::{row_bytes, LEAF_ROW_OV
 use layerfs_content::filesystem::tree::attribute::{
     encode_attribute_page, AttributeEntry, AttributeKey, AttributePage,
 };
+use layerfs_content::filesystem::tree::directory::read::{lookup, lookup_many, DirectoryReadWork};
 use layerfs_content::filesystem::tree::directory::{encode_directory_page, DirectoryPage};
 use layerfs_content::filesystem::tree::inode::{encode_inode_page, InodePage};
+use layerfs_content::filesystem::tree::pages::DirectoryRoot;
 use layerfs_content::filesystem::{profile_id, FilesystemRoot, PathName, SymlinkTarget};
 use layerfs_content::object::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -774,6 +776,42 @@ fn directory_branches_check_fill_level_maximum_and_exact_counts_and_bytes() {
         ),
         Err(ContentError::NonCanonicalOrdering)
     );
+}
+
+#[test]
+fn grouped_directory_lookup_preserves_the_point_lookup_level_and_lower_fence_checks() {
+    let mut store = Store::default();
+    let (left_key, left, left_bytes) = directory_child(&mut store, 10);
+    let (right_key, right, right_bytes) = directory_child(&mut store, 20);
+    for (level, expected) in [
+        (2, ContentError::InvalidRecord("directory child summary")),
+        (1, ContentError::NonCanonicalOrdering),
+    ] {
+        let root = store.put(
+            ObjectRole::DirectoryBranch,
+            encode_directory_page(&DirectoryPage::Branch {
+                level,
+                subtree_count: 32,
+                subtree_bytes: left_bytes + right_bytes,
+                children: vec![
+                    (left_key.clone(), left.id()),
+                    (right_key.clone(), right.id()),
+                ],
+            })
+            .unwrap(),
+        );
+        let root = DirectoryRoot(root.id());
+        assert_eq!(lookup(&store, root, &right_key), Err(expected.clone()));
+        assert_eq!(
+            lookup_many(
+                &store,
+                root,
+                std::slice::from_ref(&right_key),
+                &mut DirectoryReadWork::default()
+            ),
+            Err(expected),
+        );
+    }
 }
 
 #[test]
