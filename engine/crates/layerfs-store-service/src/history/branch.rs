@@ -200,7 +200,8 @@ pub fn list_commits(
             }
         }
     }
-    let next = args::next_page(pos, items.len(), more);
+    // A keyed page continues by `nextAfter` alone: its position is not a count.
+    let next = args::next_page(pos, items.len(), more && after.is_none());
     let next_after = if more {
         last_commit
             .map(|id| SdkValue::text(node_text(NodeId::Commit(id))))
@@ -210,7 +211,7 @@ pub fn list_commits(
     };
     Ok(SdkValue::map([
         ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
+        ("hasMore", SdkValue::Bool(more)),
         ("nextPagePos", next),
         ("nextAfter", next_after),
     ]))

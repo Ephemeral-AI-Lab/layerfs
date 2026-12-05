@@ -468,7 +468,28 @@ fn operator_history_cursors_reject_raw_ids_and_foreign_lineages() {
         );
         let page = call("left", "/f.txt", None).unwrap();
         let cursor = page.get_text("nextAfter").unwrap();
-        assert!(call("left", "/f.txt", Some(cursor)).is_ok());
+        let keyed = call("left", "/f.txt", Some(cursor)).unwrap();
+        // A keyed page continues by `nextAfter` alone, never by a count.
+        assert_eq!(keyed.get("nextPagePos"), Some(&SdkValue::Null));
+        assert_eq!(
+            keyed.get_bool("hasMore"),
+            keyed.get_text("nextAfter").is_some()
+        );
+        let mixed = operator::dispatch(
+            &f.service,
+            &SdkCall {
+                method: method.into(),
+                args: SdkValue::map([
+                    ("project", t("installed")),
+                    ("branch", t("left")),
+                    ("path", t("/f.txt")),
+                    ("pageSize", integer(1)),
+                    ("pagePos", integer(1)),
+                    ("after", t(cursor)),
+                ]),
+            },
+        );
+        assert_eq!(mixed.unwrap_err().code, "InvalidInput");
         assert_eq!(
             call("right", "/f.txt", Some(cursor)).unwrap_err().code,
             "InvalidInput"

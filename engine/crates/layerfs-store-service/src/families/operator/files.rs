@@ -135,12 +135,13 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
             ("newStored", SdkValue::Null),
         ]));
     }
-    let next = args::next_page(pos, items.len(), more);
+    // A keyed page continues by `nextAfter` alone: its position is not a count.
+    let next = args::next_page(pos, items.len(), more && after.is_none());
     let last = last_node.filter(|_| more).map(args::node_text);
     let next_after = cursor::next(store, query, last.as_deref())?;
     Ok(SdkValue::map([
         ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
+        ("hasMore", SdkValue::Bool(more)),
         ("nextPagePos", next),
         ("nextAfter", next_after),
     ]))

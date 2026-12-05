@@ -13,10 +13,7 @@ use crate::{
     StoreService,
 };
 use layerfs_content::compare::memo::Memo;
-use layerfs_protocol::{
-    daemon::{Answer as WireAnswer, Reply},
-    sdk::{SdkRefusal, SdkValue},
-};
+use layerfs_protocol::sdk::SdkValue;
 
 /// `grep(pattern, { branch, commit?, path?, pageSize?, pagePos? })`: literal matches per line in text files.
 pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
@@ -83,6 +80,25 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
         );
     }
     let (limit, pos) = paging(args)?;
+    // The keyset fields only continue after a path; without one they would
+    // silently restart at the first page.
+    let given = |name: &str| {
+        args.get(name)
+            .is_some_and(|value| !matches!(value, SdkValue::Null | SdkValue::Bool(false)))
+    };
+    const KEYED: [&str; 8] = [
+        "afterRoot",
+        "afterSkip",
+        "afterSkipped",
+        "afterOffset",
+        "afterLine",
+        "afterFollowing",
+        "afterProof",
+        "afterDone",
+    ];
+    if args.get_text("afterPath").is_none() && KEYED.into_iter().any(given) {
+        return Err(invalid("afterPath is required with a grep continuation"));
+    }
     let resume = match args.get_text("afterPath") {
         Some(after_path) => {
             let skip = match args.get("afterSkip") {
@@ -135,6 +151,14 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
                     "afterDone cannot be combined with in-file offset resume",
                 ));
             }
+            if given("afterSkip") && (done || offset.is_some()) {
+                return Err(invalid(
+                    "afterSkip cannot be combined with afterOffset or afterDone",
+                ));
+            }
+            if offset.is_none() && given("afterProof") {
+                return Err(invalid("afterProof requires afterOffset and afterLine"));
+            }
             if let (Some(offset), Some(line)) = (offset, line) {
                 let proof = args
                     .get_text("afterProof")
@@ -149,7 +173,7 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
                 ]);
                 if !continuation::verified(
                     &service.store,
-                    &proof_input(&snap, args, &state)?,
+                    &proof_input(&snap, args, &state),
                     proof,
                 )? {
                     return Err(invalid("afterProof does not match the grep continuation"));
@@ -185,7 +209,7 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
     if let SdkValue::Map(fields) = &mut answer {
         if let Some((_, state)) = fields.iter_mut().find(|(name, _)| name == "nextResume") {
             if state.get_int("offset").is_some() {
-                let proof = continuation::sign(&service.store, &proof_input(&snap, args, state)?)?;
+                let proof = continuation::sign(&service.store, &proof_input(&snap, args, state))?;
                 if let SdkValue::Map(fields) = state {
                     fields.push(("proof".to_owned(), SdkValue::Text(proof)));
                 }
@@ -201,7 +225,11 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
     )
 }
 
-fn proof_input(snap: &Snap, args: &SdkValue, state: &SdkValue) -> Result<Vec<u8>, SdkRefusal> {
+/// The bytes a grep offset proof authenticates: a BLAKE3 digest of the
+/// snapshot, the call's filters and the position. Neither the control record
+/// limit nor the authenticator's 16 KiB payload limit applies to the filters,
+/// so a request with many `paths` can still resume inside a file.
+fn proof_input(snap: &Snap, args: &SdkValue, state: &SdkValue) -> Vec<u8> {
     const FILTERS: [&str; 12] = [
         "path",
         "paths",
@@ -217,37 +245,50 @@ fn proof_input(snap: &Snap, args: &SdkValue, state: &SdkValue) -> Result<Vec<u8>
         "after",
     ];
     let positions = ["root", "path", "skipped", "offset", "line", "following"];
-    let mut fields = vec![
-        ("purpose".into(), SdkValue::text("file.grep.offset.v1")),
-        (
-            "snapshot".into(),
-            SdkValue::Bytes(snap.node.as_slice().to_vec()),
-        ),
-    ];
-    fields.extend(
-        FILTERS
-            .into_iter()
-            .map(|name| (name.to_owned(), args.get(name).cloned().unwrap_or_default())),
-    );
-    fields.push((
-        "position".into(),
-        SdkValue::List(
-            positions
-                .into_iter()
-                .map(|name| {
-                    if name == "following" {
-                        SdkValue::Int(state.get_int(name).unwrap_or(0))
-                    } else {
-                        state.get(name).cloned().unwrap_or_default()
-                    }
-                })
-                .collect(),
-        ),
-    ));
-    WireAnswer {
-        id: 1,
-        reply: Reply::Sdk(SdkValue::Map(fields)),
+    let mut out = b"file.grep.offset.v3".to_vec();
+    canonical(&SdkValue::Bytes(snap.node.as_slice().to_vec()), &mut out);
+    for name in FILTERS {
+        canonical(args.get(name).unwrap_or(&SdkValue::Null), &mut out);
     }
-    .encode()
-    .map_err(|_| invalid("grep continuation exceeds the control record budget"))
+    for name in positions {
+        let value = match name {
+            "following" => SdkValue::Int(state.get_int(name).unwrap_or(0)),
+            _ => state.get(name).cloned().unwrap_or_default(),
+        };
+        canonical(&value, &mut out);
+    }
+    // The digest only compresses the input under the authenticator's 16 KiB
+    // payload limit; the keyed query MAC gives the proof its authenticity.
+    let mut digest = b"file.grep.offset.v3".to_vec();
+    digest.extend_from_slice(layerfs_content::ObjectId::for_bytes(&out).as_bytes());
+    digest
+}
+
+/// One unambiguous encoding of a value: a type byte, then lengths before contents.
+fn canonical(value: &SdkValue, out: &mut Vec<u8>) {
+    fn bytes(tag: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(tag);
+        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        out.extend_from_slice(body);
+    }
+    match value {
+        SdkValue::Null => out.push(0),
+        SdkValue::Bool(flag) => out.extend_from_slice(&[1, u8::from(*flag)]),
+        SdkValue::Int(n) => bytes(2, &n.to_le_bytes(), out),
+        SdkValue::Text(text) => bytes(3, text.as_bytes(), out),
+        SdkValue::Bytes(raw) => bytes(4, raw, out),
+        SdkValue::List(items) => {
+            bytes(5, &[], out);
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            items.iter().for_each(|item| canonical(item, out));
+        }
+        SdkValue::Map(fields) => {
+            bytes(6, &[], out);
+            out.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+            for (name, item) in fields {
+                bytes(3, name.as_bytes(), out);
+                canonical(item, out);
+            }
+        }
+    }
 }

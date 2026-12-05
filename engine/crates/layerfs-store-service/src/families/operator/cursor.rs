@@ -10,6 +10,13 @@ pub(super) fn after(
 ) -> Result<Option<NodeId>, SdkRefusal> {
     let token = match args.get("after") {
         None | Some(SdkValue::Null) => return Ok(None),
+        Some(SdkValue::Text(_))
+            if args
+                .get("pagePos")
+                .is_some_and(|pos| *pos != SdkValue::Null) =>
+        {
+            return Err(lookup::invalid("after cannot be combined with pagePos"))
+        }
         Some(SdkValue::Text(token)) => token,
         Some(_) => return Err(lookup::invalid("after must be a continuation token")),
     };
