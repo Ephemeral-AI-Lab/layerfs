@@ -98,6 +98,7 @@ pub(super) fn search_args(page: &Page) -> Args {
                 .int("afterOffset", place.get_int("offset"))
                 .int("afterLine", place.get_int("line"))
                 .int("afterFollowing", place.get_int("following"))
+                .opt("afterProof", place.get_text("proof"))
                 .boolean("afterDone", place.get_bool("done").then_some(true));
         }
         _ => positional(page, &mut args),

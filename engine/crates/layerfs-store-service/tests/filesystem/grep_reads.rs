@@ -107,6 +107,9 @@ fn grep_in_file_offset_resume_reads_bounded_chunks_and_supports_legacy_after_ski
             if let Some(f) = resume.get_int("following") {
                 args.push(("afterFollowing", SdkValue::Int(f)));
             }
+            if let Some(proof) = resume.get_text("proof") {
+                args.push(("afterProof", SdkValue::text(proof)));
+            }
             if resume.get_bool("done") {
                 saw_done = true;
                 args.push(("afterDone", SdkValue::Bool(true)));
@@ -163,6 +166,58 @@ fn grep_in_file_offset_resume_reads_bounded_chunks_and_supports_legacy_after_ski
         panic!("missing items: {legacy:?}");
     };
     assert_eq!(items[0].get_int("line"), Some(12_000));
+    fixture.cleanup();
+}
+
+#[test]
+fn grep_rejects_unproven_and_mismatched_byte_resume() {
+    let fixture = Fixture::new("sdk-grep-resume-proof", |source| {
+        fs::write(source.join("bad.txt"), b"abc\0\nneedle suffix\n").unwrap();
+        fs::write(source.join("text.txt"), b"needle one\nneedle two\n").unwrap();
+        2
+    });
+    let request = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("needle")),
+        ("path", SdkValue::text("/text.txt")),
+        ("pageSize", SdkValue::Int(1)),
+    ];
+    let first = fixture.call("file.grep", request.clone());
+    let raw = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("needle")),
+        ("path", SdkValue::text("/bad.txt")),
+        ("afterPath", SdkValue::text("/bad.txt")),
+        ("afterOffset", SdkValue::Int(5)),
+        ("afterLine", SdkValue::Int(2)),
+    ];
+    assert_eq!(
+        fixture.try_call("file.grep", raw).unwrap_err().code,
+        "InvalidInput"
+    );
+    let resume = first.get("nextResume").unwrap();
+    let proof = resume.get_text("proof").unwrap();
+    let mut next = request;
+    next.extend([
+        (
+            "afterPath",
+            SdkValue::text(resume.get_text("path").unwrap()),
+        ),
+        (
+            "afterRoot",
+            SdkValue::text(resume.get_text("root").unwrap()),
+        ),
+        (
+            "afterOffset",
+            SdkValue::Int(resume.get_int("offset").unwrap()),
+        ),
+        ("afterLine", SdkValue::Int(3)),
+        ("afterProof", SdkValue::text(proof)),
+    ]);
+    assert_eq!(
+        fixture.try_call("file.grep", next).unwrap_err().code,
+        "InvalidInput"
+    );
     fixture.cleanup();
 }
 

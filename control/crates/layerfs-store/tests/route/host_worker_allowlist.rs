@@ -171,6 +171,7 @@ fn glob_and_grep_resume_arguments_are_accepted() {
             ("afterRoot", SdkValue::text("/")),
             ("afterOffset", SdkValue::Int(offset)),
             ("afterLine", SdkValue::Int(line)),
+            ("afterProof", SdkValue::text("a".repeat(64))),
             ("afterFollowing", SdkValue::Int(following)),
             ("afterSkipped", SdkValue::Int(0)),
         ])

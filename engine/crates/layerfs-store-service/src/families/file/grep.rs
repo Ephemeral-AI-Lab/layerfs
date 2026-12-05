@@ -5,14 +5,18 @@ use crate::families::args::{
 use crate::filesystem::cache::Cached;
 use crate::{
     filesystem::{
-        paged::{query, results},
+        paged::{continuation, query, results},
+        root::Snap,
         text::{grep::Options, search},
         tree::{positional, visibility},
     },
     StoreService,
 };
 use layerfs_content::compare::memo::Memo;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::{
+    daemon::{Answer as WireAnswer, Reply},
+    sdk::{SdkRefusal, SdkValue},
+};
 
 /// `grep(pattern, { branch, commit?, path?, pageSize?, pagePos? })`: literal matches per line in text files.
 pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
@@ -131,6 +135,26 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
                     "afterDone cannot be combined with in-file offset resume",
                 ));
             }
+            if let (Some(offset), Some(line)) = (offset, line) {
+                let proof = args
+                    .get_text("afterProof")
+                    .ok_or_else(|| invalid("in-file grep continuation requires afterProof"))?;
+                let state = SdkValue::map([
+                    ("path", SdkValue::text(after_path)),
+                    ("root", SdkValue::opt_text(args.get_text("afterRoot"))),
+                    ("skipped", SdkValue::Int(skipped)),
+                    ("offset", SdkValue::Int(offset as i64)),
+                    ("line", SdkValue::Int(line as i64)),
+                    ("following", SdkValue::Int(following as i64)),
+                ]);
+                if !continuation::verified(
+                    &service.store,
+                    &proof_input(&snap, args, &state)?,
+                    proof,
+                )? {
+                    return Err(invalid("afterProof does not match the grep continuation"));
+                }
+            }
             Some(positional::GrepResume {
                 root: args.get_text("afterRoot"),
                 path: after_path,
@@ -144,24 +168,86 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
         }
         None => None,
     };
+    let mut answer = positional::grep(
+        &cached,
+        memo,
+        &snap,
+        pattern,
+        path.as_deref(),
+        roots,
+        &seen,
+        &filters,
+        &options,
+        limit,
+        pos,
+        resume,
+    )?;
+    if let SdkValue::Map(fields) = &mut answer {
+        if let Some((_, state)) = fields.iter_mut().find(|(name, _)| name == "nextResume") {
+            if state.get_int("offset").is_some() {
+                let proof = continuation::sign(&service.store, &proof_input(&snap, args, state)?)?;
+                if let SdkValue::Map(fields) = state {
+                    fields.push(("proof".to_owned(), SdkValue::Text(proof)));
+                }
+            }
+        }
+    }
     results::pin(
         &service.store,
         &snap,
         &saved.record,
         &saved.recorded,
-        positional::grep(
-            &cached,
-            memo,
-            &snap,
-            pattern,
-            path.as_deref(),
-            roots,
-            &seen,
-            &filters,
-            &options,
-            limit,
-            pos,
-            resume,
-        ),
+        Ok(answer),
     )
+}
+
+fn proof_input(snap: &Snap, args: &SdkValue, state: &SdkValue) -> Result<Vec<u8>, SdkRefusal> {
+    const FILTERS: [&str; 12] = [
+        "path",
+        "paths",
+        "pattern",
+        "exclude",
+        "include",
+        "ignoreCase",
+        "fixed",
+        "filesOnly",
+        "count",
+        "extended",
+        "before",
+        "after",
+    ];
+    let positions = ["root", "path", "skipped", "offset", "line", "following"];
+    let mut fields = vec![
+        ("purpose".into(), SdkValue::text("file.grep.offset.v1")),
+        (
+            "snapshot".into(),
+            SdkValue::Bytes(snap.node.as_slice().to_vec()),
+        ),
+    ];
+    fields.extend(
+        FILTERS
+            .into_iter()
+            .map(|name| (name.to_owned(), args.get(name).cloned().unwrap_or_default())),
+    );
+    fields.push((
+        "position".into(),
+        SdkValue::List(
+            positions
+                .into_iter()
+                .map(|name| {
+                    if name == "following" {
+                        SdkValue::Int(state.get_int(name).unwrap_or(0))
+                    } else {
+                        state.get(name).cloned().unwrap_or_default()
+                    }
+                })
+                .collect(),
+        ),
+    ));
+    WireAnswer {
+        id: 1,
+        reply: Reply::Sdk(SdkValue::Map(fields)),
+    }
+    .encode()
+    .map_err(|_| invalid("grep continuation exceeds the control record budget"))
 }

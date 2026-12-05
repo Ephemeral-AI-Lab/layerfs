@@ -250,6 +250,7 @@ impl ReadMethod {
                         matches!(value, SdkValue::Int(n) if *n >= 0)
                     }
                     "afterLine" => matches!(value, SdkValue::Int(n) if *n >= 1),
+                    "afterProof" => matches!(value, SdkValue::Text(tag) if tag.len() == 64),
                     "afterFollowing" => {
                         matches!(value, SdkValue::Int(n) if (0..=MAX_LINES).contains(n))
                     }
@@ -264,6 +265,8 @@ impl ReadMethod {
                     && args.get_text("pattern").is_some()
                     && valid_limit(args.get_int("pageSize"))
                     && args.get_int("pagePos").is_none_or(|pos| pos >= 0)
+                    && (args.get_int("afterOffset").is_some()
+                        == args.get_text("afterProof").is_some())
             }
             Self::FileHistory => {
                 fields.iter().all(|(name, value)| match name.as_str() {
@@ -337,6 +340,11 @@ impl ReadMethod {
                 value.get_text("kind") == Some("ok")
                     && matches!(value.get("items"), Some(SdkValue::List(_)))
                     && value.get("at").is_some()
+                    && (!matches!(self, Self::FileGrep)
+                        || value.get("nextResume").is_none_or(|state| {
+                            state.get_int("offset").is_none()
+                                || state.get_text("proof").is_some_and(|tag| tag.len() == 64)
+                        }))
             }
             Self::FileHistory => {
                 matches!(value.get("items"), Some(SdkValue::List(_)))
