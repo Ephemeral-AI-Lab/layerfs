@@ -53,6 +53,9 @@ pub(crate) enum Mode {
     Bare,
 }
 
+/// Maximum combined request and raw reply charge for one typed read flight.
+pub(crate) const READ_FLIGHT_BYTES: u64 = 32 * 1024 * 1024;
+
 /// One bounded, schema-qualified typed read statement for
 /// [`Transaction::typed_flight`].
 pub struct TypedQuery<'a> {
@@ -62,6 +65,21 @@ pub struct TypedQuery<'a> {
     pub params: &'a [&'a (dyn ToSql + Sync)],
     /// Bound input byte count for `SqlWork::bound_bytes`.
     pub bytes: u64,
+    /// Upper bound from the SQL's result shape, including per-row overhead.
+    pub reply_bytes: u64,
+}
+
+impl TypedQuery<'_> {
+    fn flight_bytes(&self) -> u64 {
+        // Array elements can carry four bytes of framing each. The product
+        // inputs to flights have elements at least that wide. Reserve fixed
+        // per-parameter and statement overhead for arrays and fence wrapping.
+        self.reply_bytes
+            .saturating_add(self.bytes.saturating_mul(2))
+            .saturating_add((self.params.len() as u64).saturating_mul(32))
+            .saturating_add(self.sql.len() as u64)
+            .saturating_add(1024)
+    }
 }
 
 pub(crate) struct Transaction<'a> {
@@ -297,8 +315,6 @@ impl Transaction<'_> {
         result
     }
 
-    /// One bounded, schema-qualified typed read statement sent in a
-    /// [`Transaction::typed_flight`].
     /// Two bounded typed immutable requests in one flight. Each statement has
     /// its ordinary generation fence. Both replies are inspected for a lost
     /// connection before the caller consumes them in statement order.
@@ -307,17 +323,20 @@ impl Transaction<'_> {
         sql: &str,
         params: [&[&(dyn ToSql + Sync)]; 2],
         bytes: [u64; 2],
+        reply_bytes: [u64; 2],
     ) -> Result<[Result<Vec<Row>, BackendError>; 2], BackendError> {
         let queries = [
             TypedQuery {
                 sql,
                 params: params[0],
                 bytes: bytes[0],
+                reply_bytes: reply_bytes[0],
             },
             TypedQuery {
                 sql,
                 params: params[1],
                 bytes: bytes[1],
+                reply_bytes: reply_bytes[1],
             },
         ];
         self.typed_flight(&queries)?
@@ -346,6 +365,13 @@ impl Transaction<'_> {
         }
         if queries.is_empty() {
             return Ok(Vec::new());
+        }
+        let flight_bytes = queries
+            .iter()
+            .map(TypedQuery::flight_bytes)
+            .fold(0, u64::saturating_add);
+        if flight_bytes > READ_FLIGHT_BYTES {
+            return Err(BackendError::Integrity);
         }
         let started = Instant::now();
         let mut state = self.state.borrow_mut();

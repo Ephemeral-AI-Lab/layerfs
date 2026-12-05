@@ -237,7 +237,6 @@ impl PackPersistence for PostgresStorage {
         out: &mut Vec<GroupReadAnswer>,
     ) -> Result<(), PersistenceError> {
         out.clear();
-        let mut slices: Vec<&[GroupRead]> = Vec::new();
         let mut rest = reads;
         while !rest.is_empty() {
             let mut bytes = 0;
@@ -252,39 +251,23 @@ impl PackPersistence for PostgresStorage {
                 })
                 .count()
                 .max(1);
-            slices.push(&rest[..take]);
-            rest = &rest[take..];
-        }
-        // Flight up to two 2 MiB chunks together (<= 4 MiB reply bound,
-        // matching ROOT_BYTES) on ordinary sessions (layerfs-project#290 R2).
-        let flight_limit = if self.session.paired_immutable_reads {
-            2
-        } else {
-            1
-        };
-        for group in slices.chunks(flight_limit) {
-            let chunks: Vec<Vec<(i64, Vec<PackRange>)>> = group
+            let requests: Vec<(i64, Vec<PackRange>)> = rest[..take]
                 .iter()
-                .map(|slice| {
-                    slice
-                        .iter()
-                        .map(|read| match read.ranges.is_empty() {
-                            true => (
-                                read.pack.pack_id,
-                                vec![PackRange {
-                                    offset: 0,
-                                    length: read.pack.length,
-                                }],
-                            ),
-                            false => (read.pack.pack_id, read.ranges.clone()),
-                        })
-                        .collect()
+                .map(|read| match read.ranges.is_empty() {
+                    true => (
+                        read.pack.pack_id,
+                        vec![PackRange {
+                            offset: 0,
+                            length: read.pack.length,
+                        }],
+                    ),
+                    false => (read.pack.pack_id, read.ranges.clone()),
                 })
                 .collect();
             let mut bodies = Vec::new();
             self.session
-                .read_immutable(|tx| super::read::ranges_flight(tx, &chunks, &mut bodies))?;
-            for (read, mut body) in group.iter().flat_map(|s| s.iter()).zip(bodies) {
+                .read_immutable(|tx| super::read::ranges(tx, &requests, &mut bodies))?;
+            for (read, mut body) in rest[..take].iter().zip(bodies) {
                 out.push(match read.ranges.is_empty() {
                     true => GroupReadAnswer::Whole(PersistedPack::authenticate(
                         read.pack,
@@ -293,6 +276,7 @@ impl PackPersistence for PostgresStorage {
                     false => GroupReadAnswer::Ranges(body),
                 });
             }
+            rest = &rest[take..];
         }
         Ok(())
     }

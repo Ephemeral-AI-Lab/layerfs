@@ -443,7 +443,7 @@ role that can read its own backends' starts (the default) never meets it.
 | `Stage` | `READ COMMITTED` + `synchronous_commit` | no | schema create, merge records |
 | `Publish` | as `Write` | `FOR UPDATE` and the lane barrier after the pack bodies; nested: as a nested `Write` | one Save publication, up to 16 MiB − 1 |
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
-| `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads (`read_groups` up to 4 MiB per flight), inode values, combined `node_roots` |
+| `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
 | `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
 | `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
@@ -644,10 +644,14 @@ paths that can observe a compaction swap (spec §5.2, §10):
   are validated before sending, every statement carries its own trailing
   generation fence column and check, unsent statements past an encoding error
   fail definitely without quarantining, a lost reply quarantines the session
-  with zero retries, and callers keep reply bytes within existing bounds
-  (`ROOT_BYTES` 4 MiB / `WIDE_ROOTS` 256 / 256-name window). Used for
-  multi-chunk `read_groups` (up to 4 MiB per flight), combined `node_roots`
-  (`commit_roots` + `layer_roots`), and paired `inode_values_pair`.
+  with zero retries. Before preparing, the flight checks its combined
+  32 MiB request and raw-reply budget. Each caller charges a reply upper
+  bound from the SQL's maximum rows and column widths, including row
+  overhead. Mixed `node_roots` (`commit_roots` + `layer_roots`) uses the
+  flight for bounded ID sets and selects separate statements for larger
+  sets before any request. The existing paired `inode_values_pair` read
+  charges one bounded packed block per ordinal. Grouped pack-range reads
+  consume one statement's replies before sending the next statement.
   Single-snapshot catalog reads `layer_stack`, `branch`, and `branches_from`
   (`branch_from_page_checked` / `branch_next_page_checked`) also run as fenced
   `Mode::Statement` autocommit reads on PostgreSQL instead of `Mode::Read`

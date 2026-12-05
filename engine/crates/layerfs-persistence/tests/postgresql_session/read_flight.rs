@@ -72,6 +72,35 @@ impl ToSql for Unencodable {
 }
 
 #[test]
+fn oversized_flight_is_refused_before_prepare() {
+    let Some(source) = url() else { return };
+    let (_schema, selection) = init_schema(&source, "rf_budget");
+    let ro = PostgresHandles::open_read_only(&selection, BINDING, CURSOR).unwrap();
+    let queries = [
+        TypedQuery {
+            sql: "SELECT 1::bigint",
+            params: &[],
+            bytes: 0,
+            reply_bytes: 16 * 1024 * 1024,
+        },
+        TypedQuery {
+            sql: "SELECT 2::bigint",
+            params: &[],
+            bytes: 0,
+            reply_bytes: 16 * 1024 * 1024,
+        },
+    ];
+
+    let before = ro.diagnostics().unwrap();
+    let err = postgresql_read_flight(&ro, &queries).unwrap_err();
+    let delta = ro.diagnostics().unwrap().since(&before);
+    assert_eq!(err, BackendError::Integrity);
+    assert_eq!(delta.prepares, 0);
+    assert_eq!(delta.statements, 0);
+    assert_eq!(delta.round_trips, 0);
+}
+
+#[test]
 fn readonly_flight_runs_in_one_round_trip_while_pipeline_still_rejects_readonly() {
     let Some(source) = url() else { return };
     let (_schema, selection) = init_schema(&source, "rf_rt");
@@ -95,16 +124,19 @@ fn readonly_flight_runs_in_one_round_trip_while_pipeline_still_rejects_readonly(
             sql: q1,
             params: &[&a],
             bytes: 8,
+            reply_bytes: 256,
         },
         TypedQuery {
             sql: q2,
             params: &[&b],
             bytes: 8,
+            reply_bytes: 256,
         },
         TypedQuery {
             sql: q3,
             params: &[&c],
             bytes: 8,
+            reply_bytes: 256,
         },
     ];
 
@@ -162,11 +194,13 @@ fn readonly_flight_enforces_generation_fence_on_every_statement() {
             sql: "SELECT $1::bigint AS v",
             params: &[&a],
             bytes: 8,
+            reply_bytes: 256,
         },
         TypedQuery {
             sql: "SELECT $1::bigint + 1 AS v",
             params: &[&b],
             bytes: 8,
+            reply_bytes: 256,
         },
     ];
     let replies = postgresql_read_flight(&ro, &queries).unwrap();
@@ -193,6 +227,7 @@ fn readonly_flight_drop_mid_flight_quarantines_session_without_retrying() {
             sql: "SELECT pg_backend_pid()::bigint",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         }],
     )
     .unwrap();
@@ -211,11 +246,13 @@ fn readonly_flight_drop_mid_flight_quarantines_session_without_retrying() {
             sql: "SELECT pg_sleep(0.5)::text",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         },
         TypedQuery {
             sql: "SELECT 42::bigint",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         },
     ];
     let outcome = postgresql_read_flight(&ro, &queries);
@@ -245,6 +282,7 @@ fn readonly_flight_drop_mid_flight_quarantines_session_without_retrying() {
             sql: "SELECT 1::bigint",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         }],
     );
     let after2 = ro.diagnostics().unwrap();
@@ -274,6 +312,7 @@ fn readonly_flight_unsent_and_param_mismatch_fail_definitely_without_quarantine(
             sql: "SELECT $1::bigint",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         }],
     )
     .unwrap_err();
@@ -290,16 +329,19 @@ fn readonly_flight_unsent_and_param_mismatch_fail_definitely_without_quarantine(
             sql: "SELECT $1::bigint",
             params: &[&ok_val],
             bytes: 8,
+            reply_bytes: 256,
         },
         TypedQuery {
             sql: "SELECT $1::bigint",
             params: &[&bad],
             bytes: 8,
+            reply_bytes: 256,
         },
         TypedQuery {
             sql: "SELECT $1::bigint",
             params: &[&ok_val],
             bytes: 8,
+            reply_bytes: 256,
         },
     ];
     let replies = postgresql_read_flight(&ro, &queries).unwrap();
@@ -315,6 +357,7 @@ fn readonly_flight_unsent_and_param_mismatch_fail_definitely_without_quarantine(
             sql: "SELECT 99::bigint",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         }],
     )
     .unwrap();
@@ -334,6 +377,7 @@ fn readonly_flight_is_refused_inside_mode_statement() {
             sql: "SELECT 1::bigint",
             params: &[],
             bytes: 0,
+            reply_bytes: 256,
         }],
     )
     .unwrap_err();

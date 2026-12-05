@@ -398,69 +398,6 @@ pub(crate) fn ranges(
     out: &mut Vec<Vec<Vec<u8>>>,
 ) -> Result<(), PersistenceError> {
     let rows = range_rows(tx, requests, false)?;
-    decode_ranges(requests, rows, out)
-}
-
-/// Sends up to N bounded multi-range chunks in one autocommit read flight
-/// (layerfs-project#290 R2), decoding each chunk in request order.
-pub(crate) fn ranges_flight(
-    tx: &Transaction<'_>,
-    chunks: &[Vec<(i64, Vec<PackRange>)>],
-    out: &mut Vec<Vec<Vec<u8>>>,
-) -> Result<(), PersistenceError> {
-    use super::super::session::transaction::TypedQuery;
-    if chunks.len() <= 1 {
-        if let Some(chunk) = chunks.first() {
-            ranges(tx, chunk, out)?;
-        }
-        return Ok(());
-    }
-    let sql = range_query(tx.schema, false);
-    let mut built = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        built.push(build_range_params(chunk)?);
-    }
-    let param_vecs: Vec<[&(dyn postgres::types::ToSql + Sync); 7]> = built
-        .iter()
-        .map(|p| {
-            [
-                &p.ids as &(dyn postgres::types::ToSql + Sync),
-                &p.starts,
-                &p.lengths,
-                &p.firsts,
-                &p.counts,
-                &p.from,
-                &p.count,
-            ]
-        })
-        .collect();
-    let queries: Vec<TypedQuery<'_>> = built
-        .iter()
-        .zip(&param_vecs)
-        .filter(|(p, _)| p.total > 0)
-        .map(|(p, params)| TypedQuery {
-            sql: &sql,
-            params: params.as_slice(),
-            bytes: p.ids.len() as u64 * 24 + p.total as u64 * 8,
-        })
-        .collect();
-    let mut replies = tx.typed_flight(&queries)?.into_iter();
-    for (chunk, params) in chunks.iter().zip(&built) {
-        let rows = if params.total == 0 {
-            Vec::new()
-        } else {
-            replies.next().ok_or(BackendError::Integrity)??
-        };
-        decode_ranges(chunk, rows, out)?;
-    }
-    Ok(())
-}
-
-fn decode_ranges(
-    requests: &[(i64, Vec<PackRange>)],
-    rows: Vec<Row>,
-    out: &mut Vec<Vec<Vec<u8>>>,
-) -> Result<(), PersistenceError> {
     if rows.len() != requests.iter().map(|(_, ranges)| ranges.len()).sum() {
         return Err(PersistenceError::Missing);
     }
@@ -526,18 +463,11 @@ pub(crate) fn classified_ranges(
 
 pub(crate) type ClassifiedRanges = Result<Vec<Vec<u8>>, PersistenceError>;
 
-struct RangeParams {
-    ids: Vec<i64>,
-    starts: Vec<i32>,
-    lengths: Vec<i32>,
-    firsts: Vec<i32>,
-    counts: Vec<i32>,
-    from: Vec<i32>,
-    count: Vec<i32>,
-    total: usize,
-}
-
-fn build_range_params(requests: &[(i64, Vec<PackRange>)]) -> Result<RangeParams, PersistenceError> {
+fn range_rows(
+    tx: &Transaction<'_>,
+    requests: &[(i64, Vec<PackRange>)],
+    classified: bool,
+) -> Result<Vec<Row>, PersistenceError> {
     let total = requests.iter().map(|(_, ranges)| ranges.len()).sum();
     let int = |value: usize| i32::try_from(value).map_err(|_| PersistenceError::Malformed);
     // One row per span: its pack, 1-based start, length, and the 1-based
@@ -579,34 +509,14 @@ fn build_range_params(requests: &[(i64, Vec<PackRange>)]) -> Result<RangeParams,
             count.push(int(range.length)?);
         }
     }
-    Ok(RangeParams {
-        ids,
-        starts,
-        lengths,
-        firsts,
-        counts,
-        from,
-        count,
-        total,
-    })
-}
-
-fn range_rows(
-    tx: &Transaction<'_>,
-    requests: &[(i64, Vec<PackRange>)],
-    classified: bool,
-) -> Result<Vec<Row>, PersistenceError> {
-    let p = build_range_params(requests)?;
-    if p.total == 0 {
+    if total == 0 {
         return Ok(Vec::new());
     }
     let sql = range_query(tx.schema, classified);
     tx.typed(
         &sql,
-        &[
-            &p.ids, &p.starts, &p.lengths, &p.firsts, &p.counts, &p.from, &p.count,
-        ],
-        p.ids.len() as u64 * 24 + p.total as u64 * 8,
+        &[&ids, &starts, &lengths, &firsts, &counts, &from, &count],
+        ids.len() as u64 * 24 + total as u64 * 8,
     )
     .map_err(Into::into)
 }

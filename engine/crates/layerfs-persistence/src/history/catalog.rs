@@ -68,7 +68,13 @@ impl HistoryCatalog for HistoryProvider {
         layers.dedup();
         let mut out = std::collections::BTreeMap::new();
         if let crate::backend::Engine::Postgres(session) = &self.engine {
-            if !commits.is_empty() && !layers.is_empty() {
+            use crate::backend::postgresql::session::transaction::READ_FLIGHT_BYTES;
+            // Each ID can return one fixed-size ID/root row. Allow room
+            // for row framing, encoded input and fixed flight overhead.
+            const NODE_REPLY_BYTES: u64 = 128;
+            const MAX_FLIGHT_NODES: u64 = READ_FLIGHT_BYTES / 256 - 16;
+            let count = commits.len().saturating_add(layers.len()) as u64;
+            if !commits.is_empty() && !layers.is_empty() && count <= MAX_FLIGHT_NODES {
                 let commit_bytes: Vec<Vec<u8>> =
                     commits.iter().map(|id| id.as_slice().to_vec()).collect();
                 let layer_bytes: Vec<Vec<u8>> =
@@ -90,11 +96,13 @@ impl HistoryCatalog for HistoryProvider {
                                 sql: &c_sql,
                                 params: &[&commit_bytes],
                                 bytes: commit_bound,
+                                reply_bytes: commits.len() as u64 * NODE_REPLY_BYTES,
                             },
                             TypedQuery {
                                 sql: &l_sql,
                                 params: &[&layer_bytes],
                                 bytes: layer_bound,
+                                reply_bytes: layers.len() as u64 * NODE_REPLY_BYTES,
                             },
                         ];
                         let mut replies = tx.typed_flight(&queries)?.into_iter();
