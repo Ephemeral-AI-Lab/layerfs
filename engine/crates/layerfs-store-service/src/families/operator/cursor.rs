@@ -41,3 +41,17 @@ pub(super) fn next(
         None => Ok(SdkValue::Null),
     }
 }
+
+/// The answer bytes of a page's other fields, its cursor at full size: every
+/// node's text is one length, so `node` measures any page's cursor.
+pub(super) fn reserve(query: &SdkValue, node: NodeId) -> Result<usize, SdkRefusal> {
+    let state = SdkValue::map([("node", SdkValue::text(lookup::node_text(node)))]);
+    let token = crate::filesystem::paged::continuation::token_bytes(query.clone(), state)?;
+    let fields = SdkValue::map([
+        ("items", SdkValue::List(Vec::new())),
+        ("hasMore", SdkValue::Bool(true)),
+        ("nextPagePos", SdkValue::Int(i64::MAX)),
+        ("nextAfter", SdkValue::Null),
+    ]);
+    Ok(crate::filesystem::facts::value_bytes(&fields) + token)
+}

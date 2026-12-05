@@ -3,6 +3,7 @@
 use super::{
     super::{
         cache::{self, Cached},
+        facts,
         root::{answer, found, header, kind_name, size_in, Snap},
         text::{grep, search, window},
     },
@@ -26,6 +27,50 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const REPLY_BUDGET: usize = window::BYTES;
+/// What a read adds to a listing's answer after its page is built: the
+/// saved anchor (`at`, its Branch name escaped) and `removed_count`.
+const ANCHOR_BYTES: usize = 1024;
+
+/// The bytes a listing page's items and cursor may take: the reply budget
+/// less the answer's other fields (`skeleton`, its cursor empty) and the
+/// anchor, so the finished answer fits the budget.
+fn room(skeleton: Vec<(&'static str, SdkValue)>) -> usize {
+    let fixed = facts::value_bytes(&SdkValue::Map(
+        skeleton
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    ));
+    REPLY_BUDGET.saturating_sub(fixed + ANCHOR_BYTES)
+}
+
+/// The bytes a `file.grep` page's items and cursor may take under the
+/// answer `header`: the cursor's fixed fields at their largest, its file and
+/// root charged with each item.
+pub fn grep_room(mut skeleton: Vec<(&'static str, SdkValue)>) -> usize {
+    skeleton.extend(paging_fields());
+    skeleton.push(("skipped", SdkValue::Int(i64::MAX)));
+    let cursor = SdkValue::map([
+        ("path", SdkValue::text("")),
+        ("skipped", SdkValue::Int(i64::MAX)),
+        ("offset", SdkValue::Int(i64::MAX)),
+        ("line", SdkValue::Int(i64::MAX)),
+        ("following", SdkValue::Int(i64::MAX)),
+        ("root", SdkValue::text("")),
+        ("proof", SdkValue::text("0".repeat(64))),
+    ]);
+    skeleton.push(("nextResume", cursor));
+    room(skeleton)
+}
+
+/// A listing's paging fields at their largest, for [`room`].
+fn paging_fields() -> [(&'static str, SdkValue); 3] {
+    [
+        ("items", SdkValue::List(Vec::new())),
+        ("hasMore", SdkValue::Bool(true)),
+        ("nextPagePos", SdkValue::Int(i64::MAX)),
+    ]
+}
 
 /// One window of the file at `path`: lines `start` through `end`, as far as
 /// the reply budget allows. With `binary`, a file that is not text answers
@@ -185,6 +230,9 @@ pub fn list(
     }
     let (limit, pos) = paging?;
     let keyed = after.is_some();
+    let mut skeleton = header(snap, path);
+    skeleton.extend(paging_fields());
+    let room = room(skeleton);
     let (mut skipped, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
     'pages: loop {
         let page = list_after(
@@ -208,13 +256,28 @@ pub fn list(
                 skipped += 1;
                 continue;
             }
-            if items.len() + taken.len() == limit
-                || spent + name.as_str().len() + path.len() + 160 > REPLY_BUDGET
-            {
+            // Charged as answered, the type at its longest name, with the
+            // cursor (`nextAfterName`) it would end the page with.
+            let joined = layerfs_content::compare::tree::join(path, name);
+            let cost = facts::value_bytes(&SdkValue::map([
+                ("name", SdkValue::text(name.as_str())),
+                ("path", SdkValue::text(&joined)),
+                ("type", SdkValue::text("symlink")),
+                ("inode", SdkValue::Int(*serial as i64)),
+            ])) + 1;
+            let cursor = facts::value_bytes(&SdkValue::text(name.as_str()));
+            if !args::admit(
+                items.len() + taken.len(),
+                limit,
+                spent,
+                cost + cursor,
+                room,
+                || format!("entry {joined}"),
+            )? {
                 more = true;
                 break;
             }
-            spent += name.as_str().len() + path.len() + 160;
+            spent += cost;
             taken.push((name, *serial));
         }
         // The page's entries are looked up together, one descent per level.
@@ -319,6 +382,7 @@ pub fn grep<'a>(
         })
     });
     let mut page = Page {
+        room: grep_room(header(snap, path.unwrap_or("/"))),
         pattern,
         limit,
         pos: effective_pos,
@@ -326,6 +390,7 @@ pub fn grep<'a>(
         found: 0,
         spent: 0,
         more: false,
+        refused: None,
         skipped: resume.map_or(0, |r| r.skipped),
         fold: filters.fold,
         options,
@@ -420,6 +485,9 @@ pub fn grep<'a>(
         }
         walked.insert(root);
     }
+    if let Some(refusal) = page.refused {
+        return Err(refusal);
+    }
     let Page {
         items,
         more,
@@ -473,6 +541,8 @@ pub fn grep<'a>(
 
 /// One grep page's results so far.
 struct Page<'p> {
+    /// The bytes its items and cursor may take.
+    room: usize,
     pattern: &'p str,
     limit: usize,
     pos: u64,
@@ -480,6 +550,8 @@ struct Page<'p> {
     found: u64,
     spent: usize,
     more: bool,
+    /// Why the page stopped without an item: its first does not fit alone.
+    refused: Option<SdkRefusal>,
     skipped: i64,
     fold: bool,
     options: &'p grep::Options,
@@ -580,7 +652,6 @@ impl Page<'_> {
                         item.push(("count", SdkValue::Int(count)));
                     }
                     self.push(
-                        file.len() + 160,
                         SdkValue::Map(
                             item.into_iter()
                                 .map(|(key, value)| (key.to_owned(), value))
@@ -608,7 +679,6 @@ impl Page<'_> {
 
     /// Takes one matching line; false when the page is full.
     fn line(&mut self, file: &str, n: u64, line: window::Line, following: usize) -> bool {
-        let cost = file.len() + line.text.len() + 160;
         let end_offset = line.end_offset;
         let mut fields = vec![
             ("path".to_owned(), SdkValue::text(file)),
@@ -619,22 +689,37 @@ impl Page<'_> {
         if !line.matched {
             fields.push(("context".to_owned(), SdkValue::Bool(true)));
         }
-        self.push(
-            cost,
-            SdkValue::Map(fields),
-            Some((end_offset, n + 1, following)),
-        )
+        self.push(SdkValue::Map(fields), Some((end_offset, n + 1, following)))
     }
 
-    fn push(&mut self, cost: usize, item: SdkValue, resume_pos: Option<(u64, u64, usize)>) -> bool {
+    fn push(&mut self, item: SdkValue, resume_pos: Option<(u64, u64, usize)>) -> bool {
         if self.found < self.pos {
             self.found += 1;
             self.active_file_seen += 1;
             return true;
         }
-        if self.items.len() == self.limit || self.spent + cost > REPLY_BUDGET {
-            self.more = true;
-            return false;
+        let cost = facts::value_bytes(&item) + 1;
+        let (file, root) = (&self.active_file, &self.active_root);
+        // The cursor this item would end the page with names its file and root.
+        let cursor = facts::value_bytes(&SdkValue::text(file.as_str()))
+            + facts::value_bytes(&SdkValue::text(root.as_str()));
+        match args::admit(
+            self.items.len(),
+            self.limit,
+            self.spent,
+            cost + cursor,
+            self.room,
+            || format!("match in {file}"),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.more = true;
+                return false;
+            }
+            Err(refusal) => {
+                (self.more, self.refused) = (true, Some(refusal));
+                return false;
+            }
         }
         self.spent += cost;
         self.active_file_seen += 1;
@@ -680,6 +765,9 @@ pub fn glob<'a>(
 ) -> Answer {
     let rule = Rule::glob(pattern);
     let effective_pos = if after_path.is_some() { 0 } else { pos };
+    let mut skeleton = header(snap, path);
+    skeleton.extend(paging_fields());
+    let room = room(skeleton);
     let (mut items, mut found, mut spent, mut more) = (Vec::new(), 0u64, 0, false);
     let mut last_path: Option<String> = None;
     // Only the folders the pattern's literal leading folders allow.
@@ -707,11 +795,15 @@ pub fn glob<'a>(
                 found += 1;
                 return Ok(true);
             }
-            if items.len() == limit || spent + file.len() + 16 > REPLY_BUDGET {
+            // The path answers twice on a page it ends: as item and cursor.
+            let cost = facts::value_bytes(&SdkValue::text(file)) + 1;
+            if !args::admit(items.len(), limit, spent, 2 * cost, room, || {
+                format!("path {file}")
+            })? {
                 more = true;
                 return Ok(false);
             }
-            spent += file.len() + 16;
+            spent += cost;
             last_path = Some(file.to_owned());
             items.push(SdkValue::text(file));
             Ok(true)

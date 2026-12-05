@@ -7,6 +7,24 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 const MAXIMUM_PAYLOAD: usize = 4 * 1024;
 
 pub fn encode(store: &Store, query: SdkValue, state: SdkValue) -> Result<SdkValue, SdkRefusal> {
+    let payload = payload(query, state)?;
+    Ok(SdkValue::text(format!(
+        "lfq1:{}:{}",
+        args::hex(&payload),
+        sign(store, &payload)?
+    )))
+}
+
+/// The answer bytes of the token [`encode`] makes for `query` and `state`
+/// (`lfq1:`, the payload's hex, `:` and a 64-character tag), unsigned.
+pub fn token_bytes(query: SdkValue, state: SdkValue) -> Result<usize, SdkRefusal> {
+    let text = "lfq1:".len() + 2 * payload(query, state)?.len() + 1 + 64;
+    Ok(crate::filesystem::facts::value_bytes(&SdkValue::text(
+        "x".repeat(text),
+    )))
+}
+
+fn payload(query: SdkValue, state: SdkValue) -> Result<Vec<u8>, SdkRefusal> {
     let payload = Answer {
         id: 1,
         reply: Reply::Sdk(SdkValue::map([("query", query), ("state", state)])),
@@ -18,11 +36,7 @@ pub fn encode(store: &Store, query: SdkValue, state: SdkValue) -> Result<SdkValu
             "continuation payload exceeds query budget",
         ));
     }
-    Ok(SdkValue::text(format!(
-        "lfq1:{}:{}",
-        args::hex(&payload),
-        sign(store, &payload)?
-    )))
+    Ok(payload)
 }
 
 pub fn decode(store: &Store, token: &str, query: &SdkValue) -> Result<SdkValue, SdkRefusal> {
