@@ -207,6 +207,21 @@ fn glob_and_grep_resume_arguments_are_accepted() {
     assert!(!refused("file.read", read_offset(Some("abcdef01"), 4096)));
     assert!(refused("file.read", read_offset(None, 4096)));
     assert!(refused("file.read", read_offset(Some("abcdef01"), -1)));
+
+    let list_after = |after: SdkValue| {
+        SdkValue::map([
+            ("branch", main()),
+            ("path", SdkValue::text("/")),
+            ("pageSize", SdkValue::Int(50)),
+            ("afterName", after),
+        ])
+    };
+    assert!(!refused(
+        "file.list",
+        list_after(SdkValue::text("f001.txt"))
+    ));
+    assert!(refused("file.list", list_after(SdkValue::text(""))));
+    assert!(refused("file.list", list_after(SdkValue::Int(1))));
     let _ = std::fs::remove_dir_all(&home);
 }
 

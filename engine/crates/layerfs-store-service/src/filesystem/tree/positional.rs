@@ -230,6 +230,7 @@ pub fn list(
     entry: Option<EntryFacts>,
     seen: &Visibility,
     paging: Arg<(usize, u64)>,
+    after_name: Option<&str>,
 ) -> Answer {
     let dir = found(snap, path, entry)?;
     if dir.value.kind != InodeKind::Directory {
@@ -240,8 +241,16 @@ pub fn list(
         ));
     }
     let (limit, pos) = paging?;
-    let (mut after, mut skipped, mut items, mut spent, mut more) =
-        (None, 0u64, Vec::new(), 0, false);
+    let mut after = match after_name {
+        Some(name) => Some(
+            layerfs_content::filesystem::name::path::PathName::new(name)
+                .map_err(|_| invalid("invalid afterName"))?,
+        ),
+        None => None,
+    };
+    let effective_pos = if after.is_some() { 0 } else { pos };
+    let (mut skipped, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
+    let mut last_name: Option<String> = None;
     'pages: loop {
         let page = list_after(
             memo,
@@ -260,7 +269,7 @@ pub fn list(
             {
                 continue;
             }
-            if skipped < pos {
+            if skipped < effective_pos {
                 skipped += 1;
                 continue;
             }
@@ -278,6 +287,7 @@ pub fn list(
         let values = snap.tree.values(memo, &serials).map_err(args::content)?;
         for ((name, serial), value) in taken.into_iter().zip(values) {
             let value = value.ok_or_else(|| args::failed("missing bound inode"))?;
+            last_name = Some(name.as_str().to_owned());
             items.push(SdkValue::map([
                 ("name", SdkValue::text(name.as_str())),
                 (
@@ -297,11 +307,17 @@ pub fn list(
         }
     }
     let next = args::next_page(pos, items.len(), more);
+    let next_after_name = if more {
+        last_name.map(SdkValue::text).unwrap_or(SdkValue::Null)
+    } else {
+        SdkValue::Null
+    };
     let mut fields = header(snap, path);
     fields.extend([
         ("items", SdkValue::List(items)),
         ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
         ("nextPagePos", next),
+        ("nextAfterName", next_after_name),
     ]);
     answer(fields)
 }

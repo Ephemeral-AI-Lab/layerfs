@@ -1,5 +1,5 @@
 //! `file.list`.
-use crate::families::args::{optional_path, paging, snapshot_in, snapshot_target, Answer};
+use crate::families::args::{invalid, optional_path, paging, snapshot_in, snapshot_target, Answer};
 use crate::filesystem::cache::Cached;
 use crate::{
     filesystem::{
@@ -11,7 +11,7 @@ use crate::{
 use layerfs_content::compare::memo::Memo;
 use layerfs_protocol::sdk::SdkValue;
 
-/// `list(path?, { branch, commit?, pageSize?, pagePos? })`: one window of a directory.
+/// `list(path?, { branch, commit?, pageSize?, pagePos?, afterName? })`: one window of a directory.
 pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
     let (stack, reader, name) = snapshot_target(service, args)?;
     // The call's caches, from the root's open on (#818 R4).
@@ -33,7 +33,12 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
             query::result_page(args)?,
         )
     } else {
-        positional::list(&memo, &snap, &path, entry, &seen, paging(args))
+        let after_name = match args.get("afterName") {
+            None | Some(SdkValue::Null) => None,
+            Some(SdkValue::Text(name)) if !name.is_empty() => Some(name.as_str()),
+            Some(_) => return Err(invalid("afterName must be a nonempty entry name")),
+        };
+        positional::list(&memo, &snap, &path, entry, &seen, paging(args), after_name)
     }
     .map(|value| visibility::settle(value, &seen, removed));
     results::pin(

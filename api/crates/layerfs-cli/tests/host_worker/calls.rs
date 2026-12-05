@@ -647,3 +647,63 @@ fn resumed_file_read_with_offset_routes_through_host_worker() {
     );
     cleanup(&home);
 }
+
+#[test]
+fn resumed_file_list_after_name_routes_through_host_worker() {
+    let home = Fixture::new();
+    let path = &home.paths.home;
+    prepare(path);
+    warm(&home);
+
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    let mut paths = Vec::new();
+    for _ in 0..16 {
+        let mut args: Vec<String> = vec![
+            "file".into(),
+            "list".into(),
+            "shop/api".into(),
+            "main".into(),
+            "/docs".into(),
+            "--limit".into(),
+            "1".into(),
+        ];
+        if let Some(c) = &cursor {
+            args.push("--cursor".into());
+            args.push(c.clone());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let page = read_cli(path, &refs);
+        pages += 1;
+        if let Some(SdkValue::List(items)) = page.get("items") {
+            for item in items {
+                paths.push(item.get_text("path").unwrap().to_owned());
+            }
+        }
+        match page.get_text("next_cursor") {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        paths,
+        vec!["/docs/a.txt", "/docs/b.txt", "/docs/empty", "/docs/raw"]
+    );
+    assert_eq!(pages, 4);
+
+    let trace = lines(&path.join("route.jsonl"));
+    let worker_calls: Vec<_> = trace
+        .iter()
+        .filter(|line| {
+            line.get_text("event") == Some("worker.connection")
+                && line.get_text("op") == Some("store.call")
+                && line.get_bool("sent")
+        })
+        .collect();
+    assert_eq!(
+        worker_calls.len(),
+        pages,
+        "every resumed file.list page must route through host worker: {trace:?}"
+    );
+    cleanup(&home);
+}

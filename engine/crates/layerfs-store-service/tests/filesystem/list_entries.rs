@@ -67,3 +67,68 @@ fn a_listing_costs_the_same_in_a_small_and_a_large_tree() {
         "listing 40 entries costs more in the larger tree: {observed:?}"
     );
 }
+
+#[test]
+fn list_after_name_resumes_in_constant_work_and_keeps_page_pos_compat() {
+    let fixture = Fixture::new("sdk-list-after-name", |source| {
+        let dir = source.join("big");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..2000 {
+            fs::write(dir.join(format!("e{i:04}.txt")), b"x\n").unwrap();
+        }
+        1 + 2000
+    });
+
+    let mut after: Option<String> = None;
+    let mut seen = Vec::new();
+    let mut first_work = None;
+    let mut last_work = None;
+    for _ in 0..32 {
+        let mut args = vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/big")),
+            ("pageSize", SdkValue::Int(100)),
+        ];
+        if let Some(name) = &after {
+            args.push(("afterName", SdkValue::text(name)));
+        }
+        let before = fixture.work();
+        let page = fixture.call("file.list", args);
+        let work = fixture.since(before);
+        if first_work.is_none() {
+            first_work = Some(work);
+        }
+        last_work = Some(work);
+        for row in items(&page) {
+            seen.push(row.get_text("name").unwrap().to_owned());
+        }
+        match page.get_text("nextAfterName") {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 2000);
+    assert_eq!(seen[0], "e0000.txt");
+    assert_eq!(seen[1999], "e1999.txt");
+    let (first, last) = (first_work.unwrap(), last_work.unwrap());
+    assert!(
+        last.object_ids <= first.object_ids * 2 + 4,
+        "last page with afterName must read O(page) objects: first={first:?}, last={last:?}"
+    );
+
+    // Legacy pagePos remains supported.
+    let legacy = fixture.call(
+        "file.list",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/big")),
+            ("pageSize", SdkValue::Int(5)),
+            ("pagePos", SdkValue::Int(100)),
+        ],
+    );
+    let legacy_items = items(&legacy);
+    assert_eq!(legacy_items.len(), 5);
+    assert_eq!(legacy_items[0].get_text("name"), Some("e0100.txt"));
+    assert_eq!(legacy.get_text("nextAfterName"), Some("e0104.txt"));
+    fixture.cleanup();
+}

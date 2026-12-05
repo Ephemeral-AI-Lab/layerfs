@@ -951,6 +951,15 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
         }
     }
 
+    // 5. E2 file.list keyset pagination (afterName / nextAfterName) parity across limits
+    let list_base = [p(), dev(), ("path", t("/")), detail()];
+    let (list_full, _) = collect("file.list", &list_base, 100);
+    assert!(list_full.len() >= 4, "{list_full:?}");
+    for limit in [1, 2, 3] {
+        let (paged, _) = collect("file.list", &list_base, limit);
+        assert_eq!(paged, list_full, "file.list limit={limit}");
+    }
+
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
