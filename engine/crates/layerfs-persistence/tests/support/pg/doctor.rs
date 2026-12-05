@@ -117,6 +117,21 @@ impl Drop for Fixture {
         }
     }
 }
+/// The address of the server `url` names, which need not be this machine:
+/// where the byte-counting proxy forwards.
+pub fn server_addr(url: &str) -> SocketAddr {
+    use std::{net::ToSocketAddrs, str::FromStr};
+    let config = postgres::Config::from_str(url).unwrap();
+    let postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+        panic!("the test server must be reached over TCP");
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    (host.as_str(), port)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap()
+}
 pub fn resolver(host: &str, port: u16, _until: Instant) -> std::io::Result<Vec<SocketAddr>> {
     host.parse()
         .map(|ip| vec![SocketAddr::new(ip, port)])
