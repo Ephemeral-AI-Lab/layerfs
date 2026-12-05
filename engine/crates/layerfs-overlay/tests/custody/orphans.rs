@@ -781,6 +781,79 @@ fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) 
 }
 
 #[test]
+fn readlink_keeps_lookup_only_orphan_deferred() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([179; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let target = b"../target";
+    let serial = 9;
+    let symlink = Inode {
+        kind: InodeKind::Symlink,
+        mode: 0o777,
+        ..plain(serial, target.len() as u64, 1)
+    };
+    let mut cell = Cell {
+        offset: 0,
+        data: Box::new([0; CELL_BYTES]),
+        validity: Box::new([0; MASK_BYTES]),
+    };
+    cell.data[..target.len()].copy_from_slice(target);
+    for bit in 0..target.len() {
+        cell.validity[bit / 8] |= 1 << (bit % 8);
+    }
+    let created = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![symlink.clone()],
+                cell: Some((serial, cell)),
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(created).unwrap();
+    let lookup = db.observe_kernel_visit(mount, 1, None, Some(b"link"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(symlink.clone()),
+            value: (),
+        })
+    });
+    assert!(lookup.result.is_ok());
+    let removed = db
+        .apply(
+            source,
+            &Changes {
+                detached: Some(serial),
+                inodes: vec![Inode {
+                    nlink: 0,
+                    ..symlink
+                }],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(removed).unwrap();
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+
+    let before = db.diagnostics();
+    let (_, kernel) = db.read_kernel_visit(mount, serial, None, 0, 64).unwrap();
+    let local = db.source_read(source, serial, 0, 64).unwrap();
+    assert_eq!(kernel.unwrap().data, target);
+    assert_eq!(local.unwrap().data, target);
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    let work = db.diagnostics().since(&before);
+    assert!(work.statements.iter().all(|kind| kind.rows_changed == 0));
+
+    db.kernel_forget(mount, serial, 1).unwrap();
+    maintain(&db);
+    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
 fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
     let temp = Temp::new();
     let db = temp.db();
@@ -1083,7 +1156,8 @@ fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
     let mount = db.create_kernel_mount(1).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
-    let total = (MAX_DEFERRED_ORPHANS + 12) as u64;
+    let overflow = MAX_DEFERRED_ORPHANS as u64;
+    let total = MAX_DEFERRED_ORPHANS as u64 + overflow;
     for i in 0..total {
         let serial = 1000 + i;
         kernel_lookup_file(&db, mount, serial, 32);
@@ -1101,10 +1175,11 @@ fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
         mid.counts.maintenance_targets, 0,
         "overflow lookup-only orphans must not enqueue ORPHAN (byte-identical to main)"
     );
-    // Active tombstones (total) + materialized overflow generation=-1 rows (12).
-    assert_eq!(mid.counts.inode_rows, total + 12);
+    // Every unlink writes an active tombstone. Only overflow writes a
+    // generation=-1 inode row while the lookups remain held.
+    assert_eq!(mid.counts.inode_rows, total + overflow);
 
-    // FORGET in interleaved order across deferred (0..4096) and overflow (4096..4108).
+    // FORGET in interleaved order across deferred and overflow entries.
     for i in (0..total).step_by(2) {
         db.kernel_forget(mount, 1000 + i, 1).unwrap();
     }

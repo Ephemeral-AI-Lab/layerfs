@@ -80,7 +80,7 @@ impl Overlay {
         // is the active generation's freshly inserted tombstone (zero payload
         // rows, no generation-(-1) row, no cleanup_task item): reclaim purely
         // in memory without beginning a SQLite transaction.
-        if orphan.deferred.is_some() && !orphan.queued && orphan.clean_active_only {
+        if self.open.borrow().orphans.clean_active_only(serial) {
             let state = self.state()?;
             if orphan.top == state.active.0
                 && orphan.floor == state.installed
@@ -151,11 +151,9 @@ impl Overlay {
         let mut left = false;
         if matches!(own, Next::Done) {
             // An earlier descriptor or reader may have queued the orphan.
-            if orphan.queued {
-                self.finish_item(&item(ORPHAN, DOMAIN))?;
-            }
+            self.finish_item(&item(ORPHAN, DOMAIN))?;
         } else {
-            self.mark_orphan_queued(serial)?;
+            self.mark_orphan_queued(serial);
             self.enqueue(ORPHAN, serial, DOMAIN)?;
             self.wake_orphan(serial)?;
             left = true;
@@ -282,9 +280,13 @@ impl Overlay {
                 });
             }
             let mut state = self.open.borrow_mut();
-            let mut updated = state.orphans.rows.get(&serial).cloned().unwrap_or(orphan);
-            updated.top = updated.floor;
-            state.orphans.put(serial, updated);
+            state.orphans.owners.put(
+                serial,
+                Orphan {
+                    top: orphan.floor,
+                    ..orphan
+                },
+            );
         }
         Ok(step(0, 0, Next::Held))
     }
@@ -309,7 +311,7 @@ impl Overlay {
                 });
             }
         }
-        if orphan.deferred.is_some() {
+        if self.open.borrow().orphans.deferred_inode(serial).is_some() {
             {
                 let mut state = self.open.borrow_mut();
                 state.orphans.remove(serial);

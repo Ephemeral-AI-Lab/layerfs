@@ -322,11 +322,7 @@ impl Overlay {
         // No orphan row exists while this engine holds none.
         if self.orphan_seen.get() {
             if let Some(orphan) = self.orphan(key)? {
-                // Without a descriptor a removed regular file is gone.
-                if handle.is_none() && self.orphan_layer(key)?.kind == InodeKind::File {
-                    return Err(OverlayError::Missing);
-                }
-                let local = self.orphan_read(key, &orphan, offset, length)?;
+                let local = self.orphan_read(key, &orphan, offset, length, handle.is_none())?;
                 return Ok((orphan.root, local));
             }
         }

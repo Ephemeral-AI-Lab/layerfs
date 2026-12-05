@@ -2,11 +2,12 @@
 use super::directories::{CookieStore, CookieUndo, DirectoryState, OpenDisposals};
 use super::files::FileReferences;
 use super::journal::{JournalMap, OwnerTable};
-use crate::custody::orphan::Orphan;
+use crate::custody::orphan::{Orphan, MAX_DEFERRED_ORPHANS};
 use crate::{
-    BaseSource, CapturedReader, FileRead, KernelMount, LookupOwner, OpenFile, OperationOwner,
+    BaseSource, CapturedReader, FileRead, Inode, KernelMount, LookupOwner, OpenFile, OperationOwner,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct KernelReference {
@@ -22,58 +23,88 @@ pub(crate) struct KernelParent {
     pub parent: u64,
     pub name: Box<[u8]>,
 }
-/// Journaled orphan map that tracks the exact count of currently deferred
-/// (in-memory, unmaterialized) orphans alongside every `put`, `remove`, and
-/// `rollback`, so a rolled-back job always restores the count.
+#[derive(Clone)]
+struct DeferredOrphan {
+    inode: Arc<Inode>,
+    clean_active_only: bool,
+}
+
+/// Ordinary orphan owners retain their original size. Only deferred owners
+/// occupy the bounded payload index and its separate undo journal.
 #[derive(Default)]
 pub(crate) struct OrphanMap {
-    pub rows: BTreeMap<i64, Orphan>,
-    undo: Vec<(i64, Option<Orphan>)>,
-    deferred: usize,
+    pub owners: JournalMap<i64, Orphan>,
+    deferred: JournalMap<i64, DeferredOrphan>,
+    /// Payloads present at job entry plus new deferrals this job. A removed
+    /// slot remains charged until its undo entry is settled.
+    reserved: usize,
     peak_deferred: usize,
 }
 impl OrphanMap {
-    pub fn put(&mut self, key: i64, value: Orphan) {
-        let now_deferred = value.deferred.is_some();
-        let before = self.rows.insert(key, value);
-        let was_deferred = before.as_ref().is_some_and(|o| o.deferred.is_some());
-        match (was_deferred, now_deferred) {
-            (false, true) => self.deferred += 1,
-            (true, false) => self.deferred -= 1,
-            _ => {}
+    pub fn defer(&mut self, key: i64, mut inode: Inode, clean_active_only: bool) -> bool {
+        if self.reserved == MAX_DEFERRED_ORPHANS {
+            return false;
         }
-        self.undo.push((key, before));
+        self.reserved += 1;
+        inode.inherited_cutoff = inode.size;
+        inode.entries = 0;
+        inode.subdirs = 0;
+        self.deferred.put(
+            key,
+            DeferredOrphan {
+                inode: Arc::new(inode),
+                clean_active_only,
+            },
+        );
+        true
+    }
+    pub fn deferred_inode(&self, key: i64) -> Option<&Inode> {
+        self.deferred.rows.get(&key).map(|row| row.inode.as_ref())
+    }
+    pub fn clean_active_only(&self, key: i64) -> bool {
+        self.deferred
+            .rows
+            .get(&key)
+            .is_some_and(|row| row.clean_active_only)
+    }
+    pub fn mark_queued(&mut self, key: i64) {
+        if let Some(row) = self
+            .deferred
+            .rows
+            .get(&key)
+            .filter(|row| row.clean_active_only)
+        {
+            // Share the existing inode with undo. Each payload can lose
+            // fast-release eligibility once before it is removed.
+            self.deferred.put(
+                key,
+                DeferredOrphan {
+                    inode: row.inode.clone(),
+                    clean_active_only: false,
+                },
+            );
+        }
+    }
+    pub fn materialized(&mut self, key: i64) {
+        self.deferred.remove(key);
     }
     pub fn remove(&mut self, key: i64) {
-        if let Some(before) = self.rows.remove(&key) {
-            if before.deferred.is_some() {
-                self.deferred -= 1;
-            }
-            self.undo.push((key, Some(before)));
-        }
+        self.owners.remove(key);
+        self.deferred.remove(key);
     }
     pub fn commit(&mut self) {
-        self.undo.clear();
-        if self.deferred > self.peak_deferred {
-            self.peak_deferred = self.deferred;
-        }
+        self.owners.commit();
+        self.deferred.commit();
+        self.reserved = self.deferred_count();
+        self.peak_deferred = self.peak_deferred.max(self.reserved);
     }
     pub fn rollback(&mut self) {
-        for (key, before) in self.undo.drain(..).rev() {
-            let current = self.rows.remove(&key);
-            if current.as_ref().is_some_and(|o| o.deferred.is_some()) {
-                self.deferred -= 1;
-            }
-            if let Some(value) = before {
-                if value.deferred.is_some() {
-                    self.deferred += 1;
-                }
-                self.rows.insert(key, value);
-            }
-        }
+        self.owners.rollback();
+        self.deferred.rollback();
+        self.reserved = self.deferred_count();
     }
     pub fn deferred_count(&self) -> usize {
-        self.deferred
+        self.deferred.rows.len()
     }
     pub fn peak_deferred(&self) -> usize {
         self.peak_deferred
