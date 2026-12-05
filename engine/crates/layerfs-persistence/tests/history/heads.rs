@@ -1,14 +1,15 @@
 //! #506 E2/E4: the history heads of a Store file change exactly with its
-//! history and are the same in a snapshot; reading them leaves no sidecar
-//! behind on a Store nobody holds; a snapshot reports its copied bytes.
+//! history and are the same in a snapshot; a hidden path moves them though
+//! it moves no head; reading them leaves no sidecar behind on a Store
+//! nobody holds; a snapshot reports its copied bytes.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 
 use layerfs_history::records::{
-    CommitMeta, CommitOutcome, CommitRequest, CommitVia, ForkRequest, ForkSource,
-    StackInitialization,
+    CommitMeta, CommitOutcome, CommitRequest, CommitVia, ForkRequest, ForkSource, GcIntent,
+    GcIntentKind, GcScopeKind, PathRemovalKind, PathRemovalRequest, StackInitialization,
 };
-use layerfs_history::{BranchId, HistoryCatalog, HistoryCatalogConfig};
+use layerfs_history::{BranchId, HistoryCatalog, HistoryCatalogConfig, LayerStackId};
 use layerfs_persistence::{
     heads_digest, read_heads, PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles,
     SqlitePackLayout, SqlitePersistenceProfile,
@@ -123,6 +124,115 @@ fn a_retired_project_or_branch_leaves_the_backup_heads_digest() {
         "a removed project changes the digest"
     );
     assert_ne!(project_removed, live);
+}
+
+/// `project.hide_path` of `bytes` in `stack`, as the call writes it: one
+/// marker, at the project's scope. Answers what the write did.
+fn hide(
+    history: &dyn HistoryCatalog,
+    stack: LayerStackId,
+    bytes: &[u8],
+    body: u8,
+) -> PathRemovalKind {
+    let intent = GcIntent::operation(
+        [body; 16],
+        GcIntentKind::Removal,
+        GcScopeKind::Project,
+        stack.as_slice(),
+    )
+    .named(Some("proj"), None);
+    history
+        .gc_remove_path(
+            &PathRemovalRequest {
+                stack,
+                path: bytes.to_vec(),
+                removed_ms: 1_000,
+            },
+            &intent,
+        )
+        .unwrap()
+        .kind
+}
+
+/// The `visibility` line of `project` among `lines`.
+fn visibility<'a>(lines: &'a [String], project: &str) -> Option<&'a String> {
+    let prefix = format!("visibility {project} ");
+    lines.iter().find(|line| line.starts_with(&prefix))
+}
+
+/// A hidden path moves no head, so the heads alone would let an in-place
+/// restore replace a Store whose visibility changed since its backup. A
+/// project with a marker has one `visibility` line, the digest of its
+/// marker rows: every marker moves it and a removed project takes it. A
+/// project without a marker has none, so a Store that never hid a path
+/// keeps the digest its older links record.
+#[test]
+fn a_hidden_path_moves_the_backup_heads_digest() {
+    let temp = Temp::new("heads-visibility");
+    let path = temp.join("store");
+    let handles = create(&path);
+    let history = &handles.history;
+    for (id, project) in [(1, "shop"), (2, "lab")] {
+        history
+            .initialize_layerstack(&StackInitialization {
+                logical: 10,
+                stack: stack(id),
+                name: name(project),
+                scope: root(200),
+                profile: root(201),
+                genesis_root: root(1),
+            })
+            .unwrap();
+    }
+    let plain = read_heads(&path).unwrap();
+    assert_eq!(plain.len(), 2, "{plain:?}");
+    let before = heads_digest(&path).unwrap();
+
+    assert_eq!(
+        hide(history, stack(1), b"a.txt", 1),
+        PathRemovalKind::Removed
+    );
+    let hidden = read_heads(&path).unwrap();
+    assert_eq!(hidden.len(), 3, "{hidden:?}");
+    assert!(
+        plain.iter().all(|line| hidden.contains(line)),
+        "no head moves: {hidden:?}"
+    );
+    let shop = visibility(&hidden, "shop").unwrap().clone();
+    assert!(visibility(&hidden, "lab").is_none(), "{hidden:?}");
+    let once = heads_digest(&path).unwrap();
+    assert_ne!(once, before, "a hidden path changes the digest");
+
+    // the same marker written again leaves the lines as they are
+    hide(history, stack(1), b"a.txt", 2);
+    assert_eq!(read_heads(&path).unwrap(), hidden);
+    // another hidden path in the same project moves its line
+    assert_eq!(
+        hide(history, stack(1), b"b.txt", 3),
+        PathRemovalKind::Removed
+    );
+    let twice = read_heads(&path).unwrap();
+    assert_eq!(twice.len(), 3, "{twice:?}");
+    assert_ne!(visibility(&twice, "shop"), Some(&shop), "{twice:?}");
+    let both = heads_digest(&path).unwrap();
+    assert_ne!(both, once);
+
+    // a marker of another project is that project's line alone
+    assert_eq!(
+        hide(history, stack(2), b"a.txt", 4),
+        PathRemovalKind::Removed
+    );
+    let split = read_heads(&path).unwrap();
+    assert_eq!(split.len(), 4, "{split:?}");
+    assert_eq!(visibility(&split, "shop"), visibility(&twice, "shop"));
+    let lab = visibility(&split, "lab").unwrap().clone();
+
+    // a removed project leaves no line of its own
+    history.mark_stack_deleted(stack(1), 1_000).unwrap();
+    let retired = read_heads(&path).unwrap();
+    assert_eq!(retired.len(), 2, "{retired:?}");
+    assert!(visibility(&retired, "shop").is_none(), "{retired:?}");
+    assert_eq!(visibility(&retired, "lab"), Some(&lab));
 }
 
 #[test]

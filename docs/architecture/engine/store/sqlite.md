@@ -476,7 +476,7 @@ set in memory peaked at 1.73 GB.
 
 | Function | Returns | Source |
 | --- | --- | --- |
-| `read_heads(path)` | Sorted lines `stack <name> <head_layer_id>` and `branch <project> <name> <base_layer_id> <head_commit_id or ->` for live rows only, lowercase hex | [`heads.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/heads.rs) |
+| `read_heads(path)` | Sorted lines `stack <name> <head_layer_id>` and `branch <project> <name> <base_layer_id> <head_commit_id or ->`, and for a project with a `path_removed` marker `visibility <name> <digest>`; live rows only, lowercase hex | [`heads.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/heads.rs) |
 | `heads_digest(path)` | sha256 of those lines, each ending in `\n` | same |
 
 `read_heads` opens its own read-write but `query_only` connection, because
@@ -484,15 +484,22 @@ SQLite cannot open a WAL file read-only without a `-shm`. Its close may be
 SQLite's last, which checkpoints and removes `-wal`/`-shm`, so it holds the
 writer lane from before the open to after the close, as a writable session
 does (#776 C3, C4). It waits for the lane like any writer; a Store busy once
-the lane is held is reported, never retried. The heads change exactly when history changes, so
-the digest identifies a backup copy
-([Control: Backups](../../control/backups/README.md)). Both reads are filtered
-by the same §4.2 markers the catalog uses: a row named by `branch_retired`
-leaves no `branch` line, and a row named by `layer_stack_retired` leaves
-neither its `stack` line nor its Branches' lines. A soft removal is a marker,
-not a delete, so the base rows can still be present while the backup digest
-already names the visible history; `visibility_guard` scans inline SQL in
-`src` too, which is what holds `heads.rs` to that filter.
+the lane is held is reported, never retried. The lines change exactly when
+history changes or a project hides a path, so the digest identifies a backup
+copy ([Control: Backups](../../control/backups/README.md)). A hidden path
+(`project.hide_path`) moves no head: its project's `visibility` line is the
+sha256 of its marker rows (`path_key`, `path`, `frontier_serial`,
+`removed_ms`, in `path_key` order), hashed as one statement streams them, so
+the read gathers no marker. A project without a marker has no `visibility`
+line, and a marker is never removed, so a Store whose projects hide nothing
+keeps the digest a link recorded without these lines. All three reads are
+filtered by the same §4.2 markers the catalog uses: a row named by
+`branch_retired` leaves no `branch` line, and a row named by
+`layer_stack_retired` leaves neither its `stack` line nor its Branches'
+lines nor its `visibility` line. A soft removal is a marker, not a delete, so
+the base rows can still be present while the backup digest already names the
+visible history; `visibility_guard` scans inline SQL in `src` too, which is
+what holds `heads.rs` to that filter.
 
 ## Objects
 

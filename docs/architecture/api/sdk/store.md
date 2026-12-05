@@ -538,12 +538,15 @@ byte for byte. One side is always the host machine: a Store on a machine moves t
 another by `store move <store> macos-host` (or `linux-host`) first (refused `InvalidInput` naming
 that call; [`backend/sqlite/move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs)).
 `moved_bytes` is the bytes moved; the long form adds `outcome` (`moved`),
-`store`, `from`, `to` and `heads_sha256`, the digest of the Store's history
-heads, checked on the target. Progress phases: `check`, `snapshot`, `send`,
-`verify`, `install`, `record`, `retire`; `done` and `total` are bytes while a
-phase moves bytes, else null. Each step runs once and a lost worker answer
-is never resent; every refusal's message starts `store move, <phase>:` and
-carries `detail.phase`
+`store`, `from`, `to` and `heads_sha256`, the digest of the Store's heads
+and hidden paths, checked on the target. The source takes `heads` from its
+snapshot and the target computes it again from the staged copy, each with
+the LayerFS it runs, so a Store that hides a path passes `verify` only
+between two machines whose LayerFS count the heads alike. Progress phases:
+`check`, `snapshot`, `send`, `verify`, `install`, `record`, `retire`; `done`
+and `total` are bytes while a phase moves bytes, else null. Each step runs
+once and a lost worker answer is never resent; every refusal's message
+starts `store move, <phase>:` and carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 A move whose owner is gone is cleared by the same move or by `store
 remove`. It replaces `store.push` and `store.pull`, removed with no alias.
