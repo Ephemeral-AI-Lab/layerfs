@@ -383,6 +383,59 @@ fn the_matcher_agrees_with_the_syntax_on_written_and_generated_patterns() {
     assert!(checked > 100_000, "{checked}");
 }
 
+#[test]
+fn glob_uses_component_boundaries_on_deep_and_noncanonical_paths() {
+    let deep = format!("/{}", "répertoire/".repeat(128));
+    let deep_paths = [
+        format!("{deep}LICENSE"),
+        format!("{deep}missing"),
+        format!("{deep}LICENSE/extra"),
+        format!("{deep}LICENSE//"),
+    ];
+    for pattern in [
+        "LICENSE",
+        "LICEN??",
+        "/LICENSE",
+        "**LICENSE",
+        "ré*/**/LICENSE",
+    ] {
+        let pattern = pattern.to_owned();
+        let rule = Rule::glob(&pattern);
+        let rules = Rules::of(std::slice::from_ref(&pattern));
+        for path in &deep_paths {
+            assert_eq!(rule.matches_path(path), reference(&pattern, path, true));
+            assert_eq!(
+                rules.matching(path).is_some(),
+                reference(&pattern, path, false)
+            );
+        }
+    }
+
+    for pattern in ["", "/", "*", "?", "é", "a**", "**name", "a/**/name"] {
+        let pattern = pattern.to_owned();
+        let rule = Rule::glob(&pattern);
+        let rules = Rules::of(std::slice::from_ref(&pattern));
+        for path in ["", "/", "///", "a//name/", "//a/é", "/a//é/", "/a/é\n"] {
+            assert_eq!(rule.matches_path(path), reference(&pattern, path, true));
+            assert_eq!(
+                rules.matching(path).is_some(),
+                reference(&pattern, path, false)
+            );
+        }
+    }
+
+    let long = "é".repeat(1024);
+    assert!(Rule::glob("***é*").matches_path(&format!("/a/{long}/é")));
+    assert!(!Rule::glob("***x*").matches_path(&format!("/a/{long}/é")));
+
+    let rules = Rules::of(&["LICENSE".into(), "!LICENSE/extra".into()]);
+    assert_eq!(
+        rules.matching("/d/LICENSE/extra").unwrap().pattern,
+        "LICENSE"
+    );
+    assert!(rules.matching("/LICENSE/extra/child").is_none());
+}
+
 /// #273: a load keeps only rule and include lines of each file. Comments,
 /// blank and indented lines, an include written inside a comment and a
 /// comment-heavy include leave the reads and the rules as literal inlining

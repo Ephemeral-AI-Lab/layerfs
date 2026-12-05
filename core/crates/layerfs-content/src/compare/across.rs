@@ -254,6 +254,7 @@ impl PathAcross {
         let trees = open_roots(reader, roots, work)?;
         let mut window = Window {
             path: self,
+            slots: FirstSlots::default(),
             values: HashMap::new(),
             bindings: HashMap::new(),
         };
@@ -337,9 +338,39 @@ struct Needs {
     bindings: BTreeSet<(ObjectId, usize)>,
 }
 
+/// The first index of each name, shared by every version and evaluation round.
+#[derive(Default)]
+struct FirstSlots<'p> {
+    by_name: HashMap<&'p PathName, usize>,
+    by_index: Vec<usize>,
+}
+
+impl<'p> FirstSlots<'p> {
+    fn first(&mut self, names: &'p [PathName], index: usize) -> usize {
+        if let Some(&first) = self.by_index.get(index) {
+            return first;
+        }
+        // A shallow walk or early miss can scan a few names without allocating.
+        if index < 4 {
+            return names[..index]
+                .iter()
+                .position(|name| *name == names[index])
+                .unwrap_or(index);
+        }
+        // Index only the prefix any version actually reached.
+        while self.by_index.len() <= index {
+            let next = self.by_index.len();
+            let first = *self.by_name.entry(&names[next]).or_insert(next);
+            self.by_index.push(first);
+        }
+        self.by_index[index]
+    }
+}
+
 /// One batched window: the values and bindings it has read.
 struct Window<'p> {
     path: &'p PathAcross,
+    slots: FirstSlots<'p>,
     /// `(inode table root, serial)` → value, absence included.
     values: HashMap<(ObjectId, u64), Option<InodeValue>>,
     /// `(directory root, component index)` → binding, absence included.
@@ -392,7 +423,12 @@ impl Window<'_> {
     /// read, the walk goes on along the predicted chain, so the deeper misses
     /// of the same version join the same directory demand; such a
     /// speculative walk only collects bindings and never answers.
-    fn step(&self, tree: &TreeTable, memo: &DirectoryMemo, needs: &mut Needs) -> Option<Walked> {
+    fn step(
+        &mut self,
+        tree: &TreeTable,
+        memo: &DirectoryMemo,
+        needs: &mut Needs,
+    ) -> Option<Walked> {
         let names = &self.path.names;
         let mut speculative = false;
         let mut serial = tree.root_serial();
@@ -410,7 +446,7 @@ impl Window<'_> {
             let Some(directory) = directory else {
                 return (!speculative).then_some((PathAnswer::Absent, serials));
             };
-            let slot = self.slot(index);
+            let slot = self.slots.first(names, index);
             let known = self
                 .bindings
                 .get(&(directory.content_root, slot))
@@ -448,16 +484,6 @@ impl Window<'_> {
             PathAnswer::Entry(EntryFacts { serial, value })
         });
         Some((answer, serials))
-    }
-
-    /// The first component index with this component's name, so a repeated
-    /// name in one directory is read once.
-    fn slot(&self, index: usize) -> usize {
-        let names = &self.path.names;
-        names
-            .iter()
-            .position(|name| *name == names[index])
-            .unwrap_or(index)
     }
 
     fn read_values(

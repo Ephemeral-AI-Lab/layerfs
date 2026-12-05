@@ -10,7 +10,7 @@
 use super::{super::root, walk};
 use crate::lookup;
 use crate::store::{PortError, Store};
-use layerfs_content::compare::EntryFacts;
+use layerfs_content::compare::{memo::Memo, EntryFacts};
 use layerfs_content::merge::Rule;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::AuthenticatedObjects;
@@ -218,15 +218,15 @@ impl Visibility {
     /// matches: the `removed_count` of a glob, independent of the page. It
     /// counts every hidden entry the glob would otherwise return, at any depth
     /// under the query root, not only the root's direct children: the pattern
-    /// decides which descendants are results. A listing's `hidden_children`
-    /// does the same for its direct entries. Only hidden subtrees are walked,
-    /// so a snapshot with no marker counts nothing.
+    /// and the query exclusion decide which descendants are results. Only
+    /// eligible hidden subtrees are walked.
     pub fn hidden_matches(
         &self,
         pages: &dyn AuthenticatedObjects,
         snap: &root::Snap,
         path: &str,
         pattern: &str,
+        excluded: impl Fn(&str) -> bool,
     ) -> Result<i64, SdkRefusal> {
         if self.markers.is_empty() {
             return Ok(0);
@@ -252,6 +252,9 @@ impl Visibility {
                 continue;
             }
             let full = format!("/{relative}");
+            if excluded(&full) {
+                continue;
+            }
             let Some(entry) = root::find(pages, &snap.tree, &full)? else {
                 continue;
             };
@@ -267,12 +270,21 @@ impl Visibility {
                 // reaches them, so walk the hidden subtree and count each
                 // match; `found` deduplicates a marker on a descendant.
                 walked.push(relative.to_owned());
-                walk::walk_within(pages, snap, &full, None, |child, _| {
-                    if rule.matches_path(child) {
-                        found.insert(child.to_owned());
-                    }
-                    Ok(true)
-                })?;
+                walk::walk_excluding(
+                    Memo::new(pages),
+                    snap,
+                    &full,
+                    entry,
+                    None,
+                    false,
+                    &excluded,
+                    |child, _| {
+                        if rule.matches_path(child) {
+                            found.insert(child.to_owned());
+                        }
+                        Ok(true)
+                    },
+                )?;
             }
         }
         Ok(found.len() as i64)
