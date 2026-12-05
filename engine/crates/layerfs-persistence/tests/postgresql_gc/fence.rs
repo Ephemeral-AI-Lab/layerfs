@@ -474,33 +474,21 @@ fn init_and_merge_are_project_holders() {
         .unwrap();
 }
 
-/// #263 on PostgreSQL: the marker is written only while the heads the
-/// caller checked are the project's heads. A Branch that appears after the
-/// check refuses the marker after its epoch bump, and nothing stays written.
+/// #263 on PostgreSQL: the marker is written only while every head of the
+/// project is one the caller checked. A Commit after the check refuses the
+/// marker after its epoch bump, and nothing stays written; a Branch forked
+/// since at a checked head is accepted.
 #[test]
 fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
     let Some(url) = url() else { return };
     let schema = Schema::new(url, "admission_checked_heads");
     let binding = binding("admission_checked_heads");
     let handles = schema.create(&binding, CURSOR);
-    let (project_id, _branch, _genesis) = project(&handles.history, 1);
+    let (project_id, branch, _genesis) = project(&handles.history, 1);
     assert_eq!(epoch(&mut schema.admin(), project_id), 0);
     let was = checked(&handles.history, project_id);
-    let head = handles
-        .history
-        .layer_stack(project_id)
-        .unwrap()
-        .unwrap()
-        .head_layer;
-    handles
-        .history
-        .fork(&ForkRequest {
-            stack: project_id,
-            branch: branch_id(2),
-            name: name("late"),
-            source: ForkSource::Layer(head),
-        })
-        .unwrap();
+    // `work` commits after the caller's check: a tree the check never saw.
+    commit(&handles.history, branch, 9);
 
     let refusal = handles
         .history
@@ -519,14 +507,27 @@ fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
     assert_eq!(markers, 0);
     assert_eq!(epoch(&mut schema.admin(), project_id), 0);
 
-    // With the heads as they are now, the marker is written.
+    // The caller checks again; a Branch then forked at main's head, a
+    // checked head, adds no unchecked tree, and the marker is written.
+    let current = checked(&handles.history, project_id);
+    let head = handles
+        .history
+        .layer_stack(project_id)
+        .unwrap()
+        .unwrap()
+        .head_layer;
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: project_id,
+            branch: branch_id(2),
+            name: name("late"),
+            source: ForkSource::Layer(head),
+        })
+        .unwrap();
     let outcome = handles
         .history
-        .gc_remove_path(
-            &path_request(project_id),
-            &checked(&handles.history, project_id),
-            &removal(project_id, 5),
-        )
+        .gc_remove_path(&path_request(project_id), &current, &removal(project_id, 5))
         .unwrap();
     assert_eq!(outcome.kind, PathRemovalKind::Removed);
     assert_eq!(epoch(&mut schema.admin(), project_id), 1);

@@ -280,7 +280,7 @@ never unhidden) and no Store that hides a path: back it up again first.
 | `InUse` | a process holds the Store, a Sandbox of it is recorded (the next field `sandboxes` names them; when no process holds it the `fix` removes them, as `store.move`'s), or its `-wal`/`-shm` exists |
 | `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download |
 | `Exists` | a Store of that name was made during the download |
-| `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read |
+| `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 
 ### backup.doctor
 

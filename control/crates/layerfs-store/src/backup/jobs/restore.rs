@@ -343,8 +343,23 @@ impl Staging {
         let random = layerfs_home::record::token::random()?;
         let parent = home.join("store");
         let dir = parent.join(format!(".restore-{}", hex(&random[..12])));
+        // a home moved since this call began (`home.move` saw no restore
+        // yet) is refused here, before and again under the home lock, rather
+        // than remade at the old path with a download in it
+        let moved = || {
+            refused(
+                "Failed",
+                format!("{} is no longer a LayerFS home; it moved", home.display()),
+            )
+        };
+        if !home.join("layerfs.json").is_file() {
+            return Err(moved());
+        }
         // under the home lock no folder is between its creation and its lock
         let _lock = layerfs_home::lock::home::take(home)?;
+        if !home.join("layerfs.json").is_file() {
+            return Err(moved());
+        }
         sweep(&parent);
         disk::private_dir(&dir)?;
         let lock = OpenOptions::new()

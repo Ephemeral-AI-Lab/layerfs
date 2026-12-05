@@ -119,7 +119,12 @@ fn hold_role_locked(root: &Path, store: &str, role: Option<&str>) -> Result<Leas
             text.push_str(role);
         }
         text.push('\n');
-        std::fs::write(&path, text).map_err(failed)?;
+        if let Err(error) = std::fs::write(&path, text) {
+            // a write that made the file and then failed (a full disk)
+            // leaves no lease file another process would count as held
+            let _ = std::fs::remove_file(&path);
+            return Err(failed(error));
+        }
     }
     *held.entry(path.clone()).or_insert(0) += 1;
     Ok(Lease { path: Some(path) })

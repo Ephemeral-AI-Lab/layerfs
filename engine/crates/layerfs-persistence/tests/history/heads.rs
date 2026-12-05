@@ -15,7 +15,7 @@ use layerfs_persistence::{
     SqlitePackLayout, SqlitePersistenceProfile,
 };
 use layerfs_storage::StoragePolicy;
-use support::{branch_id, name, root, stack, Temp};
+use support::{branch_id, checked, name, root, stack, Temp};
 
 const BINDING: &[u8] = b"heads-binding";
 const CURSOR: [u8; 32] = [41; 32];
@@ -148,6 +148,7 @@ fn hide(
                 path: bytes.to_vec(),
                 removed_ms: 1_000,
             },
+            &checked(history, stack),
             &intent,
         )
         .unwrap()

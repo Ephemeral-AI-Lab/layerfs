@@ -251,30 +251,23 @@ fn init_and_merge_are_project_holders() {
         .unwrap();
 }
 
-/// #263: the marker is written only while the heads the caller checked are
-/// still the project's heads. A Branch that appears after the check refuses
-/// the marker `Conflict` and writes nothing; the heads as they are then, in
-/// any order, are accepted.
+/// #263: the marker is written only while every head of the project is one
+/// the caller checked. A Commit after the check moves a head to a tree the
+/// caller never saw: the marker is refused `Conflict` and nothing is
+/// written. A Branch forked since at a checked head adds no unchecked tree:
+/// the marker is written, whatever order the heads are named in.
 #[test]
 fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
     let temp = Temp::new("admission-checked-heads");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
-    let (project_id, _branch) = project(&history);
+    let (project_id, branch) = project(&history);
     assert_eq!(epoch(&path, project_id), 0);
     let was = checked(&history, project_id);
     assert_eq!(was.len(), 2, "main's head and `work`'s");
 
-    // A second Branch appears after the caller's check.
-    let head = history.layer_stack(project_id).unwrap().unwrap().head_layer;
-    history
-        .fork(&layerfs_history::records::ForkRequest {
-            stack: project_id,
-            branch: branch_id(2),
-            name: name("late"),
-            source: layerfs_history::records::ForkSource::Layer(head),
-        })
-        .unwrap();
+    // `work` commits after the caller's check: a tree the check never saw.
+    support::pg::commit(&history, branch, 9);
     let refusal = history
         .gc_remove_path(&path_request(project_id), &was, &removal(project_id, 4))
         .unwrap_err();
@@ -291,8 +284,18 @@ fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
     assert_eq!(markers, 0);
     assert_eq!(epoch(&path, project_id), 0);
 
-    // With the heads as they are now, in any order, the marker is written.
+    // The caller checks again; a Branch then forked at main's head, a
+    // checked head, adds no unchecked tree, and the marker is written.
     let mut current = checked(&history, project_id);
+    let head = history.layer_stack(project_id).unwrap().unwrap().head_layer;
+    history
+        .fork(&layerfs_history::records::ForkRequest {
+            stack: project_id,
+            branch: branch_id(2),
+            name: name("late"),
+            source: layerfs_history::records::ForkSource::Layer(head),
+        })
+        .unwrap();
     current.reverse();
     let outcome = history
         .gc_remove_path(&path_request(project_id), &current, &removal(project_id, 5))

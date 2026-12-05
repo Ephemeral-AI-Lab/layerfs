@@ -415,7 +415,7 @@ Nothing copies a home.
    no restore folder's lock held (backup.restore), no host-machine
    Sandbox with a runtime id or op (the host environment only
    while a daemon of it runs)                          else InUse, no effect
-   rename each own entry into <to> (layerfs.json last)
+   rename each own entry into <to> (layerfs.json, then layerfs.lock, last)
      a rename fails -> put back what moved, Failed
    rewrite paths into moved entries:
      machine/*/record.json      daemon, image_archive

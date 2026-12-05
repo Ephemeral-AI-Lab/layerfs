@@ -1357,8 +1357,8 @@ measured with `log_statement=all` on the private test server, and pinned):
   is either wholly visible (the row is filtered: `Missing`) or wholly not
   (the `FOR SHARE` re-check sees the new epoch: `Conflict`). The probe and
   re-read existed only to close the gap between two snapshots. That marker's
-  own transaction (`project.hide_path`) checks, after its bump, that the
-  project's heads are the heads its caller validated the path against (main's
+  own transaction (`project.hide_path`) checks, after its bump, that each of
+  the project's heads is one its caller validated the path against (main's
   head Layer and every live Branch head), and refuses `Conflict("project
   heads")` otherwise, with nothing written. It reads both after the bump, the
   stack row included, since each statement has its own snapshot: after the

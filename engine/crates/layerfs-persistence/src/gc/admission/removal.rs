@@ -176,8 +176,8 @@ pub(crate) fn delete_stack(
 
 /// `project.hide_path`: admission first, then the marker and epoch bump in
 /// the same write transaction. `checked` names the heads the caller
-/// validated the path against: the marker is written only while they still
-/// are the project's heads.
+/// validated the path against: the marker is written only while every head
+/// of the project is one of them.
 pub(crate) fn remove_path(
     provider: &HistoryProvider,
     request: &PathRemovalRequest,
@@ -257,9 +257,14 @@ pub(crate) fn remove_path(
         // snapshot, and after the bump no writer can commit a new head
         // before this transaction ends (its `confirm` re-check needs the row
         // this one holds); SQLite's `BEGIN IMMEDIATE` admits no writer.
+        // Every head must be one the caller checked; a Branch removed since,
+        // or forked since at a checked head, adds no unchecked tree.
         let mut checked = checked.to_vec();
         checked.sort_unstable();
-        if heads(tx, request.stack)? != checked {
+        if heads(tx, request.stack)?
+            .iter()
+            .any(|head| checked.binary_search(head).is_err())
+        {
             return Err(HistoryError::Conflict("project heads"));
         }
         let frontier = position::high_water(tx)?;
@@ -300,7 +305,7 @@ pub(crate) fn remove_path(
 }
 
 /// The heads a read of the project sees: its stack's head Layer and every
-/// live Branch's head, sorted. Called after the marker transaction's epoch
+/// live Branch's head. Called after the marker transaction's epoch
 /// bump, so the stack row is read there too.
 fn heads(tx: &Transaction<'_>, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
     let record =
@@ -324,7 +329,6 @@ fn heads(tx: &Transaction<'_>, stack: LayerStackId) -> HistoryResult<Vec<NodeId>
         }
         from = last;
     }
-    heads.sort_unstable();
     Ok(heads)
 }
 

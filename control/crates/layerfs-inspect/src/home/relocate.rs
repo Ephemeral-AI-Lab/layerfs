@@ -346,9 +346,17 @@ fn nothing_runs(home: &Path) -> Result<()> {
 /// Renames each entry into `to`; when one fails, the ones already moved
 /// are put back and the failure is answered.
 fn rename_all(from: &Path, to: &Path, names: &[String]) -> Result<()> {
-    // `layerfs.json` last: until it moves, the old path is still the home
-    let mut ordered: Vec<&String> = names.iter().filter(|n| *n != "layerfs.json").collect();
-    ordered.extend(names.iter().filter(|n| *n == "layerfs.json"));
+    // `layerfs.json`, then `layerfs.lock`, last: until `layerfs.json` moves
+    // the old path is still the home, and the lock this move holds stays at
+    // that path until then, so another process taking the old home's lock
+    // waits for this move, or makes a new lock where `layerfs.json` is gone
+    let last = |name: &str| match name {
+        "layerfs.json" => 1,
+        "layerfs.lock" => 2,
+        _ => 0,
+    };
+    let mut ordered: Vec<&String> = names.iter().collect();
+    ordered.sort_by_key(|name| last(name));
     for (done, name) in ordered.iter().enumerate() {
         if let Err(error) = std::fs::rename(from.join(name), to.join(name)) {
             let mut message = format!("moving {name}: {error}; nothing moved");
