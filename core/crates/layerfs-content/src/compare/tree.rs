@@ -14,7 +14,7 @@ use super::pages::{difference, DifferenceWork};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
-use crate::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
+use crate::filesystem::tree::directory::read::{list_after, visit_after, DirectoryReadWork};
 use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::format::{CompactDirectory, CompactInodes};
 use crate::filesystem::tree::pages::DirectoryRoot;
@@ -23,7 +23,7 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Names one listing request returns.
 const LISTING_WINDOW: usize = 256;
-/// At most sixteen name windows share one batched child-kind lookup.
+/// At most sixteen name windows (4,096 names) share one batched child-kind lookup.
 const KIND_WINDOW: usize = LISTING_WINDOW * 16;
 
 /// One checked root's inode table, decoded once.
@@ -498,49 +498,55 @@ pub fn locate(
         let Some(value) = tree.value(reader, directory)? else {
             continue;
         };
-        let mut after = None;
+        let remaining = limit - listed;
         let mut children = Vec::new();
-        let mut work = DirectoryReadWork::default();
-        loop {
-            let page = list_after(
-                reader,
-                DirectoryRoot(value.content_root),
-                after.as_ref(),
-                LISTING_WINDOW,
-                LISTING_WINDOW * 300,
-                &mut work,
-            )?;
-            for (name, serial) in &page.entries {
-                if wanted.contains(serial) {
-                    found.entry(*serial).or_insert_with(|| join(&path, name));
+        let classify = |children: &mut Vec<(PathName, u64)>,
+                        queue: &mut VecDeque<(u64, String)>|
+         -> ContentResult<()> {
+            if children.is_empty() || queue.len() == remaining {
+                return Ok(());
+            }
+            let serials: Vec<_> = children.iter().map(|(_, serial)| *serial).collect();
+            let values = tree.values(reader, &serials)?;
+            for ((name, serial), value) in children.drain(..).zip(values) {
+                if value.is_some_and(|value| value.kind == InodeKind::Directory) {
+                    queue.push_back((serial, join(&path, &name)));
+                    if queue.len() == remaining {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        visit_after(
+            reader,
+            DirectoryRoot(value.content_root),
+            None,
+            &mut DirectoryReadWork::default(),
+            |name, serial| {
+                if wanted.contains(&serial) {
+                    found.entry(serial).or_insert_with(|| join(&path, name));
                     if found.len() == wanted.len() {
-                        return Ok(found);
+                        return Ok(false);
                     }
                 }
-            }
-            // Name matches stop on their own page. Classify remaining children
-            // in bounded groups so a late hit or miss on a remote Store does
-            // not demand the inode table anew for every name window.
-            if queue.len() < limit - listed {
-                children.extend(page.entries);
-                if children.len() >= KIND_WINDOW || page.continuation.is_none() {
-                    let serials: Vec<_> = children.iter().map(|(_, serial)| *serial).collect();
-                    for ((name, serial), value) in
-                        children.drain(..).zip(tree.values(reader, &serials)?)
-                    {
-                        if value.is_some_and(|value| value.kind == InodeKind::Directory) {
-                            queue.push_back((serial, join(&path, &name)));
-                            if queue.len() == limit - listed {
-                                break;
-                            }
-                        }
-                    }
+                // Name matches stop on their own name. Classify remaining
+                // children in bounded groups so a late hit or miss on a remote
+                // Store does not demand the inode table anew for every name
+                // window. A full group waits for the next name, so a hit there
+                // that completes the request pays no lookup.
+                if children.len() == KIND_WINDOW {
+                    classify(&mut children, &mut queue)?;
                 }
-            }
-            match page.continuation {
-                Some(next) => after = Some(next),
-                None => break,
-            }
+                if queue.len() < remaining {
+                    children.push((name.clone(), serial));
+                }
+                Ok(true)
+            },
+        )?;
+        if found.len() < wanted.len() {
+            classify(&mut children, &mut queue)?;
         }
     }
     Ok(found)

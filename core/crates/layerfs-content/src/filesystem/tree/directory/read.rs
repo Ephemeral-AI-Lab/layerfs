@@ -229,8 +229,42 @@ pub fn list_after_bytes(
     if max_entries == 0 || max_bytes == 0 {
         return Err(ContentError::InvalidRecord("listing limit"));
     }
-    let mut entries: Vec<(PathName, u64)> = Vec::new();
+    let mut page = ListingPage {
+        entries: Vec::new(),
+        continuation: None,
+    };
     let mut bytes = 0_usize;
+    visit_after(reader, root, after, work, |name, serial| {
+        let width = NAME_LENGTH_BYTES + DIRECTORY_LEAF_SERIAL_BYTES + name.as_bytes().len();
+        if bytes + width > max_bytes || page.entries.len() == max_entries {
+            // One row must fit: an empty page with no continuation is
+            // what an exhausted directory looks like, and reporting it
+            // for a bound the caller set too low would be a lie.
+            let Some((last, _)) = page.entries.last() else {
+                return Err(ContentError::ObjectLimitExceeded {
+                    limit: max_bytes,
+                    actual: width,
+                });
+            };
+            page.continuation = Some(last.clone());
+            return Ok(false);
+        }
+        bytes += width;
+        page.entries.push((name.clone(), serial));
+        Ok(true)
+    })?;
+    Ok(page)
+}
+
+/// Visits names in byte order after a cursor its caller checked. The traversal keeps its
+/// directory-page stack until the last name or the callback's first false.
+pub(crate) fn visit_after(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    after: Option<&[u8]>,
+    work: &mut DirectoryReadWork,
+    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
+) -> ContentResult<()> {
     let mut stack: Vec<(ObjectId, bool, Option<PathName>)> = vec![(root.0, true, None)];
     while let Some((id, root_page, maximum)) = stack.pop() {
         if after
@@ -248,34 +282,9 @@ pub fn list_after_bytes(
                 if after.is_some_and(|cursor| entry.key.as_bytes() <= cursor) {
                     continue;
                 }
-                let width =
-                    NAME_LENGTH_BYTES + DIRECTORY_LEAF_SERIAL_BYTES + entry.key.as_bytes().len();
-                if bytes + width > max_bytes {
-                    // One row must fit: an empty page with no continuation is
-                    // what an exhausted directory looks like, and reporting it
-                    // for a bound the caller set too low would be a lie.
-                    if entries.is_empty() {
-                        return Err(ContentError::ObjectLimitExceeded {
-                            limit: max_bytes,
-                            actual: width,
-                        });
-                    }
-                    return Ok(ListingPage {
-                        continuation: entries.last().map(|(name, _)| name.clone()),
-                        entries,
-                    });
+                if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+                    return Ok(());
                 }
-                if entries.len() == max_entries {
-                    return Ok(ListingPage {
-                        continuation: entries.last().map(|(name, _)| name.clone()),
-                        entries,
-                    });
-                }
-                bytes += width;
-                entries.push((
-                    entry.key.clone(),
-                    entry.value.expect("directory leaf value"),
-                ));
             }
             continue;
         }
@@ -289,10 +298,7 @@ pub fn list_after_bytes(
             ));
         }
     }
-    Ok(ListingPage {
-        entries,
-        continuation: None,
-    })
+    Ok(())
 }
 
 /// The checks a read applies to one decoded page where it found it: the

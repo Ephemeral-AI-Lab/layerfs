@@ -208,3 +208,21 @@ fn locate_keeps_the_breadth_first_representative_and_directory_budget() {
         "/b/shallow"
     );
 }
+
+#[test]
+fn locate_descends_into_a_directory_on_either_side_of_a_full_kind_group() {
+    use layerfs_content::compare::{locate, TreeTable};
+    // 4,096 children share one child-kind lookup.
+    for files in [4095, 4096, 4097] {
+        let mut shape = Shape::new();
+        for i in 0..files {
+            shape.file(ROOT, &format!("{i:05}"));
+        }
+        let holder = shape.dir(ROOT, "zz");
+        let target = shape.file(holder, "target");
+        let tree = shape.build();
+        let table = TreeTable::open(&tree.store, tree.root).unwrap();
+        let paths = locate(&tree.store, &table, &[target].into(), 4096).unwrap();
+        assert_eq!(paths[&target], "/zz/target", "{files} files before it");
+    }
+}
