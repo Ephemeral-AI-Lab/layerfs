@@ -1331,7 +1331,15 @@ measured with `log_statement=all` on the private test server, and pinned):
   removal marker bumps the epoch and writes its row in one transaction, so it
   is either wholly visible (the row is filtered: `Missing`) or wholly not
   (the `FOR SHARE` re-check sees the new epoch: `Conflict`). The probe and
-  re-read existed only to close the gap between two snapshots.
+  re-read existed only to close the gap between two snapshots. That marker's
+  own transaction (`project.hide_path`) checks, after its bump, that the
+  project's heads are the heads its caller validated the path against (main's
+  head Layer and every live Branch head), and refuses `Conflict("project
+  heads")` otherwise, with nothing written. It reads both after the bump, the
+  stack row included, since each statement has its own snapshot: after the
+  bump no writer can commit a new head before the transaction ends, so the
+  heads it reads are the ones its marker is written for (SQLite too, under
+  `BEGIN IMMEDIATE`).
 - (e) [Lane barrier](#lane-barrier).
 - (f) `validate_candidate` checks the candidate from the objects its
   construction built (`ConstructedObjects`, through `captured.rs` `Built` and

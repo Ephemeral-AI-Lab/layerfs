@@ -22,7 +22,7 @@ use support::pg::{
     Schema,
 };
 use support::root;
-use support::{branch_id, name};
+use support::{branch_id, checked, name};
 
 const CURSOR: [u8; 32] = [78; 32];
 
@@ -377,7 +377,11 @@ fn a_mount_blocks_all_three_removals_until_released() {
     assert!(matches!(
         handles
             .history
-            .gc_remove_path(&path_request(project_id), &removal(project_id, 4))
+            .gc_remove_path(
+                &path_request(project_id),
+                &checked(&handles.history, project_id),
+                &removal(project_id, 4),
+            )
             .unwrap_err(),
         HistoryError::MountsActive(_)
     ));
@@ -398,7 +402,11 @@ fn a_mount_blocks_all_three_removals_until_released() {
 
     let outcome = handles
         .history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 4))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&handles.history, project_id),
+            &removal(project_id, 4),
+        )
         .unwrap();
     assert_eq!(outcome.kind, PathRemovalKind::Removed);
     assert_eq!(epoch(&mut schema.admin(), project_id), 1);
@@ -443,7 +451,11 @@ fn init_and_merge_are_project_holders() {
         .unwrap();
     let refusal = handles
         .history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 8))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&handles.history, project_id),
+            &removal(project_id, 8),
+        )
         .unwrap_err();
     let HistoryError::BusyOp(state) = &refusal else {
         panic!("a merge is a Busy operation, not a mount: {refusal:?}");
@@ -454,8 +466,70 @@ fn init_and_merge_are_project_holders() {
 
     handles
         .history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 8))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&handles.history, project_id),
+            &removal(project_id, 8),
+        )
         .unwrap();
+}
+
+/// #263 on PostgreSQL: the marker is written only while the heads the
+/// caller checked are the project's heads. A Branch that appears after the
+/// check refuses the marker after its epoch bump, and nothing stays written.
+#[test]
+fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "admission_checked_heads");
+    let binding = binding("admission_checked_heads");
+    let handles = schema.create(&binding, CURSOR);
+    let (project_id, _branch, _genesis) = project(&handles.history, 1);
+    assert_eq!(epoch(&mut schema.admin(), project_id), 0);
+    let was = checked(&handles.history, project_id);
+    let head = handles
+        .history
+        .layer_stack(project_id)
+        .unwrap()
+        .unwrap()
+        .head_layer;
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: project_id,
+            branch: branch_id(2),
+            name: name("late"),
+            source: ForkSource::Layer(head),
+        })
+        .unwrap();
+
+    let refusal = handles
+        .history
+        .gc_remove_path(&path_request(project_id), &was, &removal(project_id, 4))
+        .unwrap_err();
+    assert!(
+        matches!(refusal, HistoryError::Conflict("project heads")),
+        "{refusal:?}"
+    );
+    // Nothing stayed written: no marker, and the epoch did not move.
+    let mut admin = schema.admin();
+    let markers: i64 = admin
+        .query_one("SELECT count(*) FROM \"path_removed\"", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(markers, 0);
+    assert_eq!(epoch(&mut schema.admin(), project_id), 0);
+
+    // With the heads as they are now, the marker is written.
+    let outcome = handles
+        .history
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&handles.history, project_id),
+            &removal(project_id, 5),
+        )
+        .unwrap();
+    assert_eq!(outcome.kind, PathRemovalKind::Removed);
+    assert_eq!(epoch(&mut schema.admin(), project_id), 1);
 }
 
 /// #776 G3 on PostgreSQL: merges into different Branches share the project;
@@ -1758,7 +1832,11 @@ fn path_epoch_order_pg() {
         .unwrap();
     let outcome = handles
         .history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 42))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&handles.history, project_id),
+            &removal(project_id, 42),
+        )
         .expect("the shipped order satisfies both triggers");
     assert_eq!(outcome.kind, PathRemovalKind::Removed);
     let frontier: i64 = admin

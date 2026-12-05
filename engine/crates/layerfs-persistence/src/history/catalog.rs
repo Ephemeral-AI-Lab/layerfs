@@ -514,9 +514,10 @@ impl HistoryCatalog for HistoryProvider {
     fn gc_remove_path(
         &self,
         request: &PathRemovalRequest,
+        checked: &[NodeId],
         intent: &GcIntent,
     ) -> HistoryResult<PathRemovalOutcome> {
-        super::super::gc::admission::intents::remove_path(self, request, intent)
+        super::super::gc::admission::intents::remove_path(self, request, checked, intent)
     }
 
     fn gc_intents(&self, scope_kind: GcScopeKind, scope_id: &[u8]) -> HistoryResult<Vec<GcIntent>> {

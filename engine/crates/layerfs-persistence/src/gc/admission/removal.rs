@@ -4,7 +4,7 @@
 //! boundary guard's length limit; the items are the module's own.
 
 use super::intents::*;
-use layerfs_history::Liveness;
+use layerfs_history::{Liveness, NodeId};
 
 /// The admission every removal runs before its marker, inside the marker's
 /// own write transaction. On PostgreSQL it takes the Store key shared, the
@@ -175,10 +175,13 @@ pub(crate) fn delete_stack(
 }
 
 /// `project.hide_path`: admission first, then the marker and epoch bump in
-/// the same write transaction.
+/// the same write transaction. `checked` names the heads the caller
+/// validated the path against: the marker is written only while they still
+/// are the project's heads.
 pub(crate) fn remove_path(
     provider: &HistoryProvider,
     request: &PathRemovalRequest,
+    checked: &[NodeId],
     intent: &GcIntent,
 ) -> HistoryResult<PathRemovalOutcome> {
     let postgres = postgres(provider);
@@ -249,6 +252,16 @@ pub(crate) fn remove_path(
                 return Err(HistoryError::Conflict("project epoch"));
             }
         }
+        // Both reads run after the epoch bump, so these are the heads the
+        // marker is written for: on PostgreSQL each statement has its own
+        // snapshot, and after the bump no writer can commit a new head
+        // before this transaction ends (its `confirm` re-check needs the row
+        // this one holds); SQLite's `BEGIN IMMEDIATE` admits no writer.
+        let mut checked = checked.to_vec();
+        checked.sort_unstable();
+        if heads(tx, request.stack)? != checked {
+            return Err(HistoryError::Conflict("project heads"));
+        }
         let frontier = position::high_water(tx)?;
         paths::mark(
             tx,
@@ -284,6 +297,35 @@ pub(crate) fn remove_path(
         }
     }
     result
+}
+
+/// The heads a read of the project sees: its stack's head Layer and every
+/// live Branch's head, sorted. Called after the marker transaction's epoch
+/// bump, so the stack row is read there too.
+fn heads(tx: &Transaction<'_>, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
+    let record =
+        layerstack::layer_stack(tx, stack)?.ok_or(HistoryError::Missing(Missing::LayerStack))?;
+    let mut heads = vec![NodeId::Layer(record.head_layer)];
+    let mut from = String::new();
+    loop {
+        let limit = layerfs_history::records::MAXIMUM_PAGE_RECORDS;
+        let page = branch::branches_from(tx, stack, &from, from.is_empty(), limit)?;
+        let full = page.len() == usize::from(limit);
+        let Some(last) = page.last().map(|record| record.name.as_str().to_owned()) else {
+            break;
+        };
+        heads.extend(page.into_iter().map(|record| {
+            record
+                .head_commit
+                .map_or(NodeId::Layer(record.base_layer), NodeId::Commit)
+        }));
+        if !full {
+            break;
+        }
+        from = last;
+    }
+    heads.sort_unstable();
+    Ok(heads)
 }
 
 /// Every live intent recorded at one scope, for `store.status` and tests.
