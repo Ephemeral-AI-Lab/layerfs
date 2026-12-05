@@ -71,8 +71,13 @@ issue(rev) -> pending     reply sent or lost
 ```text
 last unlink (nlink 0) of serial s
   nothing holds s ----------------> queue SERIAL_RETIRE(s, active)
-  a descriptor, reader or lookup holds s:
-    orphans[s] = Orphan{root, top=active, floor=installed}
+  lookup only holds s, deferred count < 4,096:
+    orphans[s] = Orphan{root, top=active, floor=installed, deferred=Some(inode)}
+    no fs_inode(-1) row, no ORPHAN item
+    FORGET (clean active-only, unheld): remove from orphans in memory (no txn)
+    open / read / write / SETATTR / migration: materialize fs_inode(-1) first
+  descriptor/reader holds s, or deferred count >= 4,096:
+    orphans[s] = Orphan{root, top=active, floor=installed, deferred=None}
     insert fs_inode(s, generation -1)  (metadata and size, no byte copy)
     descriptor or reader holds it -> queue ORPHAN(s)
 ORPHAN steps (held)   move one page of the newest lower layer into
@@ -86,6 +91,7 @@ last reference goes   finish_release: up to one step's page inline,
 | An orphan reads at most three layers: its own domain plus at most two retained lower layers, over its own base root | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | Orphans survive any number of installs and failed captures; their work does not depend on Commit count | [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs) |
 | A lower layer that an unsettled capture or a captured reader still holds parks the orphan; the release that ends the hold wakes it | [`source_wait.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/source_wait.rs) |
+| Lookup-only unlinks defer `fs_inode (generation = -1)` up to `MAX_DEFERRED_ORPHANS` (4,096 per Workspace, counted in the journaled `open.orphans` map so rollback restores it); open, read, write, SETATTR, or migration materializes the row on demand, clean active-only FORGET releases in memory with no SQLite transaction, and overflow past 4,096 takes the same SQL path as a non-deferred lookup orphan (no `ORPHAN` queue item until opened or released) | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs), [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs) |
 | The `orphan_seen` hint false means no orphan row exists, so inode reads stop probing generation `-1` | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | The `overlay_written` hint starts false on every fresh overlay, flips in `query_using`'s `before_write` hook before any non-read-only SQLite statement (including autocommit writes), and restores on rollback; while false, empty-overlay reads (`local_row`, `name_layers`, `directory_entry`, `source_directory_entry(ies)`, directory windows, and payload `layers`) return empty without issuing SQL | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
 

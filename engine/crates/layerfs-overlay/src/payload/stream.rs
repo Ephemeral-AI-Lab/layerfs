@@ -222,7 +222,7 @@ impl Overlay {
             if self.orphan_layer(key)?.kind == InodeKind::File {
                 return Err(OverlayError::Missing);
             }
-            return self.orphan_read(key, orphan, offset, length);
+            return self.orphan_read(key, &orphan, offset, length);
         }
         self.read_layers(serial, state.active.0, state.installed, offset, length)
     }

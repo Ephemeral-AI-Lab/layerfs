@@ -756,3 +756,392 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     // no failed release is retried or replayed.
     db.close_database().unwrap();
 }
+
+fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) {
+    let obs = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(plain(serial, size, 1)),
+            value: (),
+        })
+    });
+    assert!(obs.result.is_ok());
+}
+
+fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) {
+    let p = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![plain(serial, size, 0)],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(p).unwrap();
+}
+
+#[test]
+fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([180; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    // Write local bytes, hold only a kernel lookup, then unlink.
+    let mut file = File::new(&db, source, 10, Vec::new());
+    file.write(0, b"hello deferred orphan");
+    let size = file.expect.len() as u64;
+    kernel_lookup_file(&db, mount, 10, size);
+
+    let before_inodes = db.resources().unwrap().counts.inode_rows;
+    let mut removed = file.inode(size);
+    removed.nlink = 0;
+    let p = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![removed],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(p).unwrap();
+
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(
+        db.resources().unwrap().counts.inode_rows,
+        before_inodes,
+        "deferred unlink must not insert a generation=-1 fs_inode row"
+    );
+    assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
+
+    // Open through held lookup -> materializes generation=-1 and queues ORPHAN.
+    let open_obs = db.open_kernel_visit(mount, 1, 10, false, |rows, _| {
+        let seen = rows.inode(10)?.expect("deferred orphan visible to open");
+        assert_eq!(seen.nlink, 0);
+        assert_eq!(seen.size, size);
+        Ok(KernelDecision::Finished {
+            inode: Some(seen),
+            value: (),
+        })
+    });
+    assert!(open_obs.result.is_ok());
+    let open = open_obs.open_candidate.unwrap();
+    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(
+        db.resources().unwrap().counts.inode_rows,
+        before_inodes + 1,
+        "open must materialize generation=-1 row"
+    );
+    assert_eq!(db.resources().unwrap().counts.maintenance_targets, 1);
+
+    // Read through descriptor gets the exact written bytes.
+    let (_, local) = db
+        .read_kernel_visit(mount, 10, Some(open.owner_id()), 0, 64)
+        .unwrap();
+    assert_eq!(local.unwrap().data, b"hello deferred orphan");
+
+    // Close descriptor, then FORGET after materialize (queued path cleans up).
+    db.close_file(open).unwrap();
+    db.kernel_forget(mount, 10, 1).unwrap();
+    maintain(&db);
+
+    let end = db.resources().unwrap();
+    assert_eq!(end.open.orphan_files, 0);
+    assert_eq!(end.counts.maintenance_targets, 0);
+    assert_eq!(end.counts.payload_cells, 0);
+    assert_eq!(end.counts.inode_rows, before_inodes);
+
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn deferred_orphan_fast_forget_and_unlink_rollback() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([181; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    // 1) Clean active-only unlink + FORGET: FORGET begins zero SQLite transactions.
+    kernel_lookup_file(&db, mount, 20, 128);
+    unlink_with_lookup(&db, source, 20, 128);
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    let before_forget = db.diagnostics();
+    db.kernel_forget(mount, 20, 1).unwrap();
+    let forget_work = db.diagnostics().since(&before_forget);
+    assert_eq!(
+        forget_work.statements[StatementKind::Begin as usize].executions,
+        0,
+        "clean active-only deferred FORGET must not begin a SQLite transaction"
+    );
+    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(db.resources().unwrap().open.orphan_files, 0);
+
+    // 2) Rollback of an UNLINK job after deferring restores entry and deferred count.
+    let temp_tight = Temp::new();
+    let tight = Overlay::create(
+        &temp_tight.0.join("overlay.sqlite"),
+        ProfileConfig {
+            pager_kib: 4096,
+            max_pages: Some(32),
+        },
+    )
+    .unwrap();
+    tight.open_workspace([182; 32]).unwrap();
+    let tmount = tight.create_kernel_mount(1).unwrap();
+    let tsource = tight.acquire_base_source(1).unwrap();
+    kernel_lookup_file(&tight, tmount, 21, 64);
+
+    // Include an oversized payload write on a second serial so the UNLINK
+    // job fails and rolls back after `put_inode_domain` / `detach_orphan`.
+    let mut big = plain(22, WRITE_WINDOW as u64, 1);
+    big.born = 1;
+    let err = tight.apply(
+        tsource,
+        &Changes {
+            inodes: vec![plain(21, 64, 0), big],
+            write: Some(PayloadWrite {
+                serial: 22,
+                offset: 0,
+                data: Arc::from(vec![0xCD_u8; WRITE_WINDOW]),
+            }),
+            ..Changes::default()
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(tight.deferred_orphan_counts(), (0, 0));
+    assert_eq!(tight.resources().unwrap().open.orphan_files, 0);
+
+    tight.kernel_forget(tmount, 21, 1).unwrap();
+    tight.release_base_source(tsource).unwrap();
+    tight.close().unwrap();
+
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn deferred_orphan_nospace_on_open_materialization_keeps_orphan_deferred() {
+    let temp = Temp::new();
+    // Fill pages up to the quota so the subsequent open's generation=-1 INSERT hits DiskFull.
+    let mut max_pages = 40_u32;
+    let db = loop {
+        let path = temp.0.join(format!("overlay-{max_pages}.sqlite"));
+        let candidate = Overlay::create(
+            &path,
+            ProfileConfig {
+                pager_kib: 4096,
+                max_pages: Some(max_pages),
+            },
+        )
+        .unwrap();
+        candidate.open_workspace([183; 32]).unwrap();
+        let mount = candidate.create_kernel_mount(1).unwrap();
+        let source = candidate.acquire_base_source(1).unwrap();
+        kernel_lookup_file(&candidate, mount, 30, 64);
+        if candidate
+            .apply(
+                source,
+                &Changes {
+                    inodes: vec![plain(30, 64, 0)],
+                    ..Changes::default()
+                },
+            )
+            .is_ok()
+        {
+            // Fill remaining free pages with unrelated files until writes fail.
+            let mut s = 1000_u64;
+            let mut filled = 0_usize;
+            while !full(put(
+                &candidate,
+                source,
+                plain(s, 4096, 1),
+                Some((0, pattern(4096, s as u8))),
+            )) {
+                s += 1;
+                filled += 1;
+                if filled > 200 {
+                    break;
+                }
+            }
+            // Also pack tiny inode rows until a single fs_inode INSERT fails.
+            let mut k = 50_000_u64;
+            while !full(put(&candidate, source, plain(k, 0, 1), None)) {
+                k += 1;
+                if k > 52_000 {
+                    break;
+                }
+            }
+            assert_eq!(candidate.deferred_orphan_counts().0, 1);
+            let open_obs = candidate.open_kernel_visit(mount, 9, 30, false, |rows, _| {
+                let seen = rows.inode(30)?.expect("deferred orphan still visible");
+                Ok(KernelDecision::Finished {
+                    inode: Some(seen),
+                    value: (),
+                })
+            });
+            if full(open_obs.result.map(|_| ())) {
+                // Materialization failed with DiskFull and rolled back: orphan stays deferred.
+                assert_eq!(candidate.deferred_orphan_counts().0, 1);
+                assert_eq!(candidate.resources().unwrap().open.orphan_files, 1);
+                candidate.kernel_forget(mount, 30, 1).unwrap();
+                assert_eq!(candidate.deferred_orphan_counts().0, 0);
+                candidate.release_base_source(source).unwrap();
+                candidate.close().unwrap();
+                break candidate;
+            }
+        }
+        max_pages += 8;
+        assert!(max_pages <= 80, "could not reach tight DiskFull state");
+    };
+    db.close_database().unwrap();
+}
+
+#[test]
+fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([184; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    kernel_lookup_file(&db, mount, 40, 256);
+    unlink_with_lookup(&db, source, 40, 256);
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+
+    // GETATTR through held lookup answers from memory without probing fs_inode(-1).
+    let before_source_inode = db.diagnostics();
+    let seen_direct = db.source_inode(source, 40).unwrap().unwrap();
+    assert_eq!(seen_direct.nlink, 0);
+    assert_eq!(seen_direct.size, 256);
+    assert_eq!(
+        db.diagnostics().since(&before_source_inode).statements[StatementKind::Inode as usize]
+            .attempts,
+        0,
+        "source_inode on deferred orphan must answer from memory with zero Inode SQL"
+    );
+
+    let getattr_obs = db.observe_kernel_visit(mount, 40, None, None, |rows, _| {
+        let before_rows_inode = db.diagnostics();
+        let seen = rows.inode(40)?.expect("deferred orphan visible to getattr");
+        assert_eq!(
+            db.diagnostics().since(&before_rows_inode).statements[StatementKind::Inode as usize]
+                .attempts,
+            0,
+            "rows.inode on deferred orphan must answer from memory without SQL"
+        );
+        assert_eq!(seen.nlink, 0);
+        assert_eq!(seen.size, 256);
+        Ok(KernelDecision::Finished {
+            inode: None,
+            value: (),
+        })
+    });
+    assert!(getattr_obs.result.is_ok());
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+
+    // SETATTR through held lookup materializes generation=-1 first.
+    let before_inodes = db.resources().unwrap().counts.inode_rows;
+    let applied = db
+        .mutate_kernel_visit(mount, 1, 40, None, |rows, _| {
+            let mut updated = rows.inode(40)?.expect("deferred orphan visible to setattr");
+            updated.mode = 0o600;
+            Ok(Some((
+                Changes {
+                    inodes: vec![updated],
+                    ..Changes::default()
+                },
+                KernelEffect::None,
+            )))
+        })
+        .unwrap()
+        .unwrap();
+    db.reply_attempted(applied.publication).unwrap();
+
+    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(
+        db.resources().unwrap().counts.inode_rows,
+        before_inodes + 1,
+        "SETATTR must materialize the generation=-1 row first"
+    );
+
+    db.kernel_forget(mount, 40, 1).unwrap();
+    maintain(&db);
+    assert_eq!(db.resources().unwrap().open.orphan_files, 0);
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([185; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    let total = (MAX_DEFERRED_ORPHANS + 12) as u64;
+    for i in 0..total {
+        let serial = 1000 + i;
+        kernel_lookup_file(&db, mount, serial, 32);
+        unlink_with_lookup(&db, source, serial, 32);
+    }
+
+    assert_eq!(
+        db.deferred_orphan_counts(),
+        (MAX_DEFERRED_ORPHANS, MAX_DEFERRED_ORPHANS),
+        "deferred orphans must never exceed MAX_DEFERRED_ORPHANS"
+    );
+    let mid = db.resources().unwrap();
+    assert_eq!(mid.open.orphan_files, total);
+    assert_eq!(
+        mid.counts.maintenance_targets, 0,
+        "overflow lookup-only orphans must not enqueue ORPHAN (byte-identical to main)"
+    );
+    // Active tombstones (total) + materialized overflow generation=-1 rows (12).
+    assert_eq!(mid.counts.inode_rows, total + 12);
+
+    // FORGET in interleaved order across deferred (0..4096) and overflow (4096..4108).
+    for i in (0..total).step_by(2) {
+        db.kernel_forget(mount, 1000 + i, 1).unwrap();
+    }
+    for i in (1..total as usize).step_by(2).rev() {
+        db.kernel_forget(mount, 1000 + i as u64, 1).unwrap();
+    }
+    maintain(&db);
+
+    let end = db.resources().unwrap();
+    assert_eq!(db.deferred_orphan_counts(), (0, MAX_DEFERRED_ORPHANS));
+    assert_eq!(end.open.orphan_files, 0);
+    assert_eq!(
+        end.counts.inode_rows, total,
+        "only active tombstones remain"
+    );
+    assert_eq!(end.counts.payload_cells, 0);
+    assert_eq!(end.counts.maintenance_targets, 0);
+
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn deferred_orphan_terminal_unmount_disposes_cleanly() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([186; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    for serial in 2000..2010 {
+        kernel_lookup_file(&db, mount, serial, 16);
+        unlink_with_lookup(&db, source, serial, 16);
+    }
+    assert_eq!(db.deferred_orphan_counts(), (10, 10));
+
+    db.close().unwrap();
+    db.release_base_source(source).unwrap();
+    db.close_database().unwrap();
+}

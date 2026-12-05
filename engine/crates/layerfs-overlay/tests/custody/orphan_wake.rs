@@ -212,3 +212,136 @@ fn a_file_nothing_holds_waits_for_no_generation() {
         "the sealed payload is reclaimed once its reader is gone"
     );
 }
+
+fn lookup_and_unlink(db: &Overlay, mount: KernelMount, source: BaseSource, serial: u64, size: u64) {
+    let obs = db.observe_kernel_visit(mount, 1, None, Some(b"u"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(Inode {
+                serial,
+                kind: InodeKind::File,
+                mode: 0o644,
+                mtime_seconds: 1,
+                mtime_nanoseconds: 2,
+                nlink: 1,
+                size,
+                inherited_cutoff: 0,
+                born: 0,
+                entries: 0,
+                subdirs: 0,
+            }),
+            value: (),
+        })
+    });
+    assert!(obs.result.is_ok());
+    let p = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![Inode {
+                    serial,
+                    kind: InodeKind::File,
+                    mode: 0o644,
+                    mtime_seconds: 1,
+                    mtime_nanoseconds: 2,
+                    nlink: 0,
+                    size,
+                    inherited_cutoff: 0,
+                    born: 0,
+                    entries: 0,
+                    subdirs: 0,
+                }],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(p).unwrap();
+}
+
+#[test]
+fn deferred_orphan_across_commit_generation_move_and_generation_held() {
+    // 1) Commit (capture + install) while a deferred orphan exists, then FORGET.
+    {
+        let temp = Temp::new();
+        let db = temp.db();
+        db.open_workspace([169; 32]).unwrap();
+        let mount = db.create_kernel_mount(1).unwrap();
+        let source = db.acquire_base_source(1).unwrap();
+        lookup_and_unlink(&db, mount, source, 70, 64);
+        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        db.release_base_source(source).unwrap();
+
+        let capture = db.capture().unwrap();
+        db.install(capture, [170; 32]).unwrap();
+        assert!(idle(&db));
+        assert_eq!(db.deferred_orphan_counts().0, 1);
+
+        db.kernel_forget(mount, 70, 1).unwrap();
+        assert!(idle(&db));
+        let end = db.resources().unwrap();
+        assert_eq!(end.open.orphan_files, 0);
+        assert_eq!(end.counts.inode_rows, 0);
+        assert_eq!(end.counts.maintenance_targets, 0);
+        db.close().unwrap();
+    }
+
+    // 2) Failed capture / generation move while a deferred orphan exists, then FORGET.
+    {
+        let temp = Temp::new();
+        let db = temp.db();
+        db.open_workspace([171; 32]).unwrap();
+        let mount = db.create_kernel_mount(1).unwrap();
+        let source = db.acquire_base_source(1).unwrap();
+        lookup_and_unlink(&db, mount, source, 71, 64);
+        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        db.release_base_source(source).unwrap();
+
+        let capture = db.capture().unwrap();
+        db.resolve_failed_capture(capture).unwrap();
+        assert!(idle(&db));
+        // Folding the failed capture touches the held orphan through put_inode_domain,
+        // materializing its generation=-1 row cleanly.
+        assert_eq!(db.deferred_orphan_counts().0, 0);
+        assert_eq!(db.resources().unwrap().open.orphan_files, 1);
+
+        db.kernel_forget(mount, 71, 1).unwrap();
+        assert!(idle(&db));
+        let end = db.resources().unwrap();
+        assert_eq!(end.open.orphan_files, 0);
+        assert_eq!(end.counts.maintenance_targets, 0);
+        db.close().unwrap();
+    }
+
+    // 3) `generation_held` path: FORGET while a captured reader holds the orphan's
+    // generation must fall back to the normal release path and park until release.
+    {
+        let temp = Temp::new();
+        let db = temp.db();
+        db.open_workspace([172; 32]).unwrap();
+        let mount = db.create_kernel_mount(1).unwrap();
+        let source = db.acquire_base_source(1).unwrap();
+        lookup_and_unlink(&db, mount, source, 72, 64);
+        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        db.release_base_source(source).unwrap();
+
+        let capture = db.capture().unwrap();
+        let reader = db.acquire_captured_reader(capture, 1).unwrap();
+
+        // FORGET while generation 1 is held by both capture and captured reader.
+        db.kernel_forget(mount, 72, 1).unwrap();
+        assert!(idle(&db));
+        assert_eq!(db.resources().unwrap().open.orphan_files, 0);
+        // The tombstone in gen 1 is held until capture settles and reader leaves.
+        assert_eq!(db.resources().unwrap().counts.inode_rows, 1);
+
+        db.install(capture, [173; 32]).unwrap();
+        assert!(idle(&db));
+        db.release_captured_reader(reader).unwrap();
+        assert!(idle(&db));
+
+        let end = db.resources().unwrap();
+        assert_eq!(end.open.orphan_files, 0);
+        assert_eq!(end.counts.inode_rows, 0);
+        assert_eq!(end.counts.maintenance_targets, 0);
+        db.close().unwrap();
+    }
+}

@@ -45,6 +45,8 @@ impl Overlay {
         }
         if add {
             if !matches!(kind, ReferenceKind::Lookup) && self.orphan(serial)?.is_some() {
+                self.materialize_orphan(serial)?;
+                self.mark_orphan_queued(serial)?;
                 self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
             }
         } else if refs.total() == 0 {
@@ -54,6 +56,7 @@ impl Overlay {
                     self.finish_release(serial, orphan)?
                 }
                 Some(_) => {
+                    self.mark_orphan_queued(serial)?;
                     self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
                     self.wake_orphan(serial)?;
                 }

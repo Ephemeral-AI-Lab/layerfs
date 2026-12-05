@@ -76,6 +76,23 @@ impl Overlay {
     /// it: ready, or parked under its hold. `orphan` is the row this job
     /// read after the reference count reached zero.
     pub(crate) fn finish_release(&self, serial: i64, mut orphan: Orphan) -> OverlayResult<()> {
+        // Fast path for a deferred lookup-only orphan whose only lower layer
+        // is the active generation's freshly inserted tombstone (zero payload
+        // rows, no generation-(-1) row, no cleanup_task item): reclaim purely
+        // in memory without beginning a SQLite transaction.
+        if orphan.deferred.is_some() && !orphan.queued && orphan.clean_active_only {
+            let state = self.state()?;
+            if orphan.top == state.active.0
+                && orphan.floor == state.installed
+                && state.active.0 == state.installed + 1
+                && !self.generation_held(state.active.0)?
+            {
+                self.open.borrow_mut().orphans.remove(serial);
+                self.orphans_deleted()?;
+                self.drop_custody(serial)?;
+                return Ok(());
+            }
+        }
         let ready = self.maintenance_ready.get();
         let item = |kind, target| Item {
             kind,
@@ -121,7 +138,7 @@ impl Overlay {
                         break 'rounds;
                     }
                     calls += 1;
-                    let step = self.retire_layer(serial, *gen, Some(orphan), page, known)?;
+                    let step = self.retire_layer(serial, *gen, Some(&orphan), page, known)?;
                     charge(&mut page, &step);
                     *next = step.next;
                     unfinished |= !matches!(next, Next::Done);
@@ -134,8 +151,11 @@ impl Overlay {
         let mut left = false;
         if matches!(own, Next::Done) {
             // An earlier descriptor or reader may have queued the orphan.
-            self.finish_item(&item(ORPHAN, DOMAIN))?;
+            if orphan.queued {
+                self.finish_item(&item(ORPHAN, DOMAIN))?;
+            }
         } else {
+            self.mark_orphan_queued(serial)?;
             self.enqueue(ORPHAN, serial, DOMAIN)?;
             self.wake_orphan(serial)?;
             left = true;
@@ -227,6 +247,7 @@ impl Overlay {
         orphan: Orphan,
         cursor: (i64, i64),
     ) -> OverlayResult<Step> {
+        self.materialize_orphan(serial)?;
         if orphan.top > orphan.floor {
             let lower = self
                 .layers(serial, orphan.top, orphan.floor)?
@@ -261,13 +282,9 @@ impl Overlay {
                 });
             }
             let mut state = self.open.borrow_mut();
-            state.orphans.put(
-                serial,
-                Orphan {
-                    top: orphan.floor,
-                    ..orphan
-                },
-            );
+            let mut updated = state.orphans.rows.get(&serial).cloned().unwrap_or(orphan);
+            updated.top = updated.floor;
+            state.orphans.put(serial, updated);
         }
         Ok(step(0, 0, Next::Held))
     }
@@ -291,6 +308,15 @@ impl Overlay {
                     ..step(0, 0, Next::Ready)
                 });
             }
+        }
+        if orphan.deferred.is_some() {
+            {
+                let mut state = self.open.borrow_mut();
+                state.orphans.remove(serial);
+            }
+            self.orphans_deleted()?;
+            self.drop_custody(serial)?;
+            return Ok(step(0, 0, Next::Done));
         }
         let rows = self.query(
             StatementKind::Reclaim,
@@ -363,7 +389,7 @@ impl Overlay {
         &self,
         serial: i64,
         gen: i64,
-        orphan: Option<Orphan>,
+        orphan: Option<&Orphan>,
         page: Page,
         known: &mut Retiring,
     ) -> OverlayResult<Step> {

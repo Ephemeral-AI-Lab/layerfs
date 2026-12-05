@@ -22,6 +22,63 @@ pub(crate) struct KernelParent {
     pub parent: u64,
     pub name: Box<[u8]>,
 }
+/// Journaled orphan map that tracks the exact count of currently deferred
+/// (in-memory, unmaterialized) orphans alongside every `put`, `remove`, and
+/// `rollback`, so a rolled-back job always restores the count.
+#[derive(Default)]
+pub(crate) struct OrphanMap {
+    pub rows: BTreeMap<i64, Orphan>,
+    undo: Vec<(i64, Option<Orphan>)>,
+    deferred: usize,
+    peak_deferred: usize,
+}
+impl OrphanMap {
+    pub fn put(&mut self, key: i64, value: Orphan) {
+        let now_deferred = value.deferred.is_some();
+        let before = self.rows.insert(key, value);
+        let was_deferred = before.as_ref().is_some_and(|o| o.deferred.is_some());
+        match (was_deferred, now_deferred) {
+            (false, true) => self.deferred += 1,
+            (true, false) => self.deferred -= 1,
+            _ => {}
+        }
+        self.undo.push((key, before));
+    }
+    pub fn remove(&mut self, key: i64) {
+        if let Some(before) = self.rows.remove(&key) {
+            if before.deferred.is_some() {
+                self.deferred -= 1;
+            }
+            self.undo.push((key, Some(before)));
+        }
+    }
+    pub fn commit(&mut self) {
+        self.undo.clear();
+        if self.deferred > self.peak_deferred {
+            self.peak_deferred = self.deferred;
+        }
+    }
+    pub fn rollback(&mut self) {
+        for (key, before) in self.undo.drain(..).rev() {
+            let current = self.rows.remove(&key);
+            if current.as_ref().is_some_and(|o| o.deferred.is_some()) {
+                self.deferred -= 1;
+            }
+            if let Some(value) = before {
+                if value.deferred.is_some() {
+                    self.deferred += 1;
+                }
+                self.rows.insert(key, value);
+            }
+        }
+    }
+    pub fn deferred_count(&self) -> usize {
+        self.deferred
+    }
+    pub fn peak_deferred(&self) -> usize {
+        self.peak_deferred
+    }
+}
 #[derive(Default)]
 pub(crate) struct OpenState {
     pub kernel: JournalMap<(u64, u64), KernelReference>,
@@ -41,7 +98,7 @@ pub(crate) struct OpenState {
     pub reads: OwnerTable<i64, FileRead>,
     pub lookups: OwnerTable<i64, LookupOwner>,
     pub custody: JournalMap<i64, FileReferences>,
-    pub orphans: JournalMap<i64, Orphan>,
+    pub orphans: OrphanMap,
     /// Serials whose active row `keep_live_row` carried and nothing wrote
     /// since: their only change is a live mtime, which is not counted dirty.
     pub kept_live: JournalMap<i64, ()>,
