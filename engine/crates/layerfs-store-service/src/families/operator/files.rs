@@ -1,5 +1,6 @@
 //! File revisions from persisted first-parent facts. No reconstructed UI history.
 use super::super::args::{paging, text};
+use super::cursor;
 use crate::filesystem::cache::Cached;
 use crate::history::rows::Rows;
 use crate::{
@@ -7,7 +8,7 @@ use crate::{
     lookup::{self as args, Answer},
     store::Store,
 };
-use layerfs_content::compare::EntryFacts;
+use layerfs_content::{compare::EntryFacts, ObjectId};
 use layerfs_history::NodeId;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
@@ -43,14 +44,42 @@ fn sides(
 }
 
 pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
-    let (_, reader, snap) = super::super::args::snapshot(store, args)?;
+    let (stack, reader, snap) = super::super::args::snapshot(store, args)?;
     // Every version's objects through the call's caches (#818 H3).
     let cached = Cached::new(&reader)?;
     let path = checked(text(args, "path")?)?;
     let (limit, pos) = paging(args)?;
-    let (mut next, mut seen, mut items, mut spent, mut more) =
-        (Some(snap.node), 0u64, Vec::new(), 0, false);
+    let query = SdkValue::map([
+        ("method", SdkValue::text("backend.store.fs.list_revisions")),
+        ("snapshot", SdkValue::text(args::node_text(snap.node))),
+        (
+            "path",
+            SdkValue::Bytes(ObjectId::for_bytes(path.as_bytes()).to_bytes().to_vec()),
+        ),
+    ]);
+    let after = cursor::after(store, args, &query)?;
     let (mut rows, mut carried) = (Rows::new(store), None);
+    let (mut next, effective_pos) = match after {
+        Some(after_node) => {
+            let rec = rows.record(after_node)?;
+            let node_stack = match rec {
+                layerfs_history::NodeRecord::Commit(c) => c.stack,
+                layerfs_history::NodeRecord::Layer(l) => l.stack,
+            };
+            if node_stack != stack.id {
+                return Err(args::refuse(
+                    "NoSuchCommit",
+                    "Commit is not in this project",
+                    SdkValue::Null,
+                ));
+            }
+            let (_, parent, _) = rows.revision(after_node)?;
+            (parent, 0)
+        }
+        None => (Some(snap.node), pos),
+    };
+    let (mut seen, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
+    let mut last_node: Option<NodeId> = None;
     while let Some(node) = next {
         let (root, parent, record) = rows.revision(node)?;
         let (now, before) = sides(&cached, &mut rows, &mut carried, node, root, parent, &path)?;
@@ -65,7 +94,7 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
         if same {
             continue;
         }
-        if seen < pos {
+        if seen < effective_pos {
             seen += 1;
             continue;
         }
@@ -75,6 +104,7 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
             break;
         }
         spent += cost;
+        last_node = Some(node);
         items.push(SdkValue::map([
             ("commit", SdkValue::text(args::node_text(node))),
             (
@@ -105,11 +135,15 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
             ("newStored", SdkValue::Null),
         ]));
     }
-    let next = args::next_page(pos, items.len(), more);
+    // A keyed page continues by `nextAfter` alone: its position is not a count.
+    let next = args::next_page(pos, items.len(), more && after.is_none());
+    let last = last_node.filter(|_| more).map(args::node_text);
+    let next_after = cursor::next(store, query, last.as_deref())?;
     Ok(SdkValue::map([
         ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
+        ("hasMore", SdkValue::Bool(more)),
         ("nextPagePos", next),
+        ("nextAfter", next_after),
     ]))
 }
 

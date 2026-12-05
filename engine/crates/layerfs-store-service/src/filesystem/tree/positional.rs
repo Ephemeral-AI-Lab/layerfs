@@ -41,6 +41,7 @@ pub fn read(
     entry: Option<EntryFacts>,
     start: Arg<u64>,
     end: Arg<u64>,
+    start_offset: Option<u64>,
     binary: bool,
 ) -> Answer {
     let entry = found(snap, path, entry)?;
@@ -48,24 +49,39 @@ pub fn read(
     if end < start {
         return Err(invalid("endLine must be at least startLine"));
     }
+    let (scan_offset, scan_line) = match start_offset {
+        Some(0) if start != 1 => return Err(invalid("startOffset 0 requires startLine 1")),
+        Some(offset) => (offset, start),
+        None => (0, 1),
+    };
 
     let (mut content, mut next, mut clipped) = (String::new(), None, false);
     // a line past the asked end is the next line, but the read is whole
-    let (mut last, mut asked) = (None, false);
-    let scanned = window::lines(cached, &entry, REPLY_BUDGET, start, |n, line| {
-        if n > end {
-            (next, asked) = (Some(n), true);
-            return Ok(false);
-        }
-        if !content.is_empty() && content.len() + line.text.len() > REPLY_BUDGET {
-            next = Some(n);
-            return Ok(false);
-        }
-        clipped |= line.truncated;
-        last = Some(n);
-        content.push_str(&line.text);
-        Ok(true)
-    });
+    let (mut last, mut last_end_offset, mut asked) = (None, None, false);
+    let scanned = window::lines_from(
+        cached,
+        &entry,
+        None,
+        scan_offset,
+        scan_line,
+        REPLY_BUDGET,
+        start,
+        |n, line| {
+            if n > end {
+                (next, asked) = (Some(n), true);
+                return Ok(false);
+            }
+            if !content.is_empty() && content.len() + line.text.len() > REPLY_BUDGET {
+                next = Some(n);
+                return Ok(false);
+            }
+            clipped |= line.truncated;
+            last = Some(n);
+            last_end_offset = Some(line.end_offset);
+            content.push_str(&line.text);
+            Ok(true)
+        },
+    );
     match scanned {
         Err(refusal) if binary && refusal.code == "Binary" => {
             let mut fields = header(snap, path);
@@ -77,6 +93,7 @@ pub fn read(
         }
         other => other?,
     }
+    let next_offset = next.and(last_end_offset);
     // Return either aggregate text or per-line data, avoiding duplicate payload on the wire.
     let mut fields = header(snap, path);
     fields.extend([
@@ -94,6 +111,10 @@ pub fn read(
         (
             "nextLine",
             next.map_or(SdkValue::Null, |n| SdkValue::Int(n as i64)),
+        ),
+        (
+            "nextOffset",
+            next_offset.map_or(SdkValue::Null, |o| SdkValue::Int(o as i64)),
         ),
         ("size", SdkValue::Int(size_in(cached, &entry)? as i64)),
     ]);
@@ -239,13 +260,25 @@ pub fn list(
 }
 
 /// Keyset resume state for `file.grep`, avoiding O(N^2) re-scanning of earlier
-/// files across pages.
+/// files and earlier bytes within a file across pages.
 #[derive(Clone, Copy, Debug)]
 pub struct GrepResume<'a> {
     pub root: Option<&'a str>,
     pub path: &'a str,
     pub skip: u64,
     pub skipped: i64,
+    pub offset: Option<u64>,
+    pub line: Option<u64>,
+    pub following: usize,
+    pub done: bool,
+}
+
+struct InFileResume {
+    root: Option<String>,
+    path: String,
+    offset: u64,
+    line: u64,
+    following: usize,
 }
 
 /// One page of the lines under `path` that contain `pattern`, a nonempty
@@ -267,7 +300,24 @@ pub fn grep<'a>(
     pos: u64,
     resume: Option<GrepResume<'_>>,
 ) -> Answer {
-    let effective_pos = resume.map_or(pos, |r| r.skip);
+    let effective_pos = match resume {
+        Some(r) if r.done || r.offset.is_some() => 0,
+        Some(r) => r.skip,
+        None => pos,
+    };
+    let in_file_resume = resume.and_then(|r| {
+        if r.done {
+            return None;
+        }
+        let (offset, line) = (r.offset?, r.line?);
+        Some(InFileResume {
+            root: r.root.map(str::to_owned),
+            path: r.path.to_owned(),
+            offset,
+            line,
+            following: r.following,
+        })
+    });
     let mut page = Page {
         pattern,
         limit,
@@ -279,12 +329,17 @@ pub fn grep<'a>(
         skipped: resume.map_or(0, |r| r.skipped),
         fold: filters.fold,
         options,
+        in_file_resume,
         active_root: String::new(),
         active_file: String::new(),
         active_file_seen: 0,
         last_root: None,
         last_file: None,
         last_file_emitted: 0,
+        last_offset: None,
+        last_line: None,
+        last_following: 0,
+        last_file_done: false,
         last_emitted_skipped: resume.map_or(0, |r| r.skipped),
     };
     let mut reuse = search::Reuse::default();
@@ -314,7 +369,7 @@ pub fn grep<'a>(
         {
             continue;
         }
-        let after_path = match pending_resume {
+        let (after_path, inclusive) = match pending_resume {
             Some(r) => {
                 if let Some(target_root) = r.root {
                     if root.as_str() < target_root {
@@ -323,17 +378,17 @@ pub fn grep<'a>(
                     }
                     if root.as_str() == target_root {
                         pending_resume = None;
-                        Some(r.path)
+                        (Some(r.path), !r.done)
                     } else {
                         pending_resume = None;
-                        None
+                        (None, false)
                     }
                 } else {
                     pending_resume = None;
-                    Some(r.path)
+                    (Some(r.path), !r.done)
                 }
             }
-            None => None,
+            None => (None, false),
         };
         page.active_root.clear();
         page.active_root.push_str(&root);
@@ -345,7 +400,7 @@ pub fn grep<'a>(
             None,
             wide,
             after_path,
-            after_path.is_some(),
+            inclusive,
             excluded,
             |file, entry| {
                 if entry.value.kind == InodeKind::RegularFile
@@ -372,6 +427,10 @@ pub fn grep<'a>(
         last_root,
         last_file,
         last_file_emitted,
+        last_offset,
+        last_line,
+        last_following,
+        last_file_done,
         last_emitted_skipped,
         ..
     } = page;
@@ -380,9 +439,19 @@ pub fn grep<'a>(
         last_file.map(|file| {
             let mut m = vec![
                 ("path".to_owned(), SdkValue::text(file)),
-                ("skip".to_owned(), SdkValue::Int(last_file_emitted as i64)),
                 ("skipped".to_owned(), SdkValue::Int(last_emitted_skipped)),
             ];
+            if last_file_done {
+                m.push(("done".to_owned(), SdkValue::Bool(true)));
+            } else if let (Some(offset), Some(line)) = (last_offset, last_line) {
+                m.push(("offset".to_owned(), SdkValue::Int(offset as i64)));
+                m.push(("line".to_owned(), SdkValue::Int(line as i64)));
+                if last_following > 0 {
+                    m.push(("following".to_owned(), SdkValue::Int(last_following as i64)));
+                }
+            } else {
+                m.push(("skip".to_owned(), SdkValue::Int(last_file_emitted as i64)));
+            }
             if let Some(root) = last_root {
                 m.push(("root".to_owned(), SdkValue::text(root)));
             }
@@ -414,12 +483,17 @@ struct Page<'p> {
     skipped: i64,
     fold: bool,
     options: &'p grep::Options,
+    in_file_resume: Option<InFileResume>,
     active_root: String,
     active_file: String,
     active_file_seen: u64,
     last_root: Option<String>,
     last_file: Option<String>,
     last_file_emitted: u64,
+    last_offset: Option<u64>,
+    last_line: Option<u64>,
+    last_following: usize,
+    last_file_done: bool,
     last_emitted_skipped: i64,
 }
 
@@ -449,22 +523,57 @@ impl Page<'_> {
             self.active_file.clear();
             self.active_file.push_str(&file);
             self.active_file_seen = 0;
+            let file_resume = self.in_file_resume.as_ref().and_then(|r| {
+                let root_ok = r
+                    .root
+                    .as_deref()
+                    .is_none_or(|root| root == self.active_root);
+                (root_ok && r.path == file).then_some((r.offset, r.line, r.following))
+            });
+            if file_resume.is_some() {
+                self.in_file_resume = None;
+            }
             let view = views.remove(&entry.value.content_root);
             let scan = if self.options.uses_literal_scan() {
-                reuse.matches(cached, &entry, view, 1024, pattern, fold, |n, line| {
-                    Ok(self.line(&file, n, line))
-                })
+                if let Some((start_offset, start_line, _)) = file_resume {
+                    search::matches_from(
+                        cached,
+                        &entry,
+                        view,
+                        1024,
+                        pattern,
+                        fold,
+                        start_offset,
+                        start_line,
+                        |n, line| Ok(self.line(&file, n, line, 0)),
+                    )
+                } else {
+                    reuse.matches(cached, &entry, view, 1024, pattern, fold, |n, line| {
+                        Ok(self.line(&file, n, line, 0))
+                    })
+                }
             } else {
+                let (start_offset, start_line, start_following) = file_resume.unwrap_or((0, 1, 0));
                 let mut count = 0;
                 let options = self.options;
-                let result = options.scan(cached, &entry, view, pattern, fold, |n, line| {
-                    if options.summary() {
-                        count += 1;
-                        !options.files_only
-                    } else {
-                        self.line(&file, n, line)
-                    }
-                });
+                let result = options.scan_from(
+                    cached,
+                    &entry,
+                    view,
+                    pattern,
+                    fold,
+                    start_offset,
+                    start_line,
+                    start_following,
+                    |n, line, following| {
+                        if options.summary() {
+                            count += 1;
+                            !options.files_only
+                        } else {
+                            self.line(&file, n, line, following)
+                        }
+                    },
+                );
                 if result.is_ok() && count > 0 {
                     let mut item = vec![("path", SdkValue::text(&file))];
                     if options.count {
@@ -477,6 +586,7 @@ impl Page<'_> {
                                 .map(|(key, value)| (key.to_owned(), value))
                                 .collect(),
                         ),
+                        None,
                     );
                 }
                 result
@@ -485,13 +595,21 @@ impl Page<'_> {
                 Err(e) if e.code == "Binary" => self.skipped += 1,
                 other => other?,
             }
+            if !self.more
+                && self.last_file.as_deref() == Some(file.as_str())
+                && self.last_root.as_deref() == Some(self.active_root.as_str())
+            {
+                self.last_file_done = true;
+                self.last_emitted_skipped = self.skipped;
+            }
         }
         Ok(())
     }
 
     /// Takes one matching line; false when the page is full.
-    fn line(&mut self, file: &str, n: u64, line: window::Line) -> bool {
+    fn line(&mut self, file: &str, n: u64, line: window::Line, following: usize) -> bool {
         let cost = file.len() + line.text.len() + 160;
+        let end_offset = line.end_offset;
         let mut fields = vec![
             ("path".to_owned(), SdkValue::text(file)),
             ("line".to_owned(), SdkValue::Int(n as i64)),
@@ -501,10 +619,14 @@ impl Page<'_> {
         if !line.matched {
             fields.push(("context".to_owned(), SdkValue::Bool(true)));
         }
-        self.push(cost, SdkValue::Map(fields))
+        self.push(
+            cost,
+            SdkValue::Map(fields),
+            Some((end_offset, n + 1, following)),
+        )
     }
 
-    fn push(&mut self, cost: usize, item: SdkValue) -> bool {
+    fn push(&mut self, cost: usize, item: SdkValue, resume_pos: Option<(u64, u64, usize)>) -> bool {
         if self.found < self.pos {
             self.found += 1;
             self.active_file_seen += 1;
@@ -520,6 +642,20 @@ impl Page<'_> {
         self.last_file = Some(self.active_file.clone());
         self.last_file_emitted = self.active_file_seen;
         self.last_emitted_skipped = self.skipped;
+        match resume_pos {
+            Some((offset, line, following)) => {
+                self.last_offset = Some(offset);
+                self.last_line = Some(line);
+                self.last_following = following;
+                self.last_file_done = false;
+            }
+            None => {
+                self.last_offset = None;
+                self.last_line = None;
+                self.last_following = 0;
+                self.last_file_done = true;
+            }
+        }
         self.items.push(item);
         true
     }

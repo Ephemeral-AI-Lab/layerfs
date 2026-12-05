@@ -828,7 +828,7 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
             let mut all = Vec::new();
             let mut cursor: Option<String> = None;
             let mut last_skipped = None;
-            for _ in 0..64 {
+            for _ in 0..512 {
                 let mut args = base.to_vec();
                 args.push(("limit", SdkValue::Int(limit)));
                 if let Some(c) = &cursor {
@@ -890,6 +890,90 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
     let (fo_full, _) = collect("file.grep", &files_only_base, 100);
     let (fo_paged, _) = collect("file.grep", &files_only_base, 1);
     assert_eq!(fo_paged, fo_full, "file.grep files_only limit=1");
+
+    // 4. E1 in-file offset/line/following resume and afterDone parity across
+    // literal, regex, -A/-B/-C, --count, multi-root, and hybrid text+binary files.
+    let mut big = String::new();
+    for i in 1..=200 {
+        if i % 11 == 0 {
+            big.push_str(&format!("line {i:04} MATCH_ME payload\n"));
+        } else {
+            big.push_str(&format!("line {i:04} filler text abcdefghijklmnop\n"));
+        }
+    }
+    write(&home, "/big.txt", t(&big));
+    // Hybrid file: matching text in window 0, NUL in window 1 (> 16 KiB)
+    let mut hybrid = format!("hit hybrid0\n{}", "a".repeat(17_000));
+    hybrid.push('\0');
+    write(&home, "/b/hybrid.bin", SdkValue::Bytes(hybrid.into_bytes()));
+
+    for (label, extra) in [
+        (
+            "fixed",
+            vec![
+                ("path", t("/big.txt")),
+                ("pattern", t("MATCH_ME")),
+                ("fixed", SdkValue::Bool(true)),
+            ],
+        ),
+        (
+            "regex",
+            vec![("path", t("/big.txt")), ("pattern", t("MATCH_[A-Z]+"))],
+        ),
+        (
+            "after_ctx",
+            vec![
+                ("path", t("/big.txt")),
+                ("pattern", t("MATCH_ME")),
+                ("after_context", SdkValue::Int(2)),
+            ],
+        ),
+        (
+            "before_after_ctx",
+            vec![
+                ("path", t("/big.txt")),
+                ("pattern", t("MATCH_ME")),
+                ("before_context", SdkValue::Int(2)),
+                ("after_context", SdkValue::Int(2)),
+            ],
+        ),
+        (
+            "count_all",
+            vec![
+                ("pattern", t("hit")),
+                ("count", SdkValue::Bool(true)),
+                detail(),
+            ],
+        ),
+        (
+            "multi_root",
+            vec![
+                ("path", t("/a")),
+                ("paths", SdkValue::List(vec![t("/b"), t("/c")])),
+                ("pattern", t("hit")),
+                detail(),
+            ],
+        ),
+    ] {
+        let mut base = vec![p(), dev()];
+        base.extend(extra);
+        let (full, full_skip) = collect("file.grep", &base, 500);
+        assert!(!full.is_empty(), "{label} expected matches");
+        for limit in [1, 2, 3, 5] {
+            let (paged, paged_skip) = collect("file.grep", &base, limit);
+            assert_eq!(paged, full, "{label} limit={limit}");
+            assert_eq!(paged_skip, full_skip, "{label} skipped limit={limit}");
+        }
+    }
+
+    // 5. E2 file.list keyset pagination (afterName / nextAfterName) parity across limits
+    let list_base = [p(), dev(), ("path", t("/")), detail()];
+    let (list_full, _) = collect("file.list", &list_base, 100);
+    assert!(list_full.len() >= 4, "{list_full:?}");
+    for limit in [1, 2, 3] {
+        let (paged, _) = collect("file.list", &list_base, limit);
+        assert_eq!(paged, list_full, "file.list limit={limit}");
+    }
 
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();

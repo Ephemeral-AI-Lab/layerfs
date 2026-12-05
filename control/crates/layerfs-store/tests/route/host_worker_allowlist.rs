@@ -163,6 +163,66 @@ fn list_glob_and_grep_resume_arguments_are_accepted() {
     assert!(!refused("file.grep", grep(3)));
     assert!(refused("file.grep", grep(-1)));
 
+    let grep_offset = |offset: i64, line: i64, following: i64| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("needle")),
+            ("afterPath", SdkValue::text("/big.log")),
+            ("afterRoot", SdkValue::text("/")),
+            ("afterOffset", SdkValue::Int(offset)),
+            ("afterLine", SdkValue::Int(line)),
+            ("afterProof", SdkValue::text("a".repeat(64))),
+            ("afterFollowing", SdkValue::Int(following)),
+            ("afterSkipped", SdkValue::Int(0)),
+        ])
+    };
+    assert!(!refused("file.grep", grep_offset(4096, 42, 2)));
+    assert!(refused("file.grep", grep_offset(-1, 42, 0)));
+    assert!(refused("file.grep", grep_offset(4096, 0, 0)));
+    assert!(refused("file.grep", grep_offset(4096, 42, 2001)));
+
+    let grep_done = SdkValue::map([
+        ("branch", main()),
+        ("pattern", SdkValue::text("needle")),
+        ("afterPath", SdkValue::text("/d000/f001.py")),
+        ("afterRoot", SdkValue::text("/")),
+        ("afterDone", SdkValue::Bool(true)),
+        ("afterSkipped", SdkValue::Int(1)),
+    ]);
+    assert!(!refused("file.grep", grep_done));
+
+    let read_offset = |commit: Option<&str>, offset: i64, proof: Option<&str>| {
+        let mut fields = vec![
+            ("branch", main()),
+            ("path", SdkValue::text("/big.log")),
+            ("startLine", SdkValue::Int(100)),
+            ("endLine", SdkValue::Int(200)),
+            ("startOffset", SdkValue::Int(offset)),
+            ("binary", SdkValue::Bool(true)),
+        ];
+        if let Some(c) = commit {
+            fields.push(("commit", SdkValue::text(c)));
+        }
+        if let Some(proof) = proof {
+            fields.push(("offsetProof", SdkValue::text(proof)));
+        }
+        SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    };
+    let proof = "a".repeat(64);
+    assert!(!refused(
+        "file.read",
+        read_offset(Some("abcdef01"), 4096, Some(&proof))
+    ));
+    assert!(refused("file.read", read_offset(None, 4096, Some(&proof))));
+    assert!(refused(
+        "file.read",
+        read_offset(Some("abcdef01"), -1, None)
+    ));
+    assert!(refused(
+        "file.read",
+        read_offset(Some("abcdef01"), 4096, None)
+    ));
+
     let list_after = |after: SdkValue| {
         SdkValue::map([
             ("branch", main()),

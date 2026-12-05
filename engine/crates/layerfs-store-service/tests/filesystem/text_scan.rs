@@ -8,12 +8,64 @@
 //! block boundary.
 use crate::support;
 
+use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
+use layerfs_history::LayerStackId;
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::filesystem::{root, text::search};
+use std::fs;
 use support::Fixture;
 
 const WINDOW: usize = 16 * 1024;
 const BLOCK: usize = 16 * WINDOW;
 const BUDGET: usize = 48 * 1024;
+
+#[test]
+fn resumed_match_page_stops_within_the_first_delivery_and_one_chunk() {
+    let line = b"match\n";
+    let fixture = Fixture::new("sdk-resumed-first-delivery", |source| {
+        fs::write(source.join("hits.txt"), line.repeat(100_000)).unwrap();
+        1
+    });
+    let store = &fixture.service.store;
+    let stack = store
+        .history()
+        .layer_stack(LayerStackId::from_authority([23; 16]))
+        .unwrap()
+        .unwrap();
+    let reader = store.ports(stack.scope);
+    let snap = root::resolve(store, &stack, &reader, "main").unwrap();
+    let entry = root::lookup(reader.as_ref(), &snap.tree, "/hits.txt")
+        .unwrap()
+        .unwrap();
+    let start = 1001;
+    let offset = (start - 1) * line.len() as u64;
+    let scan = search::matches_bounded_from(
+        reader.as_ref(),
+        &entry,
+        None,
+        line.len(),
+        "match",
+        false,
+        offset,
+        start,
+        u64::MAX,
+        |n, hit| {
+            assert_eq!(n, start);
+            assert_eq!(hit.text.as_bytes(), line);
+            assert_eq!(hit.end_offset, offset + line.len() as u64);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert!(scan.bytes >= line.len() as u64);
+    assert!(
+        scan.bytes <= (2 * WINDOW + MAXIMUM_CHUNK_BYTES) as u64,
+        "{} logical bytes were delivered for one resumed match",
+        scan.bytes,
+    );
+    drop(reader);
+    fixture.cleanup();
+}
 
 /// The window-at-a-time scan before #354, over the file's bytes.
 fn reference(
@@ -344,8 +396,28 @@ fn assert_pinned_window(reply: &SdkValue, raw: &SdkValue, at: &SdkValue, start: 
         panic!("nonmap saved read")
     };
     complete.push(("at".into(), at.clone()));
-    let whole = SdkValue::Map(complete);
-    if value_bytes(&whole) <= BUDGET {
+    let proof = reply.get_text("nextOffsetProof");
+    if reply.get_int("nextOffset").is_some() {
+        assert!(proof
+            .is_some_and(|tag| { tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()) }));
+    } else {
+        assert_eq!(reply.get("nextOffsetProof"), None);
+    }
+    let has_offset = raw.get_int("nextOffset").is_some();
+    let mut whole = SdkValue::Map(complete);
+    let proof_field = SdkValue::map([("nextOffsetProof", SdkValue::text("0".repeat(64)))]);
+    let reserve = if has_offset {
+        value_bytes(&proof_field) - value_bytes(&SdkValue::Map(Vec::new()))
+    } else {
+        0
+    };
+    if value_bytes(&whole) + reserve <= BUDGET {
+        if has_offset {
+            let SdkValue::Map(fields) = &mut whole else {
+                unreachable!()
+            };
+            fields.push(("nextOffsetProof".into(), SdkValue::text(proof.unwrap())));
+        }
         assert_eq!(reply, &whole, "a complete fitting read must not be clipped");
         return;
     }
@@ -457,6 +529,7 @@ fn grep_and_read_give_the_window_scan_results() {
                 entry,
                 Ok(start),
                 Ok(end.unwrap_or(9_007_199_254_740_991)),
+                None,
                 false,
             );
             match (&public, &got) {

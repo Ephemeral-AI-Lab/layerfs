@@ -211,6 +211,12 @@ impl Method {
             "startLine" | "endLine" => {
                 matches!(self, Self::Read) && matches!(value, SdkValue::Int(_))
             }
+            "startOffset" => {
+                matches!(self, Self::Read) && matches!(value, SdkValue::Int(n) if *n >= 0)
+            }
+            "offsetProof" => {
+                matches!(self, Self::Read) && matches!(value, SdkValue::Text(s) if s.len() == 64)
+            }
             "pageSize" | "pagePos" => {
                 matches!(self, Self::List) && matches!(value, SdkValue::Int(_))
             }
@@ -232,6 +238,11 @@ impl Method {
                         && (end == MAX_SAFE || end.saturating_sub(start) < MAX_LINES)
                         && end <= MAX_SAFE
                         && args.get_bool("binary")
+                        && args
+                            .get_int("startOffset")
+                            .is_none_or(|offset| offset >= 0 && args.get_text("commit").is_some())
+                        && (args.get_int("startOffset").is_some_and(|offset| offset > 0)
+                            == args.get_text("offsetProof").is_some())
                 }
                 _ => false,
             },
@@ -267,6 +278,11 @@ impl Method {
                         && value.get_int("startLine").is_some()
                         && nullable_int(value, "endLine")
                         && nullable_int(value, "nextLine")
+                        && nullable_int(value, "nextOffset")
+                        && (value.get_int("nextOffset").is_some()
+                            == value
+                                .get_text("nextOffsetProof")
+                                .is_some_and(|tag| tag.len() == 64))
                         && matches!(value.get("lineTruncated"), Some(SdkValue::Bool(_)))
                 }
                 Self::Stat => {
@@ -383,7 +399,15 @@ impl ReadMethod {
                         matches!(value, SdkValue::Int(_))
                     }
                     "afterPath" | "afterRoot" => matches!(value, SdkValue::Text(_)),
-                    "afterSkip" | "afterSkipped" => matches!(value, SdkValue::Int(n) if *n >= 0),
+                    "afterSkip" | "afterSkipped" | "afterOffset" => {
+                        matches!(value, SdkValue::Int(n) if *n >= 0)
+                    }
+                    "afterLine" => matches!(value, SdkValue::Int(n) if *n >= 1),
+                    "afterProof" => matches!(value, SdkValue::Text(tag) if tag.len() == 64),
+                    "afterFollowing" => {
+                        matches!(value, SdkValue::Int(n) if (0..=MAX_LINES).contains(n))
+                    }
+                    "afterDone" => matches!(value, SdkValue::Bool(_)),
                     "paths" => matches!(
                         value,
                         SdkValue::List(items) if items.len() <= 256
@@ -394,6 +418,8 @@ impl ReadMethod {
                     && args.get_text("pattern").is_some()
                     && valid_limit(args.get_int("pageSize"))
                     && args.get_int("pagePos").is_none_or(|pos| pos >= 0)
+                    && (args.get_int("afterOffset").is_some()
+                        == args.get_text("afterProof").is_some())
             }
             Self::FileHistory => {
                 fields.iter().all(|(name, value)| match name.as_str() {
@@ -467,6 +493,11 @@ impl ReadMethod {
                 value.get_text("kind") == Some("ok")
                     && matches!(value.get("items"), Some(SdkValue::List(_)))
                     && value.get("at").is_some()
+                    && (!matches!(self, Self::FileGrep)
+                        || value.get("nextResume").is_none_or(|state| {
+                            state.get_int("offset").is_none()
+                                || state.get_text("proof").is_some_and(|tag| tag.len() == 64)
+                        }))
             }
             Self::FileHistory => {
                 matches!(value.get("items"), Some(SdkValue::List(_)))
