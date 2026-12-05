@@ -167,7 +167,7 @@ fn grep_in_file_offset_resume_reads_bounded_chunks_and_supports_legacy_after_ski
 }
 
 #[test]
-fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
+fn read_start_offset_validates_pin_and_proof_and_reads_bounded_chunks() {
     let fixture = Fixture::new("sdk-read-offset-resume", |source| {
         let mut body = String::with_capacity(2 * 1024 * 1024);
         for n in 1..=35_000 {
@@ -197,6 +197,7 @@ fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
     let mut assembled = first.get_text("text").unwrap().to_owned();
     let mut next_line = first.get_int("nextLine");
     let mut next_offset = first.get_int("nextOffset");
+    let mut next_proof = first.get_text("nextOffsetProof").map(str::to_owned);
     assert!(next_line.is_some() && next_offset.is_some());
 
     // Unpinned branch read with startOffset must be refused InvalidInput.
@@ -207,6 +208,10 @@ fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
             ("path", SdkValue::text("/big.txt")),
             ("startLine", SdkValue::Int(next_line.unwrap())),
             ("startOffset", SdkValue::Int(next_offset.unwrap())),
+            (
+                "offsetProof",
+                SdkValue::text(next_proof.as_deref().unwrap()),
+            ),
         ],
     );
     assert_eq!(unpinned.unwrap_err().code, "InvalidInput");
@@ -220,6 +225,10 @@ fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
             ("path", SdkValue::text("/big.txt")),
             ("startLine", SdkValue::Int(next_line.unwrap())),
             ("startOffset", SdkValue::Int(next_offset.unwrap() - 1)),
+            (
+                "offsetProof",
+                SdkValue::text(next_proof.as_deref().unwrap()),
+            ),
         ],
     );
     assert_eq!(mid_line.unwrap_err().code, "InvalidInput");
@@ -236,12 +245,17 @@ fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
                 ("startLine", SdkValue::Int(line)),
                 ("endLine", SdkValue::Int(9_007_199_254_740_991)),
                 ("startOffset", SdkValue::Int(off)),
+                (
+                    "offsetProof",
+                    SdkValue::text(next_proof.as_deref().unwrap()),
+                ),
             ],
         );
         last_work = fixture.since(before);
         assembled.push_str(page.get_text("text").unwrap());
         next_line = page.get_int("nextLine");
         next_offset = page.get_int("nextOffset");
+        next_proof = page.get_text("nextOffsetProof").map(str::to_owned);
     }
     assert_eq!(assembled.lines().count(), 35_000);
     assert!(assembled.starts_with("read line 000001 "));
@@ -249,6 +263,50 @@ fn read_start_offset_validates_pin_and_newline_and_reads_bounded_chunks() {
     assert!(
         last_work.object_ids <= first_work.object_ids * 2 + 4,
         "last file.read page with startOffset must read O(page) objects: first={first_work:?}, last={last_work:?}"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn read_positive_offset_needs_proof_of_the_text_prefix() {
+    let fixture = Fixture::new("sdk-read-offset-binary-prefix", |source| {
+        fs::write(source.join("binary.txt"), b"ab\0\nvalid-looking suffix\n").unwrap();
+        fs::write(source.join("text.txt"), b"abc\nvalid-looking suffix\n").unwrap();
+        2
+    });
+    let first = fixture.call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/text.txt")),
+            ("endLine", SdkValue::Int(1)),
+        ],
+    );
+    let pin = first.get("at").unwrap().get_text("id").unwrap();
+    let request = vec![
+        ("commit", SdkValue::text(pin)),
+        ("path", SdkValue::text("/binary.txt")),
+        ("startLine", SdkValue::Int(2)),
+        ("binary", SdkValue::Bool(true)),
+    ];
+    assert!(fixture
+        .call("file.read", request.clone())
+        .get_bool("binary"));
+
+    let mut seek = request;
+    seek.push(("startOffset", SdkValue::Int(4)));
+    assert_eq!(
+        fixture
+            .try_call("file.read", seek.clone())
+            .unwrap_err()
+            .code,
+        "InvalidInput",
+    );
+    let proof = first.get_text("nextOffsetProof").unwrap();
+    seek.push(("offsetProof", SdkValue::text(proof)));
+    assert_eq!(
+        fixture.try_call("file.read", seek).unwrap_err().code,
+        "InvalidInput",
     );
     fixture.cleanup();
 }

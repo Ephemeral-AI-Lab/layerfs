@@ -344,8 +344,28 @@ fn assert_pinned_window(reply: &SdkValue, raw: &SdkValue, at: &SdkValue, start: 
         panic!("nonmap saved read")
     };
     complete.push(("at".into(), at.clone()));
-    let whole = SdkValue::Map(complete);
-    if value_bytes(&whole) <= BUDGET {
+    let proof = reply.get_text("nextOffsetProof");
+    if reply.get_int("nextOffset").is_some() {
+        assert!(proof
+            .is_some_and(|tag| { tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()) }));
+    } else {
+        assert_eq!(reply.get("nextOffsetProof"), None);
+    }
+    let has_offset = raw.get_int("nextOffset").is_some();
+    let mut whole = SdkValue::Map(complete);
+    let proof_field = SdkValue::map([("nextOffsetProof", SdkValue::text("0".repeat(64)))]);
+    let reserve = if has_offset {
+        value_bytes(&proof_field) - value_bytes(&SdkValue::Map(Vec::new()))
+    } else {
+        0
+    };
+    if value_bytes(&whole) + reserve <= BUDGET {
+        if has_offset {
+            let SdkValue::Map(fields) = &mut whole else {
+                unreachable!()
+            };
+            fields.push(("nextOffsetProof".into(), SdkValue::text(proof.unwrap())));
+        }
         assert_eq!(reply, &whole, "a complete fitting read must not be clipped");
         return;
     }

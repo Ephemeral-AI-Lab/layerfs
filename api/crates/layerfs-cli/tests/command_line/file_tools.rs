@@ -75,6 +75,8 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
             &start.to_string(),
             "--offset",
             &next_offset.to_string(),
+            "--offset-proof",
+            page.get_text("next_offset_proof").unwrap(),
             "--json",
         ],
         b"",
@@ -82,6 +84,7 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
     let rest = json::parse(&rest).unwrap();
     assert_eq!(rest.get("next_line"), None);
     assert_eq!(rest.get("next_offset"), None);
+    assert_eq!(rest.get("next_offset_proof"), None);
     assert_eq!(
         shown.to_owned() + rest.get_text("text").unwrap(),
         wide.repeat(60)

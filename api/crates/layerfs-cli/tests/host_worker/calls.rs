@@ -620,6 +620,8 @@ fn resumed_file_read_with_offset_routes_through_host_worker() {
             &next_line,
             "--offset",
             &next_offset,
+            "--offset-proof",
+            first.get_text("next_offset_proof").unwrap(),
             "--limit",
             "4",
         ],
@@ -630,6 +632,7 @@ fn resumed_file_read_with_offset_routes_through_host_worker() {
     );
     assert_eq!(second.get_int("next_line"), Some(8));
     assert_eq!(second.get_int("next_offset"), Some(56));
+    assert_eq!(second.get_text("next_offset_proof").unwrap().len(), 64);
 
     let trace = lines(&path.join("route.jsonl"));
     let worker_calls: Vec<_> = trace

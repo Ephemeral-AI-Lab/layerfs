@@ -14,9 +14,23 @@ fn set(fields: &mut Vec<(String, SdkValue)>, name: &str, value: SdkValue) {
 }
 
 /// Whole numbered pages refuse on overflow; a text window can end earlier.
-pub fn finish(mut fields: Vec<(String, SdkValue)>) -> args::Answer {
+pub fn finish(fields: Vec<(String, SdkValue)>) -> args::Answer {
+    finish_reserved(fields, 0)
+}
+
+/// Finalize the page while leaving space for metadata derived from its final text window.
+pub fn finish_reserved(mut fields: Vec<(String, SdkValue)>, reserve: usize) -> args::Answer {
     let mut answer = SdkValue::Map(fields.clone());
-    if facts::value_bytes(&answer) <= window::BYTES {
+    let limit = window::BYTES - reserve;
+    // A complete window without an offset needs no continuation field. If it
+    // needs clipping, use the reserved limit because the clipped part can
+    // acquire an offset.
+    let complete_limit = if answer.get_int("nextOffset").is_some() {
+        limit
+    } else {
+        window::BYTES
+    };
+    if facts::value_bytes(&answer) <= complete_limit {
         return Ok(answer);
     }
     let Some(text) = answer.get_text("text").map(str::to_owned) else {
@@ -35,7 +49,7 @@ pub fn finish(mut fields: Vec<(String, SdkValue)>) -> args::Answer {
             "text",
             SdkValue::text(&text[..boundaries[mid]]),
         );
-        if facts::value_bytes(&SdkValue::Map(fields.clone())) + 256 <= window::BYTES {
+        if facts::value_bytes(&SdkValue::Map(fields.clone())) + 256 <= limit {
             low = mid;
         } else {
             high = mid;
@@ -104,7 +118,7 @@ pub fn finish(mut fields: Vec<(String, SdkValue)>) -> args::Answer {
     );
     set(&mut fields, "truncated", SdkValue::Bool(true));
     answer = SdkValue::Map(fields);
-    if facts::value_bytes(&answer) > window::BYTES {
+    if facts::value_bytes(&answer) > limit {
         return Err(query::capacity("saved text response exceeds reply budget"));
     }
     Ok(answer)

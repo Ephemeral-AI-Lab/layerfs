@@ -69,7 +69,7 @@ one.
 
 | Call | Answer | Bound | Source |
 | --- | --- | --- | --- |
-| `fs.read` | Lines `startLine`..`endLine` as one `text`; `nextLine` and `nextOffset` (byte offset of `nextLine`) when cut. When a fixed Commit or Layer pin is given, optional `startOffset` seeks directly to a verified line boundary (`0` or immediately after `\n`) without rescanning earlier lines. | 48 KiB (`BYTES`). Explicit SDK line windows may request 1 to 2,000 lines. | [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs), [`reply.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/reply.rs) |
+| `fs.read` | Lines `startLine`..`endLine` as one `text`. A truncated answer can carry `nextLine`, `nextOffset` and `nextOffsetProof`. On a fixed Commit or Layer, a positive `startOffset` requires the returned proof as `offsetProof`. The Store authenticates the path, immutable snapshot, line and byte offset so a continuation can skip the validated text prefix. | 48 KiB (`BYTES`). Explicit SDK line windows may request 1 to 2,000 lines. | [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs), [`reply.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/reply.rs) |
 | `fs.stat` | `type`, `inode`, `size`, `mode`. | One entry. | [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) |
 
 | Window rule | Value | Source |

@@ -190,7 +190,7 @@ fn glob_and_grep_resume_arguments_are_accepted() {
     ]);
     assert!(!refused("file.grep", grep_done));
 
-    let read_offset = |commit: Option<&str>, offset: i64| {
+    let read_offset = |commit: Option<&str>, offset: i64, proof: Option<&str>| {
         let mut fields = vec![
             ("branch", main()),
             ("path", SdkValue::text("/big.log")),
@@ -202,11 +202,25 @@ fn glob_and_grep_resume_arguments_are_accepted() {
         if let Some(c) = commit {
             fields.push(("commit", SdkValue::text(c)));
         }
+        if let Some(proof) = proof {
+            fields.push(("offsetProof", SdkValue::text(proof)));
+        }
         SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
     };
-    assert!(!refused("file.read", read_offset(Some("abcdef01"), 4096)));
-    assert!(refused("file.read", read_offset(None, 4096)));
-    assert!(refused("file.read", read_offset(Some("abcdef01"), -1)));
+    let proof = "a".repeat(64);
+    assert!(!refused(
+        "file.read",
+        read_offset(Some("abcdef01"), 4096, Some(&proof))
+    ));
+    assert!(refused("file.read", read_offset(None, 4096, Some(&proof))));
+    assert!(refused(
+        "file.read",
+        read_offset(Some("abcdef01"), -1, None)
+    ));
+    assert!(refused(
+        "file.read",
+        read_offset(Some("abcdef01"), 4096, None)
+    ));
 
     let list_after = |after: SdkValue| {
         SdkValue::map([

@@ -3,7 +3,7 @@
 //! and the values they carry.
 use layerfs_protocol::sdk::SdkValue;
 
-/// `file.read(project, branch, path, { at, line, limit, offset })`.
+/// `file.read(project, branch, path, { at, line, limit, offset, offset_proof })`.
 #[derive(Clone, Debug, Default)]
 pub struct FileRead {
     /// The project, `<store>/<project>`.
@@ -20,6 +20,8 @@ pub struct FileRead {
     pub limit: Option<i64>,
     /// Byte offset matching `line` at a pinned Commit (from a prior `next_offset`).
     pub offset: Option<i64>,
+    /// The Store's proof for a positive offset, from a prior `next_offset_proof`.
+    pub offset_proof: Option<String>,
 }
 
 /// `file.stat(project, branch, path, { at })`.

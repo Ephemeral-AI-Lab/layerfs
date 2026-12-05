@@ -1128,7 +1128,7 @@
       "file.read"
      ],
      "help": "read a text file, or a window of its lines",
-     "cli": "layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N] [--offset B]",
+     "cli": "layerfs file read <project> <branch> <path> [--at C] [--line 1] [--limit N] [--offset B] [--offset-proof P]",
      "positionals": [
       {
        "name": "project",
@@ -1164,7 +1164,12 @@
       {
        "name": "offset",
        "kind": "Int",
-       "help": "byte offset matching line at a pinned Commit (--at); 0 or immediately after a newline"
+       "help": "byte offset matching line at a pinned Commit (--at), from next_offset or 0 for line 1"
+      },
+      {
+       "name": "offset_proof",
+       "type": "text",
+       "help": "proof returned as next_offset_proof for a positive offset"
       }
      ],
      "stdin": null,
@@ -1182,6 +1187,7 @@
        "commit",
        "next_line",
        "next_offset",
+       "next_offset_proof",
        "line_truncated",
        "binary",
        "size"
@@ -1191,6 +1197,7 @@
       "text",
       "next_line",
       "next_offset",
+      "next_offset_proof",
       "line_truncated",
       "binary",
       "size",
@@ -1203,10 +1210,10 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420}",
+       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\"}",
        "binary: {\"binary\":true,\"size\":90112}"
       ],
-      "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"next_offset\":1420,\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
+      "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\",\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
      },
      "dropped": [
       {

@@ -197,6 +197,12 @@ pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome
             return Err(refused("InvalidInput", "offset requires --at <commit>"));
         }
     }
+    if request.offset.is_some_and(|offset| offset > 0) != request.offset_proof.is_some() {
+        return Err(refused(
+            "InvalidInput",
+            "positive offset and offset-proof must be given together",
+        ));
+    }
     let mut args = Args::default();
     args.at(&request.branch, request.at.as_deref())
         .text("path", &request.path)
@@ -204,6 +210,9 @@ pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome
         .int("endLine", Some(end))
         .int("startOffset", request.offset)
         .boolean("binary", Some(true));
+    if let Some(proof) = &request.offset_proof {
+        args.text("offsetProof", proof);
+    }
     let value = run(home, events, &request.project, "file.read", args)?;
     let binary = value.get_bool("binary");
     let unless_binary = |key: &str| match binary {
@@ -214,6 +223,7 @@ pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome
         ("text", unless_binary("text")),
         ("next_line", take(&value, "nextLine")),
         ("next_offset", take(&value, "nextOffset")),
+        ("next_offset_proof", take(&value, "nextOffsetProof")),
         (
             "line_truncated",
             SdkValue::Bool(value.get_bool("lineTruncated")),
