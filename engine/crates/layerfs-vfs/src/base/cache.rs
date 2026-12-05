@@ -4,7 +4,7 @@ use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
 use layerfs_content::{ContentError, ContentResult, FinalizedObject, ObjectId, ObjectRole};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Mutex,
 };
 
@@ -254,6 +254,12 @@ const fn portable_tag(kind: InodeKind) -> u8 {
     }
 }
 
+/// Most normal-segment object ids remembered after eviction for
+/// `metadata_redemands` (~128 KiB, charged to the cache allowance when the
+/// allowance is at least `SIBLING_PREFETCH_MIN_CACHE`).
+const EVICTED_GHOST_LIMIT: usize = 4_096;
+const EVICTED_GHOST_CHARGE: usize = 32;
+
 pub(crate) struct Cache {
     objects: BTreeMap<ObjectId, (Vec<u8>, u64)>,
     /// Logical lengths of regular files by content root: the Store's own
@@ -266,20 +272,61 @@ pub(crate) struct Cache {
     portable: BTreeMap<(ObjectId, u8), (PortableMetadata, u64)>,
     /// Age, what the entry is, and its identity.
     ages: BTreeMap<(u64, u8, ObjectId), ()>,
+    /// Bounded FIFO of recently evicted normal-segment object ids.
+    evicted_normal: BTreeSet<ObjectId>,
+    evicted_normal_order: VecDeque<ObjectId>,
+    evicted_ghost_limit: usize,
     capacity: usize,
     charged: usize,
     epoch: u64,
 }
 impl Cache {
     pub(crate) fn new(capacity: usize) -> Self {
+        let evicted_ghost_limit = if capacity >= crate::base::fetch::SIBLING_PREFETCH_MIN_CACHE {
+            EVICTED_GHOST_LIMIT
+        } else {
+            0
+        };
         Self {
             objects: BTreeMap::new(),
             lengths: BTreeMap::new(),
             portable: BTreeMap::new(),
             ages: BTreeMap::new(),
+            evicted_normal: BTreeSet::new(),
+            evicted_normal_order: VecDeque::new(),
+            evicted_ghost_limit,
             capacity,
             charged: 0,
             epoch: 0,
+        }
+    }
+    fn note_evicted_normal(&mut self, id: ObjectId) {
+        if self.evicted_ghost_limit == 0 || !self.evicted_normal.insert(id) {
+            return;
+        }
+        self.evicted_normal_order.push_back(id);
+        self.charged = self.charged.saturating_add(EVICTED_GHOST_CHARGE);
+        while self.evicted_normal_order.len() > self.evicted_ghost_limit {
+            if let Some(oldest) = self.evicted_normal_order.pop_front() {
+                if self.evicted_normal.remove(&oldest) {
+                    self.charged = self.charged.saturating_sub(EVICTED_GHOST_CHARGE);
+                }
+            }
+        }
+    }
+    pub(crate) fn take_evicted_normal(&mut self, id: ObjectId) -> bool {
+        if self.evicted_normal.remove(&id) {
+            self.charged = self.charged.saturating_sub(EVICTED_GHOST_CHARGE);
+            // Lazy cleanup of stale order entries if the queue outgrows the set.
+            while let Some(front) = self.evicted_normal_order.front() {
+                if self.evicted_normal.contains(front) {
+                    break;
+                }
+                self.evicted_normal_order.pop_front();
+            }
+            true
+        } else {
+            false
         }
     }
     /// Evicts the least recently used entries, of any kind, until `charge`
@@ -288,7 +335,14 @@ impl Cache {
         let mut evicted = 0_u64;
         while self.charged > self.capacity - charge {
             let Some(((_, tag, id), ())) = self.ages.pop_first() else {
-                break;
+                // Drop ghost ids if no live entries remain and room is still needed.
+                let Some(oldest) = self.evicted_normal_order.pop_front() else {
+                    break;
+                };
+                if self.evicted_normal.remove(&oldest) {
+                    self.charged = self.charged.saturating_sub(EVICTED_GHOST_CHARGE);
+                }
+                continue;
             };
             let freed = match tag {
                 OBJECT => self
@@ -301,6 +355,9 @@ impl Cache {
             if let Some(freed) = freed {
                 self.charged -= freed;
                 evicted = evicted.saturating_add(1);
+                if tag == OBJECT {
+                    self.note_evicted_normal(id);
+                }
             }
         }
         evicted
@@ -409,6 +466,7 @@ impl Cache {
         if charge > self.capacity || self.objects.contains_key(&id) {
             return None;
         }
+        let _ = self.take_evicted_normal(id);
         let evicted = self.make_room(charge);
         self.epoch = self.epoch.saturating_add(1);
         self.charged += charge;

@@ -80,7 +80,7 @@ const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
 const SIBLING_SMALL_GROUP_MAX_FILES: usize = 128;
 const SIBLING_SMALL_GROUPS: usize = 32;
 const SIBLING_PREFETCH_BYTES: u64 = 256 * 1024;
-const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
+pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Streams {
@@ -175,6 +175,17 @@ pub struct ClientWork {
     /// Whole-file lengths a published Commit constructed that were
     /// remembered without a Store demand.
     pub seeded_lengths: u64,
+    /// Upstream batches issued by the read path to fetch whole-file payload
+    /// roots (demand miss or sibling prefetch). Tree batches =
+    /// `upstream_batches - payload_batches`.
+    pub payload_batches: u64,
+    /// Authenticated canonical bytes fetched in those whole-file payload batches.
+    pub payload_bytes: u64,
+    /// Speculative probation entries evicted without ever receiving a demand hit.
+    pub speculative_unused_evictions: u64,
+    /// Demand misses on object ids previously evicted from the normal cache
+    /// segment (tracked by a bounded 4,096-id ghost set charged to the cache).
+    pub metadata_redemands: u64,
     /// The shared decoded-page cache's hits, misses, evictions and charge.
     pub decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedWork,
 }
@@ -336,7 +347,7 @@ impl CanonicalClient {
             ids
         };
         if batch.len() > 1 {
-            self.fetch_ahead(&batch)?;
+            self.fetch_ahead_inner(&batch, true)?;
         }
         Ok(())
     }
@@ -498,6 +509,9 @@ impl CanonicalClient {
     /// Demands the `ids` the cache lacks in one upstream batch and caches
     /// them, checked as any demanded object is; a failed batch caches none.
     pub(super) fn fetch_ahead(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        self.fetch_ahead_inner(ids, false)
+    }
+    fn fetch_ahead_inner(&self, ids: &[ObjectId], payload: bool) -> ContentResult<()> {
         let wanted: Vec<ObjectId> = {
             let mut state = self.state()?;
             let wanted: Vec<ObjectId> = ids
@@ -509,6 +523,9 @@ impl CanonicalClient {
                 state.work.cache_misses =
                     state.work.cache_misses.saturating_add(wanted.len() as u64);
                 state.work.upstream_batches = state.work.upstream_batches.saturating_add(1);
+                if payload {
+                    state.work.payload_batches = state.work.payload_batches.saturating_add(1);
+                }
             }
             wanted
         };
@@ -549,10 +566,11 @@ impl CanonicalClient {
         for (id, value) in wanted.into_iter().zip(fetched) {
             let evictions = state.cache.insert(id, &value);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            state.work.authenticated_bytes = state
-                .work
-                .authenticated_bytes
-                .saturating_add(value.len() as u64);
+            let len = value.len() as u64;
+            state.work.authenticated_bytes = state.work.authenticated_bytes.saturating_add(len);
+            if payload {
+                state.work.payload_bytes = state.work.payload_bytes.saturating_add(len);
+            }
         }
         Ok(())
     }
@@ -731,6 +749,10 @@ impl CanonicalClient {
                 } else {
                     misses.push((index, *id));
                     state.work.cache_misses = state.work.cache_misses.saturating_add(1);
+                    if state.cache.take_evicted_normal(*id) {
+                        state.work.metadata_redemands =
+                            state.work.metadata_redemands.saturating_add(1);
+                    }
                 }
             }
             if !misses.is_empty() {
@@ -786,13 +808,25 @@ impl CanonicalClient {
             .map_err(|_| ContentError::ProviderFailure {
                 what: "base cache owner",
             })?;
+        let mut has_payload = false;
+        let mut payload_bytes = 0_u64;
         for (index, id) in misses {
             let evictions = state.cache.insert(id, &result[index]);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            state.work.authenticated_bytes = state
-                .work
-                .authenticated_bytes
-                .saturating_add(result[index].len() as u64);
+            let len = result[index].len() as u64;
+            state.work.authenticated_bytes = state.work.authenticated_bytes.saturating_add(len);
+            if layerfs_content::whole_file_payload(&result[index])
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                has_payload = true;
+                payload_bytes = payload_bytes.saturating_add(len);
+            }
+        }
+        if has_payload {
+            state.work.payload_batches = state.work.payload_batches.saturating_add(1);
+            state.work.payload_bytes = state.work.payload_bytes.saturating_add(payload_bytes);
         }
         Ok(result)
     }

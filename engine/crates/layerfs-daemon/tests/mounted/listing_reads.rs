@@ -31,10 +31,15 @@ struct Mark {
     length_batches: u64,
     pack_bytes: u64,
     pack_selections: u64,
+    payload_batches: u64,
+    payload_bytes: u64,
+    speculative_unused_evictions: u64,
+    metadata_redemands: u64,
 }
 fn mark(opened: &OpenedStore) -> Mark {
     let sql = opened.diagnostics().unwrap();
     let work = opened.store.work();
+    let cache = opened.store.cache_work().unwrap();
     let (mut pack_bytes, mut pack_selections) = (0, 0);
     for index in 0..256 {
         if let Some(d) = opened.store.reader_storage_diagnostics(index) {
@@ -49,6 +54,10 @@ fn mark(opened: &OpenedStore) -> Mark {
         length_batches: work.length_batches,
         pack_bytes,
         pack_selections,
+        payload_batches: cache.payload_batches,
+        payload_bytes: cache.payload_bytes,
+        speculative_unused_evictions: cache.speculative_unused_evictions,
+        metadata_redemands: cache.metadata_redemands,
     }
 }
 /// VmRSS and VmHWM of this process, in KiB.
@@ -128,6 +137,7 @@ fn ls_l_of_ten_thousand_committed_entries() {
             "LS_L pass={pass} entries={FILES} digest={digest:016x} statements={statements} \
              statements_per_entry={:.2} object_batches={} object_ids={} length_batches={} \
              pack_selections={} pack_bytes={pack_bytes} pack_bytes_per_entry={:.0} \
+             payload_batches={} payload_bytes={} spec_unused_evictions={} metadata_redemands={} \
              vm_rss_kib={}->{} vm_hwm_kib={}->{}",
             statements as f64 / FILES as f64,
             after.object_batches - before.object_batches,
@@ -135,6 +145,10 @@ fn ls_l_of_ten_thousand_committed_entries() {
             after.length_batches - before.length_batches,
             after.pack_selections - before.pack_selections,
             pack_bytes as f64 / FILES as f64,
+            after.payload_batches - before.payload_batches,
+            after.payload_bytes - before.payload_bytes,
+            after.speculative_unused_evictions - before.speculative_unused_evictions,
+            after.metadata_redemands - before.metadata_redemands,
             rss.0,
             rss_after.0,
             rss.1,

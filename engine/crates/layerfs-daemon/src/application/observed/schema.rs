@@ -182,6 +182,10 @@ pub(super) fn store<W: Write>(
                     w.seeded_objects,
                     w.seeded_bytes,
                     w.seeded_lengths,
+                    w.payload_batches,
+                    w.payload_bytes,
+                    w.speculative_unused_evictions,
+                    w.metadata_redemands,
                 ]),
             )?;
             Ok(())

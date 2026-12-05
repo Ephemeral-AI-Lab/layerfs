@@ -112,6 +112,21 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(decoded[9]["backing_ns"], 46)
         self.assertNotIn("unnamed", decoded[9])
 
+    def test_immutable_cache_decodes_old_and_current_lengths(self):
+        # The 10-value layout predates Lane A counters (#288 A0); both stay
+        # decodable with older records lacking the 4 trailing names.
+        old = list(range(10))
+        new = list(range(14))
+        lines = [*group(10), row(10, 10, 0, old), *group(11), row(11, 10, 0, new)]
+        decoded = {g["call"]: g["sections"]["immutable_cache"] for g in decode_observations.decode(lines, {})}
+        self.assertEqual(decoded[10]["seeded_lengths"], 9)
+        for name in ["payload_batches", "payload_bytes", "speculative_unused_evictions", "metadata_redemands"]:
+            self.assertNotIn(name, decoded[10])
+        self.assertEqual(decoded[11]["payload_batches"], 10)
+        self.assertEqual(decoded[11]["payload_bytes"], 11)
+        self.assertEqual(decoded[11]["speculative_unused_evictions"], 12)
+        self.assertEqual(decoded[11]["metadata_redemands"], 13)
+
 
 if __name__ == "__main__":
     unittest.main()
