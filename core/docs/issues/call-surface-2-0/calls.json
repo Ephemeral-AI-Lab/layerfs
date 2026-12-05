@@ -1168,7 +1168,7 @@
       },
       {
        "name": "offset_proof",
-       "type": "text",
+       "kind": "Text",
        "help": "proof returned as next_offset_proof for a positive offset"
       }
      ],
