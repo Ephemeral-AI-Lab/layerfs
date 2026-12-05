@@ -417,7 +417,8 @@ fn branches_from_and_node_roots_run_without_transactions_and_in_one_warm_flight(
 
     // Warm prepare + verify branches_from uses 0 transactions & 1 round trip warm.
     let first = ro.history.branches_from(stack_id, "", true, 10).unwrap();
-    assert_eq!(first.len(), 2);
+    let names: Vec<_> = first.iter().map(|record| record.name.as_str()).collect();
+    assert_eq!(names, ["alpha", "work"]);
     let before = ro.diagnostics().unwrap();
     let second = ro.history.branches_from(stack_id, "", true, 10).unwrap();
     let delta = ro.diagnostics().unwrap().since(&before);

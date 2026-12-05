@@ -20,7 +20,7 @@ use layerfs_history::records::{
 use layerfs_history::{ContextTarget, NamedSnapshot, NodeRecord, ReadContext};
 
 use super::super::statement::rows::{
-    branch_row, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
+    branch_row, branch_row_at, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
 };
 use crate::backend::seam::{Record as Row, Value};
 use layerfs_content::ObjectId;
@@ -499,18 +499,16 @@ pub(crate) fn branches_from_checked(
         let kind = cell::<i64>(&row, 0)?;
         match kind {
             0 => stack_found = true,
-            1 => {
-                let slice = Row {
-                    cells: row.cells[1..].to_vec(),
-                };
-                records.push(branch_row(&slice)?);
-            }
+            1 => records.push(branch_row_at(&row, 1)?),
             _ => return Err(HistoryError::Integrity("branch page row")),
         }
     }
     if !stack_found {
         return Err(HistoryError::Missing(Missing::LayerStack));
     }
+    // The generation fence wraps the query in a join. Its input has already
+    // selected the bounded page in the index's C collation.
+    records.sort_unstable_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
     Ok(records)
 }
 

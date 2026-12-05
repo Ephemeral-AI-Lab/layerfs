@@ -655,8 +655,10 @@ paths that can observe a compaction swap (spec §5.2, §10):
   Single-snapshot catalog reads `layer_stack`, `branch`, and `branches_from`
   (`branch_from_page_checked` / `branch_next_page_checked`) also run as fenced
   `Mode::Statement` autocommit reads on PostgreSQL instead of `Mode::Read`
-  transactions. These three reads make one attempt and preserve an uncertain
-  result. They do not take the existing single-statement replay exception.
+  transactions. The fence's join may reorder rows, so the reader sorts the
+  bounded Branch page by name after decoding. These three reads make one
+  attempt and preserve an uncertain result. They do not take the existing
+  single-statement replay exception.
 - **`Bare` statements** are sent as written: each GC admission statement
   that needs the check reads `history_meta` itself and refuses before it
   takes a key or deletes a row ([GC admission](#gc-admission)).

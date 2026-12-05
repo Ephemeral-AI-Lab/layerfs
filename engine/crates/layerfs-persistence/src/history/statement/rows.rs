@@ -61,13 +61,19 @@ pub(crate) fn stack_row(row: &Row) -> HistoryResult<LayerStackRecord> {
 
 /// Decodes one Branch row.
 pub(crate) fn branch_row(row: &Row) -> HistoryResult<BranchRecord> {
+    branch_row_at(row, 0)
+}
+
+/// Decodes the six Branch columns of `row` that start at column `first`,
+/// where they follow other columns, without copying the row.
+pub(crate) fn branch_row_at(row: &Row, first: usize) -> HistoryResult<BranchRecord> {
     Ok(BranchRecord {
-        id: required(branch_column(row, 0)?, "Branch identity")?,
-        stack: required(stack_column(row, 1)?, "LayerStack identity")?,
-        name: name_column(row, 2)?,
-        base_layer: required(layer_column(row, 3)?, "Layer identity")?,
-        head_commit: commit_column(row, 4)?,
-        forked_from: cell::<Option<Vec<u8>>>(row, 5)?
+        id: required(branch_column(row, first)?, "Branch identity")?,
+        stack: required(stack_column(row, first + 1)?, "LayerStack identity")?,
+        name: name_column(row, first + 2)?,
+        base_layer: required(layer_column(row, first + 3)?, "Layer identity")?,
+        head_commit: commit_column(row, first + 4)?,
+        forked_from: cell::<Option<Vec<u8>>>(row, first + 5)?
             .map(|bytes| NodeId::from_slice(&bytes))
             .transpose()?,
     })
