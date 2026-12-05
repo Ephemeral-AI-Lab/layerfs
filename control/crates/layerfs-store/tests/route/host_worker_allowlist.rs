@@ -135,7 +135,7 @@ fn read_arguments_are_bounded() {
 /// resume arguments (#1003); the host worker takes them, so later pages stay
 /// on the warm worker instead of opening the Store in the CLI.
 #[test]
-fn glob_and_grep_resume_arguments_are_accepted() {
+fn list_glob_and_grep_resume_arguments_are_accepted() {
     let home = home("resume");
     let refused =
         |method: &str, fields: SdkValue| read_code(&home, method, "app", fields) == "InvalidInput";
@@ -162,6 +162,21 @@ fn glob_and_grep_resume_arguments_are_accepted() {
     };
     assert!(!refused("file.grep", grep(3)));
     assert!(refused("file.grep", grep(-1)));
+
+    let list_after = |after: SdkValue| {
+        SdkValue::map([
+            ("branch", main()),
+            ("path", SdkValue::text("/")),
+            ("pageSize", SdkValue::Int(50)),
+            ("afterName", after),
+        ])
+    };
+    assert!(!refused(
+        "file.list",
+        list_after(SdkValue::text("f001.txt"))
+    ));
+    assert!(refused("file.list", list_after(SdkValue::text(""))));
+    assert!(refused("file.list", list_after(SdkValue::Int(1))));
     let _ = std::fs::remove_dir_all(&home);
 }
 

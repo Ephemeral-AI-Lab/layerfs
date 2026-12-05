@@ -12,6 +12,7 @@ use super::{
 use crate::lookup::{self as args, invalid, Answer, Arg};
 use layerfs_content::{
     compare::{memo::Memo, EntryFacts},
+    filesystem::name::path::PathName,
     filesystem::tree::{
         attribute::{read_portable, AttributeReadWork},
         directory::read::{list_after, DirectoryReadWork},
@@ -151,6 +152,7 @@ pub fn list(
     entry: Option<EntryFacts>,
     seen: &Visibility,
     paging: Arg<(usize, u64)>,
+    mut after: Option<PathName>,
 ) -> Answer {
     let dir = found(snap, path, entry)?;
     if dir.value.kind != InodeKind::Directory {
@@ -161,8 +163,8 @@ pub fn list(
         ));
     }
     let (limit, pos) = paging?;
-    let (mut after, mut skipped, mut items, mut spent, mut more) =
-        (None, 0u64, Vec::new(), 0, false);
+    let keyed = after.is_some();
+    let (mut skipped, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
     'pages: loop {
         let page = list_after(
             memo,
@@ -217,12 +219,21 @@ pub fn list(
             None => break,
         }
     }
-    let next = args::next_page(pos, items.len(), more);
+    let next = args::next_page(pos, items.len(), more && !keyed);
+    let next_after_name = if more {
+        items
+            .last()
+            .and_then(|row| row.get_text("name"))
+            .map_or(SdkValue::Null, SdkValue::text)
+    } else {
+        SdkValue::Null
+    };
     let mut fields = header(snap, path);
     fields.extend([
         ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
+        ("hasMore", SdkValue::Bool(more)),
         ("nextPagePos", next),
+        ("nextAfterName", next_after_name),
     ]);
     answer(fields)
 }
