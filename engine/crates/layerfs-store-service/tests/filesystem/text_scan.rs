@@ -8,12 +8,64 @@
 //! block boundary.
 use crate::support;
 
+use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
+use layerfs_history::LayerStackId;
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::filesystem::{root, text::search};
+use std::fs;
 use support::Fixture;
 
 const WINDOW: usize = 16 * 1024;
 const BLOCK: usize = 16 * WINDOW;
 const BUDGET: usize = 48 * 1024;
+
+#[test]
+fn resumed_match_page_stops_within_the_first_delivery_and_one_chunk() {
+    let line = b"match\n";
+    let fixture = Fixture::new("sdk-resumed-first-delivery", |source| {
+        fs::write(source.join("hits.txt"), line.repeat(100_000)).unwrap();
+        1
+    });
+    let store = &fixture.service.store;
+    let stack = store
+        .history()
+        .layer_stack(LayerStackId::from_authority([23; 16]))
+        .unwrap()
+        .unwrap();
+    let reader = store.ports(stack.scope);
+    let snap = root::resolve(store, &stack, &reader, "main").unwrap();
+    let entry = root::lookup(reader.as_ref(), &snap.tree, "/hits.txt")
+        .unwrap()
+        .unwrap();
+    let start = 1001;
+    let offset = (start - 1) * line.len() as u64;
+    let scan = search::matches_bounded_from(
+        reader.as_ref(),
+        &entry,
+        None,
+        line.len(),
+        "match",
+        false,
+        offset,
+        start,
+        u64::MAX,
+        |n, hit| {
+            assert_eq!(n, start);
+            assert_eq!(hit.text.as_bytes(), line);
+            assert_eq!(hit.end_offset, offset + line.len() as u64);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert!(scan.bytes >= line.len() as u64);
+    assert!(
+        scan.bytes <= (2 * WINDOW + MAXIMUM_CHUNK_BYTES) as u64,
+        "{} logical bytes were delivered for one resumed match",
+        scan.bytes,
+    );
+    drop(reader);
+    fixture.cleanup();
+}
 
 /// The window-at-a-time scan before #354, over the file's bytes.
 fn reference(

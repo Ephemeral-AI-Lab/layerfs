@@ -170,6 +170,14 @@ pub(super) fn texts_bounded_from(
         visit: &mut visit,
         end: None,
         received: 0,
+        // For a resumed page, test for a full response after the partial
+        // starting window and one complete window. A sparse match can then
+        // return to the ordinary delivery size without a new Store fetch.
+        first_delivery: if start_offset == 0 {
+            BLOCK
+        } else {
+            2 * WINDOW - start_offset % WINDOW
+        },
     };
     // The pass's time includes the scan of what it delivers.
     let read = crate::telemetry::timed("sdk.lines", |timing| {
@@ -229,6 +237,7 @@ struct Feed<'v> {
     visit: &'v mut dyn FnMut(&str) -> Result<bool, SdkRefusal>,
     end: Option<Result<(), SdkRefusal>>,
     received: u64,
+    first_delivery: u64,
 }
 
 impl Feed<'_> {
@@ -254,9 +263,12 @@ impl std::io::Write for Feed<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.received += bytes.len() as u64;
         self.pending.extend_from_slice(bytes);
-        if self.pending.len() as u64 >= BLOCK && !self.deliver(false) {
-            // Ends the read pass; `end` says why.
-            return Err(std::io::Error::other("scan ended"));
+        if self.pending.len() as u64 >= self.first_delivery {
+            self.first_delivery = BLOCK;
+            if !self.deliver(false) {
+                // Ends the read pass; `end` says why.
+                return Err(std::io::Error::other("scan ended"));
+            }
         }
         Ok(bytes.len())
     }
