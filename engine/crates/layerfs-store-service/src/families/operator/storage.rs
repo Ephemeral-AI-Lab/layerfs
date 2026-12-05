@@ -48,7 +48,15 @@ pub fn commits(store: &Arc<Store>, args: &SdkValue) -> Answer {
     let stack = stack(store, args)?;
     let named = args::branch(store, &stack, text(args, "branch")?)?;
     let (limit, pos) = paging(args)?;
-    let value = branch::list_commits(store, &named, limit, pos)?;
+    let after = match args.get("after") {
+        None | Some(SdkValue::Null) => None,
+        Some(SdkValue::Text(s)) => match args::node(s)? {
+            NodeId::Commit(id) => Some(id),
+            NodeId::Layer(_) => return Err(args::invalid("after must be a Commit id")),
+        },
+        Some(_) => return Err(args::invalid("after must be a Commit id")),
+    };
+    let value = branch::list_commits(store, &named, limit, pos, after)?;
     let items = match value.get("items") {
         Some(SdkValue::List(items)) => items
             .iter()
@@ -82,6 +90,10 @@ pub fn commits(store: &Arc<Store>, args: &SdkValue) -> Answer {
         (
             "nextPagePos",
             value.get("nextPagePos").cloned().unwrap_or_default(),
+        ),
+        (
+            "nextAfter",
+            value.get("nextAfter").cloned().unwrap_or_default(),
         ),
     ]))
 }

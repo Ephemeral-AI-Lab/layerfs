@@ -43,14 +43,38 @@ fn sides(
 }
 
 pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
-    let (_, reader, snap) = super::super::args::snapshot(store, args)?;
+    let (stack, reader, snap) = super::super::args::snapshot(store, args)?;
     // Every version's objects through the call's caches (#818 H3).
     let cached = Cached::new(&reader)?;
     let path = checked(text(args, "path")?)?;
     let (limit, pos) = paging(args)?;
-    let (mut next, mut seen, mut items, mut spent, mut more) =
-        (Some(snap.node), 0u64, Vec::new(), 0, false);
+    let after = match args.get("after") {
+        None | Some(SdkValue::Null) => None,
+        Some(SdkValue::Text(s)) => Some(args::node(s)?),
+        Some(_) => return Err(args::invalid("after must be a Commit or Layer id")),
+    };
     let (mut rows, mut carried) = (Rows::new(store), None);
+    let (mut next, effective_pos) = match after {
+        Some(after_node) => {
+            let rec = rows.record(after_node)?;
+            let node_stack = match rec {
+                layerfs_history::NodeRecord::Commit(c) => c.stack,
+                layerfs_history::NodeRecord::Layer(l) => l.stack,
+            };
+            if node_stack != stack.id {
+                return Err(args::refuse(
+                    "NoSuchCommit",
+                    "Commit is not in this project",
+                    SdkValue::Null,
+                ));
+            }
+            let (_, parent, _) = rows.revision(after_node)?;
+            (parent, 0)
+        }
+        None => (Some(snap.node), pos),
+    };
+    let (mut seen, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
+    let mut last_node: Option<NodeId> = None;
     while let Some(node) = next {
         let (root, parent, record) = rows.revision(node)?;
         let (now, before) = sides(&cached, &mut rows, &mut carried, node, root, parent, &path)?;
@@ -65,7 +89,7 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
         if same {
             continue;
         }
-        if seen < pos {
+        if seen < effective_pos {
             seen += 1;
             continue;
         }
@@ -75,6 +99,7 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
             break;
         }
         spent += cost;
+        last_node = Some(node);
         items.push(SdkValue::map([
             ("commit", SdkValue::text(args::node_text(node))),
             (
@@ -106,10 +131,18 @@ pub fn history(store: &Arc<Store>, args: &SdkValue) -> Answer {
         ]));
     }
     let next = args::next_page(pos, items.len(), more);
+    let next_after = if more {
+        last_node
+            .map(|node| SdkValue::text(args::node_text(node)))
+            .unwrap_or(SdkValue::Null)
+    } else {
+        SdkValue::Null
+    };
     Ok(SdkValue::map([
         ("items", SdkValue::List(items)),
         ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
         ("nextPagePos", next),
+        ("nextAfter", next_after),
     ]))
 }
 

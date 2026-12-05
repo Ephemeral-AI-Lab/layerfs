@@ -273,3 +273,142 @@ fn blame_reply_admits_duplicated_owner_messages_and_json_escaping() {
     assert_eq!(origins.len(), 1);
     f.cleanup();
 }
+
+#[test]
+fn operator_commit_storage_and_revisions_keyset_resume_in_constant_work() {
+    use layerfs_protocol::sdk::SdkCall;
+    use layerfs_store_service::families::operator;
+
+    let f = Fixture::new("operator-keyset-resume", |source| {
+        fs::write(source.join("f.txt"), "v0\n").unwrap();
+        1
+    });
+    f.fork("work");
+    for i in 1..=60 {
+        f.call(
+            "file.write",
+            vec![
+                ("branch", t("work")),
+                ("path", t("/f.txt")),
+                ("content", t(&format!("v{i}\n"))),
+                ("message", t(&format!("rev {i}"))),
+            ],
+        );
+    }
+
+    let op_call = |method: &str, mut fields: Vec<(&str, SdkValue)>| -> SdkValue {
+        fields.push(("project", t("installed")));
+        let call = SdkCall {
+            method: method.into(),
+            args: SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+        };
+        operator::dispatch(&f.service, &call).unwrap()
+    };
+
+    // 1. list_commit_storage: keyset pagination via after/nextAfter matches legacy pagePos
+    let mut full_commits = Vec::new();
+    let mut pos = Some(0i64);
+    while let Some(p) = pos {
+        let page = op_call(
+            "backend.store.branch.list_commit_storage",
+            vec![
+                ("branch", t("work")),
+                ("pageSize", SdkValue::Int(25)),
+                ("pagePos", SdkValue::Int(p)),
+            ],
+        );
+        if let Some(SdkValue::List(items)) = page.get("items") {
+            full_commits.extend(items.iter().cloned());
+        }
+        pos = page.get_int("nextPagePos");
+    }
+    assert_eq!(full_commits.len(), 60);
+
+    let mut after: Option<String> = None;
+    let mut paged_commits = Vec::new();
+    let mut first_work = None;
+    let mut last_work = None;
+    for _ in 0..16 {
+        let mut fields = vec![("branch", t("work")), ("pageSize", SdkValue::Int(10))];
+        if let Some(a) = &after {
+            fields.push(("after", t(a)));
+        }
+        let before = f.work();
+        let page = op_call("backend.store.branch.list_commit_storage", fields);
+        let work = f.since(before);
+        if first_work.is_none() {
+            first_work = Some(work);
+        }
+        last_work = Some(work);
+        if let Some(SdkValue::List(items)) = page.get("items") {
+            paged_commits.extend(items.iter().cloned());
+        }
+        match page.get_text("nextAfter") {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(paged_commits, full_commits);
+    let (fw, lw) = (first_work.unwrap(), last_work.unwrap());
+    assert!(
+        lw.statements <= fw.statements * 2 + 4,
+        "list_commit_storage last page must stay O(page): first={fw:?}, last={lw:?}"
+    );
+
+    // 2. list_revisions: keyset pagination via after/nextAfter matches legacy pagePos
+    let mut full_revs = Vec::new();
+    let mut pos = Some(0i64);
+    while let Some(p) = pos {
+        let page = op_call(
+            "backend.store.fs.list_revisions",
+            vec![
+                ("branch", t("work")),
+                ("path", t("/f.txt")),
+                ("pageSize", SdkValue::Int(25)),
+                ("pagePos", SdkValue::Int(p)),
+            ],
+        );
+        if let Some(SdkValue::List(items)) = page.get("items") {
+            full_revs.extend(items.iter().cloned());
+        }
+        pos = page.get_int("nextPagePos");
+    }
+    assert_eq!(full_revs.len(), 61);
+
+    let mut after: Option<String> = None;
+    let mut paged_revs = Vec::new();
+    let mut first_rev_work = None;
+    let mut last_rev_work = None;
+    for _ in 0..16 {
+        let mut fields = vec![
+            ("branch", t("work")),
+            ("path", t("/f.txt")),
+            ("pageSize", SdkValue::Int(10)),
+        ];
+        if let Some(a) = &after {
+            fields.push(("after", t(a)));
+        }
+        let before = f.work();
+        let page = op_call("backend.store.fs.list_revisions", fields);
+        let work = f.since(before);
+        if first_rev_work.is_none() {
+            first_rev_work = Some(work);
+        }
+        last_rev_work = Some(work);
+        if let Some(SdkValue::List(items)) = page.get("items") {
+            paged_revs.extend(items.iter().cloned());
+        }
+        match page.get_text("nextAfter") {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(paged_revs, full_revs);
+    let (fw, lw) = (first_rev_work.unwrap(), last_rev_work.unwrap());
+    assert!(
+        lw.statements <= fw.statements * 2 + 4,
+        "list_revisions last page must stay O(page): first={fw:?}, last={lw:?}"
+    );
+
+    f.cleanup();
+}
