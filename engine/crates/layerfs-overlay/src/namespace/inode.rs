@@ -153,6 +153,10 @@ impl Overlay {
         gen: Generation,
         installed: i64,
     ) -> OverlayResult<Option<LocalRow>> {
+        if !self.overlay_write_seen() {
+            self.available()?;
+            return Ok(None);
+        }
         Ok(self
             .query(
                 StatementKind::Inode,
@@ -205,7 +209,11 @@ impl Overlay {
         seen: Option<&JobRows>,
     ) -> OverlayResult<(bool, Layer)> {
         let serial = integer(inode.serial)?;
-        let orphan = owned && inode.nlink == 0 && self.orphan(serial)?.is_some();
+        let has_orphan = self.orphan(serial)?.is_some();
+        if has_orphan {
+            self.materialize_orphan(serial)?;
+        }
+        let orphan = owned && inode.nlink == 0 && has_orphan;
         let gen = if orphan {
             crate::custody::orphan::DOMAIN
         } else {
@@ -328,6 +336,14 @@ impl Overlay {
         top: i64,
         floor: i64,
     ) -> OverlayResult<NameLayers> {
+        if !self.overlay_write_seen() {
+            self.available()?;
+            return Ok(NameLayers {
+                active: None,
+                active_inherited: None,
+                lower: None,
+            });
+        }
         let mut rows = self
             .query(
                 StatementKind::DirectoryEntry,
@@ -487,7 +503,11 @@ impl Overlay {
                 self.put_cell(integer(inode.serial)?, &layer, cell)?;
             }
             if inode.kind == InodeKind::File {
-                self.detach_orphan(&state, inode)?;
+                let clean_active_only = layer.sequence < 0
+                    && layer.height == 0
+                    && cell.is_none()
+                    && state.active.0 == state.installed + 1;
+                self.detach_orphan(&state, inode, clean_active_only)?;
             }
             self.settle(&state, i64::from(added), directory_entries)
         })
@@ -500,6 +520,9 @@ impl Overlay {
     ) -> OverlayResult<Option<DirectoryEntry>> {
         let state = self.live()?;
         let parent = integer(parent)?;
+        if !self.overlay_write_seen() {
+            return Ok(None);
+        }
         Ok(self
             .query(
                 StatementKind::DirectoryEntry,
