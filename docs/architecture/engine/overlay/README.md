@@ -93,7 +93,7 @@ Workspace's `WorkspaceState` lives in memory.
 | `page_size`, `auto_vacuum` | 4096, `NONE` | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
 | `journal_mode`, `synchronous`, `locking_mode` | `MEMORY`, `OFF`, `EXCLUSIVE` | same |
 | `mmap_size`, `temp_store`, `foreign_keys` | 0, `MEMORY`, `ON` | same |
-| `cache_size` | `-pager_kib` (default 2048 KiB), per connection; a hint, not a resident ceiling | same |
+| `cache_size` | `-pager_kib` (library default 2048 KiB; Sandbox sets 4096 KiB = 4 MiB per mounted Workspace, 64 MiB at 16 Workspaces, 1 GiB at the 256 maximum), per connection; SQLite's target; pinned/dirty pages and statement/schema memory can exceed it briefly | same, [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |
 | `max_page_count` | `max_pages`, or `u32::MAX - 1` (SQLite's format ceiling) when `None`, which the daemon passes | same, [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | `busy_timeout` | 0 | same |
 
@@ -102,7 +102,7 @@ Every value is read back; a difference is `Invalid("profile readback differs")`.
 | Job rule | Source |
 | --- | --- |
 | A job that writes nothing begins no transaction; the first write begins `BEGIN IMMEDIATE`; success commits SQL and the open-state journal together | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) `transaction` |
-| A failed job rolls back once and restores open state, `WorkspaceState`, hints and its reply tickets; a nested job is refused | same |
+| A failed job rolls back once and restores open state, `WorkspaceState`, hints (`orphan_seen`, `pieces_seen`, `overlay_written`) and its reply tickets; a nested job is refused | same |
 | SQL text is a fixed set of constants under a 256-entry prepared cache; every statement is counted under one of twelve `StatementKind` families | [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs), [`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs), [`metrics.rs`](../../../../engine/crates/layerfs-overlay/src/backing/metrics.rs) |
 | `resources()` projects row counts, bytes, open-state counts, pages, freelist and `debt_upper_bytes` (an upper bound, not exclusive debt) on demand; ordinary jobs keep no accounting row | [`accounting.rs`](../../../../engine/crates/layerfs-overlay/src/backing/accounting.rs) |
 

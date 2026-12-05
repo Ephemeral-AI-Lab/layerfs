@@ -48,10 +48,14 @@ impl Overlay {
             return Err(OverlayError::Invalid("source name"));
         }
         let state = self.source_state(source)?;
+        let parent_key = integer(parent)?;
+        if !self.overlay_written.get() {
+            return Ok(None);
+        }
         self.query(
             StatementKind::DirectoryEntry,
             sql::DIRECTORY_ENTRY_LOOKUP,
-            &[&integer(parent)?, &name, &state.active.0, &state.installed],
+            &[&parent_key, &name, &state.active.0, &state.installed],
             32 + name.len() as u64,
             |row| {
                 Ok(DirectoryEntry {
@@ -86,10 +90,14 @@ impl Overlay {
         if after.len() > 255 {
             return Err(OverlayError::Invalid("source name cursor"));
         }
+        let parent_key = integer(parent)?;
+        if !self.overlay_written.get() {
+            return Ok(Vec::new());
+        }
         self.query(
             StatementKind::DirectoryEntry,
             sql::SOURCE_NAMES,
-            &[&generation.0, &integer(parent)?, &after],
+            &[&generation.0, &parent_key, &after],
             24 + after.len() as u64,
             decode,
         )

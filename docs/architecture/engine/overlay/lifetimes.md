@@ -87,6 +87,7 @@ last reference goes   finish_release: up to one step's page inline,
 | Orphans survive any number of installs and failed captures; their work does not depend on Commit count | [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs) |
 | A lower layer that an unsettled capture or a captured reader still holds parks the orphan; the release that ends the hold wakes it | [`source_wait.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/source_wait.rs) |
 | The `orphan_seen` hint false means no orphan row exists, so inode reads stop probing generation `-1` | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
+| The `overlay_written` hint starts false on every fresh overlay, flips in `query_using`'s `before_write` hook before any non-read-only SQLite statement (including autocommit writes), and restores on rollback; while false, empty-overlay reads (`local_row`, `name_layers`, `directory_entry`, `source_directory_entry(ies)`, directory windows, and payload `layers`) return empty without issuing SQL | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
 
 ## Maintenance
 

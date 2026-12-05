@@ -153,6 +153,10 @@ impl Overlay {
         gen: Generation,
         installed: i64,
     ) -> OverlayResult<Option<LocalRow>> {
+        if !self.overlay_written.get() {
+            self.available()?;
+            return Ok(None);
+        }
         Ok(self
             .query(
                 StatementKind::Inode,
@@ -328,6 +332,14 @@ impl Overlay {
         top: i64,
         floor: i64,
     ) -> OverlayResult<NameLayers> {
+        if !self.overlay_written.get() {
+            self.available()?;
+            return Ok(NameLayers {
+                active: None,
+                active_inherited: None,
+                lower: None,
+            });
+        }
         let mut rows = self
             .query(
                 StatementKind::DirectoryEntry,
@@ -500,6 +512,9 @@ impl Overlay {
     ) -> OverlayResult<Option<DirectoryEntry>> {
         let state = self.live()?;
         let parent = integer(parent)?;
+        if !self.overlay_written.get() {
+            return Ok(None);
+        }
         Ok(self
             .query(
                 StatementKind::DirectoryEntry,
