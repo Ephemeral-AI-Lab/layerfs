@@ -383,6 +383,12 @@ path of at most 4096 bytes and 256 components
 ([`path.rs`](../../../../core/crates/layerfs-history/src/catalog/path.rs)).
 It was `project.remove_file`, removed with no alias.
 
+The call checks the path against every tree a read of the project sees (main's
+head and every Branch head) and names those heads to its marker: the marker
+is written only while they still are the project's heads. A Branch that
+appears or a head that moves between the check and the write refuses the call
+`Conflict` with nothing written; the caller's next call checks the new trees.
+
 ```console
 $ layerfs project hide-path shop/api /x.txt
 {"ok":true}

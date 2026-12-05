@@ -83,12 +83,14 @@ fn stats_pin(
     Ok(NodeId::Commit(id))
 }
 
-/// The roots of the trees a read of the project can see: main's head Layer
-/// and every Branch head, deduplicated by root.
+/// The trees a read of the project sees: the heads to check the path
+/// against and name to the marker, main's head Layer and every Branch head,
+/// with the roots of those trees deduplicated by root.
 fn visible_trees(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
-) -> Result<Vec<layerfs_content::ObjectId>, SdkRefusal> {
+) -> Result<(Vec<NodeId>, Vec<layerfs_content::ObjectId>), SdkRefusal> {
+    let mut heads = vec![NodeId::Layer(stack.head_layer)];
     let mut roots = vec![lookup::root(store, NodeId::Layer(stack.head_layer))?];
     let mut page = layerfs_history::Page {
         cursor: None,
@@ -99,7 +101,9 @@ fn visible_trees(
             .published(|history| history.branches(stack.id, &page))
             .map_err(lookup::published)?;
         for branch in found.records {
-            let root = lookup::root(store, lookup::branch_node(&branch))?;
+            let head = lookup::branch_node(&branch);
+            let root = lookup::root(store, head)?;
+            heads.push(head);
             if !roots.contains(&root) {
                 roots.push(root);
             }
@@ -109,7 +113,7 @@ fn visible_trees(
             None => break,
         }
     }
-    Ok(roots)
+    Ok((heads, roots))
 }
 
 /// `project.hide_path({ project, path })`: hide one path from every node at
@@ -122,11 +126,15 @@ pub fn hide_path(service: &StoreService, args: &SdkValue) -> Answer {
     // The marker is project-wide, so the path need not exist on main: it may
     // exist only on a Branch, or never have existed. Spec 4.3 authorizes one
     // refusal shape, a name below an intermediate symlink, which is ill-typed
-    // rather than absent; check it against every visible tree. A regular-file
-    // intermediate is not refused: the child is merely absent.
+    // rather than absent; check it against every visible tree, and name to
+    // the marker the heads those trees were at: a head that moves from here
+    // to the marker's write refuses the call instead of leaving its tree
+    // unchecked. A regular-file intermediate is not refused: the child is
+    // merely absent.
     let reader = crate::filesystem::root::reader(&service.store, &stack);
     let absolute = format!("/{}", normalized.as_str());
-    for root in visible_trees(&service.store, &stack)? {
+    let (checked, trees) = visible_trees(&service.store, &stack)?;
+    for root in trees {
         let tree = TreeTable::open(&*reader, FilesystemRootId(root)).map_err(lookup::content)?;
         let _ = crate::filesystem::root::entry(&reader, &tree, &absolute)?;
     }
@@ -145,6 +153,7 @@ pub fn hide_path(service: &StoreService, args: &SdkValue) -> Answer {
                 path: normalized.as_bytes().to_vec(),
                 removed_ms,
             },
+            &checked,
             &intent,
         )
         .map_err(|error| {

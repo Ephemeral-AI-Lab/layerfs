@@ -4,6 +4,7 @@ mod branch_remove;
 #[path = "../support/installed_store.rs"]
 mod installed;
 mod kept_removals_bound;
+mod path_checked_heads;
 mod path_hidden_semantics;
 mod path_merge_removal;
 mod path_reads;
