@@ -8,8 +8,8 @@
 //! head by default, and reports the main Layers a forced publication skipped.
 use super::resolve::{self, Named};
 use crate::lookup::{
-    self as args, branch_node, commit_value, hex, history, invalid, layer_value, node_text, refuse,
-    root, short, Answer,
+    self as args, branch_node, hex, history, invalid, layer_value, node_text, refuse, root, short,
+    Answer,
 };
 use crate::store::{CommitError, Store};
 use layerfs_content::{
@@ -20,8 +20,8 @@ use layerfs_content::{
 };
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId, LayerStackRecord,
-    MergeCommit, MergeHead, MergeSide, NodeId, MAXIMUM_PAGE_RECORDS,
+    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
+    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
@@ -137,49 +137,91 @@ pub fn fork(
     ]))
 }
 
-/// A Branch's Commits, newest first: one page of `limit` from `pos`.
+/// A Branch's Commits, newest first, each as `project` shows it: one page of
+/// `limit` from `pos`, or strictly after `after` (keyset resume, avoiding
+/// O(N^2) rescanning). Each item is charged its encoded size against the
+/// `budget` bytes the answer leaves its items.
 pub fn list_commits(
     store: &Arc<Store>,
     branch: &layerfs_history::BranchRecord,
-    limit: usize,
-    pos: u64,
+    (limit, pos): (usize, u64),
+    after: Option<layerfs_history::CommitId>,
+    budget: usize,
+    project: impl Fn(&CommitRecord) -> SdkValue,
 ) -> Answer {
-    let (mut cursor, mut seen, mut items, mut spent, mut more) = (None, 0u64, Vec::new(), 0, false);
-    'pages: loop {
-        let page = store
-            .history()
-            .commit_history(&CommitHistoryRequest {
-                branch: branch.id,
-                start: branch.head_commit,
-                cursor,
-                limit: MAXIMUM_PAGE_RECORDS,
-            })
-            .map_err(history)?;
-        for record in page.records {
-            if seen < pos {
-                seen += 1;
-                continue;
+    let (start_commit, effective_pos) = match after {
+        Some(after_id) => {
+            let record = store
+                .published(|h| h.commit(after_id))
+                .map_err(args::published)?
+                .ok_or_else(|| {
+                    args::refuse("NoSuchCommit", "Commit does not exist", SdkValue::Null)
+                })?;
+            if record.stack != branch.stack {
+                return Err(args::refuse(
+                    "NoSuchCommit",
+                    "Commit is not in this project",
+                    SdkValue::Null,
+                ));
             }
-            let cost = record.meta.message.as_ref().map_or(0, String::len) + 1024;
-            if items.len() == limit
-                || spent + cost > crate::filesystem::tree::positional::REPLY_BUDGET
-            {
-                more = true;
-                break 'pages;
-            }
-            spent += cost;
-            items.push(commit_value(&record, Some(branch.name.as_str())));
+            (record.parent, 0)
         }
-        match page.continuation {
-            Some(next) => cursor = Some(next),
-            None => break,
+        None => (branch.head_commit, pos),
+    };
+    let (mut cursor, mut seen, mut items, mut spent, mut more) = (None, 0u64, Vec::new(), 0, false);
+    let mut last_commit: Option<layerfs_history::CommitId> = None;
+    if start_commit.is_some() {
+        'pages: loop {
+            let page = store
+                .history()
+                .commit_history(&CommitHistoryRequest {
+                    branch: branch.id,
+                    start: start_commit,
+                    cursor,
+                    limit: MAXIMUM_PAGE_RECORDS,
+                })
+                .map_err(history)?;
+            for record in page.records {
+                if seen < effective_pos {
+                    seen += 1;
+                    continue;
+                }
+                if items.len() == limit {
+                    more = true;
+                    break 'pages;
+                }
+                let item = project(&record);
+                let cost = crate::filesystem::facts::value_bytes(&item) + 1;
+                if !args::admit(items.len(), limit, spent, cost, budget, || {
+                    format!("Commit {}", hex(record.id.as_slice()))
+                })? {
+                    more = true;
+                    break 'pages;
+                }
+                spent += cost;
+                last_commit = Some(record.id);
+                items.push(item);
+            }
+            match page.continuation {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
     }
-    let next = args::next_page(pos, items.len(), more);
+    // A keyed page continues by `nextAfter` alone: its position is not a count.
+    let next = args::next_page(pos, items.len(), more && after.is_none());
+    let next_after = if more {
+        last_commit
+            .map(|id| SdkValue::text(node_text(NodeId::Commit(id))))
+            .unwrap_or(SdkValue::Null)
+    } else {
+        SdkValue::Null
+    };
     Ok(SdkValue::map([
         ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
+        ("hasMore", SdkValue::Bool(more)),
         ("nextPagePos", next),
+        ("nextAfter", next_after),
     ]))
 }
 

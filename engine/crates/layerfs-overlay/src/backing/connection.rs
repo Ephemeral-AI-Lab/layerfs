@@ -36,6 +36,12 @@ pub struct Overlay {
     /// while it is false no piece row exists and no path issues a piece
     /// statement. It is never cleared.
     pub(crate) pieces_seen: Cell<bool>,
+    /// Whether this engine has executed any non-read-only SQLite statement
+    /// since creation. Set in `query_using`'s `before_write` hook before
+    /// execution (including autocommit writes) and restored when a job rolls
+    /// back, so while false every overlay table is provably empty and local
+    /// read probes return empty without issuing SQL.
+    pub(crate) overlay_written: Cell<bool>,
     /// Whether the running atomic job may still finish one orphan's release
     /// itself. Set when a job starts, cleared by the first last reference
     /// that uses it and by every maintenance step, so one job does at most
@@ -115,6 +121,11 @@ impl Overlay {
     pub fn diagnostics(&self) -> DatabaseWork {
         *self.work.borrow()
     }
+    /// Whether the empty-overlay shortcuts have been disabled by a write
+    /// attempt. A known whole-job rollback restores the previous answer.
+    pub fn overlay_write_seen(&self) -> bool {
+        self.overlay_written.get()
+    }
     /// Whether an uncertain outcome closed this engine to every later job and
     /// maintenance step. It is never cleared.
     pub fn quarantined(&self) -> bool {
@@ -185,6 +196,7 @@ impl Overlay {
         self.available()?;
         let wanted = matches!(self.transaction.get(), Transaction::Wanted);
         let writing = || {
+            self.overlay_written.set(true);
             if wanted {
                 self.begin()
             } else {
@@ -299,9 +311,10 @@ impl Overlay {
         }
         self.transaction.set(Transaction::Wanted);
         self.release_step.set(true);
-        let (orphans, pieces, mount) = (
+        let (orphans, pieces, written, mount) = (
             self.orphan_seen.get(),
             self.pieces_seen.get(),
+            self.overlay_written.get(),
             self.open.borrow().mount,
         );
         let workspace = self.workspace.get();
@@ -351,6 +364,7 @@ impl Overlay {
         // including a capacity failure at COMMIT, never on an unknown outcome.
         self.orphan_seen.set(orphans);
         self.pieces_seen.set(pieces);
+        self.overlay_written.set(written);
         self.open.borrow_mut().rollback();
         self.open.borrow_mut().mount = mount;
         self.workspace.set(workspace);

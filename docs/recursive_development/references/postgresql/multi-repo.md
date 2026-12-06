@@ -112,8 +112,9 @@ from the start:
 - **Size the run to the budget.** Keep room for integration (merges, one
   build, the tests), the proofs, the review and the pull request; with too
   little left, stop pieces early, commit what they have, and hand off.
-- **Close the run**: unmount everything, remove the task Branches, `store
-  compact`, and post the storage numbers and the friction log by class on the
+- **Close the run**: unmount everything, keep the task Branches as the
+  record (no `branch remove` or `store compact` unless the owner asks), and
+  post the storage numbers and the friction log by class on the
   tracking issue.
 
 ## The loop for a change in both repositories

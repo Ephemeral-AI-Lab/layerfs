@@ -60,6 +60,21 @@ impl HistoryProvider {
             Engine::Postgres(session) => session.read_statement(|b| f(&Transaction { backend: b })),
         }
     }
+    /// Migrate a read to a single autocommit statement without extending the
+    /// existing reopen-and-replay exception to this call.
+    pub(crate) fn read_statement_once<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+    ) -> HistoryResult<T> {
+        use crate::backend::postgresql::session::transaction::Mode;
+
+        match &self.engine {
+            Engine::Postgres(session) => {
+                session.run_as(Mode::Statement, |b| f(&Transaction { backend: b }))
+            }
+            Engine::Sqlite(_) => self.read(f),
+        }
+    }
     /// One mount-path read statement (a Workspace's snapshot by id or by
     /// name). On a writable PostgreSQL session it runs on the mount admission
     /// peer (#862 Option C, opened here on first use), so a mount never waits

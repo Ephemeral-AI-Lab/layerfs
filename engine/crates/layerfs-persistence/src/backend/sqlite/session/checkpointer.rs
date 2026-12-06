@@ -30,8 +30,25 @@ pub(crate) struct Checkpointer {
     /// (finding #2): this connection may then be SQLite's last, and it closes
     /// without the lane, so it must not checkpoint or remove `-wal`/`-shm`.
     quiet: Arc<AtomicBool>,
+    /// Last panic/disconnect failure observed from the checkpoint thread.
+    failure: Arc<Mutex<Option<String>>>,
     wake: Option<mpsc::SyncSender<()>>,
     thread: Option<JoinHandle<()>>,
+}
+
+fn record_failure(slot: &Mutex<Option<String>>, message: String) {
+    slot.clear_poison();
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(message);
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("SQLite WAL checkpoint panicked")
+        .to_owned()
 }
 
 impl Checkpointer {
@@ -98,18 +115,34 @@ impl Checkpointer {
         }
         let pass = Arc::new(Mutex::new(()));
         let quiet = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(Mutex::new(None));
         let (wake, woken) = mpsc::sync_channel::<()>(1);
         let held = pass.clone();
         let quietly = quiet.clone();
+        let failed = failure.clone();
         let thread = std::thread::Builder::new()
             .name("layerfs-store-checkpoint".to_owned())
             .spawn(move || {
                 while woken.recv().is_ok() {
-                    let _pass = held.lock().unwrap_or_else(|e| e.into_inner());
-                    // Its outcome changes nothing the session reports: frames
-                    // left in the log stay valid for the next pass.
-                    let _ =
-                        query::run(&connection, "PRAGMA wal_checkpoint(PASSIVE)", vec![], &work);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _pass = held.lock().unwrap_or_else(|e| e.into_inner());
+                        #[cfg(feature = "store-fault")]
+                        crate::backend::fault::hit(
+                            crate::backend::fault::FaultPoint::CheckpointPass,
+                        );
+                        // Its outcome changes nothing the session reports: frames
+                        // left in the log stay valid for the next pass.
+                        let _ = query::run(
+                            &connection,
+                            "PRAGMA wal_checkpoint(PASSIVE)",
+                            vec![],
+                            &work,
+                        );
+                    }));
+                    if let Err(panic) = outcome {
+                        held.clear_poison();
+                        record_failure(&failed, panic_message(&*panic));
+                    }
                 }
                 if quietly.load(Ordering::Acquire)
                     && connection
@@ -129,11 +162,21 @@ impl Checkpointer {
             Self {
                 pass,
                 quiet,
+                failure,
                 wake: Some(wake),
                 thread: Some(thread),
             },
             checkpoint_fullfsync,
         ))
+    }
+
+    /// Last panic or channel-disconnect failure observed from the thread.
+    #[cfg(feature = "store-fault")]
+    pub(crate) fn last_failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Makes this connection's eventual close skip SQLite's checkpoint and
@@ -147,7 +190,12 @@ impl Checkpointer {
     pub(crate) fn committed(&self, path: &Path) {
         if super::checkpoint::wal_bytes(path).is_ok_and(|bytes| bytes > LOG_BYTES) {
             if let Some(wake) = &self.wake {
-                let _ = wake.try_send(());
+                if let Err(mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
+                    record_failure(
+                        &self.failure,
+                        "SQLite WAL checkpoint thread disconnected".to_owned(),
+                    );
+                }
             }
         }
     }

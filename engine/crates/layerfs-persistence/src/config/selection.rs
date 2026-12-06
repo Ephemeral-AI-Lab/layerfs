@@ -31,7 +31,8 @@ pub trait StoreFile {
         destination: &Path,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<crate::SealedStore, PersistenceError>;
-    /// The history heads digest of this Store's own file.
+    /// The heads digest of this Store's own file: its history heads and the
+    /// paths its projects hide.
     fn heads_digest(&self) -> Result<[u8; 32], PersistenceError>;
     /// One `wal_checkpoint(TRUNCATE)` of this live Store when its last
     /// caller in the process releases it (#86); the session stays open.

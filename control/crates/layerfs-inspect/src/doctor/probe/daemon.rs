@@ -191,14 +191,17 @@ impl Fence {
     fn new(socket: &TcpStream, deadline: Instant) -> std::io::Result<Self> {
         let socket = socket.try_clone()?;
         let (stop, wait) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            if matches!(
-                wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        });
+        // one the OS refuses is the error: nothing was sent to the daemon
+        let thread = std::thread::Builder::new()
+            .name("layerfs-doctor-fence".into())
+            .spawn(move || {
+                if matches!(
+                    wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+            })?;
         Ok(Self {
             stop,
             thread: Some(thread),

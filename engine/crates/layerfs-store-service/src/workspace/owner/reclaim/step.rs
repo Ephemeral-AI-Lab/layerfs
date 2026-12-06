@@ -6,7 +6,7 @@ use super::super::{
     state::{elapsed, HandBack, Shared, State},
 };
 use crate::{JobWork, ServiceClass};
-use layerfs_overlay::{OpenDisposals, Overlay, CELL_BYTES, RUN_BYTES, WRITE_WINDOW};
+use layerfs_overlay::{OpenDisposals, Overlay, OverlayError, CELL_BYTES, RUN_BYTES, WRITE_WINDOW};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc, LockResult, MutexGuard},
@@ -64,7 +64,7 @@ pub fn make_room<'a>(
     mut state: MutexGuard<'a, State>,
 ) -> LockResult<MutexGuard<'a, State>> {
     while short(shared, &state) {
-        let (progressed, disposals) = step(&mut state);
+        let (progressed, disposals) = step_locked(&mut state);
         state.work.maintenance_caller_jobs = state.work.maintenance_caller_jobs.saturating_add(1);
         drop(state);
         drop(disposals);
@@ -84,6 +84,8 @@ pub fn step(state: &mut State) -> (bool, OpenDisposals) {
         return (false, OpenDisposals::default());
     };
     let start = Instant::now();
+    #[cfg(feature = "daemon-fault")]
+    super::fault::hit(super::fault::FaultPoint::StepBeforeMaintain);
     let sql = db.diagnostics();
     let allocation = db.allocation_work();
     let payload = db.payload_work();
@@ -93,6 +95,8 @@ pub fn step(state: &mut State) -> (bool, OpenDisposals) {
     let sql = db.diagnostics().since(&sql);
     let allocation = db.allocation_work().since(allocation);
     let payload = db.payload_work().since(payload);
+    #[cfg(feature = "daemon-fault")]
+    super::fault::hit(super::fault::FaultPoint::StepAfterMaintain);
     let disposals = db.take_open_disposals();
     let mut work = JobWork {
         jobs: 1,
@@ -135,25 +139,70 @@ pub fn step(state: &mut State) -> (bool, OpenDisposals) {
     }
     (progressed, disposals)
 }
+fn step_locked(state: &mut State) -> (bool, OpenDisposals) {
+    match catch_unwind(AssertUnwindSafe(|| step(state))) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            if state.maintenance_error.is_none() {
+                state.maintenance_error =
+                    Some(Arc::new(OverlayError::Invalid("reclaim step panicked")));
+            }
+            (false, OpenDisposals::default())
+        }
+    }
+}
+
+/// Runs `body` under `shared.state` inside `catch_unwind` without releasing
+/// the lock while unwinding, so `shared.state` is never observed poisoned.
+fn guarded_step(
+    shared: &Shared,
+    foreground: bool,
+    body: impl FnOnce(&mut State) -> (bool, OpenDisposals),
+) -> bool {
+    let lock = || match shared.state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            shared.state.clear_poison();
+            poisoned.into_inner()
+        }
+    };
+    let mut state = if foreground {
+        shared.foreground(lock)
+    } else {
+        lock()
+    };
+    let (keep_going, disposals) = match catch_unwind(AssertUnwindSafe(|| body(&mut state))) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            if state.maintenance_error.is_none() {
+                state.maintenance_error =
+                    Some(Arc::new(OverlayError::Invalid("reclaim step panicked")));
+            }
+            (false, OpenDisposals::default())
+        }
+    };
+    drop(state);
+    drop(disposals);
+    shared.changed.notify_all();
+    keep_going
+}
 /// The reclaim thread's turn: one step, unless a caller waits for the lock.
 /// Then it stands aside (`Shared::parked`) until that caller hands the
 /// Workspace back, so it never holds a foreground job behind the queue
 /// (#679). True to queue the Workspace again.
 pub fn turn(shared: &Shared) -> bool {
-    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !due(shared, &state) {
-        return false;
-    }
-    if shared.waiting.load(Ordering::Acquire) != 0 {
-        shared.parked.store(true, Ordering::Release);
-        return false;
-    }
-    let (progressed, disposals) = step(&mut state);
-    let again = progressed && due(shared, &state);
-    drop(state);
-    drop(disposals);
-    shared.changed.notify_all();
-    again
+    guarded_step(shared, false, |state| {
+        if !due(shared, state) {
+            return (false, OpenDisposals::default());
+        }
+        if shared.waiting.load(Ordering::Acquire) != 0 {
+            shared.parked.store(true, Ordering::Release);
+            return (false, OpenDisposals::default());
+        }
+        let (progressed, disposals) = step(state);
+        let again = progressed && due(shared, state);
+        (again, disposals)
+    })
 }
 /// Charges a mutation that wrote `bytes` of payload, under its own hold.
 /// Nothing is owed while nothing is due. True when the unmatched bytes pass
@@ -174,15 +223,16 @@ pub fn assist(shared: &Arc<Shared>) {
     // The reclaim thread stands aside while this waits for the lock.
     let _back = HandBack(shared);
     for _ in 0..HELP_STEPS {
-        let mut state =
-            shared.foreground(|| shared.state.lock().unwrap_or_else(|e| e.into_inner()));
-        if state.owed <= OWED_LIMIT || !due(shared, &state) {
+        if !guarded_step(shared, true, |state| {
+            if state.owed <= OWED_LIMIT || !due(shared, state) {
+                return (false, OpenDisposals::default());
+            }
+            let (_, disposals) = step(state);
+            state.work.maintenance_caller_jobs =
+                state.work.maintenance_caller_jobs.saturating_add(1);
+            (true, disposals)
+        }) {
             return;
         }
-        let (_, disposals) = step(&mut state);
-        state.work.maintenance_caller_jobs = state.work.maintenance_caller_jobs.saturating_add(1);
-        drop(state);
-        drop(disposals);
-        shared.changed.notify_all();
     }
 }

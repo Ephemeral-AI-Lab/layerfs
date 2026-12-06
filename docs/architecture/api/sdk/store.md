@@ -538,8 +538,12 @@ byte for byte. One side is always the host machine: a Store on a machine moves t
 another by `store move <store> macos-host` (or `linux-host`) first (refused `InvalidInput` naming
 that call; [`backend/sqlite/move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs)).
 `moved_bytes` is the bytes moved (`0` when the Store is already on `machine`); the long form adds `outcome` (`moved`, or `unchanged` when already on `machine`),
-`store`, `from`, `to` and `heads_sha256`, the digest of the Store's history
-heads, checked on the target (null when `unchanged`). Progress phases: `check`, `snapshot`, `send`,
+`store`, `from`, `to` and `heads_sha256`, the digest of the Store's heads
+and hidden paths, checked on the target (null when `unchanged`). The source
+takes `heads` from its snapshot and the target computes it again from the
+staged copy, each with the LayerFS it runs, so a Store that hides a path
+passes `verify` only between two machines whose LayerFS count the heads
+alike. Progress phases: `check`, `snapshot`, `send`,
 `verify`, `install`, `record`, `retire`; `done` and `total` are bytes while a
 phase moves bytes, else null. Each step runs once and a lost worker answer
 is never resent; every refusal's message starts `store move, <phase>:` and
@@ -735,6 +739,7 @@ Progress phases, sent as each starts with null counts: `mark`, `build`,
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
 | `Unknown` | the reply was lost after the request went out; the Store is `broken` `unresolved` | `fix: layerfs store compact <store>` |
 | `Unresolved` | an earlier run left its outcome unknown | `fix: layerfs store compact <store>` |
+| `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
 | `Capacity` | a real allocation refusal during the rebuild; the old Store is kept | |
 | `Conflict` | the sealed state changed at install | |
 
@@ -801,9 +806,9 @@ cancel request, and an `Ok` reply is `upgraded` whatever was asked.
 | `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open | the call that releases it, when known |
 | `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or old-build mount rows are live | |
 | `Unresolved` | an earlier upgrade's outcome is not known and its owner is gone | `fix: layerfs store upgrade <store>` (it adopts and settles it) |
-| `Unavailable` | the Store's machine is stopped, or its worker is of another build | as for `store.compact` |
+| `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
-| `Failed` | a check before COMMIT failed (named), or cancelled (`detail.code: "Cancelled"`) | |
+| `Failed` | a check before COMMIT failed (named), cancelled (`detail.code: "Cancelled"`), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |
 | `Unknown` | a lost reply, a killed process or a second signal; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
 
 ```console

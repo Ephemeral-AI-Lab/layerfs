@@ -1,4 +1,5 @@
 //! Operator Store calls: Store and file statistics and the read model.
+mod cursor;
 mod dispatch;
 pub mod files;
 pub mod list_workspaces;

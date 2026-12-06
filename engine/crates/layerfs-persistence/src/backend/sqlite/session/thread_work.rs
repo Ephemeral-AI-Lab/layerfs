@@ -107,6 +107,7 @@ macro_rules! scalars {
             autoindex_rows,
             reprepares,
             returned_rows,
+            returned_bytes,
             bound_bytes,
             statement_ns,
             commit_ns,
@@ -129,7 +130,9 @@ macro_rules! scalars {
             blob_close_calls,
             round_trips,
             prepares,
-            connects
+            connects,
+            connect_ns,
+            probe_connects
         )
     };
 }

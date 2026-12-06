@@ -25,6 +25,8 @@ const BLOCK: u64 = 16 * WINDOW;
 pub struct Line {
     pub text: String,
     pub bytes: u64,
+    /// Exact logical byte offset in the file immediately after this line.
+    pub end_offset: u64,
     pub truncated: bool,
     pub matched: bool,
 }
@@ -36,9 +38,9 @@ pub(super) struct Open {
     pub length: usize,
 }
 impl Open {
-    pub fn new() -> Self {
+    pub fn from_line(number: u64) -> Self {
         Self {
-            number: 1,
+            number,
             head: Vec::new(),
             length: 0,
         }
@@ -55,8 +57,8 @@ impl Open {
         self.length = 0;
     }
     /// The finished line; the next one starts empty.
-    pub fn finish(&mut self, matched: bool) -> Line {
-        let line = line(&mut self.head, self.length, matched);
+    pub fn finish(&mut self, matched: bool, end_offset: u64) -> Line {
+        let line = line(&mut self.head, self.length, end_offset, matched);
         self.length = 0;
         line
     }
@@ -101,11 +103,14 @@ pub struct Scan {
     pub exhausted: bool,
 }
 
-/// Streams admitted text using the existing window validation and early-stop semantics.
-pub(super) fn texts_bounded(
+/// Streams admitted text starting at `start_offset` (which must lie on a UTF-8
+/// character boundary, e.g. 0 or just after LF), keeping the same absolute
+/// 16 KiB window validation and early-stop semantics as a scan from offset 0.
+pub(super) fn texts_bounded_from(
     reader: &dyn AuthenticatedObjects,
     entry: &EntryFacts,
     view: Option<FileView>,
+    start_offset: u64,
     budget: u64,
     mut visit: impl FnMut(&str) -> Result<bool, SdkRefusal>,
 ) -> Result<Scan, SdkRefusal> {
@@ -133,32 +138,57 @@ pub(super) fn texts_bounded(
         .map_err(args::content)?,
     };
     let size = view.logical_len();
-    let end = size.min(budget);
-    // A whole-file payload is already resident; only the admitted prefix is scanned.
+    if start_offset > size {
+        return Err(args::invalid("resume offset exceeds file size"));
+    }
+    if start_offset == size {
+        return Ok(Scan {
+            bytes: 0,
+            exhausted: false,
+        });
+    }
+    let end = size.min(start_offset.saturating_add(budget));
+    // A whole-file payload is already resident; only the admitted range is scanned.
     if let Some(payload) = view.whole_file_bytes().map_err(args::content)? {
-        let (text, bad) = checked(&payload[..end as usize], 0, size, end == size);
+        let slice = &payload[start_offset as usize..end as usize];
+        let (text, bad) = checked(slice, start_offset, size, end == size);
         let stopped = !visit(text)?;
+        let scanned = end - start_offset;
         return if stopped || !bad {
             Ok(Scan {
-                bytes: end,
+                bytes: scanned,
                 exhausted: end < size && !stopped,
             })
         } else {
-            Err(scan_error(binary(), end))
+            Err(scan_error(binary(), scanned))
         };
     }
     let mut feed = Feed {
         pending: Vec::new(),
-        from: 0,
+        from: start_offset,
         size,
         visit: &mut visit,
         end: None,
         received: 0,
+        // For a resumed page, test for a full response after the partial
+        // starting window and one complete window. A sparse match can then
+        // return to the ordinary delivery size without a new Store fetch.
+        first_delivery: if start_offset == 0 {
+            BLOCK
+        } else {
+            2 * WINDOW - start_offset % WINDOW
+        },
     };
     // The pass's time includes the scan of what it delivers.
     let read = crate::telemetry::timed("sdk.lines", |timing| {
         timing.child("content.read").run(|scope| {
-            view.read_range_within(reader, 0..end, &mut feed, ReadBudget::SMALL, scope)
+            view.read_range_within(
+                reader,
+                start_offset..end,
+                &mut feed,
+                ReadBudget::SMALL,
+                scope,
+            )
         })
     });
     if let Some(result) = feed.end.take() {
@@ -207,6 +237,7 @@ struct Feed<'v> {
     visit: &'v mut dyn FnMut(&str) -> Result<bool, SdkRefusal>,
     end: Option<Result<(), SdkRefusal>>,
     received: u64,
+    first_delivery: u64,
 }
 
 impl Feed<'_> {
@@ -232,9 +263,12 @@ impl std::io::Write for Feed<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.received += bytes.len() as u64;
         self.pending.extend_from_slice(bytes);
-        if self.pending.len() as u64 >= BLOCK && !self.deliver(false) {
-            // Ends the read pass; `end` says why.
-            return Err(std::io::Error::other("scan ended"));
+        if self.pending.len() as u64 >= self.first_delivery {
+            self.first_delivery = BLOCK;
+            if !self.deliver(false) {
+                // Ends the read pass; `end` says why.
+                return Err(std::io::Error::other("scan ended"));
+            }
         }
         Ok(bytes.len())
     }
@@ -321,6 +355,33 @@ pub fn lines(
     lines_bounded(reader, entry, prefix, from, u64::MAX, visit).map(|_| ())
 }
 
+/// [`lines`] resumed at a verified `(start_offset, start_line)` line boundary
+/// with an optional prefetched [`FileView`].
+#[allow(clippy::too_many_arguments)]
+pub fn lines_from(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    start_offset: u64,
+    start_line: u64,
+    prefix: usize,
+    from: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    lines_in_from(
+        reader,
+        entry,
+        view,
+        start_offset,
+        start_line,
+        prefix,
+        from,
+        u64::MAX,
+        visit,
+    )
+    .map(|_| ())
+}
+
 /// Same line semantics with an admitted logical read prefix, never a file-size cap.
 pub fn lines_bounded(
     reader: &dyn AuthenticatedObjects,
@@ -341,11 +402,29 @@ pub(super) fn lines_in(
     prefix: usize,
     from: u64,
     budget: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<Scan, SdkRefusal> {
+    lines_in_from(reader, entry, view, 0, 1, prefix, from, budget, visit)
+}
+
+/// Scan a file starting at known `(start_offset, start_line)` line boundary.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lines_in_from(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    start_offset: u64,
+    start_line: u64,
+    prefix: usize,
+    from: u64,
+    budget: u64,
     mut visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<Scan, SdkRefusal> {
-    let (mut open, mut stopped) = (Open::new(), false);
-    let scan = texts_bounded(reader, entry, view, budget, |text| {
+    let (mut open, mut stopped, mut offset) = (Open::from_line(start_line), false, start_offset);
+    let scan = texts_bounded_from(reader, entry, view, start_offset, budget, |text| {
         let bytes = text.as_bytes();
+        let chunk_start = offset;
+        offset += bytes.len() as u64;
         let mut at = 0;
         while at < bytes.len() {
             if open.number < from {
@@ -364,7 +443,8 @@ pub(super) fn lines_in(
             match text[at..].find('\n') {
                 Some(i) => {
                     open.take(&bytes[at..at + i + 1], prefix);
-                    if !visit(open.number, open.finish(true))? {
+                    let end_offset = chunk_start + (at + i + 1) as u64;
+                    if !visit(open.number, open.finish(true, end_offset))? {
                         stopped = true;
                         return Ok(false);
                     }
@@ -382,7 +462,7 @@ pub(super) fn lines_in(
     .map_err(without_scan_detail)?;
     if !stopped && open.length > 0 {
         let number = open.number;
-        let mut line = open.finish(true);
+        let mut line = open.finish(true, offset);
         line.truncated |= scan.exhausted;
         visit(number, line)?;
     }
@@ -397,7 +477,7 @@ pub(super) fn binary() -> SdkRefusal {
     )
 }
 
-fn line(bytes: &mut Vec<u8>, length: usize, matched: bool) -> Line {
+fn line(bytes: &mut Vec<u8>, length: usize, end_offset: u64, matched: bool) -> Line {
     let mut shown = std::mem::take(bytes);
     let end = match std::str::from_utf8(&shown) {
         Ok(_) => shown.len(),
@@ -406,6 +486,7 @@ fn line(bytes: &mut Vec<u8>, length: usize, matched: bool) -> Line {
     shown.truncate(end);
     Line {
         bytes: length as u64,
+        end_offset,
         text: String::from_utf8(shown).expect("validated prefix"),
         truncated: end < length,
         matched,

@@ -131,6 +131,7 @@ impl<'a> Prepared<'a> {
         let commit = self.commit;
         let statement = self.statement.as_mut().expect("live statement lease");
         let mut returned = 0_u64;
+        let mut returned_bytes = 0_u64;
         let result = (|| {
             let mut cursor = {
                 let _phase = statement_work::phase(work, 1, commit);
@@ -151,10 +152,12 @@ impl<'a> Prepared<'a> {
                         break;
                     };
                     let _phase = (!bulk).then(|| statement_work::phase(work, 3, commit));
+                    let row_bytes = rows::row_bytes(row);
                     if let Some(value) = decode(row)? {
                         result.push(value);
                     }
                     returned += 1;
+                    returned_bytes += row_bytes;
                 }
                 Ok(result)
             })();
@@ -188,6 +191,7 @@ impl<'a> Prepared<'a> {
             work.autoindex_rows += counters[3];
             work.reprepares += counters[4];
             work.returned_rows += returned;
+            work.returned_bytes += returned_bytes;
             work.bound_bytes += bytes;
         }
         Self::elapsed(work, commit, start);

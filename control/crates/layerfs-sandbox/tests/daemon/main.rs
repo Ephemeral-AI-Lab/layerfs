@@ -6,4 +6,6 @@ mod host_frame;
 mod pool_admission;
 mod pool_recovery;
 mod status_drain;
+#[path = "../../../layerfs-machine/tests/support/thread_limit.rs"]
+mod thread_limit;
 mod unreadable_reply;

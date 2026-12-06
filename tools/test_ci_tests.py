@@ -41,6 +41,9 @@ class SelectionAgainstTheTree(unittest.TestCase):
             self.assertNotIn((package, name), ci_tests.NIGHTLY)
         groups = list(ci_tests.featured_groups())
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
+        self.assertIn(("layerfs-daemon", "daemon-fault", "--test daemon_fault --test daemon_fault_fuse"), groups)
+        self.assertIn(("layerfs-persistence", "store-fault", "--test store_fault"), groups)
+        self.assertIn(("layerfs-store", "store-fault", "--test store_fault"), groups)
         self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
 
     def test_mount_group_includes_moved_sdk_targets(self):
@@ -49,6 +52,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertIn(("layerfs-sandbox", "observed_application"), mount)
         self.assertIn(("layerfs-daemon", "unmount", "forced_unavailable"), mount)
         self.assertIn(("layerfs-daemon", "unmount_stalled"), mount)
+        self.assertIn(("layerfs-daemon", "daemon_fault_fuse"), mount)
         # a portable module of a mixed area binary stays out of the mount lane
         self.assertFalse([key for key in mount if key[-1] in {"lane_merge", "staged_lane_merge"}])
         self.assertNotIn(("layerfs-daemon", "unmount"), mount)

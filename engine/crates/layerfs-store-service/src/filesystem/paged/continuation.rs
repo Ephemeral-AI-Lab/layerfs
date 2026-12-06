@@ -7,6 +7,24 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 const MAXIMUM_PAYLOAD: usize = 4 * 1024;
 
 pub fn encode(store: &Store, query: SdkValue, state: SdkValue) -> Result<SdkValue, SdkRefusal> {
+    let payload = payload(query, state)?;
+    Ok(SdkValue::text(format!(
+        "lfq1:{}:{}",
+        args::hex(&payload),
+        sign(store, &payload)?
+    )))
+}
+
+/// The answer bytes of the token [`encode`] makes for `query` and `state`
+/// (`lfq1:`, the payload's hex, `:` and a 64-character tag), unsigned.
+pub fn token_bytes(query: SdkValue, state: SdkValue) -> Result<usize, SdkRefusal> {
+    let text = "lfq1:".len() + 2 * payload(query, state)?.len() + 1 + 64;
+    Ok(crate::filesystem::facts::value_bytes(&SdkValue::text(
+        "x".repeat(text),
+    )))
+}
+
+fn payload(query: SdkValue, state: SdkValue) -> Result<Vec<u8>, SdkRefusal> {
     let payload = Answer {
         id: 1,
         reply: Reply::Sdk(SdkValue::map([("query", query), ("state", state)])),
@@ -18,15 +36,7 @@ pub fn encode(store: &Store, query: SdkValue, state: SdkValue) -> Result<SdkValu
             "continuation payload exceeds query budget",
         ));
     }
-    let tag = store
-        .history()
-        .query_authenticator(&payload)
-        .map_err(args::history)?;
-    Ok(SdkValue::text(format!(
-        "lfq1:{}:{}",
-        args::hex(&payload),
-        args::hex(&tag)
-    )))
+    Ok(payload)
 }
 
 pub fn decode(store: &Store, token: &str, query: &SdkValue) -> Result<SdkValue, SdkRefusal> {
@@ -39,19 +49,7 @@ pub fn decode(store: &Store, token: &str, query: &SdkValue) -> Result<SdkValue, 
         .and_then(|s| s.split_once(':'))
         .ok_or_else(invalid)?;
     let payload = args::unhex(body).ok_or_else(invalid)?;
-    let tag = args::unhex(tag)
-        .filter(|t| t.len() == 32)
-        .ok_or_else(invalid)?;
-    let expected = store
-        .history()
-        .query_authenticator(&payload)
-        .map_err(args::history)?;
-    if tag
-        .iter()
-        .zip(expected)
-        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-        != 0
-    {
+    if !verified(store, &payload, tag)? {
         return Err(invalid());
     }
     let Answer {
@@ -65,6 +63,32 @@ pub fn decode(store: &Store, token: &str, query: &SdkValue) -> Result<SdkValue, 
         return Err(invalid());
     }
     value.get("state").cloned().ok_or_else(invalid)
+}
+
+pub fn sign(store: &Store, payload: &[u8]) -> Result<String, SdkRefusal> {
+    let tag = store
+        .history()
+        .query_authenticator(payload)
+        .map_err(args::history)?;
+    Ok(args::hex(&tag))
+}
+
+pub fn verified(store: &Store, payload: &[u8], tag: &str) -> Result<bool, SdkRefusal> {
+    if tag.len() != 64 {
+        return Ok(false);
+    }
+    let Some(tag) = args::unhex(tag) else {
+        return Ok(false);
+    };
+    let expected = store
+        .history()
+        .query_authenticator(payload)
+        .map_err(args::history)?;
+    Ok(tag
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+        == 0)
 }
 
 pub fn page(state: &SdkValue, requested: u64) -> Result<u64, SdkRefusal> {

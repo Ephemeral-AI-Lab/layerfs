@@ -22,7 +22,15 @@ struct State {
     work: MountWork,
     failures: Vec<Failure>,
     threads: Vec<thread::Thread>,
+    quiescent_waiters: usize,
     finished: bool,
+}
+impl State {
+    fn retain(&mut self, failure: Failure) {
+        self.failures.push(failure);
+        self.work.retained += 1;
+        self.work.terminal = true;
+    }
 }
 struct Shared {
     state: Mutex<State>,
@@ -59,6 +67,11 @@ impl Wake for Current {
         self.0.unpark();
     }
 }
+// A stale thread-local waker can only cause an extra poll: it unparks the same
+// thread that main's per-request waker would, and the park loop re-polls.
+thread_local! {
+    static THREAD_WAKER: Waker = Waker::from(Arc::new(Current(thread::current())));
+}
 impl MountRequests {
     pub fn new(mount: KernelMount) -> Self {
         Self {
@@ -68,6 +81,7 @@ impl MountRequests {
                     work: MountWork::default(),
                     failures: Vec::new(),
                     threads: Vec::new(),
+                    quiescent_waiters: 0,
                     finished: false,
                 }),
                 changed: Condvar::new(),
@@ -133,12 +147,20 @@ impl MountRequests {
         }
         Ok(())
     }
+    /// Waits until no request is active or `deadline` elapses.
+    ///
+    /// Before receiving stops, this observes an idle point and new requests
+    /// can still arrive.
     pub fn wait_quiescent(&self, deadline: Instant) -> Result<MountWork, DispatchError> {
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
+        if state.work.active == 0 {
+            return Ok(state.work);
+        }
+        state.quiescent_waiters += 1;
         while state.work.active != 0 && Instant::now() < deadline {
             state = self
                 .shared
@@ -147,6 +169,7 @@ impl MountRequests {
                 .map_err(|_| DispatchError::Failed)?
                 .0;
         }
+        state.quiescent_waiters -= 1;
         Ok(state.work)
     }
     pub fn finish(&self) -> Result<(), DispatchError> {
@@ -178,6 +201,22 @@ impl MountRequests {
     }
 }
 impl Received {
+    fn finish_locked(active: &mut bool, state: &mut State) -> bool {
+        if !*active {
+            return false;
+        }
+        *active = false;
+        state.work.active -= 1;
+        let current = thread::current().id();
+        if let Some(index) = state
+            .threads
+            .iter()
+            .position(|thread| thread.id() == current)
+        {
+            state.threads.swap_remove(index);
+        }
+        state.work.active == 0 && state.quiescent_waiters != 0
+    }
     pub fn request(self, input_bytes: usize) -> Result<RequestOwner, InputFailure> {
         if input_bytes > super::MAX_INPUT_BYTES {
             Err(InputFailure {
@@ -192,55 +231,73 @@ impl Received {
 impl Drop for Received {
     fn drop(&mut self) {
         if self.active {
-            let mut state = self
-                .mount
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            state.work.active -= 1;
-            let current = thread::current().id();
-            if let Some(index) = state
-                .threads
-                .iter()
-                .position(|thread| thread.id() == current)
-            {
-                state.threads.swap_remove(index);
+            let notify = {
+                let mut state = self
+                    .mount
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                Self::finish_locked(&mut self.active, &mut state)
+            };
+            if notify {
+                self.mount.shared.changed.notify_all();
             }
-            drop(state);
-            self.mount.shared.changed.notify_all();
         }
     }
 }
 impl RequestOwner {
-    pub fn serve(self, mut future: RequestFuture) -> Result<(), DispatchError> {
-        let waker = Waker::from(Arc::new(Current(thread::current())));
-        let mut context = Context::from_waker(&waker);
-        let result = catch_unwind(AssertUnwindSafe(|| loop {
-            match future.as_mut().poll(&mut context) {
-                Poll::Ready(result) => break result,
-                Poll::Pending => thread::park(),
-            }
-        }));
+    pub fn serve(mut self, mut future: RequestFuture) -> Result<(), DispatchError> {
+        let result = THREAD_WAKER.with(|waker| {
+            let mut context = Context::from_waker(waker);
+            catch_unwind(AssertUnwindSafe(|| loop {
+                match future.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => break result,
+                    Poll::Pending => thread::park(),
+                }
+            }))
+        });
         let failure = match result {
-            Ok(RequestDisposition::Complete) => None,
-            Ok(RequestDisposition::Retained(error)) => Some(Failure::Request(error)),
+            Ok(RequestDisposition::Complete) => {
+                drop(future);
+                None
+            }
+            Ok(RequestDisposition::Retained(error)) => {
+                // Refuse further receives and preserve the original failure
+                // before running the destructor outside the mount lock.
+                self.received
+                    .mount
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(Failure::Request(error));
+                drop(future);
+                // Received's drop releases the permit on return or unwind.
+                return Ok(());
+            }
             Err(payload) => Some(Failure::Panic {
                 payload,
                 _future: future,
             }),
         };
-        let shared = &self.received.mount.shared;
-        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(failure) = failure {
-            // The mount is terminal: later receives are refused. A request that
-            // is already running keeps its own original disposition and can add
-            // at most its own failure, retained exactly and never replayed.
-            state.failures.push(failure);
-            state.work.retained += 1;
-            state.work.terminal = true;
-        } else {
-            state.work.completed = state.work.completed.saturating_add(1);
+        let notify = {
+            let mut state = self
+                .received
+                .mount
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(failure) = failure {
+                state.retain(failure);
+            } else {
+                state.work.completed = state.work.completed.saturating_add(1);
+            }
+            Received::finish_locked(&mut self.received.active, &mut state)
+        };
+        if notify {
+            self.received.mount.shared.changed.notify_all();
         }
         Ok(())
     }

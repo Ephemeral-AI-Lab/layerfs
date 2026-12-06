@@ -1,5 +1,7 @@
 //! Bounded kernel control over a direct Store and one local overlay owner.
 mod failure;
+#[cfg(feature = "daemon-fault")]
+pub mod fault;
 pub(crate) mod fuse;
 mod kernel;
 pub(crate) mod nfs;

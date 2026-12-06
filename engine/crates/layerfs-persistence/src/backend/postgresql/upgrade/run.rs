@@ -15,6 +15,7 @@ use crate::upgrade::{
 use crate::PostgresSelection;
 use layerfs_history::CatalogId;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// How long message 2 waits for a lock it does not take with `NOWAIT`.
@@ -196,41 +197,64 @@ pub(crate) fn upgrade(
         }
     };
     phase("convert");
-    work.round_trips += 1;
-    let token = client.cancel_token();
-    let done = AtomicBool::new(false);
-    let answer = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::SeqCst) {
-                if request.cancel.load(Ordering::SeqCst) {
-                    // One cancel request, on a thread of its own that nobody
-                    // joins: its dial has no time limit of ours, and the
-                    // answer follows the reply, never the cancel.
-                    let (connector, token) = (connector.clone(), token.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("layerfs-upgrade-cancel".to_owned())
-                        .spawn(move || {
-                            let _ = connector.cancel(&token);
-                        });
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+    let (signal, signalled) = mpsc::channel::<()>();
+    let (cancelling, token) = (connector.clone(), client.cancel_token());
+    let cancel = std::thread::Builder::new()
+        .name("layerfs-upgrade-cancel".to_owned())
+        .spawn(move || {
+            // One cancel request, on a thread of its own that nobody joins:
+            // its dial has no time limit of ours, and the answer follows the
+            // reply, never the cancel.
+            if signalled.recv().is_ok() {
+                let _ = cancelling.cancel(&token);
             }
         });
-        let answer = client.batch_execute(&text);
-        done.store(true, Ordering::SeqCst);
-        answer
+    let not_sent =
+        |what: String| UpgradeError::Failed(format!("{what}; the conversion was not sent"));
+    if let Err(error) = cancel {
+        let _ = client.close();
+        return Err(not_sent(format!(
+            "the upgrade's cancel thread did not start ({error})"
+        )));
+    }
+    let done = AtomicBool::new(false);
+    let sent = std::thread::scope(|scope| {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        std::thread::Builder::new()
+            .name("layerfs-pg-upgrade-watch".to_owned())
+            .spawn_scoped(scope, || {
+                while !done.load(Ordering::SeqCst) {
+                    if request.cancel.load(Ordering::SeqCst) {
+                        let _ = signal.send(());
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .map_err(|error| {
+                not_sent(format!(
+                    "the upgrade's cancel watcher did not start ({error})"
+                ))
+            })?;
+        let _stop = Stop(&done);
+        #[cfg(feature = "store-fault")]
+        crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
+        work.round_trips += 1;
+        client.batch_execute(&text).map_err(|e| outcome(&e))
     });
     // A failed text left an aborted transaction: close rather than spend a
     // round trip on ROLLBACK.
     let _ = client.close();
-    match answer {
-        Ok(()) => {
-            work.write_transactions = 1;
-            Ok(report(UpgradeOutcome::Upgraded, FLOOR, steps, work))
-        }
-        Err(e) => Err(outcome(&e)),
-    }
+    drop(signal);
+    sent.map(|()| {
+        work.write_transactions = 1;
+        report(UpgradeOutcome::Upgraded, FLOOR, steps, work)
+    })
 }
 
 /// Matches message 1 against the chain and builds message 2; `None` for a

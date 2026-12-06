@@ -21,7 +21,7 @@ use std::{
     os::unix::net::UnixStream,
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 
 /// Why a command cannot run in a namespaces Sandbox whose folder has no
@@ -55,6 +55,8 @@ impl Sandbox {
     /// reports how it ended. The slot is told the stop handle only once the
     /// command is in its group (the helper says so on a socket); a slot
     /// that refuses it (a cancel came first) has the command ended at once.
+    /// The thread that waits for the helper is admitted before the helper
+    /// starts: one the OS refuses is the error, with nothing launched.
     pub fn run_in(
         &self,
         request: &ExecRequest,
@@ -152,10 +154,6 @@ impl Sandbox {
         if request.stdin.is_some() {
             command.arg("--stdin").arg("inherit");
         }
-        let traced = trace::helper_file();
-        if let Some(file) = &traced {
-            command.arg("--trace").arg(file);
-        }
         // a Sandbox started with the bundle's runtime layer (R5): its `bin`
         // ends the command's PATH, so an image with no `bash` still runs one
         if self.paths.runtime.is_dir() {
@@ -183,8 +181,6 @@ impl Sandbox {
             .arg(request.identity.gid.to_string())
             .arg("--cwd")
             .arg(&request.directory)
-            .arg("--")
-            .args(&request.arguments)
             .env_clear()
             .current_dir(self.directory())
             .stdout(Stdio::piped())
@@ -200,6 +196,14 @@ impl Sandbox {
                 command.env(name, value);
             }
         }
+        // the waiter is admitted before the helper starts: a thread the OS
+        // refuses launches neither helper nor command
+        let waiter = streams::Waiter::admit().map_err(|error| self.io(error))?;
+        let traced = trace::helper_file();
+        if let Some(file) = &traced {
+            command.arg("--trace").arg(file);
+        }
+        command.arg("--").args(&request.arguments);
         let spawned = traced.is_some().then(std::time::SystemTime::now);
         let child = command.spawn();
         trace::mark("exec.helper_spawn");
@@ -215,29 +219,32 @@ impl Sandbox {
         // this process's copy of the helper's end goes, so the helper's
         // exit is an end of file here
         drop(command);
-        let (refused, input) = match (ready, group) {
+        let (refused, input, group) = match (ready, group) {
             (Some(mut ready), Some((path, slot))) => {
                 let (refused, started) = told(&mut ready, path, slot);
-                (refused, started.then_some(streams::Input::Socket(ready)))
+                (
+                    refused,
+                    started.then_some(streams::Input::Socket(ready)),
+                    Some(path),
+                )
             }
-            _ => (None, child.stdin.take().map(streams::Input::Pipe)),
+            _ => (None, child.stdin.take().map(streams::Input::Pipe), None),
         };
-        let out = child.stdout.take();
-        let err = child.stderr.take();
-        let driven = streams::drive(
-            child,
-            input,
-            request.stdin.as_deref(),
-            out,
-            stdout,
-            err,
-            stderr,
-        );
+        let driven = match waiter.prepare(&input, &mut child) {
+            Ok(()) => waiter
+                .drive(child, input, request.stdin.as_deref(), stdout, stderr)
+                .map_err(|error| {
+                    let mut failure = self.io(error);
+                    failure.attempted = true;
+                    failure
+                }),
+            Err(error) => Err(self.aborted(child, group, error)),
+        };
         trace::mark("exec.helper_wait");
         if let (Some(file), Some(spawned)) = (&traced, spawned) {
             trace::helper(file, spawned);
         }
-        let driven = driven.map_err(|error| self.io(error))?;
+        let driven = driven?;
         let status = driven.status;
         if let Some(error) = refused {
             let mut failure = self.io(error);
@@ -260,6 +267,27 @@ impl Sandbox {
             stderr_bytes: driven.stderr_bytes,
             output_held: driven.output_held,
         })
+    }
+
+    /// A helper this backend cannot drive once it started: its command's
+    /// group is killed first, so what the command started ends with it, then
+    /// the helper is reaped. The command was attempted.
+    fn aborted(
+        &self,
+        mut child: Child,
+        group: Option<&Path>,
+        error: io::Error,
+    ) -> Box<WireFailure> {
+        if let Some(path) = group {
+            let _ = stop::kill(&Stop::Cgroup {
+                path: path.to_path_buf(),
+            });
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut failure = self.io(error);
+        failure.attempted = true;
+        failure
     }
 }
 
