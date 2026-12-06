@@ -6,7 +6,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 
 | | |
 | --- | --- |
-| Source | [`crates/layerfs-api/src/families/store`](../../../../api/crates/layerfs-api/src/families/store) (one file per call), [`layerfs-store/src`](../../../../control/crates/layerfs-store/src) (`sqlite/`, `postgresql/`, `list.rs`, `get.rs`, `state.rs`, `live.rs`, `stats.rs`, `intent.rs`, `compact.rs`, `upgrade.rs`), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) |
+| Source | [`crates/layerfs-api/src/families/store`](../../../../api/crates/layerfs-api/src/families/store) (one file per call), [`layerfs-store/src`](../../../../control/crates/layerfs-store/src) (`sqlite/`, `postgresql/`, `list.rs`, `get.rs`, `state.rs`, `live.rs`, `stats.rs`, `intent.rs`, `settle.rs`, `compact.rs`, `upgrade.rs`), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) |
 | Runs by default | the caller's process (records, locks, leases, saved passwords, PostgreSQL connections); a sqlite Store's file steps run in its machine's worker when it is not on a locally executing machine |
 | Design | [Stores and projects](../../control/stores-and-projects/README.md) (records, placement, leases), [SQLite and PostgreSQL](../../control/stores-and-projects/sqlite-and-postgresql.md), [Engine: Store](../../engine/store/README.md) |
 
@@ -545,8 +545,10 @@ phase moves bytes, else null. Each step runs once and a lost worker answer
 is never resent; every refusal's message starts `store move, <phase>:` and
 carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
-A move whose owner is gone is cleared by the same move or by `store
-remove`. It replaces `store.push` and `store.pull`, removed with no alias.
+A move whose owner is gone is settled from the record's `machine` by the
+same move (`settle::touch` + `settle::clean`, recording any leftover copies
+in `leftovers` before deleting them, while still reading legacy `incoming_on`
+and `last_transfer.retired: false`) or cleared by `store remove`. It replaces `store.push` and `store.pull`, removed with no alias.
 
 | Refusal | When |
 | --- | --- |
@@ -586,8 +588,8 @@ Node    await layerfs.store.remove(store)
 Deletes a sqlite Store, wherever its file is, with every project in it; also
 the call that clears an unresolved operation on the Store. What goes: the
 file with its `-wal` and `-shm`, `store/<name>/` in the home (record and
-project entries), its folder under a worker's root, and a partial copy a
-move left elsewhere. What stays: its backups in their buckets
+project entries), its folder under a worker's root, and any leftover copies
+a move left elsewhere (from `leftovers` as well as legacy records). What stays: its backups in their buckets
 ([`sqlite/remove.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/remove.rs)).
 The long form is `ok, outcome ("removed"), store, left`. Two cases take
 the Store's records alone and answer `left`, each sentence about what may

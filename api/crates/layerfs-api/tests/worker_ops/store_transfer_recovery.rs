@@ -249,11 +249,13 @@ fn a_certain_install_failure_keeps_the_target_in_the_record() {
         "the record moved on"
     );
     assert!(record.op().is_none(), "the intent is left");
+    let leftovers = layerfs_store::admin::record::settle::leftovers(&record);
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
     assert_eq!(
-        record.field("incoming_on"),
-        Some(&t("box")),
-        "the record does not name the machine holding the copy"
+        leftovers[0].kind,
+        layerfs_store::admin::record::settle::Kind::Partial
     );
+    assert_eq!(leftovers[0].on, "box");
 
     let removed = remove::remove(&home, &name, related()).unwrap();
     assert_eq!(removed.get_text("outcome"), Some("removed"), "{removed:?}");

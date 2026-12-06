@@ -3,5 +3,6 @@
 #[doc(hidden)]
 pub mod identity;
 pub mod intent;
+pub mod settle;
 #[doc(hidden)]
 pub mod store;

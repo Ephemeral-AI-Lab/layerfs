@@ -73,14 +73,13 @@ fn transfer(
         // failure put nothing in place; past record the Store is on `to`,
         // and a retire that did not finish leaves `last_transfer` saying so
         let uncertain = *phase != "retire" && (refusal.code == "Unknown" || *phase == "record");
-        // a move to a machine that failed certain at `send`, `verify` or
-        // `install` keeps its target's partial copy and drops the intent that
-        // named that machine: the record keeps the machine instead, so the
-        // doctor reports the copy and `store.remove` deletes it there (§7.3, P6)
+        // a move that failed certain at `send`, `verify` or `install` keeps
+        // its target's partial copy in `leftovers` and drops the intent that
+        // named that machine, so the doctor reports it and the next move or
+        // remove deletes it there (§7.3 P6; #225 §5.9)
         if !uncertain && matches!(*phase, "send" | "verify" | "install") {
-            let here = layerfs_machine::in_process();
-            if let Some(to) = op.args().get_text("to").filter(|to| Some(*to) != here) {
-                let _ = note_incoming(&home, name, to);
+            if let Some(to) = op.args().get_text("to") {
+                let _ = note_incoming(&home, name, to, op.id());
             }
         }
         ended(&home, name, op, phase, refusal, uncertain, None);
@@ -433,6 +432,15 @@ fn phases(
             let _store = store::lock(&home, name)?;
             let record = StoreRecord::of(&home, name)?.with("machine", SdkValue::text(to));
             let record = record.with("last_transfer", last.clone());
+            let record = crate::admin::record::settle::add_leftover(
+                record,
+                crate::admin::record::settle::Leftover {
+                    kind: crate::admin::record::settle::Kind::StoreCopy,
+                    on: from.to_owned(),
+                    by: op.id().to_owned(),
+                    at: disk::now_ms(),
+                },
+            );
             record.with(op::FIELD, retiring.clone()).write(&home)
         })(),
     )?;
