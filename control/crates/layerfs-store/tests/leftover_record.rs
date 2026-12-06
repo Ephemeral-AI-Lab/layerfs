@@ -421,3 +421,200 @@ mod lp224_fix1_restore_refusal {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+mod q78_settle_attempt_and_last_op {
+    use layerfs_home::disk::{self, paths, write_entity};
+    use layerfs_protocol::sdk::SdkValue;
+    use layerfs_store::admin::record::intent;
+    use layerfs_store::admin::record::settle::settle_dead;
+    use layerfs_store::admin::record::store::{StoreRecord, LAST_OP};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn new_home(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layerfs-q78-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        disk::open(&root).unwrap();
+        root
+    }
+
+    fn backup_op(name: &str, phase: &str, uncertain: bool, staged: Option<(u64, u64)>) -> SdkValue {
+        let mut args = vec![
+            ("bucket", SdkValue::text("b1")),
+            ("file", SdkValue::text("shop")),
+        ];
+        if let Some((dev, ino)) = staged {
+            args.push((
+                "staged",
+                SdkValue::map([
+                    ("dev", SdkValue::text(dev.to_string())),
+                    ("ino", SdkValue::text(ino.to_string())),
+                ]),
+            ));
+        }
+        SdkValue::map([
+            ("id", SdkValue::text("op-dead-1")),
+            ("name", SdkValue::text(name)),
+            ("phase", SdkValue::text(phase)),
+            ("args", layerfs_home::reply::values::map_of(args)),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(1)),
+            ("uncertain", SdkValue::Bool(uncertain)),
+        ])
+    }
+
+    fn write_store_with_op(home: &Path, op: SdkValue) {
+        disk::private_dir(&paths::store_dir(home, "shop")).unwrap();
+        std::fs::write(paths::store_file(home, "shop"), b"store").unwrap();
+        let raw = SdkValue::map([
+            ("name", SdkValue::text("shop")),
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
+            (
+                "backups",
+                SdkValue::map([(
+                    "b1",
+                    SdkValue::map([
+                        ("file", SdkValue::text("shop")),
+                        (
+                            "sending",
+                            SdkValue::map([
+                                ("file", SdkValue::text("shop")),
+                                ("at", SdkValue::Int(10)),
+                                ("bytes", SdkValue::Int(5)),
+                                ("sha256", SdkValue::text("00".repeat(32))),
+                            ]),
+                        ),
+                    ]),
+                )]),
+            ),
+            ("op", op),
+        ]);
+        write_entity(&paths::store_record(home, "shop"), &raw).unwrap();
+    }
+
+    fn attempt_error(record: &StoreRecord) -> String {
+        record
+            .link("b1")
+            .unwrap()
+            .to_record()
+            .get("attempt")
+            .and_then(|a| a.get_text("error"))
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn stopped_backup_and_restore_settle_stopped_attempt_error_while_uncertain_keeps_unknown() {
+        let home_stopped = new_home("create-stopped");
+        write_store_with_op(
+            &home_stopped,
+            backup_op(intent::BACKUP, "upload", false, None),
+        );
+        let settled = settle_dead(&home_stopped, "shop").unwrap().unwrap();
+        assert_eq!(attempt_error(&settled), "stopped in phase upload");
+        assert_eq!(
+            settled.field(LAST_OP).and_then(|v| v.get_text("outcome")),
+            Some("stopped")
+        );
+        let _ = std::fs::remove_dir_all(&home_stopped);
+
+        let home_unknown = new_home("create-unknown");
+        write_store_with_op(
+            &home_unknown,
+            backup_op(intent::BACKUP, "upload", true, None),
+        );
+        let settled = settle_dead(&home_unknown, "shop").unwrap().unwrap();
+        assert_eq!(
+            attempt_error(&settled),
+            "its outcome is not known: its process ended in phase upload"
+        );
+        let _ = std::fs::remove_dir_all(&home_unknown);
+
+        // Restore killed in install with a non-matching staged (dev, ino): proved not installed.
+        let home_restore_install = new_home("restore-install");
+        write_store_with_op(
+            &home_restore_install,
+            backup_op(intent::RESTORE, "install", true, Some((u64::MAX, u64::MAX))),
+        );
+        let settled = settle_dead(&home_restore_install, "shop").unwrap().unwrap();
+        assert_eq!(attempt_error(&settled), "stopped in phase install");
+        let _ = std::fs::remove_dir_all(&home_restore_install);
+
+        // Restore that ended Unknown in download stays "its outcome is not known".
+        let home_restore_unknown = new_home("restore-unknown");
+        if let Err(refusal) =
+            layerfs_store::backend::sqlite::create::create(&home_restore_unknown, "shop", None)
+        {
+            if refusal.code == "Unsupported" {
+                let _ = std::fs::remove_dir_all(&home_restore_unknown);
+                return;
+            }
+            panic!("create: {refusal:?}");
+        }
+        let heads =
+            layerfs_store::backup::copy::heads(&paths::store_file(&home_restore_unknown, "shop"))
+                .unwrap();
+        let heads_hex = layerfs_protocol::sdk::hex(&heads);
+        let mut rec = StoreRecord::of(&home_restore_unknown, "shop").unwrap();
+        rec = rec
+            .with(
+                "backups",
+                SdkValue::map([(
+                    "b1",
+                    SdkValue::map([
+                        ("file", SdkValue::text("shop")),
+                        ("heads", SdkValue::text(&heads_hex)),
+                    ]),
+                )]),
+            )
+            .with("op", backup_op(intent::RESTORE, "download", true, None));
+        rec.write(&home_restore_unknown).unwrap();
+        let settled = settle_dead(&home_restore_unknown, "shop").unwrap().unwrap();
+        assert_eq!(
+            attempt_error(&settled),
+            "its outcome is not known: its process ended in phase download"
+        );
+        let _ = std::fs::remove_dir_all(&home_restore_unknown);
+    }
+
+    #[test]
+    fn finish_clears_same_call_last_op_and_preserves_other_calls() {
+        let home = new_home("finish-last-op");
+        let dead_backup = intent::begin(&home, "shop", intent::BACKUP, "upload", SdkValue::Null);
+        assert!(dead_backup.is_err());
+
+        write_store_with_op(&home, backup_op(intent::BACKUP, "upload", false, None));
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        assert_eq!(
+            settled.field(LAST_OP).and_then(|v| v.get_text("name")),
+            Some(intent::BACKUP)
+        );
+
+        let compact =
+            intent::begin(&home, "shop", intent::COMPACT, "build", SdkValue::Null).unwrap();
+        intent::finish(&home, "shop", &compact).unwrap();
+        let after_other = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(
+            after_other.field(LAST_OP).and_then(|v| v.get_text("name")),
+            Some(intent::BACKUP),
+            "completing a different call must keep backup.create's last_op"
+        );
+
+        let backup =
+            intent::begin(&home, "shop", intent::BACKUP, "upload", SdkValue::Null).unwrap();
+        intent::finish(&home, "shop", &backup).unwrap();
+        let after_same = StoreRecord::of(&home, "shop").unwrap();
+        assert!(
+            after_same.field(LAST_OP).is_none(),
+            "completing the same call must clear its last_op: {:?}",
+            after_same.to_record()
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

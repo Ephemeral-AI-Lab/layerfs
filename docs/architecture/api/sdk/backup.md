@@ -227,8 +227,9 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
-| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` and any `backup_staged` leftover) on the next call taking its record, such as `layerfs store get <store> --with live` or `backup create` |
-
+| `Stopped` | stopped by the caller (`detail { phase, committed: false, where }`, where `where` is the Store's machine) |
+| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call taking its record, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
+>>>>>>> 8add2ea27 (control(store),docs: clear same-call last_op on success and settle stopped backup attempt words (LP224-Q78))
 ### backup.restore
 
 Restore a Store file from a bucket as a sqlite Store on this computer.
@@ -267,13 +268,15 @@ It writes only after a complete, checked download, and the install is one
 rename (for an existing Store) or hard link plus record write (for a new Store)
 under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
 holding `(dev, ino)` plus the link metadata) before `install` and writing
-project records before `ended::finished` drops `op` and writes the link. A
+project records before `ended::finished` drops `op`, clears any prior `last_op` for `backup.restore`, and sets the link. A
 restore stopped at `install` leaves `op` on the record (reading `ready`
 until the next call taking the Store's record settles it via `settle::touch`
 into `last_op`); `restore::settle`
 compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
 to heads comparison on older records): before install it drops `op` and writes
-`attempt`, and after install it rebuilds project records from the local Store's
+`attempt` (`"stopped in phase <phase>"` when stopped or resolved not installed,
+or `"its outcome is not known: its process ended in phase <phase>"` when `Unknown`
+before `install`), and after install it rebuilds project records from the local Store's
 catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
 previous link on legacy records without transfer metadata) and drops
 `op`, recording `restore_staging` in `leftovers` for the next `backup.restore`

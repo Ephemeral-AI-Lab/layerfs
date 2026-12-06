@@ -135,7 +135,8 @@ impl<'a> Marker<'a> {
             return;
         }
         let op_id = self.op.as_ref().map(|op| op.id());
-        if op_id.is_none() && !clear_leftover {
+        let succeeded = outcome.is_ok() && !left;
+        if op_id.is_none() && !clear_leftover && !succeeded {
             return;
         }
         let Ok(_store) = store::lock(self.home, self.store) else {
@@ -149,6 +150,13 @@ impl<'a> Marker<'a> {
         if let Some(id) = op_id {
             if next.op().is_some_and(|cur| cur.id() == id) {
                 next = next.without(layerfs_home::record::intent::FIELD);
+                changed = true;
+            }
+        }
+        if succeeded {
+            let cleared = next.clone().clear_last_op_for(intent::COMPACT);
+            if cleared.to_record() != next.to_record() {
+                next = cleared;
                 changed = true;
             }
         }

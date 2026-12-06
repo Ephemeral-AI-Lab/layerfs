@@ -437,8 +437,8 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
 
     // 1. A move to `box` stopped between install and record leaves `box` with
     // an extra copy while the record still names `native`. An opposite move to
-    // `native` (which already holds the Store) settles `op` into `last_op` and
-    // records the `box` leftover without deleting that copy.
+    // `native` (which already holds the Store) settles `op`, records the `box`
+    // leftover without deleting that copy, and clears `store.move`'s `last_op` on success.
     let op = stopped_at(&home, "store.move", &push, "record");
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(true)));
     assert!(paths::store_file(&root, "shop").exists());
@@ -450,10 +450,7 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
     );
     let settled = record(&home);
     assert_eq!(settled.get("op"), None);
-    assert_eq!(
-        settled.get("last_op").and_then(|v| v.get_text("outcome")),
-        Some("stopped")
-    );
+    assert_eq!(settled.get("last_op"), None);
     assert!(settled.get("leftovers").is_some());
 
     // A move to another unreachable machine leaves `box`'s copy intact if it
@@ -671,7 +668,8 @@ fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
     .unwrap();
 
     // the target already holds it: the answer says `unchanged`, no byte moved,
-    // dead `op` settles into `last_op` + `leftovers`, and native's copy stays intact.
+    // dead `store.move` `op` settles into `leftovers` and `store.move`'s
+    // own `last_op` is cleared on success, while native's copy stays intact.
     assert_eq!(moved.get("moved_bytes"), Some(&SdkValue::Int(0)));
     assert_eq!(moved.get_text("outcome"), Some("unchanged"));
     assert_eq!(moved.get_text("from"), Some("box"));
@@ -685,10 +683,7 @@ fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
     assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
     let settled = record(&home);
     assert_eq!(settled.get("op"), None);
-    assert_eq!(
-        settled.get("last_op").and_then(|v| v.get_text("outcome")),
-        Some("stopped")
-    );
+    assert_eq!(settled.get("last_op"), None);
     // once settled, a repeated unchanged move touches neither bytes nor the record
     let after_first = std::fs::read(&path).unwrap();
     call_ok(&home, "store.move", &push);
@@ -770,14 +765,12 @@ fn a_move_to_the_machine_already_holding_the_store_still_clears_an_intent_that_n
     );
     assert_eq!(moved.get("moved_bytes"), Some(&SdkValue::Int(0)));
     assert_eq!(moved.get_text("outcome"), Some("unchanged"));
-    // settles `op` into `last_op` + `leftovers`, keeps the Store on `box` without byte I/O
+    // settles `op` into `leftovers` and clears `store.move`'s `last_op` on success,
+    // keeping the Store on `box` without byte I/O
     let now = record(&home);
     assert_eq!(now.get_text("machine"), Some("box"));
     assert_eq!(now.get("op"), None, "the move must settle the dead intent");
-    assert_eq!(
-        now.get("last_op").and_then(|v| v.get_text("outcome")),
-        Some("stopped")
-    );
+    assert_eq!(now.get("last_op"), None);
     assert!(now.get("leftovers").is_some());
     assert!(paths::store_file(&home, "shop").exists());
     assert!(paths::store_file(&root, "shop").exists());
@@ -817,10 +810,12 @@ fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftove
     let saved = read_record(&worker).unwrap().unwrap();
     std::fs::remove_file(&worker).unwrap();
     let failed = call(&home, "store.move", &push);
+    let before_opposite = record(&home);
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     let listed = call(&home, "project.list", &[("store", t("shop"))]);
     let read_code = read(&home).unwrap_err().0;
-    // `box` answers again; the opposite move returns cleanly without deleting `guest`'s copy
+    // `box` answers again; the opposite move returns cleanly (clearing `store.move`'s `last_op`)
+    // without deleting `guest`'s copy
     write_record(&worker, &saved).unwrap();
     let opposite = call(&home, "store.move", &back);
     let settled = record(&home);
@@ -832,16 +827,71 @@ fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftove
         (status.get_text("state"), status.get_text("reason")),
         (Some("ready"), None)
     );
-    assert_eq!(settled.get("op"), None);
+    assert_eq!(before_opposite.get("op"), None);
     assert_eq!(
-        settled.get("last_op").and_then(|v| v.get_text("outcome")),
+        before_opposite
+            .get("last_op")
+            .and_then(|v| v.get_text("outcome")),
         Some("stopped")
     );
+    assert_eq!(settled.get("op"), None);
+    assert_eq!(settled.get("last_op"), None);
     assert!(settled.get("leftovers").is_some());
     assert!(listed.is_ok(), "{listed:?}");
     assert_ne!(read_code, "Unresolved");
     assert!(opposite.is_ok(), "{opposite:?}");
     assert!(kept);
+}
+
+#[test]
+fn a_successful_move_clears_move_last_op_and_preserves_other_calls_last_op() {
+    let (home, root) = home_with_shop();
+    let other_last_op = SdkValue::map([
+        ("name", t("backup.create")),
+        ("phase", t("upload")),
+        ("at", SdkValue::Int(12345)),
+        ("outcome", t("stopped")),
+    ]);
+    let path = paths::store_record(&home, "shop");
+    write_record(
+        &path,
+        &home::with_field(record(&home), "last_op", other_last_op.clone()),
+    )
+    .unwrap();
+
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    assert_eq!(
+        record(&home).get("last_op"),
+        Some(&other_last_op),
+        "move must keep another call's last_op"
+    );
+
+    let push = [
+        ("store", t("shop")),
+        ("machine", t(layerfs_home::names::HOST_MACHINE)),
+    ];
+    let op = stopped_at(&home, "store.move", &push, "install");
+    assert_eq!(op.get_text("phase"), Some("verify"));
+    let _ = read(&home);
+    assert_eq!(
+        record(&home)
+            .get("last_op")
+            .and_then(|v| v.get_text("name")),
+        Some("store.move")
+    );
+    call_ok(&home, "store.move", &push);
+    assert_eq!(
+        record(&home).get("last_op"),
+        None,
+        "successful move must clear store.move's last_op"
+    );
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// A pull that failed at install because the path already held an unrelated

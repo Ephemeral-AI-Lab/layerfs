@@ -158,6 +158,40 @@ pub fn clear(home: &Path, store: &str, op: &Op) -> Result<()> {
     replace(home, store, op.id(), None)
 }
 
+/// Completes `op` on Store `store`: drops `op` while its id still matches
+/// and clears any prior `last_op` for the same operation name.
+pub fn finish(home: &Path, store: &str, op: &Op) -> Result<()> {
+    let _store = store::lock(home, store)?;
+    let record = StoreRecord::of(home, store)?;
+    if record.op().is_none_or(|held| held.id() != op.id()) {
+        return Ok(());
+    }
+    record.finish_op(op.name()).write(home)
+}
+
+/// Clears `last_op` on Store `store` when it names `call` and no operation
+/// holds the record.
+pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> {
+    let initial = StoreRecord::of(home, store)?;
+    if initial
+        .field(store::LAST_OP)
+        .and_then(|v| v.get_text("name"))
+        != Some(call)
+    {
+        return Ok(());
+    }
+    let _store = store::lock(home, store)?;
+    let record = StoreRecord::of(home, store)?;
+    if record.op().is_some() {
+        return Ok(());
+    }
+    let cleared = record.clone().clear_last_op_for(call);
+    if cleared.to_record() != record.to_record() {
+        cleared.write(home)?;
+    }
+    Ok(())
+}
+
 /// Keeps `op` in Store `store`'s record with its outcome unknown and no
 /// owner (`uncertain: true`), logs it to `log/uncertain.jsonl` with
 /// `message`, and leaves settlement into `last_op` (and any leftover

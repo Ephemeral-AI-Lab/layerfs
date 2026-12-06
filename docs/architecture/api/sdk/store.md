@@ -66,7 +66,8 @@ owner; `blocked` when a sqlite Store's machine is not ready, with
 else `ready`. A dead Store `op` never makes the Store `broken` `unresolved` or
 blocks subsequent calls: the next call that takes the Store's record settles
 the dead `op` under the Store's lock into `last_op { name, phase, at, outcome: "stopped" }`
-alongside any implied `leftovers`. A live exclusive operation (move, remove,
+alongside any implied `leftovers`. A later successful completion of the same
+operation clears `last_op` while preserving any `last_op` of another operation. A live exclusive operation (move, remove,
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
 not refuse reads. This is the one records-only derivation `store list`,
 `store get` and the Store nodes of `home get --with tree` use
@@ -190,8 +191,10 @@ home's `generation`) or when a dead `op` settles; `observed_at` goes to
 `store/<store>/observed.json` (keeping the reaches there), which does not. Any
 dead `op` (including `backup.create` and `backup.restore`) is settled here via
 `settle::touch` into `last_op` (`backup.create` also writes `attempt` when
-past `check` or uncertain; `backup.restore` rebuilds project records and
-writes the link if installed, else writes the bucket row's `attempt`). The `live`
+past `check` or uncertain, with `"stopped in phase <phase>"` for a stopped run
+and `"its outcome is not known: its process ended in phase <phase>"` when
+uncertain; `backup.restore` rebuilds project records and writes the link if
+installed, else writes the bucket row's `attempt`). The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup
@@ -553,7 +556,8 @@ A dead move whose owner is gone settles on the next call taking the Store's
 record (`settle::touch`), converting `op` into `last_op` and recording any
 leftover copies in `leftovers` before a later move (`settle::clean`, while
 still reading legacy `incoming_on` and `last_transfer.retired: false`) or
-`store remove` deletes them. It replaces `store.push` and `store.pull`, removed with no alias.
+`store remove` deletes them; a succeeding `store.move` (including `unchanged`)
+clears a prior `store.move` `last_op`. It replaces `store.push` and `store.pull`, removed with no alias.
 
 | Refusal | When |
 | --- | --- |

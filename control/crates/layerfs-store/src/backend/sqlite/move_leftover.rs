@@ -321,7 +321,9 @@ pub fn retired(home: &Path, name: &str, id: &str) -> Result<()> {
     let _store = store::lock(home, name)?;
     let mut now = StoreRecord::of(home, name)?;
     if now.op().is_some_and(|held| held.id() == id) {
-        now = now.without(layerfs_home::record::intent::FIELD);
+        now = now.finish_op(intent::MOVE);
+    } else {
+        now = now.clear_last_op_for(intent::MOVE);
     }
     now = settle::remove_leftover(now, id);
     // the copy this call cleared or replaced is no longer on that machine

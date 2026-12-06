@@ -66,13 +66,13 @@ A PostgreSQL Store is not backed up here.
 
 | # | Step | Source |
 | --- | --- | --- |
-| 1 | Read the bucket and Store records, refusing PostgreSQL and any live blocking operation (`unblocked()`). Hold the Store's lease, then take `store/<s>/backup.lock` (`flock`, no wait) and run `settle::touch` (`Caller::Backup`) to settle any dead `backup.create` (recording `attempt` when past `check` or `Unknown`, and `backup_staged` when staged files may remain) or any other dead Store operation into `last_op`. Compute `expected`: the link's last sha256 when the link names this `file`, else the object must be absent; or the link's `sending` sha256 for this `file`, the copy an earlier create began to send. Begin `op`, then clean any recorded `backup_staged` leftover or unrecorded stale stage (`settle::unstage_backup`). | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs) |
+| 1 | Read the bucket and Store records, refusing PostgreSQL and any live blocking operation (`unblocked()`). Hold the Store's lease, then take `store/<s>/backup.lock` (`flock`, no wait) and run `settle::touch` (`Caller::Backup`) to settle any dead `backup.create` (recording `attempt` when past `check` or `Unknown` — `"stopped in phase <phase>"` when stopped without `Unknown`, or `"its outcome is not known: its process ended in phase <phase>"` when `Unknown` — and `backup_staged` when staged files may remain) or any other dead Store operation into `last_op`. Compute `expected`: the link's last sha256 when the link names this `file`, else the object must be absent; or the link's `sending` sha256 for this `file`, the copy an earlier create began to send. Begin `op`, then clean any recorded `backup_staged` leftover or unrecorded stale stage (`settle::unstage_backup`). | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs) |
 | 2 | `check`: one stat. The object must match `expected`, and its `layerfs-exported-from` must name this home. | same, `check` |
 | 3 | Stage (`snapshot`) on the Store's machine (in process on the host machine, else the worker's `store.file` step): remove any old `<store>.backup`, copy the live Store with `VACUUM INTO` in one read transaction, answer `{ bytes, sha256, heads, sqlite }`. | [`step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) |
 | 4 | Worker only (`send`): read the copy in 8 MiB steps into `store/<s>/backup.staging` and compare its sha256 with the worker's. | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), `fetch_staged` |
 | 5 | Metadata: `layerfs-sqlite`, `layerfs-binding` (hex; not a secret; the cursor key never leaves its holder), `layerfs-exported-from` (`<home id>/<machine>`), `layerfs-heads` when readable. | same; [`create.rs` (bucket)](../../../../control/crates/layerfs-store/src/backup/copy/object.rs) |
 | 6 | `check` again, then `pieces::upload_announced` (`hash`, `upload`): once the copy is hashed and before any request, the link names it as `sending` under the Store's lock. A create killed, or whose answer is lost, after its upload replaced the object leaves the link naming that copy, so the next create's `check` takes it as this home's. | [`pieces.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/pieces.rs) |
-| 7 | Remove the staged copies (`unstage`) whatever happened; on success save the link. Failures record `attempt` on the link (`ended::create_failed`) and record `backup_staged` in `leftovers` when staged copies may still exist. | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), [`ended.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/ended.rs) |
+| 7 | Remove the staged copies (`unstage`) whatever happened; on success save the link and clear any prior `last_op` for `backup.create` (`ended::finished`). Failures record `attempt` on the link (`ended::create_failed`) and record `backup_staged` in `leftovers` when staged copies may still exist. | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), [`ended.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/ended.rs) |
 
 ### `backup.restore`
 
@@ -89,11 +89,13 @@ The download, its checks and reading the Store's projects run before the home
 lock; the home lock covers planning each project's record (without the Store
 lock), recording `install` `op`, the install (taking the Store lock only to re-check and rename over an
 existing Store), writing the project records (without the Store lock) and
-`ended::finished` (dropping `op` and writing the link under the Store lock).
-When a `backup.restore` is interrupted and settled later by `store get --with live`
-(`settle::touch` -> `restore::settle`), `store.sqlite`'s `(dev, ino)` is compared
+`ended::finished` (dropping `op`, clearing any prior `last_op` for `backup.restore`, and writing the link under the Store lock).
+When a `backup.restore` is interrupted and settled later (`settle::touch` -> `restore::settle`),
+`store.sqlite`'s `(dev, ino)` is compared
 against `op.args.staged` (falling back to heads on legacy records): before
-install it drops `op` and writes `attempt`, while after install it rebuilds
+install it drops `op` and writes `attempt` (`"stopped in phase <phase>"` when stopped
+or resolved not installed at `install`, or `"its outcome is not known: its process ended in phase <phase>"`
+when `Unknown` before `install`), while after install it rebuilds
 project records via `projects_in_diagnostic` + `Records::write`, writes the link
 from `op.args` (keeping any previous link on legacy records without transfer metadata) and drops `op`, recording `restore_staging` in `leftovers`.
 A restore opens the bytes

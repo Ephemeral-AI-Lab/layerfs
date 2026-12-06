@@ -701,7 +701,8 @@ pub(crate) fn settle(
         Vec::new()
     };
     if !after {
-        let message = super::ended::attempt_message(op);
+        let stopped = !op.uncertain() || op.phase() == "install";
+        let message = super::ended::attempt_message_known(op, stopped);
         let link =
             StoreLink::with_attempt(record.link(bucket), file, intent::word(op.name()), &message);
         return Ok(Some(crate::admin::record::settle::Settled {

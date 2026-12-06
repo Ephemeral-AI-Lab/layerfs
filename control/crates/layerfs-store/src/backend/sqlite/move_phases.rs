@@ -137,6 +137,7 @@ fn run(
         };
         at("check", record.admit_machine(&home))?;
         at("check", record.unheld())?;
+        at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
         return Ok(unchanged(name, target));
     }
     at("check", handoff::recover(&home, name, call, Some(target)))?;
@@ -148,6 +149,7 @@ fn run(
     let record = at("check", StoreRecord::of(&home, name))?;
     at("check", record.unheld())?;
     let Some((from, to)) = at("check", sides(&home, &record, target))? else {
+        at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
         return Ok(unchanged(name, target));
     };
     // what holds the Store is refused before any machine is reached

@@ -233,7 +233,7 @@ impl Run<'_> {
     fn end(&self, outcome: &Outcome) {
         match outcome {
             Ok(_) => {
-                let _ = intent::clear(self.home, self.store, &self.op);
+                let _ = intent::finish(self.home, self.store, &self.op);
             }
             Err(refusal) if refusal.code == "Unknown" => {
                 intent::leave(self.home, self.store, &self.op, &refusal.message)
