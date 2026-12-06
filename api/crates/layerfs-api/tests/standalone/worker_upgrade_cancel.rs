@@ -52,15 +52,11 @@ fn a_cancel_stops_the_next_upgrade_only() {
 #[test]
 fn successful_calls_clear_only_same_call_last_op() {
     use layerfs_home::disk::{paths, read_record, write_record};
-    use layerfs_home::names::HOST_MACHINE;
 
-    let fixture = placed("clear-last-op", |listener, root| {
-        std::thread::spawn(move || {
-            layerfs_api::worker::serve::serve(listener, worker_store::SECRET.into(), root)
-        });
-    });
-    let root_path = crate::root::root_of(&fixture.home);
-    let src = worker_store::folder(&fixture.scratch, 1024);
+    let scratch = worker_store::scratch("clear-last-op");
+    let home = scratch.join("home");
+    let root_path = crate::root::made(&home);
+    let src = worker_store::folder(&scratch, 1024);
     let src_dir = src.display().to_string();
 
     layerfs_api::call(
@@ -129,7 +125,7 @@ fn successful_calls_clear_only_same_call_last_op() {
     });
 
     layerfs_home::disk::write_record(
-        &paths::bucket_record(&fixture.home, "b1"),
+        &paths::bucket_record(&home, "b1"),
         &SdkValue::map([
             ("name", SdkValue::text("b1")),
             ("provider", SdkValue::text("minio")),
@@ -142,14 +138,14 @@ fn successful_calls_clear_only_same_call_last_op() {
     )
     .unwrap();
     layerfs_api::home::secrets::save_secret(
-        &fixture.home,
+        &home,
         "bucket",
         "b1",
         &SdkValue::map([("secret", SdkValue::text("s3cret"))]),
     )
     .unwrap();
 
-    let rec_path = paths::store_record(&fixture.home, "localshop");
+    let rec_path = paths::store_record(&home, "localshop");
     let set_dead_op = |name: &str, phase: &str| {
         let mut rec = read_record(&rec_path).unwrap().unwrap();
         let dead = SdkValue::map([
@@ -254,12 +250,11 @@ fn successful_calls_clear_only_same_call_last_op() {
     )
     .unwrap();
     assert_eq!(last_op_name(), None);
-    let _ = HOST_MACHINE;
 
     s3_done.store(true, std::sync::atomic::Ordering::Release);
     let _ = std::net::TcpStream::connect_timeout(&s3_addr, std::time::Duration::from_secs(1));
     let _ = s3_thread.join();
 
     layerfs_api::close_idle(std::time::Duration::ZERO);
-    fixture.remove();
+    let _ = std::fs::remove_dir_all(&scratch);
 }

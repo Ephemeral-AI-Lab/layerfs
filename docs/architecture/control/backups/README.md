@@ -94,8 +94,10 @@ When a `backup.restore` is interrupted and settled later (`settle::touch` -> `re
 `store.sqlite`'s `(dev, ino)` is compared
 against `op.args.staged` (falling back to heads on legacy records): before
 install it drops `op` and writes `attempt` (`"stopped in phase <phase>"` when stopped
-or resolved not installed at `install`, or `"its outcome is not known: its process ended in phase <phase>"`
-when `Unknown` before `install`), while after install it rebuilds
+or resolved not installed via `op.args.staged` / absent target file, or
+`"its outcome is not known: its process ended in phase <phase>"`
+when `Unknown` before `install` or when a legacy record lacking `op.args.staged`
+cannot prove an `uncertain` `install` did not happen), while after install it rebuilds
 project records via `projects_in_diagnostic` + `Records::write`, writes the link
 from `op.args` (keeping any previous link on legacy records without transfer metadata) and drops `op`, recording `restore_staging` in `leftovers`.
 A restore opens the bytes

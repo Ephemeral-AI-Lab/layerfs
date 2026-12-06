@@ -604,20 +604,47 @@ fn staged_identity(args: &SdkValue) -> Option<(u64, u64)> {
     Some((parse_u64(staged.get("dev"))?, parse_u64(staged.get("ino"))?))
 }
 
-fn settled_after(destination: &Path, record: &StoreRecord, bucket: &str, op: &Op) -> Result<bool> {
+enum InstallState {
+    After,
+    BeforeKnown,
+    BeforeUnknown,
+}
+
+fn settled_state(
+    destination: &Path,
+    record: &StoreRecord,
+    bucket: &str,
+    op: &Op,
+) -> Result<InstallState> {
+    let resolved_not_installed = op.phase() == "install" || !op.uncertain();
     let Some(current) = file_identity_if_exists(destination)? else {
-        return Ok(false);
+        return Ok(if resolved_not_installed {
+            InstallState::BeforeKnown
+        } else {
+            InstallState::BeforeUnknown
+        });
     };
     if let Some(staged) = staged_identity(op.args()) {
-        return Ok(current == staged);
+        return Ok(if current == staged {
+            InstallState::After
+        } else if resolved_not_installed {
+            InstallState::BeforeKnown
+        } else {
+            InstallState::BeforeUnknown
+        });
     }
     if op.phase() != "install" && !op.uncertain() {
-        return Ok(false);
+        return Ok(InstallState::BeforeKnown);
     }
-    // Legacy record without `op.args.staged`: heads equal to link means Before.
     let linked = record.link(bucket).and_then(|link| link.heads());
     let now = remote::heads(destination).map_err(failed)?;
-    Ok(linked.as_deref() != Some(hex(&now).as_str()))
+    Ok(if linked.as_deref() != Some(hex(&now).as_str()) {
+        InstallState::After
+    } else if op.uncertain() {
+        InstallState::BeforeUnknown
+    } else {
+        InstallState::BeforeKnown
+    })
 }
 
 fn settled_link(record: &StoreRecord, bucket: &str, file: &str, op: &Op) -> Option<StoreLink> {
@@ -688,7 +715,7 @@ pub(crate) fn settle(
     };
     let file = op.args().get_text("file").unwrap_or_else(|| record.name());
     let destination = paths::store_file(home, record.name());
-    let after = settled_after(&destination, record, bucket, op)?;
+    let state = settled_state(&destination, record, bucket, op)?;
     let at = disk::now_ms();
     let left = if op.phase() != "check" || op.uncertain() {
         vec![crate::admin::record::settle::Leftover {
@@ -700,39 +727,45 @@ pub(crate) fn settle(
     } else {
         Vec::new()
     };
-    if !after {
-        let stopped = !op.uncertain() || op.phase() == "install";
-        let message = super::ended::attempt_message_known(op, stopped);
-        let link =
-            StoreLink::with_attempt(record.link(bucket), file, intent::word(op.name()), &message);
-        return Ok(Some(crate::admin::record::settle::Settled {
-            record: record.clone().with_link(bucket, &link),
-            left,
-            projects: None,
-        }));
-    }
-    let identity = crate::admin::record::identity::identity_in(record)?;
-    let (found_projects, found_sqlite) =
-        crate::data::project::record::restored::projects_in_diagnostic(&destination, &identity)?;
-    let sqlite = op
-        .args()
-        .get_text("sqlite")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or(found_sqlite);
-    let restored = Restored {
-        identity,
-        file: destination.clone(),
-        sqlite,
+    let stopped = match state {
+        InstallState::BeforeKnown => true,
+        InstallState::BeforeUnknown => false,
+        InstallState::After => {
+            let identity = crate::admin::record::identity::identity_in(record)?;
+            let (found_projects, found_sqlite) =
+                crate::data::project::record::restored::projects_in_diagnostic(
+                    &destination,
+                    &identity,
+                )?;
+            let sqlite = op
+                .args()
+                .get_text("sqlite")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(found_sqlite);
+            let restored = Restored {
+                identity,
+                file: destination.clone(),
+                sqlite,
+            };
+            let projects = records(home, record.name(), &restored, &found_projects)?;
+            let record = match settled_link(record, bucket, file, op) {
+                Some(link) => record.clone().with_link(bucket, &link),
+                None => record.clone(),
+            };
+            return Ok(Some(crate::admin::record::settle::Settled {
+                record,
+                left,
+                projects: Some(projects),
+            }));
+        }
     };
-    let projects = records(home, record.name(), &restored, &found_projects)?;
-    let record = match settled_link(record, bucket, file, op) {
-        Some(link) => record.clone().with_link(bucket, &link),
-        None => record.clone(),
-    };
+    let message = super::ended::attempt_message_known(op, stopped);
+    let link =
+        StoreLink::with_attempt(record.link(bucket), file, intent::word(op.name()), &message);
     Ok(Some(crate::admin::record::settle::Settled {
-        record,
+        record: record.clone().with_link(bucket, &link),
         left,
-        projects: Some(projects),
+        projects: None,
     }))
 }

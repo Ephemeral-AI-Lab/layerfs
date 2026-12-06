@@ -581,6 +581,42 @@ mod q78_settle_attempt_and_last_op {
             "its outcome is not known: its process ended in phase download"
         );
         let _ = std::fs::remove_dir_all(&home_restore_unknown);
+
+        let home_legacy_install = new_home("restore-legacy-install");
+        if let Err(refusal) =
+            layerfs_store::backend::sqlite::create::create(&home_legacy_install, "shop", None)
+        {
+            if refusal.code == "Unsupported" {
+                let _ = std::fs::remove_dir_all(&home_legacy_install);
+                return;
+            }
+            panic!("create: {refusal:?}");
+        }
+        let legacy_heads =
+            layerfs_store::backup::copy::heads(&paths::store_file(&home_legacy_install, "shop"))
+                .unwrap();
+        let legacy_hex = layerfs_protocol::sdk::hex(&legacy_heads);
+        StoreRecord::of(&home_legacy_install, "shop")
+            .unwrap()
+            .with(
+                "backups",
+                SdkValue::map([(
+                    "b1",
+                    SdkValue::map([
+                        ("file", SdkValue::text("shop")),
+                        ("heads", SdkValue::text(&legacy_hex)),
+                    ]),
+                )]),
+            )
+            .with("op", backup_op(intent::RESTORE, "install", true, None))
+            .write(&home_legacy_install)
+            .unwrap();
+        let settled = settle_dead(&home_legacy_install, "shop").unwrap().unwrap();
+        assert_eq!(
+            attempt_error(&settled),
+            "its outcome is not known: its process ended in phase install"
+        );
+        let _ = std::fs::remove_dir_all(&home_legacy_install);
     }
 
     #[test]
