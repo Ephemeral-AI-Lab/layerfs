@@ -140,8 +140,6 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
         )
     })?;
     record.unblocked()?;
-    let record =
-        crate::admin::record::settle::settle_dead(&home, store.as_str())?.unwrap_or(record);
     progress(events, "check", None);
     let timeout = request.timeout.unwrap_or(INIT_TIMEOUT_MS);
     intent::claim(&home, store.as_str(), name, "check")?;
@@ -184,7 +182,7 @@ fn route(
         };
         return init_on_worker(&home, events, worker, call);
     }
-    let _lease = lease::hold(&home, store)?;
+    let (_lease, record) = lease::claim(&home, store)?;
     let add = project_add(&home, store, name, folder, timeout);
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
@@ -197,7 +195,7 @@ fn route(
             project.created_now().without(FIELD).write(&home)?;
         }
     }
-    created(&home, store, name, record, &added)
+    created(&home, store, name, &record, &added)
 }
 
 /// What one `project.init` into a worker's Store names.
@@ -348,15 +346,17 @@ fn init_postgresql(
     name: &str,
     folder: &str,
     timeout: i64,
-    record: &StoreRecord,
+    _record: &StoreRecord,
 ) -> Outcome {
     let home = home.to_path_buf();
+    // this process uses the Store meanwhile, as a sqlite Init does
+    let (_lease, record) = lease::claim(&home, store)?;
     let add = PgProjectAdd {
         add: ProjectAdd {
             store_record: Some(record.to_record().clone()),
             ..project_add(&home, store, name, folder, timeout)
         },
-        postgresql: crate::backend::postgresql::connect::selection(record)?,
+        postgresql: crate::backend::postgresql::connect::selection(&record)?,
     };
     // this process uses the Store meanwhile, as a sqlite Init does
     let _lease = lease::hold(&home, store)?;
@@ -366,5 +366,5 @@ fn init_postgresql(
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);
     ProjectRecord::initialised(store, name, stack).write(&home)?;
-    created(&home, store, name, record, &added)
+    created(&home, store, name, &record, &added)
 }

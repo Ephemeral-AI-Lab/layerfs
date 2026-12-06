@@ -1,8 +1,8 @@
 //! The one operation a Store's record holds (`op`, #536 §7.1; call surface
 //! 2.0): a move, a remove, a compaction, an upgrade, a backup or a restore,
-//! recorded so
-//! every client reads the Store as `busy` while it runs and as `broken`,
-//! `unresolved` once a gone owner left its outcome unknown.
+//! recorded so every client reads the Store as `busy` while it runs; once
+//! its owner is gone, read-only calls read the Store as `ready` and the next
+//! call taking the record settles it into `last_op`.
 //!
 //! A move, a remove and an upgrade hold the Store to themselves and are
 //! written by their own calls (`sqlite::family::begin`, and
@@ -159,10 +159,11 @@ pub fn clear(home: &Path, store: &str, op: &Op) -> Result<()> {
 }
 
 /// Keeps `op` in Store `store`'s record with its outcome unknown and no
-/// owner, so the Store reads `broken`, `unresolved` at once, in this
-/// process too (the call returned; nothing runs), and logs it to
-/// `log/uncertain.jsonl` with `message`. A record that cannot be written
-/// changes no outcome.
+/// owner (`uncertain: true`), logs it to `log/uncertain.jsonl` with
+/// `message`, and leaves settlement into `last_op` (and any leftover
+/// sidecar) to the next call taking the record; read-only calls read
+/// `ready` (nothing runs). A record that cannot be written changes no
+/// outcome.
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) {
     let left = unowned(op.clone().as_uncertain());
     let _ = replace(home, store, op.id(), Some(&left));

@@ -687,11 +687,10 @@ pub fn delete(
     match record {
         Some(record) => {
             record.unblocked()?;
-            let record = crate::admin::record::settle::settle_dead(&home, store)?.unwrap_or(record);
-            let store_ref = record.store_ref()?.clone();
             // the caller holds the Store's lease while it sends the call
             // there, as every call that runs in a worker does
-            let _lease = lease::hold(&home, store)?;
+            let (_lease, record) = lease::claim(&home, store)?;
+            let store_ref = record.store_ref()?.clone();
             match executor::plan(&home, &store_ref)? {
                 Executor::Local => {
                     let open = OpenArgs::of_record(&home, store, &record)?.with_project(name);

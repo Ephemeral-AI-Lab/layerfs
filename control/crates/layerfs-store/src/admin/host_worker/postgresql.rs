@@ -251,6 +251,7 @@ fn prepared<'a>(
         .ok_or_else(invalid)
         .and_then(ProjectName::parse)?;
     resolve::target(home, &format!("{store}/{project}"))?;
+    crate::admin::record::settle::settle_dead(home, &store)?;
     let record = admitted(home, &store, revision)?;
     let dial = crate::backend::postgresql::login::dial_sent(&record, password)?;
     let selection = crate::backend::postgresql::connect::selection_at(&record, dial);
