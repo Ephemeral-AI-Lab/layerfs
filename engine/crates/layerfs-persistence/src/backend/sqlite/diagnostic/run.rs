@@ -159,26 +159,37 @@ impl SqliteHandles {
             .get_interrupt_handle();
         std::thread::scope(|scope| {
             let (done, ended) = std::sync::mpsc::channel::<()>();
-            let watcher = (options.deadline.is_some() || options.cancelled.is_some()).then(|| {
-                scope.spawn(move || loop {
-                    if options.check().is_err() {
-                        interrupt.interrupt();
-                        break;
-                    }
-                    let wait =
-                        options
-                            .deadline
-                            .map_or(std::time::Duration::from_millis(20), |deadline| {
-                                deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .min(std::time::Duration::from_millis(20))
-                            });
-                    match ended.recv_timeout(wait) {
-                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                })
-            });
+            // admitted before the SQL runs: without the watcher no deadline or
+            // cancel could cut the audit, so a thread the OS refuses is Capacity
+            let watcher = if options.deadline.is_some() || options.cancelled.is_some() {
+                Some(
+                    std::thread::Builder::new()
+                        .name("layerfs-sql-diag-watch".into())
+                        .spawn_scoped(scope, move || loop {
+                            if options.check().is_err() {
+                                interrupt.interrupt();
+                                break;
+                            }
+                            let wait = options.deadline.map_or(
+                                std::time::Duration::from_millis(20),
+                                |deadline| {
+                                    deadline
+                                        .saturating_duration_since(std::time::Instant::now())
+                                        .min(std::time::Duration::from_millis(20))
+                                },
+                            );
+                            match ended.recv_timeout(wait) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        })
+                        .map_err(|_| BackendError::Capacity)?,
+                )
+            } else {
+                None
+            };
             let result = self.storage.session.run::<_, BackendError>(false, |tx| {
                 options.check()?;
                 body(tx)

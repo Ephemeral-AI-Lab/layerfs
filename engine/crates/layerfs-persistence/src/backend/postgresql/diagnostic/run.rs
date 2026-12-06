@@ -23,16 +23,21 @@ pub(crate) fn with_cancellation<T>(
                 }
             }
         }
-        let watcher = scope.spawn(move || loop {
-            if source.load(std::sync::atomic::Ordering::Relaxed) {
-                target.store(true, std::sync::atomic::Ordering::Relaxed);
-                break;
-            }
-            match ended.recv_timeout(std::time::Duration::from_millis(20)) {
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        });
+        // admitted before the body: without the watcher no cancel could
+        // reach the audit, so a thread the OS refuses is Capacity
+        let watcher = std::thread::Builder::new()
+            .name("layerfs-pg-diag-watch".into())
+            .spawn_scoped(scope, move || loop {
+                if source.load(std::sync::atomic::Ordering::Relaxed) {
+                    target.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                match ended.recv_timeout(std::time::Duration::from_millis(20)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            })
+            .map_err(|_| BackendError::Capacity)?;
         let stop = Stop(Some(done));
         let result = body();
         drop(stop);

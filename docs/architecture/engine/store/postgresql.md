@@ -2057,8 +2057,12 @@ An `Ok` reply is `upgraded`, even if a cancel request was sent meanwhile
 stopped the text and rolled back, and the client closes instead of sending
 `ROLLBACK`: 55P03, 40P01 and `LFU01` are `Busy`, 57014 is `Cancelled`,
 `LFU02` and any other refusal `Failed`; a connection-class or shutdown
-SQLSTATE, or no reply, is `Unknown`. A cancel during message 2 sends the
-client's cancel token from a thread nobody joins (its dial is not waited for); before message 2 the flag
+SQLSTATE, or no reply, is `Unknown`. Before message 2 goes out two threads
+are admitted: a watcher that reads the cancel flag, and a cancel thread that
+waits on a one-shot channel and, once signalled, sends the
+client's cancel token (nobody joins it; its dial is not waited for). A thread
+the OS refused to start is `Failed` naming it ("…; the conversion was not
+sent"): the client is closed and nothing was sent. Before message 2 the flag
 refuses it. The run keeps its own counters: 1 connect, 2 round trips and 1
 write transaction when upgraded; 1, 1, 0 when current.
 

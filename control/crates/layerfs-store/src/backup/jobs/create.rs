@@ -172,7 +172,7 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
             .transfer(events, || {
                 pieces::upload_announced(driver.as_ref(), &object, &local, &metadata, &mut announce)
             })
-            .map_err(remote_error)?;
+            .and_then(|moved| moved.map_err(remote_error))?;
         Ok((moved, heads))
     })();
     if !local_steps {
