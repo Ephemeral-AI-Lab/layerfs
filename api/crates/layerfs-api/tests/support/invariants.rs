@@ -460,7 +460,7 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
                 return;
             };
             if std::env::var_os("LAYERFS_TEST_HOST_IDLE_MS").is_none() {
-                std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "500");
+                std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "50");
             }
             call(
                 home,
@@ -591,17 +591,11 @@ fn wait_host_daemon_exit(home: &Path, store: &str) {
     else {
         return;
     };
+    let Ok(process) = layerfs_os::process::LocalProcess::observe(pid) else {
+        return;
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !alive {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    while process.alive() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
     }
 }
