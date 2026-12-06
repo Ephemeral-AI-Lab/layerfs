@@ -437,7 +437,16 @@ fn run(
                 Some(&stop_flag),
             ) {
                 if refusal.code == "Stopped" {
-                    return Err(stopped(Some("install"), true, where_machine));
+                    let stop_refusal = stopped(Some("install"), true, where_machine);
+                    super::ended::restore_committed_stopped(
+                        home,
+                        store,
+                        &committed,
+                        bucket,
+                        &link,
+                        &stop_refusal,
+                    );
+                    return Err(stop_refusal);
                 }
                 intent::leave(home, store, &committed, &refusal.message);
                 return Err(refusal);

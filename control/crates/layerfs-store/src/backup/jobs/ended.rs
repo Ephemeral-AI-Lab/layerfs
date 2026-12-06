@@ -111,6 +111,23 @@ pub(crate) fn finished_stoppable(
     intent::finish_with_stop(home, store, op, stop, |found| found.with_link(bucket, link))
 }
 
+/// Settles a `backup.restore` `op` interrupted while acquiring the Store lock
+/// after `install` and project records already committed: writes
+/// `last_op { outcome: "stopped" }` and the restored `link`, or retires `op`
+/// in-process if the Store lock stays held.
+pub(crate) fn restore_committed_stopped(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    bucket: &str,
+    link: &StoreLink,
+    refusal: &SdkRefusal,
+) {
+    let _ = intent::end_refusal(home, store, op, refusal, false, None, |found, _| {
+        found.with_link(bucket, link)
+    });
+}
+
 fn attempt_for(settled: &Op, refusal: &SdkRefusal) -> String {
     if refusal.code == "Stopped" {
         attempt_message_known(settled, true)

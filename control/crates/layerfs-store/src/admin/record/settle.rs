@@ -402,6 +402,7 @@ fn apply_locked_record(
         record = add_leftover(record, item);
     }
     record.write(home)?;
+    Op::clear_ended_in_process(settled_op.id());
     Ok(record)
 }
 

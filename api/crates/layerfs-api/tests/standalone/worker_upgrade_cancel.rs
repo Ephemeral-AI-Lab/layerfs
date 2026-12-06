@@ -1289,9 +1289,29 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
         "sending marker must be kept: {rec:?}"
     );
     assert!(
-        rec.get("op").is_some(),
-        "stopped op remains until owner exits/next touch: {rec:?}"
+        rec.get("op").is_none_or(|raw| {
+            layerfs_home::record::intent::Op::decode(raw).is_some_and(|op| !op.owner_alive())
+        }),
+        "stopped op must not stay live for this process: {rec:?}"
     );
+    if rec.get("op").is_none() {
+        assert_eq!(
+            rec.get("last_op").and_then(|v| v.get_text("outcome")),
+            Some("stopped"),
+            "settled stopped backup must record last_op: {rec:?}"
+        );
+    }
+    let next = layerfs_api::call(
+        Some(root_path),
+        "backup.create",
+        SdkValue::map([
+            ("store", SdkValue::text("localshop")),
+            ("bucket", SdkValue::text("b1")),
+        ]),
+        &mut |_| {},
+    )
+    .expect("subsequent backup.create after post-upload stop must succeed");
+    assert_eq!(next.get_text("file"), Some("localshop"));
 
     layerfs_api::close_idle(std::time::Duration::ZERO);
     let _ = std::fs::remove_dir_all(&scratch);
