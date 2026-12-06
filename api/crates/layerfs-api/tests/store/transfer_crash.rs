@@ -5,7 +5,11 @@
 //! leave, and its owner is then made gone. The calls that clear what is left
 //! are the ones the refusals and the doctor name. A worker served in this
 //! process stands in for the machine.
+use crate::invariants::{
+    assert_settled_invariants, DoctorCheck, FileCheck, LeftoverScope, MountCheck, SettledExpect,
+};
 use layerfs_api::home::{self, paths, read_record, write_record};
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::net::TcpListener;
 use std::panic::AssertUnwindSafe;
@@ -163,9 +167,52 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     assert_eq!(op.get_text("phase"), Some("verify"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
     assert!(!paths::store_file(&root, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("verify"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            leftovers: None,
+        },
+    );
     // a gone process's certain intent holds nothing: the next push goes
     call_ok(&home, "store.move", &push);
     assert_eq!(record(&home).get_text("machine"), Some("box"));
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some("box"),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
     call_ok(
         &home,
         "store.move",
@@ -211,6 +258,26 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         settled.get("last_op").and_then(|v| v.get_text("outcome")),
         Some("stopped")
     );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("install"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            leftovers: None,
+        },
+    );
 
     // the next move deletes the leftover copy on `box`, then moves cleanly
     let moved = call_ok(
@@ -234,6 +301,29 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         bytes
     );
     assert!(!paths::store_file(&home, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some("box"),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -260,6 +350,26 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("install"),
+            committed: false,
+            machine: Some("box"),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: None,
+        },
+    );
 
     let mut long = pull.to_vec();
     long.push(("detail", SdkValue::Bool(true)));
@@ -276,6 +386,29 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
         bytes
     );
     assert!(!paths::store_file(&root, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -325,6 +458,26 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                 && fix.is_empty()),
         "{found:?}"
     );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("retire"),
+            committed: true,
+            machine: Some("box"),
+            retired: Some(false),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: None,
+        },
+    );
     // the next move here deletes native's old copy first, then moves
     call_ok(&home, "store.move", &pull);
     let now = record(&home);
@@ -343,6 +496,29 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         doctor_on_shop(&home).is_empty(),
         "{:?}",
         doctor_on_shop(&home)
+    );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
     );
 
     // a move here stopped at retire: `box` keeps its copy; the next move
@@ -365,6 +541,26 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                 && fix.is_empty()),
         "{found:?}"
     );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("retire"),
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: Some(false),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            leftovers: None,
+        },
+    );
     call_ok(&home, "store.move", &push);
     assert_eq!(record(&home).get_text("machine"), Some("box"));
     assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
@@ -373,6 +569,29 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         bytes
     );
     assert!(!paths::store_file(&home, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some("box"),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::NotUnresolved {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }

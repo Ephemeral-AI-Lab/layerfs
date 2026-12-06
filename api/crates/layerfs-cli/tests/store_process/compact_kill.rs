@@ -25,9 +25,14 @@
 //! hook is inert there by construction.
 #![cfg(target_os = "linux")]
 use crate::common;
+use crate::invariants::{
+    assert_settled_invariants, branch_heads, DoctorCheck, FileCheck, LeftoverScope, MountCheck,
+    SettledExpect,
+};
 
 use common::{layerfs, run, run_with_stdin, tempdir, text, LAYERFS};
 use layerfs_home::json;
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
@@ -170,7 +175,7 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) {
 
 /// The fixture: a Store, one project, a Branch whose commit writes a large
 /// blob, and then a `§3 none` baseline that names `G` without moving it.
-fn fixture(tag: &str) -> (PathBuf, PathBuf, u64) {
+fn fixture(tag: &str) -> (PathBuf, PathBuf, u64, Vec<(String, String)>) {
     let home = tempdir(&format!("g65-home-{tag}"));
     let source = tempdir(&format!("g65-src-{tag}"));
     std::fs::write(source.join("a.txt"), b"the retained bytes\n").unwrap();
@@ -200,11 +205,12 @@ fn fixture(tag: &str) -> (PathBuf, PathBuf, u64) {
     // One wholly dead pack: the Branch that wrote `/big` is soft-removed and
     // its objects become unreachable; the next run must reclaim them.
     call(&home, &["branch", "remove", "s/p", "dev"]);
-    (home, source, before)
+    let heads = branch_heads(&home, "s/p");
+    (home, source, before, heads)
 }
 
 fn exercise(arm: Arm) {
-    let (home, source, generation) = fixture(&arm.failpoint.to_lowercase());
+    let (home, source, generation, heads) = fixture(&arm.failpoint.to_lowercase());
     let store = home.join("store/s/store.sqlite");
     assert!(store.is_file(), "{}", store.display());
 
@@ -260,11 +266,33 @@ fn exercise(arm: Arm) {
     // `store get --with live` (§11) reads the recorded run: a dead compaction
     // sidecar no longer marks the Store `broken` `unresolved`, so it reads `ready`
     // without touching the sidecar; the next compaction adopts and cleans it.
-    let _ = arm.phase;
     let observed = call(&home, &["store", "get", "s", "--with", "live", "--detail"]);
     assert_eq!(observed.get_text("state"), Some("ready"), "{observed:?}");
     assert_eq!(observed.get_text("reason"), None, "{observed:?}");
     assert_eq!(observed.get_text("fix"), None, "{observed:?}");
+    assert_settled_invariants(
+        &home,
+        "s",
+        &SettledExpect {
+            call: "store.compact",
+            phase: Some(arm.phase),
+            committed: arm.installed,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: Some(("s/p", &heads)),
+            file: Some(FileCheck::Read {
+                project: "s/p",
+                branch: "main",
+                path: "/a.txt",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "workspace mount deferred until after compact recovery to preserve generation",
+            ),
+            leftovers: None,
+        },
+    );
 
     // The next run judges the leftover: a rebuild from `G` before install, and
     // the recorded `Rebuild` G -> G + 1 report after it (F41-1: an installed
@@ -352,6 +380,36 @@ fn exercise(arm: Arm) {
         );
         assert_eq!(evidence.get_int("holder_count"), Some(1), "{doctor:?}");
     }
+
+    assert_settled_invariants(
+        &home,
+        "s",
+        &SettledExpect {
+            call: "store.compact",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: Some(("s/p", &heads)),
+            file: Some(FileCheck::Read {
+                project: "s/p",
+                branch: "main",
+                path: "/a.txt",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::Host {
+                project: "s/p",
+                from_branch: "main",
+                verify_path: Some("/a.txt"),
+                verify_text: Some("the retained bytes\n"),
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::All,
+            }),
+        },
+    );
 
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::remove_dir_all(&source).unwrap();

@@ -10,10 +10,15 @@
 //! `tests/minio_service.sh` prints; without them the test says NOT_RUN and
 //! passes.
 use crate::common;
+use crate::invariants::{
+    assert_settled_invariants, branch_heads, DoctorCheck, FileCheck, LeftoverScope, MountCheck,
+    SettledExpect,
+};
 
 use common::{layerfs, run, run_with_stdin, tempdir, text, LAYERFS};
 use layerfs_home::disk::paths;
 use layerfs_home::json;
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::BufRead;
 use std::os::unix::process::ExitStatusExt;
@@ -100,6 +105,7 @@ fn a_create_killed_after_its_upload_leaves_a_copy_the_next_create_replaces() {
     let first_sha = first.get_text("sha256").expect("sha256").to_owned();
     // the Store changes, so the next snapshot is another copy
     call(&home, &["project", "init", "s/p", source.to_str().unwrap()]);
+    let heads = branch_heads(&home, "s/p");
 
     let mut child = Reaped(
         Command::new(LAYERFS)
@@ -159,6 +165,32 @@ fn a_create_killed_after_its_upload_leaves_a_copy_the_next_create_replaces() {
     let status = child.0.wait().expect("the killed process exits");
     assert_eq!(status.signal(), Some(9), "{status:?}");
     drop(held);
+    assert_settled_invariants(
+        &home,
+        "s",
+        &SettledExpect {
+            call: "backup.create",
+            phase: Some("upload"),
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: Some(("s/p", &heads)),
+            file: Some(FileCheck::Read {
+                project: "s/p",
+                branch: "main",
+                path: "/a.txt",
+                expected_text: Some("a project the second backup carries\n"),
+            }),
+            mount: MountCheck::Host {
+                project: "s/p",
+                from_branch: "main",
+                verify_path: Some("/a.txt"),
+                verify_text: Some("a project the second backup carries\n"),
+            },
+            leftovers: None,
+        },
+    );
 
     // the copy in the bucket is the one this home made: the next create
     // replaces it
@@ -168,4 +200,33 @@ fn a_create_killed_after_its_upload_leaves_a_copy_the_next_create_replaces() {
     assert_eq!(listed_sha256(&home).as_deref(), Some(next_sha.as_str()));
     let store = call(&home, &["store", "get", "s"]);
     assert_eq!(store.get_text("state"), Some("ready"), "{store:?}");
+    assert_settled_invariants(
+        &home,
+        "s",
+        &SettledExpect {
+            call: "backup.create",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: Some(("s/p", &heads)),
+            file: Some(FileCheck::Read {
+                project: "s/p",
+                branch: "main",
+                path: "/a.txt",
+                expected_text: Some("a project the second backup carries\n"),
+            }),
+            mount: MountCheck::Host {
+                project: "s/p",
+                from_branch: "main",
+                verify_path: Some("/a.txt"),
+                verify_text: Some("a project the second backup carries\n"),
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::All,
+            }),
+        },
+    );
 }

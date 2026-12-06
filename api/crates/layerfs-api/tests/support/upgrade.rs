@@ -143,10 +143,19 @@ fn rebind(home: &Path, store: &str, binding: &[u8]) {
 
 /// The minimal record each fixture project needs for a Store call.
 fn project_records(home: &Path, store: &str, manifest: &SdkValue) {
+    let projects_dir = home.join("store").join(store).join("project");
+    std::fs::create_dir_all(&projects_dir).unwrap();
+    std::fs::set_permissions(&projects_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     for (project, _) in fields(manifest.get("projects").unwrap()) {
-        let dir = home.join("store").join(store).join("project").join(project);
+        let dir = projects_dir.join(project);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("record.json"), "{\"v\":1}\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("record.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
 }
 

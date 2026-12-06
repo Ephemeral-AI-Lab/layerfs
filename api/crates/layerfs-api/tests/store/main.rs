@@ -1,5 +1,7 @@
 mod doctor_busy;
 mod family;
+#[path = "../support/invariants.rs"]
+mod invariants;
 mod kind;
 mod lifecycle;
 mod projects;
