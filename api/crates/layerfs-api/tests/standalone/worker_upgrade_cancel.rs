@@ -273,58 +273,55 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
 
     // 6. backup.create & backup.restore honor per-call stop at check/hash.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let s3_endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let s3_addr = listener.local_addr().unwrap();
+    let s3_endpoint = format!("http://{s3_addr}");
     let s3_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let s3_flag = std::sync::Arc::clone(&s3_done);
-    std::thread::spawn(move || {
+    let s3_thread = std::thread::spawn(move || {
         use std::io::{BufRead, BufReader, Read, Write};
-        listener.set_nonblocking(true).unwrap();
-        while !s3_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut head = String::new();
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        head.push_str(&line);
-                    }
-                    let req = head.lines().next().unwrap_or("");
-                    let len: u64 = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().to_owned())
-                        })
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                    let _ = std::io::copy(&mut reader.take(len), &mut std::io::sink());
-                    let body = if req.starts_with("GET ") && req.contains("list-type=2") {
-                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
-                    } else {
-                        ""
-                    };
-                    let status = if req.starts_with("HEAD ") && !req.contains("restorable") {
-                        "404 Not Found"
-                    } else {
-                        "200 OK"
-                    };
-                    let reply = format!(
-                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\netag: \"e\"\r\nconnection: close\r\n\r\n{body}",
-                        if req.starts_with("HEAD ") { 64 } else { body.len() }
-                    );
-                    let _ = stream.write_all(reply.as_bytes());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => break,
+        while !s3_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if s3_flag.load(std::sync::atomic::Ordering::Acquire) {
+                break;
             }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let req = head.lines().next().unwrap_or("");
+            let len: u64 = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().to_owned())
+                })
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let _ = std::io::copy(&mut reader.take(len), &mut std::io::sink());
+            let body = if req.starts_with("GET ") && req.contains("list-type=2") {
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+            } else {
+                ""
+            };
+            let status = if req.starts_with("HEAD ") && !req.contains("restorable") {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\netag: \"e\"\r\nconnection: close\r\n\r\n{body}",
+                if req.starts_with("HEAD ") { 64 } else { body.len() }
+            );
+            let _ = stream.write_all(reply.as_bytes());
         }
     });
     layerfs_home::disk::write_record(
@@ -396,7 +393,9 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         Some(&SdkValue::Bool(false))
     );
     assert_eq!(refused_brestore.detail.get("where"), Some(&SdkValue::Null));
-    s3_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    s3_done.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect_timeout(&s3_addr, std::time::Duration::from_secs(1));
+    let _ = s3_thread.join();
 
     layerfs_api::close_idle(std::time::Duration::ZERO);
     fixture.remove();
