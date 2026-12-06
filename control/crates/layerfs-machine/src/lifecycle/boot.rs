@@ -14,8 +14,9 @@
 //! with the record write that ends it: `running`; broken `outdated` or
 //! `not_answering` when the worker it started is not one this build may
 //! use; broken `failed` when its provider refused. A lost reply keeps the
-//! `op`, uncertain, and `machine get <m> --with live` settles it. A worker
-//! of another build is never replaced by a start over it (ruling R2).
+//! `op`, uncertain (unowned), and the next machine write settles it into
+//! `last_op` (`machine get <m> --with live` preserves `op`). A worker of
+//! another build is never replaced by a start over it (ruling R2).
 use super::progress::Phases;
 use super::stop::CHECK;
 use crate::platform::{self as adapters, Code, HostOs, Platform, Route};

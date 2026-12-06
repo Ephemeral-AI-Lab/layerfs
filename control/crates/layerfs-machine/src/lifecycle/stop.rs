@@ -50,8 +50,9 @@ fn stopped(home: &Path, machine: &MachineRecord) -> bool {
 /// naming each; else its worker and VM stop under its `start.lock`, so no
 /// `machine.start` runs meanwhile, and `worker.json` goes. Its disks and
 /// Stores stay. A machine that is stopped already answers `unchanged:
-/// true`. A lost reply keeps the `op`, uncertain: `machine get <m> --with
-/// live` settles it.
+/// true`. A lost reply keeps the `op`, uncertain (unowned), and the next
+/// machine write settles it into `last_op` (`machine get <m> --with live`
+/// preserves `op`).
 pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Events<'_>) -> Outcome {
     let home = home.to_path_buf();
     super::settle::touch(&home, name.as_str())?;
