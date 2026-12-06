@@ -41,12 +41,19 @@ pub fn move_to(
 }
 
 /// Where the Store goes from and to: from the machine its record names to
-/// `to`, one of the two being this computer.
-fn sides(home: &Path, record: &StoreRecord, to: &str) -> Result<(String, String)> {
-    Ok((
-        super::move_leftover::can_move(home, record, to)?,
-        to.to_owned(),
-    ))
+/// `to`, one of the two being this computer, or `None` when already on `to`.
+fn sides(home: &Path, record: &StoreRecord, to: &str) -> Result<Option<(String, String)>> {
+    Ok(super::move_leftover::can_move(home, record, to)?.map(|from| (from, to.to_owned())))
+}
+
+fn unchanged(name: &str, to: &str) -> SdkValue {
+    SdkValue::map([
+        ("moved_bytes", SdkValue::Int(0)),
+        ("outcome", SdkValue::text("unchanged")),
+        ("store", SdkValue::text(name)),
+        ("from", SdkValue::text(to)),
+        ("to", SdkValue::text(to)),
+    ])
 }
 
 fn transfer(
@@ -127,7 +134,9 @@ fn run(
     )?;
     let record = at("check", StoreRecord::of(&home, name))?;
     at("check", record.unheld())?;
-    let (from, to) = at("check", sides(&home, &record, target))?;
+    let Some((from, to)) = at("check", sides(&home, &record, target))? else {
+        return Ok(unchanged(name, target));
+    };
     // what holds the Store is refused before any machine is reached
     let worker = handoff::observe(&home, &record);
     at("check", held_now(&home, name, related, worker.as_ref()))?;
@@ -136,7 +145,7 @@ fn run(
     let op = at("check", Op::begin(call, "check", args))?;
     let begun = begin_maintenance(&home, name, &op, related, worker, |record| {
         record.unheld()?;
-        if sides(&home, record, target)? != (from.clone(), to.clone()) {
+        if sides(&home, record, target)? != Some((from.clone(), to.clone())) {
             return Err(refused(
                 "Conflict",
                 format!("Store {name} moved meanwhile; nothing was sent"),

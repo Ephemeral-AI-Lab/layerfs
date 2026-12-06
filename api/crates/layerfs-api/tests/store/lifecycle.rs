@@ -414,18 +414,22 @@ fn remove_reaches_a_stopped_machine_before_it_takes_the_home_lock() {
 
 #[test]
 fn a_move_refuses_the_wrong_side_and_a_stopped_machine_naming_machine_start() {
-    // on native: a move here is refused, one to the stopped `vm` names its start
+    // on native: a move here answers unchanged, one to the stopped `vm` names its start
     let home = home_with_stopped(t(layerfs_home::names::HOST_MACHINE));
     let here = [
         ("store", t("shop")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ("detail", SdkValue::Bool(true)),
     ];
-    let (code, message) = call(&home, "store.move", &here).unwrap_err();
-    assert_eq!(code, "InvalidInput", "{message}");
-    assert!(
-        message.contains(&format!("already on {}", layerfs_home::names::HOST_MACHINE)),
-        "{message}"
+    let same = call(&home, "store.move", &here).unwrap();
+    assert_eq!(same.get_int("moved_bytes"), Some(0));
+    assert_eq!(same.get_text("outcome"), Some("unchanged"));
+    assert_eq!(
+        same.get_text("from"),
+        Some(layerfs_home::names::HOST_MACHINE)
     );
+    assert_eq!(same.get_text("to"), Some(layerfs_home::names::HOST_MACHINE));
+    assert_eq!(record(&home).get("op"), None);
     let args = [("store", t("shop")), ("machine", t("nosuch"))];
     assert_eq!(call(&home, "store.move", &args).unwrap_err().0, "NotFound");
     let args = [("store", t("shop")), ("machine", t("vm"))];
@@ -451,12 +455,20 @@ fn a_move_refuses_the_wrong_side_and_a_stopped_machine_naming_machine_start() {
     );
     std::fs::remove_dir_all(home).unwrap();
 
-    // on the stopped `vm`: a move there is refused, one here names its start
+    // on the stopped `vm`: a move there answers unchanged, one here names its start
     let home = home_with_stopped(t("vm"));
-    let args = [("store", t("shop")), ("machine", t("vm"))];
-    let (code, message) = call(&home, "store.move", &args).unwrap_err();
-    assert_eq!(code, "InvalidInput", "{message}");
-    assert!(message.contains("already on vm"), "{message}");
+    let args = [
+        ("store", t("shop")),
+        ("machine", t("vm")),
+        ("detail", SdkValue::Bool(true)),
+    ];
+    let same = call(&home, "store.move", &args).unwrap();
+    assert_eq!(same.get_int("moved_bytes"), Some(0));
+    assert_eq!(same.get_text("outcome"), Some("unchanged"));
+    assert_eq!(same.get_text("from"), Some("vm"));
+    assert_eq!(same.get_text("to"), Some("vm"));
+    assert_eq!(record(&home).get("op"), None);
+    assert_eq!(record(&home).get_text("machine"), Some("vm"));
     let (code, message) = call(&home, "store.move", &here).unwrap_err();
     assert_eq!(code, "Unavailable", "{message}");
     assert!(message.contains("`layerfs machine start vm`"), "{message}");

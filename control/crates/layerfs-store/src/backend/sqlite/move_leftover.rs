@@ -251,20 +251,18 @@ fn here() -> Option<&'static str> {
 }
 
 /// `store.move`: the machine sqlite Store `record` is on, from which it
-/// goes to `to`. Refused `InvalidInput` when it is on `to` already, or
-/// when neither is the machine whose calls run in this process (C13: a
-/// Store moves through this process, so one end is that machine), with
-/// the move to that machine as its fix; `Unsupported` on a host with no
-/// such machine; `NotFound` for an unknown `to`. Its in-use half,
-/// `Related::store_idle`, runs under the Store's lock.
-pub fn can_move(home: &Path, record: &StoreRecord, to: &str) -> Result<String> {
+/// goes to `to`, or `None` when it is on `to` already (`unchanged`).
+/// Refused `InvalidInput` for a PostgreSQL Store or when neither is the
+/// machine whose calls run in this process (C13: a Store moves through
+/// this process, so one end is that machine), with the move to that
+/// machine as its fix; `Unsupported` on a host with no such machine;
+/// `NotFound` for an unknown `to`. Its in-use half, `Related::store_idle`,
+/// runs under the Store's lock.
+pub fn can_move(home: &Path, record: &StoreRecord, to: &str) -> Result<Option<String>> {
     let name = record.name();
     let on = sqlite_machine(record)?;
     if on == to {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {name} is already on {to}"),
-        ));
+        return Ok(None);
     }
     let here = here().ok_or_else(|| layerfs_machine::none_in_process("store.move"))?;
     if on != here && to != here {
@@ -283,7 +281,7 @@ pub fn can_move(home: &Path, record: &StoreRecord, to: &str) -> Result<String> {
     if to != here && MachineRecord::read(home, to)?.is_none() {
         return Err(refused("NotFound", format!("no machine named {to}")));
     }
-    Ok(on)
+    Ok(Some(on))
 }
 
 /// The machine of sqlite Store `record`; a PostgreSQL Store never moves.

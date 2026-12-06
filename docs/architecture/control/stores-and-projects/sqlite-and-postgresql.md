@@ -34,9 +34,9 @@ its own operation; on a host with no such machine every move is
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 
 ```text
- check     record unblocked; sides; InUse (leases, Sandboxes) under the
-           Store lock; both executors reached (stopped -> Unavailable);
-           target Stat: no file there (Exists), free >= bytes + WAL +
+ check     record unblocked; sides (unchanged when already on machine); InUse
+           (leases, Sandboxes) under the Store lock; both executors reached
+           (stopped -> Unavailable); target Stat: no file there (Exists), free >= bytes + WAL +
            max(1 GiB, bytes/10) (Capacity, detail {needed, free});
            write op {from, to}
  snapshot  source: the idle Store's bytes, sha256, heads
