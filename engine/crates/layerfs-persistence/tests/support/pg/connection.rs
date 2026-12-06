@@ -72,6 +72,23 @@ impl Schema {
         client
     }
 
+    /// Lock rows of this Store's lane barrier key (`objsubid` 2, granted or
+    /// waiting) in this database. Other Stores' barrier keys are left out:
+    /// the tests of one binary run side by side in the same database, so a
+    /// count of every barrier key sees their writes too.
+    pub fn barrier_keys(&self) -> i64 {
+        let (class, key) = layerfs_persistence::internals::postgresql_barrier_key(&self.name);
+        let unsigned = |value: i32| u32::from_ne_bytes(value.to_ne_bytes());
+        let sql = format!(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2 \
+             AND classid = {} AND objid = {} AND database = (SELECT oid FROM pg_database \
+             WHERE datname = current_database())",
+            unsigned(class),
+            unsigned(key)
+        );
+        self.admin().query_one(&sql, &[]).unwrap().get(0)
+    }
+
     /// The live column definition the Store records, exactly as
     /// `history_meta.schema_definition` holds it.
     pub fn definition(&self) -> String {

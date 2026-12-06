@@ -15,24 +15,29 @@ pub fn with_option(url: &str, name: &str, value: &str) -> String {
     }
 }
 
-/// Put an unresolvable host in front of the real fixture host.
+/// Put an unresolvable host in front of the real fixture host, whichever
+/// host the environment configured (it need not be this machine).
 ///
 /// The diagnostic driver tries every configured host in order and treats a
 /// failed lookup as "try the next host", so `missing.invalid` exercises the
 /// failover path. Rewriting only the URL form would leave the keyword form
 /// unchanged and the assertion would silently stop exercising failover.
 pub fn with_failing_first_host(conninfo: &str) -> String {
-    const HOST: &str = "127.0.0.1";
     const MISSING: &str = "missing.invalid";
-    if conninfo.contains("://") {
-        return conninfo.replacen(HOST, &format!("{MISSING},{HOST}"), 1);
+    if let Some(scheme_end) = conninfo.find("://").map(|at| at + 3) {
+        let (scheme, rest) = conninfo.split_at(scheme_end);
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let host_start = rest[..authority_end].rfind('@').map_or(0, |at| at + 1);
+        let (userinfo, host) = rest.split_at(host_start);
+        return format!("{scheme}{userinfo}{MISSING},{host}");
     }
-    for (from, to) in [
-        (format!("host={HOST}"), format!("host={MISSING},{HOST}")),
-        (format!("host='{HOST}'"), format!("host='{MISSING},{HOST}'")),
-    ] {
-        if conninfo.contains(&from) {
-            return conninfo.replacen(&from, &to, 1);
+    for key in ["host='", "host="] {
+        let found = conninfo
+            .match_indices(key)
+            .find(|(at, _)| *at == 0 || conninfo.as_bytes()[at - 1].is_ascii_whitespace());
+        if let Some((at, _)) = found {
+            let (head, value) = conninfo.split_at(at + key.len());
+            return format!("{head}{MISSING},{value}");
         }
     }
     conninfo.to_owned()
@@ -234,6 +239,10 @@ mod tests {
             with_failing_first_host("postgresql://u:p@127.0.0.1:5432/db?sslmode=disable"),
             "postgresql://u:p@missing.invalid,127.0.0.1:5432/db?sslmode=disable"
         );
+        assert_eq!(
+            with_failing_first_host("postgresql://db.example:5432/db"),
+            "postgresql://missing.invalid,db.example:5432/db"
+        );
     }
 
     #[test]
@@ -241,6 +250,14 @@ mod tests {
         assert_eq!(
             with_failing_first_host("host=127.0.0.1 port=5432 sslmode=disable"),
             "host=missing.invalid,127.0.0.1 port=5432 sslmode=disable"
+        );
+        assert_eq!(
+            with_failing_first_host("host=172.17.0.11 port=5432 sslmode=disable"),
+            "host=missing.invalid,172.17.0.11 port=5432 sslmode=disable"
+        );
+        assert_eq!(
+            with_failing_first_host("user=u host='db.example' port=5432"),
+            "user=u host='missing.invalid,db.example' port=5432"
         );
     }
 }

@@ -43,6 +43,38 @@ fn the_standby_predicate_waits_only_for_a_named_standby() {
     ));
 }
 
+#[test]
+fn standby_names_follow_postgresql_matching_and_count_each_connection_once() {
+    assert!(standby_satisfied(
+        2,
+        "FIRST 1 (ReplicaA)",
+        &[replica("replicaa", "sync")]
+    ));
+    assert!(standby_satisfied(
+        3,
+        r#"ANY 2 ("Replica,A", "Replica""B")"#,
+        &[
+            replica("replica,a", "quorum"),
+            replica("replica\"b", "quorum")
+        ]
+    ));
+    assert!(!standby_satisfied(
+        3,
+        r#"ANY 2 (ReplicaA, "REPLICAA")"#,
+        &[replica("replicaa", "quorum")]
+    ));
+    assert!(standby_satisfied(
+        3,
+        "ANY 2 (ReplicaA, *)",
+        &[replica("replicaa", "quorum"), replica("other", "quorum")]
+    ));
+    assert!(!standby_satisfied(
+        3,
+        "ANY 2 (ReplicaA, *)",
+        &[replica("replicaa", "quorum"), replica("other", "async")]
+    ));
+}
+
 /// F50R5-1 (§8 step 10): PostgreSQL's legacy bare `synchronous_standby_names`
 /// list is `FIRST 1 (names)`, not one synchronous standby per listed name. One
 /// streaming sync standby satisfies `s1, s2`; the second name is priority, not

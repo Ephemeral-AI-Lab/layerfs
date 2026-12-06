@@ -24,16 +24,17 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
     // One path walk for the call (#818 R3), through its caches and memo.
     let memo = Memo::new(&cached);
     let entry = visibility::checked(&memo, &snap, &path, &seen)?;
-    // The page-independent `removed_count`: the hidden entries this pattern
-    // would return anywhere under `path`, not only direct children.
-    let removed = seen.hidden_matches(&memo, &snap, &path, pattern)?;
     let filters = search::Filters::of(args)?;
-    if args.get("page").is_some() {
-        if filters.any() {
-            return Err(crate::families::args::invalid(
-                "page cannot be combined with include, exclude or ignoreCase",
-            ));
-        }
+    let numbered = args.get("page").is_some();
+    if numbered && filters.any() {
+        return Err(crate::families::args::invalid(
+            "page cannot be combined with include, exclude or ignoreCase",
+        ));
+    }
+    // The count covers the filtered query before pagination.
+    let removed =
+        seen.hidden_matches(&memo, &snap, &path, pattern, |path| filters.excluded(path))?;
+    if numbered {
         return results::pin(
             &service.store,
             &snap,

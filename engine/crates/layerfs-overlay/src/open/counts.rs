@@ -43,7 +43,7 @@ impl OpenState {
             file_reads: self.reads.len() as u64,
             lookup_owners: self.lookups.len() as u64,
             file_custody: self.custody.rows.len() as u64,
-            orphan_files: self.orphans.rows.len() as u64,
+            orphan_files: self.orphans.owners.rows.len() as u64,
             generation_waits: self.waits.rows.len() as u64,
             mounts: self.mount.is_some() as u64,
             directory_handles: self.directories.len() as u64,

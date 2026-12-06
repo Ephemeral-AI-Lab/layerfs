@@ -3,9 +3,43 @@
 use crate::backend::error::BackendError;
 use crate::backend::seam::{Param, Record, Value};
 use postgres::{
-    types::{ToSql, Type},
-    Row,
+    types::{FromSql, ToSql, Type},
+    Row, SimpleQueryRow,
 };
+
+struct WireBytes(u64);
+
+impl<'a> FromSql<'a> for WireBytes {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(raw.len() as u64))
+    }
+
+    fn from_sql_null(_ty: &Type) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(0))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+/// Wire column payload bytes returned by one extended-protocol row.
+pub(crate) fn row_bytes(row: &Row) -> u64 {
+    (0..row.len())
+        .map(|index| row.try_get::<_, WireBytes>(index).map_or(0, |b| b.0))
+        .sum()
+}
+
+/// Text column payload bytes returned by one simple-protocol row.
+pub(crate) fn simple_row_bytes(row: &SimpleQueryRow) -> u64 {
+    (0..row.len())
+        .filter_map(|index| row.get(index))
+        .map(|text| text.len() as u64)
+        .sum()
+}
 
 /// Classifies one failed call. A server error carries its SQLSTATE and is a
 /// definite outcome; a closed connection or failed I/O may have lost a

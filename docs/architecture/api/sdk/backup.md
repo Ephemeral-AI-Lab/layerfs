@@ -227,7 +227,9 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
+| `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
 | `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call taking its record, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
+
 ### backup.restore
 
 Restore a Store file from a bucket as a sqlite Store on this computer.
@@ -253,7 +255,8 @@ Node    await layerfs.backup.restore(bucket, file, store, { on_progress })
 
 Reads `file` from the bucket into the sqlite Store `store` on this computer:
 a new Store (`outcome` `created`), or a replacement for an idle Store on
-the host machine unchanged since its last backup or restore through this bucket
+the host machine unchanged, in history and in the paths its projects hide,
+since its last backup or restore through this bucket
 (`outcome` `replaced`), held as the Store's `op` (`restore`). If
 `store/<name>/` already exists, the kernel guard runs before anything is
 staged and again under the home lock before the install. Progress phases:
@@ -282,14 +285,21 @@ previous link on legacy records without transfer metadata) and drops
 or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
 also removes any orphan hard link left between `hard_link` and `record.write`
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
+A restore holds the lock of its staging folder until it ends, and
+`home.move` refuses `InUse` while it is held.
+
+The heads a link records cover the paths its projects hide. A link recorded
+without them matches a Store whose projects hide nothing (a hidden path is
+never unhidden) and no Store that hides a path: back it up again first.
 
 | Refusal | When |
 | --- | --- |
 | `Unsupported` | the Store to replace is not on the host machine (move it there first); `store/<name>/` exists and is not a private `0700` folder of this user |
 | `InUse` | a process holds the Store, a Sandbox of it is recorded (the next field `sandboxes` names them; when no process holds it the `fix` removes them, as `store.move`'s), or its `-wal`/`-shm` exists |
-| `Conflict` | the Store changed since its last transfer through this bucket, has no link, or was replaced during the download |
+| `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download |
 | `Exists` | a Store of that name was made during the download |
-| `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read |
+| `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
+| `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
 
 ### backup.doctor
 

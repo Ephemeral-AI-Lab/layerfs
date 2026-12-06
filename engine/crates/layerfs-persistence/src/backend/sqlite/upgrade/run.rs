@@ -131,34 +131,90 @@ pub(crate) fn upgrade(
         }
         Err(e) => return Err(UpgradeError::Failed(format!("the Writer lane: {e:?}"))),
     };
+    struct Cleanup {
+        connection: Option<Connection>,
+        lane: Option<Writer>,
+    }
+    impl Cleanup {
+        fn take(mut self) -> (Connection, Writer) {
+            (
+                self.connection.take().expect("open connection"),
+                self.lane.take().expect("acquired lane"),
+            )
+        }
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(connection) = self.connection.take() {
+                let _ = connection.execute_batch("ROLLBACK");
+                let _ = connection.close();
+            }
+            if let Some(lane) = self.lane.take() {
+                let _ = lane.release();
+            }
+        }
+    }
+    let cleanup = Cleanup {
+        connection: Some(connection),
+        lane: Some(lane),
+    };
     // `stopped` is held around every `interrupt()`: once the commit path
     // has set it (under the lock) no interrupt can be in flight or follow,
     // and one issued earlier, between statements, is cleared by SQLite when
     // the next statement starts with none active, so COMMIT cannot be
     // interrupted.
     let stopped = Mutex::new(false);
-    let interrupt = connection.get_interrupt_handle();
+    let interrupt = cleanup
+        .connection
+        .as_ref()
+        .expect("open connection")
+        .get_interrupt_handle();
     let outcome = std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| loop {
-            {
-                let stopped = stopped.lock().unwrap_or_else(|e| e.into_inner());
-                if *stopped {
-                    return;
-                }
-                if request.cancel.load(Ordering::SeqCst) {
-                    interrupt.interrupt();
-                }
+        struct Stop<'a>(&'a Mutex<bool>);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
             }
-            std::thread::sleep(Duration::from_millis(5));
-        });
+        }
+        // admitted before the transaction: without the watcher no cancel
+        // could cut the conversion, so one the OS refuses starts none
+        let watcher = std::thread::Builder::new()
+            .name("layerfs-sql-upgrade-watch".into())
+            .spawn_scoped(scope, || loop {
+                {
+                    let stopped = stopped.lock().unwrap_or_else(|e| e.into_inner());
+                    if *stopped {
+                        return;
+                    }
+                    if request.cancel.load(Ordering::SeqCst) {
+                        interrupt.interrupt();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            })
+            .map_err(|error| {
+                UpgradeError::Failed(format!(
+                    "the upgrade's cancel watcher did not start ({error}); the Store was not changed"
+                ))
+            })?;
+        let stop = Stop(&stopped);
         let stop_watcher = || {
             *stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
         };
-        let result = transaction(&connection, application_id, request, phase, stop_watcher);
-        stop_watcher();
+        #[cfg(feature = "store-fault")]
+        crate::backend::fault::hit(crate::backend::fault::FaultPoint::SqliteUpgrade);
+        let result = transaction(
+            cleanup.connection.as_ref().expect("open connection"),
+            application_id,
+            request,
+            phase,
+            stop_watcher,
+        );
+        drop(stop);
         let _ = watcher.join();
         result
     });
+    let (connection, lane) = cleanup.take();
     match outcome {
         Ok(Done::Current(user_version)) => {
             let _ = connection.close();

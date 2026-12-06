@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 const DISPLAY_BYTES: usize = 1024;
 const MATCH_BYTES: usize = 1024 * 1024;
-const MAX_CONTEXT: usize = 2000;
+pub const MAX_CONTEXT: usize = 2000;
 
 pub struct Options {
     pub paths: Vec<String>,
@@ -78,14 +78,17 @@ impl Options {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn scan(
+    pub fn scan_from(
         &self,
         reader: &dyn AuthenticatedObjects,
         entry: &EntryFacts,
         view: Option<FileView>,
         pattern: &str,
         fold: bool,
-        mut emit: impl FnMut(u64, Line) -> bool,
+        start_offset: u64,
+        start_line: u64,
+        start_following: usize,
+        mut emit: impl FnMut(u64, Line, usize) -> bool,
     ) -> Result<(), SdkRefusal> {
         let pattern = if fold {
             pattern.to_ascii_lowercase()
@@ -93,13 +96,15 @@ impl Options {
             pattern.to_owned()
         };
         let mut pending = VecDeque::new();
-        let mut following = 0;
-        window::lines_in(
+        let mut following = start_following;
+        window::lines_in_from(
             reader,
             entry,
             view,
+            start_offset,
+            start_line,
             MATCH_BYTES,
-            1,
+            start_line,
             u64::MAX,
             |n, mut line| {
                 if line.truncated {
@@ -126,15 +131,15 @@ impl Options {
                 }
                 if line.matched {
                     for (n, before) in pending.drain(..) {
-                        if !emit(n, before) {
+                        if !emit(n, before, 0) {
                             return Ok(false);
                         }
                     }
                     following = self.after;
-                    Ok(emit(n, line))
+                    Ok(emit(n, line, following))
                 } else if following > 0 {
                     following -= 1;
-                    Ok(emit(n, line))
+                    Ok(emit(n, line, following))
                 } else {
                     if self.before > 0 {
                         if pending.len() == self.before {

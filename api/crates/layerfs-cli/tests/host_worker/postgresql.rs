@@ -75,7 +75,13 @@ fn held_session_serves_later_reads_without_a_login() {
         ok(path, READ);
         let worker = home.ping().get_int("pid").unwrap();
         let environ = std::fs::read(format!("/proc/{worker}/environ"));
-        assert!(environ.is_err(), "another process read the worker's memory");
+        // Root reads any process's memory, dumpable or not (CAP_SYS_PTRACE),
+        // so only another ordinary user's read shows the worker is private.
+        if layerfs_home::lock::flock::euid() == 0 {
+            eprintln!("NOT_RUN: the worker's memory check needs a user that is not root");
+        } else {
+            assert!(environ.is_err(), "another process read the worker's memory");
+        }
         drain(&home);
     }
 }

@@ -195,7 +195,8 @@ fn run(
     }
     // `download` with its bytes, `verify`, then `install`
     let loaded = shown
-        .transfer(events, || remote::load(driver, file, &staged, cursor))
+        .transfer(events, || remote::load(driver, file, &staged, cursor))?
+        .map_err(|panic| refused("Failed", panic.0))?
         // the cause alone: what the load left is in `staging`, removed below
         .map_err(|failure| {
             if failure.stopped {
@@ -394,8 +395,9 @@ pub fn install(
 /// the Store names, and on the home's filesystem so the install is one
 /// rename); removed with whatever it still holds when the restore ends.
 /// The restore holds an `flock` on the folder's `lock` file throughout, so
-/// a folder whose lock can be taken belongs to a restore that ended without
-/// removing it (killed): the next restore removes it.
+/// the lock says whether a restore runs ([`downloading`]), and a folder
+/// whose lock can be taken belongs to a restore that ended without removing
+/// it (killed): the next restore removes it.
 struct Staging(std::path::PathBuf, File);
 
 impl Staging {
@@ -403,8 +405,23 @@ impl Staging {
         let random = layerfs_home::record::token::random()?;
         let parent = home.join("store");
         let dir = parent.join(format!(".restore-{}", hex(&random[..12])));
+        // a home moved since this call began (`home.move` saw no restore
+        // yet) is refused here, before and again under the home lock, rather
+        // than remade at the old path with a download in it
+        let moved = || {
+            refused(
+                "Failed",
+                format!("{} is no longer a LayerFS home; it moved", home.display()),
+            )
+        };
+        if !home.join("layerfs.json").is_file() {
+            return Err(moved());
+        }
         // under the home lock no folder is between its creation and its lock
         let _lock = layerfs_home::lock::home::take(home)?;
+        if !home.join("layerfs.json").is_file() {
+            return Err(moved());
+        }
         sweep(&parent);
         disk::private_dir(&dir)?;
         let lock = OpenOptions::new()
@@ -427,31 +444,73 @@ impl Drop for Staging {
     }
 }
 
+/// The folder a restore is downloading into, when one is. A restore into a
+/// new Store holds no lease and writes no record before its install: its
+/// folder's lock, held from the folder's making to the restore's end, is
+/// what says it runs. `home.move` asks under the home lock, which a restore
+/// takes to make its folder and again to install, so a move that finds
+/// none meets no folder appearing under it.
+pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
+    for dir in folders(&home.join("store")) {
+        if let Some(lock) = lock_of(&dir) {
+            if !free(&dir, &lock)? {
+                return Ok(Some(dir));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Removes the restore folders under `parent` whose restore has ended: their
 /// lock can be taken. Also removes any orphan hard link left when a new-Store
 /// restore was killed between `hard_link` and `record.write`. A folder without
 /// a lock file is left alone.
 pub(crate) fn sweep(parent: &Path) {
+    for dir in folders(parent) {
+        if let Some(lock) = lock_of(&dir) {
+            if free(&dir, &lock).unwrap_or(false) {
+                sweep_orphan_link(parent, &dir);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// The restore folders under `store/`, by their `.restore-` name.
+fn folders(parent: &Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(".restore-") {
-            continue;
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".restore-"))
+        })
+        .collect()
+}
+
+/// The lock file of restore folder `dir`, when it can be opened.
+fn lock_of(dir: &Path) -> Option<File> {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("lock"))
+        .ok()
+}
+
+/// Whether the lock of restore folder `dir` can be taken, so no restore
+/// holds it; a lock that can be taken is released again.
+fn free(dir: &Path, lock: &File) -> Result<bool> {
+    match try_lock(lock, true) {
+        Ok(taken) => {
+            if taken {
+                unlock(lock);
+            }
+            Ok(taken)
         }
-        let dir = entry.path();
-        let Ok(lock) = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("lock"))
-        else {
-            continue;
-        };
-        if try_lock(&lock, true).unwrap_or(false) {
-            sweep_orphan_link(parent, &dir);
-            let _ = std::fs::remove_dir_all(&dir);
-            unlock(&lock);
-        }
+        Err(error) => Err(failed(format!("{}: {error}", dir.join("lock").display()))),
     }
 }
 

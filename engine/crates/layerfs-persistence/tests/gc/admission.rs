@@ -15,7 +15,7 @@ use layerfs_history::{
 use layerfs_persistence::{
     internals, with_place_view, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
 };
-use support::{branch_id, name, root, stack, Temp};
+use support::{branch_id, checked, name, root, stack, Temp};
 
 const BINDING: &[u8] = b"gc-admission";
 const CURSOR: [u8; 32] = [47; 32];
@@ -176,14 +176,22 @@ fn a_mount_blocks_all_three_removals_until_released() {
     ));
     assert!(matches!(
         history
-            .gc_remove_path(&path_request(project_id), &removal(project_id, 4))
+            .gc_remove_path(
+                &path_request(project_id),
+                &checked(&history, project_id),
+                &removal(project_id, 4),
+            )
             .unwrap_err(),
         HistoryError::MountsActive(_)
     ));
 
     history.gc_release(&op(1)).unwrap();
     let outcome = history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 4))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&history, project_id),
+            &removal(project_id, 4),
+        )
         .unwrap();
     assert_eq!(outcome.kind, PathRemovalKind::Removed);
     assert_eq!(epoch(&path, project_id), 1);
@@ -221,7 +229,11 @@ fn init_and_merge_are_project_holders() {
         .gc_register(&merge(project_id, "merged", 7))
         .unwrap();
     let refusal = history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 8))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&history, project_id),
+            &removal(project_id, 8),
+        )
         .unwrap_err();
     let HistoryError::BusyOp(state) = &refusal else {
         panic!("a merge is a Busy operation, not a mount: {refusal:?}");
@@ -231,8 +243,65 @@ fn init_and_merge_are_project_holders() {
     history.gc_release(&op(7)).unwrap();
 
     history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 8))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&history, project_id),
+            &removal(project_id, 8),
+        )
         .unwrap();
+}
+
+/// #263: the marker is written only while every head of the project is one
+/// the caller checked. A Commit after the check moves a head to a tree the
+/// caller never saw: the marker is refused `Conflict` and nothing is
+/// written. A Branch forked since at a checked head adds no unchecked tree:
+/// the marker is written, whatever order the heads are named in.
+#[test]
+fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
+    let temp = Temp::new("admission-checked-heads");
+    let path = temp.join("store.sqlite");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    assert_eq!(epoch(&path, project_id), 0);
+    let was = checked(&history, project_id);
+    assert_eq!(was.len(), 2, "main's head and `work`'s");
+
+    // `work` commits after the caller's check: a tree the check never saw.
+    support::pg::commit(&history, branch, 9);
+    let refusal = history
+        .gc_remove_path(&path_request(project_id), &was, &removal(project_id, 4))
+        .unwrap_err();
+    assert!(
+        matches!(refusal, HistoryError::Conflict("project heads")),
+        "{refusal:?}"
+    );
+    // Nothing was written: no marker, and the epoch did not move.
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let markers: i64 = connection
+        .query_row("SELECT COUNT(*) FROM path_removed", [], |row| row.get(0))
+        .unwrap();
+    drop(connection);
+    assert_eq!(markers, 0);
+    assert_eq!(epoch(&path, project_id), 0);
+
+    // The caller checks again; a Branch then forked at main's head, a
+    // checked head, adds no unchecked tree, and the marker is written.
+    let mut current = checked(&history, project_id);
+    let head = history.layer_stack(project_id).unwrap().unwrap().head_layer;
+    history
+        .fork(&layerfs_history::records::ForkRequest {
+            stack: project_id,
+            branch: branch_id(2),
+            name: name("late"),
+            source: layerfs_history::records::ForkSource::Layer(head),
+        })
+        .unwrap();
+    current.reverse();
+    let outcome = history
+        .gc_remove_path(&path_request(project_id), &current, &removal(project_id, 5))
+        .unwrap();
+    assert_eq!(outcome.kind, PathRemovalKind::Removed);
+    assert_eq!(epoch(&path, project_id), 1);
 }
 
 /// #776 G3: a merge holds the project against mounts, Inits, removals and
@@ -1400,7 +1469,11 @@ fn path_epoch_conflict() {
     drop(connection);
 
     let refusal = history
-        .gc_remove_path(&path_request(project_id), &removal(project_id, 61))
+        .gc_remove_path(
+            &path_request(project_id),
+            &checked(&history, project_id),
+            &removal(project_id, 61),
+        )
         .expect_err("the missing epoch row refuses the marker");
     assert!(
         matches!(refusal, HistoryError::Conflict("project epoch")),

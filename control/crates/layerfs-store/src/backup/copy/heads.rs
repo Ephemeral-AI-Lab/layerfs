@@ -1,9 +1,10 @@
 //! A Store file's history heads digest (#506 E2): the sha256 of the sorted
 //! heads lines Persistence reads (`layerfs_persistence::read_heads`), one
 //! line each followed by a newline. It changes exactly when history a pull
-//! would bring changes, and is equal on two machines with the same history.
-//! Push records it from its snapshot and as the copy's `layerfs-heads`
-//! metadata; pull and clone record it from the downloaded file.
+//! would bring changes, or a project hides a path, and is equal on two
+//! machines with the same history. Push records it from its snapshot and as
+//! the copy's `layerfs-heads` metadata; pull and clone record it from the
+//! downloaded file.
 use crate::backup::bucket::pieces;
 use std::path::Path;
 

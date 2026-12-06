@@ -6,9 +6,10 @@
 //! deadline; nothing here pulls or builds an image.
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// How long one Docker read may take.
@@ -34,6 +35,8 @@ pub enum Failure {
     NotRunning(String),
     /// Docker answered that the object does not exist.
     Missing(String),
+    /// The OS refused to start a reader or measurement thread.
+    ThreadStart(String),
     /// Any other failure.
     Error(String),
 }
@@ -54,7 +57,10 @@ impl Failure {
             Failure::NotInstalled => {
                 "docker is not on the search path or in the fallback folders".to_owned()
             }
-            Failure::NotRunning(m) | Failure::Missing(m) | Failure::Error(m) => m.clone(),
+            Failure::NotRunning(m)
+            | Failure::Missing(m)
+            | Failure::ThreadStart(m)
+            | Failure::Error(m) => m.clone(),
         }
     }
 
@@ -126,15 +132,19 @@ impl Docker {
         Ok(command)
     }
 
-    /// Runs `docker args...` to its end within `deadline`: its stdout.
+    /// Runs `docker args...` to its end within `deadline`: its stdout. Both
+    /// pipes are read on threads admitted before `docker` starts, so a
+    /// thread the OS refuses ends the read before anything ran.
     pub fn read(&self, args: &[&str], deadline: Duration) -> Result<String, Failure> {
         let mut command = self.command(args)?;
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (out, err) =
+            readers().map_err(|error| Failure::ThreadStart(format!("docker: {error}")))?;
         let mut child = command
             .spawn()
             .map_err(|e| Failure::Error(format!("docker: {e}")))?;
-        let out = drain(child.stdout.take());
-        let err = drain(child.stderr.take());
+        let out = out.reading(child.stdout.take());
+        let err = err.reading(child.stderr.take());
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -220,13 +230,14 @@ impl Docker {
                 None => images.push(image),
             }
         }
-        self.measure(&mut images);
+        self.measure(&mut images)?;
         Ok(images)
     }
 
     /// The bytes image `id`'s layers unpack to: the sum of `docker history`'s
-    /// layer sizes, or `None` when Docker does not answer within `deadline`.
-    pub fn unpacked(&self, id: &str, deadline: Duration) -> Option<u64> {
+    /// layer sizes, `Ok(None)` when Docker does not answer within `deadline`,
+    /// or `Err` when a reader thread cannot start.
+    pub fn unpacked(&self, id: &str, deadline: Duration) -> Result<Option<u64>, Failure> {
         let args = [
             "history",
             "--no-trunc",
@@ -235,36 +246,84 @@ impl Docker {
             "{{.Size}}",
             id,
         ];
-        let out = self.read(&args, deadline).ok()?;
+        let out = match self.read(&args, deadline) {
+            Ok(out) => out,
+            Err(failure @ Failure::ThreadStart(_)) => return Err(failure),
+            Err(_) => return Ok(None),
+        };
         let mut layers = out.lines().map(str::trim).filter(|l| !l.is_empty());
-        layers.try_fold(None, |sum: Option<u64>, layer| {
-            Some(Some(sum.unwrap_or(0).saturating_add(layer.parse().ok()?)))
-        })?
+        let sum = layers.try_fold(None, |sum: Option<u64>, layer| {
+            let size = layer.parse::<u64>().ok()?;
+            Some(Some(sum.unwrap_or(0).saturating_add(size)))
+        });
+        Ok(sum.flatten())
     }
 
     /// Raises each image's `size` to what its layers unpack to (D8): with
     /// Docker's containerd image store, `docker image inspect`'s `Size` is
     /// the compressed content, a third of what a copy sends. One `docker
     /// history` per image, eight at a time, all within [`READ`]; an image
-    /// Docker does not measure in time keeps the size `inspect` gave.
-    pub fn measure(&self, images: &mut [Inspected]) {
+    /// Docker does not measure in time keeps the size `inspect` gave. One
+    /// image alone is measured here, on no thread. When the OS refuses one
+    /// of the threads, those that started are joined and the refusal is the
+    /// answer.
+    pub fn measure(&self, images: &mut [Inspected]) -> Result<(), Failure> {
         let start = Instant::now();
-        let per = images.len().div_ceil(8).max(1);
+        let history = |part: &mut [Inspected]| -> Result<(), Failure> {
+            for image in part {
+                let left = READ.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Ok(());
+                }
+                if let Some(n) = self.unpacked(&image.id, left)? {
+                    image.size = image.size.max(n);
+                }
+            }
+            Ok(())
+        };
+        if images.len() <= 1 {
+            return history(images);
+        }
+        let per = images.len().div_ceil(8);
         std::thread::scope(|scope| {
+            let mut threads = Vec::new();
             for part in images.chunks_mut(per) {
-                scope.spawn(move || {
-                    for image in part {
-                        let left = READ.saturating_sub(start.elapsed());
-                        if left.is_zero() {
-                            return;
+                let thread = std::thread::Builder::new()
+                    .name("layerfs-image-size".into())
+                    .spawn_scoped(scope, move || history(part));
+                match thread {
+                    Ok(thread) => threads.push(thread),
+                    // a thread the OS refused: no further part is started
+                    Err(error) => {
+                        for thread in threads {
+                            let _ = thread.join();
                         }
-                        if let Some(n) = self.unpacked(&image.id, left) {
-                            image.size = image.size.max(n);
+                        return Err(Failure::ThreadStart(format!("docker: {error}")));
+                    }
+                }
+            }
+            let mut failure: Option<Failure> = None;
+            for thread in threads {
+                match thread.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        if failure.is_none() {
+                            failure = Some(error);
                         }
                     }
-                });
+                    Err(_) => {
+                        if failure.is_none() {
+                            failure =
+                                Some(Failure::Error("docker image measurement panicked".into()));
+                        }
+                    }
+                }
             }
-        });
+            match failure {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
     }
 
     /// Starts `docker args...` with its stdout to read as it comes.
@@ -277,15 +336,42 @@ impl Docker {
     }
 }
 
-/// Reads a pipe to its end on a thread of its own.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
-    })
+/// `docker`'s two readers, or the refusal of the first the OS did not
+/// admit; the other, admitted, ends with its sender.
+fn readers() -> io::Result<(Drain<ChildStdout>, Drain<ChildStderr>)> {
+    let out = Drain::admit("layerfs-docker-out")?;
+    let err = Drain::admit("layerfs-docker-err")?;
+    Ok((out, err))
+}
+
+/// A pipe read to its end on a thread of its own. The thread is admitted
+/// before the pipe exists, so a refused start ends the read with nothing
+/// running; admitted and never handed its pipe, it ends at once.
+struct Drain<R> {
+    pipe: mpsc::Sender<Option<R>>,
+    thread: std::thread::JoinHandle<String>,
+}
+
+impl<R: Read + Send + 'static> Drain<R> {
+    fn admit(name: &str) -> io::Result<Self> {
+        let (pipe, received) = mpsc::channel::<Option<R>>();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let mut text = String::new();
+                if let Ok(Some(mut pipe)) = received.recv() {
+                    let _ = pipe.read_to_string(&mut text);
+                }
+                text
+            })?;
+        Ok(Self { pipe, thread })
+    }
+
+    /// Hands `pipe` to the thread; the handle of its reading.
+    fn reading(self, pipe: Option<R>) -> std::thread::JoinHandle<String> {
+        let _ = self.pipe.send(pipe);
+        self.thread
+    }
 }
 
 /// What `docker image inspect` says of one image.

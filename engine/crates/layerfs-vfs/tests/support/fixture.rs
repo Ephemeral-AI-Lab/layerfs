@@ -53,6 +53,25 @@ impl AuthenticatedObjects for Store {
             })
             .collect()
     }
+    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        self.demand.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        let objects = self.objects.lock().unwrap();
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let value = objects
+                    .get(id)
+                    .cloned()
+                    .ok_or(ContentError::MissingObject)?;
+                self.served.fetch_add(value.len() as u64, Ordering::Relaxed);
+                Ok(value)
+            })
+            .collect())
+    }
+    fn reads_each_at_once(&self) -> bool {
+        true
+    }
 }
 impl layerfs_vfs::FileLengths for Store {
     fn file_length(&self, id: ObjectId) -> layerfs_vfs::WorkspaceResult<u64> {

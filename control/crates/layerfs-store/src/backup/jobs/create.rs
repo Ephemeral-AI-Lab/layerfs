@@ -202,15 +202,29 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
         // the link names the copy before any request: a create killed after
         // the upload replaced the bucket's copy leaves that copy known
         let op = &op;
+        let sent = std::sync::atomic::AtomicBool::new(false);
         let mut announce = |bytes: u64, sha256: &[u8; 32]| {
             super::ended::sending(&home, store, op, (bucket, &file), bytes, sha256)
-                .map_err(|refusal| RemoteError::Local(refusal.message))
+                .map_err(|refusal| RemoteError::Local(refusal.message))?;
+            sent.store(true, std::sync::atomic::Ordering::Release);
+            #[cfg(feature = "store-fault")]
+            crate::admin::fault::hit(crate::admin::fault::FaultPoint::BackupTransferAfterSending);
+            Ok(())
         };
         // `hash`, then `upload` with its bytes
         let moved = shown
             .transfer(events, || {
                 pieces::upload_announced(driver.as_ref(), &object, &local, &metadata, &mut announce)
+            })?
+            // a panic: `Uncertain` once `sending` was recorded, else `Local`
+            .map_err(|panic| {
+                if sent.load(std::sync::atomic::Ordering::Acquire) {
+                    RemoteError::Uncertain(panic.0)
+                } else {
+                    RemoteError::Local(panic.0)
+                }
             })
+            .and_then(|outcome| outcome)
             .map_err(|err| {
                 if matches!(err, RemoteError::Stopped) {
                     stopped(Some(shown.current_phase().unwrap_or("upload")), false, None)

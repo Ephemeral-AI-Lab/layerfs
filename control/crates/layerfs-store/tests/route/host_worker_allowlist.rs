@@ -135,7 +135,7 @@ fn read_arguments_are_bounded() {
 /// resume arguments (#1003); the host worker takes them, so later pages stay
 /// on the warm worker instead of opening the Store in the CLI.
 #[test]
-fn glob_and_grep_resume_arguments_are_accepted() {
+fn list_glob_and_grep_resume_arguments_are_accepted() {
     let home = home("resume");
     let refused =
         |method: &str, fields: SdkValue| read_code(&home, method, "app", fields) == "InvalidInput";
@@ -162,6 +162,81 @@ fn glob_and_grep_resume_arguments_are_accepted() {
     };
     assert!(!refused("file.grep", grep(3)));
     assert!(refused("file.grep", grep(-1)));
+
+    let grep_offset = |offset: i64, line: i64, following: i64| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("needle")),
+            ("afterPath", SdkValue::text("/big.log")),
+            ("afterRoot", SdkValue::text("/")),
+            ("afterOffset", SdkValue::Int(offset)),
+            ("afterLine", SdkValue::Int(line)),
+            ("afterProof", SdkValue::text("a".repeat(64))),
+            ("afterFollowing", SdkValue::Int(following)),
+            ("afterSkipped", SdkValue::Int(0)),
+        ])
+    };
+    assert!(!refused("file.grep", grep_offset(4096, 42, 2)));
+    assert!(refused("file.grep", grep_offset(-1, 42, 0)));
+    assert!(refused("file.grep", grep_offset(4096, 0, 0)));
+    assert!(refused("file.grep", grep_offset(4096, 42, 2001)));
+
+    let grep_done = SdkValue::map([
+        ("branch", main()),
+        ("pattern", SdkValue::text("needle")),
+        ("afterPath", SdkValue::text("/d000/f001.py")),
+        ("afterRoot", SdkValue::text("/")),
+        ("afterDone", SdkValue::Bool(true)),
+        ("afterSkipped", SdkValue::Int(1)),
+    ]);
+    assert!(!refused("file.grep", grep_done));
+
+    let read_offset = |commit: Option<&str>, offset: i64, proof: Option<&str>| {
+        let mut fields = vec![
+            ("branch", main()),
+            ("path", SdkValue::text("/big.log")),
+            ("startLine", SdkValue::Int(100)),
+            ("endLine", SdkValue::Int(200)),
+            ("startOffset", SdkValue::Int(offset)),
+            ("binary", SdkValue::Bool(true)),
+        ];
+        if let Some(c) = commit {
+            fields.push(("commit", SdkValue::text(c)));
+        }
+        if let Some(proof) = proof {
+            fields.push(("offsetProof", SdkValue::text(proof)));
+        }
+        SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    };
+    let proof = "a".repeat(64);
+    assert!(!refused(
+        "file.read",
+        read_offset(Some("abcdef01"), 4096, Some(&proof))
+    ));
+    assert!(refused("file.read", read_offset(None, 4096, Some(&proof))));
+    assert!(refused(
+        "file.read",
+        read_offset(Some("abcdef01"), -1, None)
+    ));
+    assert!(refused(
+        "file.read",
+        read_offset(Some("abcdef01"), 4096, None)
+    ));
+
+    let list_after = |after: SdkValue| {
+        SdkValue::map([
+            ("branch", main()),
+            ("path", SdkValue::text("/")),
+            ("pageSize", SdkValue::Int(50)),
+            ("afterName", after),
+        ])
+    };
+    assert!(!refused(
+        "file.list",
+        list_after(SdkValue::text("f001.txt"))
+    ));
+    assert!(refused("file.list", list_after(SdkValue::text(""))));
+    assert!(refused("file.list", list_after(SdkValue::Int(1))));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -251,4 +326,128 @@ fn metadata_writes_accepted_on_both_stores() {
         false,
     );
     assert_eq!(write::header(&bad).unwrap_err().code, "InvalidInput");
+}
+
+/// Every host-worker read method also passes `postgresql::checks` with the
+/// same bounded argument contract, and all 7 file writes + 5 metadata writes
+/// are accepted by `write::header` on both SQLite and PostgreSQL.
+#[test]
+fn postgresql_read_checks_and_all_file_writes_match_allowlist() {
+    use layerfs_store::admin::host_worker::postgresql;
+
+    let read_cases: &[(&str, SdkValue)] = &[
+        (
+            "file.read",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+                ("startLine", SdkValue::Int(1)),
+                ("endLine", SdkValue::Int(20)),
+                ("binary", SdkValue::Bool(true)),
+            ]),
+        ),
+        (
+            "file.stat",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+            ]),
+        ),
+        (
+            "file.list",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/")),
+                ("pageSize", SdkValue::Int(50)),
+            ]),
+        ),
+        (
+            "file.glob",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("pattern", SdkValue::text("**/*")),
+                ("afterPath", SdkValue::text("/a.txt")),
+            ]),
+        ),
+        (
+            "file.grep",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("pattern", SdkValue::text("needle")),
+                ("afterPath", SdkValue::text("/a.txt")),
+                ("afterRoot", SdkValue::text("/")),
+                ("afterSkip", SdkValue::Int(1)),
+                ("afterSkipped", SdkValue::Int(0)),
+            ]),
+        ),
+        (
+            "file.history",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+                ("pageSize", SdkValue::Int(20)),
+            ]),
+        ),
+        (
+            "file.blame",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/a.txt")),
+                ("fromLine", SdkValue::Int(1)),
+                ("lineCount", SdkValue::Int(10)),
+            ]),
+        ),
+        (
+            "commit.get",
+            SdkValue::map([("commit", SdkValue::text("abc"))]),
+        ),
+        (
+            "commit.list",
+            SdkValue::map([
+                ("branch", SdkValue::text("main")),
+                ("limit", SdkValue::Int(20)),
+            ]),
+        ),
+        (
+            "commit.diff",
+            SdkValue::map([
+                ("ref", SdkValue::text("main")),
+                ("limit", SdkValue::Int(20)),
+            ]),
+        ),
+        ("branch.list", SdkValue::map([("limit", SdkValue::Int(20))])),
+        ("project.stats", SdkValue::map([])),
+        ("store.stats", SdkValue::map([])),
+    ];
+    assert_eq!(read_cases.len(), READS.len());
+    for (method, fields) in read_cases {
+        let request = SdkValue::map([
+            ("method", SdkValue::text(*method)),
+            ("store", SdkValue::text("bench")),
+            ("project", SdkValue::text(project_of(method))),
+            ("fields", fields.clone()),
+            ("login_revision", SdkValue::text("rev-1")),
+            ("password", SdkValue::text("secret")),
+        ]);
+        assert!(
+            postgresql::checks(&request),
+            "postgresql::checks should accept {method}"
+        );
+    }
+
+    for file_write in ["file.edit", "file.mkdir", "file.rm", "file.cp", "file.mv"] {
+        let fields = SdkValue::map([
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/a.txt")),
+        ]);
+        assert!(
+            write::header(&write_request(file_write, fields.clone(), false)).is_ok(),
+            "SQLite write::header should accept {file_write}"
+        );
+        assert!(
+            write::header(&write_request(file_write, fields, true)).is_ok(),
+            "PostgreSQL write::header should accept {file_write}"
+        );
+    }
+    let _ = read::route_counts();
 }

@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -156,16 +156,12 @@ pub(crate) fn run(
             format!("{what}: probe deadline already exceeded; no command was started"),
         ));
     }
+    // the streams' threads are admitted before the command: a thread the OS
+    // refuses refuses the command, with nothing started
+    let mut copiers =
+        Copiers::admit(input.map(<[u8]>::to_vec)).map_err(|e| spawn_failed(what, &e))?;
     let mut child = command.spawn().map_err(|e| spawn_failed(what, &e))?;
-    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-        let bytes = bytes.to_vec();
-        // a command that ends without reading its input is judged by its
-        // exit; the writer is not joined, so a descendant that keeps the
-        // pipe open unread holds only this thread, never the call
-        thread::spawn(move || drop(stdin.write_all(&bytes)));
-    }
-    let out = collect(child.stdout.take());
-    let err = collect(child.stderr.take());
+    copiers.feed(child.stdin.take(), child.stdout.take(), child.stderr.take());
     let waited = wait_for(&mut child, deadline, true);
     if waited.is_err() {
         kill_group(&child);
@@ -180,7 +176,7 @@ pub(crate) fn run(
     }
     // the output may take [`DRAIN`] past the deadline to reach its end; one
     // still held open then is not waited for: its holders are killed
-    let ended = out.ended_by(deadline + DRAIN) && err.ended_by(deadline + DRAIN);
+    let ended = copiers.out.ended_by(deadline + DRAIN) && copiers.err.ended_by(deadline + DRAIN);
     if !ended {
         kill_group(&child);
     }
@@ -210,8 +206,8 @@ pub(crate) fn run(
     }
     Ok(Output {
         code: status.code(),
-        stdout: out.text(),
-        stderr: err.text(),
+        stdout: copiers.out.text(),
+        stderr: copiers.err.text(),
     })
 }
 
@@ -219,14 +215,41 @@ pub(crate) fn spawn_failed(what: &str, error: &io::Error) -> MachineError {
     MachineError::new(Code::Failed, format!("{what}: could not start: {error}"))
 }
 
-/// One pipe read to its end on a thread of its own: what it held so far
-/// (up to [`KEEP`]) and whether it ended.
-struct Reader {
+/// One pipe read to its end on a thread of its own, admitted before the
+/// pipe exists: what it held so far (up to [`KEEP`]) and whether it ended.
+struct Reader<R> {
+    pipe: Option<mpsc::Sender<R>>,
     kept: Arc<Mutex<Vec<u8>>>,
     ended: mpsc::Receiver<()>,
 }
 
-impl Reader {
+impl<R: Read + Send + 'static> Reader<R> {
+    fn admit(name: &str) -> io::Result<Self> {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (done, ended) = mpsc::channel();
+        let (pipe, received) = mpsc::channel::<R>();
+        let into = Arc::clone(&kept);
+        thread::Builder::new().name(name.into()).spawn(move || {
+            if let Ok(mut stream) = received.recv() {
+                let mut buffer = [0u8; 8192];
+                while let Ok(n) = stream.read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut kept = into.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = KEEP.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buffer[..n.min(room)]);
+                }
+            }
+            let _ = done.send(());
+        })?;
+        Ok(Self {
+            pipe: Some(pipe),
+            kept,
+            ended,
+        })
+    }
+
     /// Whether the pipe ended by `deadline`; asked again, it answers at once.
     fn ended_by(&self, deadline: Instant) -> bool {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -236,31 +259,71 @@ impl Reader {
         )
     }
 
+    /// Hands the thread the pipe it reads.
+    fn feed(&mut self, pipe: R) {
+        if let Some(sender) = self.pipe.take() {
+            let _ = sender.send(pipe);
+        }
+    }
+
     fn text(&self) -> String {
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&kept).into_owned()
     }
 }
 
-fn collect<R: Read + Send + 'static>(stream: Option<R>) -> Reader {
-    let kept = Arc::new(Mutex::new(Vec::new()));
-    let (done, ended) = mpsc::channel();
-    let into = Arc::clone(&kept);
-    thread::spawn(move || {
-        if let Some(mut stream) = stream {
-            let mut buffer = [0u8; 8192];
-            while let Ok(n) = stream.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
-                let mut kept = into.lock().unwrap_or_else(|e| e.into_inner());
-                let room = KEEP.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..n.min(room)]);
+/// A command's standard streams, each on a thread of its own. All are
+/// admitted before the command starts, so a thread the OS refuses refuses
+/// the command with nothing started, and one handed no pipe ends at once
+/// with its sender.
+struct Copiers {
+    stdin: Option<mpsc::Sender<Option<ChildStdin>>>,
+    out: Reader<ChildStdout>,
+    err: Reader<ChildStderr>,
+}
+
+impl Copiers {
+    /// The two output readers and, with `input`, the writer of the input.
+    fn admit(input: Option<Vec<u8>>) -> io::Result<Self> {
+        let out = Reader::admit("layerfs-tool-out")?;
+        let err = Reader::admit("layerfs-tool-err")?;
+        let stdin = match input {
+            None => None,
+            Some(bytes) => {
+                let (pipe, received) = mpsc::channel::<Option<ChildStdin>>();
+                // a command that ends without reading its input is judged by its
+                // exit; the writer is not joined, so a descendant that keeps the
+                // pipe open unread holds only this thread, never the call
+                thread::Builder::new()
+                    .name("layerfs-tool-stdin".into())
+                    .spawn(move || {
+                        if let Ok(Some(mut stdin)) = received.recv() {
+                            let _ = stdin.write_all(&bytes);
+                        }
+                    })?;
+                Some(pipe)
             }
+        };
+        Ok(Self { stdin, out, err })
+    }
+
+    /// Hands each thread the pipe it copies, once the command started.
+    fn feed(
+        &mut self,
+        stdin: Option<ChildStdin>,
+        out: Option<ChildStdout>,
+        err: Option<ChildStderr>,
+    ) {
+        if let Some(pipe) = self.stdin.take() {
+            let _ = pipe.send(stdin);
         }
-        let _ = done.send(());
-    });
-    Reader { kept, ended }
+        if let Some(pipe) = out {
+            self.out.feed(pipe);
+        }
+        if let Some(pipe) = err {
+            self.err.feed(pipe);
+        }
+    }
 }
 
 /// SIGKILL to the process group `child` leads (it was started with its own).
