@@ -485,6 +485,11 @@ fn backup_restore_new_and_overwrite_stopped_before_at_and_after_commit() {
         eprintln!("NOT_RUN: LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
         return;
     };
+    #[cfg(target_os = "linux")]
+    if layerfs_home::lock::flock::euid() != 0 {
+        eprintln!("NOT_RUN: backup.restore install requires uid 0 on Linux (run as root)");
+        return;
+    }
     let home = tempdir("restore-stop-home");
     let source = tempdir("restore-stop-src");
     std::fs::write(source.join("a.txt"), b"restorable bytes\n").unwrap();
@@ -535,9 +540,13 @@ fn backup_restore_new_and_overwrite_stopped_before_at_and_after_commit() {
     // 2. New Store at commit (`install` link held on home.lock): SIGKILL
     let home_lock = home.join("layerfs.lock");
     let (mut child, rx, mut seen) =
-        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "fresh"], "verify");
+        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "fresh"], "download");
     let held = layerfs_home::lock::entity::take(&home_lock, WAIT, "new restore install").unwrap();
     wait_rx_phase(&rx, "install", &mut seen);
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "new restore exited before install lock"
+    );
     child.0.kill().unwrap();
     assert_eq!(child.0.wait().unwrap().signal(), Some(9));
     drop(held);
@@ -655,11 +664,31 @@ fn backup_restore_new_and_overwrite_stopped_before_at_and_after_commit() {
 
     // 5. Overwrite restore at commit (`install` rename held by store/s/lock): SIGKILL
     let s_lock = paths::store_dir(&home, "s").join("lock");
-    let (mut child, rx, mut seen) =
-        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "s"], "verify");
+    let (mut child, _rx, _seen) =
+        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "s"], "install");
     let held =
         layerfs_home::lock::entity::take(&s_lock, WAIT, "overwrite restore install").unwrap();
-    wait_rx_phase(&rx, "install", &mut seen);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(st) = child.0.try_wait().unwrap() {
+            panic!("overwrite restore ended before commit lock: {st}");
+        }
+        if let Ok(lock_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&home_lock)
+        {
+            if !layerfs_home::lock::flock::try_lock(&lock_file, true).unwrap_or(true) {
+                break;
+            }
+            layerfs_home::lock::flock::unlock(&lock_file);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "overwrite restore never reached install lock"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     child.0.kill().unwrap();
     assert_eq!(child.0.wait().unwrap().signal(), Some(9));
     drop(held);
