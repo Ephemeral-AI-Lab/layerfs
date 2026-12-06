@@ -228,7 +228,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
-| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` or the next `backup create` settles it |
+| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` or the next `backup create` settles it |
 
 ### backup.restore
 
