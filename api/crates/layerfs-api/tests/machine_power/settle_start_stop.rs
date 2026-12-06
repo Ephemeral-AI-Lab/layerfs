@@ -5,11 +5,11 @@ use layerfs_api::home::{self, paths, read_record, write_record};
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const DEFAULT_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -58,21 +58,22 @@ impl EnvFixture {
 
         let socket = root.join("engine.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(60);
-            while !stopping.load(Ordering::Relaxed) && Instant::now() < until {
+            while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
+                        if stopping.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                         let mut buf = [0u8; 256];
                         let _ = stream.read(&mut buf);
                         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nOK");
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
         });
@@ -105,7 +106,8 @@ impl EnvFixture {
 impl Drop for EnvFixture {
     fn drop(&mut self) {
         if let Some((stop, thread)) = self.engine.take() {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(self.root.join("engine.sock"));
             let _ = thread.join();
         }
         let _ = std::fs::remove_dir_all(&self.root);
