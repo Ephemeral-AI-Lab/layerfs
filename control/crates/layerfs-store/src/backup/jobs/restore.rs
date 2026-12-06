@@ -620,13 +620,7 @@ fn settled_after(destination: &Path, record: &StoreRecord, bucket: &str, op: &Op
     Ok(linked.as_deref() != Some(hex(&now).as_str()))
 }
 
-fn settled_link(
-    record: &StoreRecord,
-    bucket: &str,
-    file: &str,
-    destination: &Path,
-    op: &Op,
-) -> Result<StoreLink> {
+fn settled_link(record: &StoreRecord, bucket: &str, file: &str, op: &Op) -> Option<StoreLink> {
     let bytes = op
         .args()
         .get_int("bytes")
@@ -642,7 +636,7 @@ fn settled_link(
         _ => None,
     };
     if let (Some(bytes), Some(sha256)) = (bytes, sha256) {
-        return Ok(StoreLink::new(
+        return Some(StoreLink::new(
             file,
             "restore",
             bytes,
@@ -650,14 +644,8 @@ fn settled_link(
             heads.as_ref(),
         ));
     }
-    let now = remote::heads(destination).map_err(failed)?;
-    let existing = record
-        .link(bucket)
-        .map(|l| l.to_record().clone())
-        .unwrap_or_else(|| SdkValue::map([("file", SdkValue::text(file))]));
-    let fields = disk::with_field(existing, "file", SdkValue::text(file));
-    let fields = disk::with_field(fields, "heads", hex_text(&now));
-    let fields = match fields {
+    let existing = record.link(bucket)?.to_record().clone();
+    let fields = match existing {
         SdkValue::Map(entries) => SdkValue::Map(
             entries
                 .into_iter()
@@ -666,7 +654,7 @@ fn settled_link(
         ),
         other => other,
     };
-    Ok(StoreLink::from_record(fields))
+    Some(StoreLink::from_record(fields))
 }
 
 /// Decides a dead owner's `backup.restore` intent by comparing `store.sqlite`'s
@@ -733,9 +721,12 @@ pub(crate) fn settle(
         sqlite,
     };
     let projects = records(home, record.name(), &restored, &found_projects)?;
-    let link = settled_link(record, bucket, file, &destination, op)?;
+    let record = match settled_link(record, bucket, file, op) {
+        Some(link) => record.clone().with_link(bucket, &link),
+        None => record.clone(),
+    };
     Ok(Some(crate::admin::record::settle::Settled {
-        record: record.clone().with_link(bucket, &link),
+        record,
         left,
         projects: Some(projects),
     }))

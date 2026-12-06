@@ -273,7 +273,8 @@ until `layerfs store get <store> --with live` settles it); `restore::settle`
 compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
 to heads comparison on older records): before install it drops `op` and writes
 `attempt`, and after install it rebuilds project records from the local Store's
-catalog (`projects_in_diagnostic`), writes the link from `op.args` and drops
+catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
+previous link on legacy records without transfer metadata) and drops
 `op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
 or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
 also removes any orphan hard link left between `hard_link` and `record.write`
