@@ -124,7 +124,7 @@ fn cli_call(
     }
     if method == "store.doctor" && !stdout.trim().is_empty() {
         if let Ok(parsed) = json::parse(stdout.trim()) {
-            if parsed.get("findings").is_some() {
+            if parsed.get("status").is_some() || parsed.get("ok").is_some() {
                 return Ok(parsed);
             }
         }

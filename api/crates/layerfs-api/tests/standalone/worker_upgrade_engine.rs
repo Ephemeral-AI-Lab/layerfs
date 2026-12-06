@@ -116,7 +116,7 @@ fn needs_w1_a_current_store_answers_current_and_changes_nothing() {
 }
 
 /// H (needs W1): a stop asked for before the run returns `Stopped` with
-/// `{ phase: "check", committed: false, where: null }`, the file
+/// `{ phase: "check", committed: false, where: HOST_MACHINE }`, the file
 /// unchanged and the operation dropped.
 #[test]
 fn needs_w1_a_cancel_before_commit_changes_nothing() {
@@ -135,7 +135,10 @@ fn needs_w1_a_cancel_before_commit_changes_nothing() {
         refusal.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refusal.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(
+        refusal.detail.get_text("where"),
+        Some(layerfs_home::names::HOST_MACHINE)
+    );
     assert_eq!(
         layerfs_home::reply::outcome::public_code(&refusal.code),
         "Stopped"

@@ -107,6 +107,7 @@ known (a lost reply) keeps it `broken` `unresolved`
 | `Capacity` | worker route: the machine's free disk is below the copy plus headroom | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | `Failed` | the deadline passed, a read error, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
+| `Stopped` | stopped by the caller before `install` commits (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL) | |
 | `Unknown` | worker route: a stage or the answer was lost; the entry stays `broken` `unresolved` until `project delete` | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
 Run on macOS (`macos-host`) with a debug build:
@@ -301,6 +302,7 @@ Both snapshots and their metadata stay immutable
 | `Exists` | the destination is a file or symlink (not followed) |
 | `Conflict` | host names collide (a case-insensitive filesystem); nothing is overwritten |
 | `Unavailable` | a required worker is stopped or not reached; nothing starts it |
+| `Stopped` | stopped by the caller before `finalize` (`detail { phase, committed: false, where: null }`) |
 | `Capacity`, `Failed` | a local write or metadata failure; a Store format this build does not open |
 
 Export only reads history: a lost reply changes nothing in the Store.

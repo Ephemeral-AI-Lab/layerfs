@@ -97,7 +97,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_init.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_init.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_init.detail.get_text("where"), Some("box"));
 
     layerfs_api::call(
         Some(root_path),
@@ -173,7 +173,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_compact.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_compact.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_compact.detail.get_text("where"), Some("box"));
     layerfs_api::call(
         Some(root_path),
         "store.compact",
@@ -219,7 +219,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_local.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_local.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_local.detail.get_text("where"), Some(HOST_MACHINE));
 
     // 5. store.move stopped during `send` (`where: "box"`, `committed: false`),
     //    then stopped during `retire` (`where: HOST_MACHINE`, `committed: true`).
@@ -367,7 +367,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_bcreate.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_bcreate.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_bcreate.detail.get_text("where"), Some(HOST_MACHINE));
 
     let stop_brestore = layerfs_api::Stop::new();
     let refused_brestore = layerfs_api::call_with_stop(

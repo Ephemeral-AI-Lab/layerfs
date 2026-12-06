@@ -2,7 +2,7 @@
 // outside the repository with `typescript` and `@types/node` installed:
 //   tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
 //     --typeRoots <that dir>/node_modules/@types api/node/test/drift/types-sample.ts
-import layerfs, { client, close, table, LayerFSError, type Result, type FileReadOptions } from "../../src/index.js";
+import layerfs, { client, close, table, LayerFSError, type Result, type FileReadOptions, type StoppedDetail } from "../../src/index.js";
 
 const lfs = client({ root: "/tmp/home", scope: { project: "shop/api", folder: "/web", branch: "agent" } });
 
@@ -61,7 +61,10 @@ async function main(): Promise<void> {
   try {
     await lfs.store.list();
   } catch (error) {
-    if (error instanceof LayerFSError) void [error.error, error.code, error.message, error.fix, error.detail];
+    if (error instanceof LayerFSError) {
+      const stoppedDetail: StoppedDetail | null = error.code === "Stopped" ? (error.detail as StoppedDetail | null) : null;
+      void [error.error, error.code, error.message, error.fix, error.detail, stoppedDetail];
+    }
   }
 }
 void main;

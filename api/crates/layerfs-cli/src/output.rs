@@ -8,7 +8,8 @@ use std::process::ExitCode;
 
 /// Prints `refusal` on stderr: one line of JSON, `{"error","message"}`,
 /// `fix` when there is one and the fields the next call needs; with
-/// `detail` (`--detail`) its long form, which adds `detail`. With `text`
+/// `detail` (`--detail`) its long form, which adds `detail` (for `Stopped`,
+/// `{ phase, committed, where }`). With `text`
 /// it reads as `error: <message>  (<code>)`, then the fix and the fields.
 pub fn refusal(refusal: &SdkRefusal, detail: bool, text: bool) -> ExitCode {
     diagnostic(&refusal_line(refusal, detail, text));

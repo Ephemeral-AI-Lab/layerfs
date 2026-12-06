@@ -74,18 +74,27 @@ export type OutputHandler = (bytes: string | Buffer) => void;
 
 /** The fourteen public refusal codes. */
 export type ErrorCode = "NotFound" | "Exists" | "InUse" | "Busy" | "Unresolved" | "Conflict" | "Dirty" | "Capacity" | "InvalidInput" | "Unsupported" | "Unavailable" | "Stopped" | "Failed" | "Unknown";
+/** Structured \`detail\` of a \`Stopped\` refusal when \`{ detail: true }\` was asked:
+ * \`phase\` stopped in, \`committed\` (\`true\` past the atomic commit point), and
+ * \`where\`, the machine a sqlite Store lives on after stopping (or \`null\` when none applies). */
+export type StoppedDetail = {
+  phase: string | null;
+  committed: boolean;
+  where: string | null;
+};
 /** A refusal as the library answers it. */
 export interface Refusal {
   error: ErrorCode;
   message: string;
   fix?: string | null;
-  detail?: Value | null;
+  detail?: StoppedDetail | Value | null;
   [field: string]: Value | undefined;
 }
 /** A refused call: \`code\` (also \`error\`) is one of the fourteen public
  * codes, \`fix\` one runnable shell line or null; the fields the next call
  * needs (a Conflict's \`commit\`, a Busy's \`op\`) are properties of the error.
- * \`detail\` is present when the call asked for the long form, else null. */
+ * \`detail\` is present when the call asked for the long form, else null
+ * (\`StoppedDetail\`, \`{ phase, committed, where }\`, for \`Stopped\`). */
 export class LayerFSError extends Error {
   constructor(code: string, message: string, detail?: Value | null);
   static from(refused: Refusal): LayerFSError;

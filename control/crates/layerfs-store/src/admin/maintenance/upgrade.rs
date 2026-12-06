@@ -31,7 +31,7 @@ use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family;
 use crate::Related;
 use layerfs_home::disk::paths;
-use layerfs_home::record::intent::{Op, Standing};
+use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
@@ -123,7 +123,8 @@ pub fn upgrade_with(
 ) -> Outcome {
     layerfs_home::names::StoreName::parse(store)?;
     if events.stopped() {
-        return Err(stopped(Some("check"), false, None));
+        let where_machine = crate::admin::record::store::sqlite_machine(home, store);
+        return Err(stopped(Some("check"), false, where_machine.as_deref()));
     }
     let stop_flag = events.stop().share();
     let initial_where = crate::admin::record::store::sqlite_machine(home, store);
@@ -202,7 +203,7 @@ pub fn upgrade_with(
                     &paths::store_file(home, store),
                     store,
                 )?;
-                run.local(events, &cancel)
+                run.local(events, &cancel, record.sqlite_machine())
             }
             (StoreRef::Sqlite { .. }, Executor::Worker(worker)) => {
                 run.worker(worker, &record, events, &cancel)
@@ -277,7 +278,12 @@ impl Run<'_> {
     }
 
     /// A sqlite Store whose calls run in this process.
-    fn local(&mut self, events: &mut Events<'_>, cancel: &AtomicBool) -> Outcome {
+    fn local(
+        &mut self,
+        events: &mut Events<'_>,
+        cancel: &AtomicBool,
+        where_machine: Option<&str>,
+    ) -> Outcome {
         let path = paths::store_file(self.home, self.store);
         let request = UpgradeRequest {
             cancel,
@@ -298,7 +304,7 @@ impl Run<'_> {
         let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
-            .map_err(|error| refusal(error, &phase))
+            .map_err(|error| refusal(error, &phase, where_machine))
     }
 
     /// A PostgreSQL Store, from this process: its URL with its login and
@@ -330,7 +336,7 @@ impl Run<'_> {
         let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
-            .map_err(|error| refusal(error, &phase))
+            .map_err(|error| refusal(error, &phase, None))
     }
 
     /// A sqlite Store on another machine: one worker request, its events
@@ -347,7 +353,11 @@ impl Run<'_> {
         cancel: &AtomicBool,
     ) -> Outcome {
         if cancel.load(Ordering::SeqCst) {
-            return Err(stopped(Some(self.op.phase()), false, None));
+            return Err(stopped(
+                Some(self.op.phase()),
+                false,
+                record.sqlite_machine(),
+            ));
         }
         let op = self.op.id().to_owned();
         let request = SdkValue::map([
@@ -420,13 +430,13 @@ fn answer(store: &str, report: &UpgradeReport) -> SdkValue {
 }
 
 /// The engine's refusal under its code; a cooperative stop is `Stopped`.
-fn refusal(error: UpgradeError, phase: &str) -> SdkRefusal {
+fn refusal(error: UpgradeError, phase: &str, where_machine: Option<&str>) -> SdkRefusal {
     match error {
         UpgradeError::InUse(message) => refused("InUse", message),
         UpgradeError::Busy(message) => refused("Busy", message),
         UpgradeError::Unsupported(message) => refused("Unsupported", message),
         UpgradeError::Failed(message) => refused("Failed", message),
-        UpgradeError::Stopped => stopped(Some(phase), false, None),
+        UpgradeError::Stopped => stopped(Some(phase), false, where_machine),
         UpgradeError::Unknown(message) => refused("Unknown", message),
     }
 }
@@ -542,14 +552,19 @@ pub fn in_worker(
         cancel: running.flag(),
         failpoint: crash_failpoint(),
     };
-    let report = events.run_phased(None, |tx| {
-        upgrade_sqlite(&file, &request, &mut |phase| {
+    let (report, current_phase) = events.run_phased(None, |tx| {
+        let mut current_phase = String::from("check");
+        let report = upgrade_sqlite(&file, &request, &mut |phase| {
+            current_phase.clear();
+            current_phase.push_str(phase);
             let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
-        })
+        });
+        (report, current_phase)
     });
+    let where_machine = record.sqlite_machine().map(str::to_owned);
     report
         .map(|report| answer(store, &report))
-        .map_err(|error| refusal(error, "check"))
+        .map_err(|error| refusal(error, &current_phase, where_machine.as_deref()))
 }
 
 /// The worker's `store.cancel { op }`: sets the running upgrade's flag and

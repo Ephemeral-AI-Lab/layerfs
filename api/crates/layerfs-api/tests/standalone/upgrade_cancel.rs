@@ -2,7 +2,7 @@
 //! a per-call stop request (`layerfs_api::Stop`) asked as a phase starts,
 //! from the progress event of that phase. In `check`, `convert` or `verify`
 //! the call answers `Stopped` with `detail: { phase, committed: false,
-//! where: null }` and the Store file is unchanged byte for byte (and still
+//! where: HOST_MACHINE }` and the Store file is unchanged byte for byte (and still
 //! upgrades afterwards); asked at `commit` it is no longer read and the call
 //! answers `upgraded`.
 //!
@@ -77,8 +77,8 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
             "{phase}"
         );
         assert_eq!(
-            refused.detail.get("where"),
-            Some(&layerfs_protocol::sdk::SdkValue::Null),
+            refused.detail.get_text("where"),
+            Some(layerfs_home::names::HOST_MACHINE),
             "{phase}"
         );
         assert!(!seen.iter().any(|p| p == "commit"), "{phase}: {seen:?}");

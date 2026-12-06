@@ -35,7 +35,7 @@ use crate::admin::record::settle::{self, Caller, Settled};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::postgresql;
-use crate::backend::sqlite::family::{progress, step_on};
+use crate::backend::sqlite::family::step_on;
 use crate::backend::sqlite::step_request::StoreStep;
 use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
@@ -272,7 +272,8 @@ pub(crate) fn settle(
 /// the run's own record, which a live read shows, is written by the run, not from here.
 pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     if events.stopped() {
-        return Err(stopped(Some("mark"), false, None));
+        let where_machine = crate::admin::record::store::sqlite_machine(home, store);
+        return Err(stopped(Some("mark"), false, where_machine.as_deref()));
     }
     let home = home.to_path_buf();
     let stop_flag = events.stop().share();
@@ -290,6 +291,7 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     settle::touch_stoppable(&home, store, Caller::Compact, Some(&stop_flag))
         .map_err(map_stop)
         .inspect_err(note_refusal)?;
+    crate::data::project::export::sweep_dead_staging(&home, store, None);
     // Dead Store `op`s settle into `last_op` rather than refusing `Unresolved`;
     // a live conflict refuses `Busy`, and `note_refusal` only records bounded
     // refusal metrics without altering what is returned.
@@ -333,8 +335,9 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
         }
         Executor::Worker(mut worker) => {
             if events.stopped() {
-                marker.end(false, false, &Err(stopped(Some("mark"), false, None)));
-                return Err(stopped(Some("mark"), false, None));
+                let refusal = stopped(Some("mark"), false, record.sqlite_machine());
+                marker.end(false, false, &Err(refusal.clone()));
+                return Err(refusal);
             }
             // S6: the rebuild runs on the machine that holds the file. This
             // process keeps the Store's lease while the worker runs it, so a
@@ -609,8 +612,9 @@ fn compact_sqlite(
     worker_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Outcome {
     let stop = worker_stop.unwrap_or_else(|| events.stop().share());
+    let where_machine = record.sqlite_machine();
     if stop.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(stopped(Some("mark"), false, None));
+        return Err(stopped(Some("mark"), false, where_machine));
     }
     let home = home.to_path_buf();
     let path = paths::store_file(&home, store);
@@ -676,7 +680,7 @@ fn compact_sqlite(
                 )
                 .map_err(|error| {
                     if matches!(error, layerfs_history::HistoryError::Stopped) {
-                        return stopped(Some(&last_phase), false, None);
+                        return stopped(Some(&last_phase), false, where_machine);
                     }
                     let refusal =
                         lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id));
@@ -720,6 +724,11 @@ fn compact_postgresql(
     };
     let selection = postgresql::open::selection(&url, schema, synchronous_commit);
     let mut marker = Marker::begin(home, store);
+    if events.stopped() {
+        let refusal = stopped(Some("mark"), false, None);
+        marker.end(false, false, &Err(refusal.clone()));
+        return Err(refusal);
+    }
     let outcome: Outcome = (|| {
         let (owner_pid_start, owner_pid_boot) = match layerfs_home::record::process::me() {
             Some((start, boot)) => (Some(start), Some(boot)),
