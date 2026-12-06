@@ -1,15 +1,20 @@
 //! Settles dead machine operations (`op`) on `record.json` into `last_op`.
 //!
-//! Only dead `start` and `stop` intents are settled here: `machine.start`
-//! and `machine.stop` converge idempotently from the machine's current state,
-//! so settling those does not probe the provider. Dead `create` and `remove`
-//! intents are left for PR2.
-use crate::record::machine::{MachineRecord, START, STOP};
+//! Dead `start` and `stop` intents settle from `record.json` alone; dead
+//! `create` and `remove` intents probe the provider once outside the home
+//! lock within `stop::CHECK` and settle according to whether the provider holds
+//! the VM. If the provider cannot answer, the `op` is left intact and the call
+//! answers `Unavailable` with a `machine doctor` fix.
+use crate::platform as adapters;
+use crate::record::machine::{MachineRecord, CREATE, REMOVE, START, STOP};
 use layerfs_home::disk;
 use layerfs_home::lock::home as lock;
 use layerfs_home::record::intent::Op;
-use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
+use layerfs_home::reply::state::Reason;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::time::Instant;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -18,14 +23,87 @@ pub(crate) struct Settled {
     pub(crate) record: MachineRecord,
 }
 
-/// Decides how a dead `op` on `record` settles, without holding the home lock.
-pub(crate) fn decide(record: &MachineRecord, op: &Op) -> Result<Option<Settled>> {
-    match op.name() {
-        START | STOP => Ok(Some(Settled {
-            record: record.clone().with_last_op(op, "stopped", disk::now_ms()),
-        })),
-        _ => Ok(None),
+pub(crate) enum Decision {
+    Settled(Settled),
+    Unavailable(String),
+    Ignore,
+}
+
+fn settle_from_provider(record: &MachineRecord, op: &Op, state: adapters::State) -> MachineRecord {
+    let now = disk::now_ms();
+    let phase = op.phase();
+    match (op.name(), state == adapters::State::Missing) {
+        (CREATE, true) => record
+            .clone()
+            .broken_as(
+                Reason::Missing,
+                &format!("its create stopped in {phase} before its VM was made"),
+            )
+            .with_last_op(op, "stopped", now),
+        (CREATE, false) => record
+            .clone()
+            .with("state", SdkValue::text("failed"))
+            .broken_as(
+                Reason::Failed,
+                &format!("its create stopped in {phase} after its VM was made"),
+            )
+            .with_last_op(op, "stopped", now),
+        (REMOVE, true) => record
+            .clone()
+            .broken_as(
+                Reason::Missing,
+                &format!("its remove stopped in {phase} after its VM was removed"),
+            )
+            .with_last_op(op, "stopped", now),
+        (REMOVE, false) => {
+            let base = if record.reason().is_none() {
+                record.clone().without("error")
+            } else {
+                record.clone()
+            };
+            base.with_last_op(op, "stopped", now)
+        }
+        _ => record.clone().with_last_op(op, "stopped", now),
     }
+}
+
+pub(crate) fn decide(home: &Path, record: &MachineRecord, op: &Op) -> Decision {
+    match op.name() {
+        START | STOP => Decision::Settled(Settled {
+            record: record.clone().with_last_op(op, "stopped", disk::now_ms()),
+        }),
+        CREATE | REMOVE => {
+            if record.removed().is_some() || record.nameless() {
+                return Decision::Settled(Settled {
+                    record: record.clone().with_last_op(op, "stopped", disk::now_ms()),
+                });
+            }
+            let spec = match crate::record::adapter_spec::provider_spec(home, record) {
+                Ok(spec) => spec,
+                Err(why) => return Decision::Unavailable(why.message),
+            };
+            let deadline = Instant::now() + super::stop::CHECK;
+            match adapters::provider_within(&spec, deadline) {
+                Ok(status) => Decision::Settled(Settled {
+                    record: settle_from_provider(record, op, status.state),
+                }),
+                Err(why) => Decision::Unavailable(why.message),
+            }
+        }
+        _ => Decision::Ignore,
+    }
+}
+
+fn provider_unavailable(name: &str, op: &Op, detail: &str) -> SdkRefusal {
+    let message = format!(
+        "machine {name}'s {} stopped in {} and its provider could not say whether it finished: {detail}",
+        op.word(),
+        op.phase()
+    );
+    with_fix(
+        refused("Unavailable", message),
+        format!("layerfs machine doctor {}", shell_word(name)),
+    )
 }
 
 /// Writes `settled` under the home lock if `record.json` still holds the same
@@ -57,16 +135,16 @@ pub(crate) fn apply(
             current = now;
             op = now_op;
         }
-        let Some(next) = decide(&current, &op)? else {
-            return Ok(Some(current));
+        settled = match decide(home, &current, &op) {
+            Decision::Settled(next) => next,
+            Decision::Unavailable(detail) => return Err(provider_unavailable(name, &op, &detail)),
+            Decision::Ignore => return Ok(Some(current)),
         };
-        settled = next;
     }
 }
 
-/// If machine `name`'s record exists and holds a dead `start`/`stop` intent,
-/// settles it into `last_op` and returns the updated record. Read calls must
-/// never call this.
+/// If machine `name`'s record exists and holds a dead intent, settles it into
+/// `last_op` and returns the updated record. Read calls must never call this.
 pub fn touch(home: &Path, name: &str) -> Result<Option<MachineRecord>> {
     let Some(record) = MachineRecord::read(home, name)? else {
         return Ok(None);
@@ -77,8 +155,9 @@ pub fn touch(home: &Path, name: &str) -> Result<Option<MachineRecord>> {
     if op.owner_alive() {
         return Ok(Some(record));
     }
-    let Some(settled) = decide(&record, &op)? else {
-        return Ok(Some(record));
-    };
-    apply(home, name, record, op, settled)
+    match decide(home, &record, &op) {
+        Decision::Settled(settled) => apply(home, name, record, op, settled),
+        Decision::Unavailable(detail) => Err(provider_unavailable(name, &op, &detail)),
+        Decision::Ignore => Ok(Some(record)),
+    }
 }

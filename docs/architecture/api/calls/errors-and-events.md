@@ -70,7 +70,7 @@ worker frame keeps them, and `refusal::value` lifts them out.
 | `Exists`, `NameTaken`, `ReservedName` | a name is taken or reserved; a database already connected | [`postgresql/connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
 | `InUse` | held: running Sandboxes, processes with the Store open, Stores on a machine | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs), [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) |
 | `Busy` | another operation runs on the entity (`detail {entity, phase, op}`), no daemon connection came free, or a Store's writable open met SQLite's busy lock before any effect (the open wrote nothing, so the caller may repeat the call); nothing was attempted | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
-| `Unresolved` | an earlier `machine.create`/`remove` ended `Unknown` and its process is gone, or a Sandbox keeps `machine_stop_unknown` while its machine runs; dead Store, Sandbox (`create`/`remove`), and `machine.start`/`stop` ops settle into `last_op` on the next write instead | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
+| `Unresolved` | an earlier Sandbox or `project.init` operation ended `Unknown` and its process is gone; dead Store ops and dead machine ops (`create`/`remove`/`start`/`stop`) settle into `last_op` on the next write instead | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
 | `Conflict`, `HeadMoved` | a merge or Commit conflict, or the Branch head moved; for `backup.restore`, the Store changed since its last transfer | [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
 | `Dirty`, `MountsActive` | unmount with uncommitted changes; `project.delete` while a Workspace of the project is mounted (`sandbox.remove` without `--force` while one is mounted is `InUse` itself) | [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs), [`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs), [`remove.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs) |
 | `Capacity` | no room: a full Sandbox (16 Workspaces), a full disk (`detail {needed, free}`), a bounded engine limit | [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs), [`backend/sqlite/move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs) |
@@ -80,7 +80,7 @@ worker frame keeps them, and `refusal::value` lifts them out.
 | `Unavailable`, `Denied` | a server, bucket, worker or host cannot be reached, or refused the login or secret | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs) |
 | `StaleSandbox`, `NoStore`, `Unauthorized`, `UnknownMethod` | a saved daemon not ready; a Store file missing where it should be; a Sandbox record not owned by this user or not private; an operation no one serves | [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs) |
 | `Failed` | tried and did not happen, or no code of its own (`outcome::failed`); whatever exists is kept | [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) |
-| `Stopped` | stopped by the caller's per-call stop request (or the first `SIGINT`/`SIGTERM` in the `layerfs` CLI on a stoppable call: `store.move`, `store.compact`, `store.upgrade`, `backup.create`, `backup.restore`, `project.init`, `project.export`; a second signal before answering exits at once without answering) at a checkpoint before COMMIT or install (or during `store.move`'s `retire` after `record`), before entering `boot` in `machine.start`, `stop` in `machine.stop`/`sandbox.remove`, `start` in `sandbox.create`, or in `send`/before `unpack` during `machine.load_image` or `sandbox.create --image`; `detail` holds `{ phase, committed, where }` (`where` is the target machine for `machine.*` and `sandbox.*` calls, the machine a sqlite Store lives on after stopping — `from` before `record` and `to` from `retire` on for `store.move`, and the Store's machine for `store.compact`, `store.upgrade`, `backup.create`, `backup.restore` over an existing Store, and sqlite `project.init` — and `null` for PostgreSQL Stores, a new-Store `backup.restore` before install, `project.export`, and calls without a Store machine) | [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs), [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs) |
+| `Stopped` | stopped by the caller's per-call stop request (or the first `SIGINT`/`SIGTERM` in the `layerfs` CLI on a stoppable call: `store.move`, `store.compact`, `store.upgrade`, `backup.create`, `backup.restore`, `project.init`, `project.export`, `machine.create`, `machine.start`, `machine.stop`, `machine.remove`; a second signal before answering exits at once without answering) at a checkpoint before COMMIT or install (or during `store.move`'s `retire` after `record`), or before entering `boot` in `machine.create`/`machine.start`, `stop` in `machine.stop`, or `delete` in `machine.remove`; `detail` holds `{ phase, committed, where }` (`where` is the target machine for `machine.*`, the machine a sqlite Store lives on after stopping — `from` before `record` and `to` from `retire` on for `store.move`, and the Store's machine for `store.compact`, `store.upgrade`, `backup.create`, `backup.restore` over an existing Store, and sqlite `project.init` — and `null` for PostgreSQL Stores, a new-Store `backup.restore` before install, `project.export`, and calls without a Store machine) | [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs), [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs) |
 | `Unknown` | the outcome is not known; a GC call names its durable operation (`detail {entity, phase, op}`, with `phase`/`op` null when none is known) | [Uncertain outcomes](#uncertain-outcomes) |
 
 A daemon refusal of a Workspace call carries the daemon's `ControlCode` as
@@ -117,16 +117,18 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
                                v
                        refusal "Unknown"
                                |
+     +-------------------------+---------------------------+
      | operation with an intent (op)                       | Store call
-     | machine create/remove                               | (file write,
-     v                                                     |  merge, ...)
- record keeps op {uncertain: true}                         v
- + line in log/uncertain.jsonl                   engine keeps the private
-     |                                           Workspace; detail names it
+     | store move/remove, sandbox create/remove            | (file write,
+     |                                                     |  merge, ...)
+     v                                                     v
+ record keeps op {uncertain: true}               engine keeps the private
+ + line in log/uncertain.jsonl                   Workspace; detail names it
+     |
      v  its process gone, later calls on the entity:
- "Unresolved"  --> show: machine get
-                   clear: machine remove
- (dead store, sandbox & machine start/stop ops settle to last_op on next write)
+ "Unresolved"  --> show: sandbox get | project get
+                   clear: sandbox remove | project delete
+ (dead store ops & dead machine ops settle to last_op on next write)
 ```
 
 | Code | Outcome | Source |
@@ -189,7 +191,7 @@ call:
 | `project.export` | `done` the bytes written so far, `total` always null (no prescan) | [`project/export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs) `phase_event` |
 | `store.compact` | bytes during SQLite `build`, else null (periodic `alive_ms` heartbeats when a phase runs > 3 s) | [`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs), [`build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs) |
 | `store.upgrade` | null (`alive_ms` heartbeats at most every 5 s while a phase runs) | [`upgrade.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/upgrade.rs) |
-| `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `machine.load_image`, `sandbox.create`, `sandbox.remove` | the call's phases: `done` those finished, `total` how many there are (`boot` in `machine.start`, `stop` in `machine.stop` and `sandbox.remove`, `start` in `sandbox.create`, and `unpack` in `machine.load_image` are marked `commit` and emit `alive_ms` heartbeats while blocking, along with `export`; a copied image's `send` counts bytes and checks cooperative stop) | [`src/lifecycle/progress.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/progress.rs) `Phases` |
+| `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `machine.load_image`, `sandbox.create`, `sandbox.remove` | the call's phases: `done` those finished, `total` how many there are (`boot` in `machine.create`/`machine.start`, `stop` in `machine.stop`, and `delete` in `machine.remove` are marked `commit` and emit `alive_ms` heartbeats while blocking; a copied image's `send` counts bytes) | [`src/lifecycle/progress.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/progress.rs) `Phases` |
 | `home.doctor`, `project.doctor`, `sandbox.doctor`, `machine.doctor`, `store.doctor` | things checked; each event adds `node`, the finished check | [`doctor/runner.rs`](../../../../control/crates/layerfs-inspect/src/doctor/runner.rs) `finished` |
 | `workspace.exec` | `{ phase: "start", done: 0, total: 1, exec }`, once, before the command starts; `exec` is the id `workspace.cancel --exec` takes | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
 
@@ -202,13 +204,13 @@ call:
 | `store.upgrade` | SQLite: `check`, `convert`, `verify`, `commit`; PostgreSQL: `check`, `convert` (the server runs the rest in one message). `commit` is the point of no return: a cancel is no longer read, and a front end disables Cancel there; a Store already current sends `check` alone |
 | `backup.create` | `check`, `snapshot`, `send` (from a machine to this computer), `hash`, `upload` |
 | `backup.restore` | `check`, `download`, `verify`, `install` |
-| `machine.load_image` | `inspect`, `lock`, `export` (`alive_ms` heartbeats), `send` (cooperative stop checks), `unpack` (`commit`, `alive_ms` heartbeats) |
+| `machine.load_image` | `inspect`, `lock`, `export`, `send`, `unpack` |
 | `machine.start` | `bundle`, `image` (a docker machine loading the bundle's image), `boot` (`commit`, `alive_ms` heartbeats), `worker` |
 | `machine.stop` | `check`, `stop` (`commit`, `alive_ms` heartbeats) |
-| `machine.create` | `bundle`, `boot`, `worker` |
-| `machine.remove` | `check`, `delete` |
-| `sandbox.create` | with `--image`, the copy's `inspect`, `lock`, `export`, `send`, `unpack`; then `start` (`commit`, `alive_ms` heartbeats, pre-commit cooperative stop) |
-| `sandbox.remove` | `cancel` (with `--force`), `stop` (`commit`, `alive_ms` heartbeats, pre-commit cooperative stop), `delete` |
+| `machine.create` | `bundle`, `boot` (`commit`, `alive_ms` heartbeats), `worker` |
+| `machine.remove` | `check`, `delete` (`commit`, `alive_ms` heartbeats) |
+| `sandbox.create` | with `--image`, the copy's `inspect`, `lock`, `export`, `send`, `unpack`; then `start` and, with `--mount`, `mount` |
+| `sandbox.remove` | `cancel` (with `--force`), `stop`, `delete` |
 | `home.doctor` | `self`, then `machines`, `stores`, `buckets` |
 
 Null means unknown or not counted. Only the worker route of `project.init`

@@ -65,12 +65,12 @@ pub(super) fn bring_up(
     related: Related,
     events: &mut Events<'_>,
 ) -> Result<bool> {
+    super::settle::touch(home, name)?;
     let record = machine_of(home, name)?;
     let kind = record.platform()?;
     if kind.route(HostOs::current()) == Route::InProcess {
         return Ok(false);
     }
-    super::settle::touch(home, name)?;
     if answers(home, name, &record, related)? == Answer::Ready {
         return Ok(false);
     }

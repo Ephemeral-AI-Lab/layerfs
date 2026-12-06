@@ -136,26 +136,51 @@ fn a_machine_being_removed_is_used_by_no_call() {
     assert_eq!(shown.get_text("phase"), Some("delete"));
     assert_eq!(shown.get_text("started_at"), Some("1970-01-01T00:00:00Z"));
     assert!(shown.get("owner").is_none(), "{shown:?}");
-    // a remover that is gone after a certain outcome holds nothing
+    // a dead remover is no longer `Busy`: `machine_of` refuses `Unavailable`
+    // until settled, `machine.get` ignores the dead op, and write calls
+    // probe the provider first (settling or refusing `Unavailable` with the
+    // doctor fix when the provider cannot answer).
     lima(
         &home,
         "dev",
         &[("op", op("machine.remove", dead_pid(), false))],
     );
-    call(
-        &home,
+    let refused = layerfs_machine::machine_of(&home, "dev").unwrap_err();
+    assert_eq!(refused.code, "Unavailable", "{refused:?}");
+    assert_eq!(
+        refused.detail.get_text("fix"),
+        Some("layerfs machine remove dev")
+    );
+    let got = call(&home, "machine.get", &[("machine", t("dev"))]).unwrap();
+    assert_eq!(got.get_text("state"), Some("stopped"), "{got:?}");
+    match layerfs_api::call(
+        Some(crate::root::root_of(&home)),
         "machine.update",
-        &[("machine", t("dev")), ("image", t("/x.tar"))],
-    )
-    .unwrap();
+        SdkValue::map([("machine", t("dev")), ("image", t("/x.tar"))]),
+        &mut |_| {},
+    ) {
+        Err(refusal) => {
+            assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+            assert_eq!(
+                refusal.detail.get_text("fix"),
+                Some("layerfs machine doctor dev")
+            );
+        }
+        Ok(_) => {
+            let record = read_record(&paths::machine_record(&home, "dev"))
+                .unwrap()
+                .expect("the record stays");
+            assert!(record.get("op").is_none(), "{record:?}");
+        }
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
-fn a_gone_owner_s_unknown_outcome_is_unresolved_until_removed() {
+fn a_gone_owner_s_unknown_outcome_reads_broken_until_settled_or_removed() {
     // tools (and `true`) are found on the binary's own PATH
     let _env = crate::env_lock();
-    let home = tempdir("unresolved");
+    let home = tempdir("dead-create");
     home::open(&home).unwrap();
     let lost = op("machine.create", dead_pid(), true);
     lima(
@@ -163,34 +188,63 @@ fn a_gone_owner_s_unknown_outcome_is_unresolved_until_removed() {
         "dev",
         &[("op", lost), ("error", t("lost the reply"))],
     );
-    let (code, message) = call(
-        &home,
-        "machine.update",
-        &[("machine", t("dev")), ("image", t("/x.tar"))],
-    )
-    .unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    assert!(message.contains("`layerfs machine get dev`"), "{message}");
-    assert!(
-        message.contains("`layerfs machine remove dev`"),
-        "{message}"
+    let held = layerfs_machine::machine_of(&home, "dev").unwrap_err();
+    assert_eq!(held.code, "Unavailable", "{held:?}");
+    assert_eq!(
+        held.detail.get_text("fix"),
+        Some("layerfs machine start dev")
     );
+    assert!(held.message.contains("settles"), "{held:?}");
     let got = call(&home, "machine.get", &[("machine", t("dev"))]).unwrap();
     assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-    assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
-    assert_eq!(got.get_text("fix"), Some("layerfs machine remove dev"));
+    assert_eq!(got.get_text("reason"), Some("failed"), "{got:?}");
+    assert_eq!(got.get_text("fix"), Some("layerfs machine start dev"));
     assert_eq!(
         got.get_text("message"),
-        Some("the outcome of its create (phase delete) is not known: lost the reply"),
+        Some("its create stopped before finishing; layerfs machine start dev settles it"),
         "{got:?}"
     );
-    // the remove that clears it is not refused for it: it deletes, or its
-    // delete is refused and the record stays as it was
-    match call(&home, "machine.remove", &[("machine", t("dev"))]) {
-        Err((code, message)) => {
-            assert!(
-                !["Unresolved", "Busy"].contains(&code.as_str()),
-                "{code}: {message}"
+    match layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "machine.update",
+        SdkValue::map([("machine", t("dev")), ("image", t("/x.tar"))]),
+        &mut |_| {},
+    ) {
+        Err(refusal) => {
+            assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+            assert_eq!(
+                refusal.detail.get_text("fix"),
+                Some("layerfs machine doctor dev")
+            );
+        }
+        Ok(_) => {
+            let record = read_record(&paths::machine_record(&home, "dev"))
+                .unwrap()
+                .expect("the record stays");
+            assert!(record.get("op").is_none(), "{record:?}");
+            lima(
+                &home,
+                "dev",
+                &[
+                    ("op", op("machine.create", dead_pid(), true)),
+                    ("error", t("lost the reply")),
+                ],
+            );
+        }
+    }
+    // remove probes the provider first: settles and deletes when answered, or
+    // refuses Unavailable with the doctor fix while keeping `op` untouched.
+    match layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "machine.remove",
+        SdkValue::map([("machine", t("dev"))]),
+        &mut |_| {},
+    ) {
+        Err(refusal) => {
+            assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+            assert_eq!(
+                refusal.detail.get_text("fix"),
+                Some("layerfs machine doctor dev")
             );
             let record = read_record(&paths::machine_record(&home, "dev"))
                 .unwrap()

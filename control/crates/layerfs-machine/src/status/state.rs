@@ -8,9 +8,9 @@
 //! or `stopped`); and,
 //! while the machine is broken, `reason` (a [`Reason`] word) with the
 //! sentence behind it in `error`. In order: a live owner's `op` is `busy`;
-//! a gone owner's uncertain `create` or `remove` `op` is `broken`
-//! `unresolved`; a gone owner's `start`, `stop` or certain `op` is
-//! ignored (a read writes nothing); a platform removed in
+//! a gone owner's unsettled `create` `op` is `broken` `failed`; any other gone
+//! owner's `op` (`remove`, `start`, `stop` or certain `op`) is ignored (a
+//! read writes nothing); a platform removed in
 //! 2.0 is `broken` `unsupported`; a machine whose platform has no provider
 //! (`native`) is always `ready`; a record
 //! with no `vm_name` (an earlier build's) is `broken` `outdated` with the
@@ -24,8 +24,7 @@
 //! `status::inventory::machine_state` asks the platform policy).
 use crate::record::machine::{Holders, MachineRecord, CREATE, REMOVE};
 use layerfs_home::record::intent::{Op, Standing};
-use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::outcome::{with_fix, with_next};
+use layerfs_home::reply::outcome::{refused, shell_word, with_fix, with_next};
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
@@ -66,12 +65,11 @@ pub fn replace_worker(machine: &str, sandboxes: usize) -> String {
     )
 }
 
-/// The call that settles an unresolved `op`: a create or remove is cleared
-/// by `machine remove`; a dead `start` or `stop` settles on the next machine
-/// write.
+/// The call that settles a dead `op`: `machine remove` for a `remove`,
+/// `machine start` for `create`, `start` or `stop`.
 pub fn settle(machine: &str, op: &Op) -> String {
     match op.name() {
-        CREATE | REMOVE => format!(
+        REMOVE => format!(
             "layerfs machine remove {machine}",
             machine = shell_word(machine)
         ),
@@ -168,18 +166,16 @@ impl MachineRecord {
     pub fn status(&self, removed: bool, sandboxes: usize) -> State {
         let name = self.name();
         if let Some(op) = self.op() {
-            match op.standing() {
-                Standing::Running => {
-                    return State::Busy {
-                        name: op.word().to_owned(),
-                        phase: op.phase().to_owned(),
-                        started_ms: op.started_ms(),
-                    }
-                }
-                Standing::Unresolved if matches!(op.name(), CREATE | REMOVE) => {
-                    return State::broken(Reason::Unresolved, Some(&settle(name, &op)))
-                }
-                Standing::Unresolved | Standing::Stale => {}
+            if op.standing() == Standing::Running {
+                return State::Busy {
+                    name: op.word().to_owned(),
+                    phase: op.phase().to_owned(),
+                    started_ms: op.started_ms(),
+                };
+            }
+            if !op.owner_alive() && op.name() == CREATE {
+                let fix = fix(name, Reason::Failed, false, sandboxes);
+                return State::broken(Reason::Failed, fix.as_deref());
             }
         }
         if removed {
@@ -229,8 +225,8 @@ impl MachineRecord {
 
     /// The sentence behind a broken machine's reason, the long form's
     /// `message`: the record's `error`; for an outdated worker with
-    /// Sandboxes on the machine it names how many; for an unresolved
-    /// operation it says its outcome is not known.
+    /// Sandboxes on the machine it names how many; for an unsettled dead
+    /// create it says which phase stopped and what settles it.
     pub fn message(&self, state: &State, sandboxes: usize) -> Option<String> {
         let State::Broken { reason, .. } = state else {
             return None;
@@ -244,41 +240,51 @@ impl MachineRecord {
                 let said = said.unwrap_or_else(|| "its worker is from another build".to_owned());
                 Some(format!("{said}; {}", count(sandboxes)))
             }
-            Reason::Unresolved => {
-                let op = self.op()?;
-                let what = format!(
-                    "the outcome of its {} (phase {}) is not known",
-                    op.word(),
-                    op.phase()
-                );
-                Some(said.map_or(what.clone(), |said| format!("{what}: {said}")))
+            Reason::Failed => {
+                if let Some(op) = self
+                    .op()
+                    .filter(|op| !op.owner_alive() && op.name() == CREATE)
+                {
+                    let fix = settle(self.name(), &op);
+                    let stopped = match op.phase() {
+                        phase @ ("bundle" | "boot" | "worker") => format!("stopped in {phase}"),
+                        _ => "stopped before finishing".to_owned(),
+                    };
+                    return Some(format!("its create {stopped}; {fix} settles it"));
+                }
+                said
             }
             _ => said,
         }
     }
 
     /// Refuses a new operation on the machine while `op` holds it: `Busy`
-    /// while its owner lives, `Unresolved` once a gone owner left its
-    /// outcome unknown, with the call that settles it as `fix`. Either
-    /// names the `op` for the caller's next step.
+    /// while its owner lives, `Unavailable` while an unsettled dead `create`
+    /// or `remove` remains on the record, naming `op` for the caller's next
+    /// step.
     pub(crate) fn held_by(&self, op: &Op) -> Result<(), SdkRefusal> {
         let name = self.name();
-        let Err(mut refusal) = op.blocks("machine", name, "machine get", "machine remove") else {
+        if !op.owner_alive() && matches!(op.name(), CREATE | REMOVE) {
+            let fix = settle(name, op);
+            let stopped = match op.phase() {
+                phase @ ("bundle" | "boot" | "worker" | "check" | "delete") => {
+                    format!("stopped in {phase}")
+                }
+                _ => "stopped before finishing".to_owned(),
+            };
+            let message = format!(
+                "machine {name}: its {} {stopped}; the next machine call settles it",
+                op.word()
+            );
+            return Err(with_next(
+                with_fix(refused("Unavailable", message), fix),
+                "op",
+                op.shown(),
+            ));
+        }
+        let Err(refusal) = op.blocks("machine", name, "machine get", "machine remove") else {
             return Ok(());
         };
-        if refusal.code == "Unresolved" {
-            let fix = settle(name, op);
-            if !matches!(op.name(), CREATE | REMOVE) {
-                refusal.message = format!(
-                    "machine {name} has an unresolved {} ({}, phase {}): its outcome is not \
-                     known; `{fix}` observes the machine and settles it",
-                    op.word(),
-                    op.id(),
-                    op.phase()
-                );
-            }
-            refusal = with_fix(refusal, fix);
-        }
         Err(with_next(refusal, "op", op.shown()))
     }
 }

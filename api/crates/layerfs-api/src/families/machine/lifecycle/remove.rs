@@ -25,7 +25,7 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .form(&FORM)
-.phases(&[phase("check"), phase("delete")]);
+.phases(&[phase("check"), phase("delete").commit()]);
 
 /// Runs `machine.remove`: `{ phase, done, total }` events, phases `check`
 /// and `delete`. The machine's own PostgreSQL addresses go with it.

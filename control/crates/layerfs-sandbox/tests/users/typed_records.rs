@@ -221,17 +221,28 @@ mod machines {
                 started_ms: None
             }
         );
-        // a gone owner (id 0): unresolved when uncertain, else ignored
+        // a gone owner (id 0): dead create reads broken failed; dead remove/start/stop are ignored on read
         let unresolved = held("machine.create", 0, true);
         assert_eq!(
             broken(&unresolved.recorded(0)),
-            (Reason::Unresolved, Some("layerfs machine remove dev"))
+            (Reason::Failed, Some("layerfs machine start dev"))
         );
         let lost_start = held("machine.start", 0, true);
         assert_eq!(lost_start.recorded(0), State::Ready);
         let stale = held("machine.remove", 0, false);
         assert_eq!(stale.recorded(0), State::Ready);
-        stale.not_held().unwrap();
+        let dead_remove = stale.not_held().unwrap_err();
+        assert_eq!(dead_remove.code, "Unavailable");
+        assert_eq!(
+            dead_remove.detail.get_text("fix"),
+            Some("layerfs machine remove dev")
+        );
+        let dead_create = unresolved.not_held().unwrap_err();
+        assert_eq!(dead_create.code, "Unavailable");
+        assert_eq!(
+            dead_create.detail.get_text("fix"),
+            Some("layerfs machine start dev")
+        );
         let busy = starting.not_held().unwrap_err();
         assert_eq!(busy.code, "Busy");
         lost_start.not_held().unwrap();
@@ -244,8 +255,9 @@ mod machines {
         assert_eq!(last.get_text("phase"), Some("boot"));
         assert_eq!(last.get_int("at"), Some(42));
         assert_eq!(last.get_text("outcome"), Some("stopped"));
-        // a remove clears an unresolved intent, never a live one
+        // a remove is only blocked while a live owner runs
         unresolved.not_running().unwrap();
+        stale.not_running().unwrap();
         assert_eq!(starting.not_running().unwrap_err().code, "Busy");
         assert!(stale.clone().without_op().op().is_none());
     }

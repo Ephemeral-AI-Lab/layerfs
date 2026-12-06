@@ -95,12 +95,12 @@ record. The built-in host machine and `docker` count as present without a record
 | store | a copy a move did not retire (from the record) | warning | none: the next `layerfs store move <s> <machine>` that moves the Store deletes it first (moving to the current machine answers `unchanged` and keeps it) |
 | store | non-move `leftovers` entry (`backup_staged`, `restore_staging`, `compaction`, `init_staged`, or newer build kind) | warning | `layerfs store compact <s>` for `compaction` / `init_staged` (`layerfs project delete <s>/<p>` when `init_staged` names a project); else none (`backup create` / `backup restore` sweep only their own on-disk staging files) |
 | sandbox | record names no project, or its Store, project or machine is gone | error | `layerfs sandbox remove <x>` |
-| machine | ended owner's uncertain `create` or `remove` `op` (`start`/`stop` settle on next machine write) | error | `layerfs machine remove <m>` (`layerfs_machine::status::state::settle`) |
+| machine | dead `op`s settle into `last_op` on the next machine write (no `home.records` finding) | none (dead `create` reads as `broken` `failed` with `fix: layerfs machine start <m>`) | none |
+| sandbox | ended owner's uncertain `op` | error | `layerfs sandbox remove <x>` |
 
-A live owner's `op` is not a finding; dead Store, Sandbox (`create`/`remove`),
-and `machine.start`/`stop` `op`s are never an `error` finding (they settle to
-`last_op` on the next write), and ended owners' certain ops on machines and
-Sandboxes are ignored too. A running
+A live owner's `op` is not a finding; a dead Store `op` is never an `error`
+finding (it settles to `last_op` on the next call taking the record), and
+ended owners' certain ops on machines and Sandboxes are ignored too. A running
 Store transfer owns its partial copy, so `incoming` is not read while one
 runs; dead Store ops (whether certain or `uncertain: true`) report their move
 leftovers in `leftover` (`records.rs`). `records.rs` `leftover` skips a move copy on the host machine when `incoming` already reports the local `store.sqlite.incoming` file on disk for the same target; `extra_leftovers` reports any non-move recorded `leftovers` entries (also on PostgreSQL Stores). `store.doctor`'s `store.operation` (`leftovers.rs`) reports all `settle::visible` entries (`store_copy`, `partial`, `backup_staged`, `restore_staging`, `compaction`, `init_staged`, and unknown kinds), dead move leftovers, legacy transfer fields, and local `store.sqlite.incoming` (attaching `path` without duplicating a host `partial` entry). Source:

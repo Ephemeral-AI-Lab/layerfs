@@ -7047,7 +7047,7 @@
       "long": "{\"ok\":true,\"outcome\":\"created\",\"machine\":\"lab\",\"platform\":\"lima\",\"backend\":\"namespaces\",\"cpus\":2,\"memory_bytes\":4294967296,\"disk_bytes\":21474836480,\"image\":null,\"os_image\":null,\"created_at\":\"2026-11-18T09:16:59Z\"}"
      },
      "dropped": [],
-     "new_work": "The {phase, done, total} events with the three phase names replace today's {stage, state, elapsed_ms} and {phase: create, machine} events. Nothing else is new: the `op` is recorded today as machine.create and is shown as name `create`."
+     "new_work": "The {phase, done, total} events with the three phase names replace today's {stage, state, elapsed_ms} and {phase: create, machine} events (`boot` is marked as the commit phase, emits `alive_ms` heartbeats, and supports cooperative stop at `bundle`). A dead or uncertain `machine.create` reads as `broken` `failed` (`fix: layerfs machine start <machine>`) and settles into `last_op` on the next machine write by probing the provider within 10 s (`reason: missing` when uncommitted and taken over on rerun, or `state: failed` when committed and converged by matching rerun via `machine start`; `Unavailable` with `layerfs machine doctor <machine>` when the provider cannot answer)."
     },
     {
      "call": "machine.remove",
@@ -7096,7 +7096,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Progress events on a remove are new: today's call takes no on_progress. Removing the machine's own PostgreSQL addresses is new: today the remove deletes only the machine's folder, so a PostgreSQL Store's record keeps the removed machine's address (`machines.<machine>`), which nothing then uses or cleans. Deleting the home's image copy locks of the machine (`run/image-lock/<machine>/`) is new (v19): today they stay after the machine is gone."
+     "new_work": "Progress events on a remove are new: today's call takes no on_progress; `delete` is marked as the commit phase, emits `alive_ms` heartbeats, and supports cooperative stop at `check`. Dead/uncertain `machine.remove` ops are ignored on reads and settle into `last_op` on the next machine write by probing the provider within 10 s (`reason: missing` when committed, unchanged recorded state when uncommitted; `Unavailable` with `layerfs machine doctor <machine>` when the provider cannot answer). Removing the machine's own PostgreSQL addresses is new: today the remove deletes only the machine's folder, so a PostgreSQL Store's record keeps the removed machine's address (`machines.<machine>`), which nothing then uses or cleans. Deleting the home's image copy locks of the machine (`run/image-lock/<machine>/`) is new (v19): today they stay after the machine is gone."
     },
     {
      "call": "machine.update",

@@ -305,6 +305,11 @@ impl MachineRecord {
         self.without_op().with(LAST_OP, op.last_op(outcome, at_ms))
     }
 
+    /// The settled operation name recorded in [`LAST_OP`], if any.
+    pub fn last_op_name(&self) -> Option<&str> {
+        self.field(LAST_OP).and_then(|op| op.get_text("name"))
+    }
+
     /// The record without field `field`.
     pub fn without(self, field: &str) -> Self {
         let fields = match self.fields {
@@ -315,9 +320,10 @@ impl MachineRecord {
     }
 
     /// Refuses a new operation on the machine while an intent holds it:
-    /// `Busy` while its owner lives, `Unresolved` once a gone owner left a
-    /// `create` or `remove` uncertain. A gone `start` or `stop` does not
-    /// block and settles on the next write.
+    /// `Busy` while its owner lives; `Unavailable` while an unsettled dead
+    /// `create` or `remove` sits on the record (the caller settles it before
+    /// reading the record or taking the home lock). A dead `start` or `stop`
+    /// does not block and settles on the next write.
     pub fn not_held(&self) -> Result<()> {
         match self.op() {
             Some(op) if !op.owner_alive() && matches!(op.name(), START | STOP) => Ok(()),

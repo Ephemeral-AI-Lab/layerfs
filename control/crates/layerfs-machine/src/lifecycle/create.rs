@@ -6,10 +6,11 @@
 //! (`lasting.port`), picked before the VM is made. One attempt: a create
 //! that fails before its VM exists removes what it made, one that fails
 //! after keeps the VM as broken `failed`, and an `Unknown` outcome keeps
-//! everything, its `op` marked uncertain, and is logged. Either kept VM
-//! keeps its recorded port, so `machine start` can start it. Its phases are `bundle`, `boot` and
-//! `worker` (call surface 2.0): the `op` moves through them and each is a
-//! `{ phase, done, total }` event on the caller's stream.
+//! everything, its `op` unowned and uncertain, and is logged; dead `create`
+//! ops read as `broken` `failed` and settle via the provider on the next
+//! machine write. Either kept VM keeps its recorded port, so `machine start`
+//! can start it. Its phases are `bundle`, `boot` (`commit`, emits heartbeats)
+//! and `worker` (call surface 2.0), with cooperative stop before `boot`.
 use super::boot::{endpoint_of, enter};
 use super::progress::Phases;
 use crate::platform::{self as adapters, Code, Platform};
@@ -23,7 +24,7 @@ use layerfs_home::disk::{self, paths};
 use layerfs_home::lock::home as lock;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
 use layerfs_home::reply::state::Reason;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -45,7 +46,9 @@ const NEW_NAME_MAX: usize = 38;
 /// the one before layerfs-project#180, must be no other machine's (its
 /// recorded `vm_name`, else that earlier formula's). Checked under the
 /// home lock, before any effect.
-fn new_name(home: &Path, id: &str, kind: Platform, name: &str) -> Result<()> {
+/// Validates the machine name rules independent of any existing record.
+fn check_name_syntax(home: &Path, id: &str, kind: Platform, name: &str) -> Result<()> {
+    let _ = home;
     layerfs_home::names::MachineName::parse(name)?;
     if layerfs_home::names::BUILT_IN.contains(&name) {
         return Err(refused(
@@ -64,12 +67,20 @@ fn new_name(home: &Path, id: &str, kind: Platform, name: &str) -> Result<()> {
             ),
         ));
     }
-    provider_room(kind, &record::vm_name(id, name), name)?;
-    if paths::machine_dir(home, name).exists() {
+    provider_room(kind, &record::vm_name(id, name), name)
+}
+
+/// A new machine's name: not already claimed (unless `takeover` replaces a
+/// settled `Missing` record), and no punctuation collision with another machine.
+fn check_name_free(home: &Path, id: &str, name: &str, takeover: bool) -> Result<()> {
+    if !takeover && paths::machine_dir(home, name).exists() {
         return Err(refused("Exists", format!("a machine named {name} exists")));
     }
     let wanted = record::vm_name(id, name);
     for other in paths::names(&home.join("machine")).map_err(failed)? {
+        if other == name && takeover {
+            continue;
+        }
         let Some(theirs) = MachineRecord::read(home, &other)? else {
             continue;
         };
@@ -87,6 +98,87 @@ fn new_name(home: &Path, id: &str, kind: Platform, name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    TakeoverMissing,
+    RetryStart,
+    Conflict,
+}
+
+fn classify(home: &Path, name: &str, record: &MachineRecord) -> Existing {
+    if record.reason() == Some(Reason::Missing)
+        && matches!(
+            record.last_op_name(),
+            Some(CREATE | crate::record::machine::REMOVE)
+        )
+    {
+        return Existing::TakeoverMissing;
+    }
+    if record.reason() == Some(Reason::Failed)
+        && record.recorded_state() == Some("failed")
+        && record.last_op_name() == Some(CREATE)
+        && !paths::worker_record(home, name).exists()
+    {
+        return Existing::RetryStart;
+    }
+    Existing::Conflict
+}
+
+fn resolved_os_image(
+    kind: Platform,
+    request: &MachineCreate,
+    bundle: &adapters::Bundle,
+) -> Result<Option<String>> {
+    Ok(match request.os_image.as_deref() {
+        Some(STOCK) => None,
+        Some(image) => Some(image.to_owned()),
+        None => crate::setup::bundle::prepared_os_image(kind, bundle)?,
+    })
+}
+
+fn param_diffs(
+    request: &MachineCreate,
+    kind: Platform,
+    os_image: Option<&str>,
+    existing: &MachineRecord,
+) -> Vec<&'static str> {
+    let mut diffs = Vec::new();
+    if existing.platform_name() != Some(kind.name()) {
+        diffs.push("platform");
+    }
+    let cpus = request.cpus.unwrap_or(record::DEFAULT_CPUS);
+    if existing.int("cpus").unwrap_or(record::DEFAULT_CPUS) != cpus {
+        diffs.push("cpus");
+    }
+    let memory = request.memory.unwrap_or(record::DEFAULT_MEMORY);
+    if existing.int("memory").unwrap_or(record::DEFAULT_MEMORY) != memory {
+        diffs.push("memory");
+    }
+    let disk = request.disk.unwrap_or(record::DEFAULT_DISK);
+    if existing.int("disk").unwrap_or(record::DEFAULT_DISK) != disk {
+        diffs.push("disk");
+    }
+    if existing.image() != request.image.as_deref() {
+        diffs.push("image");
+    }
+    if existing.text("os_image") != os_image {
+        diffs.push("os_image");
+    }
+    diffs
+}
+
+fn different_params(name: &str, diffs: &[&str]) -> SdkRefusal {
+    let word = shell_word(name);
+    let message = format!(
+        "machine {name} exists from a stopped create with different {}; run `layerfs machine start {word}` to start it or `layerfs machine remove {word}` to delete it",
+        diffs.join(", ")
+    );
+    with_fix(
+        refused("Exists", message),
+        format!("layerfs machine start {word}"),
+    )
 }
 
 /// Refuses a name whose VM name `vm` is longer than `kind`'s provider takes
@@ -165,7 +257,7 @@ pub fn create(
     home: &Path,
     events: &mut Events<'_>,
     request: &MachineCreate,
-    _related: Related,
+    related: Related,
 ) -> Outcome {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -178,8 +270,6 @@ pub fn create(
             format!("a {platform} machine is built in"),
         ));
     }
-    // a platform not on this host is refused in the support table's words
-    // (#535 §7.3), before any tool is looked for
     let host = adapters::HostOs::current();
     if let Err(reason) = adapters::sandbox_allowed(kind, host, adapters::StoreKind::Sqlite) {
         return Err(refused("Unsupported", reason));
@@ -191,17 +281,34 @@ pub fn create(
             probe.missing,
         )));
     }
+    let id = home_id(&home)?;
+    check_name_syntax(&home, &id, kind, name)?;
+    if let Some(existing) = super::settle::touch(&home, name)? {
+        existing.not_running()?;
+        match classify(&home, name, &existing) {
+            Existing::RetryStart => {
+                let bundle = bundle()?;
+                let os_image = resolved_os_image(kind, request, &bundle)?;
+                let diffs = param_diffs(request, kind, os_image.as_deref(), &existing);
+                if !diffs.is_empty() {
+                    return Err(different_params(name, &diffs));
+                }
+                super::boot::bring_up(&home, name, related, events)?;
+                return changed(&machine_of(&home, name)?, "created", &ANSWER);
+            }
+            Existing::TakeoverMissing => {}
+            Existing::Conflict => {
+                return Err(refused("Exists", format!("a machine named {name} exists")));
+            }
+        }
+    }
     let mut phases = Phases::new(events, &PHASES);
     phases.begin("bundle");
     let bundle = bundle()?;
     // `stock` is the provider's own image even when a prepared one exists;
     // absent, the prepared image when there is one, else the stock one
-    let os_image = match request.os_image.as_deref() {
-        Some(STOCK) => None,
-        Some(image) => Some(image.to_owned()),
-        None => crate::setup::bundle::prepared_os_image(kind, &bundle)?,
-    };
-    let id = home_id(&home)?;
+    let os_image = resolved_os_image(kind, request, &bundle)?;
+    phases.checkpoint("bundle", name)?;
     // the worker port the VM forwards is recorded with the claim, before
     // the VM is made: a VM a failed create keeps is started on it
     let port = adapters::worker_port().map_err(refusal)?;
@@ -233,21 +340,52 @@ pub fn create(
     if let Some(image) = &request.image {
         fields.push(("image", SdkValue::text(image)));
     }
-    if let Some(image) = os_image {
+    if let Some(image) = os_image.as_deref() {
         fields.push(("os_image", SdkValue::text(image)));
     }
     let fields = fields.into_iter().map(|(n, v)| (n.to_owned(), v));
     let op = Op::begin(CREATE, "bundle", SdkValue::Null)?;
     let record = MachineRecord::from_record(name, SdkValue::Map(fields.collect())).with_op(&op);
-    // claim the name under the lock; the VM is made outside it
-    // Claim the name under the lock; the VM is made outside it. The ordered
-    // incarnation is minted and made durable in the record before the
-    // provider creates or starts the worker, which serves with it: the same
-    // order a later `machine.start` uses, so a created machine's first
-    // mounts are never left without a place proof.
+    let _start = super::boot::start_lock(&home, name)?;
+    let takeover = if let Some(existing) = super::settle::touch(&home, name)? {
+        existing.not_running()?;
+        match classify(&home, name, &existing) {
+            Existing::RetryStart => {
+                let diffs = param_diffs(request, kind, os_image.as_deref(), &existing);
+                if !diffs.is_empty() {
+                    return Err(different_params(name, &diffs));
+                }
+                drop(_start);
+                super::boot::bring_up(&home, name, related, events)?;
+                return changed(&machine_of(&home, name)?, "created", &ANSWER);
+            }
+            Existing::TakeoverMissing => {
+                (related.can_remove)(&home, name)?;
+                let old_spec = record::provider_spec(&home, &existing)?;
+                phases
+                    .run_alive("bundle", || adapters::remove(&old_spec))
+                    .map_err(refusal)?;
+                true
+            }
+            Existing::Conflict => {
+                return Err(refused("Exists", format!("a machine named {name} exists")));
+            }
+        }
+    } else {
+        false
+    };
+    phases.checkpoint("bundle", name)?;
     let spec = {
         let _lock = lock::take(&home)?;
-        new_name(&home, &id, kind, name)?;
+        check_name_free(&home, &id, name, takeover)?;
+        if takeover {
+            match std::fs::remove_dir_all(paths::machine_dir(&home, name)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(failed(err)),
+            }
+            layerfs_home::record::generation::moved(&home);
+        }
         let incarnation = layerfs_home::record::token::ordered_token(&id, "worker", &[]);
         let record = record.with_incarnation(&incarnation);
         record.write(&home)?;
@@ -264,10 +402,14 @@ pub fn create(
             return Err(refusal);
         }
     };
-    // a `machine start` waits for its create
-    let _start = super::boot::start_lock(&home, name)?;
+    if let Err(stopped) = phases.checkpoint("bundle", name) {
+        let _lock = lock::take(&home)?;
+        let _ = std::fs::remove_dir_all(paths::machine_dir(&home, name));
+        layerfs_home::record::generation::moved(&home);
+        return Err(stopped);
+    }
     let op = enter(&home, name, op, "boot", &mut phases)?;
-    let outcome = adapters::create(&spec, &bundle);
+    let outcome = phases.run_alive("boot", || adapters::create(&spec, &bundle));
     let op = match &outcome {
         Ok(running) => match checked(&home, name, op, running, &bundle.dir, &mut phases) {
             Ok(op) => op,
@@ -320,12 +462,15 @@ fn finish(
             changed(&machine_of(home, name)?, "created", &ANSWER)
         }
         Err(error) if error.code == Code::Unknown => {
-            let op = op.as_uncertain();
+            let op = op.as_uncertain().unowned();
             update_record(home, name, |r| {
                 r.with_op(&op).with("error", SdkValue::text(&error.message))
             })?;
             op.log_uncertain(home, "machine", name, &error.message);
-            Err(refusal(error))
+            Err(with_fix(
+                refusal(error),
+                format!("layerfs machine start {}", shell_word(name)),
+            ))
         }
         Err(error) if error.vm_exists => {
             update_record(home, name, |r| {
