@@ -2,6 +2,7 @@
 use super::progress::Shown;
 use crate::admin::open::lease;
 use crate::admin::record::intent;
+use crate::admin::record::settle::{self, Caller};
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::status::get::hex_text;
@@ -87,7 +88,6 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
     }
     record.unblocked()?;
     let driver = bucket_record.driver(&home)?;
-    let expected = expected(&record, bucket, &file);
     let machine = store_ref.machine()?.to_owned();
     let executor = executor::plan(&home, store_ref)?;
     let identity = crate::admin::record::identity::identity_in(&record)?;
@@ -97,6 +97,8 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
     let executor = std::cell::RefCell::new(executor);
     let _lease = lease::hold(&home, store)?;
     let _creating = Creating::take(&home, store)?;
+    let record = settle::touch(&home, store, Caller::Backup)?;
+    let expected = expected(&record, bucket, &file);
     let args = SdkValue::map([
         ("bucket", SdkValue::text(bucket)),
         ("file", SdkValue::text(&file)),
@@ -122,7 +124,24 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
         }
         false => paths::store_dir(&home, store).join("backup.staging"),
     };
-    stale_staging(&home, (store, &machine), &local, &step);
+    let mut cleaned_here = false;
+    for item in settle::leftovers(&record)
+        .into_iter()
+        .filter(|item| item.kind == settle::Kind::BackupStaged)
+    {
+        let result = if item.on == machine {
+            cleaned_here = true;
+            settle::unstage_backup(&home, store, &item.on, Some(&mut executor.borrow_mut()))
+        } else {
+            settle::unstage_backup(&home, store, &item.on, None)
+        };
+        if result.is_ok() {
+            let _ = settle::remove_backup_staged(&home, store, &item.on);
+        }
+    }
+    if !cleaned_here {
+        let _ = settle::unstage_backup(&home, store, &machine, Some(&mut executor.borrow_mut()));
+    }
     let mut staged_any = false;
     let result = (|| {
         check(driver.as_ref(), &object, expected, &home_id)?;
@@ -175,16 +194,29 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
             .map_err(remote_error)?;
         Ok((moved, heads))
     })();
+    let mut staged_left = false;
     if !local_steps {
-        let _ = std::fs::remove_file(&local);
+        if let Err(error) = std::fs::remove_file(&local) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                staged_left = true;
+            }
+        }
     }
-    if staged_any {
-        let _ = step(StoreStep::Unstage);
+    if staged_any && step(StoreStep::Unstage).is_err() {
+        staged_left = true;
     }
     let (moved, heads) = match result {
         Ok(done) => done,
         Err(refusal) => {
-            super::ended::failed(&home, store, &op, (bucket, &file, "create"), &refusal);
+            super::ended::create_failed(
+                &home,
+                store,
+                &op,
+                (bucket, &file),
+                &machine,
+                staged_left,
+                &refusal,
+            );
             return Err(refusal);
         }
     };
@@ -206,31 +238,6 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
                 .unwrap_or_default(),
         ),
     ]))
-}
-
-/// Removes what a killed create of this Store left (spec v20): the copy
-/// fetched from a worker (`store/<s>/backup.staging` in the home), the
-/// snapshot this create stages at `local`, and the snapshot staged beside
-/// the Store on its machine (the `unstage` step). The caller holds the
-/// Store's lease and its [`Creating`] lock, so no create uses any of them
-/// now. One attempt each: what was removed, and a removal that failed, is
-/// a line of the home's `log/sweep.jsonl`; nothing here fails the create.
-fn stale_staging(home: &Path, (store, machine): (&str, &str), local: &Path, step: &Step<'_>) {
-    let log = |path: &Path, outcome| disk::log_swept(home, "backup_staging", path, &outcome);
-    let fetched = paths::store_dir(home, store).join("backup.staging");
-    for path in [fetched.as_path(), local] {
-        match std::fs::remove_file(path) {
-            Ok(()) => log(path, Ok(None)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => log(path, Err(error.to_string())),
-        }
-    }
-    let staged = format!("store/{store}/store.sqlite.backup on machine {machine}");
-    match step(StoreStep::Unstage) {
-        Ok(out) if out.get_bool("removed") => log(Path::new(&staged), Ok(None)),
-        Ok(_) => {}
-        Err(refusal) => log(Path::new(&staged), Err(refusal.message)),
-    }
 }
 
 /// What a killed create left of Store `store` in this process's home (on
@@ -259,7 +266,7 @@ pub(crate) fn stale_here(home: &Path, store: &str) {
 /// at the same path: an `flock` on `store/<s>/backup.lock`, taken without
 /// waiting and held until the create ends (a killed create's goes with it).
 /// A create that takes it removes what a killed one left
-/// ([`stale_staging`]); so does a restore that replaces the Store.
+/// (`settle::unstage_backup`); so does a restore that replaces the Store.
 pub struct Creating(std::fs::File);
 
 impl Creating {

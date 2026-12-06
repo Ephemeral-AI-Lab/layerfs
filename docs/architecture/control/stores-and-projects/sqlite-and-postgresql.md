@@ -80,9 +80,11 @@ running on it is `InUse`
 | a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports it) |
 
 The copy the record names is never touched, and nothing is deleted while
-another operation holds the Store
-([`move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs),
-[`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)).
+another operation holds the Store; [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
+also unifies dead-intent settlement and lazy `leftovers` tracking across
+`store.move`, `backup.create`, `store.compact` (recording `compaction` without
+bypassing engine adoption) and `store.upgrade`
+([`move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs)).
 
 ## PostgreSQL (`postgresql/`)
 

@@ -194,6 +194,9 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
 fn collect_recorded(record: &StoreRecord, machine: &str, found: &mut Vec<Leftover>) {
     let unretired_entry = unretired(record, machine);
     for item in settle::leftovers(record) {
+        if !matches!(item.kind, Kind::StoreCopy | Kind::Partial) {
+            continue;
+        }
         if item.kind == Kind::StoreCopy {
             if let Some(unret) = unretired_entry.as_ref().filter(|u| u.on == item.on) {
                 push_unique(found, unret.clone());

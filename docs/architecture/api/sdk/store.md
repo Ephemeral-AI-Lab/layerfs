@@ -185,9 +185,11 @@ live there is `busy` even when this home's record holds it unresolved after
 a lost reply), or `unknown` with when LayerFS last knew, when the machine or
 worker does not answer. The record is written only when what the read found
 wrong changed (which moves the home's `generation`); `observed_at` goes to
-`store/<store>/observed.json` (keeping the reaches there), which does not. A backup or restore whose
-owner is gone with its outcome unknown is settled here: the `op` is dropped
-and what was tried is written to the bucket row's `attempt`. The `live`
+`store/<store>/observed.json` (keeping the reaches there), which does not. A
+backup whose owner is gone with its outcome unknown (or a stale `backup.create`)
+is settled here via `settle::touch` (`ended::settle`), and a gone owner's
+unresolved `backup.restore` is still settled here: the `op` is dropped and what
+was tried is written to the bucket row's `attempt`. The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup
@@ -723,7 +725,11 @@ run keeps, and the rebuild writes each such pack again without them;
 inode_blocks_bytes}`) reports what the rebuild still kept. A sqlite Store on
 another machine is compacted by that machine's worker, which sends the same
 phases; the call starts no machine. A returned run's record left unresolved
-is adopted and settled by the next `store compact`
+is settled in `record.json` via `settle::touch` (probing `<store>.compact-op` or
+PostgreSQL `gc_op` outside the Store lock and recording `compaction` in
+`leftovers` without deleting compaction bytes outside the writer lane) and then
+adopted and settled under the engine's writer lane by the next `store compact`,
+which clears `compaction` from `leftovers` once confirmed clean
 ([`compact_report.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact_report.rs)).
 Progress phases, sent as each starts with null counts: `mark`, `build`,
 `verify`, `install` (SQLite; an `unchanged` run sends `mark` only), `mark`,
@@ -773,7 +779,9 @@ Brings a Store written in an earlier format in place, in one transaction,
 to the latest format this build writes, keeping everything it holds (#804;
 [`upgrade.rs`](../../../../api/crates/layerfs-api/src/families/store/maintenance/upgrade.rs), one
 call of [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs)
-`upgrade`). Nothing else converts a Store: open refuses an older one
+`upgrade`). After readiness is confirmed, stale non-unresolved operations are
+settled via `settle::touch`, while an `Unresolved` upgrade stays for `adopt` /
+`Run::end`. Nothing else converts a Store: open refuses an older one
 (`OldStore`, whose `fix` names this call when a step exists). The steps
 today: SQLite 2 → 3 and PostgreSQL 3 → 4. It runs where the Store's record
 says: a sqlite Store on the host machine in this process, on another machine in that

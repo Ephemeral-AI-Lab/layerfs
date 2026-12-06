@@ -207,8 +207,11 @@ total}`: `check` (the bucket holds what this home expects), `snapshot`
 bytes), `hash`, `upload` (bytes); at most one byte update per 250 ms, each
 phase's exact last count before the next starts
 ([`jobs/progress.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/progress.rs)).
-The stage is removed afterwards; one a killed backup left is a `home
-leftovers` entry of kind `backup_staging`. Before its first upload request the
+The stage is removed afterwards; a staged snapshot or local staging file a
+failed or killed `backup.create` left past `check` is settled through
+`settle` (`backup_staged` in the Store record's `leftovers`, alongside
+`backup_staging` in `home leftovers`) and cleaned lazily by the next
+`backup.create`, `store.move` or `store.remove`. Before its first upload request the
 link names the copy it is about to send (`sending`), so a backup killed,
 or whose answer is lost, after its upload replaced the bucket's copy
 leaves that copy known: the next `backup create` replaces it instead of
@@ -224,7 +227,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
-| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` settles it |
+| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` or the next `backup create` settles it |
 
 ### backup.restore
 

@@ -1,13 +1,15 @@
-//! Settle and lazy leftover cleanup for `store.move` (#225 step 2):
-//! a dead owner's move intent is decided from record truth without byte I/O,
-//! recording leftovers in `leftovers` to be deleted lazily in maintenance calls.
+//! Settle and lazy leftover cleanup for Store operations (#225 step 2):
+//! a dead owner's intent is decided from record or status truth without byte
+//! deletion, recording leftovers in `leftovers` to be deleted lazily in
+//! maintenance calls (`compaction` artifacts stay owned by `store.compact` under
+//! its writer lane).
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{begin, ended, step_on};
 use crate::backend::sqlite::step_request::StoreStep;
 use crate::Related;
-use layerfs_home::disk::{paths, with_field};
+use layerfs_home::disk::{self, paths, with_field};
 use layerfs_home::record::intent::{self as op, Op, Standing};
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -24,6 +26,10 @@ pub enum Kind {
     StoreCopy,
     /// Partial transfer file (`store.sqlite.incoming` or worker folder).
     Partial,
+    /// Staged backup snapshot (`store.sqlite.backup` or `backup.staging`).
+    BackupStaged,
+    /// Interrupted compaction artifacts beside the Store (`<store>.compact*`).
+    Compaction,
 }
 
 impl Kind {
@@ -31,6 +37,8 @@ impl Kind {
         match self {
             Self::StoreCopy => "store_copy",
             Self::Partial => "partial",
+            Self::BackupStaged => "backup_staged",
+            Self::Compaction => "compaction",
         }
     }
 
@@ -38,6 +46,8 @@ impl Kind {
         match text {
             "store_copy" => Some(Self::StoreCopy),
             "partial" => Some(Self::Partial),
+            "backup_staged" => Some(Self::BackupStaged),
+            "compaction" => Some(Self::Compaction),
             _ => None,
         }
     }
@@ -86,6 +96,10 @@ pub(crate) struct Settled {
 pub(crate) enum Caller {
     Move,
     Remove,
+    Compact,
+    Upgrade,
+    Backup,
+    LiveRead,
 }
 
 /// Decoded `leftovers` entries on `record`.
@@ -127,38 +141,136 @@ pub(crate) fn remove_leftover(record: StoreRecord, by: &str) -> StoreRecord {
     }
 }
 
-fn decide(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
+pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
+    let mut items = leftovers(&record);
+    let before = items.len();
+    items.retain(|item| item.kind != kind);
+    if items.len() == before {
+        record
+    } else {
+        with_leftovers(record, &items)
+    }
+}
+
+pub(crate) fn remove_backup_staged(home: &Path, store: &str, on: &str) -> Result<()> {
+    let _store = store::lock(home, store)?;
+    let now = StoreRecord::of(home, store)?;
+    let mut entries = leftovers(&now);
+    let before = entries.len();
+    entries.retain(|item| !(item.kind == Kind::BackupStaged && item.on == on));
+    if entries.len() != before {
+        with_leftovers(now, &entries).write(home)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decide(home: &Path, record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE {
         return Ok(None);
     }
     match op.name() {
         name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
+        intent::BACKUP => crate::backup::jobs::ended::settle(record, op),
+        intent::COMPACT => crate::admin::maintenance::compact::settle(home, record, op),
+        intent::UPGRADE => crate::admin::maintenance::upgrade::settle(record, op),
         _ => Ok(None),
     }
 }
 
+fn apply_settled(
+    home: &Path,
+    store: &str,
+    id: &str,
+    before: &StoreRecord,
+    settled: Settled,
+) -> Result<StoreRecord> {
+    let _store = store::lock(home, store)?;
+    let current = StoreRecord::of(home, store)?;
+    let Some(cur_op) = current.op().filter(|cur| cur.id() == id) else {
+        return Ok(current);
+    };
+    if cur_op.owner_alive() || cur_op.phase() == intent::WORKER_CLOSE {
+        return Ok(current);
+    }
+    let (record, left) = if current.to_record() == before.to_record() {
+        (settled.record, settled.left)
+    } else {
+        let fresh = match cur_op.name() {
+            intent::BACKUP => crate::backup::jobs::ended::settle(&current, &cur_op)?,
+            name if intent::is_move(name) => {
+                crate::backend::sqlite::move_leftover::settle(&current, &cur_op)?
+            }
+            intent::UPGRADE => crate::admin::maintenance::upgrade::settle(&current, &cur_op)?,
+            _ => None,
+        };
+        match fresh {
+            Some(s) => (s.record, s.left),
+            None => (current, settled.left),
+        }
+    };
+    apply_locked_record(home, record, left)
+}
+
 fn apply_locked(home: &Path, settled: Settled) -> Result<StoreRecord> {
-    let mut record = settled.record.without(op::FIELD);
-    for item in settled.left {
+    apply_locked_record(home, settled.record, settled.left)
+}
+
+fn apply_locked_record(
+    home: &Path,
+    record: StoreRecord,
+    left: Vec<Leftover>,
+) -> Result<StoreRecord> {
+    let mut record = record.without(op::FIELD);
+    for item in left {
         record = add_leftover(record, item);
     }
     record.write(home)?;
     Ok(record)
 }
 
-/// Settles only dead `Stale` move intents; `Unresolved` intents stay on the
-/// record until cleanup succeeds so a failed recovery keeps blocking.
+/// Settles only intents whose existing step-2 clearing caller owns them,
+/// leaving `Unresolved` blocking unchanged until step 3.
 fn settles_now(op: &Op, caller: Caller) -> bool {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE {
         return false;
     }
-    intent::is_move(op.name())
-        && op.standing() == Standing::Stale
-        && matches!(caller, Caller::Move | Caller::Remove)
+    let standing = op.standing();
+    match op.name() {
+        name if intent::is_move(name) => {
+            standing == Standing::Stale
+                && matches!(
+                    caller,
+                    Caller::Move
+                        | Caller::Remove
+                        | Caller::Compact
+                        | Caller::Upgrade
+                        | Caller::Backup
+                )
+        }
+        intent::BACKUP => match standing {
+            Standing::Stale => true,
+            Standing::Unresolved => matches!(caller, Caller::Backup | Caller::LiveRead),
+            Standing::Running => false,
+        },
+        intent::COMPACT => caller == Caller::Compact,
+        intent::UPGRADE => {
+            standing == Standing::Stale
+                && matches!(
+                    caller,
+                    Caller::Move
+                        | Caller::Remove
+                        | Caller::Compact
+                        | Caller::Upgrade
+                        | Caller::Backup
+                )
+        }
+        _ => false,
+    }
 }
 
-/// Settles any dead `Stale` move intent that `caller` clears now, taking the
-/// Store lock only when `decide` and record update are needed.
+/// Settles any dead intent that `caller` clears now, deciding outside the
+/// Store lock (because compaction status may query a worker) and applying under
+/// the Store lock only while `op.id()` still matches.
 pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRecord> {
     let record = StoreRecord::of(home, store)?;
     let Some(op) = record.op() else {
@@ -167,15 +279,10 @@ pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRec
     if !settles_now(&op, caller) {
         return Ok(record);
     }
-    let _store = store::lock(home, store)?;
-    let record = StoreRecord::of(home, store)?;
-    let Some(op) = record.op().filter(|op| settles_now(op, caller)) else {
+    let Some(settled) = decide(home, &record, &op)? else {
         return Ok(record);
     };
-    let Some(settled) = decide(&record, &op)? else {
-        return Ok(record);
-    };
-    apply_locked(home, settled)
+    apply_settled(home, store, op.id(), &record, settled)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -185,8 +292,25 @@ struct Pending {
     by: Option<String>,
 }
 
+fn same_residue_group(a: Kind, b: Kind) -> bool {
+    matches!(
+        (a, b),
+        (
+            Kind::StoreCopy | Kind::Partial,
+            Kind::StoreCopy | Kind::Partial
+        ) | (Kind::BackupStaged, Kind::BackupStaged)
+            | (Kind::Compaction, Kind::Compaction)
+    )
+}
+
 fn push_pending(items: &mut Vec<Pending>, item: Pending) {
-    if let Some(existing) = items.iter_mut().find(|e| e.on == item.on) {
+    if item.kind == Kind::Compaction {
+        return;
+    }
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|e| e.on == item.on && same_residue_group(e.kind, item.kind))
+    {
         if existing.kind == Kind::Partial && item.kind == Kind::StoreCopy {
             *existing = item;
         }
@@ -248,12 +372,71 @@ fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
     let mut entries = leftovers(&record);
     let before = entries.len();
     entries.retain(|e| {
-        !(e.on == item.on && (item.kind == Kind::StoreCopy || e.kind == Kind::Partial))
+        !(e.on == item.on
+            && (e.kind == item.kind || (item.kind == Kind::StoreCopy && e.kind == Kind::Partial)))
     });
     if entries.len() != before {
         with_leftovers(record, &entries)
     } else {
         record
+    }
+}
+
+/// Removes local `backup.staging` and runs `StoreStep::Unstage` on `on`
+/// (reusing `executor` when supplied), logging swept or failed paths to
+/// `sweep.jsonl`.
+pub(crate) fn unstage_backup(
+    home: &Path,
+    store: &str,
+    on: &str,
+    executor: Option<&mut Executor>,
+) -> Result<()> {
+    let fetched = paths::store_dir(home, store).join("backup.staging");
+    match std::fs::remove_file(&fetched) {
+        Ok(()) => disk::log_swept(home, "backup_staging", &fetched, &Ok(None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            disk::log_swept(home, "backup_staging", &fetched, &Err(e.to_string()));
+            return Err(failed(e));
+        }
+    }
+    let mut owned;
+    let exec = match executor {
+        Some(exec) => exec,
+        None => {
+            owned = executor::on_machine(home, on)?;
+            if let Executor::Worker(worker) = &mut owned {
+                worker.ready()?;
+            }
+            &mut owned
+        }
+    };
+    let staged_label = match exec {
+        Executor::Local => {
+            let mut path = paths::store_file(home, store).into_os_string();
+            path.push(".backup");
+            std::path::PathBuf::from(path)
+        }
+        Executor::Worker(_) => {
+            std::path::PathBuf::from(format!("store/{store}/store.sqlite.backup on machine {on}"))
+        }
+    };
+    match step_on(home, exec, store, StoreStep::Unstage) {
+        Ok(out) => {
+            if out.get_bool("removed") {
+                disk::log_swept(home, "backup_staging", &staged_label, &Ok(None));
+            }
+            Ok(())
+        }
+        Err(refusal) => {
+            disk::log_swept(
+                home,
+                "backup_staging",
+                &staged_label,
+                &Err(refusal.message.clone()),
+            );
+            Err(refusal)
+        }
     }
 }
 
@@ -295,6 +478,19 @@ fn clean_items(
         let last_item = idx + 1 == items.len();
         let current = StoreRecord::of(home, store)?;
         check_held(&current, store, held)?;
+        if item.kind == Kind::BackupStaged {
+            let _creating = crate::backup::jobs::create::Creating::take(home, store)?;
+            unstage_backup(home, store, &item.on, None)?;
+            drop(_creating);
+            let _store = store::lock(home, store)?;
+            let mut now = StoreRecord::of(home, store)?;
+            if last_item && held.is_some_and(|h| now.op().is_some_and(|cur| cur.id() == h.id())) {
+                now = now.without(op::FIELD);
+            }
+            now = remove_pending_entry(now, item);
+            now.write(home)?;
+            continue;
+        }
         let machine = current.machine()?;
         // Never delete the copy on the machine the Store record currently names.
         if machine == item.on {
