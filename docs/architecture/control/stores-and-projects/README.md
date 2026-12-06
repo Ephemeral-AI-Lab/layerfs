@@ -22,8 +22,9 @@ this process has open, and moves or removes a sqlite Store's file.
       |
  resolve::target     store/<s>/record.json + project record
       |              (NoSuchStore, NoSuchProject)
- store_call          record.unblocked()  (Busy) -> settle::settle_dead
-                     lease::claim under store/<s>/lock
+ store_call          record.unblocked()  (Busy); settle::settle_dead once:
+                     host_worker (enter_host / prepared), else lease::claim
+                     under store/<s>/lock
       |
       +-- StoreRef::Postgres --> this process: URL from the record,
       |                          its user and saved password put in now
