@@ -113,19 +113,6 @@ pub struct VisibleLeftover {
     pub at: Option<i64>,
 }
 
-fn push_visible(items: &mut Vec<VisibleLeftover>, item: VisibleLeftover) {
-    if let Some(existing) = items
-        .iter_mut()
-        .find(|e| e.kind == item.kind && e.on == item.on)
-    {
-        if existing.by.is_none() && item.by.is_some() {
-            *existing = item;
-        }
-    } else {
-        items.push(item);
-    }
-}
-
 /// Read-only view of leftover residues implied by `record` without byte I/O
 /// or record mutation.
 pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
@@ -140,15 +127,12 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
         if !entry.by.is_empty() && running_id == Some(entry.by.as_str()) {
             continue;
         }
-        push_visible(
-            &mut items,
-            VisibleLeftover {
-                kind: entry.kind,
-                on: entry.on,
-                by: (!entry.by.is_empty()).then_some(entry.by),
-                at: Some(entry.at),
-            },
-        );
+        items.push(VisibleLeftover {
+            kind: entry.kind,
+            on: entry.on,
+            by: (!entry.by.is_empty()).then_some(entry.by),
+            at: Some(entry.at),
+        });
     }
     if let Some(op) = op.as_ref().filter(|op| {
         op.standing() == Standing::Stale
@@ -158,44 +142,46 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
     }) {
         if let Ok(Some(settled)) = crate::backend::sqlite::move_leftover::settle(record, op) {
             for left in settled.left {
-                push_visible(
-                    &mut items,
-                    VisibleLeftover {
-                        kind: left.kind.as_str().to_owned(),
+                let kind = left.kind.as_str();
+                if !items.iter().any(|e| {
+                    e.kind == kind && e.on == left.on && e.by.as_deref() == Some(left.by.as_str())
+                }) {
+                    items.push(VisibleLeftover {
+                        kind: kind.to_owned(),
                         on: left.on,
                         by: Some(left.by),
                         at: Some(left.at),
-                    },
-                );
+                    });
+                }
             }
         }
     }
     if standing != Some(Standing::Running) && standing != Some(Standing::Unresolved) {
         if let Some(on) = record.text("incoming_on") {
-            push_visible(
-                &mut items,
-                VisibleLeftover {
-                    kind: Kind::Partial.as_str().to_owned(),
+            let kind = Kind::Partial.as_str();
+            if !items.iter().any(|e| e.kind == kind && e.on == on) {
+                items.push(VisibleLeftover {
+                    kind: kind.to_owned(),
                     on: on.to_owned(),
                     by: None,
                     at: None,
-                },
-            );
+                });
+            }
         }
         if let Some(last) = record.field("last_transfer") {
             if last.get("retired") == Some(&SdkValue::Bool(false))
                 && record.machine().ok().as_deref() == last.get_text("to")
             {
                 if let Some(from) = last.get_text("from") {
-                    push_visible(
-                        &mut items,
-                        VisibleLeftover {
-                            kind: Kind::StoreCopy.as_str().to_owned(),
+                    let kind = Kind::StoreCopy.as_str();
+                    if !items.iter().any(|e| e.kind == kind && e.on == from) {
+                        items.push(VisibleLeftover {
+                            kind: kind.to_owned(),
                             on: from.to_owned(),
                             by: None,
                             at: None,
-                        },
-                    );
+                        });
+                    }
                 }
             }
         }
