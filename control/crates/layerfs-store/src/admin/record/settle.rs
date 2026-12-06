@@ -1,7 +1,7 @@
 //! Settle and lazy leftover cleanup for Store operations: decides dead intents
 //! without byte deletion and cleans non-compaction leftovers in maintenance calls.
 use crate::admin::record::intent;
-use crate::admin::record::store::{self, StoreRecord};
+use crate::admin::record::store::{self, StoreRecord, LEFTOVERS};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{begin, ended, step_on};
 use crate::backend::sqlite::step_request::StoreStep;
@@ -13,8 +13,6 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
-
-const LEFTOVERS: &str = "leftovers";
 
 /// Kind of leftover byte residue recorded in `leftovers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +97,112 @@ pub(crate) enum Caller {
     LiveRead,
 }
 
+/// One read-only leftover residue visible on `record`: from `leftovers`
+/// (including kinds owned by other operations or future builds), a dead
+/// `Stale` `store.move` intent, or legacy `incoming_on` / `last_transfer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleLeftover {
+    /// Residue kind (`store_copy`, `partial`, `backup_staged`,
+    /// `restore_staging`, `compaction`, or a newer build's kind).
+    pub kind: String,
+    /// Machine holding the residue (or `bucket`).
+    pub on: String,
+    /// Operation id that recorded it, if known.
+    pub by: Option<String>,
+    /// Recorded timestamp in milliseconds since 1970, if known.
+    pub at: Option<i64>,
+}
+
+fn push_visible(items: &mut Vec<VisibleLeftover>, item: VisibleLeftover) {
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|e| e.kind == item.kind && e.on == item.on)
+    {
+        if existing.by.is_none() && item.by.is_some() {
+            *existing = item;
+        }
+    } else {
+        items.push(item);
+    }
+}
+
+/// Read-only view of leftover residues implied by `record` without byte I/O
+/// or record mutation.
+pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
+    let op = record.op();
+    let standing = op.as_ref().map(Op::standing);
+    let running_id = op
+        .as_ref()
+        .filter(|op| op.standing() == Standing::Running)
+        .map(Op::id);
+    let mut items = Vec::new();
+    for entry in record.leftovers() {
+        if !entry.by.is_empty() && running_id == Some(entry.by.as_str()) {
+            continue;
+        }
+        push_visible(
+            &mut items,
+            VisibleLeftover {
+                kind: entry.kind,
+                on: entry.on,
+                by: (!entry.by.is_empty()).then_some(entry.by),
+                at: Some(entry.at),
+            },
+        );
+    }
+    if let Some(op) = op.as_ref().filter(|op| {
+        op.standing() == Standing::Stale
+            && !op.owner_alive()
+            && op.phase() != intent::WORKER_CLOSE
+            && intent::is_move(op.name())
+    }) {
+        if let Ok(Some(settled)) = crate::backend::sqlite::move_leftover::settle(record, op) {
+            for left in settled.left {
+                push_visible(
+                    &mut items,
+                    VisibleLeftover {
+                        kind: left.kind.as_str().to_owned(),
+                        on: left.on,
+                        by: Some(left.by),
+                        at: Some(left.at),
+                    },
+                );
+            }
+        }
+    }
+    if standing != Some(Standing::Running) && standing != Some(Standing::Unresolved) {
+        if let Some(on) = record.text("incoming_on") {
+            push_visible(
+                &mut items,
+                VisibleLeftover {
+                    kind: Kind::Partial.as_str().to_owned(),
+                    on: on.to_owned(),
+                    by: None,
+                    at: None,
+                },
+            );
+        }
+        if let Some(last) = record.field("last_transfer") {
+            if last.get("retired") == Some(&SdkValue::Bool(false))
+                && record.machine().ok().as_deref() == last.get_text("to")
+            {
+                if let Some(from) = last.get_text("from") {
+                    push_visible(
+                        &mut items,
+                        VisibleLeftover {
+                            kind: Kind::StoreCopy.as_str().to_owned(),
+                            on: from.to_owned(),
+                            by: None,
+                            at: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    items
+}
+
 /// Decoded `leftovers` entries on `record`.
 pub fn leftovers(record: &StoreRecord) -> Vec<Leftover> {
     match record.field(LEFTOVERS) {
@@ -107,34 +211,44 @@ pub fn leftovers(record: &StoreRecord) -> Vec<Leftover> {
     }
 }
 
-fn with_leftovers(record: StoreRecord, items: &[Leftover]) -> StoreRecord {
+fn raw_leftovers(record: &StoreRecord) -> Vec<SdkValue> {
+    match record.field(LEFTOVERS) {
+        Some(SdkValue::List(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn with_raw_leftovers(record: StoreRecord, items: Vec<SdkValue>) -> StoreRecord {
     if items.is_empty() {
         record.without(LEFTOVERS)
     } else {
-        let list = items.iter().map(Leftover::to_record).collect();
-        record.with(LEFTOVERS, SdkValue::List(list))
+        record.with(LEFTOVERS, SdkValue::List(items))
     }
 }
 
-/// Appends `item` unless `(kind, on, by)` is already recorded.
+/// Appends `item` unless `(kind, on, by)` is already recorded, preserving any
+/// unknown `leftovers` entries and extra fields on existing entries.
 pub(crate) fn add_leftover(record: StoreRecord, item: Leftover) -> StoreRecord {
-    let mut items = leftovers(&record);
+    let mut items = raw_leftovers(&record);
+    let kind = item.kind.as_str();
     if !items.iter().any(|existing| {
-        existing.kind == item.kind && existing.on == item.on && existing.by == item.by
+        existing.get_text("kind") == Some(kind)
+            && existing.get_text("on") == Some(item.on.as_str())
+            && existing.get_text("by") == Some(item.by.as_str())
     }) {
-        items.push(item);
+        items.push(item.to_record());
     }
-    with_leftovers(record, &items)
+    with_raw_leftovers(record, items)
 }
 
 pub(crate) fn remove_leftover(record: StoreRecord, by: &str) -> StoreRecord {
-    let mut items = leftovers(&record);
+    let mut items = raw_leftovers(&record);
     let before = items.len();
-    items.retain(|item| item.by != by);
+    items.retain(|item| item.get_text("by") != Some(by));
     if items.len() == before {
         record
     } else {
-        with_leftovers(record, &items)
+        with_raw_leftovers(record, items)
     }
 }
 
@@ -366,14 +480,21 @@ fn is_unretired_source(record: &StoreRecord, on: &str) -> bool {
 }
 
 fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
-    let mut entries = leftovers(&record);
+    let mut entries = raw_leftovers(&record);
     let before = entries.len();
-    entries.retain(|e| {
-        !(e.on == item.on
-            && (e.kind == item.kind || (item.kind == Kind::StoreCopy && e.kind == Kind::Partial)))
+    entries.retain(|entry| {
+        let Some(kind) = entry.get_text("kind").and_then(Kind::parse) else {
+            return true;
+        };
+        let Some(on) = entry.get_text("on") else {
+            return true;
+        };
+        !(on == item.on
+            && (kind == item.kind || (item.kind == Kind::StoreCopy && kind == Kind::Partial)))
+    });
     });
     if entries.len() != before {
-        with_leftovers(record, &entries)
+        with_raw_leftovers(record, entries)
     } else {
         record
     }
