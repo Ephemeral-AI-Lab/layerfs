@@ -190,7 +190,7 @@ key. What `done` and `total` count depends on the call:
 | --- | --- |
 | `project.init` | `check`, `send` (worker Stores only: first `done` 0, then one per 8 MiB of tree records, last `done == total`), `install`, `record` |
 | `project.export` | `prepare`, `export` (at most one per 200 ms, last at the final count), `finalize` (after the staging folder is renamed onto the destination) |
-| `store.move` | `check`, `snapshot`, `send` (8 MiB chunks, [`step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) `CHUNK`), `verify`, `install`, `record`, `retire` |
+| `store.move` | `check`, `snapshot`, `send` (8 MiB chunks, [`step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) `CHUNK`), `verify`, `install`, `record`, `retire` (a Store already on the target machine sends `check` alone) |
 | `store.compact` | SQLite: `mark`, `build`, `verify`, `install` (a run with nothing to rebuild sends `mark` alone); PostgreSQL: `mark`, `build`, `swap`, `cleanup` |
 | `store.upgrade` | SQLite: `check`, `convert`, `verify`, `commit`; PostgreSQL: `check`, `convert` (the server runs the rest in one message). `commit` is the point of no return: a cancel is no longer read, and a front end disables Cancel there; a Store already current sends `check` alone |
 | `backup.create` | `check`, `snapshot`, `send` (from a machine to this computer), `hash`, `upload` |
