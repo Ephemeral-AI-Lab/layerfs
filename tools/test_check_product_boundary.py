@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_product_boundary import (
+    BARE_SPAWN,
     FUSER_GIT,
     RETIRED_NAME,
     RETIRED_NAMES,
@@ -779,6 +780,268 @@ class ProductBoundaryTests(unittest.TestCase):
                 if reasons:
                     reported[str(path.relative_to(root))] = [line for line, _ in reasons]
             self.assertEqual(reported, {"api/mcp/src/server.js": [1000], "api/node/src/index.js": [1000]})
+
+
+class BareThreadStart(unittest.TestCase):
+    """layerfs-project#213: a thread the OS refuses to start must be the call's refusal, so
+    product code never starts one through a path or name that panics on the refusal."""
+
+    def refuses(self, source, lines):
+        """`source` holds a bare thread start at exactly `lines` and nothing else the guard refuses."""
+        self.assertEqual(violations(Path("spawn.rs"), source), [(line, BARE_SPAWN) for line in lines], source)
+
+    def test_paths_and_imported_names_are_refused_at_their_lines(self):
+        for source, lines in (
+            ("fn f() {\n    std::thread::spawn(|| {});\n}", [2]),
+            ("fn f() {\n    ::std :: thread ::\n        spawn(move || 1);\n}", [3]),
+            ("thread::spawn::<_, _>(|| {});", [1]),
+            ("use std::thread::spawn;\nfn f() {\n    spawn(|| {});\n}", [3]),
+            ("use std::thread::spawn as go;\nlet child = go(|| 1);", [2]),
+            ("use std::thread::{scope, spawn as go};\nfn f() { go(|| {}); }", [2]),
+            ("use std::{thread::scope, thread::spawn as go};\nfn f() { go(|| {}); }", [2]),
+            ("use std::thread::*;\nfn f() { spawn(|| {}); }", [2]),
+            ("use std::thread as th;\nth::spawn(|| {});\nth::scope(|s| s.spawn(|| {}));", [2, 3]),
+            ("use std::thread as th;\nuse th::spawn;\nfn f() { spawn(|| {}); }", [3]),
+            (
+                "use std::thread as th;\nuse th::{spawn as go, scope};\nfn f() { go(|| {}); scope(|s| s.spawn(|| {})); }",
+                [3],
+            ),
+            ("use std::thread::spawn;\nfn f() { let start = spawn; start(|| {}); }", [2]),
+            ("use std::thread::spawn as go;\nfn f() { let _ = (go,); }", [2]),
+            ("fn f() { let start = std::thread::spawn; start(|| {}); }", [1]),
+            ("use std::thread::*;\nmod child { use super::spawn as launch; fn f() { launch(|| {}); } }", [2]),
+            ("use std::thread::*;\nmod child { use super::*; fn f() { spawn(|| {}); } }", [2]),
+            ("use std::thread::*;\nmod child { use super::scope as run; fn f() { run(|s| s.spawn(|| {})); } }", [2]),
+            ("fn f() -> std::thread::JoinHandle<()> { return ::std::thread::spawn(|| {}); }", [1]),
+            ("use std::thread::spawn as launch;\nfn f() { self::launch(|| {}); }", [2]),
+            ("use std::thread::spawn as launch;\nmod sub { use super::*; fn f() { launch(|| {}); } }", [2]),
+            ("use std::thread::spawn as launch;\nmod sub { fn f() { super::launch(|| {}); } }", [2]),
+            ("use std::thread as th;\nfn f() { self::th::spawn(|| {}); }", [2]),
+            ("use std::thread::scope as run;\nfn f() { self::run(|s| s.spawn(|| {})); }", [2]),
+            ("use std::thread;\nfn f() { self::thread::spawn(|| {}); }", [2]),
+            ("use std::thread;\nmod child { fn f() { let launch = super::thread::spawn; launch(|| {}); } }", [2]),
+            (
+                "use std::thread;\nmod child { mod thread { pub fn spawn() {} } fn f() { super::thread::spawn(|| {}); } }",
+                [2],
+            ),
+            ("use std::thread;\nfn f() { self::thread::scope(|s| s.spawn(|| {})); }", [2]),
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, lines)
+        # another crate's `thread` module, another crate's `spawn`, sibling-module imports,
+        # shadowed `let` bindings, a definition, or a bare name that is not imported
+        for source in (
+            "tokio::thread::spawn(|| {});",
+            "crate::thread::spawn(|| {});",
+            "foo::std::thread::spawn(|| {});",
+            "use tokio::spawn;\nspawn(async {});",
+            "use std::thread::*;\nfn spawn() {}",
+            "fn f() { let start = spawn; start(|| {}); }",
+            "mod a { use std::thread::spawn; }\nmod b { fn spawn() {} fn f() { spawn(); } }",
+            "mod a { use std::thread::spawn; }\nfn f() { spawn(|| {}); }",
+            "use std::thread::spawn;\nfn f() { let spawn = 1; let _ = spawn; }",
+            "mod a { use std::thread as t; fn f() { use tokio as t; t::spawn(async {}); } }",
+            "use std::thread::spawn as launch;\nfn f() { fn launch() {} launch(); }",
+            "use std::thread::spawn as launch;\nmod sub { fn launch() {} fn f() { launch(); } }",
+            "mod thread { pub fn spawn() {} }\nfn f() { thread::spawn(); }",
+            "fn f() { use std::thread::spawn as launch; }\nfn g() { self::launch(); }",
+            "mod app {\n    mod thread { pub fn spawn() {} }\n    fn f() { thread::spawn(); }\n}",
+            "use std::thread;\nmod app {\n    mod thread { pub fn spawn() {} }\n    fn f() { self::thread::spawn(); }\n}",
+            "struct thread;\nimpl thread { fn spawn() {} }\nfn f() { thread::spawn(); }",
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, [])
+
+    def test_a_scope_parameter_spawn_is_refused_inside_its_closure(self):
+        for source, lines in (
+            ("std::thread::scope(|s| {\n    s.spawn(|| {});\n});", [2]),
+            ("std::thread::scope(|workers| {\n    workers\n        .spawn(|| {});\n});", [3]),
+            ("thread::scope(move |s: &_| s.spawn::<_>(|| 1));", [1]),
+            ("std::thread::scope(move |s: &'scope Scope<'scope>| s.spawn(|| {}));", [1]),
+            (
+                "std::thread::scope(|workers| -> Result<u128, Failure> {\n    workers.spawn(move || 1);\n})",
+                [2],
+            ),
+            ("std::thread::scope(|s| { let wrap = |s: &Other| -> u8 { s.spawn(|| {}); 0 }; s.spawn(|| {}); });", [1]),
+            ("std::thread::scope(|s| s.spawn(|| {}));", [1]),
+            ("std::thread::scope(|s| -> () { s.spawn(|| {}) });", [1]),
+            ("use std::thread::{scope as run, Builder};\nrun(|s| s.spawn(|| {}));", [2]),
+            ("use std::thread::{scope, spawn};scope(|s| s.spawn(|| {}));spawn(|| {});", [1]),
+            ("std::thread::Scope::spawn(&scope, || {});", [1]),
+            (
+                "std::thread::scope(|s| {\n    std::thread::scope(|inner| inner.spawn(|| {}));\n    s.spawn(|| {});\n});",
+                [2, 3],
+            ),
+            # parentheses around closure, expression `else` branch, or inner shadowed closure
+            ("std::thread::scope((|s| s.spawn(|| {})));", [1]),
+            ("std::thread::scope((move |s| s.spawn(|| {})));", [1]),
+            ("fn f(b: bool) { std::thread::scope(|s| if b {} else { s.spawn(|| {}); }); }", [1]),
+            ("std::thread::scope((|s| if true {} else { s.spawn(|| {}); }));", [1]),
+            (
+                'std::thread::scope(|s| {\n    let s = { s.spawn(|| {}); Command::new("true") };\n    s.spawn();\n});',
+                [2],
+            ),
+            # a closure inside that binds the same name again is not the scope
+            ("std::thread::scope(|s| {\n    let other = |s: &Other| s.spawn(|| {});\n    s.spawn(|| {});\n});", [3]),
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, lines)
+        # `spawn_scoped` answers the refusal; outside the closure, another scope's, a `let`/`for`
+        # shadowed binding's, or a process's `spawn` is not a std thread start
+        for source in (
+            "std::thread::scope(|s| s.spawn_scoped(|| {}));",
+            "std::thread::scope(|s| { let thread = Builder::new().spawn_scoped(s, || {}); });",
+            "std::thread::scope(|_| {});",
+            "std::thread::scope(run);",
+            "std::thread::scope(|s| {});\ns.spawn(|| {});",
+            'let scope = Command::new("true");\nscope.spawn()?;',
+            'let workers = Command::new("true");\nworkers.spawn()?;',
+            'std::thread::scope(|s| { let s = Command::new("true"); s.spawn()?; });',
+            'std::thread::scope(|s| { let mut s = Command::new("true"); s.spawn()?; });',
+            "std::thread::scope(|s| { for s in cmds { s.spawn()?; } });",
+            "std::thread::scope(|s| { if let Some(s) = opt { s.spawn()?; } });",
+            "std::thread::scope(|s| { fn helper(s: &Command) { s.spawn(); } });",
+            "rayon::scope(|s| s.spawn(|_, _| {}));",
+            "tokio::thread::scope(|s| s.spawn(async {}));",
+            "fn scope(s: &Scope) { s.spawn(|| {}); }",
+            "use std::thread::scope as run;\nfn f() { let run = fake; run(|s| s.spawn(|| {})); }",
+            "use std::thread::scope as run;\nfn f(run: &FakeScope) { run(|s| s.spawn(|| {})); }",
+            "fn f() { let scope = fake; scope(|s| s.spawn(|| {})); }",
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, [])
+
+    def test_builder_process_and_task_starts_are_allowed(self):
+        for source in (
+            "std::thread::Builder::new().spawn(|| {})?;",
+            'std::thread::Builder::new().name("layerfs-x".into()).spawn_scoped(scope, || {})?;',
+            "let builder = std::thread::Builder::new();\nlet thread = builder.spawn(move || {})?;",
+            'Command::new("ls").spawn()?;',
+            'let mut command = Command::new("ls");\ncommand.spawn()?;',
+            "runtime.spawn(async {});",
+            "tokio::spawn(async {});",
+            "self.spawn(work);",
+            "executor.spawn(task);",
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, [])
+
+    def test_comments_and_literals_hold_no_code(self):
+        for source in (
+            "// std::thread::spawn(|| {})\nfn f() {}",
+            "/* std::thread::spawn(|| {}) */ fn f() {}",
+            "/* a /* std::thread::spawn(|| {}) */ still a comment */ fn f() {}",
+            'fn f() { let text = "std::thread::spawn(|| {})"; }',
+            'fn f() { let text = r#"std::thread::spawn(|| {})"#; }',
+            'fn f() { let bytes = br#"thread::spawn("#; let raw = br##"s.spawn("##; }',
+            'fn f() { let text = cr#"thread::spawn("#; let bytes = b"thread::spawn("; }',
+            'fn f() { let text = c"thread::spawn("; }',
+            'fn f() { let text = r#################"std::thread::spawn(|| {});"#################; }',
+            'fn f() { let text = br#################"std::thread::spawn(|| {});"#################; }',
+            'fn f() { let text = cr#################"std::thread::spawn(|| {});"#################; }',
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, [])
+        # what a literal or a comment shows neither hides nor adds a start
+        for source, lines in (
+            ('fn f() { let text = "a\\"} // spawn("; std::thread::spawn(|| {}); }', [1]),
+            ('fn f() {\n    let text = r#"{\n    }\n    "#;\n    std::thread::spawn(|| {});\n}', [5]),
+            ("fn f() { /* } */ std::thread::spawn(|| {}); // {\n}", [1]),
+            (
+                "fn f<'a>(x: &'a str) -> char {\n    let quote = '\\'';\n    let newline = b'\\\\';\n    std::thread::spawn(|| {});\n    quote\n}",
+                [4],
+            ),
+            ("fn f() { let r#type = '\\u{1F600}'; std::thread::spawn(|| {}); }", [1]),
+        ):
+            with self.subTest(source=source):
+                self.refuses(source, lines)
+
+    def test_test_only_items_keep_their_marker_finding_alone(self):
+        marker = "test-only attribute in product source"
+        for source, expected in (
+            # an external module ends at its `;`: the product code after it is still read
+            ("#[cfg(test)]\nmod foo;\nfn f() {\n    std::thread::spawn(|| {});\n}", [(1, marker), (4, BARE_SPAWN)]),
+            (
+                "#[cfg(test)]\nmod t {\n    fn a() { std::thread::spawn(|| {}); }\n}\nfn f() { std::thread::spawn(|| {}); }",
+                [(1, marker), (5, BARE_SPAWN)],
+            ),
+            (
+                "#[cfg(\n    test\n)]\n#[allow(dead_code)]\nmod t { std::thread::spawn(|| {}); }\nfn f() { std::thread::spawn(|| {}); }",
+                [(1, marker), (6, BARE_SPAWN)],
+            ),
+            ("#[test]\nfn case() { std::thread::spawn(|| {}); }", [(1, marker)]),
+            ("#[tokio::test]\nasync fn case() { std::thread::spawn(|| {}); }", [(1, marker)]),
+            ("#[cfg(test)]\nfn a<T: Send>() { std::thread::spawn(|| {}); }", [(1, marker)]),
+            ("#[cfg(all(test, unix))]\nfn a() { std::thread::spawn(|| {}); }", [(1, marker)]),
+            ("#![cfg(test)]\nfn f() { std::thread::spawn(|| {}); }", [(1, marker)]),
+            (
+                (
+                    "#![allow(dead_code)]\n#![cfg(test)]\nfn a() { std::thread::spawn(|| {}); }\n"
+                    "fn b() { std::thread::spawn(|| {}); }"
+                ),
+                [(2, marker)],
+            ),
+            (
+                (
+                    "mod t {\n    #![cfg(test)]\n    fn a() { std::thread::spawn(|| {}); }\n"
+                    "    fn b() { std::thread::spawn(|| {}); }\n}\nfn after() { std::thread::spawn(|| {}); }"
+                ),
+                [(2, marker), (6, BARE_SPAWN)],
+            ),
+            # an import of a test-only module is not in scope for the product code
+            (
+                "#[cfg(test)]\nmod t { use std::thread::spawn; fn a() { spawn(|| {}); } }\nfn f() { spawn(|| {}); }",
+                [(1, marker)],
+            ),
+            # a statement or an arm: the attribute ends at its `;` or `,`
+            (
+                "fn f() {\n    #[cfg(test)]\n    let x = std::thread::spawn(|| {});\n    std::thread::spawn(|| {});\n}",
+                [(2, marker), (4, BARE_SPAWN)],
+            ),
+            (
+                "fn f() {\n    let x = vec![\n        #[cfg(test)]\n        std::thread::spawn(|| {}),\n        std::thread::spawn(|| {}),\n    ];\n}",
+                [(3, marker), (5, BARE_SPAWN)],
+            ),
+            (
+                "fn f(x: u8) {\n    match x {\n        #[cfg(test)]\n        0 => std::thread::spawn(|| {}),\n        _ => std::thread::spawn(|| {}),\n    }\n}",
+                [(3, marker), (5, BARE_SPAWN)],
+            ),
+            # `any(test, …)` and `not(test)` stay reachable from a product build
+            (
+                '#[cfg(any(test, feature = "checks"))]\nmod m { fn a() { std::thread::spawn(|| {}); } }',
+                [(1, marker), (2, BARE_SPAWN)],
+            ),
+            ("#[cfg(not(test))]\nmod m { fn a() { std::thread::spawn(|| {}); } }", [(1, marker), (2, BARE_SPAWN)]),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(violations(Path("spawn.rs"), source), expected, source)
+
+    def test_only_production_rust_is_read(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            crate = root / "core" / "crates" / "store"
+            for name in (
+                "src/lib.rs",
+                "src/inner/spawn.rs",
+                "sql/schema.sql",
+                "tests/case.rs",
+                "examples/demo.rs",
+                "benches/save.rs",
+                "build.rs",
+            ):
+                path = crate / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("std::thread::spawn(|| {});\n")
+            scanned = {}
+            for path in production_files(root):
+                lines = [line for line, _ in violations(path, path.read_text())]
+                if lines:
+                    scanned[str(path.relative_to(root))] = lines
+            self.assertEqual(
+                scanned, {"core/crates/store/src/inner/spawn.rs": [1], "core/crates/store/src/lib.rs": [1]}
+            )
+            # the rule reads Rust alone
+            self.assertEqual(violations(crate / "sql/schema.sql", "std::thread::spawn(|| {});\n"), [])
 
 
 class LayerBoundaryTests(unittest.TestCase):
