@@ -317,27 +317,41 @@ impl Run<'_> {
             ("op", SdkValue::text(&op)),
         ]);
         let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
-        let mut canceller = worker.clone();
-        std::thread::scope(|scope| {
-            struct Stop<'a>(&'a AtomicBool);
-            impl Drop for Stop<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
+        let mut canceller = Some(worker.clone());
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
             }
+        }
+        std::thread::scope(|scope| {
+            let op_ref = &op;
             // admitted before the request: without the watcher no cancel
             // could reach the run, so one the OS refuses sends none
             std::thread::Builder::new()
                 .name("layerfs-upgrade-watch".into())
-                .spawn_scoped(scope, || {
-                    while !done.load(Ordering::SeqCst) {
-                        if begun.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst) {
-                            let args = SdkValue::map([("op", SdkValue::text(&op))]);
-                            let _ = canceller.call(CANCEL_OP, args, &mut |_| {});
-                            return;
+                .spawn_scoped(scope, || loop {
+                    // `done` is read first: a cancel set before an unwinding
+                    // run stopped the watcher is still sent
+                    let finished = done.load(Ordering::SeqCst);
+                    if begun.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst) {
+                        // one cancel, on a thread nobody joins: a stalled
+                        // cancel socket never holds the run's scope
+                        if let Some(mut worker) = canceller.take() {
+                            let cancel_op = op_ref.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("layerfs-store-upgrade-cancel".into())
+                                .spawn(move || {
+                                    let args = SdkValue::map([("op", SdkValue::text(&cancel_op))]);
+                                    let _ = worker.read(CANCEL_OP, args, executor::READ);
+                                });
                         }
-                        std::thread::sleep(WATCH);
+                        return;
                     }
+                    if finished {
+                        return;
+                    }
+                    std::thread::sleep(WATCH);
                 })
                 .map_err(|error| {
                     refused(
@@ -349,6 +363,8 @@ impl Run<'_> {
                     )
                 })?;
             let _stop = Stop(&done);
+            #[cfg(feature = "store-fault")]
+            crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
             self.dispatched = true;
             worker.call(WORKER_OP, request, &mut |event| {
                 let phase = event.get("progress").and_then(|p| p.get_text("phase"));

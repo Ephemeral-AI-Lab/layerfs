@@ -43,6 +43,10 @@ minio = ["s3_api"]
 # (layerfs-project#177, #179 E): `admin/host_worker` write faults. Never a
 # default feature; only layerfs-api's worker-fault names it.
 worker-fault = []
+# Test-only fault switches for store reaper, worker upgrade, and backup
+# transfer panic recovery tests (#214). Never a default feature; only
+# forwards layerfs-persistence/store-fault, as the boundary guard checks.
+store-fault = ["layerfs-persistence/store-fault"]
 # The host worker's server and the machine reads (host builds only).
 machine = ["layerfs-machine/machine"]
 

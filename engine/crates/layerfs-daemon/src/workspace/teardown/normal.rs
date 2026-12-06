@@ -1,7 +1,7 @@
 //! Normal terminal unmount: reversible probe, complete drain, then Close.
 use super::super::{
     kernel::Kernel,
-    registry::{bound_mut, idle},
+    registry::{bound_mut, idle, CustodyGuard},
     Failure, KernelEvidence, Service, Success,
 };
 use crate::store::BoundWorkspace;
@@ -36,9 +36,13 @@ impl Service {
         // the retained custody would answer: its holder may be gone (#538).
         #[cfg(target_os = "linux")]
         if let Some(retry) = self.take_retryable(token)? {
+            let mut custody = CustodyGuard::arm(self, token);
             let _hold = self.hold_maintenance(token);
-            let retried = self.retry_detach(token, retry)?;
-            return self.unmount_retried(token, retried);
+            let outcome = self
+                .retry_detach(token, retry)
+                .and_then(|retried| self.unmount_retried(token, retried));
+            custody.disarm();
+            return outcome;
         }
         if !control.discard {
             // A writeback Commit published and not installed gets its one
@@ -72,18 +76,39 @@ impl Service {
             self.refuse_unreported(token)?;
         }
         let (workspace, departure, prior) = self.admit_unmount(token, control.discard)?;
-        // only the Linux kernel probe can hand the entry back
+        let mut custody = CustodyGuard::arm(self, token);
+        enum Guarded<'a> {
+            Unattached,
+            Export(super::super::nfs::export::ExportGuard<'a>),
+            #[cfg(target_os = "linux")]
+            Session(super::kernel_detach::SessionGuard<'a>),
+        }
+        let guarded = match departure {
+            Departure::Unattached => Guarded::Unattached,
+            Departure::Export(exported) => Guarded::Export(
+                super::super::nfs::export::ExportGuard::new(self, token, *exported, None),
+            ),
+            #[cfg(target_os = "linux")]
+            Departure::Session(attached) => Guarded::Session(
+                super::kernel_detach::SessionGuard::new(self, token, attached),
+            ),
+        };
         #[cfg(not(target_os = "linux"))]
         let _ = prior;
-        match departure {
-            Departure::Unattached => {}
-            Departure::Export(exported) => return self.unmount_export(token, workspace, *exported),
+        #[cfg(feature = "daemon-fault")]
+        crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::TeardownClose);
+        let outcome = match guarded {
+            Guarded::Unattached => self.close(token, &workspace, None, None, false),
+            Guarded::Export(export_guard) => {
+                self.unmount_export(token, workspace, export_guard, prior)
+            }
             #[cfg(target_os = "linux")]
-            Departure::Session(attached) => {
-                return self.unmount_kernel(token, workspace, *attached, prior)
+            Guarded::Session(session_guard) => {
+                self.unmount_kernel(token, workspace, session_guard, prior)
             }
         };
-        self.close(token, &workspace, None, None, false)
+        custody.disarm();
+        outcome
     }
     fn hold_maintenance(
         &self,
@@ -192,9 +217,29 @@ impl Service {
         forced: Option<ForcedFacts>,
         detached: bool,
     ) -> Result<Receipt, Failure> {
+        #[cfg(target_os = "linux")]
+        let mut kernel_guard = kernel.map(|drained| {
+            super::kernel_detach::DrainedGuard::new(
+                self,
+                token,
+                layerfs_protocol::daemon::TeardownStage::Close,
+                drained,
+                forced.clone(),
+            )
+        });
         match workspace.close() {
-            Ok(()) => Ok(kernel),
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                let kernel = kernel_guard
+                    .as_mut()
+                    .map(super::kernel_detach::DrainedGuard::disarm);
+                Ok(kernel)
+            }
             Err(error) => {
+                #[cfg(target_os = "linux")]
+                let kernel = kernel_guard
+                    .as_mut()
+                    .map(super::kernel_detach::DrainedGuard::disarm);
                 let failure = match error {
                     crate::store::CloseError::Owner(cause) => Failure::Owner(cause),
                     crate::store::CloseError::Intent(cause) => Failure::History(cause),

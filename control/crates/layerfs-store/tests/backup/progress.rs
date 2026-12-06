@@ -4,9 +4,9 @@
 //! runs, each phase ending on its exact count, and a failed transfer ending
 //! on what it moved.
 use layerfs_home::reply::events::Events;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::backup::bucket::progress as bucket;
-use layerfs_store::backup::jobs::progress::Shown;
+use layerfs_store::backup::jobs::progress::{Shown, TransferPanic};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,7 +36,8 @@ fn transfer<T: Send>(work: impl FnOnce() -> T + Send) -> (T, Vec<Seen>) {
     let mut stream = Events::new(&mut sink);
     let value = Shown::new()
         .transfer(&mut stream, work)
-        .expect("the transfer's thread starts");
+        .expect("the transfer's thread starts")
+        .expect("transfer without panic");
     (value, events)
 }
 
@@ -93,7 +94,8 @@ fn counts_are_sent_while_the_transfer_runs() {
             }
             flag.store(true, Ordering::SeqCst);
         })
-        .expect("the transfer's thread starts");
+        .expect("the transfer's thread starts")
+        .expect("transfer without panic");
     let partial: Vec<_> = during
         .iter()
         .filter(|e| e.1.is_some_and(|done| (1..3).contains(&done)))
@@ -117,20 +119,18 @@ fn a_failed_transfer_ends_on_what_it_moved() {
 }
 
 #[test]
-fn a_panic_in_the_transfer_is_resumed_after_its_updates() {
+fn a_panic_in_the_transfer_returns_an_error_after_its_updates() {
     let mut events = Vec::new();
     let mut sink = |event: SdkValue| events.push(seen(&event));
     let mut stream = Events::new(&mut sink);
     let mut shown = Shown::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        shown
-            .transfer(&mut stream, || {
-                bucket::begin("download", Some(8));
-                bucket::add(2);
-                panic!("cut");
-            })
-            .expect("the transfer's thread starts")
-    }));
+    let outcome = shown
+        .transfer(&mut stream, || {
+            bucket::begin("download", Some(8));
+            bucket::add(2);
+            panic!("cut");
+        })
+        .expect("the transfer's thread starts");
     assert!(outcome.is_err());
     assert_eq!(
         events.last(),
@@ -147,7 +147,8 @@ fn the_calls_own_phases_carry_no_bytes_and_are_not_repeated() {
     shown.phase(&mut stream, "check");
     shown
         .transfer(&mut stream, || bucket::begin("install", None))
-        .expect("the transfer's thread starts");
+        .expect("the transfer's thread starts")
+        .expect("transfer without panic");
     shown.phase(&mut stream, "install");
     shown.bytes(&mut stream, "send", 8, None);
     let t = |s: &str| s.to_owned();
@@ -175,8 +176,9 @@ fn limited_copy(copy: &crate::thread_limit::Copy) {
     let mut sink = |_event: SdkValue| sent.set(sent.get() + 1);
     let mut stream = Events::new(&mut sink);
     let mut shown = Shown::new();
-    let said = |outcome: Result<(), layerfs_protocol::sdk::SdkRefusal>| match outcome {
-        Ok(()) => "answered".to_owned(),
+    let said = |outcome: Result<Result<(), TransferPanic>, SdkRefusal>| match outcome {
+        Ok(Ok(())) => "answered".to_owned(),
+        Ok(Err(panic)) => format!("panicked: {}", panic.0),
         Err(refusal) => format!("{}: {}", refusal.code, refusal.message),
     };
     copy.ready();

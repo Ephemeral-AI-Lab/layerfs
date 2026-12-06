@@ -242,6 +242,8 @@ pub(crate) fn upgrade(
                 ))
             })?;
         let _stop = Stop(&done);
+        #[cfg(feature = "store-fault")]
+        crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
         work.round_trips += 1;
         client.batch_execute(&text).map_err(|e| outcome(&e))
     });

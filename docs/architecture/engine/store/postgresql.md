@@ -2062,7 +2062,8 @@ are admitted: a watcher that reads the cancel flag, and a cancel thread that
 waits on a one-shot channel and, once signalled, sends the
 client's cancel token (nobody joins it; its dial is not waited for). A thread
 the OS refused to start is `Failed` naming it ("…; the conversion was not
-sent"): the client is closed and nothing was sent. Before message 2 the flag
+sent"): the client is closed and nothing was sent. A `Drop` guard sets
+`done` if message 2 panics, so the watcher always stops. Before message 2 the flag
 refuses it. The run keeps its own counters: 1 connect, 2 round trips and 1
 write transaction when upgraded; 1, 1, 0 when current.
 

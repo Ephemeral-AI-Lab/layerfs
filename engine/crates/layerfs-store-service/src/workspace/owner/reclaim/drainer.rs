@@ -78,43 +78,89 @@ impl Reclaimer {
         }
         self.work.notify_all();
         let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // A step's panic is caught and retained by its Workspace; a panic
-        // anywhere else on the thread leaves nothing for this stop to report.
+        // Iteration and step panics are caught and recorded so this stop still joins cleanly.
         if let Some(thread) = thread {
             let _ = thread.join();
         }
     }
-    fn run(&self) {
+    fn next_ready(&self) -> Option<RunningGuard<'_>> {
+        let mut queue = self.queue();
         loop {
-            let shared = {
-                let mut queue = self.queue();
-                loop {
-                    if queue.stopping {
-                        return;
-                    }
-                    match queue.ready.pop_front() {
-                        Some(next) => {
-                            if let Some(shared) = next.upgrade() {
-                                queue.running = Some(shared.namespace);
-                                break shared;
-                            }
-                        }
-                        None => {
-                            queue = self.work.wait(queue).unwrap_or_else(|e| e.into_inner());
-                        }
+            if queue.stopping {
+                return None;
+            }
+            match queue.ready.pop_front() {
+                Some(next) => {
+                    if let Some(shared) = next.upgrade() {
+                        queue.running = Some(shared.namespace);
+                        return Some(RunningGuard {
+                            drainer: self,
+                            shared: Some(shared),
+                        });
                     }
                 }
-            };
-            // Cleared before the turn: a later signal queues it again.
-            shared.queued.store(false, Ordering::Release);
-            if step::turn(&shared) {
-                self.signal(&shared);
+                None => {
+                    queue = self.work.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
             }
-            // Dropped before `forget` may return: the caller's references
-            // are then the last, and the file is deleted on its thread.
-            drop(shared);
-            self.queue().running = None;
-            self.released.notify_all();
         }
+    }
+    fn run(&self) {
+        loop {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(guard) = self.next_ready() else {
+                    return false;
+                };
+                let shared = guard.shared.as_ref().expect("held by RunningGuard");
+                // Cleared before the turn: a later signal queues it again.
+                shared.queued.store(false, Ordering::Release);
+                #[cfg(feature = "daemon-fault")]
+                super::fault::hit(super::fault::FaultPoint::TurnLoop);
+                if step::turn(shared) {
+                    self.signal(shared);
+                }
+                drop(guard);
+                true
+            }));
+            match outcome {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(_) => {
+                    self.queue.clear_poison();
+                }
+            }
+        }
+    }
+}
+struct RunningGuard<'a> {
+    drainer: &'a Reclaimer,
+    shared: Option<Arc<Shared>>,
+}
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            if std::thread::panicking() {
+                let mut state = match shared.state.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        shared.state.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
+                if state.maintenance_error.is_none() {
+                    state.maintenance_error = Some(Arc::new(
+                        layerfs_overlay::OverlayError::Invalid("reclaim turn panicked"),
+                    ));
+                }
+                drop(state);
+                shared.changed.notify_all();
+            }
+            // Drop `shared` before `queue.running` clears so `forget` returns only
+            // when the caller holds the last references and deletes the overlay file.
+            drop(shared);
+        }
+        self.drainer.queue.clear_poison();
+        self.drainer.queue().running = None;
+        self.drainer.released.notify_all();
     }
 }

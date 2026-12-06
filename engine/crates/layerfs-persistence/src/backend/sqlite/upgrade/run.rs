@@ -197,6 +197,8 @@ pub(crate) fn upgrade(
         let stop_watcher = || {
             *stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
         };
+        #[cfg(feature = "store-fault")]
+        crate::backend::fault::hit(crate::backend::fault::FaultPoint::SqliteUpgrade);
         let result = transaction(
             cleanup.connection.as_ref().expect("open connection"),
             application_id,

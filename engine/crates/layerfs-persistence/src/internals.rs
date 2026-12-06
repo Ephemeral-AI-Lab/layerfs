@@ -4,6 +4,8 @@
 //! Nothing in the product calls these; they exist so an integration test can
 //! cover the same §7/§8 helpers the product source used to test in place.
 pub use crate::backend::error::BackendError;
+#[cfg(feature = "store-fault")]
+pub use crate::backend::fault;
 pub use crate::backend::postgresql::compact::{decode_kept_waste, encode_kept_waste, report};
 pub use crate::backend::postgresql::compact::{
     effective_rank, standby_satisfied, sync_name, sync_rank, takes_rebuild_path, Replica,
@@ -27,6 +29,17 @@ pub use crate::upgrade::chain::{
     check_chain as upgrade_check_chain, plan as upgrade_plan, run as upgrade_run,
     Step as UpgradeStep,
 };
+
+/// Last recorded failure from a Store's SQLite WAL checkpointer thread, if any.
+#[cfg(feature = "store-fault")]
+pub fn checkpointer_failure(handles: &crate::SqliteHandles) -> Option<String> {
+    handles
+        .storage
+        .session
+        .background
+        .as_ref()
+        .and_then(|checkpointer| checkpointer.last_failure())
+}
 
 /// One shipped upgrade step's data: `(from, to, raw encodings, variants)`.
 pub type StepData = (i64, i64, &'static [(i64, i64)], &'static [&'static str]);
