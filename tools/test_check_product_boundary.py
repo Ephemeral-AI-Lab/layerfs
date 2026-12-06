@@ -6,11 +6,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_product_boundary import (
+    AI_AUTHOR,
+    AI_CO_AUTHOR,
     BARE_SPAWN,
     FUSER_GIT,
     RETIRED_NAME,
     RETIRED_NAMES,
     RETIRED_PACKAGES,
+    ai_attribution_violations,
+    commits_in,
     crate_directories,
     dependency_violations,
     fault_feature_violations,
@@ -52,6 +56,41 @@ class ProductBoundaryTests(unittest.TestCase):
             scanned, found = retired_name_findings(root)
         self.assertEqual(scanned, 2)
         self.assertEqual(found, [(Path("tools/run.sh"), 1, RETIRED_NAME)])
+
+    def test_commits_credit_no_ai_tool_or_bot(self):
+        refused = [
+            "Claude Opus 5.5 <noreply@anthropic.com>",
+            "Claude Code <noreply@anthropic.com>",
+            "Codex <codex@openai.com>",
+            "Codex <noreply@openai.com>",
+            "Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>",
+            "Cursor Agent <cursoragent@cursor.com>",
+            "Copilot <175728472+Copilot@users.noreply.github.com>",
+            "gemini-code-assist[bot] <bot@users.noreply.github.com>",
+        ]
+        for value in refused:
+            found = ai_attribution_violations("", f"Fix it\n\nCo-authored-by: {value}\n")
+            self.assertEqual(found, [(3, f"{AI_CO_AUTHOR}: {value}")])
+            self.assertEqual(
+                ai_attribution_violations("", f"x\n\nco-authored-by:{value}"), [(3, f"{AI_CO_AUTHOR}: {value}")]
+            )
+        self.assertEqual(ai_attribution_violations(refused[4], "x"), [(0, f"{AI_AUTHOR}: {refused[4]}")])
+        people = "Fix it\n\nCo-authored-by: Nanami <312767031+nanami-0713@users.noreply.github.com>\n"
+        self.assertFalse(ai_attribution_violations("Claude Dupont <claude@example.org>", people))
+        self.assertFalse(ai_attribution_violations("", "Mention noreply@anthropic.com outside a trailer\n"))
+
+    def test_ai_attribution_scan_reads_the_given_range(self):
+        with TemporaryDirectory() as directory:
+            git = ["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True, timeout=60)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=60)
+            message = "work\n\nCo-authored-by: Codex <codex@openai.com>\n"
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], check=True, timeout=60)
+            commits = commits_in(Path(directory), "HEAD~1..HEAD")
+        self.assertEqual(len(commits), 1)
+        sha, author, body = commits[0]
+        self.assertEqual((len(sha), author), (40, "t <t@t>"))
+        self.assertEqual(ai_attribution_violations(author, body), [(3, f"{AI_CO_AUTHOR}: Codex <codex@openai.com>")])
 
     def test_native_fuse_owns_requests_without_reverse_daemon_dependency(self):
         path = Path("engine/crates/layerfs-vfs/src/ports.rs")

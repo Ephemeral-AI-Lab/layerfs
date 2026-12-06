@@ -79,6 +79,16 @@ UNSAFE = re.compile(r"\bunsafe\b")
 RETIRED_NAMES = ("LAYERFS_CONSTRUCTION" + "_WORKERS",)
 RETIRED_NAME = "retired name: removed by the owner (2026-12-02); it must not reappear"
 FROZEN_HISTORY = ("docs/release-notes/", "docs/releases/", "docs/research/")
+# No AI tool or bot is credited on a commit (owner, 2026-12-06): GitHub's
+# contributors graph counts commit authors and `Co-authored-by:` lines. Match
+# the tools' addresses and handles, not given names a person may have.
+AI_IDENTITY = re.compile(
+    r"@anthropic\.com|@openai\.com|@cursor\.com|cursoragent|devin-ai|\[bot\]|\bcodex\b|chatgpt|\bcopilot\b|gemini",
+    re.IGNORECASE,
+)
+CO_AUTHOR = re.compile(r"^\s*co-authored-by:(.*)$", re.IGNORECASE)
+AI_CO_AUTHOR = "AI co-author: commits credit no AI tool or bot (owner, 2026-12-06)"
+AI_AUTHOR = "AI author: a commit's author is a person (owner, 2026-12-06)"
 
 # Crates whose `unsafe` surface is bounded. layerfs-storage keeps one audited
 # FFI module (encoding/codec.rs); Persistence has the owner-authorized macOS
@@ -1677,6 +1687,47 @@ def retired_names_main(root):
     return 0
 
 
+def ai_attribution_violations(author, message):
+    """`[(line, reason)]` for one commit: an AI or bot author (line 0) or `Co-authored-by:` line."""
+    found = [(0, f"{AI_AUTHOR}: {author}")] if author and AI_IDENTITY.search(author) else []
+    for number, line in enumerate(message.splitlines(), 1):
+        match = CO_AUTHOR.match(line)
+        if match and AI_IDENTITY.search(match.group(1)):
+            found.append((number, f"{AI_CO_AUTHOR}: {match.group(1).strip()}"))
+    return found
+
+
+def commits_in(root, revisions):
+    """`[(sha, author, message)]` for each commit `git log <revisions>` lists."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "log", "-z", "--format=%H%x1f%an <%ae>%x1f%B", revisions],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout.decode()
+    return [tuple(entry.split("\x1f", 2)) for entry in listed.split("\0") if entry.strip()]
+
+
+def ai_co_authors_main(root, target):
+    """`--ai-co-authors [RANGE|FILE]`: refuse AI credit in a range's commits or in one message file."""
+    if Path(target).is_file():
+        checked = [(target, "", Path(target).read_text())]
+    else:
+        checked = commits_in(root, target)
+    found = [
+        (name, line, reason)
+        for name, author, message in checked
+        for line, reason in ai_attribution_violations(author, message)
+    ]
+    for name, line, reason in found:
+        print(f"{name[:10] if len(name) == 40 else name}:{line}: {reason}")
+    if found:
+        print(f"FAIL: {len(found)} AI attribution(s) in {target}")
+        return 1
+    print(f"PASS: no AI author or co-author in {len(checked)} commit message(s) ({target})")
+    return 0
+
+
 def production_files(root, include_sdk=True):
     """Known product inputs; tests/examples/tools are deliberately outside this scope."""
     files = set()
@@ -1706,9 +1757,13 @@ def source_findings(root, files):
 def main():
     # --skip-sdk leaves the Node binding and api/'s JS packages out of the scan; CI uses it (owner, 2026-10-23).
     # --retired-names runs only the retired-name scan.
+    # --ai-co-authors [RANGE|FILE] checks commit messages only (default origin/main..HEAD).
     root = Path(__file__).resolve().parents[1]
     if "--retired-names" in sys.argv[1:]:
         return retired_names_main(root)
+    if "--ai-co-authors" in sys.argv[1:]:
+        rest = sys.argv[sys.argv.index("--ai-co-authors") + 1 :]
+        return ai_co_authors_main(root, rest[0] if rest else "origin/main..HEAD")
     files = production_files(root, include_sdk="--skip-sdk" not in sys.argv[1:])
     failures = 0
     for relative, line, reason in source_findings(root, files):
