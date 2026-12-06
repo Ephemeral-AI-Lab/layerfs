@@ -194,6 +194,9 @@ impl DiagnosticWorker {
                     let _ = sent.send(());
                     self.read_answer(1024 * 1024, events)
                 });
+            // a send that failed never signalled `sent`: dropping it ends the
+            // watcher's wait for the request, or the join below waits forever
+            drop(sent);
             drop(done);
             let _ = watcher.join();
             result
