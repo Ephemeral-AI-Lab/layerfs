@@ -1,8 +1,5 @@
-//! Settle and lazy leftover cleanup for Store operations (#225 step 2):
-//! a dead owner's intent is decided from record or status truth without byte
-//! deletion, recording leftovers in `leftovers` to be deleted lazily in
-//! maintenance calls (`compaction` artifacts stay owned by `store.compact` under
-//! its writer lane).
+//! Settle and lazy leftover cleanup for Store operations: decides dead intents
+//! without byte deletion and cleans non-compaction leftovers in maintenance calls.
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};

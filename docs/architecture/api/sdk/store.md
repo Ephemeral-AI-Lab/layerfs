@@ -189,7 +189,8 @@ wrong changed (which moves the home's `generation`); `observed_at` goes to
 backup whose owner is gone with its outcome unknown (or a stale `backup.create`)
 is settled here via `settle::touch` (`ended::settle`), and a gone owner's
 unresolved `backup.restore` is still settled here: the `op` is dropped and what
-was tried is written to the bucket row's `attempt`. The `live`
+was tried is written to the bucket row's `attempt` (for `backup.create`, only
+when past `check` or uncertain). The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup

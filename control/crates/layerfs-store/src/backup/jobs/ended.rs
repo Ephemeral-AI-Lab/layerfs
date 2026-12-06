@@ -33,14 +33,18 @@ fn tried_attempt(op: &Op) -> SdkValue {
 }
 
 /// Decides a dead owner's `backup.create` intent from record truth without
-/// byte I/O (#225 step 2): drops `op`, records what was tried in the bucket
-/// link's `attempt` (when a link exists), and notes any staged snapshot in
-/// `leftovers` as `Kind::BackupStaged`.
+/// byte I/O, recording `attempt` and `BackupStaged` when past `check`.
 pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE || op.name() != intent::BACKUP {
         return Ok(None);
     }
     let mut settled = record.clone().without(op::FIELD);
+    if op.phase() == "check" && !op.uncertain() {
+        return Ok(Some(Settled {
+            record: settled,
+            left: Vec::new(),
+        }));
+    }
     let bucket = op.args().get_text("bucket").map(str::to_owned);
     if let Some((bucket, link)) = bucket.and_then(|b| settled.link(&b).map(|link| (b, link))) {
         let fields = with_field(link.to_record().clone(), ATTEMPT, tried_attempt(op));

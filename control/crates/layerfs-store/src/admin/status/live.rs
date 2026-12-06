@@ -136,12 +136,8 @@ fn compacting(record: &StoreRecord, compaction: &SdkValue) -> Option<State> {
     }
 }
 
-/// Settles a dead `backup.create` (and any `Stale` operation) via unified
-/// `settle::touch`, plus the legacy `backup.restore` fallback when its gone
-/// owner left an unresolved `op`: drops the `op` and writes what was tried to
-/// the bucket's link as its `attempt`. `record` is the record as read; it is
-/// read again under the Store's lock only when an operation needs settling.
-/// Answers the record as it now is.
+/// Settles a dead `backup.create` (via `settle::touch`) or an unresolved
+/// `backup.restore` on Store `store`, returning the current record.
 fn settle(home: &Path, store: &str, record: StoreRecord) -> Result<StoreRecord> {
     if record.op().is_none() {
         return Ok(record);

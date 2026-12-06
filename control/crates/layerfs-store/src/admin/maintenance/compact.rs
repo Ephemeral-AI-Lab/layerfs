@@ -163,11 +163,8 @@ impl<'a> Marker<'a> {
     }
 }
 
-/// Settles an interrupted compaction `op` in the Store's record without holding
-/// the Store lock across status probes: clears `op` once the Store's own
-/// compaction record (`<store>.compact-op` or PostgreSQL `gc_op`) is not live,
-/// recording `leftovers` kind `compaction` when unresolved compaction artifacts
-/// remain for `store.compact` (`settle_leftover` under the writer lane).
+/// Decides an interrupted compaction `op` from `<store>.compact-op` or PG `gc_op`
+/// without holding the Store lock, recording `Compaction` when artifacts remain.
 pub(crate) fn settle(
     home: &Path,
     record: &StoreRecord,
