@@ -41,6 +41,8 @@ class SelectionAgainstTheTree(unittest.TestCase):
             self.assertNotIn((package, name), ci_tests.NIGHTLY)
         groups = list(ci_tests.featured_groups())
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
+        self.assertIn(("layerfs-persistence", "store-fault", "--test store_fault"), groups)
+        self.assertIn(("layerfs-store", "store-fault", "--test store_fault"), groups)
         self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
 
     def test_mount_group_includes_moved_sdk_targets(self):

@@ -182,6 +182,7 @@ fn run(
     // `download` with its bytes, `verify`, then `install`
     let loaded = shown
         .transfer(events, || remote::load(driver, file, &staged, cursor))
+        .map_err(|panic| refused("Failed", panic.0))?
         // the cause alone: what the load left is in `staging`, removed below
         .map_err(|failure| refused("Failed", failure.cause))?;
     let record = match (existing, &identity) {

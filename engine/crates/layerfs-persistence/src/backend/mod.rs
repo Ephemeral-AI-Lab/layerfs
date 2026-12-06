@@ -3,6 +3,8 @@
 //! an engine only through [`Mechanics`] and [`HistoryStatements`].
 pub(crate) mod admission;
 pub(crate) mod error;
+#[cfg(feature = "store-fault")]
+pub mod fault;
 pub(crate) mod postgresql;
 pub(crate) mod seam;
 pub(crate) mod sqlite;

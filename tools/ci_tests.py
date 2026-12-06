@@ -228,6 +228,8 @@ HEAVY = {
 # three binaries (4.87, 3.26 and 19.16) #828 joined into layerfs-api's one.
 FEATURED = {
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
+    ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
+    ("layerfs-store", "store_fault"): ("store-fault", 0.30),
 }
 
 # SDK timings are recorded above without adding the owner-excluded API to CI.

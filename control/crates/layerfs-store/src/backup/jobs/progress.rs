@@ -77,6 +77,19 @@ impl Progress for Recorder {
     fn pieces(&self, _done: u64, _of: u64) {}
 }
 
+/// A panic caught from a backup transfer worker thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferPanic(pub String);
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("backup transfer panicked")
+        .to_owned()
+}
+
 /// The progress one call sends: each update once, in order.
 #[derive(Default)]
 pub struct Shown {
@@ -127,12 +140,13 @@ impl Shown {
     /// Runs `work`, one transfer through the bucket library, on a thread
     /// of its own that reports to this call; this thread sends the
     /// reports every [`INTERVAL`] and once more when `work` ends, however
-    /// it ends. A panic in `work` is resumed here. Nothing is retried.
+    /// it ends. A panic in `work` is caught and returned as [`TransferPanic`]
+    /// so the caller ends its `op` cleanly. Nothing is retried.
     pub fn transfer<T: Send>(
         &mut self,
         events: &mut Events<'_>,
         work: impl FnOnce() -> T + Send,
-    ) -> T {
+    ) -> Result<T, TransferPanic> {
         let recorder = Arc::new(Recorder::default());
         let reporting: Arc<dyn Progress> = recorder.clone();
         std::thread::scope(|scope| {
@@ -140,7 +154,11 @@ impl Shown {
             let (running, ended) = mpsc::channel::<()>();
             let worker = scope.spawn(move || {
                 let _running = running;
-                observe(reporting, work)
+                observe(reporting, || {
+                    #[cfg(feature = "store-fault")]
+                    crate::admin::fault::hit(crate::admin::fault::FaultPoint::BackupTransfer);
+                    work()
+                })
             });
             while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(INTERVAL) {
                 for update in recorder.take() {
@@ -152,7 +170,7 @@ impl Shown {
             }
             worker
                 .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                .map_err(|panic| TransferPanic(panic_message(&*panic)))
         })
     }
 }

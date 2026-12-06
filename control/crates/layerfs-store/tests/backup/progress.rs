@@ -33,7 +33,9 @@ fn transfer<T: Send>(work: impl FnOnce() -> T + Send) -> (T, Vec<Seen>) {
     let mut events = Vec::new();
     let mut sink = |event: SdkValue| events.push(seen(&event));
     let mut stream = Events::new(&mut sink);
-    let value = Shown::new().transfer(&mut stream, work);
+    let value = Shown::new()
+        .transfer(&mut stream, work)
+        .expect("transfer without panic");
     (value, events)
 }
 
@@ -81,14 +83,16 @@ fn counts_are_sent_while_the_transfer_runs() {
     };
     let mut stream = Events::new(&mut sink);
     let flag = ended.clone();
-    Shown::new().transfer(&mut stream, move || {
-        bucket::begin("upload", Some(3));
-        for _ in 0..3 {
-            bucket::add(1);
-            std::thread::sleep(Duration::from_millis(400));
-        }
-        flag.store(true, Ordering::SeqCst);
-    });
+    Shown::new()
+        .transfer(&mut stream, move || {
+            bucket::begin("upload", Some(3));
+            for _ in 0..3 {
+                bucket::add(1);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            flag.store(true, Ordering::SeqCst);
+        })
+        .expect("transfer without panic");
     let partial: Vec<_> = during
         .iter()
         .filter(|e| e.1.is_some_and(|done| (1..3).contains(&done)))
@@ -112,18 +116,16 @@ fn a_failed_transfer_ends_on_what_it_moved() {
 }
 
 #[test]
-fn a_panic_in_the_transfer_is_resumed_after_its_updates() {
+fn a_panic_in_the_transfer_returns_an_error_after_its_updates() {
     let mut events = Vec::new();
     let mut sink = |event: SdkValue| events.push(seen(&event));
     let mut stream = Events::new(&mut sink);
     let mut shown = Shown::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        shown.transfer(&mut stream, || {
-            bucket::begin("download", Some(8));
-            bucket::add(2);
-            panic!("cut");
-        })
-    }));
+    let outcome = shown.transfer(&mut stream, || {
+        bucket::begin("download", Some(8));
+        bucket::add(2);
+        panic!("cut");
+    });
     assert!(outcome.is_err());
     assert_eq!(
         events.last(),
@@ -138,7 +140,9 @@ fn the_calls_own_phases_carry_no_bytes_and_are_not_repeated() {
     let mut stream = Events::new(&mut sink);
     let mut shown = Shown::new();
     shown.phase(&mut stream, "check");
-    shown.transfer(&mut stream, || bucket::begin("install", None));
+    shown
+        .transfer(&mut stream, || bucket::begin("install", None))
+        .expect("transfer without panic");
     shown.phase(&mut stream, "install");
     shown.bytes(&mut stream, "send", 8, None);
     let t = |s: &str| s.to_owned();

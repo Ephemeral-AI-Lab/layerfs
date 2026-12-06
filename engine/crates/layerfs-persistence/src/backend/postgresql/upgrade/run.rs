@@ -199,6 +199,12 @@ pub(crate) fn upgrade(
     work.round_trips += 1;
     let token = client.cancel_token();
     let done = AtomicBool::new(false);
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
     let answer = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::SeqCst) {
@@ -217,9 +223,10 @@ pub(crate) fn upgrade(
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        let answer = client.batch_execute(&text);
-        done.store(true, Ordering::SeqCst);
-        answer
+        let _stop = Stop(&done);
+        #[cfg(feature = "store-fault")]
+        crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
+        client.batch_execute(&text)
     });
     // A failed text left an aborted transaction: close rather than spend a
     // round trip on ROLLBACK.

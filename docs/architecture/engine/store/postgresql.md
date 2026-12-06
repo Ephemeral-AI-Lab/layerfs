@@ -2059,7 +2059,7 @@ stopped the text and rolled back, and the client closes instead of sending
 `LFU02` and any other refusal `Failed`; a connection-class or shutdown
 SQLSTATE, or no reply, is `Unknown`. A cancel during message 2 sends the
 client's cancel token from a thread nobody joins (its dial is not waited for); before message 2 the flag
-refuses it. The run keeps its own counters: 1 connect, 2 round trips and 1
+refuses it. A `Drop` guard sets `done` if message 2 panics so the scoped cancel watcher always stops instead of hanging. The run keeps its own counters: 1 connect, 2 round trips and 1
 write transaction when upgraded; 1, 1, 0 when current.
 
 ## Mount admission peer and bounded release (#862)
