@@ -363,6 +363,11 @@ impl SandboxRecord {
         self
     }
 
+    pub(crate) fn with_last_op_value(mut self, last: SdkValue) -> Self {
+        self.fields.set(Field::LastOp(last));
+        self
+    }
+
     /// Whether it is a record of this layout ([`LAYOUT`]): one of layout 3
     /// (a project and its one daemon) is refused with a recreate message
     /// (`crate::record::reopen::layout_3`), never migrated.

@@ -268,6 +268,19 @@ fn create_args(machine: &str, request: &CreateRequest) -> SdkValue {
     ])
 }
 
+enum Existing {
+    None,
+    Clean(Option<SdkValue>),
+    Prior(SandboxRecord, Option<Op>),
+}
+
+fn settled_last_op(record: &SandboxRecord) -> Option<SdkValue> {
+    record
+        .op()
+        .map(|op| op.last_op("stopped", disk::now_ms()))
+        .or_else(|| record.last_op().cloned())
+}
+
 fn prepare_claim(
     home: &Path,
     dir: &Path,
@@ -278,9 +291,9 @@ fn prepare_claim(
     let name = request.name.as_str();
     let mut _lock = Some(layerfs_home::lock::home::take(home)?);
     admit_target(home, machine)?;
-    let existing = inspect_existing(home, dir, name)?;
-    let existing = match existing {
-        Some((existing, _)) if existing.machine() != machine => {
+    let (existing, prev_last) = match inspect_existing(home, dir, name)? {
+        Existing::Prior(existing, _) if existing.machine() != machine => {
+            let prev = settled_last_op(&existing);
             drop(_lock.take());
             if probe_committed(home, &existing, local)? {
                 return Err(with_fix(
@@ -297,18 +310,24 @@ fn prepare_claim(
             _lock = Some(layerfs_home::lock::home::take(home)?);
             admit_target(home, machine)?;
             match inspect_existing(home, dir, name)? {
-                Some((again, op)) if again.machine() == machine => Some((again, op)),
-                Some((again, _)) => {
+                Existing::Prior(again, op) if again.machine() == machine => {
+                    (Some((again, op)), None)
+                }
+                Existing::Prior(again, _) => {
                     if again.machine() != existing.machine() {
                         return Err(refused("Exists", format!("a Sandbox named {name} exists")));
                     }
+                    let again_last = settled_last_op(&again).or(prev);
                     remove_folder(dir)?;
-                    None
+                    (None, again_last)
                 }
-                None => None,
+                Existing::Clean(last) => (None, last.or(prev)),
+                Existing::None => (None, prev),
             }
         }
-        other => other,
+        Existing::Prior(existing, op) => (Some((existing, op)), None),
+        Existing::Clean(last) => (None, last),
+        Existing::None => (None, None),
     };
     if let Some((existing, prior_op)) = existing {
         let prior = PriorCreate {
@@ -330,6 +349,10 @@ fn prepare_claim(
     }
     let op = Op::begin("sandbox.create", "claim", create_args(machine, request))?;
     let record = SandboxRecord::creating(home, name, machine, request.workspaces, &op)?;
+    let record = match prev_last {
+        Some(last) => record.with_last_op_value(last),
+        None => record,
+    };
     disk::private_dir(dir)?;
     let claimed = record::lock(home, name).and_then(|_sandbox| record.write(home));
     if let Err(refusal) = claimed {
@@ -356,16 +379,12 @@ fn admit_target(home: &Path, machine: &str) -> Result<(), SdkRefusal> {
     Ok(())
 }
 
-fn inspect_existing(
-    home: &Path,
-    dir: &Path,
-    name: &str,
-) -> Result<Option<(SandboxRecord, Option<Op>)>, SdkRefusal> {
+fn inspect_existing(home: &Path, dir: &Path, name: &str) -> Result<Existing, SdkRefusal> {
     let existing = SandboxRecord::read(home, name)?;
     match (dir.exists(), existing) {
         (true, None) => {
             remove_folder(dir)?;
-            Ok(None)
+            Ok(Existing::None)
         }
         (_, Some(existing)) => {
             if existing.id().is_some() || existing.outdated() || existing.retired() {
@@ -384,13 +403,14 @@ fn inspect_existing(
                             && last.get_text("phase") != Some("claim")
                     }));
             if !may_have_started {
+                let prev_last = settled_last_op(&existing);
                 remove_folder(dir)?;
-                Ok(None)
+                Ok(Existing::Clean(prev_last))
             } else {
-                Ok(Some((existing, dead_op)))
+                Ok(Existing::Prior(existing, dead_op))
             }
         }
-        (false, None) => Ok(None),
+        (false, None) => Ok(Existing::None),
     }
 }
 
@@ -454,6 +474,10 @@ fn finish_started(
         }
         _ => {
             let record = record.with_workspaces(request.workspaces).started(&started);
+            let record = match prior.and_then(|prior| prior.op) {
+                Some(prior_op) => record.with_last_op(&prior_op, "stopped", disk::now_ms()),
+                None => record,
+            };
             record.write(home)?;
             record::drop_retired(home, &record);
             (record, false)

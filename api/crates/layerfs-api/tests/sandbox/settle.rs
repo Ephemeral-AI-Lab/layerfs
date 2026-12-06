@@ -579,6 +579,51 @@ mod with_machine {
             "{fresh:?}"
         );
         assert_eq!(fresh.get_text("outcome"), Some("created"));
+        let rec3 = read(&paths::sandbox_record(&home, "tk3"));
+        assert!(rec3.get("op").is_none());
+        let last3 = rec3.get("last_op").expect("fresh rerun keeps last_op");
+        assert_eq!(last3.get_text("name"), Some("sandbox.create"));
+        assert_eq!(last3.get_text("phase"), Some("start"));
+        assert_eq!(last3.get_text("outcome"), Some("stopped"));
+
+        write_entity(
+            &paths::sandbox_record(&home, "tk3c"),
+            &SdkValue::map([
+                ("layout", SdkValue::Int(4)),
+                ("name", t("tk3c")),
+                ("machine", t("box")),
+                (
+                    "op",
+                    dead_op(
+                        "sandbox.create",
+                        "claim",
+                        SdkValue::map([
+                            ("project", SdkValue::Null),
+                            ("workspaces", SdkValue::Null),
+                            ("image", t(IMG)),
+                        ]),
+                    ),
+                ),
+            ]),
+        )
+        .unwrap();
+        let fresh_claim = ok(
+            &home,
+            "sandbox.create",
+            &[
+                ("name", t("tk3c")),
+                ("machine", t("box")),
+                ("image", t(IMG)),
+                ("detail", SdkValue::Bool(true)),
+            ],
+        );
+        assert_eq!(fresh_claim.get_text("outcome"), Some("created"));
+        let rec3c = read(&paths::sandbox_record(&home, "tk3c"));
+        assert!(rec3c.get("op").is_none());
+        let last3c = rec3c.get("last_op").expect("claim rerun keeps last_op");
+        assert_eq!(last3c.get_text("name"), Some("sandbox.create"));
+        assert_eq!(last3c.get_text("phase"), Some("claim"));
+        assert_eq!(last3c.get_text("outcome"), Some("stopped"));
 
         // 4. Older worker refusing `Exists` keeps record when prior exists,
         // settles `op`, and attaches `layerfs sandbox remove <name>` fix.
@@ -629,6 +674,15 @@ mod with_machine {
             old_rec.get("last_op").and_then(|v| v.get_text("outcome")),
             Some("stopped")
         );
+        let closes_before = state.lock().unwrap().closes;
+        let removed_old1 = ok(
+            &home,
+            "sandbox.remove",
+            &[("sandbox", t("old1")), ("detail", SdkValue::Bool(true))],
+        );
+        assert_eq!(removed_old1.get_text("outcome"), Some("removed"));
+        assert_eq!(state.lock().unwrap().closes, closes_before + 1);
+        assert!(!paths::sandbox_record(&home, "old1").exists());
 
         let old_err2 = call(
             &home,
@@ -767,9 +821,12 @@ mod with_machine {
         let sock_listener = std::os::unix::net::UnixListener::bind(&docker_sock).unwrap();
         let state_for_sock = state_file.clone();
         std::thread::spawn(move || {
-            use std::io::Write;
+            use std::io::{Read, Write};
             for stream in sock_listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
                 let state = std::fs::read_to_string(&state_for_sock).unwrap_or_default();
                 let reply = if state.trim() == "fail" {
                     b"HTTP/1.1 500 Internal\r\nContent-Length: 0\r\n\r\n".as_slice()

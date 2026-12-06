@@ -710,7 +710,13 @@ fn may_run(home: &Path, record: &SandboxRecord) -> bool {
         true => record.daemon().is_some(),
         false => match record.op() {
             Some(op) => op.phase() != "claim",
-            None => record.last_op().and_then(|v| v.get_text("name")) != Some("sandbox.create"),
+            None => !matches!(
+                record
+                    .last_op()
+                    .filter(|v| v.get_text("name") == Some("sandbox.create"))
+                    .and_then(|v| v.get_text("phase")),
+                Some("claim" | "inspect" | "lock" | "export" | "send" | "unpack")
+            ),
         },
     }
 }
