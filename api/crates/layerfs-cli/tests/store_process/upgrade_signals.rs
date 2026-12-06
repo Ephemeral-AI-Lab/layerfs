@@ -514,8 +514,16 @@ fn one_signal_at_check_stops_and_exits_130() {
 
 fn settle_dead_op(home: &Path) {
     let out = common::run(&mut layerfs(home, &["branch", "list", "fx/lib", "--json"]));
-    let err = json::parse(text(&out.stderr).trim()).expect("v2 Store branch.list JSON error");
-    assert_ne!(err.get_text("error"), Some("Unresolved"), "{err:?}");
+    if !out.status.success() {
+        let raw = text(&out.stderr);
+        let raw = if raw.trim().is_empty() {
+            text(&out.stdout)
+        } else {
+            raw
+        };
+        let err = json::parse(raw.trim()).expect("v2 Store branch.list JSON error");
+        assert_ne!(err.get_text("error"), Some("Unresolved"), "{err:?}");
+    }
 }
 
 #[test]
@@ -639,6 +647,142 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     assert_eq!(text(&again.stdout).trim(), r#"{"outcome":"current"}"#);
     assert_settled_invariants(
         &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
+}
+
+#[test]
+fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
+    let Some(home) = fixture_home("convert") else {
+        return;
+    };
+    if !built(&home) {
+        return;
+    }
+    let (mut child, _gate) = at_failpoint(&home, "convert", 5);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    settle_dead_op(&home);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: Some("convert"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("outdated"),
+            branch_heads: None,
+            file: Some(FileCheck::NotApplicable(
+                "outdated schema v2 Store before upgrade",
+            )),
+            mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            leftovers: None,
+        },
+    );
+    let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+    assert_eq!(
+        text(&next.stdout).trim(),
+        r#"{"outcome":"upgraded"}"#,
+        "{}",
+        text(&next.stderr)
+    );
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
+
+    let Some(home_commit) = fixture_home("commit") else {
+        return;
+    };
+    let (mut child, _gate) = at_failpoint(&home_commit, "commit", 13);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    settle_dead_op(&home_commit);
+    assert_settled_invariants(
+        &home_commit,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: Some("commit"),
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: None,
+        },
+    );
+    let again = common::run(&mut layerfs(
+        &home_commit,
+        &["store", "upgrade", "fx", "--json"],
+    ));
+    assert_eq!(text(&again.stdout).trim(), r#"{"outcome":"current"}"#);
+    assert_settled_invariants(
+        &home_commit,
         "fx",
         &SettledExpect {
             call: "store.upgrade",

@@ -241,3 +241,150 @@ fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
     );
     placed.remove();
 }
+
+#[test]
+fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
+    let scratch = worker_store::scratch("move-lost-reply");
+    let home = scratch.join("home");
+    let root = scratch.join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    layerfs_home::disk::open(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let faults = Arc::new(Faults::default());
+    let serving = faults.clone();
+    let guest = root.clone();
+    std::thread::spawn(move || {
+        layerfs_api::worker::serve::serve_with(listener, SECRET.to_owned(), guest, serving)
+    });
+    layerfs_home::disk::write_record(
+        &paths::machine_record(&home, "box"),
+        &SdkValue::map([
+            ("name", SdkValue::text("box")),
+            ("platform", SdkValue::text("lima")),
+            ("vm_name", SdkValue::text("layerfs-00000000-box")),
+        ]),
+    )
+    .unwrap();
+    layerfs_home::disk::write_record(
+        &paths::worker_record(&home, "box"),
+        &SdkValue::map([
+            ("address", SdkValue::text(&address.to_string())),
+            ("secret", SdkValue::text(SECRET)),
+        ]),
+    )
+    .unwrap();
+
+    let call = |name: &str, args: SdkValue| {
+        layerfs_api::call(Some(crate::root::root_of(&home)), name, args, &mut |_| {})
+    };
+    call(
+        "store.create",
+        SdkValue::map([("name", SdkValue::text("shop"))]),
+    )
+    .unwrap();
+    let folder = worker_store::folder(&scratch, 4096);
+    call(
+        "project.init",
+        SdkValue::map([
+            ("project", SdkValue::text("shop/api")),
+            ("folder", SdkValue::text(&folder.display().to_string())),
+        ]),
+    )
+    .unwrap();
+
+    faults.on("store.file:install", OpFault::DropReply);
+    let lost = call(
+        "store.move",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("machine", SdkValue::text("box")),
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(lost.code, "Unknown", "{lost:?}");
+    assert!(
+        paths::store_file(&root, "shop").is_file(),
+        "install ran on worker before reply was dropped"
+    );
+
+    // I1: Store is not blocked (`ready`, project.list and file.read work immediately).
+    let status = call(
+        "store.get",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(status.get_text("state"), Some("ready"), "I1: {status:?}");
+    let listed = call(
+        "project.list",
+        SdkValue::map([("store", SdkValue::text("shop"))]),
+    )
+    .unwrap_or_else(|e| panic!("I1 project.list blocked after lost reply: {e:?}"));
+    assert!(listed.get("items").is_some(), "{listed:?}");
+    let read = call(
+        "file.read",
+        SdkValue::map([
+            ("project", SdkValue::text("shop/api")),
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/README.md")),
+        ]),
+    )
+    .unwrap_or_else(|e| panic!("I1 file.read blocked after lost reply: {e:?}"));
+    assert_eq!(read.get_text("text"), Some("on the caller\n"));
+
+    // I2/I3: settled into last_op, machine stays host, leftover copy recorded on box.
+    let after_settle = call(
+        "store.get",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        after_settle.get_text("machine"),
+        Some(layerfs_home::names::HOST_MACHINE)
+    );
+    let last_op = after_settle.get("last_op").expect("I3 last_op");
+    assert_eq!(last_op.get_text("name"), Some("store.move"));
+    assert_eq!(last_op.get_text("phase"), Some("install"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
+
+    // I5/I6: next maintenance call (`store.compact`) cleans leftover copy on `box` without redoing move.
+    call(
+        "store.compact",
+        SdkValue::map([("store", SdkValue::text("shop"))]),
+    )
+    .unwrap();
+    assert!(
+        !paths::store_file(&root, "shop").exists(),
+        "I5: leftover copy on box must be cleaned"
+    );
+    let clean = call(
+        "store.get",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        matches!(clean.get("leftovers"), Some(SdkValue::List(v)) if v.is_empty()),
+        "I5 leftovers: {clean:?}"
+    );
+    assert!(
+        matches!(
+            clean.get("leftover_bytes"),
+            None | Some(SdkValue::Null) | Some(SdkValue::Int(0))
+        ),
+        "I5 leftover_bytes: {clean:?}"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}

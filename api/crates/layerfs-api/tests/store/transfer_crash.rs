@@ -1254,3 +1254,98 @@ fn a_pull_that_meets_an_unrelated_store_file_refuses_again_and_keeps_it() {
     assert!(!incoming_left);
     assert!(source_kept);
 }
+
+#[test]
+fn old_build_uncertain_move_record_settles_without_manual_call() {
+    let (home, root) = home_with_shop();
+    let bytes = std::fs::read(paths::store_file(&home, "shop")).unwrap();
+    let remote_dir = paths::store_dir(&root, "shop");
+    layerfs_home::disk::private_dir(&remote_dir).unwrap();
+    std::fs::write(paths::store_file(&root, "shop"), &bytes).unwrap();
+
+    // Old-build Store record (pre-#225: no `last_op`, no `leftovers`, `incoming_on` + uncertain `op` at `install`).
+    let cur = record(&home);
+    let legacy = SdkValue::map([
+        ("v", SdkValue::Int(1)),
+        ("name", t("shop")),
+        ("kind", t("sqlite")),
+        ("machine", t(HOST_MACHINE)),
+        ("binding", cur.get("binding").unwrap().clone()),
+        ("cursor", cur.get("cursor").unwrap().clone()),
+        ("profile", t("normal")),
+        ("incoming_on", t("box")),
+        (
+            "op",
+            SdkValue::map([
+                ("id", t("op-legacy00000001")),
+                ("name", t("store.move")),
+                ("phase", t("install")),
+                (
+                    "args",
+                    SdkValue::map([("from", t(HOST_MACHINE)), ("to", t("box"))]),
+                ),
+                ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+                ("started", SdkValue::Int(1)),
+                ("updated", SdkValue::Int(1)),
+                ("uncertain", SdkValue::Bool(true)),
+            ]),
+        ),
+    ]);
+    write_record(&paths::store_record(&home, "shop"), &legacy).unwrap();
+
+    // No manual clearing call: store.get reads ready and ordinary project.list/file.read settles it.
+    let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
+    assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("install"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("legacy record test compares store.sqlite bytes"),
+            leftovers: None,
+        },
+    );
+
+    // Next maintenance call (`store.compact`) cleans leftover copy on `box` without moving bytes.
+    call_ok(&home, "store.compact", &[("store", t("shop"))]);
+    assert!(!paths::store_file(&root, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("install"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("legacy record test compares store.sqlite bytes"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::All,
+            }),
+        },
+    );
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}

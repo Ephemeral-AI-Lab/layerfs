@@ -186,6 +186,53 @@ test("signal stops only its call, surfaces Stopped and detail, and isolates conc
   }
 });
 
+test("concurrent calls across two Stores: aborting one stops only that call", { timeout: 60_000 }, async () => {
+  const root = temp("two-stores-home");
+  const srcA = temp("two-stores-srcA");
+  const srcB = temp("two-stores-srcB");
+  const out = temp("two-stores-out");
+  try {
+    const lfs = client({ root });
+    await lfs.store.create("store-a");
+    await lfs.store.create("store-b");
+    writeFileSync(join(srcA, "a.bin"), Buffer.alloc(9 * 1024 * 1024, 0x41));
+    writeFileSync(join(srcB, "b.bin"), Buffer.alloc(9 * 1024 * 1024, 0x42));
+    await lfs.project.init("store-a/app", srcA);
+    await lfs.project.init("store-b/app", srcB);
+
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const destA = join(out, "destA");
+    const destB = join(out, "destB");
+    const [resA, resB] = await Promise.allSettled([
+      lfs.project.export("store-a/app", destA, {
+        signal: acA.signal,
+        detail: true,
+        on_progress: (p) => {
+          if (p.phase === "export") acA.abort();
+        },
+      }),
+      lfs.project.export("store-b/app", destB, { signal: acB.signal, detail: true }),
+    ]);
+
+    assert.equal(resA.status, "rejected");
+    assert.ok(resA.reason instanceof LayerFSError);
+    assert.equal(resA.reason.code, "Stopped");
+    assert.equal(resA.reason.detail?.committed, false);
+    assert.ok(!existsSync(destA));
+
+    assert.equal(resB.status, "fulfilled", String(resB.reason));
+    assert.ok(existsSync(join(destB, "b.bin")));
+    assert.equal((await lfs.store.get("store-a")).state, "ready");
+    assert.equal((await lfs.store.get("store-b")).state, "ready");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(srcA, { recursive: true, force: true });
+    rmSync(srcB, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
 // The live half needs the native daemon at LAYERFS_DAEMON; without it, it
 // is skipped (NOT_RUN).
 test("exec output: the stdout and stderr functions, and stream: true without them", { timeout: 60_000, skip: !process.env.LAYERFS_DAEMON && "NOT_RUN: LAYERFS_DAEMON unset" }, async () => {
