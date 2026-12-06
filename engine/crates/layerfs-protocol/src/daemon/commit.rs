@@ -211,6 +211,29 @@ pub(crate) fn lines(input: &mut Reader<'_>) -> Result<Vec<String>, ControlError>
     (0..count).map(|_| input.text(TEXT_FIELD_LIMIT)).collect()
 }
 
+/// The hunks of one conflict the record still has room for: each hunk is its
+/// 4-byte line and its two line lists, and a list is a 2-byte count and each
+/// line's text under a 2-byte length. Hunks are taken whole, in order, while
+/// they fit beside the reserve.
+fn hunk_window<'a>(out: &Writer, hunks: &'a [Hunk]) -> &'a [Hunk] {
+    let kept = hunks
+        .iter()
+        .scan(0usize, |size, hunk| {
+            *size += 4 + lines_len(&hunk.ours) + lines_len(&hunk.theirs);
+            Some(*size)
+        })
+        .take_while(|size| fits(out, *size))
+        .count();
+    &hunks[..kept]
+}
+
+/// Encoded bytes of one line list: each line's clipped text and its 2-byte length.
+fn lines_len(lines: &[String]) -> usize {
+    lines.iter().fold(2usize, |sum, line| {
+        sum.saturating_add(line.len().min(TEXT_FIELD_LIMIT) + 2)
+    })
+}
+
 pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(), ControlError> {
     put_head(out, value.head)?;
     put_head(out, value.base)?;
@@ -231,7 +254,7 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
         put_text(out, &clip(&conflict.path))?;
         let kind = KINDS.iter().position(|kind| *kind == conflict.kind);
         out.byte(kind.map_or(0, |index| index as u8 + 1))?;
-        let hunks = conflict.hunks.iter().take_while(|_| fits(out, 64)).count();
+        let hunks = hunk_window(out, &conflict.hunks).len();
         truncated |= hunks < conflict.hunks.len();
         out.put(&(hunks as u16).to_be_bytes())?;
         for hunk in &conflict.hunks[..hunks] {
