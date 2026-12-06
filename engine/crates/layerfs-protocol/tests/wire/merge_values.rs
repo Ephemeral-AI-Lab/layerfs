@@ -151,3 +151,102 @@ fn conflict_reply_flags_clipped_hunk_lines() {
         assert_eq!(report.conflicts[0].hunks[0].theirs, [expected]);
     }
 }
+
+/// A Commit whose Branch head moved answers one Conflict reply carrying every
+/// conflicting hunk (layerfs#689). The hunk list is bounded by the record like
+/// every other list in the report: hunks are written while they fit and
+/// `truncated` says some were left out. Before the bound, one list that did not
+/// fit made `Writer::put` fail with "control record limit", the daemon closed
+/// the control connection and the caller lost the report and the conflicted
+/// paths.
+fn hunk_report(hunks: usize, lines: usize, width: usize) -> ConflictReport {
+    let lines = |fill: char, base: usize| -> Vec<String> {
+        (0..lines)
+            .map(|k| format!("{fill}{}", "x".repeat(width - 1 - (base + k) % 7)))
+            .collect()
+    };
+    ConflictReport {
+        head: None,
+        base: None,
+        markers: false,
+        conflicts: vec![Conflict {
+            path: "/project/generated.config".into(),
+            kind: ConflictKind::Content,
+            hunks: (0..hunks)
+                .map(|index| Hunk {
+                    line: index * 4 + 1,
+                    ours: lines('a', index),
+                    theirs: lines('b', index),
+                })
+                .collect(),
+        }],
+        lww: Vec::new(),
+        written: Vec::new(),
+        truncated: false,
+    }
+}
+
+#[test]
+fn a_small_conflict_reply_keeps_every_hunk() {
+    let answer = Answer {
+        id: 7,
+        reply: Reply::Conflict(Box::new(hunk_report(20, 3, 40))),
+    };
+    let bytes = answer.encode().expect("a 20-hunk report fits one record");
+    let Reply::Conflict(report) = Answer::decode(&bytes).unwrap().reply else {
+        panic!("expected a conflict reply");
+    };
+    assert!(!report.truncated);
+    assert_eq!(report.conflicts[0].hunks.len(), 20);
+    assert_eq!(report.conflicts[0].hunks[19].line, 77);
+}
+
+#[test]
+fn an_oversized_conflict_reply_is_truncated_and_says_so() {
+    for hunks in [400usize, 600, 1200] {
+        let answer = Answer {
+            id: 7,
+            reply: Reply::Conflict(Box::new(hunk_report(hunks, 3, 40))),
+        };
+        let bytes = answer
+            .encode()
+            .unwrap_or_else(|error| panic!("encoder refused a {hunks}-hunk report: {error}"));
+        assert!(bytes.len() <= u16::MAX as usize - 16);
+        let Reply::Conflict(report) = Answer::decode(&bytes).unwrap().reply else {
+            panic!("expected a conflict reply");
+        };
+        assert!(report.truncated, "{hunks} hunks did not report truncation");
+        let kept = report.conflicts[0].hunks.len();
+        assert!(kept > 0 && kept < hunks, "{hunks} hunks kept {kept}");
+        assert_eq!(
+            report.conflicts[0].hunks[0].line, 1,
+            "the first hunks are kept in order"
+        );
+    }
+}
+
+#[test]
+fn a_many_file_conflict_reply_is_truncated_and_says_so() {
+    let template = hunk_report(10, 3, 40);
+    let hunks = template.conflicts[0].hunks.clone();
+    let mut report = hunk_report(0, 3, 40);
+    report.conflicts = (0..60)
+        .map(|file| Conflict {
+            path: format!("/project/file-{file:02}.conf"),
+            kind: ConflictKind::Content,
+            hunks: hunks.clone(),
+        })
+        .collect();
+    let answer = Answer {
+        id: 7,
+        reply: Reply::Conflict(Box::new(report)),
+    };
+    let bytes = answer.encode().expect("a 60-file, 600-hunk report encodes");
+    assert!(bytes.len() <= u16::MAX as usize - 16);
+    let Reply::Conflict(report) = Answer::decode(&bytes).unwrap().reply else {
+        panic!("expected a conflict reply");
+    };
+    assert!(report.truncated);
+    let kept: usize = report.conflicts.iter().map(|c| c.hunks.len()).sum();
+    assert!(kept > 0 && kept < 600, "kept {kept}");
+}
