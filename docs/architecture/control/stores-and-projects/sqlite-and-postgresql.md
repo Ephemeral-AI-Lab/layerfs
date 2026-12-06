@@ -72,8 +72,8 @@ running on it is `InUse`
 | --- | --- | --- |
 | a phase fails certain | whatever exists; the refusal names the phase | — |
 | `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move`, which first deletes the copy the record does not name |
-| a retire that did not finish | the source's copy; `last_transfer.retired: false` | the next `store move` |
-| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming`; the record's `incoming_on` names the machine | the next `store move` or `store remove` (doctor reports its bytes) |
+| a retire that did not finish | the source's copy; `last_transfer.retired: false` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) |
+| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming`; the record's `incoming_on` names the machine | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (doctor reports its bytes) |
 
 The copy the record names is never touched, and nothing is deleted while
 another operation holds the Store

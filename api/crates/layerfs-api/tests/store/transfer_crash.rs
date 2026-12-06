@@ -100,17 +100,25 @@ fn record(home: &Path) -> SdkValue {
 /// (a panic: nothing after the event runs); answers the record's `op` as
 /// the stop left it, its owner then made gone (another start time).
 fn stopped_at(home: &Path, name: &str, args: &[(&str, SdkValue)], phase: &str) -> SdkValue {
+    assert_eq!(name, "store.move");
+    let args = map(args);
+    let store = args.get_text("store").unwrap().to_owned();
+    let machine = args.get_text("machine").unwrap().to_owned();
+    let home_owned = home.to_path_buf();
     let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        layerfs_api::call(
-            Some(crate::root::root_of(home)),
-            name,
-            map(args),
-            &mut |event| {
-                let progress = event.get("progress").unwrap();
-                if progress.get_text("phase") == Some(phase) {
-                    panic!("stopped at {phase}");
-                }
-            },
+        let mut sink = |event: SdkValue| {
+            let progress = event.get("progress").unwrap();
+            if progress.get_text("phase") == Some(phase) {
+                panic!("stopped at {phase}");
+            }
+        };
+        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+        layerfs_store::admin::with_users::move_to(
+            &home_owned,
+            &mut events,
+            &store,
+            &machine,
+            &layerfs_sandbox::users::STORE,
         )
     }));
     assert!(stopped.is_err(), "{name} ran past {phase}: {stopped:?}");
@@ -315,7 +323,9 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                     "did not retire the copy on {}",
                     layerfs_home::names::HOST_MACHINE
                 ))
-                && message.contains("the next `layerfs store move shop` deletes it first")
+                && message.contains(
+                    "the next `layerfs store move shop <machine>` that moves the Store deletes it first",
+                )
                 && fix.is_empty()),
         "{found:?}"
     );
@@ -353,7 +363,9 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         found
             .iter()
             .any(|(_, message, fix)| message.contains("the copy on box")
-                && message.contains("the next `layerfs store move shop` deletes it first")
+                && message.contains(
+                    "the next `layerfs store move shop <machine>` that moves the Store deletes it first",
+                )
                 && fix.is_empty()),
         "{found:?}"
     );
@@ -641,6 +653,138 @@ fn retire_failure_reports_authority_switched_to_target_and_source_unretired() {
         Some(layerfs_home::names::HOST_MACHINE)
     );
     assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A move whose target is the machine the Store is already on answers
+/// `unchanged` and touches nothing: the copy a move did not retire, the
+/// intent it left and the record stay as they were, `check` the only phase.
+#[test]
+fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
+    let (home, root) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    // a push stopped at retire: the record names `box`, native keeps its
+    // copy, `last_transfer` says it is not retired, the intent is certain
+    stopped_at(&home, "store.move", &push, "retire");
+    assert_eq!(record(&home).get_text("machine"), Some("box"));
+    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(paths::store_file(&home, "shop").exists());
+    let path = paths::store_record(&home, "shop");
+    let before = std::fs::read(&path).unwrap();
+
+    let mut phases = Vec::new();
+    let moved = layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "store.move",
+        map(&[
+            ("store", t("shop")),
+            ("machine", t("box")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+        &mut |event| {
+            let phase = event.get("progress").and_then(|p| p.get_text("phase"));
+            if let Some(phase) = phase {
+                phases.push(phase.to_owned());
+            }
+        },
+    )
+    .unwrap();
+
+    // the target already holds it: the answer says so and no byte moved
+    assert_eq!(moved.get("moved_bytes"), Some(&SdkValue::Int(0)));
+    assert_eq!(moved.get_text("outcome"), Some("unchanged"));
+    assert_eq!(moved.get_text("from"), Some("box"));
+    assert_eq!(moved.get_text("to"), Some("box"));
+    assert_eq!(phases, ["check"]);
+    // nothing on disk or in the record changed
+    assert!(
+        paths::store_file(&home, "shop").exists(),
+        "the unchanged answer deleted native's copy"
+    );
+    assert!(paths::store_file(&root, "shop").exists());
+    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the unchanged answer rewrote the record"
+    );
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A move whose target is the machine the Store is already on refuses a
+/// running intent first (`Busy`), keeping the copy a move did not retire.
+#[test]
+fn a_move_to_the_machine_already_holding_the_store_refuses_a_running_intent_before_cleaning_up() {
+    let (home, root) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let op = stopped_at(&home, "store.move", &push, "retire");
+    // the same intent with the owner it had before the stop, alive again
+    let owner = op.get("owner").cloned().unwrap();
+    let start: u64 = owner.get_text("pid_start").unwrap().parse().unwrap();
+    let alive = home::with_field(owner, "pid_start", t(&(start - 1).to_string()));
+    let op = home::with_field(op, "owner", alive);
+    let path = paths::store_record(&home, "shop");
+    write_record(&path, &home::with_field(record(&home), "op", op)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let (code, message) = call(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    )
+    .unwrap_err();
+    assert_eq!(code, "Busy", "{message}");
+    assert!(
+        paths::store_file(&home, "shop").exists(),
+        "a refused move deleted native's copy"
+    );
+    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "a refused move rewrote the record"
+    );
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A move to the machine the Store is on still runs when the record holds an
+/// intent that names that move: the call its refusal names is the explicit
+/// recovery, so the copy is retired and the intent cleared, and only then is
+/// the answer `unchanged`. Base and fix agree; the guard is that the fix's
+/// early answer keeps this recovery.
+#[test]
+fn a_move_to_the_machine_already_holding_the_store_still_clears_an_intent_that_names_it() {
+    let (home, root) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let op = stopped_at(&home, "store.move", &push, "retire");
+    // a `record` phase that wrote `machine: box` and lost its answer: the
+    // move to `box` is unresolved
+    let op = home::with_field(op, "uncertain", SdkValue::Bool(true));
+    let path = paths::store_record(&home, "shop");
+    write_record(&path, &home::with_field(record(&home), "op", op)).unwrap();
+    let (code, message) = read(&home).unwrap_err();
+    assert_eq!(code, "Unresolved", "{message}");
+    assert!(
+        message.contains("`layerfs store move shop box`"),
+        "{message}"
+    );
+
+    let moved = call_ok(&home, "store.move", &push);
+    assert_eq!(moved.get("moved_bytes"), Some(&SdkValue::Int(0)));
+    // the call named above is the recovery: native's copy retired, the
+    // intent gone, the Store still on `box`
+    let now = record(&home);
+    assert_eq!(now.get_text("machine"), Some("box"));
+    assert_eq!(now.get("op"), None, "the named move must clear the intent");
+    assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
+    assert!(!paths::store_file(&home, "shop").exists());
+    assert!(paths::store_file(&root, "shop").exists());
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);

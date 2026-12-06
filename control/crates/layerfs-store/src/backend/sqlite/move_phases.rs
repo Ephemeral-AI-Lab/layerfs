@@ -134,6 +134,7 @@ fn run(
                 && op.args().get_text("to") == Some(target)
         });
         if !same_recovery {
+            at("check", record.admit_machine(&home))?;
             at("check", record.unheld())?;
             return Ok(unchanged(name, target));
         }

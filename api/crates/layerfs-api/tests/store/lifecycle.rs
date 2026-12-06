@@ -477,6 +477,38 @@ fn a_move_refuses_the_wrong_side_and_a_stopped_machine_naming_machine_start() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[test]
+fn a_move_to_the_host_machine_refuses_unavailable_when_the_host_is_stopped() {
+    let home = home_with_stopped(t(layerfs_home::names::HOST_MACHINE));
+    machine(
+        &home,
+        layerfs_home::names::HOST_MACHINE,
+        "host",
+        Some("stopped"),
+    );
+    let args = [
+        ("store", t("shop")),
+        ("machine", t(layerfs_home::names::HOST_MACHINE)),
+    ];
+    let stopped = refusal(&home, "store.move", &args);
+    let fix = format!(
+        "layerfs machine start {}",
+        layerfs_home::names::HOST_MACHINE
+    );
+    assert_eq!(stopped.code, "Unavailable", "{}", stopped.message);
+    assert!(
+        stopped.message.contains(&format!(
+            "host machine {} is stopped",
+            layerfs_home::names::HOST_MACHINE
+        )),
+        "{}",
+        stopped.message
+    );
+    assert_eq!(stopped.detail.get_text("fix"), Some(fix.as_str()));
+    assert_eq!(record(&home).get("op"), None);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The whole refusal of `name` with `args`.
 fn refusal(
     home: &Path,
