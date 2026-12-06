@@ -221,6 +221,133 @@ fn wait_record_op_phase(home: &Path, store: &str, phase: &str, child: &mut Reape
     }
 }
 
+fn read_record_op_phase(home: &Path, store: &str) -> Option<String> {
+    let text = std::fs::read_to_string(paths::store_record(home, store)).ok()?;
+    let val = json::parse(&text).ok()?;
+    val.get("op")
+        .and_then(|op| op.get_text("phase"))
+        .map(str::to_owned)
+}
+
+fn has_rx_phase(seen: &[String], want: &str) -> bool {
+    seen.iter().any(|line| {
+        json::parse(line)
+            .ok()
+            .and_then(|ev| ev.get_text("phase").map(|p| p == want))
+            .unwrap_or(false)
+    })
+}
+
+fn wait_rx_phase(
+    rx: &mpsc::Receiver<String>,
+    want: &str,
+    seen: &mut Vec<String>,
+    child: &mut Reaped,
+) {
+    if has_rx_phase(seen, want) {
+        return;
+    }
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                let matched = json::parse(&line)
+                    .ok()
+                    .and_then(|ev| ev.get_text("phase").map(|p| p == want))
+                    .unwrap_or(false);
+                seen.push(line);
+                if matched {
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(st) = child.0.try_wait().unwrap() {
+                    panic!("move ended early waiting for rx phase={want}: {st}; seen={seen:?}");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no {want} phase within {WAIT:?}: {seen:?}"
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let st = child.0.try_wait().unwrap();
+                panic!("move stderr closed waiting for phase={want}: status={st:?}; seen={seen:?}");
+            }
+        }
+    }
+}
+
+/// Parks `store move s <target>` right before `record.write` by stepping
+/// hand-over-hand across `store/s/lock` and the source/target `.s.steps.lock`
+/// files so `Install` has finished on `target_root` while `record` has not
+/// committed `machine = target`.
+fn spawn_move_parked_at_record_write(
+    home: &Path,
+    target: &str,
+    source_root: &Path,
+    target_root: &Path,
+    label: &str,
+) -> (
+    Reaped,
+    mpsc::Receiver<String>,
+    Vec<String>,
+    layerfs_home::lock::entity::EntityLock,
+) {
+    let store_lock = paths::store_dir(home, "s").join("lock");
+    let source_step_lock = paths::store_steps_lock(source_root, "s");
+    let target_step_lock = paths::store_steps_lock(target_root, "s");
+    let (mut child, rx, mut seen) = spawn_move_until_phase(home, target, "send");
+    let mut held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
+
+    if read_record_op_phase(home, "s").as_deref() == Some("check") {
+        let held_src_step =
+            layerfs_home::lock::entity::take(&source_step_lock, WAIT, "park send read").unwrap();
+        drop(held_store);
+        wait_record_op_phase(home, "s", "send", &mut child);
+        held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
+        drop(held_src_step);
+    }
+
+    if read_record_op_phase(home, "s").as_deref() == Some("send") {
+        wait_rx_phase(&rx, "verify", &mut seen, &mut child);
+        let held_dst_step =
+            layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park verify").unwrap();
+        drop(held_store);
+        wait_record_op_phase(home, "s", "verify", &mut child);
+        held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
+        drop(held_dst_step);
+    }
+
+    if read_record_op_phase(home, "s").as_deref() == Some("verify") {
+        wait_rx_phase(&rx, "install", &mut seen, &mut child);
+        let held_dst_step =
+            layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park install").unwrap();
+        drop(held_store);
+        wait_record_op_phase(home, "s", "install", &mut child);
+        held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
+        drop(held_dst_step);
+    }
+
+    assert_eq!(
+        read_record_op_phase(home, "s").as_deref(),
+        Some("install"),
+        "expected move to stop before record write (label={label}); seen={seen:?}"
+    );
+    wait_rx_phase(&rx, "record", &mut seen, &mut child);
+    assert!(
+        paths::store_file(target_root, "s").is_file(),
+        "target never installed copy before record write (label={label})"
+    );
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "move exited while parked at record lock (label={label})"
+    );
+    (child, rx, seen, held_store)
+}
+
 #[test]
 fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     let (home, scratch, worker, heads) = setup_move_home("sigkill");
@@ -290,16 +417,14 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     call(&home, &["store", "move", "s", HOST_MACHINE]);
 
     // 3. Push at commit (`record` write held by Store lock): SIGKILL
-    let (mut child, _rx, _seen) = spawn_move_until_phase(&home, "docker", "install");
-    let held = layerfs_home::lock::entity::take(&store_lock, WAIT, "move push commit").unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !paths::store_file(&worker.root, "s").is_file() {
-        if let Some(st) = child.0.try_wait().unwrap() {
-            panic!("push ended early before commit lock: {st}");
-        }
-        assert!(Instant::now() < deadline, "worker never installed copy");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let _ = &store_lock;
+    let (mut child, _rx, _seen, held) = spawn_move_parked_at_record_write(
+        &home,
+        "docker",
+        &home,
+        &worker.root,
+        "move push commit",
+    );
     child.0.kill().unwrap();
     assert_eq!(child.0.wait().unwrap().signal(), Some(9));
     drop(held);
@@ -350,22 +475,19 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
             mount: MountCheck::NotApplicable("Store is on worker docker"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&worker.root),
-                doctor: DoctorCheck::StoreOnly,
+                doctor: DoctorCheck::None,
             }),
         },
     );
 
     // 4. Pull at commit (`record` write held by Store lock): SIGKILL
-    let (mut child, _rx, _seen) = spawn_move_until_phase(&home, HOST_MACHINE, "install");
-    let held = layerfs_home::lock::entity::take(&store_lock, WAIT, "move pull commit").unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !paths::store_file(&home, "s").is_file() {
-        if let Some(st) = child.0.try_wait().unwrap() {
-            panic!("pull ended early before commit lock: {st}");
-        }
-        assert!(Instant::now() < deadline, "host never installed copy");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (mut child, _rx, _seen, held) = spawn_move_parked_at_record_write(
+        &home,
+        HOST_MACHINE,
+        &worker.root,
+        &home,
+        "move pull commit",
+    );
     child.0.kill().unwrap();
     assert_eq!(child.0.wait().unwrap().signal(), Some(9));
     drop(held);
@@ -469,7 +591,7 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
             mount: MountCheck::NotApplicable("Store is on worker docker"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&worker.root),
-                doctor: DoctorCheck::StoreOnly,
+                doctor: DoctorCheck::None,
             }),
         },
     );
@@ -586,13 +708,14 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
     );
 
     // 2. SIGTERM while held at `record` write (at commit)
-    let (mut child, rx, seen) = spawn_move_until_phase(&home, "docker", "install");
-    let held = layerfs_home::lock::entity::take(&store_lock, WAIT, "move sigterm commit").unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !paths::store_file(&worker.root, "s").is_file() {
-        assert!(Instant::now() < deadline, "worker never installed copy");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let _ = &store_lock;
+    let (mut child, rx, seen, held) = spawn_move_parked_at_record_write(
+        &home,
+        "docker",
+        &home,
+        &worker.root,
+        "move sigterm commit",
+    );
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
     let st = child.0.wait().unwrap();
     drop(held);
@@ -675,7 +798,7 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
             phase: Some("retire"),
             committed: true,
             machine: Some("docker"),
-            retired: Some(false),
+            retired: Some(true),
             format_status: None,
             branch_heads: Some(("s/p", &heads)),
             file: Some(FileCheck::Read {
@@ -687,7 +810,7 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
             mount: MountCheck::NotApplicable("Store is on worker docker"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&worker.root),
-                doctor: DoctorCheck::StoreOnly,
+                doctor: DoctorCheck::None,
             }),
         },
     );

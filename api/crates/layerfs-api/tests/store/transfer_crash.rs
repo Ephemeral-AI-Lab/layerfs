@@ -840,16 +840,18 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
             .and_then(|args| args.get_text("leftover")),
         Some("box")
     );
-    // the intent's owner is made gone, as a killed process would leave it
-    let owner = remove_op.get("owner").cloned().unwrap();
-    let start: u64 = owner.get_text("pid_start").unwrap().parse().unwrap();
-    let gone = home::with_field(owner, "pid_start", t(&(start + 1).to_string()));
-    let remove_op = home::with_field(remove_op, "owner", gone);
-    write_record(
-        &paths::store_record(&home, "shop"),
-        &home::with_field(record(&home), "op", remove_op),
-    )
-    .unwrap();
+    // Under R8 (`intent::leave`), an `Unknown` ending writes `owner: null` (already gone).
+    // If a live `owner` map is still present, mark its `pid_start` gone as a killed process would.
+    if let Some(owner) = remove_op.get("owner").filter(|v| !matches!(v, SdkValue::Null)) {
+        let start: u64 = owner.get_text("pid_start").unwrap().parse().unwrap();
+        let gone = home::with_field(owner.clone(), "pid_start", t(&(start + 1).to_string()));
+        let remove_op = home::with_field(remove_op, "owner", gone);
+        write_record(
+            &paths::store_record(&home, "shop"),
+            &home::with_field(record(&home), "op", remove_op),
+        )
+        .unwrap();
+    }
     write_record(
         &paths::worker_record(&home, "box"),
         &SdkValue::map([("address", t(&real_addr.to_string())), ("secret", t("k"))]),
