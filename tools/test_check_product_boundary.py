@@ -17,6 +17,7 @@ from check_product_boundary import (
     production_files,
     retired_name_findings,
     retired_name_violations,
+    source_findings,
     test_path_violations,
     unsafe_violations,
     violations,
@@ -163,6 +164,32 @@ class ProductBoundaryTests(unittest.TestCase):
             self.assertTrue(unsafe_violations(base / sibling, ffi))
         self.assertFalse(unsafe_violations(base / "lib.rs", "#![deny(unsafe_code)]"))
         self.assertTrue(unsafe_violations(base / "lib.rs", "pub mod store;"))
+
+    def test_a_checkout_under_src_and_crates_folders_is_judged_from_its_root(self):
+        ffi = "fn seal() { unsafe { file_control(); } }"
+        switch = '#[cfg(feature = "worker-fault")]\nmod fault;'
+        files = {
+            "engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs": ffi,
+            "engine/crates/layerfs-persistence/src/store/seal.rs": ffi,
+            "api/crates/layerfs-api/src/worker/serve.rs": switch,
+        }
+        with TemporaryDirectory() as directory:
+            # the lab mounts a checkout at lab/mnt/<task>/src
+            root = Path(directory) / "crates" / "src"
+            for relative, source in files.items():
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(source)
+            found = source_findings(root, sorted(root / relative for relative in files))
+        self.assertEqual(
+            found,
+            [
+                (
+                    Path("engine/crates/layerfs-persistence/src/store/seal.rs"),
+                    1,
+                    "unsafe outside the audited module boundary; see core/AGENTS.md",
+                )
+            ],
+        )
 
     def test_retired_transport_paths_cannot_return(self):
         for relative in (

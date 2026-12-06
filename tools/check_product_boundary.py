@@ -725,6 +725,16 @@ def production_files(root, include_sdk=True):
     return sorted(files)
 
 
+def source_findings(root, files):
+    """Each product file's findings, judged on its path from the repository root down:
+    a checkout under a folder named `src` or `crates` must not move a crate's `src`."""
+    found = []
+    for path in files:
+        relative = path.relative_to(root)
+        found.extend((relative, line, reason) for line, reason in violations(relative, path.read_text()))
+    return found
+
+
 def main():
     # --skip-sdk leaves the Node binding and api/'s JS packages out of the scan; CI uses it (owner, 2026-10-23).
     # --retired-names runs only the retired-name scan.
@@ -733,10 +743,9 @@ def main():
         return retired_names_main(root)
     files = production_files(root, include_sdk="--skip-sdk" not in sys.argv[1:])
     failures = 0
-    for path in files:
-        for line, reason in violations(path, path.read_text()):
-            print(f"{path.relative_to(root)}:{line}: {reason}")
-            failures += 1
+    for relative, line, reason in source_findings(root, files):
+        print(f"{relative}:{line}: {reason}")
+        failures += 1
     for name in RETIRED_PACKAGES:
         if any((root / relative / name).exists() for relative in CRATE_ROOTS):
             print(f"crates/{name}: {RETIRED_PACKAGE}")
