@@ -224,7 +224,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
-                doctor: DoctorCheck::StoreOnly,
+                doctor: DoctorCheck::None,
             }),
         },
     );
@@ -342,7 +342,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
-                doctor: DoctorCheck::StoreOnly,
+                doctor: DoctorCheck::None,
             }),
         },
     );
@@ -467,22 +467,26 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
     assert!(paths::store_file(&home, "shop").exists());
     assert!(paths::store_file(&root, "shop").exists());
     // the Store is in use on `box` as usual: the intent holds nothing
-    let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
+    let status = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
     assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
-    let found = doctor_on_shop(&home);
     assert!(
-        found
-            .iter()
-            .any(|(severity, message, fix)| severity == "warning"
-                && message.contains(&format!(
-                    "did not retire the copy on {}",
-                    layerfs_home::names::HOST_MACHINE
-                ))
-                && message.contains(
-                    "the next `layerfs store move shop <machine>` that moves the Store deletes it first",
-                )
-                && fix.is_empty()),
-        "{found:?}"
+        doctor_on_shop(&home).is_empty(),
+        "{:?}",
+        doctor_on_shop(&home)
+    );
+    let Some(SdkValue::List(leftovers)) = status.get("leftovers") else {
+        panic!("expected store.get leftovers: {status:?}");
+    };
+    assert!(
+        leftovers.iter().any(|entry| {
+            entry.get_text("kind") == Some("store_copy")
+                && entry.get_text("on") == Some(layerfs_home::names::HOST_MACHINE)
+        }),
+        "{status:?}"
     );
     assert_settled_invariants(
         &home,
@@ -524,6 +528,15 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         "{:?}",
         doctor_on_shop(&home)
     );
+    let cleared = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert!(
+        matches!(cleared.get("leftovers"), Some(SdkValue::List(items)) if items.is_empty()),
+        "{cleared:?}"
+    );
     assert_settled_invariants(
         &home,
         "shop",
@@ -560,16 +573,25 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         Some(layerfs_home::names::HOST_MACHINE)
     );
     assert!(paths::store_file(&root, "shop").exists());
-    let found = doctor_on_shop(&home);
+    let status = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
     assert!(
-        found
-            .iter()
-            .any(|(_, message, fix)| message.contains("the copy on box")
-                && message.contains(
-                    "the next `layerfs store move shop <machine>` that moves the Store deletes it first",
-                )
-                && fix.is_empty()),
-        "{found:?}"
+        doctor_on_shop(&home).is_empty(),
+        "{:?}",
+        doctor_on_shop(&home)
+    );
+    let Some(SdkValue::List(leftovers)) = status.get("leftovers") else {
+        panic!("expected store.get leftovers: {status:?}");
+    };
+    assert!(
+        leftovers.iter().any(|entry| {
+            entry.get_text("kind") == Some("store_copy") && entry.get_text("on") == Some("box")
+        }),
+        "{status:?}"
     );
     assert_settled_invariants(
         &home,
@@ -602,6 +624,15 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         bytes
     );
     assert!(!paths::store_file(&home, "shop").exists());
+    let cleared = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert!(
+        matches!(cleared.get("leftovers"), Some(SdkValue::List(items)) if items.is_empty()),
+        "{cleared:?}"
+    );
     assert_settled_invariants(
         &home,
         "shop",
@@ -622,7 +653,7 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
-                doctor: DoctorCheck::StoreOnly,
+                doctor: DoctorCheck::None,
             }),
         },
     );
