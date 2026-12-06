@@ -125,15 +125,20 @@ pub fn upgrade_with(
     if events.stopped() {
         return Err(stopped(Some("check"), false, None));
     }
+    let stop_flag = events.stop().share();
+    let initial_where = crate::admin::record::store::sqlite_machine(home, store);
     // read before the locks only to refuse early with nothing written: a
     // stopped machine is `Unavailable`, naming its start
-    handoff::recover(home, store, intent::UPGRADE, None)?;
+    handoff::recover_stoppable(home, store, intent::UPGRADE, None, Some(&stop_flag))
+        .map_err(|r| stop_as(initial_where.as_deref(), r))?;
     let seen = StoreRecord::of(home, store)?;
     let postgres = matches!(seen.store_ref()?, StoreRef::Postgres { .. });
     if let Executor::Worker(mut worker) = executor::plan(home, seen.store_ref()?)? {
         worker.ready()?;
     }
-    let seen = settle::touch(home, store, Caller::Upgrade)?;
+    let seen = settle::touch_stoppable(home, store, Caller::Upgrade, Some(&stop_flag))
+        .map_err(|r| stop_as(seen.sqlite_machine(), r))?;
+    let where_machine = seen.sqlite_machine().map(str::to_owned);
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
     // where the run goes, the URL and schema, the session closed
@@ -145,16 +150,27 @@ pub fn upgrade_with(
         )
     } else {
         let worker = handoff::observe(home, &seen);
-        family::begin_maintenance(home, store, &op, related, worker, check)?
+        family::begin_maintenance_stoppable(
+            home,
+            store,
+            &op,
+            related,
+            worker,
+            Some(&stop_flag),
+            check,
+        )
+        .map_err(|r| stop_as(where_machine.as_deref(), r))?
     };
-    handoff::finish(
+    handoff::finish_stoppable(
         home,
         store,
         &op,
         worker.as_ref(),
         Some(related),
         previous.as_ref(),
-    )?;
+        Some(&stop_flag),
+    )
+    .map_err(|r| stop_as(where_machine.as_deref(), r))?;
     let mut run = Run {
         home,
         store,
@@ -171,7 +187,10 @@ pub fn upgrade_with(
             StoreRef::Postgres { .. } => {
                 crate::backend::postgresql::family::settle(home, &record, related)?
             }
-            StoreRef::Sqlite { .. } => family::settle(home, store, related, &run.op)?,
+            StoreRef::Sqlite { .. } => {
+                family::settle_stoppable(home, store, related, &run.op, Some(&stop_flag))
+                    .map_err(|r| stop_as(where_machine.as_deref(), r))?
+            }
         };
         let cancel = events.stop().share();
         match (store_ref, executor) {
@@ -211,6 +230,14 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
 /// settled into `last_op` by `settle::touch`; a live operation refuses `Busy`.
 fn adopt(record: &StoreRecord) -> Result<Option<Op>> {
     record.unheld().map(|()| None)
+}
+
+fn stop_as(where_machine: Option<&str>, refusal: SdkRefusal) -> SdkRefusal {
+    if refusal.code == "Stopped" {
+        stopped(Some("check"), false, where_machine)
+    } else {
+        refusal
+    }
 }
 
 /// One upgrade's operation in the Store's record.
@@ -262,7 +289,7 @@ impl Run<'_> {
                 })
             },
             &mut |phase| {
-                let _ = intent::advance(home, store, op, phase);
+                let _ = intent::advance_stop(home, store, op, phase, Some(cancel));
             },
         );
         let phase = self.op.phase().to_owned();
@@ -294,7 +321,7 @@ impl Run<'_> {
                 })
             },
             &mut |phase| {
-                let _ = intent::advance(home, store, op, phase);
+                let _ = intent::advance_stop(home, store, op, phase, Some(cancel));
             },
         );
         let phase = self.op.phase().to_owned();
@@ -343,7 +370,13 @@ impl Run<'_> {
                 let alive = p.and_then(|p| p.get("alive_ms")).is_some();
                 if !alive {
                     if let Some(phase) = p.and_then(|p| p.get_text("phase")) {
-                        let _ = intent::advance(self.home, self.store, &mut self.op, phase);
+                        let _ = intent::advance_stop(
+                            self.home,
+                            self.store,
+                            &mut self.op,
+                            phase,
+                            Some(cancel),
+                        );
                         begun.store(true, Ordering::SeqCst);
                     }
                 }

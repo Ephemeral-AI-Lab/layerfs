@@ -291,24 +291,8 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
         }
     };
     let saved = StoreLink::new(&file, "create", moved.bytes, &moved.sha256, heads.as_ref());
-    if let Err(refusal) =
-        super::ended::finished_stoppable(&home, store, &op, bucket, &saved, Some(&stop_flag))
-    {
-        if refusal.code == "Stopped" {
-            let stop_refusal = stopped(Some(op.phase()), true, Some(&machine));
-            super::ended::create_failed(
-                &home,
-                store,
-                &op,
-                (bucket, &file),
-                &machine,
-                staged_left,
-                &stop_refusal,
-            );
-            return Err(stop_refusal);
-        }
-        return Err(refusal);
-    }
+    super::ended::finished_stoppable(&home, store, &op, bucket, &saved, Some(&stop_flag))
+        .map_err(|refusal| stop_as(&machine, op.phase(), true, refusal))?;
     Ok(SdkValue::map([
         ("file", SdkValue::text(&file)),
         ("size", SdkValue::Int(moved.bytes as i64)),

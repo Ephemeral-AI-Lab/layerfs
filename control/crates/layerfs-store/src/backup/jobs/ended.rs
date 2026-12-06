@@ -14,6 +14,7 @@ use layerfs_home::disk::{now_ms, with_field};
 use layerfs_home::record::intent::Op;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -68,7 +69,21 @@ pub fn sending(
     bytes: u64,
     sha256: &[u8; 32],
 ) -> Result<()> {
-    let _store = store::lock(home, store)?;
+    sending_stoppable(home, store, op, (bucket, file), bytes, sha256, None)
+}
+
+/// [`sending`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock.
+pub(crate) fn sending_stoppable(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    (bucket, file): (&str, &str),
+    bytes: u64,
+    sha256: &[u8; 32],
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let _store = store::lock_stoppable(home, store, stop)?;
     let found = StoreRecord::of(home, store)?;
     if found.op().is_none_or(|held| held.id() != op.id()) {
         return Ok(());
@@ -80,7 +95,20 @@ pub fn sending(
 /// The transfer `op` worked: `op` dropped, any prior `last_op` of the same
 /// call cleared, and the link to `bucket` set to `link`, in one record write.
 pub fn finished(home: &Path, store: &str, op: &Op, bucket: &str, link: &StoreLink) -> Result<()> {
-    intent::finish_with(home, store, op, |found| found.with_link(bucket, link))
+    finished_stoppable(home, store, op, bucket, link, None)
+}
+
+/// [`finished`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock.
+pub(crate) fn finished_stoppable(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    bucket: &str,
+    link: &StoreLink,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    intent::finish_with_stop(home, store, op, stop, |found| found.with_link(bucket, link))
 }
 
 fn attempt_for(settled: &Op, refusal: &SdkRefusal) -> String {

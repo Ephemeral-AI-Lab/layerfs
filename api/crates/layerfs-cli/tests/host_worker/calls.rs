@@ -4,7 +4,7 @@
 mod common;
 use crate::fixture;
 
-use common::{broken_pipe, failing_sinks, finish, layerfs, run, text};
+use common::{broken_pipe, failing_sinks, finish, layerfs, run, run_with_stdin, text};
 use fixture::Fixture;
 use layerfs_api::{home::paths, json, worker};
 use layerfs_protocol::sdk::SdkValue;
@@ -472,5 +472,292 @@ fn a_failed_stdout_reports_the_known_result_and_one_audit() {
     let trace = lines(&path.join("output.jsonl"));
     assert_eq!(trace.len(), attempts);
     assert!(trace.iter().all(|line| line.get_bool("sent")));
+    cleanup(&home);
+}
+
+struct CliMemS3 {
+    endpoint: String,
+    addr: std::net::SocketAddr,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CliMemS3 {
+    fn start() -> Self {
+        use std::collections::HashMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let objects: Arc<Mutex<HashMap<String, (Vec<u8>, Vec<(String, String)>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let req = head.lines().next().unwrap_or("");
+                let mut parts = req.split_ascii_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("/");
+                let (key, query) = target.split_once('?').unwrap_or((target, ""));
+                let mut len: u64 = 0;
+                let mut expect_continue = false;
+                let mut range: Option<(usize, usize)> = None;
+                let mut meta = Vec::new();
+                for line in head.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':') {
+                        let lower = name.trim().to_ascii_lowercase();
+                        let val = val.trim();
+                        if lower == "content-length" {
+                            len = val.parse().unwrap_or(0);
+                        } else if lower == "expect" && val.eq_ignore_ascii_case("100-continue") {
+                            expect_continue = true;
+                        } else if lower == "range" {
+                            if let Some(spec) = val.strip_prefix("bytes=") {
+                                if let Some((s, e)) = spec.split_once('-') {
+                                    if let (Ok(s), Ok(e)) = (s.parse::<usize>(), e.parse::<usize>())
+                                    {
+                                        range = Some((s, e));
+                                    }
+                                }
+                            }
+                        } else if lower.starts_with("x-amz-meta-") {
+                            meta.push((lower, val.to_owned()));
+                        }
+                    }
+                }
+                if expect_continue {
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                let mut body_buf = Vec::new();
+                let _ = io::copy(&mut reader.take(len), &mut body_buf);
+
+                if method == "PUT" {
+                    objects
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_owned(), (body_buf, meta));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"e\"\r\nconnection: close\r\n\r\n",
+                    );
+                } else if method == "HEAD" {
+                    let stored = objects.lock().unwrap().get(key).cloned();
+                    match stored {
+                        Some((bytes, saved_meta)) => {
+                            let mut headers = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"e\"\r\naccept-ranges: bytes\r\n",
+                                bytes.len()
+                            );
+                            for (k, v) in saved_meta {
+                                headers.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            headers.push_str("connection: close\r\n\r\n");
+                            let _ = stream.write_all(headers.as_bytes());
+                        }
+                        None => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                } else if method == "GET" && query.contains("list-type=2") {
+                    let xml =
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else if method == "GET" {
+                    let stored = objects.lock().unwrap().get(key).cloned();
+                    match stored {
+                        Some((bytes, saved_meta)) => {
+                            let (status, slice, range_header) = match range {
+                                Some((start, end)) if start < bytes.len() => {
+                                    let end = end.min(bytes.len() - 1);
+                                    (
+                                        "206 Partial Content",
+                                        &bytes[start..=end],
+                                        Some(format!(
+                                            "content-range: bytes {start}-{end}/{}\r\n",
+                                            bytes.len()
+                                        )),
+                                    )
+                                }
+                                _ => ("200 OK", bytes.as_slice(), None),
+                            };
+                            let mut headers = format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\netag: \"e\"\r\naccept-ranges: bytes\r\n",
+                                slice.len()
+                            );
+                            if let Some(rh) = range_header {
+                                headers.push_str(&rh);
+                            }
+                            for (k, v) in saved_meta {
+                                headers.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            headers.push_str("connection: close\r\n\r\n");
+                            let _ = stream.write_all(headers.as_bytes());
+                            let _ = stream.write_all(slice);
+                        }
+                        None => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            endpoint,
+            addr,
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for CliMemS3 {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn idle_host_worker_yields_to_overwrite_backup_restore_and_foreign_lease_blocks() {
+    let home = Fixture::new();
+    let path = &home.paths.home;
+    prepare(path);
+
+    let s3 = CliMemS3::start();
+    let url = format!("{}/bucket/prefix", s3.endpoint);
+    let connected = run_with_stdin(
+        &mut layerfs(
+            path,
+            &[
+                "backup",
+                "connect",
+                "b1",
+                &url,
+                "--access-key",
+                "k",
+                "--key-stdin",
+            ],
+        ),
+        b"s3cret",
+    );
+    assert!(connected.status.success(), "{}", text(&connected.stderr));
+
+    let created = run(&mut layerfs(path, &["backup", "create", "shop", "b1"]));
+    assert!(created.status.success(), "{}", text(&created.stderr));
+
+    // Warm the real host worker so it holds an idle `host-worker` lease and
+    // keeps `store.sqlite-wal` open on `shop`.
+    warm(&home);
+    let _ = read_cli(path, &["file", "read", "shop/api", "main", "/docs/a.txt"]);
+    let leases = std::fs::read_dir(paths::lease_dir(path, "shop"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect::<Vec<_>>();
+    assert!(
+        leases.iter().any(|l| l.contains("host-worker")),
+        "expected idle host-worker lease: {leases:?}"
+    );
+
+    // Overwrite restore must hand off the idle host worker instead of failing InUse.
+    let is_root = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    };
+    let restored = run(&mut layerfs(
+        path,
+        &["backup", "restore", "b1", "shop", "shop", "--detail"],
+    ));
+    if is_root {
+        assert!(
+            restored.status.success(),
+            "overwrite restore with idle worker failed: stdout={} stderr={}",
+            text(&restored.stdout),
+            text(&restored.stderr)
+        );
+        let out = json::parse(text(&restored.stdout).trim()).unwrap();
+        assert_eq!(out.get_text("outcome"), Some("replaced"), "{out:?}");
+    } else {
+        assert!(!restored.status.success());
+        let err = json::parse(text(&restored.stderr).trim()).unwrap();
+        assert_eq!(
+            err.get_text("error"),
+            Some("Failed"),
+            "must reach installer_user check after yielding idle worker (not InUse): {err:?}"
+        );
+        assert!(
+            err.get_text("message")
+                .is_some_and(|m| m.contains("must run as user 0")),
+            "{err:?}"
+        );
+    }
+
+    // Idle worker yielded its lease during handoff (before load).
+    let leases_after = std::fs::read_dir(paths::lease_dir(path, "shop"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect::<Vec<_>>();
+    assert!(
+        !leases_after.iter().any(|l| l.contains("host-worker")),
+        "expected idle host-worker lease released: {leases_after:?}"
+    );
+
+    // Host worker re-opens and serves reads after overwrite restore.
+    let read_after = read_cli(path, &["file", "read", "shop/api", "main", "/docs/a.txt"]);
+    assert_eq!(read_after.get_text("text"), Some("one\ntwo\n"));
+
+    // Foreign process lease still blocks overwrite restore with InUse.
+    let foreign = layerfs_api::home::lease::hold(path, "shop").unwrap();
+    let blocked = run(&mut layerfs(
+        path,
+        &["backup", "restore", "b1", "shop", "shop"],
+    ));
+    assert!(!blocked.status.success(), "expected InUse refusal");
+    let err = json::parse(text(&blocked.stderr).trim()).unwrap();
+    assert_eq!(err.get_text("error"), Some("InUse"), "{err:?}");
+    drop(foreign);
+
     cleanup(&home);
 }

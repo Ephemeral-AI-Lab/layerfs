@@ -50,6 +50,7 @@ use layerfs_persistence::{
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{history::gc_admission, lookup};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// The T-G65 crash harness's gate: the real `layerfs store compact` process it
 /// starts carries this socket, and the SQLite engine stops at the failpoint
@@ -274,12 +275,28 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
         return Err(stopped(Some("mark"), false, None));
     }
     let home = home.to_path_buf();
-    handoff::recover(&home, store, intent::COMPACT, None).inspect_err(note_refusal)?;
-    settle::touch(&home, store, Caller::Compact).inspect_err(note_refusal)?;
+    let stop_flag = events.stop().share();
+    let where_machine = store::sqlite_machine(&home, store);
+    let map_stop = |r: SdkRefusal| {
+        if r.code == "Stopped" {
+            stopped(Some("mark"), false, where_machine.as_deref())
+        } else {
+            r
+        }
+    };
+    handoff::recover_stoppable(&home, store, intent::COMPACT, None, Some(&stop_flag))
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
+    settle::touch_stoppable(&home, store, Caller::Compact, Some(&stop_flag))
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
+        .inspect_err(note_refusal)?;
     // Dead Store `op`s settle into `last_op` rather than refusing `Unresolved`;
     // a live conflict refuses `Busy`, and `note_refusal` only records bounded
     // refusal metrics without altering what is returned.
-    let (_lease, record, fenced) = prepare_compaction(&home, store).inspect_err(note_refusal)?;
+    let (_lease, record, fenced) = prepare_compaction(&home, store, Some(&stop_flag))
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
     let planned = match record.store_ref()? {
         StoreRef::Postgres { .. } => return compact_postgresql(&record, &home, events, store),
         reference @ StoreRef::Sqlite { .. } => executor::plan(&home, reference),
@@ -389,12 +406,13 @@ type CompactFence = (Op, Option<Op>);
 fn prepare_compaction(
     home: &Path,
     name: &str,
+    stop: Option<&AtomicBool>,
 ) -> Result<(lease::Lease, StoreRecord, Option<CompactFence>), SdkRefusal> {
-    handoff::recover(home, name, intent::COMPACT, None)?;
+    handoff::recover_stoppable(home, name, intent::COMPACT, None, stop)?;
     let initial = StoreRecord::of(home, name)?;
     let worker = handoff::observe(home, &initial);
     let (lease, record, op, previous, close_worker) = {
-        let _store = store::lock(home, name)?;
+        let _store = store::lock_stoppable(home, name, stop)?;
         let record = StoreRecord::of(home, name)?;
         record.admit_machine(home)?;
         record.unblocked()?;
@@ -443,7 +461,7 @@ fn prepare_compaction(
         record.write(home)?;
         (lease, record, op, previous, close_worker)
     };
-    handoff::finish(home, name, &op, close_worker, None, previous.as_ref())?;
+    handoff::finish_stoppable(home, name, &op, close_worker, None, previous.as_ref(), stop)?;
     Ok((lease, record, Some((op, previous))))
 }
 

@@ -617,6 +617,32 @@ mod q78_settle_attempt_and_last_op {
             "its outcome is not known: its process ended in phase install"
         );
         let _ = std::fs::remove_dir_all(&home_legacy_install);
+
+        // Non-uncertain restore stopped at `install` before rename must settle
+        // BeforeKnown (`stopped in phase install`) even when no matching bucket
+        // heads exist on the existing Store.
+        let home_install_stopped = new_home("restore-install-non-uncertain");
+        if let Err(refusal) =
+            layerfs_store::backend::sqlite::create::create(&home_install_stopped, "shop", None)
+        {
+            if refusal.code == "Unsupported" {
+                let _ = std::fs::remove_dir_all(&home_install_stopped);
+                return;
+            }
+            panic!("create: {refusal:?}");
+        }
+        StoreRecord::of(&home_install_stopped, "shop")
+            .unwrap()
+            .with("op", backup_op(intent::RESTORE, "install", false, None))
+            .write(&home_install_stopped)
+            .unwrap();
+        let settled = settle_dead(&home_install_stopped, "shop").unwrap().unwrap();
+        assert_eq!(attempt_error(&settled), "stopped in phase install");
+        assert_eq!(
+            settled.field(LAST_OP).and_then(|v| v.get_text("phase")),
+            Some("install")
+        );
+        let _ = std::fs::remove_dir_all(&home_install_stopped);
     }
 
     #[test]

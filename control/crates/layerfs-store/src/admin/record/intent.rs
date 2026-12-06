@@ -279,6 +279,7 @@ pub(crate) fn end_refusal(
 /// drops `op`, while the record still holds `op.id()`.
 pub(crate) fn stop(home: &Path, store: &str, op: &Op) -> Result<()> {
     let _store = store::lock(home, store)?;
+
     let record = StoreRecord::of(home, store)?;
     if record.op().is_none_or(|held| held.id() != op.id()) {
         return Ok(());
