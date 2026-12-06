@@ -20,7 +20,7 @@ chooses by `StoreKind`. Every sqlite Store opens with the Normal profile
 | Call | Does | Refusals |
 | --- | --- | --- |
 | `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named | `Exists`; `Unsupported` on a host with no such machine |
-| `store.remove <s>` | settles any non-unresolved dead move intent, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one); clears a gone process's unresolved `op` | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy` |
+| `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one) | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy` |
 
 ## Transfer (`sqlite/transfer/`)
 
@@ -75,7 +75,7 @@ running on it is `InUse`
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
 | a phase fails certain | whatever exists; the refusal names the phase | — |
-| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move` to the same target, which deletes leftovers before dropping the `Unresolved` intent (so a failed recovery keeps `Unresolved`) |
+| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain until next call taking the record; `log/uncertain.jsonl` | the next call taking the Store's record settles `op` into `last_op` and appends `leftovers` (`store_copy` / `partial`); a moving `store move` or `store remove` deletes leftover copies (`unchanged` to the current machine settles `op` into `last_op` + `leftovers` and leaves the target intact) |
 | a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
 | a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports it) |
 

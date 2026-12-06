@@ -31,7 +31,7 @@ use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family::{self, progress};
 use crate::Related;
 use layerfs_home::disk::paths;
-use layerfs_home::record::intent::{Op, Standing};
+use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_persistence::upgrade::{
@@ -192,11 +192,10 @@ pub fn upgrade_with(
     outcome
 }
 
-/// Settles an interrupted upgrade whose owner died cleanly before commit
-/// (`Stale`), dropping `op` with no leftover bytes; an `Unresolved` upgrade
-/// stays for [`adopt`].
+/// Settles any dead `store.upgrade` op whose owner is gone (`Stale` or
+/// `uncertain: true`), dropping `op` with no leftover bytes.
 pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
-    if op.standing() != Standing::Stale {
+    if op.owner_alive() {
         return Ok(None);
     }
     Ok(Some(Settled {
@@ -206,17 +205,10 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     }))
 }
 
-/// The check `begin` makes of the record: an upgrade a gone process left
-/// unresolved is adopted (answered, so a run that does not settle it puts
-/// it back); any other operation refuses (`Busy` while it runs,
-/// `Unresolved` with its own clearing call).
+/// The check `begin` makes of the record: any dead Store `op` is already
+/// settled into `last_op` by `settle::touch`; a live operation refuses `Busy`.
 fn adopt(record: &StoreRecord) -> Result<Option<Op>> {
-    match record.op() {
-        Some(held) if held.name() == intent::UPGRADE && held.standing() == Standing::Unresolved => {
-            Ok(Some(held))
-        }
-        _ => record.unheld().map(|()| None),
-    }
+    record.unheld().map(|()| None)
 }
 
 /// One upgrade's operation in the Store's record.

@@ -140,6 +140,8 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
         )
     })?;
     record.unblocked()?;
+    let record =
+        crate::admin::record::settle::settle_dead(&home, store.as_str())?.unwrap_or(record);
     progress(events, "check", None);
     let timeout = request.timeout.unwrap_or(INIT_TIMEOUT_MS);
     intent::claim(&home, store.as_str(), name, "check")?;

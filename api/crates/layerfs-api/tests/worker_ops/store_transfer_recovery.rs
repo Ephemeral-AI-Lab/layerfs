@@ -341,7 +341,7 @@ fn flaky(root: &Path, drops: u32) -> (String, Arc<AtomicU32>) {
 }
 
 /// A worker that loses a read answer fails the move to `native` at `send` after one
-/// attempt, and the intent stays unresolved: nothing is asked again.
+/// attempt, and the uncertain intent stays on the record until the next call settles it: nothing is asked again.
 #[test]
 fn a_pull_reads_each_piece_once() {
     let home = new_dir("lost");

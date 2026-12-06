@@ -257,23 +257,14 @@ fn exercise(arm: Arm) {
         );
     }
 
-    // `store get --with live` (§11) reads the recorded run: its owner died
-    // with the outcome unknown, so the Store is `broken` `unresolved` and
-    // its fix is the next compaction. (The phase it stood in is no longer
-    // part of the answer: `op` shows only while its owner lives.)
+    // `store get --with live` (§11) reads the recorded run: a dead compaction
+    // sidecar no longer marks the Store `broken` `unresolved`, so it reads `ready`
+    // without touching the sidecar; the next compaction adopts and cleans it.
     let _ = arm.phase;
     let observed = call(&home, &["store", "get", "s", "--with", "live", "--detail"]);
-    assert_eq!(observed.get_text("state"), Some("broken"), "{observed:?}");
-    assert_eq!(
-        observed.get_text("reason"),
-        Some("unresolved"),
-        "{observed:?}"
-    );
-    assert_eq!(
-        observed.get_text("fix"),
-        Some("layerfs store compact s"),
-        "{observed:?}"
-    );
+    assert_eq!(observed.get_text("state"), Some("ready"), "{observed:?}");
+    assert_eq!(observed.get_text("reason"), None, "{observed:?}");
+    assert_eq!(observed.get_text("fix"), None, "{observed:?}");
 
     // The next run judges the leftover: a rebuild from `G` before install, and
     // the recorded `Rebuild` G -> G + 1 report after it (F41-1: an installed

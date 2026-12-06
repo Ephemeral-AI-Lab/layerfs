@@ -209,25 +209,42 @@ fn taking_a_lease_removes_the_leases_of_processes_that_ended_and_keeps_live_ones
 }
 
 #[test]
-fn a_gone_pushers_uncertain_op_is_unresolved_until_store_remove_clears_it() {
+fn a_gone_pushers_uncertain_op_is_ready_and_settles_into_last_op() {
     let (home, root) = home_with_shop();
     set_op(&home, this_process_pushing(1, true));
-    let (code, message) = read(&home).unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    // a new move is the call that clears a move's intent (H6; the move
-    // that does it is in store_transfer_crash.rs)
-    for named in ["`layerfs store get shop`", "`layerfs store move shop box`"] {
-        assert!(message.contains(named), "{named} not in {message}");
-    }
-    assert_eq!(
-        lease::hold(&home, "shop").err().map(|r| r.code).as_deref(),
-        Some("Unresolved")
-    );
     let status = call(&home, "store.get", &[("store", t("shop"))]).unwrap();
-    assert_eq!(status.get_text("state"), Some("broken"));
-    assert_eq!(status.get_text("reason"), Some("unresolved"));
-    assert_eq!(status.get_text("fix"), Some("layerfs store move shop box"));
-    // the clearing call is not refused by what it clears
+    assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
+    assert_eq!(status.get("reason"), None, "{status:?}");
+    assert_eq!(status.get("op"), None, "{status:?}");
+    let live = call(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("with", t("live"))],
+    )
+    .unwrap();
+    assert_eq!(live.get_text("state"), Some("ready"), "{live:?}");
+    assert!(
+        record(&home).get("op").is_some(),
+        "read-only checks keep op unchanged"
+    );
+    // Taking a lease settles the dead op into `last_op` without refusing `Unresolved`.
+    let held = lease::hold(&home, "shop").unwrap();
+    drop(held);
+    let settled = record(&home);
+    assert_eq!(settled.get("op"), None, "{settled:?}");
+    let last_op = settled.get("last_op").expect("last_op");
+    assert_eq!(last_op.get_text("name"), Some("store.move"));
+    assert_eq!(last_op.get_text("phase"), Some("record"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
+    assert!(last_op.get_int("at").is_some(), "{last_op:?}");
+    // A subsequent Store read/list/remove works without `Unresolved` refusal.
+    assert_eq!(
+        call(&home, "project.list", &[("store", t("shop"))])
+            .unwrap()
+            .get("items"),
+        Some(&SdkValue::List(vec![]))
+    );
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
     assert!(!paths::store_dir(&home, "shop").exists());
     std::fs::remove_dir_all(home).unwrap();
@@ -320,11 +337,12 @@ fn a_store_on_a_stopped_machine_is_blocked_and_its_read_starts_nothing() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// v19: a live read answers `blocked` first while the Store's machine is
-/// not ready, even when this home's record holds an op left unresolved;
-/// the records-only read keeps the held state first.
+/// v19 / #225 D1: a live read answers `blocked` first while the Store's machine
+/// is not ready, even when this home's record holds a dead uncertain op; the
+/// records-only read sees `ready` (dead Store op does not show `broken`
+/// `unresolved`).
 #[test]
-fn a_live_read_is_blocked_first_even_over_a_held_op() {
+fn a_live_read_is_blocked_first_even_with_a_dead_op() {
     let home = home_with_stopped(t("vm"));
     let path = paths::store_record(&home, "shop");
     let held = home::with_field(
@@ -348,8 +366,14 @@ fn a_live_read_is_blocked_first_even_over_a_held_op() {
         ]))
     );
     let recorded = call(&home, "store.get", &[("store", t("shop"))]).unwrap();
-    assert_eq!(recorded.get_text("state"), Some("broken"), "{recorded:?}");
-    assert_eq!(recorded.get_text("reason"), Some("unresolved"));
+    assert_eq!(recorded.get_text("state"), Some("blocked"), "{recorded:?}");
+    assert_eq!(
+        recorded.get("blocked_by"),
+        Some(&SdkValue::map([
+            ("machine", t("vm")),
+            ("reason", t("stopped"))
+        ]))
+    );
     assert!(
         !paths::machine_dir(&home, "vm").join("start.lock").exists(),
         "no start was attempted"

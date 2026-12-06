@@ -1299,7 +1299,7 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
         .collect();
     let compact = store.iter().position(|call| call == "compact").unwrap();
     assert_eq!(store[compact + 1], "upgrade");
-    // its refusals carry the fix #804 §2 names
+    // its Unknown refusal carries the fix #804 §2 names
     let refusals = list(at(said, "refusals"));
     let fix = |code: &str| {
         (refusals.iter())
@@ -1311,10 +1311,7 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
         fix("Unknown").as_deref(),
         Some("layerfs store upgrade <store>")
     );
-    assert_eq!(
-        fix("Unresolved").as_deref(),
-        Some("layerfs store upgrade <store>")
-    );
+    assert_eq!(fix("Unresolved"), None);
     // the format section
     assert!(texts(at(&spec, "with_values")).contains(&"format".to_owned()));
     let get = layerfs_api::find("store.get").unwrap();

@@ -240,7 +240,7 @@ fn a_malformed_close_ack_leaves_a_correlated_unknown_and_is_never_replayed() {
     assert_eq!(pending.get_text("phase"), Some("worker-close"));
     assert!(pending.get_bool("uncertain"));
     let refusal = call(home, "store.remove", &[("store", STORE)]).unwrap_err();
-    assert_eq!(refusal.code, "Unresolved");
+    assert_eq!(refusal.code, "InUse");
     assert_eq!(active_intent(home), pending);
 }
 
@@ -320,7 +320,7 @@ fn a_lost_close_stays_fenced_until_release_is_verified_without_replay() {
     assert_eq!(pending.get_text("phase"), Some("worker-close"));
     assert!(pending.get_bool("uncertain"));
     let refused = call(home, "store.remove", &[("store", STORE)]).unwrap_err();
-    assert_eq!(refused.code, "Unresolved");
+    assert_eq!(refused.code, "InUse");
     assert_eq!(active_intent(home), pending);
 
     fs::write(home.join("release"), b"").unwrap();

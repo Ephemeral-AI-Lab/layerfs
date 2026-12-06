@@ -1546,8 +1546,9 @@ fn shared_store_lease_and_concurrent_remove_admission() {
     assert_eq!(busy_code, "Busy");
     assert!(!busy_dest.exists());
 
-    // Uncertain `op` left by dead process -> `Unresolved`
-    let unresolved_rec = home::with_field(
+    // Dead uncertain `op` left by gone process does not refuse `Unresolved`:
+    // `project.export` settles it to `last_op` under the Store lock and exports.
+    let dead_rec = home::with_field(
         base_rec,
         "op",
         SdkValue::map([
@@ -1558,18 +1559,23 @@ fn shared_store_lease_and_concurrent_remove_admission() {
             ("uncertain", SdkValue::Bool(true)),
         ]),
     );
-    write_record(&store_rec_path, &unresolved_rec).unwrap();
-    let (unres_code, _) = call(
+    write_record(&store_rec_path, &dead_rec).unwrap();
+    ok(
         &home,
         "project.export",
         &[
             ("project", t("shop/app2")),
             ("destination", t(&busy_dest.display().to_string())),
         ],
-    )
-    .unwrap_err();
-    assert_eq!(unres_code, "Unresolved");
-    assert!(!busy_dest.exists());
+    );
+    assert_same_tree(&source, &busy_dest);
+    let settled = read_record(&store_rec_path).unwrap().unwrap();
+    assert!(settled.get("op").is_none(), "{settled:?}");
+    let last_op = settled.get("last_op").expect("last_op written on settle");
+    assert_eq!(last_op.get_text("name"), Some("store.move"));
+    assert_eq!(last_op.get_text("phase"), Some("record"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
+    assert!(last_op.get_int("at").is_some(), "{last_op:?}");
 
     for d in [home, source, area] {
         let _ = std::fs::remove_dir_all(d);

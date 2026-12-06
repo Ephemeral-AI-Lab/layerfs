@@ -680,7 +680,11 @@ pub(crate) fn settle(
         return Ok(None);
     }
     let Some(bucket) = op.args().get_text("bucket") else {
-        return Ok(None);
+        return Ok(Some(crate::admin::record::settle::Settled {
+            record: record.clone(),
+            left: Vec::new(),
+            projects: None,
+        }));
     };
     let file = op.args().get_text("file").unwrap_or_else(|| record.name());
     let destination = paths::store_file(home, record.name());

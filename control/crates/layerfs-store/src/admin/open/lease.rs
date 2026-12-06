@@ -76,6 +76,7 @@ pub fn claim(home: &Path, store: &str) -> Result<(Lease, StoreRecord), SdkRefusa
     if !paths::store_record(home, store).is_file() {
         return Err(none());
     }
+    crate::admin::record::settle::settle_dead(home, store)?;
     let _store = crate::admin::record::store::lock(home, store)?;
     let record = StoreRecord::read(home, store)?.ok_or_else(none)?;
     record.unblocked()?;

@@ -687,6 +687,7 @@ pub fn delete(
     match record {
         Some(record) => {
             record.unblocked()?;
+            let record = crate::admin::record::settle::settle_dead(&home, store)?.unwrap_or(record);
             let store_ref = record.store_ref()?.clone();
             // the caller holds the Store's lease while it sends the call
             // there, as every call that runs in a worker does

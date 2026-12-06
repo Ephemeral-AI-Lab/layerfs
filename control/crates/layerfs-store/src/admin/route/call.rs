@@ -28,6 +28,7 @@ pub fn store_call(
     let (method, mut args) = (op.method(), op.engine_args());
     let home = home.to_path_buf();
     target.record.unblocked()?;
+    crate::admin::record::settle::settle_dead(&home, &target.store)?;
     if let Some(outcome) = crate::admin::host_worker::read::routed(&home, target, method, &args) {
         return outcome;
     }
@@ -162,6 +163,7 @@ pub fn held_branch(
         return Ok(None);
     }
     target.record.unblocked()?;
+    crate::admin::record::settle::settle_dead(home, &target.store)?;
     let (_lease, record) = lease::claim(home, &target.store)?;
     let postgresql = crate::backend::postgresql::connect::selection(&record)?;
     let key = record.postgresql_key(home, &target.store);

@@ -41,13 +41,18 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE || !intent::is_move(op.name()) {
         return Ok(None);
     }
-    let (Some(from), Some(to)) = (op.args().get_text("from"), op.args().get_text("to")) else {
-        return Ok(None);
-    };
-    let Ok(machine) = record.machine() else {
-        return Ok(None);
-    };
     let cleared = record.clone().without(op::FIELD);
+    let (Some(from), Some(to), Ok(machine)) = (
+        op.args().get_text("from"),
+        op.args().get_text("to"),
+        record.machine(),
+    ) else {
+        return Ok(Some(Settled {
+            record: cleared,
+            left: Vec::new(),
+            projects: None,
+        }));
+    };
     let at = now_ms();
     if machine == from {
         let kind = if matches!(op.phase(), "send" | "verify") {
@@ -127,7 +132,7 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
     // an interrupted `store.remove` names the copies it had not cleaned yet
     if let Some(op) = op
         .as_ref()
-        .filter(|op| op.standing() == Standing::Unresolved && op.name() == intent::REMOVE)
+        .filter(|op| !op.owner_alive() && op.name() == intent::REMOVE)
     {
         if let Some(on) = op.args().get_text("leftover").filter(|on| *on != machine) {
             push_unique(
@@ -160,12 +165,6 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
         collect_recorded(record, &machine, &mut found);
         found.retain(|item| item.on != machine);
         return found;
-    }
-    if op
-        .as_ref()
-        .is_some_and(|op| op.standing() == Standing::Unresolved && !intent::is_move(op.name()))
-    {
-        return Vec::new();
     }
     if let Some(op) = op
         .as_ref()
@@ -307,22 +306,10 @@ pub(crate) fn note_incoming(home: &Path, name: &str, to: &str, by: &str) -> Resu
     .write(home)
 }
 
-/// Settles any dead `store.move` intent and deletes leftover copies recorded on
-/// Store `name` before the next move to `to` starts (#225 step 2).
-/// An unresolved intent targeting `to` stays on the record until cleanup
-/// succeeds, so a failed recovery still refuses `Unresolved`.
-pub fn resolve(home: &Path, name: &str, to: &str, related: Related) -> Result<()> {
+/// Settles any dead `op` and deletes leftover copies recorded on Store `name`
+/// before the next move starts.
+pub fn resolve(home: &Path, name: &str, _to: &str, related: Related) -> Result<()> {
     let record = settle::touch(home, name, Caller::Move)?;
-    if let Some(op) = record.op().filter(|op| {
-        op.standing() == Standing::Unresolved
-            && op.phase() != intent::WORKER_CLOSE
-            && intent::is_move(op.name())
-            && op.args().get_text("to") == Some(to)
-    }) {
-        if let Some(settled) = settle(&record, &op)? {
-            return settle::clean_unresolved(home, name, &op, settled, related);
-        }
-    }
     record.unheld()?;
     settle::clean(home, name, related)
 }

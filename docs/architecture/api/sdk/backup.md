@@ -227,7 +227,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
-| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` or the next `backup create` settles it |
+| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` and any `backup_staged` leftover) on the next call taking its record, such as `layerfs store get <store> --with live` or `backup create` |
 
 ### backup.restore
 
@@ -268,8 +268,9 @@ rename (for an existing Store) or hard link plus record write (for a new Store)
 under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
 holding `(dev, ino)` plus the link metadata) before `install` and writing
 project records before `ended::finished` drops `op` and writes the link. A
-restore stopped at `install` leaves `op` on the record (`broken` `unresolved`
-until `layerfs store get <store> --with live` settles it); `restore::settle`
+restore stopped at `install` leaves `op` on the record (reading `ready`
+until the next call taking the Store's record settles it via `settle::touch`
+into `last_op`); `restore::settle`
 compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
 to heads comparison on older records): before install it drops `op` and writes
 `attempt`, and after install it rebuilds project records from the local Store's
@@ -325,8 +326,7 @@ Source: [`backup.test_write`](../../../../api/crates/layerfs-api/src/families/ba
 ## Family errors
 
 `InvalidInput` (a bad name, URL or `file`; a folder scope), `NotFound` (no
-bucket or Store of that name), `Busy` or `Unresolved` (an operation on the
-Store), `Unavailable` (a bucket that does not answer or refuses the key; the
+bucket or Store of that name), `Busy` (a live operation on the Store; dead Store ops settle into `last_op`), `Unavailable` (a bucket that does not answer or refuses the key; the
 Store's machine is stopped or its worker gone,
 [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs)),
 `Failed` (a bucket or step failure that ran once), `Unknown` (an uncertain

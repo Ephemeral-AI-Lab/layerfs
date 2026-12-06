@@ -82,15 +82,11 @@ fn other_process() -> std::process::Child {
         .unwrap()
 }
 
-/// N: the upgrade is exclusive, its own call clears it, a read never
-/// settles it, and it shows as `upgrade`.
+/// `upgrade` is exclusive and shows as `upgrade`.
 #[test]
-fn the_upgrade_operation_is_exclusive_and_cleared_by_the_next_upgrade() {
+fn the_upgrade_operation_is_exclusive_and_shows_as_upgrade() {
     assert!(intent::exclusive(intent::UPGRADE));
-    assert!(!intent::settled_by_read(intent::UPGRADE));
     assert_eq!(intent::word(intent::UPGRADE), "upgrade");
-    let op = Op::begin(intent::UPGRADE, "convert", SdkValue::Null).unwrap();
-    assert_eq!(intent::clearing(&op, "shop"), "store upgrade shop");
 }
 
 /// F: another process's lease is `InUse`, naming it; nothing is written
@@ -182,66 +178,66 @@ fn another_running_operation_refuses_busy() {
     assert_eq!(file_state(&home), before);
 }
 
-/// F: another call's operation left unresolved is `Unresolved`, with that
-/// call as the fix; the upgrade does not adopt it.
+/// Dead uncertain operation left by another call is settled to `last_op`
+/// and does not refuse `Unresolved`.
 #[test]
-fn another_call_s_unresolved_operation_refuses_unresolved() {
-    let Some(home) = home_with_shop("unresolved") else {
+fn another_call_s_dead_operation_settles_to_last_op_without_refusal() {
+    let Some(home) = home_with_shop("dead-other") else {
         return;
     };
     let compact = intent::begin(&home, "shop", intent::COMPACT, "build", SdkValue::Null).unwrap();
     intent::leave(&home, "shop", &compact, "lost");
     let (outcome, _) = upgrade(&home);
-    let refusal = outcome.unwrap_err();
-    assert_eq!(refusal.code, "Unresolved", "{refusal:?}");
-    assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs store compact shop")
-    );
-    assert_eq!(op_of(&home).unwrap().id(), compact.id());
+    if let Err(refusal) = &outcome {
+        assert_ne!(refusal.code, "Unresolved", "{refusal:?}");
+    }
+    assert!(op_of(&home).is_none());
+    let rec = StoreRecord::of(&home, "shop").unwrap();
+    let last = rec
+        .field(layerfs_store::admin::record::store::LAST_OP)
+        .expect("last_op recorded");
+    assert_eq!(last.get_text("name"), Some("store.compact"));
+    assert_eq!(last.get_text("phase"), Some("build"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
 }
 
-/// F: an upgrade left unresolved reads `broken` `unresolved` with
-/// `layerfs store upgrade shop` as its fix, refuses every other operation,
-/// and is adopted by the next upgrade, which is not refused `Unresolved`.
-/// A run that does not settle it (a refusal) puts it back; one that
-/// answers drops it.
+/// A dead uncertain upgrade reads `ready` (never `broken` `unresolved`),
+/// does not block leases or other calls, and settles to `last_op` on the next
+/// call taking the Store's record.
 #[test]
-fn an_unresolved_upgrade_is_adopted_by_the_next_upgrade() {
-    let Some(home) = home_with_shop("adopt") else {
+fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
+    let Some(home) = home_with_shop("settle-upgrade") else {
         return;
     };
     let earlier = intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
     intent::leave(&home, "shop", &earlier, "the worker's reply was lost");
     let record = StoreRecord::of(&home, "shop").unwrap();
     assert_eq!(record.op().unwrap().standing(), Standing::Unresolved);
-    let state = layerfs_store::admin::status::state::held(&record).unwrap();
-    let fix = format!("{:?}", state.fields());
-    assert!(fix.contains("layerfs store upgrade shop"), "{fix}");
-    // a compaction is refused by it, naming the upgrade as the fix
-    let refusal = layerfs_store::admin::open::lease::hold(&home, "shop")
-        .err()
-        .unwrap();
-    assert_eq!(refusal.code, "Unresolved", "{refusal:?}");
-    assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs store upgrade shop")
-    );
+    assert!(layerfs_store::admin::status::state::held(&record).is_none());
+    // Taking a lease is not refused; it settles the dead op into `last_op`.
+    let held = layerfs_store::admin::open::lease::hold(&home, "shop").unwrap();
+    drop(held);
+    let settled = StoreRecord::of(&home, "shop").unwrap();
+    assert!(settled.op().is_none());
+    let last = settled
+        .field(layerfs_store::admin::record::store::LAST_OP)
+        .expect("last_op");
+    assert_eq!(last.get_text("name"), Some("store.upgrade"));
+    assert_eq!(last.get_text("phase"), Some("convert"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    // Re-running upgrade also succeeds cleanly without Unresolved.
+    let earlier2 =
+        intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
+    intent::leave(&home, "shop", &earlier2, "lost again");
     let (outcome, _) = upgrade(&home);
     match &outcome {
-        Ok(answer) => {
-            assert!(op_of(&home).is_none(), "{answer:?}");
-        }
+        Ok(answer) => assert!(op_of(&home).is_none(), "{answer:?}"),
         Err(refusal) => {
             assert_ne!(refusal.code, "Unresolved", "{refusal:?}");
             assert_ne!(refusal.code, "Unknown", "{refusal:?}");
-            assert_eq!(
-                op_of(&home).map(|op| op.id().to_owned()),
-                Some(earlier.id().to_owned()),
-                "a run that did not settle it puts it back: {refusal:?}"
-            );
         }
     }
+    assert!(op_of(&home).is_none(), "settled op stays cleared");
 }
 
 /// H: the worker's `store.cancel` sets the flag of the upgrade of that id

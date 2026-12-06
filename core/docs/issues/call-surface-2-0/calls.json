@@ -7457,7 +7457,6 @@
      "new_work": "A records-only state is new: today each item's state comes from the leases and a `stat` on the Store's machine, and is idle, in_use, busy, down or unresolved. `--machine` is a new filter. `blocked` with `blocked_by` replaces `down`.",
      "states": {
       "reasons": [
-       "unresolved",
        "missing",
        "unreachable",
        "unsupported",
@@ -7467,6 +7466,7 @@
        "move",
        "remove",
        "compact",
+       "upgrade",
        "backup",
        "restore"
       ]
@@ -7500,7 +7500,7 @@
         "latency_ms",
         "gc_audit"
        ],
-       "help": "reads the Store where it lives, starting nothing: a sqlite Store's file through its machine, a PostgreSQL Store's server from this computer; state, its companion and observed_at at the top level then come from the read, and the record is written only when the state word or its reason changed. It settles an uncertain backup or restore whose owner is gone. holders: the pids of other live processes that hold it; phases: the steps a running compaction's record can show, in order (SQLite mark, build, verify, install, cleanup; the record writes cleanup in its final step), else null; behind: the buckets whose backup is older than the Store, null for PostgreSQL; server_version and latency_ms: the PostgreSQL server's answer, null for sqlite; gc_audit (from the doctor, layerfs-project#227 §5): a sqlite Store's retained done audit, its page {items, ..}; null for PostgreSQL or when not read."
+       "help": "reads the Store where it lives, starting nothing: a sqlite Store's file through its machine, a PostgreSQL Store's server from this computer; state, its companion and observed_at at the top level then come from the read, and the record is written only when the live-read reason changed (dead `op`s are left untouched by `store get`). holders: the pids of other live processes that hold it; phases: the steps a running compaction's record can show, in order (SQLite mark, build, verify, install, cleanup; the record writes cleanup in its final step), else null; behind: the buckets whose backup is older than the Store, null for PostgreSQL; server_version and latency_ms: the PostgreSQL server's answer, null for sqlite; gc_audit (from the doctor, layerfs-project#227 §5): a sqlite Store's retained done audit, its page {items, ..}; null for PostgreSQL or when not read."
       },
       "stats": {
        "keys": [
@@ -7583,7 +7583,6 @@
        "{\"engine\":\"sqlite\",\"state\":\"ready\",\"machine\":\"dev\",\"projects\":[\"api\",\"web\"],\"backups\":[{\"bucket\":\"r2-main\"}]}",
        "its machine is stopped: {\"engine\":\"sqlite\",\"state\":\"blocked\",\"machine\":\"docker\",\"projects\":[\"website\"],\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"}}",
        "moving: {\"engine\":\"sqlite\",\"state\":\"busy\",\"machine\":\"native\",\"projects\":[\"api\",\"web\"],\"op\":{\"name\":\"move\",\"phase\":\"send\",\"started_at\":\"2026-11-18T09:16:59Z\"}}",
-       "lost reply on a move: {\"engine\":\"sqlite\",\"state\":\"broken\",\"machine\":\"native\",\"projects\":[\"api\",\"web\"],\"reason\":\"unresolved\",\"fix\":\"layerfs store move shop dev\"}",
        "PostgreSQL: {\"engine\":\"postgresql\",\"state\":\"ready\",\"url\":\"postgres://db.internal:5432/shop\",\"user\":\"app\",\"machines\":[{\"machine\":\"lab\",\"reached\":\"failed\"},{\"machine\":\"build\"}],\"projects\":[\"api\",\"web\"]}"
       ],
       "long": "{\"engine\":\"sqlite\",\"state\":\"ready\",\"machine\":\"dev\",\"url\":null,\"user\":null,\"password_saved\":null,\"password_changed_at\":null,\"binding\":null,\"reach\":null,\"machines\":null,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"backups\":[{\"bucket\":\"r2-main\",\"file\":\"shop\",\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"last\":{\"call\":\"create\",\"ended_at\":\"2026-11-18T09:15:59Z\",\"size\":213263952},\"attempt\":null}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"store\":\"shop\",\"profile\":\"normal\",\"synchronous_commit\":null,\"sqlite_version\":\"3.53.2\",\"created_at\":\"2026-11-17T09:16:59Z\",\"last_transfer\":{\"call\":\"move\",\"from\":\"native\",\"to\":\"dev\",\"ended_at\":\"2026-11-17T09:16:59Z\",\"size\":213263952,\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"retired\":true}}"
@@ -7600,10 +7599,9 @@
        "why": "whether one machine reaches a Store is a check, and the doctor makes it"
       }
      ],
-     "new_work": "Records-only state with the six states is new: today store.get answers no state and store.status always reads the leases, the file or the server. So that every client sees `busy`, store.compact, backup.create and backup.restore must record an `op` in the Store's record; today only a move and a remove do (a compaction keeps its own record beside the Store, backup.create holds a file lock). `live.behind` is new: it reads the Store's heads where it lives, through its worker on a machine (today backup.list compares them on native only). `attempt` on a backup row is new: today a link is written only after a transfer succeeds. `auth` and `connections` are new (see store.save_auth, store.connect). The reason codes `missing` and `unreachable` replace today's `down_reason` sentence. A live read writing the record when the state word or reason changes, and the observation file for `observed_at`, are new (today a read writes nothing). Clearing an uncertain operation: a move by the same move or `store remove`, a remove by `store remove`, and a compaction by the next `store compact` all exist today (store.status names the clearing call). A backup and a restore record no `op` today, so nothing needs clearing; once they record one, `store get --with live` settling an uncertain backup or restore whose owner is gone is new work: a backup changes nothing in the Store and a restore installs by one rename, so the read sees which file is there, drops the `op` and writes what was tried to the link's `attempt`. v19: a live read lets a compaction live on the Store's machine win over this home's `unresolved` record of it (after a lost reply), and answers `blocked` before any read while the machine is stopped. v23: `connections` rows list every side that connects (own address, a reach seen, a Sandbox), each with `reached` and the long `own`, `server`, `reach`; reaches are kept in the Store's observation file; `binding` is new in the long form; old record fields read `outdated` and a missing login `missing`.",
+     "new_work": "Records-only state with the six states is new: today store.get answers no state and store.status always reads the leases, the file or the server. So that every client sees `busy`, store.compact, backup.create and backup.restore must record an `op` in the Store's record; today only a move and a remove do (a compaction keeps its own record beside the Store, backup.create holds a file lock). `live.behind` is new: it reads the Store's heads where it lives, through its worker on a machine (today backup.list compares them on native only). `attempt` on a backup row is new: today a link is written only after a transfer succeeds. `auth` and `connections` are new (see store.save_auth, store.connect). The reason codes `missing` and `unreachable` replace today's `down_reason` sentence. A live read writing the record when the state word or reason changes, and the observation file for `observed_at`, are new (today a read writes nothing). v19: a live read lets a compaction live on the Store's machine win over this home's record of it (after a lost reply), and answers `blocked` before any read while the machine is stopped. v23: `connections` rows list every side that connects (own address, a reach seen, a Sandbox), each with `reached` and the long `own`, `server`, `reach`; reaches are kept in the Store's observation file; `binding` is new in the long form; old record fields read `outdated` and a missing login `missing`. Step 3 (#225 D1): dead Store `op`s never read `broken` `unresolved` or refuse `Unresolved`, and settle to `last_op` on the next call taking the Store's record.",
      "states": {
       "reasons": [
-       "unresolved",
        "missing",
        "unreachable",
        "unsupported",
@@ -7613,6 +7611,7 @@
        "move",
        "remove",
        "compact",
+       "upgrade",
        "backup",
        "restore"
       ]
@@ -8140,8 +8139,7 @@
        "adds": [
         "fix"
        ],
-       "fix": "layerfs store compact <store>",
-       "state": "broken, reason unresolved"
+       "fix": "layerfs store compact <store>"
       },
       {
        "error": "Busy",
@@ -8155,14 +8153,6 @@
        "error": "InUse",
        "when": "Workspaces of the Store are mounted (MountsActive)",
        "adds": []
-      },
-      {
-       "error": "Unresolved",
-       "when": "an earlier run left its outcome unknown",
-       "adds": [
-        "fix"
-       ],
-       "fix": "layerfs store compact <store>"
       }
      ]
     },
@@ -8225,14 +8215,6 @@
        "adds": [
         "op"
        ]
-      },
-      {
-       "error": "Unresolved",
-       "when": "an earlier upgrade's outcome is not known and its owner is gone",
-       "adds": [
-        "fix"
-       ],
-       "fix": "layerfs store upgrade <store>"
       },
       {
        "error": "Unavailable",
@@ -8428,11 +8410,6 @@
       {
        "error": "Conflict",
        "when": "release before settle",
-       "adds": []
-      },
-      {
-       "error": "Unresolved",
-       "when": "a later call finds an earlier repair's outcome unknown",
        "adds": []
       },
       {

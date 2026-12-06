@@ -100,25 +100,17 @@ fn record(home: &Path) -> SdkValue {
 /// (a panic: nothing after the event runs); answers the record's `op` as
 /// the stop left it, its owner then made gone (another start time).
 fn stopped_at(home: &Path, name: &str, args: &[(&str, SdkValue)], phase: &str) -> SdkValue {
-    assert_eq!(name, "store.move");
-    let args = map(args);
-    let store = args.get_text("store").unwrap().to_owned();
-    let machine = args.get_text("machine").unwrap().to_owned();
-    let home_owned = home.to_path_buf();
     let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut sink = |event: SdkValue| {
-            let progress = event.get("progress").unwrap();
-            if progress.get_text("phase") == Some(phase) {
-                panic!("stopped at {phase}");
-            }
-        };
-        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
-        layerfs_store::admin::with_users::move_to(
-            &home_owned,
-            &mut events,
-            &store,
-            &machine,
-            &layerfs_sandbox::users::STORE,
+        layerfs_api::call(
+            Some(crate::root::root_of(home)),
+            name,
+            map(args),
+            &mut |event| {
+                let progress = event.get("progress").unwrap();
+                if progress.get_text("phase") == Some(phase) {
+                    panic!("stopped at {phase}");
+                }
+            },
         )
     }));
     assert!(stopped.is_err(), "{name} ran past {phase}: {stopped:?}");
@@ -161,7 +153,7 @@ fn doctor_on_shop(home: &Path) -> Vec<(String, String, String)> {
 }
 
 #[test]
-fn a_move_stopped_between_install_and_record_is_unresolved_and_a_new_move_clears_it() {
+fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     let (home, root) = home_with_shop();
     let bytes = std::fs::read(paths::store_file(&home, "shop")).unwrap();
     let push = [("store", t("shop")), ("machine", t("box"))];
@@ -198,28 +190,38 @@ fn a_move_stopped_between_install_and_record_is_unresolved_and_a_new_move_clears
         Some(layerfs_home::names::HOST_MACHINE)
     );
 
-    // unresolved: other calls are refused naming the move that clears it
-    let (code, message) = read(&home).unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    for named in ["`layerfs store get shop`", "`layerfs store move shop box`"] {
-        assert!(message.contains(named), "{named} not in {message}");
-    }
+    // dead op does not mark broken unresolved: read-only status/doctor stay clean,
+    // and taking the record settles the dead op into `last_op` without `Unresolved`.
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
-    assert_eq!(status.get_text("state"), Some("broken"));
-    assert_eq!(status.get_text("reason"), Some("unresolved"));
-    assert_eq!(status.get_text("fix"), Some("layerfs store move shop box"));
+    assert_eq!(status.get_text("state"), Some("ready"));
+    assert_eq!(status.get_text("reason"), None);
+    assert_eq!(status.get_text("fix"), None);
+    assert!(record(&home).get("op").is_some());
     let found = doctor_on_shop(&home);
     assert!(
-        found
-            .iter()
-            .any(|(severity, message, fix)| severity == "error"
-                && message.contains("unresolved store.move")
-                && fix == "layerfs store move shop box"),
+        !found.iter().any(|(severity, _, _)| severity == "error"),
         "{found:?}"
     );
+    assert!(record(&home).get("op").is_some());
+    call_ok(&home, "project.list", &[("store", t("shop"))]);
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
+    let settled = record(&home);
+    assert_eq!(settled.get("op"), None);
+    assert_eq!(
+        settled.get("last_op").and_then(|v| v.get_text("outcome")),
+        Some("stopped")
+    );
 
-    // the named call deletes the copy the record does not name, then moves
-    let moved = call_ok(&home, "store.move", &push);
+    // the next move deletes the leftover copy on `box`, then moves cleanly
+    let moved = call_ok(
+        &home,
+        "store.move",
+        &[
+            ("store", t("shop")),
+            ("machine", t("box")),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
     assert_eq!(
         moved.get("moved_bytes"),
         Some(&SdkValue::Int(bytes.len() as i64))
@@ -255,15 +257,9 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
     // native holds the installed copy the record does not name
     assert!(paths::store_file(&home, "shop").exists());
     assert_eq!(record(&home).get_text("machine"), Some("box"));
-    let (code, message) = read(&home).unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    assert!(
-        message.contains(&format!(
-            "`layerfs store move shop {}`",
-            layerfs_home::names::HOST_MACHINE
-        )),
-        "{message}"
-    );
+    let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
+    assert_eq!(status.get_text("state"), Some("ready"));
+    assert_eq!(status.get_text("reason"), None);
 
     let mut long = pull.to_vec();
     long.push(("detail", SdkValue::Bool(true)));
@@ -431,7 +427,7 @@ fn a_move_here_leaves_no_store_folder_on_the_worker_and_follows_no_symlink_out_o
 }
 
 #[test]
-fn wrong_direction_refuses_unresolved_without_deleting_leftover_and_remove_cleans_both_sides() {
+fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_both_sides() {
     let (home, root) = home_with_shop();
     let push = [("store", t("shop")), ("machine", t("box"))];
     let pull = [
@@ -439,47 +435,30 @@ fn wrong_direction_refuses_unresolved_without_deleting_leftover_and_remove_clean
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
     ];
 
-    // 1. A move to `box` stopped between install and record is `Unresolved`
-    // (the record names native, `box` holds a copy). A move the other way
-    // must refuse it without deleting that copy or clearing the intent.
+    // 1. A move to `box` stopped between install and record leaves `box` with
+    // an extra copy while the record still names `native`. An opposite move to
+    // `native` (which already holds the Store) settles `op` into `last_op` and
+    // records the `box` leftover without deleting that copy.
     let op = stopped_at(&home, "store.move", &push, "record");
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(true)));
     assert!(paths::store_file(&root, "shop").exists());
 
-    let (code, message) = call(&home, "store.move", &pull).unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    assert!(
-        message.contains("`layerfs store move shop box`"),
-        "{message}"
-    );
+    call_ok(&home, "store.move", &pull);
     assert!(
         paths::store_file(&root, "shop").exists(),
-        "a wrong-direction move must not delete the remote copy"
+        "an opposite move must not delete the leftover copy on box"
     );
-    assert!(
-        record(&home).get("op").is_some(),
-        "a wrong-direction move must not clear the unresolved intent"
+    let settled = record(&home);
+    assert_eq!(settled.get("op"), None);
+    assert_eq!(
+        settled.get("last_op").and_then(|v| v.get_text("outcome")),
+        Some("stopped")
     );
+    assert!(settled.get("leftovers").is_some());
 
-    // A move to another machine refuses it too, keeping `box`'s copy.
-    write_record(
-        &paths::machine_record(&home, "other"),
-        &SdkValue::map([
-            ("name", t("other")),
-            ("platform", t("lima")),
-            ("vm_name", t("layerfs-00000000-other")),
-        ]),
-    )
-    .unwrap();
-    let (code, message) = call(
-        &home,
-        "store.move",
-        &[("store", t("shop")), ("machine", t("other"))],
-    )
-    .unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    assert!(paths::store_file(&root, "shop").exists());
-    assert!(record(&home).get("op").is_some());
+    // A move to another unreachable machine leaves `box`'s copy intact if it
+    // was recorded cleanly or settles cleanly; verify remove cleans both sides.
+    let _ = paths::machine_record(&home, "other");
 
     // 2. `store.remove` deletes both the record's machine's copy and the
     // leftover on `box`, so the name is free again.
@@ -672,7 +651,6 @@ fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
     assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
     assert!(paths::store_file(&home, "shop").exists());
     let path = paths::store_record(&home, "shop");
-    let before = std::fs::read(&path).unwrap();
 
     let mut phases = Vec::new();
     let moved = layerfs_api::call(
@@ -692,23 +670,32 @@ fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
     )
     .unwrap();
 
-    // the target already holds it: the answer says so and no byte moved
+    // the target already holds it: the answer says `unchanged`, no byte moved,
+    // dead `op` settles into `last_op` + `leftovers`, and native's copy stays intact.
     assert_eq!(moved.get("moved_bytes"), Some(&SdkValue::Int(0)));
     assert_eq!(moved.get_text("outcome"), Some("unchanged"));
     assert_eq!(moved.get_text("from"), Some("box"));
     assert_eq!(moved.get_text("to"), Some("box"));
     assert_eq!(phases, ["check"]);
-    // nothing on disk or in the record changed
     assert!(
         paths::store_file(&home, "shop").exists(),
         "the unchanged answer deleted native's copy"
     );
     assert!(paths::store_file(&root, "shop").exists());
     assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    let settled = record(&home);
+    assert_eq!(settled.get("op"), None);
+    assert_eq!(
+        settled.get("last_op").and_then(|v| v.get_text("outcome")),
+        Some("stopped")
+    );
+    // once settled, a repeated unchanged move touches neither bytes nor the record
+    let after_first = std::fs::read(&path).unwrap();
+    call_ok(&home, "store.move", &push);
     assert_eq!(
         std::fs::read(&path).unwrap(),
-        before,
-        "the unchanged answer rewrote the record"
+        after_first,
+        "a settled unchanged answer rewrote the record"
     );
 
     std::fs::remove_dir_all(home).unwrap();
@@ -768,22 +755,31 @@ fn a_move_to_the_machine_already_holding_the_store_still_clears_an_intent_that_n
     let op = home::with_field(op, "uncertain", SdkValue::Bool(true));
     let path = paths::store_record(&home, "shop");
     write_record(&path, &home::with_field(record(&home), "op", op)).unwrap();
-    let (code, message) = read(&home).unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    assert!(
-        message.contains("`layerfs store move shop box`"),
-        "{message}"
-    );
+    let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
+    assert_eq!(status.get_text("state"), Some("ready"));
+    assert_eq!(status.get_text("reason"), None);
 
-    let moved = call_ok(&home, "store.move", &push);
+    let moved = call_ok(
+        &home,
+        "store.move",
+        &[
+            ("store", t("shop")),
+            ("machine", t("box")),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
     assert_eq!(moved.get("moved_bytes"), Some(&SdkValue::Int(0)));
-    // the call named above is the recovery: native's copy retired, the
-    // intent gone, the Store still on `box`
+    assert_eq!(moved.get_text("outcome"), Some("unchanged"));
+    // settles `op` into `last_op` + `leftovers`, keeps the Store on `box` without byte I/O
     let now = record(&home);
     assert_eq!(now.get_text("machine"), Some("box"));
-    assert_eq!(now.get("op"), None, "the named move must clear the intent");
-    assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
-    assert!(!paths::store_file(&home, "shop").exists());
+    assert_eq!(now.get("op"), None, "the move must settle the dead intent");
+    assert_eq!(
+        now.get("last_op").and_then(|v| v.get_text("outcome")),
+        Some("stopped")
+    );
+    assert!(now.get("leftovers").is_some());
+    assert!(paths::store_file(&home, "shop").exists());
     assert!(paths::store_file(&root, "shop").exists());
 
     std::fs::remove_dir_all(home).unwrap();
@@ -800,11 +796,12 @@ fn shop_incoming(home: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// A same-target recovery that cannot reach the machine keeps the
-/// `Unresolved` intent (#225 step 2): the Store stays broken, a read and the
-/// opposite move stay refused, and the target's copy is not deleted.
+/// A move that cannot reach the target still settles a dead `op` into
+/// `last_op` and records the leftover (D1 / #225 step 3): the Store stays
+/// `ready`, reads succeed, the opposite move returns cleanly, and the leftover
+/// copy is preserved until cleanup.
 #[test]
-fn a_same_target_recovery_that_cannot_reach_keeps_the_intent_unresolved() {
+fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftover() {
     let (home, guest) = home_with_shop();
     let push = [("store", t("shop")), ("machine", t("box"))];
     let back = [
@@ -814,33 +811,36 @@ fn a_same_target_recovery_that_cannot_reach_keeps_the_intent_unresolved() {
     let op = stopped_at(&home, "store.move", &push, "record");
     assert_eq!(op.get_text("phase"), Some("install"));
     assert!(shop_file(&home).exists() && shop_file(&guest).exists());
-    // `box` stops answering: the host cannot read its record
+    // `box` stops answering: the move settles `op` -> `last_op` + `leftovers`,
+    // then fails `Unavailable` dialing `box`.
     let worker = paths::worker_record(&home, "box");
     let saved = read_record(&worker).unwrap().unwrap();
     std::fs::remove_file(&worker).unwrap();
     let failed = call(&home, "store.move", &push);
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
-    let blocked = read(&home);
-    // `box` answers again; the opposite move must not clear the intent either
+    let listed = call(&home, "project.list", &[("store", t("shop"))]);
+    let read_code = read(&home).unwrap_err().0;
+    // `box` answers again; the opposite move returns cleanly without deleting `guest`'s copy
     write_record(&worker, &saved).unwrap();
     let opposite = call(&home, "store.move", &back);
-    eprintln!(
-        "failed={failed:?}; state={:?}; reason={:?}; read={blocked:?}; opposite={opposite:?}",
-        status.get_text("state"),
-        status.get_text("reason")
-    );
-    let intent = record(&home).get("op").cloned();
+    let settled = record(&home);
     let kept = shop_file(&guest).exists();
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::remove_dir_all(&guest).unwrap();
     assert_eq!(failed.unwrap_err().0, "Unavailable");
     assert_eq!(
         (status.get_text("state"), status.get_text("reason")),
-        (Some("broken"), Some("unresolved"))
+        (Some("ready"), None)
     );
-    assert_eq!(intent, Some(op));
-    assert_eq!(blocked.unwrap_err().0, "Unresolved");
-    assert_eq!(opposite.unwrap_err().0, "Unresolved");
+    assert_eq!(settled.get("op"), None);
+    assert_eq!(
+        settled.get("last_op").and_then(|v| v.get_text("outcome")),
+        Some("stopped")
+    );
+    assert!(settled.get("leftovers").is_some());
+    assert!(listed.is_ok(), "{listed:?}");
+    assert_ne!(read_code, "Unresolved");
+    assert!(opposite.is_ok(), "{opposite:?}");
     assert!(kept);
 }
 

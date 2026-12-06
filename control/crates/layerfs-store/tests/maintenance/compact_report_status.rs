@@ -286,16 +286,16 @@ fn a_live_read_emits_bounded_busy_and_unresolved_metrics() {
 }
 
 /// #49 round 3: a returned run's record names an owner pid that is still
-/// alive, but the run is over. A live read must show that leftover as
-/// `broken` `unresolved`, never `busy`, with the next compaction as its fix.
+/// alive, but the run is over. A live read must never report `busy` (and under
+/// D1 reads `ready`, with the next compaction adopting the leftover).
 #[test]
-fn a_returned_leftover_is_unresolved_even_with_a_live_owner_pid() {
+fn a_returned_leftover_is_ready_and_never_busy() {
     let home = store_home();
     let op_path = sidecar_with(&home, "install", std::process::id(), true);
     let seen = live(&home);
-    assert_eq!(seen.get_text("state"), Some("broken"));
-    assert_eq!(seen.get_text("reason"), Some("unresolved"));
-    assert_eq!(seen.get_text("fix"), Some("layerfs store compact s"));
+    assert_eq!(seen.get_text("state"), Some("ready"));
+    assert_eq!(seen.get_text("reason"), None);
+    assert_eq!(seen.get_text("fix"), None);
     std::fs::remove_file(op_path).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -335,20 +335,17 @@ fn a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover() {
     // still answers ready
     assert_eq!(recorded(&home).get_text("state"), Some("ready"));
 
-    // A gone owner leaves an uncertain op: unresolved, written to the
-    // record once, so a records-only read answers it too.
+    // A gone owner leaves a dead sidecar: under D1, live read derives `ready`
+    // and leaves the record unchanged.
     sidecar(&home, "build", 99_999_999);
     let before = generation();
     let leftover = live(&home);
-    assert!(generation() > before, "a changed state writes the record");
-    assert_eq!(leftover.get_text("state"), Some("broken"));
-    assert_eq!(leftover.get_text("reason"), Some("unresolved"));
-    let after = generation();
-    let _ = live(&home);
-    assert_eq!(generation(), after, "an unchanged state writes nothing");
+    assert_eq!(generation(), before, "a dead sidecar writes nothing");
+    assert_eq!(leftover.get_text("state"), Some("ready"));
+    assert_eq!(leftover.get_text("reason"), None);
     let records = recorded(&home);
-    assert_eq!(records.get_text("state"), Some("broken"));
-    assert_eq!(records.get_text("reason"), Some("unresolved"));
+    assert_eq!(records.get_text("state"), Some("ready"));
+    assert_eq!(records.get_text("reason"), None);
 
     // A settled run removes the record: ready again, and remembered.
     std::fs::remove_file(op_path).unwrap();
