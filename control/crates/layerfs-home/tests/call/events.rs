@@ -1,26 +1,57 @@
 use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_protocol::sdk::SdkValue;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 #[test]
 fn uncounted_phases_emit_periodic_alive_ms_while_byte_phases_do_not() {
     let mut seen = Vec::new();
     let mut entered = Vec::new();
+    let (mark_hb_tx, mark_hb_rx) = mpsc::channel();
+    let (build_tick_tx, build_tick_rx) = mpsc::channel();
+    let in_build = AtomicBool::new(false);
+    let mut mark_heartbeats = 0usize;
+    let mut build_ticks = 0usize;
     {
-        let mut sink = |event: SdkValue| seen.push(event);
+        let mut sink = |event: SdkValue| {
+            if let Some(p) = event.get("progress") {
+                if p.get_text("phase") == Some("mark") && p.get_int("alive_ms").is_some() {
+                    mark_heartbeats += 1;
+                    if mark_heartbeats == 2 {
+                        let _ = mark_hb_tx.send(());
+                    }
+                } else if p.get_text("phase") == Some("build") && p.get_int("done") == Some(0) {
+                    in_build.store(true, Ordering::SeqCst);
+                }
+            }
+            seen.push(event);
+        };
+        let mut on_tick = || {
+            if in_build.load(Ordering::SeqCst) {
+                build_ticks += 1;
+                if build_ticks == 2 {
+                    let _ = build_tick_tx.send(());
+                }
+            }
+        };
         let mut events = Events::new(&mut sink);
-        events.run_phased_with_every(
+        events.run_phased_with_tick(
             None,
-            Duration::from_millis(25),
-            |tx| {
+            Duration::from_millis(1),
+            move |tx| {
                 let _ = tx.send(PhaseUpdate::Phase("mark".to_owned()));
-                std::thread::sleep(Duration::from_millis(90));
+                mark_hb_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("mark phase did not emit periodic alive_ms heartbeats");
                 let _ = tx.send(PhaseUpdate::Bytes {
                     phase: "build".to_owned(),
                     done: 0,
                     total: Some(100),
                 });
-                std::thread::sleep(Duration::from_millis(90));
+                build_tick_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("heartbeat wait did not tick during byte-counted build phase");
                 let _ = tx.send(PhaseUpdate::Bytes {
                     phase: "build".to_owned(),
                     done: 100,
@@ -28,6 +59,7 @@ fn uncounted_phases_emit_periodic_alive_ms_while_byte_phases_do_not() {
                 });
             },
             &mut |phase| entered.push(phase.to_owned()),
+            &mut on_tick,
         );
     }
     assert_eq!(entered, ["mark", "build"]);
@@ -58,12 +90,28 @@ fn uncounted_phases_emit_periodic_alive_ms_while_byte_phases_do_not() {
 #[test]
 fn run_alive_emits_heartbeats_until_work_returns() {
     let mut seen = Vec::new();
+    let (hb_tx, hb_rx) = mpsc::channel();
+    let mut heartbeats = 0usize;
     {
-        let mut sink = |event: SdkValue| seen.push(event);
+        let mut sink = |event: SdkValue| {
+            if event
+                .get("progress")
+                .and_then(|p| p.get_int("alive_ms"))
+                .is_some()
+            {
+                heartbeats += 1;
+                if heartbeats == 2 {
+                    let _ = hb_tx.send(());
+                }
+            }
+            seen.push(event);
+        };
         let mut events = Events::new(&mut sink);
         events.phase("convert", None, None, Vec::new());
-        let value = events.run_alive_every("convert", Duration::from_millis(25), || {
-            std::thread::sleep(Duration::from_millis(85));
+        let value = events.run_alive_every("convert", Duration::from_millis(1), move || {
+            hb_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("run_alive did not emit periodic alive_ms heartbeats");
             42
         });
         assert_eq!(value, 42);

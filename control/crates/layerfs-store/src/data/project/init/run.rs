@@ -410,7 +410,6 @@ fn init_postgresql(
             },
         )
     })?;
-    })?;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);
     ProjectRecord::initialised(store, name, stack).write(&home)?;

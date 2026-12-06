@@ -260,7 +260,7 @@ impl Run<'_> {
                 let _ = intent::advance(home, store, op, phase);
             },
         );
->>>>>>> theirs
+        let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
             .map_err(|error| refusal(error, &phase))
@@ -292,7 +292,7 @@ impl Run<'_> {
                 let _ = intent::advance(home, store, op, phase);
             },
         );
->>>>>>> theirs
+        let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
             .map_err(|error| refusal(error, &phase))
@@ -507,7 +507,6 @@ pub fn in_worker(
         })
     });
     report.map(|report| answer(store, &report)).map_err(refusal)
->>>>>>> theirs
 }
 
 /// The worker's `store.cancel { op }`: sets the running upgrade's flag and
