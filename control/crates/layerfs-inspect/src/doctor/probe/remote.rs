@@ -275,18 +275,27 @@ pub fn subtree(home: &Path, name: &str, deadline: Instant) -> Vec<(Node, Verdict
         let runs: Vec<_> = (stores.iter())
             .map(|store| {
                 let (gate, recorded) = (gate.clone(), &recorded);
-                scope.spawn(move || daemon_subtree(home, (name, store), gate, recorded, deadline))
+                // a thread the OS refused starts no probe of that daemon
+                std::thread::Builder::new()
+                    .name("layerfs-doctor-daemon".into())
+                    .spawn_scoped(scope, move || {
+                        daemon_subtree(home, (name, store), gate, recorded, deadline)
+                    })
+                    .ok()
             })
             .collect();
         (runs.into_iter())
             .zip(&stores)
             .map(|(run, store)| {
-                // a probe thread that panicked answers nothing: its daemon
-                // is lost, not ok
-                run.join().unwrap_or_else(|_| {
-                    let id = Id::new(Kind::Daemon, format!("{name}/{store}"));
-                    vec![(Node::new(id), Verdict::unchecked(Reason::Lost, None))]
-                })
+                let id = || Id::new(Kind::Daemon, format!("{name}/{store}"));
+                match run {
+                    // a probe thread that panicked answers nothing: its
+                    // daemon is lost, not ok
+                    Some(run) => run.join().unwrap_or_else(|_| {
+                        vec![(Node::new(id()), Verdict::unchecked(Reason::Lost, None))]
+                    }),
+                    None => vec![(Node::new(id()), Verdict::unchecked(Reason::Busy, None))],
+                }
             })
             .collect()
     });

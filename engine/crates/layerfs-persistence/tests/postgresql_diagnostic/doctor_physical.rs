@@ -171,10 +171,7 @@ fn oversized_physical_payloads_are_rejected_before_client_materialization() {
     // Fault setup only: disable the immutable guard and the actual-body constraint,
     // then retain a valid descriptor while creating a much larger EXTERNAL body.
     f.admin.batch_execute(&format!("ALTER TABLE {s}.pack DISABLE TRIGGER pack_immutable; ALTER TABLE {s}.pack DROP CONSTRAINT pack_check; UPDATE {s}.pack SET body=body||decode(repeat('00',1048576),'hex')",s=f.selection.schema)).unwrap();
-    use std::str::FromStr;
-    let config = postgres::Config::from_str(&f.selection.url).unwrap();
-    let port = config.get_ports()[0];
-    let proxy = proxy::Proxy::new(port);
+    let proxy = proxy::Proxy::new(server_addr(&f.selection.url));
     let selected = layerfs_persistence::PostgresSelection::new(
         conninfo::with_local_proxy(&f.selection.url, proxy.port),
         &f.selection.schema,
@@ -380,9 +377,8 @@ fn pinned_catalog_replacement_is_rejected_as_authority_change() {
 
 #[test]
 fn oversized_authority_and_saved_ddl_stay_on_server_during_admission() {
-    use std::str::FromStr;
     for (tag,mutation) in [("binding","ALTER TABLE {s}.history_meta DROP CONSTRAINT history_meta_binding_key_check; UPDATE {s}.history_meta SET binding_key=decode(repeat('00',1048576),'hex')"),("source","UPDATE {s}.history_meta SET schema_source=repeat('x',1048576)"),("definition","UPDATE {s}.history_meta SET schema_definition=repeat('x',1048576)")]{
- let Some(mut f)=Fixture::new(tag)else{return};f.admin.batch_execute(&mutation.replace("{s}",&f.selection.schema)).unwrap();let before=f.fingerprint();let config=postgres::Config::from_str(&f.selection.url).unwrap();let port=config.get_ports()[0];let proxy=proxy::Proxy::new(port);let selection=layerfs_persistence::PostgresSelection::new(conninfo::with_local_proxy(&f.selection.url,proxy.port),&f.selection.schema);
+ let Some(mut f)=Fixture::new(tag)else{return};f.admin.batch_execute(&mutation.replace("{s}",&f.selection.schema)).unwrap();let before=f.fingerprint();let proxy=proxy::Proxy::new(server_addr(&f.selection.url));let selection=layerfs_persistence::PostgresSelection::new(conninfo::with_local_proxy(&f.selection.url,proxy.port),&f.selection.schema);
  if tag=="binding"{let out=connection(&selection,BINDING);assert!(has(&out,"store.connection.identity",Outcome::Fail),"{out:?}");}else{assert!(PostgresHandles::open_diagnostic(&selection,BINDING,[71;32],Some(Instant::now()+Duration::from_secs(5)),&mut resolver).is_err());}
  assert!(proxy.bytes()>0,"oversized metadata bypassed the byte-counting proxy (direct connection?)");assert!(proxy.bytes()<512*1024,"oversized metadata crossed wire: {} bytes",proxy.bytes());drop(proxy);assert_eq!(before,f.fingerprint());
  }
@@ -390,7 +386,6 @@ fn oversized_authority_and_saved_ddl_stay_on_server_during_admission() {
 
 #[test]
 fn oversized_pack_descriptor_digest_is_rejected_before_wire_extraction() {
-    use std::str::FromStr;
     let Some(mut f) = Fixture::new("descriptor") else {
         return;
     };
@@ -412,10 +407,7 @@ fn oversized_pack_descriptor_digest_is_rejected_before_wire_extraction() {
     no_corruption(&out);
     drop(reader);
     f.admin.batch_execute(&format!("ALTER TABLE {s}.pack DISABLE TRIGGER pack_immutable; ALTER TABLE {s}.pack DROP CONSTRAINT pack_digest_check; UPDATE {s}.pack SET digest=decode(repeat('00',1048576),'hex'); ALTER TABLE {s}.pack ENABLE TRIGGER pack_immutable",s=f.selection.schema)).unwrap();
-    let port = postgres::Config::from_str(&f.selection.url)
-        .unwrap()
-        .get_ports()[0];
-    let proxy = proxy::Proxy::new(port);
+    let proxy = proxy::Proxy::new(server_addr(&f.selection.url));
     let selected = layerfs_persistence::PostgresSelection::new(
         conninfo::with_local_proxy(&f.selection.url, proxy.port),
         &f.selection.schema,
@@ -448,7 +440,6 @@ fn oversized_pack_descriptor_digest_is_rejected_before_wire_extraction() {
 
 #[test]
 fn altered_numeric_authority_types_do_not_materialize_large_text_values() {
-    use std::str::FromStr;
     for (table, column) in [
         ("history_meta", "catalog_incarnation"),
         ("store_policy", "format_profile"),
@@ -469,9 +460,6 @@ fn altered_numeric_authority_types_do_not_materialize_large_text_values() {
         }
         f.admin.batch_execute(&format!("ALTER TABLE {s}.{table} ALTER COLUMN {column} TYPE text USING {column}::text; UPDATE {s}.{table} SET {column}=repeat('8',1048576)",s=f.selection.schema)).unwrap();
         let before = f.fingerprint();
-        let port = postgres::Config::from_str(&f.selection.url)
-            .unwrap()
-            .get_ports()[0];
         let proxied = |port: u16| {
             layerfs_persistence::PostgresSelection::new(
                 conninfo::with_local_proxy(&f.selection.url, port),
@@ -479,7 +467,7 @@ fn altered_numeric_authority_types_do_not_materialize_large_text_values() {
             )
         };
         if table == "history_meta" {
-            let proxy = proxy::Proxy::new(port);
+            let proxy = proxy::Proxy::new(server_addr(&f.selection.url));
             let out = connection(&proxied(proxy.port), BINDING);
             assert!(
                 has(&out, "store.connection.identity", Outcome::Fail),
@@ -495,7 +483,7 @@ fn altered_numeric_authority_types_do_not_materialize_large_text_values() {
             );
             drop(proxy);
         }
-        let proxy = proxy::Proxy::new(port);
+        let proxy = proxy::Proxy::new(server_addr(&f.selection.url));
         assert!(PostgresHandles::open_diagnostic(
             &proxied(proxy.port),
             BINDING,

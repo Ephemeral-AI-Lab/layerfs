@@ -14,9 +14,9 @@ mod fault_proxy;
 mod large;
 mod lww_load;
 mod marker_scan;
-mod spec_cases;
 #[allow(dead_code)]
 #[path = "../support/fault/read_sweep.rs"]
 mod read_sweep_rh;
 #[path = "../support/verify/round_trips.rs"]
 mod rt;
+mod spec_cases;

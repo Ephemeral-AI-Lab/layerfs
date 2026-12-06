@@ -222,6 +222,46 @@ fn needs_w1_a_store_on_a_machine_is_upgraded_by_its_worker() {
     fixture.remove();
 }
 
+#[test]
+fn needs_w1_a_panicking_event_callback_unwinds_the_worker_watcher() {
+    use layerfs_home::record::intent::Standing;
+    let fixture = placed("worker-upgrade-panic", |listener, root| {
+        std::thread::spawn(move || {
+            layerfs_api::worker::serve::serve(listener, worker_store::SECRET.into(), root)
+        });
+    });
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut sink = |event: SdkValue| {
+            if event.get("progress").is_some() {
+                panic!("upgrade event callback panicked");
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        layerfs_store::upgrade::upgrade_with(
+            &fixture.home,
+            &mut Events::new(&mut sink),
+            "shop",
+            &cancel,
+            layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
+        )
+    }));
+    assert!(panicked.is_err());
+    let left = StoreRecord::of(&fixture.home, "shop")
+        .unwrap()
+        .op()
+        .expect("panicked worker upgrade leaves an unresolved intent");
+    assert_eq!(left.standing(), Standing::Unresolved);
+    assert!(left.uncertain());
+    assert!(!left.owner_alive());
+    assert_eq!(
+        left.blocks("store", "shop", "store get", "store upgrade")
+            .unwrap_err()
+            .code,
+        "Unresolved"
+    );
+    fixture.remove();
+}
+
 /// K (needs W1): a backup of a schema version 1 Store is refused by name,
 /// in the engine's words, and nothing is installed.
 #[test]

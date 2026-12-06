@@ -244,8 +244,10 @@ impl Session {
         for lost in state.lost.iter_mut().filter(|lost| lost.noted.is_none()) {
             lost.noted = Some(noted);
         }
+        let started = std::time::Instant::now();
         let client = self.connector.connect_ordinary()?;
         state.work.connects += 1;
+        state.work.connect_ns += started.elapsed().as_nanos() as u64;
         state.client = Driver::Ordinary(client);
         self.backend_pid.store(0, Ordering::SeqCst);
         match self.settle(state) {

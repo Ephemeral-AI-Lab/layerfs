@@ -8,7 +8,8 @@
 //! `work`, 100 `file.write` Commits. Then each case runs on a **new Store
 //! open** (`.cold`: every session connects and prepares at first use, no
 //! object cached), and the same call once more on that open (`.warm`: what a
-//! repeated call costs with today's 64 KiB object cache and the sessions'
+//! repeated call costs with this harness's 64 KiB object cache — production
+//! `StoreService` uses `SDK_CACHE_BYTES` = 16 MiB — and the sessions'
 //! prepared statements). Last, one `project.hide_path` puts a marker on
 //! the project, and three `hidden.*` cases run cold with markers present,
 //! so a skipped walk cannot hide a regression.
@@ -68,6 +69,9 @@ const NONE: Counts = [0, 0, 0, 0];
 /// - #818 R4: the root's tree opens through the call's caches, and file
 ///   lengths read through them: −1 statement on every case (the root's
 ///   page, read once). PostgreSQL unchanged.
+/// - #287 E2: a listing's hidden count looks up the hiding direct-child
+///   markers' bindings only and reads no hidden child's inode, so
+///   `hidden.list.dir_100` −2 statements (the inode leaf's read).
 const SQLITE: &[Pin] = &[
     // probe stat.root: 39 statements
     pin("stat.root.cold", NONE, [0, 0, 29, 5], NONE),
@@ -107,7 +111,7 @@ const SQLITE: &[Pin] = &[
     pin("grep.tree_1k.warm", NONE, [0, 0, 59, 5], NONE),
     // Markers present (one `project.hide_path` of /src/d09/f099.txt).
     pin("hidden.stat.depth3.cold", NONE, [0, 0, 35, 5], NONE),
-    pin("hidden.list.dir_100.cold", NONE, [0, 0, 36, 5], NONE),
+    pin("hidden.list.dir_100.cold", NONE, [0, 0, 34, 5], NONE),
     pin("hidden.stat.removed.cold", NONE, [0, 0, 31, 4], NONE),
 ];
 
@@ -138,6 +142,8 @@ const SQLITE: &[Pin] = &[
 ///   (`locate_with_packs`), so one pack-range read fewer: every `.cold`
 ///   case −1 statement. The joined statement's own prepare takes the round
 ///   trip the range read cost: round trips unchanged. `.warm` unchanged.
+/// - #287 E2: the hidden count reads no hidden child's inode (see SQLITE):
+///   `hidden.list.dir_100` −2 round trips, −2 statements.
 const POSTGRESQL: &[Pin] = &[
     // probe stat.root: 18 trips
     pin("stat.root.cold", NONE, [1, 16, 10, 0], NONE),
@@ -177,7 +183,7 @@ const POSTGRESQL: &[Pin] = &[
     pin("grep.tree_1k.warm", NONE, [0, 15, 15, 0], NONE),
     // Markers present.
     pin("hidden.stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
-    pin("hidden.list.dir_100.cold", NONE, [1, 23, 17, 0], NONE),
+    pin("hidden.list.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
     pin("hidden.stat.removed.cold", NONE, [1, 21, 15, 0], NONE),
 ];
 

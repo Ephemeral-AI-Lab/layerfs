@@ -567,3 +567,77 @@ fn write_sessions_stay_apart_and_keep_half_of_each_bound_for_reads() {
     pool::close_idle(Duration::ZERO);
     assert_eq!(pool::counts(), pool::Counts::default());
 }
+
+#[test]
+fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, home, open) = connected(&source);
+
+    let mut read_probe_1 = 0u64;
+    let mut read_connects_1 = 0u64;
+    pool::run(&home, "pgs", "r1", &open, |service| {
+        let d = service.opened.diagnostics().unwrap();
+        read_probe_1 =
+            d.writer.probe_connects + d.readers.iter().map(|r| r.probe_connects).sum::<u64>();
+        read_connects_1 = d.writer.connects + d.readers.iter().map(|r| r.connects).sum::<u64>();
+        Ok(SdkValue::Null)
+    })
+    .unwrap();
+    assert_eq!(read_probe_1, 0, "held read session runs zero pooler probes");
+    assert_eq!(read_connects_1, 1, "held read session opens one connection");
+
+    let mut read_connects_2 = 0u64;
+    pool::run(&home, "pgs", "r1", &open, |service| {
+        let d = service.opened.diagnostics().unwrap();
+        read_connects_2 = d.writer.connects + d.readers.iter().map(|r| r.connects).sum::<u64>();
+        Ok(SdkValue::Null)
+    })
+    .unwrap();
+    assert_eq!(
+        read_connects_2, read_connects_1,
+        "reused held read session opens zero new connections"
+    );
+
+    let mut write_probe_1 = 0u64;
+    let mut write_connects_1 = 0u64;
+    pool::run_write(&home, "pgs", "r1", &open, |service| {
+        let d = service.opened.diagnostics().unwrap();
+        write_probe_1 =
+            d.writer.probe_connects + d.readers.iter().map(|r| r.probe_connects).sum::<u64>();
+        write_connects_1 = d.writer.connects + d.readers.iter().map(|r| r.connects).sum::<u64>();
+        Ok(SdkValue::Null)
+    })
+    .unwrap();
+    assert!(
+        write_probe_1 <= 1,
+        "held write session runs at most one pooler probe, got {write_probe_1}"
+    );
+    let held_pids = database.pids();
+
+    let mut write_probe_2 = 0u64;
+    let mut write_connects_2 = 0u64;
+    pool::run_write(&home, "pgs", "r1", &open, |service| {
+        let d = service.opened.diagnostics().unwrap();
+        write_probe_2 =
+            d.writer.probe_connects + d.readers.iter().map(|r| r.probe_connects).sum::<u64>();
+        write_connects_2 = d.writer.connects + d.readers.iter().map(|r| r.connects).sum::<u64>();
+        Ok(SdkValue::Null)
+    })
+    .unwrap();
+    assert_eq!(
+        write_probe_2, write_probe_1,
+        "reused held write session runs zero extra pooler probes"
+    );
+    assert_eq!(
+        write_connects_2, write_connects_1,
+        "reused held write session opens zero new connections"
+    );
+    assert_eq!(
+        database.pids(),
+        held_pids,
+        "reused held sessions keep the exact server backends"
+    );
+    pool::close_idle(Duration::ZERO);
+}

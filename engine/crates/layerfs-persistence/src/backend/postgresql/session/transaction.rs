@@ -53,6 +53,35 @@ pub(crate) enum Mode {
     Bare,
 }
 
+/// Maximum combined request and raw reply charge for one typed read flight.
+pub(crate) const READ_FLIGHT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// One bounded, schema-qualified typed read statement for
+/// [`Transaction::typed_flight`].
+pub struct TypedQuery<'a> {
+    /// Statement SQL text (without generation fence; `typed_flight` wraps it).
+    pub sql: &'a str,
+    /// Bound binary parameters matching the statement's placeholders.
+    pub params: &'a [&'a (dyn ToSql + Sync)],
+    /// Bound input byte count for `SqlWork::bound_bytes`.
+    pub bytes: u64,
+    /// Upper bound from the SQL's result shape, including per-row overhead.
+    pub reply_bytes: u64,
+}
+
+impl TypedQuery<'_> {
+    fn flight_bytes(&self) -> u64 {
+        // Array elements can carry four bytes of framing each. The product
+        // inputs to flights have elements at least that wide. Reserve fixed
+        // per-parameter and statement overhead for arrays and fence wrapping.
+        self.reply_bytes
+            .saturating_add(self.bytes.saturating_mul(2))
+            .saturating_add((self.params.len() as u64).saturating_mul(32))
+            .saturating_add(self.sql.len() as u64)
+            .saturating_add(1024)
+    }
+}
+
 pub(crate) struct Transaction<'a> {
     state: RefCell<&'a mut State>,
     uncertain: Cell<bool>,
@@ -234,7 +263,9 @@ impl Transaction<'_> {
         }
         let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b.as_ref()).collect();
         let result = state.client.query(&statement, &refs);
+        let mut returned_bytes = 0u64;
         let result = self.checked(result).and_then(|rows| {
+            returned_bytes = rows.iter().map(rows::row_bytes).sum();
             let mut records = rows
                 .iter()
                 .map(rows::record)
@@ -249,6 +280,7 @@ impl Transaction<'_> {
         work.statement_ns += start.elapsed().as_nanos() as u64;
         if let Ok(rows) = &result {
             work.returned_rows += rows.len() as u64;
+            work.returned_bytes += returned_bytes;
         }
         result
     }
@@ -278,6 +310,7 @@ impl Transaction<'_> {
         work.statement_ns += start.elapsed().as_nanos() as u64;
         if let Ok(rows) = &result {
             work.returned_rows += rows.len() as u64;
+            work.returned_bytes += rows.iter().map(rows::row_bytes).sum::<u64>();
         }
         result
     }
@@ -290,38 +323,110 @@ impl Transaction<'_> {
         sql: &str,
         params: [&[&(dyn ToSql + Sync)]; 2],
         bytes: [u64; 2],
+        reply_bytes: [u64; 2],
     ) -> Result<[Result<Vec<Row>, BackendError>; 2], BackendError> {
+        let queries = [
+            TypedQuery {
+                sql,
+                params: params[0],
+                bytes: bytes[0],
+                reply_bytes: reply_bytes[0],
+            },
+            TypedQuery {
+                sql,
+                params: params[1],
+                bytes: bytes[1],
+                reply_bytes: reply_bytes[1],
+            },
+        ];
+        self.typed_flight(&queries)?
+            .try_into()
+            .map_err(|_| BackendError::Integrity)
+    }
+
+    /// N independent bounded typed read statements sent in one autocommit
+    /// flight (layerfs-project#290 R2).
+    ///
+    /// Every statement carries its own trailing generation column and fence
+    /// check (`check_typed_fence`); any uncached statements are prepared
+    /// together in one prepare flight before sending. Refused inside
+    /// `Mode::Statement`/`Mode::Bare` (`single.is_some()`) and on diagnostic
+    /// sessions. Parameter counts are checked before sending anything. One
+    /// attempt, zero retries: an unsent statement past an encoding error fails
+    /// definitely without quarantining; any sent statement with an unknown
+    /// outcome (lost reply / dropped connection) quarantines the session.
+    pub(crate) fn typed_flight(
+        &self,
+        queries: &[TypedQuery<'_>],
+    ) -> Result<Vec<Result<Vec<Row>, BackendError>>, BackendError> {
         use super::pipeline::{Bound, Reply};
         if self.single.is_some() || self.diagnostic {
             return Err(BackendError::Integrity);
         }
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let flight_bytes = queries
+            .iter()
+            .map(TypedQuery::flight_bytes)
+            .fold(0, u64::saturating_add);
+        if flight_bytes > READ_FLIGHT_BYTES {
+            return Err(BackendError::Integrity);
+        }
         let started = Instant::now();
         let mut state = self.state.borrow_mut();
-        let statement = self.checked(state.statement(&self.fenced(sql)))?;
-        let requests = params.map(|params| Bound::Prepared(&statement, params));
+        let fenced: Vec<std::borrow::Cow<'_, str>> =
+            queries.iter().map(|q| self.fenced(q.sql)).collect();
+        let sqls: Vec<&str> = fenced.iter().map(std::borrow::Cow::as_ref).collect();
+        let prepared = self.checked(state.statements_in(&sqls, None))?;
+        for (statement, query) in prepared.iter().zip(queries) {
+            if statement.params().len() != query.params.len() {
+                return Err(BackendError::Integrity);
+            }
+        }
+        let requests: Vec<Bound<'_>> = prepared
+            .iter()
+            .zip(queries)
+            .map(|(statement, query)| Bound::Prepared(statement, query.params))
+            .collect();
         let flight = self.checked(state.client.pipeline(&requests))?;
         let sent = flight.sent;
         let work = &mut state.work;
         work.round_trips += u64::from(sent != 0);
         work.statements += sent as u64;
-        work.bound_bytes += bytes[..sent].iter().sum::<u64>();
+        work.bound_bytes += queries[..sent].iter().map(|q| q.bytes).sum::<u64>();
         work.statement_ns += started.elapsed().as_nanos() as u64;
-        let replies: [_; 2] = flight
-            .replies
-            .try_into()
-            .map_err(|_| BackendError::Integrity)?;
-        let replies = replies.map(|reply| match reply.map_err(|error| error.backend())? {
-            Reply::Rows(rows) => {
-                check_typed_fence(&rows, self.fence)?;
-                work.returned_rows += rows.len() as u64;
-                Ok(rows)
-            }
-            Reply::Messages(_) => Err(BackendError::Integrity),
-        });
-        if replies
-            .iter()
-            .any(|reply| matches!(reply, Err(BackendError::Unknown)))
-        {
+        let mut lost = false;
+        let mut replies = Vec::with_capacity(queries.len());
+        for (index, reply) in flight.replies.into_iter().enumerate() {
+            let outcome = if index >= sent {
+                match reply {
+                    Err(error) => Err(error.unsent().backend()),
+                    Ok(_) => Err(BackendError::Integrity),
+                }
+            } else {
+                match reply.map_err(|error| error.backend()) {
+                    Ok(Reply::Rows(rows)) => match check_typed_fence(&rows, self.fence) {
+                        Ok(()) => {
+                            work.returned_rows += rows.len() as u64;
+                            work.returned_bytes += rows.iter().map(rows::row_bytes).sum::<u64>();
+                            Ok(rows)
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Ok(Reply::Messages(_)) => Err(BackendError::Integrity),
+                    Err(err) => {
+                        if err == BackendError::Unknown {
+                            lost = true;
+                        }
+                        Err(err)
+                    }
+                }
+            };
+            replies.push(outcome);
+        }
+        if lost {
+            self.uncertain.set(true);
             state.quarantine();
         }
         Ok(replies)

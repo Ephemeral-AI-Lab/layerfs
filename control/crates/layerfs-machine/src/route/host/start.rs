@@ -17,6 +17,7 @@ use super::diagnostic::free_lock;
 use super::endpoint::{existing_socket, hold, HostPaths};
 use layerfs_home::disk::{self as home, paths};
 use layerfs_home::log::trace;
+use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -96,11 +97,11 @@ impl HostPaths {
             return Ok(Err(self.start_failed(&refusal)));
         }
         let _ = std::fs::remove_file(paths::host_worker_start_failure(&self.home));
-        match self.spawn(Some(startup)) {
-            Ok(child) => {
-                reap(child);
-                Ok(Err(STARTED.to_owned()))
-            }
+        // the waiter is admitted before the worker starts: one the OS
+        // refuses refuses the start, with no worker to leave unreaped
+        let reaper = Reaper::admit();
+        match reaper.and_then(|reaper| self.spawn(Some(startup)).map(|child| reaper.keep(child))) {
+            Ok(()) => Ok(Err(STARTED.to_owned())),
             Err(refusal) => Ok(Err(self.start_failed(&refusal))),
         }
     }
@@ -227,12 +228,36 @@ pub fn start_failure(home: &Path) -> Option<SdkValue> {
     ]))
 }
 
-/// The worker outlives its caller and is never waited for; a caller that
-/// lives on reaps it when it ends.
-fn reap(mut child: Child) {
-    let _ = std::thread::Builder::new()
-        .name("layerfs-host-reaper".to_owned())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+/// The host worker's waiter, admitted before the worker starts and handed
+/// the worker once it runs: the worker outlives its caller and is never
+/// waited for, except here, so a caller that lives on reaps it when it ends.
+/// Admitted and handed no worker (its start failed), it ends at once.
+struct Reaper {
+    child: std::sync::mpsc::Sender<Child>,
+}
+
+impl Reaper {
+    /// The named waiter; `Unavailable` when the OS refuses its thread.
+    fn admit() -> Result<Self, SdkRefusal> {
+        let (child, waited) = std::sync::mpsc::channel::<Child>();
+        std::thread::Builder::new()
+            .name("layerfs-host-reaper".to_owned())
+            .spawn(move || {
+                if let Ok(mut child) = waited.recv() {
+                    let _ = child.wait();
+                }
+            })
+            .map_err(|error| {
+                refused(
+                    "Unavailable",
+                    format!("could not start the worker's reaper ({error})"),
+                )
+            })?;
+        Ok(Self { child })
+    }
+
+    /// Hands `child` to the waiter.
+    fn keep(self, child: Child) {
+        let _ = self.child.send(child);
+    }
 }

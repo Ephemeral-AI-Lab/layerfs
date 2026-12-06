@@ -47,3 +47,9 @@ path = "tests/standalone/negotiation_flags.rs"
 [[test]]
 name = "fuse_user"
 path = "tests/standalone/fuse_user.rs"
+
+[features]
+# Test-only fault switches for daemon Activity custody and reclaim panic
+# recovery tests (#214). Never a default feature; only forwards
+# layerfs-store-service/daemon-fault, as the boundary guard checks.
+daemon-fault = ["layerfs-store-service/daemon-fault"]

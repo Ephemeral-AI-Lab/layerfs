@@ -1,7 +1,7 @@
 //! Explicit control operations with short local admission and original receipts.
 use super::super::{
     receipts::KernelFailure,
-    registry::{bound_mut, Binding, Entry},
+    registry::{bound_mut, Binding, CustodyGuard, Entry},
     Failure, Service, Success,
 };
 use layerfs_content::filesystem::FilesystemRootId;
@@ -327,10 +327,12 @@ impl Service {
         self.drain_for_resolution(token, "commit:drain")?;
         self.resolve_custody(token)?;
         let workspace = self.admit(token, Activity::Committing)?;
+        let mut custody = CustodyGuard::arm(self, token);
         // NFS route: what the client buffered is written back first, as a
         // FUSE write has already reached the Workspace when it returned.
         if let Err(failure) = self.flush_export(token) {
             self.settle_activity(token, Activity::Idle);
+            custody.disarm();
             return Err(failure);
         }
         // Writeback mount: the kernel's dirty pages are written out first,
@@ -340,13 +342,35 @@ impl Service {
             Ok(writeback) => writeback,
             Err(failure) => {
                 self.settle_activity(token, Activity::Idle);
+                custody.disarm();
                 return Err(failure);
             }
         };
         // capture, construction, Save and publication, then the install
         self.phase(token, "publish");
+        #[cfg(feature = "daemon-fault")]
+        crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::CommitPublish);
         let notifier = self.entry_notifier(token, writeback);
         let result = workspace.with_entry_notifier(notifier, || run(&workspace, writeback));
+        // Persist any known publication immediately so unwinding during kernel
+        // invalidation or post-run hooks preserves `LocalFailure` + `published`.
+        let published = match &result {
+            Ok(commit) => commit.history.clone(),
+            Err(failed) if !failed.locally_settled => failed.published.clone(),
+            Err(_) => None,
+        };
+        if let Some(published) = published {
+            if let Ok(mut entries) = self.entries.lock() {
+                if let Ok(binding) = bound_mut(&mut entries, token) {
+                    binding.published = Some(published);
+                    if result.is_ok() {
+                        if let Ok(snapshot) = workspace.snapshot() {
+                            binding.snapshot = snapshot;
+                        }
+                    }
+                }
+            }
+        }
         // An install that replaced what the Workspace showed is invalidated
         // in the kernel before the answer.
         let invalidated = match &result {
@@ -359,6 +383,8 @@ impl Service {
             }
             _ => Ok(()),
         };
+        #[cfg(feature = "daemon-fault")]
+        crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::CommitAfterRun);
         // A Commit whose reader or operation owner could not be released
         // keeps that custody, published or settled: nothing later is admitted
         // past it.
@@ -399,6 +425,9 @@ impl Service {
             }
             Ok(())
         })();
+        if update.is_ok() {
+            custody.disarm();
+        }
         match result {
             Ok(commit) => {
                 let mut success = Success::reply(committed(&commit));

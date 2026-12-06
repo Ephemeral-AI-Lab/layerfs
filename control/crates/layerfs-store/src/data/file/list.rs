@@ -28,7 +28,13 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &FileList) -> Outcome
     let mut args = Args::default();
     args.at(&branch.unwrap_or_default(), page.pin().as_deref())
         .text("path", &path.unwrap_or_default());
-    positional(&page, &mut args);
+    match page.place() {
+        SdkValue::Text(after_name) => {
+            args.int("pageSize", Some(page.limit))
+                .text("afterName", &after_name);
+        }
+        _ => positional(&page, &mut args),
+    }
     let value = run(home, events, &request.project, "file.list", args)?;
     let row = |row: &SdkValue| {
         SdkValue::map([
@@ -37,12 +43,13 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &FileList) -> Outcome
             ("inode", take(row, "inode")),
         ])
     };
+    let next_place = match take(&value, "nextAfterName") {
+        SdkValue::Null => take(&value, "nextPagePos"),
+        after => after,
+    };
     Ok(SdkValue::map([
         ("items", items(&value, row)),
-        (
-            "next_cursor",
-            page.next(take(&value, "nextPagePos"), pin(&value)),
-        ),
+        ("next_cursor", page.next(next_place, pin(&value))),
         ("commit", pin(&value)),
         ("root", take(&value, "root")),
         ("path", take(&value, "path")),

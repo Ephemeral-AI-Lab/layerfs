@@ -377,10 +377,11 @@ fn a_base_lookup_acquires_only_the_pages_on_its_path() {
         counted[0], counted[1], counted[2], counted[3], counted[4], counted[5]
     );
     // The filesystem root is the one checked at open and is not acquired
-    // again. Each call acquires the one inode-table page of this small tree
-    // for each inode it resolves, one directory page, one symlink target.
+    // again. An inode value a walk already checked is answered from the
+    // cache's inode memo (#287), so no call acquires an inode-table page
+    // again: each acquires one directory page, one symlink target.
     // Portable mode and mtime are remembered by metadata root: none.
-    assert_eq!(counted, [1, 3, 1, 2, 2, 2]);
+    assert_eq!(counted, [0, 1, 0, 1, 1, 1]);
 }
 
 #[test]
@@ -428,10 +429,11 @@ fn portable_metadata_is_decoded_once_remembered_by_root_and_evicted_in_turn() {
             + LENGTH_CHARGE
             + PORTABLE_CHARGE
     );
-    // Again: the inode page and nothing else, the same answer.
+    // Again: nothing, the same answer. The inode value is remembered by the
+    // inode memo (#287), the length and the portable metadata by the cache.
     assert_eq!(
         acquisitions(&client, || assert_eq!(base.stat(2).unwrap(), first)),
-        1
+        0
     );
     // The large file has the same metadata root and kind: remembered.
     assert_eq!(

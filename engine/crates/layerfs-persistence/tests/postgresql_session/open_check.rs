@@ -168,3 +168,70 @@ fn only_the_full_check_reads_the_live_definition() {
         assert!(schema.open(check, BINDING).is_err(), "{check:?}: tables");
     }
 }
+
+#[test]
+fn open_and_create_count_connect_wall_probe_connects_and_returned_bytes() {
+    let Some(url) = url() else { return };
+    let name = format!("lfs290_r0_{}", std::process::id());
+    let selection = PostgresSelection::new(&url, &name);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"))
+        .unwrap();
+    let created = PostgresHandles::create(
+        &selection,
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: BINDING.to_vec(),
+            cursor_key: CURSOR,
+            incarnation: 3,
+        },
+    )
+    .unwrap();
+    let create_work = created.diagnostics().unwrap();
+    assert_eq!(
+        create_work.probe_connects, 1,
+        "create runs one pooler probe"
+    );
+    assert!(create_work.connect_ns > 0, "create records connect wall");
+    assert!(
+        create_work.returned_bytes > 0,
+        "create records returned bytes"
+    );
+    drop(created);
+
+    let opened = PostgresHandles::open_read_only(&selection, BINDING, CURSOR).unwrap();
+    let read_work = opened.diagnostics().unwrap();
+    assert_eq!(
+        (read_work.connects, read_work.probe_connects),
+        (1, 0),
+        "read-only open runs zero pooler probes"
+    );
+    assert!(
+        read_work.connect_ns > 0,
+        "read-only open records connect wall"
+    );
+    assert!(
+        read_work.returned_bytes > 0,
+        "read-only open records returned bytes"
+    );
+    drop(opened);
+
+    let writable = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+    let write_work = writable.diagnostics().unwrap();
+    assert!(
+        write_work.probe_connects <= 1,
+        "writable open runs at most one pooler probe"
+    );
+    assert!(
+        write_work.connect_ns > 0,
+        "writable open records connect wall"
+    );
+    assert!(
+        write_work.returned_bytes > 0,
+        "writable open records returned bytes"
+    );
+    drop(writable);
+
+    let _ = admin.batch_execute(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"));
+}

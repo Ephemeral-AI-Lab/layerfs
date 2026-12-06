@@ -49,6 +49,7 @@ pub use contract::operation_record::{
     IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope,
     OperationRecordExpectedValue,
 };
+pub use custody::orphan::MAX_DEFERRED_ORPHANS;
 pub use db::Overlay;
 pub use error::{CloseFailure, OverlayError, OverlayResult};
 pub use generation::captured::cursor::{

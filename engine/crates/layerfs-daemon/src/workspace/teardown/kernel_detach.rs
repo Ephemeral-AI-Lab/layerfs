@@ -10,11 +10,11 @@ use super::super::{
 };
 use layerfs_fuse::{
     mount::AbortWrite,
-    session::{Detach, DrainStage, Forced, SessionObserver},
+    session::{Detach, DrainStage, Drained, Forced, SessionObserver},
 };
 use layerfs_protocol::daemon::{
     AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedFacts,
-    MountPhase, TeardownStage, WorkspaceToken,
+    MountPhase, ReadyMount, TeardownStage, WorkspaceToken,
 };
 use layerfs_store_service::store::BoundWorkspace;
 use std::{fmt, sync::Arc};
@@ -70,6 +70,148 @@ pub(super) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Box<Attache
     }));
     Ok(attached)
 }
+/// Retains a live `Attached` kernel session in `Kernel::Retained` if teardown
+/// unwinds before `session.detach()` or `session.abort()` finishes disposing it.
+pub(super) struct SessionGuard<'a> {
+    service: &'a Service,
+    token: WorkspaceToken,
+    attached: Option<Box<Attached>>,
+    detach_attempted: bool,
+    forced: Option<ForcedFacts>,
+}
+
+impl<'a> SessionGuard<'a> {
+    pub(super) fn new(
+        service: &'a Service,
+        token: WorkspaceToken,
+        attached: Box<Attached>,
+    ) -> Self {
+        Self {
+            service,
+            token,
+            attached: Some(attached),
+            detach_attempted: false,
+            forced: None,
+        }
+    }
+
+    pub(super) fn forced(
+        service: &'a Service,
+        token: WorkspaceToken,
+        attached: Box<Attached>,
+        forced: ForcedFacts,
+    ) -> Self {
+        Self {
+            service,
+            token,
+            attached: Some(attached),
+            detach_attempted: true,
+            forced: Some(forced),
+        }
+    }
+
+    pub(super) fn attached_mut(&mut self) -> &mut Attached {
+        self.attached.as_mut().expect("session still guarded")
+    }
+
+    pub(super) fn mark_detach_attempted(&mut self) {
+        self.detach_attempted = true;
+    }
+
+    pub(super) fn disarm(&mut self) -> Box<Attached> {
+        self.attached.take().expect("session already disarmed")
+    }
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(attached) = self.attached.take() {
+            let observer = attached.session.observer();
+            let facts = observer.facts();
+            let evidence = if !self.detach_attempted && self.forced.is_none() && !facts.detached {
+                Evidence::Interrupted(Box::new(attached.session))
+            } else {
+                Evidence::Other(Box::new(attached.session))
+            };
+            self.service.retain_panicked_kernel(
+                self.token,
+                Kept {
+                    ready: Some(attached.ready),
+                    stage: TeardownStage::Detach,
+                    detail: "teardown panicked".into(),
+                    observer: Some(observer),
+                    evidence,
+                    forced: self.forced.take(),
+                },
+            );
+        }
+    }
+}
+
+/// Retains a drained `KernelEvidence` (`Drained`) in `Kernel::Retained` if
+/// `kernel_revoke` or `workspace.close()` unwinds before settling it.
+pub(super) struct DrainedGuard<'a> {
+    service: &'a Service,
+    token: WorkspaceToken,
+    stage: TeardownStage,
+    ready: Option<ReadyMount>,
+    observer: Option<SessionObserver>,
+    drained: Option<Box<Drained>>,
+    forced: Option<ForcedFacts>,
+}
+
+impl<'a> DrainedGuard<'a> {
+    pub(super) fn new(
+        service: &'a Service,
+        token: WorkspaceToken,
+        stage: TeardownStage,
+        drained: Box<Drained>,
+        forced: Option<ForcedFacts>,
+    ) -> Self {
+        Self {
+            service,
+            token,
+            stage,
+            ready: None,
+            observer: None,
+            drained: Some(drained),
+            forced,
+        }
+    }
+
+    pub(super) fn with_context(
+        mut self,
+        ready: Option<ReadyMount>,
+        observer: SessionObserver,
+    ) -> Self {
+        self.ready = ready;
+        self.observer = Some(observer);
+        self
+    }
+
+    pub(super) fn disarm(&mut self) -> Box<Drained> {
+        self.drained.take().expect("drained already disarmed")
+    }
+}
+
+impl Drop for DrainedGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(drained) = self.drained.take() {
+            self.service.retain_panicked_kernel(
+                self.token,
+                Kept {
+                    ready: self.ready.take(),
+                    stage: self.stage,
+                    detail: "teardown panicked".into(),
+                    observer: self.observer.take(),
+                    evidence: Evidence::Other(drained),
+                    forced: self.forced.take(),
+                },
+            );
+        }
+    }
+}
+
 impl Service {
     /// The session is serviced normally throughout the probe. Only a known
     /// detach is terminal; after it every stop keeps the exact owner.
@@ -77,13 +219,16 @@ impl Service {
         &self,
         token: WorkspaceToken,
         workspace: Arc<BoundWorkspace>,
-        attached: Attached,
+        mut session_guard: SessionGuard<'_>,
         prior: Activity,
     ) -> Result<Success, Failure> {
-        let Attached { mut session, ready } = attached;
+        session_guard.mark_detach_attempted();
+        let detached = session_guard.attached_mut().session.detach();
+        let attached = session_guard.disarm();
+        let Attached { session, ready } = *attached;
         let mount = session.mount();
         let observer = session.observer();
-        match session.detach() {
+        match detached {
             Ok(Detach::Detached) => {}
             Ok(Detach::Busy) => {
                 // Reversible: the same connection returns to the registry with
@@ -150,11 +295,16 @@ impl Service {
             },
         };
         let facts = detached_abort_facts(drained.forced);
+        let mut drained_guard =
+            DrainedGuard::new(self, token, TeardownStage::Revoke, drained, facts.clone())
+                .with_context(Some(ready), observer.clone());
         // Drain barrier holds: one fixed logical mark, then indexed retirement.
-        match self.job(
+        let revoked = self.job(
             workspace.route(),
             |job_client: &crate::OwnerClient, job_route| job_client.kernel_revoke(job_route, mount),
-        ) {
+        );
+        let drained = drained_guard.disarm();
+        match revoked {
             Ok(()) => {}
             Err(failure) => {
                 return Err(self.retain(

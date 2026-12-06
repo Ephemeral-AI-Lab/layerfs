@@ -159,6 +159,8 @@ pub fn upgrade_with(
         store,
         op,
         previous,
+        dispatched: false,
+        settled: false,
     };
     let outcome = (|| {
         let store_ref = record.store_ref()?;
@@ -218,6 +220,26 @@ struct Run<'a> {
     op: Op,
     /// The unresolved upgrade this run adopted, if any.
     previous: Option<Op>,
+    dispatched: bool,
+    settled: bool,
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if self.dispatched {
+            intent::leave(
+                self.home,
+                self.store,
+                &self.op,
+                "store.upgrade panicked before the worker reply was read",
+            );
+        } else {
+            let _ = family::replace_op(self.home, self.store, self.op.id(), self.previous.as_ref());
+        }
+    }
 }
 
 impl Run<'_> {
@@ -230,7 +252,8 @@ impl Run<'_> {
     /// The run ended with `outcome`: an answer drops the operation; a
     /// refusal puts back the upgrade it adopted (or drops it); an unknown
     /// outcome leaves it unresolved, with no owner.
-    fn end(&self, outcome: &Outcome) {
+    fn end(&mut self, outcome: &Outcome) {
+        self.settled = true;
         match outcome {
             Ok(_) => {
                 let _ = intent::finish(self.home, self.store, &self.op);
@@ -302,28 +325,63 @@ impl Run<'_> {
             ("op", SdkValue::text(&op)),
         ]);
         let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
-        let mut canceller = worker.clone();
+        let mut canceller = Some(worker.clone());
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
+            let op_ref = &op;
+            // admitted before the request: without the watcher no cancel
+            // could reach the run, so one the OS refuses sends none
+            std::thread::Builder::new()
+                .name("layerfs-upgrade-watch".into())
+                .spawn_scoped(scope, || loop {
+                    // `done` is read first: a cancel set before an unwinding
+                    // run stopped the watcher is still sent
+                    let finished = done.load(Ordering::SeqCst);
                     if begun.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst) {
-                        let args = SdkValue::map([("op", SdkValue::text(&op))]);
-                        let _ = canceller.call(CANCEL_OP, args, &mut |_| {});
+                        // one cancel, on a thread nobody joins: a stalled
+                        // cancel socket never holds the run's scope
+                        if let Some(mut worker) = canceller.take() {
+                            let cancel_op = op_ref.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("layerfs-store-upgrade-cancel".into())
+                                .spawn(move || {
+                                    let args = SdkValue::map([("op", SdkValue::text(&cancel_op))]);
+                                    let _ = worker.read(CANCEL_OP, args, executor::READ);
+                                });
+                        }
+                        return;
+                    }
+                    if finished {
                         return;
                     }
                     std::thread::sleep(WATCH);
-                }
-            });
-            let outcome = worker.call(WORKER_OP, request, &mut |event| {
+                })
+                .map_err(|error| {
+                    refused(
+                        "Unavailable",
+                        format!(
+                            "the upgrade's cancel watcher did not start ({error}); \
+                             no upgrade request was sent"
+                        ),
+                    )
+                })?;
+            let _stop = Stop(&done);
+            #[cfg(feature = "store-fault")]
+            crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
+            self.dispatched = true;
+            worker.call(WORKER_OP, request, &mut |event| {
                 let phase = event.get("progress").and_then(|p| p.get_text("phase"));
                 if let Some(phase) = phase {
                     let _ = intent::advance(self.home, self.store, &mut self.op, phase);
                     begun.store(true, Ordering::SeqCst);
                 }
                 events.event(event);
-            });
-            done.store(true, Ordering::SeqCst);
-            outcome
+            })
         })
     }
 }

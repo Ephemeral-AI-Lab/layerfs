@@ -200,6 +200,43 @@ fn anything_running_or_a_bad_target_refuses_the_move_before_any_effect() {
     std::fs::remove_dir_all(empty).unwrap();
 }
 
+/// A restore into a new Store holds no Store lease and writes no record
+/// while it downloads: only its hidden folder under `store/` and the lock
+/// it holds there say it runs. The move refuses while the lock is held,
+/// before any effect, and succeeds once the restore ended; the folder of a
+/// restore that ended without removing it moves with the home.
+#[test]
+fn a_restore_downloading_into_the_home_refuses_the_move_until_it_ends() {
+    let folder = tempdir("restore");
+    legacy(&folder);
+    let staging = folder.join("store/.restore-0123456789abcdef");
+    std::fs::create_dir_all(&staging).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staging.join("lock"))
+        .unwrap();
+    assert!(layerfs_home::lock::flock::try_lock(&lock, true).unwrap());
+    let before = snapshot(&folder);
+    let refusal = relocate(&folder, &folder.join("home")).unwrap_err();
+    assert_eq!(refusal.code, "InUse");
+    assert_eq!(
+        refusal.message,
+        format!(
+            "a backup restore is downloading into {}; let it end, then move the home",
+            staging.display()
+        )
+    );
+    assert_eq!(snapshot(&folder), before, "a refused move wrote");
+    layerfs_home::lock::flock::unlock(&lock);
+    relocate(&folder, &folder.join("home")).unwrap();
+    assert!(!folder.join("store").exists(), "the folder moved");
+    assert!(folder
+        .join("home/store/.restore-0123456789abcdef/lock")
+        .is_file());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// Records layout 4 and host mode: the built-in host environment is never
 /// removed, so with no daemon running (each ended itself idle) it does not
 /// refuse the move, and the paths its `environment` and its daemons'

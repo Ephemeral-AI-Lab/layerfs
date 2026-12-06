@@ -223,6 +223,8 @@ export interface FileReadOptions extends CallOptions {
   at?: string;
   line?: WholeNumber;
   limit?: WholeNumber;
+  offset?: WholeNumber;
+  offset_proof?: string;
 }
 
 /** Options of `file.stat`; an unknown option is refused. */

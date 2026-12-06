@@ -3,7 +3,7 @@ use super::{
     super::{
         kernel::{Kernel, MountPoint},
         receipts::KernelFailure,
-        registry::{attachable, bound_mut},
+        registry::{attachable, bound_mut, CustodyGuard},
         Failure, Service, Success,
     },
     dispatcher::{ready, stage, Attached, Evidence, Kept, KernelServing},
@@ -67,7 +67,10 @@ impl Service {
             ));
         };
         let workspace = self.admit_attach(token, writeback)?;
-        match crate::telemetry::phase(timing, "kernel.attach", || {
+        let mut custody = CustodyGuard::arm(self, token);
+        #[cfg(feature = "daemon-fault")]
+        crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::AttachMount);
+        let outcome = match crate::telemetry::phase(timing, "kernel.attach", || {
             self.attach_admitted(&serving, (token, name, target), &workspace, writeback)
         }) {
             Ok(attached) => {
@@ -81,10 +84,12 @@ impl Service {
                 // of this attempt remains, and there is no fallback.
                 if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:writeback")
                 {
-                    return self.refuse_writeback(
+                    let outcome = self.refuse_writeback(
                         token,
                         "the kernel does not offer the FUSE writeback cache",
                     );
+                    custody.disarm();
+                    return outcome;
                 }
                 Err(failure)
             }
@@ -93,11 +98,13 @@ impl Service {
                 Err(failure)
             }
             Err(Stop::Retained(kept)) => {
-                let custody = kept.custody(token);
+                let custody_reply = kept.custody(token);
                 self.settle(token, Kernel::Retained(kept), Activity::Uncertain);
-                Err(Failure::Retained(Box::new(custody)))
+                Err(Failure::Retained(Box::new(custody_reply)))
             }
-        }
+        };
+        custody.disarm();
+        outcome
     }
     fn admit_attach(
         &self,

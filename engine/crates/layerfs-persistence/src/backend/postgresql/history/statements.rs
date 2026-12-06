@@ -70,11 +70,20 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
 /// `postgresql_statement_schema` guard pins each one-statement read.
 pub(crate) fn qualified(key: &str) -> Option<&'static str> {
     match key {
+        "branch_branch_by_id" => Some(include_str!(
+            "../../../../sql/postgresql/history/branch/by_id.sql"
+        )),
         "branch_branch_by_id_any" => Some(include_str!(
             "../../../../sql/postgresql/history/branch/by_id_any.sql"
         )),
         "branch_branch_by_name" => Some(include_str!(
             "../../../../sql/postgresql/history/branch/by_name.sql"
+        )),
+        "branch_from_page_checked" => Some(include_str!(
+            "../../../../sql/postgresql/history/branch/from_page_checked.sql"
+        )),
+        "branch_next_page_checked" => Some(include_str!(
+            "../../../../sql/postgresql/history/branch/next_page_checked.sql"
         )),
         "branch_snapshot" => Some(include_str!(
             "../../../../sql/postgresql/history/branch/snapshot.sql"
@@ -90,6 +99,9 @@ pub(crate) fn qualified(key: &str) -> Option<&'static str> {
         )),
         "layerstack_layer_by_source" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_source.sql"
+        )),
+        "layerstack_stack_by_id" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/stack_by_id.sql"
         )),
         "layerstack_stack_by_name" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/stack_by_name.sql"

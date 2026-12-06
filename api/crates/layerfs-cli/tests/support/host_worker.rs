@@ -1,4 +1,7 @@
-//! Live fixtures for the host entry. Use short canonical paths on both kernels.
+//! Live fixtures for the host entry. Homes go under the test scratch folder
+//! (`LAYERFS_TEST_TMPDIR`, else `TMPDIR`), which must be a local filesystem
+//! that carries SQLite locks; keep it short, since the worker's endpoints
+//! must fit the kernel's socket path limit on both kernels.
 #![allow(dead_code)]
 use layerfs_api::worker::{
     read_host_frame, write_host_frame, HostPaths, HOST_MAX_REPLY, MAX_HELLO,
@@ -22,8 +25,11 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        Self::at(PathBuf::from(format!(
-            "/tmp/lh819-{}-{}",
+        let base = std::env::var_os("LAYERFS_TEST_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Self::at(base.join(format!(
+            "lh819-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         )))

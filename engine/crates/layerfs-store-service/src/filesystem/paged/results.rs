@@ -38,12 +38,22 @@ pub fn pin(
     recorded: &Option<Option<String>>,
     answer: args::Answer,
 ) -> args::Answer {
+    super::reply::finish(pinned_fields(store, snap, record, recorded, answer)?)
+}
+
+pub fn pinned_fields(
+    store: &Arc<Store>,
+    snap: &Snap,
+    record: &args::NodeRecord,
+    recorded: &Option<Option<String>>,
+    answer: args::Answer,
+) -> Result<Vec<(String, SdkValue)>, layerfs_protocol::sdk::SdkRefusal> {
     let SdkValue::Map(mut fields) = answer? else {
         return Err(args::failed("saved read response must be a map"));
     };
     let at = saved::reference_of(store, snap.node, record, recorded.as_ref())?;
     fields.push(("at".into(), at));
-    super::reply::finish(fields)
+    Ok(fields)
 }
 
 fn finish(

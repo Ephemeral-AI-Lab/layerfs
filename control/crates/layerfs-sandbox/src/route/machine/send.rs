@@ -824,11 +824,21 @@ fn reporting(
     let (sender, received) = std::sync::mpsc::channel();
     host.started = Some(sender.clone());
     std::thread::scope(|scope| {
-        let ran = scope.spawn(move || {
-            // its end is told even when the runner panics
-            let _ended = Ended(sender);
-            runner(host, call)
-        });
+        let ran = std::thread::Builder::new()
+            .name("layerfs-exec-report".into())
+            .spawn_scoped(scope, move || {
+                // its end is told even when the runner panics
+                let _ended = Ended(sender);
+                runner(host, call)
+            })
+            // both senders went with the closure, so nothing is received
+            // and the runner never ran
+            .map_err(|error| {
+                refused(
+                    "Unavailable",
+                    format!("the exec could not start: its thread did not start ({error})"),
+                )
+            })?;
         while let Ok(event) = received.recv() {
             if event == SdkValue::Null {
                 break;

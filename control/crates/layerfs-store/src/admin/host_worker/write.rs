@@ -216,7 +216,7 @@ fn host_postgresql(home: &Path, target: &Target) -> bool {
 }
 
 /// The route of one CLI write, chosen before anything is sent: the host
-/// worker's outcome, or None for the direct route with `args` complete.
+/// worker's outcome, or None for ordinary Store dispatch with `args` complete.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn routed(
     home: &Path,
@@ -224,27 +224,69 @@ pub(crate) fn routed(
     method: &str,
     args: &mut Vec<(String, SdkValue)>,
 ) -> Option<Outcome> {
+    use crate::admin::host_worker::read::{
+        record_direct, record_worker, record_worker_unavailable, DirectReason, ReadMethod,
+    };
+    use crate::admin::record::store::StoreRef;
     use layerfs_machine::route::HostPaths;
 
     let mut input = take(method);
     let direct = |args: &mut Vec<(String, SdkValue)>, input: Option<Input>| {
         input.and_then(|input| materialize(input, args).err().map(Err))
     };
-    let postgresql = crate::admin::host_worker::read::cli() && host_postgresql(home, target);
-    let allowed = METHODS.contains(&method) || METADATA_METHODS.contains(&method);
-    if !crate::admin::host_worker::read::cli() || !allowed {
+    let worker = layerfs_home::names::HOST_MACHINE;
+    // SQLite on another machine is dispatched to that machine's worker.
+    // It has no host-worker fallback to record.
+    if !crate::admin::host_worker::read::cli()
+        || matches!(
+            &target.store_ref,
+            StoreRef::Sqlite { machine, .. }
+                if layerfs_machine::in_process() != Some(machine.as_str())
+        )
+    {
         return direct(args, input);
     }
+    let allowed = METHODS.contains(&method) || METADATA_METHODS.contains(&method);
+    if !allowed {
+        // Read methods already emitted their own direct reason in `read::routed`
+        // or `postgresql::routed`; only report unlisted methods once.
+        if ReadMethod::of(method).is_none() && layerfs_machine::in_process().is_some() {
+            record_direct(worker, method, DirectReason::MethodNotAllowlisted);
+        }
+        return direct(args, input);
+    }
+    let postgresql = host_postgresql(home, target);
     if !postgresql && !host_sqlite(target) {
+        let reason = match &target.store_ref {
+            StoreRef::Postgres { .. } if layerfs_machine::in_process().is_some() => {
+                if target.record.login_revision().is_none() {
+                    DirectReason::NoLoginRevision
+                } else if layerfs_machine::record::machine::MachineRecord::admit_host(home, worker)
+                    .is_err()
+                {
+                    DirectReason::HostStopped
+                } else {
+                    DirectReason::StoreNotHostRoutable
+                }
+            }
+            _ => DirectReason::StoreNotHostRoutable,
+        };
+        record_direct(worker, method, reason);
         return direct(args, input);
     }
     let body = match (method, input.as_ref().map(|input| input.kind)) {
         ("file.write", Some(InputKind::Content)) => "content",
         ("file.apply", Some(InputKind::Changes)) => "changes",
         // content already read (a scoped apply): the direct route takes it
-        ("file.write" | "file.apply", _) => return direct(args, input),
+        ("file.write" | "file.apply", _) => {
+            record_direct(worker, method, DirectReason::InputMaterialized);
+            return direct(args, input);
+        }
         (_, None) => "none",
-        (_, Some(_)) => return direct(args, input),
+        (_, Some(_)) => {
+            record_direct(worker, method, DirectReason::UnexpectedDeferredInput);
+            return direct(args, input);
+        }
     };
     let mut fields: Vec<_> = args
         .iter()
@@ -276,6 +318,7 @@ pub(crate) fn routed(
         Err(error) => return Some(Err(error)),
     };
     if !paths.request_fits(OP, header.get()) {
+        record_direct(worker, method, DirectReason::EnvelopeExceeded);
         return direct(args, input);
     }
     // An input that is not a regular file (a pipe, FIFO or terminal) is
@@ -285,7 +328,10 @@ pub(crate) fn routed(
     // and so does a write whose worker is not ready, before any copy (#833).
     if input.as_ref().is_some_and(|held| held.file.is_none()) {
         match paths.direct_unless_published(OP) {
-            Ok(true) => return direct(args, input),
+            Ok(true) => {
+                record_worker_unavailable();
+                return direct(args, input);
+            }
             Ok(false) => {}
             Err(refusal) => return Some(Err(refusal)),
         }
@@ -296,6 +342,7 @@ pub(crate) fn routed(
         held.source = source;
         held.file = file;
         if held.file.is_none() {
+            record_direct(worker, method, DirectReason::SpoolFailed);
             return direct(args, input);
         }
     }
@@ -308,6 +355,7 @@ pub(crate) fn routed(
             _ => false,
         };
         if !fits {
+            record_direct(worker, method, DirectReason::ChangesExceedBudget);
             return direct(args, input);
         }
     }
@@ -315,7 +363,16 @@ pub(crate) fn routed(
     // None from the worker: none was ready, nothing was sent, and the
     // write goes direct with its input unread (#833)
     match input {
-        None => paths.call_validated(OP, header, |value| valid_answer_for(method, value)),
+        None => match paths.call_validated(OP, header, |value| valid_answer_for(method, value)) {
+            Some(outcome) => {
+                record_worker(&outcome);
+                Some(outcome)
+            }
+            None => {
+                record_worker_unavailable();
+                None
+            }
+        },
         Some(Input { kind, source, file }) => {
             // the source alone reads the input from here: the spool's
             // other descriptor goes now, and the file with the source, once
@@ -330,6 +387,7 @@ pub(crate) fn routed(
             });
             match (routed, source) {
                 (None, Some(source)) => {
+                    record_worker_unavailable();
                     let input = Input {
                         kind,
                         source,
@@ -337,7 +395,14 @@ pub(crate) fn routed(
                     };
                     direct(args, Some(input))
                 }
-                (routed, _) => routed,
+                (Some(outcome), _) => {
+                    record_worker(&outcome);
+                    Some(outcome)
+                }
+                (None, None) => {
+                    record_worker_unavailable();
+                    None
+                }
             }
         }
     }
