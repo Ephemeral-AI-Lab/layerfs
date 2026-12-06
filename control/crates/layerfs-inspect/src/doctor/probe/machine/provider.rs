@@ -217,7 +217,7 @@ fn operation(op: &Op) -> Result<(), Verdict> {
                 ("phase", shown(op.phase(), &PHASES)),
             ]);
             let message = format!("the outcome of its {what} is not known");
-            let reason = "no proven remedy (D6): a live read (`machine get --with live`) or `machine remove` settles it, and no proof test covers that yet";
+            let reason = "no proven remedy (D6): a machine write (`machine start`, `machine stop`, or `machine remove`) settles it (read calls leave `op` untouched), and no proof test covers that yet";
             Err(error(message, evidence, reason))
         }
     }
