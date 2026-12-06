@@ -1,6 +1,6 @@
-/** A refused call. `code` (also `error`) is one of the thirteen public codes:
+/** A refused call. `code` (also `error`) is one of the fourteen public codes:
  * NotFound, Exists, InUse, Busy, Unresolved, Conflict, Dirty, Capacity,
- * InvalidInput, Unsupported, Unavailable, Failed, Unknown. `fix` is one
+ * InvalidInput, Unsupported, Unavailable, Stopped, Failed, Unknown. `fix` is one
  * runnable shell line, or null. The fields the next call needs (a
  * Conflict's `commit`, a Busy's `op`, a Dirty's `paths`, and `attempted:
  * true` when the request was sent and its outcome is not known) are

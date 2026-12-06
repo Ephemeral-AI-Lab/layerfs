@@ -39,14 +39,13 @@ pub fn compact(
 }
 
 /// `store.upgrade`: brings an older-format Store to the latest format in
-/// place (#804), reading the process-wide cancel flag, refused `InUse`
-/// while a Sandbox of one of its projects is recorded ([`StoreUsers`]). A
-/// refusal gets the call that clears it as its `fix`: the machine start or
-/// worker replacement compaction names, the same `store upgrade` after a
-/// lost reply or an unresolved earlier run, and for a format this build
-/// cannot upgrade (not one newer than this build) the Store's `store
-/// remove` (sqlite) or `store disconnect` (PostgreSQL, which keeps its data).
-/// The process-wide cancel request is cleared when the call returns.
+/// place (#804), reading the call's stop request, refused `InUse` while a
+/// Sandbox of one of its projects is recorded ([`StoreUsers`]). A refusal
+/// gets the call that clears it as its `fix`: the machine start or worker
+/// replacement compaction names, the same `store upgrade` after a lost
+/// reply or an unresolved earlier run, and for a format this build cannot
+/// upgrade (not one newer than this build) the Store's `store remove`
+/// (sqlite) or `store disconnect` (PostgreSQL, which keeps its data).
 pub fn upgrade(
     home: &Path,
     events: &mut Events<'_>,
@@ -54,17 +53,8 @@ pub fn upgrade(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let store = name.as_str();
-    let cancel = layerfs_home::cancel::flag();
-    // a cancel asked for before the run still stops it; once the answer is
-    // decided the request is dropped, so it does not cancel a later call
-    let outcome = crate::admin::maintenance::upgrade::upgrade_with(
-        home,
-        events,
-        store,
-        cancel,
-        users.related(),
-    );
-    layerfs_home::cancel::clear();
+    let outcome =
+        crate::admin::maintenance::upgrade::upgrade_with(home, events, store, users.related());
     outcome.map_err(|refusal| {
         if refusal.code != "Unsupported"
             || refusal

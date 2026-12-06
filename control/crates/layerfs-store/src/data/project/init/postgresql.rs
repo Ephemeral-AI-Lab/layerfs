@@ -12,7 +12,7 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 /// Makes the schema `postgresql` names as an empty Store with
 /// `identity`'s binding and cursor key. `Ok(false)` when the schema
@@ -77,6 +77,11 @@ pub struct PgProjectAdd {
 /// Inits the folder as the new project of the PostgreSQL Store. Answers
 /// `{ layer, root, stack }`; the caller writes the project record.
 pub fn add_project(request: &PgProjectAdd) -> Outcome {
+    add_project_stoppable(request, None)
+}
+
+/// [`add_project`], checking `stop` between phases and per 8 MiB chunk.
+pub fn add_project_stoppable(request: &PgProjectAdd, stop: Option<Arc<AtomicBool>>) -> Outcome {
     let add = &request.add;
     let (store, name) = (add.store.as_str(), add.name.as_str());
     let identity = stores::identity(&add.open())?;
@@ -87,7 +92,9 @@ pub fn add_project(request: &PgProjectAdd) -> Outcome {
     let counters = Arc::new(layerfs_project::InitCounters::new());
     let postgresql = &request.postgresql;
     let source = add.source.as_path();
-    let (added, stack) = run(source, postgresql, &identity, name, deadline, counters)?;
+    let (added, stack) = run(
+        source, postgresql, &identity, name, deadline, stop, counters,
+    )?;
     let added = added.map_err(|failure| {
         crate::data::project::init::sqlite::add_failure(failure.error, None, name, store)
     })?;
@@ -112,6 +119,7 @@ fn run(
     identity: &Identity,
     name: &str,
     deadline: std::time::Instant,
+    stop: Option<Arc<AtomicBool>>,
     counters: Arc<layerfs_project::InitCounters>,
 ) -> Result<(Added, Vec<u8>), SdkRefusal> {
     use crate::backend::postgresql::open::selection;
@@ -138,7 +146,7 @@ fn run(
         deadline,
     };
     let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {
-        ProjectApi::new().add_project(request, timer, counters)
+        ProjectApi::new().add_project_with_stop(request, stop, timer, counters)
     });
     Ok((added, stack.to_bytes().to_vec()))
 }

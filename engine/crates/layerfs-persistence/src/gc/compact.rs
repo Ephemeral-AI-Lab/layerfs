@@ -181,6 +181,17 @@ pub struct CompactRequest {
     /// callers leave it `None`.
     #[doc(hidden)]
     pub before_settle_hook: Option<fn(&Path)>,
+    /// Per-call cooperative stop flag checked between phases and batches.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl CompactRequest {
+    /// Returns true when the caller asked this compaction to stop.
+    pub fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// The report keeps at most this many kept-waste delta-base identities (§11,

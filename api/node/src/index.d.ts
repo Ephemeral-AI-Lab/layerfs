@@ -19,8 +19,8 @@ export type ProgressHandler = (progress: Value) => void;
 /** Receives command output as it is passed on: a string when the bytes are UTF-8, else a Buffer. */
 export type OutputHandler = (bytes: string | Buffer) => void;
 
-/** The thirteen public refusal codes. */
-export type ErrorCode = "NotFound" | "Exists" | "InUse" | "Busy" | "Unresolved" | "Conflict" | "Dirty" | "Capacity" | "InvalidInput" | "Unsupported" | "Unavailable" | "Failed" | "Unknown";
+/** The fourteen public refusal codes. */
+export type ErrorCode = "NotFound" | "Exists" | "InUse" | "Busy" | "Unresolved" | "Conflict" | "Dirty" | "Capacity" | "InvalidInput" | "Unsupported" | "Unavailable" | "Stopped" | "Failed" | "Unknown";
 /** A refusal as the library answers it. */
 export interface Refusal {
   error: ErrorCode;
@@ -29,7 +29,7 @@ export interface Refusal {
   detail?: Value | null;
   [field: string]: Value | undefined;
 }
-/** A refused call: `code` (also `error`) is one of the thirteen public
+/** A refused call: `code` (also `error`) is one of the fourteen public
  * codes, `fix` one runnable shell line or null; the fields the next call
  * needs (a Conflict's `commit`, a Busy's `op`) are properties of the error.
  * `detail` is present when the call asked for the long form, else null. */
@@ -53,13 +53,14 @@ export interface Scope {
 
 /** What every call's options may carry: `detail` for the long form of its
  * answer (every key, nulls included), `with` for the sections its table
- * entry lists, and `log_tag`, an opaque tag (at most 128 bytes) for the
- * call's line in the home's call log. */
+ * entry lists, `log_tag`, an opaque tag (at most 128 bytes) for the
+ * call's line in the home's call log, and `signal`, a standard `AbortSignal`
+ * to stop this call. */
 export interface CallOptions {
   detail?: boolean;
   with?: readonly string[];
   log_tag?: string;
-  /** Requests cancellation for doctor calls and bucket write tests. */
+  /** Requests cancellation or cooperative stop for the call. */
   signal?: AbortSignal;
 }
 

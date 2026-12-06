@@ -11,11 +11,12 @@ use crate::admin::status::get::hex_text;
 use crate::backup::bucket::pieces;
 use crate::backup::copy::heads::heads;
 use layerfs_home::disk::paths;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The largest piece one `read` returns.
 pub const CHUNK: u64 = 8 << 20;
@@ -44,12 +45,26 @@ fn free(path: &Path) -> Result<u64, SdkRefusal> {
 }
 
 /// `{ bytes, sha256, heads }` of the closed Store file at `file`.
-fn digest(file: &Path, progress: Option<&mut dyn FnMut(u64, u64)>) -> Outcome {
+fn digest(
+    file: &Path,
+    phase: &str,
+    stop: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Outcome {
     let (bytes, sha256) = match progress {
-        Some(emit) => pieces::sha256_file_observed(file, emit),
-        None => pieces::sha256_file(file, None),
+        Some(emit) => pieces::sha256_file_observed_stoppable(file, stop, emit),
+        None => pieces::sha256_file_stoppable(file, None, stop),
     }
-    .map_err(|why| refused("Failed", why.to_string()))?;
+    .map_err(|why| {
+        if matches!(why, crate::backup::bucket::error::RemoteError::Stopped) {
+            stopped(Some(phase), false, None)
+        } else {
+            refused("Failed", why.to_string())
+        }
+    })?;
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(stopped(Some(phase), false, None));
+    }
     let heads = heads(file).map_err(|why| refused("Failed", why))?;
     Ok(SdkValue::map([
         ("bytes", SdkValue::Int(bytes as i64)),
@@ -94,6 +109,16 @@ pub fn run(root: &Path, frame: &StepFrame) -> Outcome {
 /// [`run`], reporting `(done, total)` bytes while hashing a `snapshot` or a
 /// `verify` (#536 §10b).
 pub fn run_observed(root: &Path, frame: &StepFrame, progress: &mut dyn FnMut(u64, u64)) -> Outcome {
+    run_observed_stoppable(root, frame, None, progress)
+}
+
+/// [`run_observed`], checking `stop` between hashing chunks.
+pub fn run_observed_stoppable(
+    root: &Path,
+    frame: &StepFrame,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Outcome {
     let store = frame.store.as_str();
     layerfs_home::names::StoreName::parse(store)?;
     let _step_lock = takes_step_lock(&frame.step)
@@ -208,7 +233,7 @@ pub fn run_observed(root: &Path, frame: &StepFrame, progress: &mut dyn FnMut(u64
                     ),
                 ));
             }
-            digest(&file, Some(progress))
+            digest(&file, "snapshot", stop, Some(progress))
         }
         // a consistent snapshot of the live Store for a backup, staged
         // beside it; `{ bytes, sha256, heads, sqlite }`
@@ -243,7 +268,7 @@ pub fn run_observed(root: &Path, frame: &StepFrame, progress: &mut dyn FnMut(u64
                         )
                     })
             })?;
-            let digest = digest(&staged, None)?;
+            let digest = digest(&staged, "snapshot", stop, None)?;
             Ok(layerfs_home::disk::with_field(
                 digest,
                 "sqlite",
@@ -316,7 +341,7 @@ pub fn run_observed(root: &Path, frame: &StepFrame, progress: &mut dyn FnMut(u64
             sha256,
             heads,
         } => {
-            let got = digest(&incoming, Some(progress))?;
+            let got = digest(&incoming, "verify", stop, Some(progress))?;
             let text = |t: &Option<String>| t.as_deref().map(SdkValue::text);
             let expected = [
                 ("bytes", bytes.map(SdkValue::Int)),

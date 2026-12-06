@@ -56,6 +56,7 @@ pub(crate) fn upload(
         let mut etags = Vec::new();
         let mut offset = 0;
         while offset < span.length {
+            crate::backup::bucket::progress::check_stop()?;
             let part = Span {
                 offset: span.offset + offset,
                 length: size.min(span.length - offset),
@@ -64,6 +65,7 @@ pub(crate) fn upload(
             etags.push(send_part(client, object, &upload, number, file, part)?);
             offset += part.length;
         }
+        crate::backup::bucket::progress::check_stop()?;
         completing = true;
         complete(client, object, &upload, &etags)
     })();

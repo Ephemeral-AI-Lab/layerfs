@@ -1322,13 +1322,19 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
     let section = list_call.with.iter().find(|s| s.name == "format").unwrap();
     assert_eq!(section.place, Place::Item);
     assert_eq!(section.keys, ["format"]);
-    // the cancel refusal folds into Failed, its own code kept as detail.code
-    let folded = layerfs_api::refusal::public(layerfs_home::reply::outcome::refused(
-        "Cancelled",
-        "cancelled before COMMIT; nothing changed",
+    // a stopped call keeps the public Stopped code and its { phase, committed, where } detail
+    let stopped = layerfs_api::refusal::public(layerfs_home::reply::outcome::stopped(
+        Some("convert"),
+        false,
+        None,
     ));
-    assert_eq!(folded.code, "Failed");
-    assert_eq!(folded.detail.get_text("code"), Some("Cancelled"));
+    assert_eq!(stopped.code, "Stopped");
+    assert_eq!(stopped.detail.get_text("phase"), Some("convert"));
+    assert_eq!(
+        stopped.detail.get("committed"),
+        Some(&SdkValue::Bool(false))
+    );
+    assert_eq!(stopped.detail.get("where"), Some(&SdkValue::Null));
 }
 
 /// S1 (Ephemeral-AI-Lab/layerfs#896): the doctors and trees calls.json

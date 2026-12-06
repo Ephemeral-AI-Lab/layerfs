@@ -135,8 +135,8 @@ pub enum UpgradeError {
     Unsupported(String),
     /// A check before COMMIT failed; the message names it.
     Failed(String),
-    /// Cancelled before COMMIT; nothing changed.
-    Cancelled,
+    /// Stopped before COMMIT; nothing changed.
+    Stopped,
     /// The outcome is not known (a lost reply, no SQLSTATE).
     Unknown(String),
 }

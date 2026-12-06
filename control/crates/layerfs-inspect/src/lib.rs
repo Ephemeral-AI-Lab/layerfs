@@ -21,7 +21,10 @@ pub use layerfs_project::{InitCounters, InitCounts, InitStep, ProjectError, Sour
 pub use layerfs_store_service::methods::call;
 
 pub use doctor::probe::remote::in_worker as diagnose_worker_sandbox;
-pub use doctor::probe::store::worker::in_worker as diagnose_store_in_worker;
+pub use doctor::probe::store::worker::{
+    in_worker as diagnose_store_in_worker,
+    in_worker_cancellable as diagnose_store_in_worker_cancellable,
+};
 pub use machine::network::{inspect_in_worker as inspect_network_in_worker, OP as NETWORK_OP};
 // what left the doctor for `get --with live` (layerfs-project#227 §5)
 #[cfg(feature = "machine")]

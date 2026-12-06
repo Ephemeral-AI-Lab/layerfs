@@ -33,7 +33,7 @@ use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
     upgrade_postgresql, upgrade_sqlite, UpgradeError, UpgradeReport, UpgradeRequest,
 };
@@ -62,9 +62,8 @@ pub const FORMATS: [(&str, i64); 2] = [
     ),
 ];
 
-/// The message of a cancelled upgrade (internal code `Cancelled`, folded
-/// to `Failed` at the call boundary).
-pub const CANCELLED: &str = "cancelled before COMMIT; nothing changed";
+/// The message of a stopped upgrade.
+pub const STOPPED: &str = "stopped before COMMIT; nothing changed";
 
 /// The test harness's gate and stop point (as compaction's
 /// `LAYERFS_COMPACT_CRASH_GATE`): the failpoint is honoured only beside the
@@ -107,11 +106,11 @@ const LEASES_ONLY: Related = Related {
 };
 
 /// `store.upgrade(store)`: answers `{ outcome, store, engine, format_before,
-/// format_after, steps, warnings }`; `cancel` is read until `commit`. The
-/// Store's users are its leases ([`upgrade_with`] for a caller that knows
+/// format_after, steps, warnings }`; the call's stop request is read until `commit`.
+/// The Store's users are its leases ([`upgrade_with`] for a caller that knows
 /// its Sandboxes).
-pub fn upgrade(home: &Path, events: &mut Events<'_>, store: &str, cancel: &AtomicBool) -> Outcome {
-    upgrade_with(home, events, store, cancel, LEASES_ONLY)
+pub fn upgrade(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
+    upgrade_with(home, events, store, LEASES_ONLY)
 }
 
 /// [`upgrade`], refused `InUse` by `related.store_idle` (a lease of another
@@ -120,10 +119,12 @@ pub fn upgrade_with(
     home: &Path,
     events: &mut Events<'_>,
     store: &str,
-    cancel: &AtomicBool,
     related: Related,
 ) -> Outcome {
     layerfs_home::names::StoreName::parse(store)?;
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     // read before the locks only to refuse early with nothing written: a
     // stopped machine is `Unavailable`, naming its start
     handoff::recover(home, store, intent::UPGRADE, None)?;
@@ -172,8 +173,9 @@ pub fn upgrade_with(
             }
             StoreRef::Sqlite { .. } => family::settle(home, store, related, &run.op)?,
         };
+        let cancel = events.stop().share();
         match (store_ref, executor) {
-            (StoreRef::Postgres { .. }, _) => run.postgresql(&record, events, cancel),
+            (StoreRef::Postgres { .. }, _) => run.postgresql(&record, events, &cancel),
             (StoreRef::Sqlite { .. }, Executor::Local) => {
                 // the file here: a compaction live beside it is `Busy`; a
                 // worker checks the file under its own root
@@ -181,10 +183,10 @@ pub fn upgrade_with(
                     &paths::store_file(home, store),
                     store,
                 )?;
-                run.local(events, cancel)
+                run.local(events, &cancel)
             }
             (StoreRef::Sqlite { .. }, Executor::Worker(worker)) => {
-                run.worker(worker, &record, events, cancel)
+                run.worker(worker, &record, events, &cancel)
             }
         }
     })();
@@ -253,9 +255,10 @@ impl Run<'_> {
             failpoint: crash_failpoint(),
         };
         let report = upgrade_sqlite(&path, &request, &mut |phase| self.at(events, phase));
+        let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
-            .map_err(refusal)
+            .map_err(|error| refusal(error, &phase))
     }
 
     /// A PostgreSQL Store, from this process: its URL with its login and
@@ -274,9 +277,10 @@ impl Run<'_> {
         };
         let report =
             upgrade_postgresql(&url, &schema, &request, &mut |phase| self.at(events, phase));
+        let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
-            .map_err(refusal)
+            .map_err(|error| refusal(error, &phase))
     }
 
     /// A sqlite Store on another machine: one worker request, its events
@@ -293,7 +297,7 @@ impl Run<'_> {
         cancel: &AtomicBool,
     ) -> Outcome {
         if cancel.load(Ordering::SeqCst) {
-            return Err(refused("Cancelled", CANCELLED));
+            return Err(stopped(Some(self.op.phase()), false, None));
         }
         let op = self.op.id().to_owned();
         let request = SdkValue::map([
@@ -356,15 +360,14 @@ fn answer(store: &str, report: &UpgradeReport) -> SdkValue {
     ])
 }
 
-/// The engine's refusal under its code; a cancel is the internal
-/// `Cancelled`, folded to `Failed` with `detail.code` `Cancelled`.
-fn refusal(error: UpgradeError) -> SdkRefusal {
+/// The engine's refusal under its code; a cooperative stop is `Stopped`.
+fn refusal(error: UpgradeError, phase: &str) -> SdkRefusal {
     match error {
         UpgradeError::InUse(message) => refused("InUse", message),
         UpgradeError::Busy(message) => refused("Busy", message),
         UpgradeError::Unsupported(message) => refused("Unsupported", message),
         UpgradeError::Failed(message) => refused("Failed", message),
-        UpgradeError::Cancelled => refused("Cancelled", CANCELLED),
+        UpgradeError::Stopped => stopped(Some(phase), false, None),
         UpgradeError::Unknown(message) => refused("Unknown", message),
     }
 }
@@ -396,6 +399,11 @@ impl Running {
             op: op.to_owned(),
             flag,
         })
+    }
+
+    /// Its shared cancel flag.
+    pub fn share(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
     }
 
     /// Its cancel flag.
@@ -475,11 +483,13 @@ pub fn in_worker(
         cancel: running.flag(),
         failpoint: crash_failpoint(),
     };
+    let mut current_phase = "check";
     upgrade_sqlite(&file, &request, &mut |phase| {
-        progress(&mut events, phase, None)
+        current_phase = phase;
+        progress(&mut events, phase, None);
     })
     .map(|report| answer(store, &report))
-    .map_err(refusal)
+    .map_err(|error| refusal(error, current_phase))
 }
 
 /// The worker's `store.cancel { op }`: sets the running upgrade's flag and

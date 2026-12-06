@@ -11,15 +11,15 @@ use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::route::resolve;
 use crate::backend::sqlite::family::progress;
-use crate::data::project::frame::InitFrame;
+use crate::data::project::frame::{InitFrame, StageFrame, StageStep};
 use crate::data::project::init::postgresql::PgProjectAdd;
-use crate::data::project::init::sqlite::{add_project, ProjectAdd};
+use crate::data::project::init::sqlite::{add_project_stoppable, ProjectAdd};
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::{record::intent, status::live};
 use layerfs_home::names::{ProjectRef, StoreName};
 use layerfs_home::record::intent::FIELD;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
@@ -117,6 +117,9 @@ fn project_add(
 /// runs the project is listed `busy`, and an Init whose outcome is not
 /// known leaves it `broken` `unresolved`.
 pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outcome {
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     let home = home.to_path_buf();
     let (store, name) = (&request.project.store, request.project.project.as_str());
     let folder = request.folder.as_str();
@@ -184,9 +187,18 @@ fn route(
     }
     let (_lease, record) = lease::claim(&home, store)?;
     let add = project_add(&home, store, name, folder, timeout);
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
-    let added = add_project(&add)?;
+    let added = add_project_stoppable(&add, Some(events.stop().share())).map_err(|r| {
+        if r.code == "Stopped" {
+            stopped(Some("install"), false, None)
+        } else {
+            r
+        }
+    })?;
     // the project's record keeps when it was made, and the Init's `op` ends
     progress(events, "record", None);
     {
@@ -231,7 +243,7 @@ fn init_on_worker(
         folder,
         timeout,
     } = call;
-    let total = send::measure(Path::new(folder), name)?;
+    let total = send::measure_stoppable(Path::new(folder), name, Some(events.stop_flag()))?;
     let copy = send::Copy {
         home: &home,
         store,
@@ -241,6 +253,9 @@ fn init_on_worker(
         id: send::new_id()?,
         timeout_ms: timeout,
     };
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     send::room(&mut worker, &copy, total)?;
     // the lease is taken under the Store's lock with the record read there
     let (lease, record) = lease::claim(&home, store)?;
@@ -252,6 +267,17 @@ fn init_on_worker(
     ]);
     intent::phase_with(&home, store.as_str(), name, "send", left)?;
     let sent = send::send(events, &worker, &copy, total)?;
+    if events.stopped() {
+        let discard = StageFrame {
+            store: store.as_str().to_owned(),
+            name: copy.name.to_owned(),
+            id: copy.id.clone(),
+            step: StageStep::Discard,
+        }
+        .encode();
+        let _ = worker.call("project.stage", discard, &mut |_| {});
+        return Err(stopped(Some("send"), false, None));
+    }
     let request = InitFrame {
         store: store.clone(),
         name: Some(name.to_owned()),
@@ -360,9 +386,22 @@ fn init_postgresql(
     };
     // this process uses the Store meanwhile, as a sqlite Init does
     let _lease = lease::hold(&home, store)?;
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
-    let added = crate::data::project::init::postgresql::add_project(&add)?;
+    let added = crate::data::project::init::postgresql::add_project_stoppable(
+        &add,
+        Some(events.stop().share()),
+    )
+    .map_err(|r| {
+        if r.code == "Stopped" {
+            stopped(Some("install"), false, None)
+        } else {
+            r
+        }
+    })?;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);
     ProjectRecord::initialised(store, name, stack).write(&home)?;

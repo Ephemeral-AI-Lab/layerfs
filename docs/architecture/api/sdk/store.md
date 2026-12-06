@@ -798,18 +798,16 @@ phases, sent as each starts with null counts: `check`, `convert`, `verify`,
 `commit` (SQLite), `check`, `convert` (PostgreSQL); `commit` is the point of
 no return.
 
-**Cancel.** The `layerfs` command blocks SIGINT and SIGTERM for this call
-alone, before any thread starts, and takes them on a thread
-([`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs)): the
-first sets the process-wide cancel request
-([`cancel.rs`](../../../../control/crates/layerfs-home/src/cancel.rs)), which
-the upgrade reads until `commit` starts, and the call answers `Failed` with
-`detail.code: "Cancelled"`, "cancelled before COMMIT; nothing changed"; the
-second exits at once (125) with `Unknown` and `fix: layerfs store upgrade
-<store>`. A signal after the call answered changes nothing. Ctrl-D does
-nothing: the call reads no input. On a worker a cancel is the request
-`store.cancel { op }` on a second connection; on PostgreSQL the connection's
-cancel request, and an `Ok` reply is `upgraded` whatever was asked.
+**Stop.** `store.upgrade` takes a per-call stop request (`Events::stopped()`,
+triggered in Node by `{ signal }`) rather than intercepting OS signals:
+`layerfs` CLI exits normally on `SIGINT` or `SIGTERM` (no signal handler).
+Before `commit`, a stop request ends the call with `Stopped` and
+`detail { phase, committed: false, where: null }`, leaving the Store unchanged.
+Ctrl-D does nothing: the call reads no input. On a worker a stop or cancel is
+the request `store.cancel { op }` on a second connection; on PostgreSQL the
+connection's cancel handle ends the statement, and an `Ok` reply is `upgraded`
+whatever was asked. A lost reply or killed process leaves `Unknown` with
+`fix: layerfs store upgrade <store>`.
 
 | Refusal | When | Next |
 | --- | --- | --- |
@@ -817,8 +815,9 @@ cancel request, and an `Ok` reply is `upgraded` whatever was asked.
 | `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or old-build mount rows are live | |
 | `Unavailable` | the Store's machine is stopped, or its worker is of another build | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
-| `Failed` | a check before COMMIT failed (named), or cancelled (`detail.code: "Cancelled"`) | |
-| `Unknown` | a lost reply, a killed process or a second signal; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
+| `Failed` | a check before COMMIT failed (named) | |
+| `Stopped` | stopped by the caller before `commit` (`detail { phase, committed: false, where: null }`) | |
+| `Unknown` | a lost reply or a killed process; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
 
 ```console
 $ layerfs store upgrade shop --progress

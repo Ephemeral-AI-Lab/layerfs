@@ -20,7 +20,7 @@ use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::lookup;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -160,6 +160,11 @@ impl ProjectAdd {
 /// its admission and writer lane, then records its entry. A Store policy is
 /// the Store's own; a project added to it has none.
 pub fn add_project(request: &ProjectAdd) -> Outcome {
+    add_project_stoppable(request, None)
+}
+
+/// [`add_project`], checking `stop` between phases and per 8 MiB chunk.
+pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>) -> Outcome {
     let (store, name) = (request.store.as_str(), request.name.as_str());
     let source = request.source.clone();
     let deadline = crate::data::project::init::worker::deadline(request.timeout_ms)?;
@@ -198,7 +203,7 @@ pub fn add_project(request: &ProjectAdd) -> Outcome {
     };
     let counters = Arc::new(InitCounters::new());
     let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {
-        ProjectApi::new().add_project(request, timer, counters)
+        ProjectApi::new().add_project_with_stop(request, stop, timer, counters)
     });
     let added = match added {
         Ok(added) => added,

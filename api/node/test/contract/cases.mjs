@@ -7,7 +7,7 @@
 //   args      positionals, or `(ctx) => positionals` (`ctx.folder` is the front end's own folder);
 //             `null` skips an optional one
 //   opts      the call's options
-//   expect    "ok", or the refusal's `error`: one of the thirteen public codes
+//   expect    "ok", or the refusal's `error`: one of the fourteen public codes
 //   cli       "usage": the command refuses it as a wrong command line (exit 2, no JSON) where the
 //             packages refuse it with `InvalidInput`; "skip": the command cannot say it
 //   loose     compare only the refusal's `error`: the wording is the front end's own

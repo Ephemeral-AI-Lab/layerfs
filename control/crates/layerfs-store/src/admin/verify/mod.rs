@@ -3,4 +3,4 @@ mod layers;
 mod reach;
 mod run;
 
-pub use run::{in_worker, verify, CUT};
+pub use run::{in_worker, in_worker_cancellable, verify, CUT};

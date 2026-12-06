@@ -263,7 +263,7 @@ pub fn sqlite_format_evidence(path: &Path) -> SdkValue {
                 | UpgradeError::Unsupported(why)
                 | UpgradeError::Failed(why)
                 | UpgradeError::Unknown(why) => why,
-                UpgradeError::Cancelled => crate::admin::maintenance::upgrade::CANCELLED.to_owned(),
+                UpgradeError::Stopped => "stopped".to_owned(),
             };
             SdkValue::map([("error", SdkValue::text(message))])
         }

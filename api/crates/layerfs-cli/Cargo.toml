@@ -25,9 +25,6 @@ tls = ["layerfs-api/tls"]
 [dependencies]
 layerfs-api = { path = "../layerfs-api" }
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
-# `store upgrade` blocks SIGINT and SIGTERM and waits for them on a thread
-# (#804 §6), in safe code
-nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 layerfs-home = { path = "../../../control/crates/layerfs-home" }
 layerfs-sandbox = { path = "../../../control/crates/layerfs-sandbox" }
 layerfs-store = { path = "../../../control/crates/layerfs-store" }
@@ -39,6 +36,7 @@ layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 # crate already locks, no new version.
 postgres = "=0.19.14"
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
+nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 
 [[test]]
 name = "exec_cancel_forwarded"

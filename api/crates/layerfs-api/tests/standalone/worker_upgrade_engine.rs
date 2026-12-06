@@ -14,12 +14,13 @@ mod worker_store;
 
 use layerfs_home::disk::paths;
 use layerfs_home::names::StoreName;
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, Stop};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::store::StoreRecord;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use worker_store::{placed, scratch};
 
 /// A home with sqlite Store `shop` on native, or `None` where this
@@ -51,18 +52,21 @@ fn set_user_version(path: &Path, version: u32) {
     std::fs::write(path, bytes).unwrap();
 }
 
-fn upgrade_with(home: &Path, cancel: &AtomicBool) -> (Result<SdkValue, SdkRefusal>, Vec<String>) {
+fn upgrade_with(
+    home: &Path,
+    stop: &Arc<AtomicBool>,
+) -> (Result<SdkValue, SdkRefusal>, Vec<String>) {
     let mut seen = Vec::new();
     let mut sink = |event: SdkValue| {
         if let Some(phase) = event.get("progress").and_then(|p| p.get_text("phase")) {
             seen.push(phase.to_owned());
         }
     };
+    let mut events = Events::with_stop(&mut sink, Stop::from_flag(Arc::clone(stop)));
     let outcome = layerfs_store::upgrade::upgrade_with(
         home,
-        &mut Events::new(&mut sink),
+        &mut events,
         "shop",
-        cancel,
         layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
     );
     (outcome, seen)
@@ -94,7 +98,7 @@ fn needs_w1_a_current_store_answers_current_and_changes_nothing() {
         return;
     };
     let before = std::fs::read(paths::store_file(&home, "shop")).unwrap();
-    let (outcome, phases) = upgrade_with(&home, &AtomicBool::new(false));
+    let (outcome, phases) = upgrade_with(&home, &Arc::new(AtomicBool::new(false)));
     let answer = outcome.expect("a current Store is current");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("store"), Some("shop"));
@@ -111,9 +115,9 @@ fn needs_w1_a_current_store_answers_current_and_changes_nothing() {
     );
 }
 
-/// H (needs W1): a cancel asked for before the run is `Failed` with
-/// `detail.code` `Cancelled` at the boundary (internal code `Cancelled`),
-/// the file unchanged and the operation dropped.
+/// H (needs W1): a stop asked for before the run returns `Stopped` with
+/// `{ phase: "check", committed: false, where: null }`, the file
+/// unchanged and the operation dropped.
 #[test]
 fn needs_w1_a_cancel_before_commit_changes_nothing() {
     let Some(home) = home_with_shop("cancel") else {
@@ -123,13 +127,18 @@ fn needs_w1_a_cancel_before_commit_changes_nothing() {
     // an outdated header, so there is work to cancel
     set_user_version(&file, 36);
     let before = std::fs::read(&file).unwrap();
-    let (outcome, _) = upgrade_with(&home, &AtomicBool::new(true));
+    let (outcome, _) = upgrade_with(&home, &Arc::new(AtomicBool::new(true)));
     let refusal = outcome.unwrap_err();
-    assert_eq!(refusal.code, "Cancelled", "{refusal:?}");
-    assert_eq!(refusal.message, "cancelled before COMMIT; nothing changed");
+    assert_eq!(refusal.code, "Stopped", "{refusal:?}");
+    assert_eq!(refusal.detail.get_text("phase"), Some("check"));
+    assert_eq!(
+        refusal.detail.get("committed"),
+        Some(&SdkValue::Bool(false))
+    );
+    assert_eq!(refusal.detail.get("where"), Some(&SdkValue::Null));
     assert_eq!(
         layerfs_home::reply::outcome::public_code(&refusal.code),
-        "Failed"
+        "Stopped"
     );
     assert!(StoreRecord::of(&home, "shop").unwrap().op().is_none());
     assert_eq!(std::fs::read(&file).unwrap(), before);
@@ -211,7 +220,7 @@ fn needs_w1_a_store_on_a_machine_is_upgraded_by_its_worker() {
             layerfs_api::worker::serve::serve(listener, worker_store::SECRET.into(), root)
         });
     });
-    let (outcome, phases) = upgrade_with(&fixture.home, &AtomicBool::new(false));
+    let (outcome, phases) = upgrade_with(&fixture.home, &Arc::new(AtomicBool::new(false)));
     let answer = outcome.expect("the worker upgrades the Store");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
@@ -302,7 +311,7 @@ fn needs_w1_a_current_postgresql_store_answers_current() {
         .with("cursor", SdkValue::Bytes([3; 32].to_vec()))
         .write(&home)
         .unwrap();
-    let (outcome, phases) = upgrade_with(&home, &AtomicBool::new(false));
+    let (outcome, phases) = upgrade_with(&home, &Arc::new(AtomicBool::new(false)));
     let answer = outcome.expect("a current PostgreSQL Store is current");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("engine"), Some("postgresql"));

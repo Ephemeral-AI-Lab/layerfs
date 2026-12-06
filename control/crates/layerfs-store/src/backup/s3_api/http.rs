@@ -176,6 +176,7 @@ pub(crate) fn exchange(
     }
     head.push_str(&format!("content-length: {}\r\n\r\n", body.length()));
     let writer = &mut connection;
+    crate::backup::bucket::progress::check_stop()?;
     writer
         .write_all(head.as_bytes())
         .map_err(|e| uncertain(format!("send: {e}")))?;
@@ -187,6 +188,7 @@ pub(crate) fn exchange(
         Body::File { file, span } => {
             let mut buffer = vec![0; BUFFER];
             let mut left = span.length;
+            let mut meter = crate::backup::bucket::progress::StopMeter::new();
             while left > 0 {
                 let want = left.min(BUFFER as u64) as usize;
                 let n = file
@@ -233,6 +235,7 @@ pub(crate) fn exchange(
                         )));
                     }
                 }
+                meter.advance(n as u64)?;
                 left -= n as u64;
             }
         }
@@ -321,6 +324,7 @@ fn early_refusal(connection: &mut Connection, error: &io::Error) -> Option<Reply
 enum BodyError {
     Network(String),
     Sink(io::Error),
+    Stopped,
 }
 
 impl BodyError {
@@ -328,6 +332,7 @@ impl BodyError {
         match self {
             Self::Network(why) => RemoteError::Uncertain(format!("{what}: {why}")),
             Self::Sink(error) => local("write download", error),
+            Self::Stopped => RemoteError::Stopped,
         }
     }
 }
@@ -340,6 +345,7 @@ fn read_body(
 ) -> Result<u64, BodyError> {
     let network = |e: io::Error| BodyError::Network(format!("reply body: {e}"));
     let mut total = 0_u64;
+    let mut meter = crate::backup::bucket::progress::StopMeter::new();
     let mut copy = |reader: &mut dyn BufRead, length: Option<u64>| -> Result<(), BodyError> {
         let mut left = length;
         loop {
@@ -362,6 +368,9 @@ fn read_body(
             }
             out.write_all(&chunk[..n]).map_err(BodyError::Sink)?;
             reader.consume(n);
+            if meter.advance(n as u64).is_err() {
+                return Err(BodyError::Stopped);
+            }
             left = left.map(|left| left - n as u64);
         }
     };

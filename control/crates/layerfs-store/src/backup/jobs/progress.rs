@@ -8,7 +8,7 @@
 //! and each phase's exact last count before the next phase. A phase that
 //! reaches its total says only that its bytes moved; the call has
 //! succeeded when it returns its result, never before.
-use crate::backup::bucket::progress::{observe, Progress, INTERVAL};
+use crate::backup::bucket::progress::{observe_stoppable, Progress, INTERVAL};
 use layerfs_home::reply::events::Events;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,12 +37,23 @@ struct Reports {
 }
 
 /// Receives the bucket library's reports on the transfer's thread.
-#[derive(Default)]
-struct Recorder(Mutex<Reports>);
+struct Recorder {
+    reports: Mutex<Reports>,
+    wake: mpsc::Sender<Option<mpsc::SyncSender<()>>>,
+}
 
 impl Recorder {
+    fn new(wake: mpsc::Sender<Option<mpsc::SyncSender<()>>>) -> Self {
+        Self {
+            reports: Mutex::default(),
+            wake,
+        }
+    }
+
     fn reports(&self) -> MutexGuard<'_, Reports> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.reports
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// The updates since the last take, ending with the current one.
@@ -56,15 +67,23 @@ impl Recorder {
 
 impl Progress for Recorder {
     fn begin(&self, phase: &'static str, total: Option<u64>) {
-        let mut reports = self.reports();
-        if let Some(ended) = reports.current.take() {
-            reports.kept.push(ended);
+        {
+            let mut reports = self.reports();
+            if let Some(ended) = reports.current.take() {
+                reports.kept.push(ended);
+            }
+            reports.current = Some(Update {
+                phase,
+                done: total.map(|_| 0),
+                total,
+            });
         }
-        reports.current = Some(Update {
-            phase,
-            done: total.map(|_| 0),
-            total,
-        });
+        // Deliver phase boundaries before the worker leaves the phase so
+        // an `on_progress` stop hook takes effect at that boundary.
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+        if self.wake.send(Some(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
     }
 
     fn add(&self, bytes: u64) {
@@ -124,6 +143,11 @@ impl Shown {
         );
     }
 
+    /// The phase most recently active in this transfer.
+    pub fn current_phase(&self) -> Option<&'static str> {
+        self.last.map(|u| u.phase)
+    }
+
     /// Runs `work`, one transfer through the bucket library, on a thread
     /// of its own that reports to this call; this thread sends the
     /// reports every [`INTERVAL`] and once more when `work` ends, however
@@ -133,18 +157,37 @@ impl Shown {
         events: &mut Events<'_>,
         work: impl FnOnce() -> T + Send,
     ) -> T {
-        let recorder = Arc::new(Recorder::default());
+        struct Done(mpsc::Sender<Option<mpsc::SyncSender<()>>>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let _ = self.0.send(None);
+            }
+        }
+
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let recorder = Arc::new(Recorder::new(wake_tx.clone()));
         let reporting: Arc<dyn Progress> = recorder.clone();
+        let stop = events.stop().clone();
         std::thread::scope(|scope| {
             // dropped when `work` returns or unwinds
-            let (running, ended) = mpsc::channel::<()>();
             let worker = scope.spawn(move || {
-                let _running = running;
-                observe(reporting, work)
+                let _done = Done(wake_tx);
+                observe_stoppable(reporting, stop, work)
             });
-            while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(INTERVAL) {
-                for update in recorder.take() {
-                    self.send(events, update);
+            loop {
+                match wake_rx.recv_timeout(INTERVAL) {
+                    Ok(Some(ack)) => {
+                        for update in recorder.take() {
+                            self.send(events, update);
+                        }
+                        let _ = ack.send(());
+                    }
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        for update in recorder.take() {
+                            self.send(events, update);
+                        }
+                    }
                 }
             }
             for update in recorder.take() {

@@ -1,6 +1,6 @@
 //! A call prints its readable answer on stdout, or one JSON line with
-//! `--json`. A refusal goes to stderr in the same form, with exit 125.
-use crate::run::REFUSED;
+//! `--json`. A refusal goes to stderr in the same form, with exit 125 (130 when `Stopped`).
+use crate::run::{REFUSED, STOPPED};
 use layerfs_api::{json, Form, NodeKind, Part, Status};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Write};
@@ -12,7 +12,11 @@ use std::process::ExitCode;
 /// it reads as `error: <message>  (<code>)`, then the fix and the fields.
 pub fn refusal(refusal: &SdkRefusal, detail: bool, text: bool) -> ExitCode {
     diagnostic(&refusal_line(refusal, detail, text));
-    ExitCode::from(REFUSED)
+    let code = match layerfs_home::reply::outcome::public_code(&refusal.code) {
+        "Stopped" => STOPPED,
+        _ => REFUSED,
+    };
+    ExitCode::from(code)
 }
 
 /// [`refusal`]'s text, without its line end.

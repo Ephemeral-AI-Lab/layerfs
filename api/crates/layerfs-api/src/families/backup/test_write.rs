@@ -34,7 +34,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         &context.home,
         bucket,
         None,
-        &|| layerfs_home::cancel::requested() || context.cancelled(),
+        &|| context.stopped(),
     )?;
     Ok(result.to_sdk())
 }

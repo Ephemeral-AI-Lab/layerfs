@@ -10,6 +10,8 @@ use std::process::ExitCode;
 pub const USAGE: u8 = 2;
 /// LayerFS refused or failed the call.
 pub const REFUSED: u8 = 125;
+/// The call stopped cleanly on a stop request before completing.
+pub const STOPPED: u8 = 130;
 
 /// Runs `words` (the arguments after `layerfs`).
 pub fn main(words: Vec<String>) -> ExitCode {
@@ -149,21 +151,13 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         Ok(scope) => scope,
         Err(refusal) => return output::refusal(&refusal, switches.detail, text),
     };
-    // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
-    let upgrade = (call.name() == "store.upgrade").then(|| args.get_text("store").unwrap_or(""));
     let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
-    if doctor || verify || write_test || upgrade.is_some() {
-        if let Err(error) = crate::signals::cancel_on_signal(upgrade, switches.detail, text) {
-            let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
-                code: "Failed".to_owned(),
-                message: format!("the signal handler could not start: {error}"),
-                detail: SdkValue::Null,
-            });
-            return output::refusal(&refusal, switches.detail, text);
-        }
-    }
+    let patch = call.name() == "commit.diff"
+        && args
+            .get_text(layerfs_api::WITH)
+            .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
     let patch = call.name() == "commit.diff"
         && args
             .get_text(layerfs_api::WITH)
@@ -219,12 +213,6 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     let outcome =
         layerfs_api::call_cli(scope.as_ref(), &call.name(), args, parsed.input, &mut send);
-    // first thing after the call: a signal from now on changes nothing
-    // (signals.rs names the residual window)
-    crate::signals::answered();
-    if doctor || verify || write_test {
-        layerfs_api::cancel::clear();
-    }
     if is_term && last_progress_len > 0 {
         let mut err = std::io::stderr().lock();
         let _ = write!(err, "\r{}\r", " ".repeat(last_progress_len));

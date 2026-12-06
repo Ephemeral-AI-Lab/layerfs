@@ -109,6 +109,7 @@ impl Driver for LocalFolder {
         span: Option<Span>,
         metadata: &Metadata,
     ) -> Result<(), RemoteError> {
+        crate::backup::bucket::progress::check_stop()?;
         let (data, meta) = self.paths(name)?;
         check_metadata(metadata)?;
         let (mut source, span) = open_span(path, span)?;
@@ -128,16 +129,35 @@ impl Driver for LocalFolder {
         replace(&meta, |file| file.write_all(text.as_bytes()))
             .map_err(|e| local("write metadata", e))?;
         replace(&data, |file| {
-            let n = io::copy(&mut source.take(span.length), &mut Counted(file))?;
-            if n != span.length {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "source shrank",
-                ));
+            let mut buffer = [0u8; 256 * 1024];
+            let mut left = span.length;
+            let mut dest = Counted(file);
+            let mut meter = crate::backup::bucket::progress::StopMeter::new();
+            while left > 0 {
+                let want = left.min(buffer.len() as u64) as usize;
+                let n = source.read(&mut buffer[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "source shrank",
+                    ));
+                }
+                dest.write_all(&buffer[..n])?;
+                if meter.advance(n as u64).is_err() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+                }
+                left -= n as u64;
             }
             Ok(())
         })
-        .map_err(|e| local("write file", e))
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted && crate::backup::bucket::progress::stopped()
+            {
+                RemoteError::Stopped
+            } else {
+                local("write file", e)
+            }
+        })
     }
 
     fn download_file(
@@ -146,6 +166,7 @@ impl Driver for LocalFolder {
         span: Option<Span>,
         out: &mut dyn Write,
     ) -> Result<u64, RemoteError> {
+        crate::backup::bucket::progress::check_stop()?;
         let (data, _) = self.paths(name)?;
         if !data.is_file() {
             return Err(RemoteError::Missing);
@@ -153,11 +174,24 @@ impl Driver for LocalFolder {
         let (mut file, span) = open_span(&data, span)?;
         file.seek(SeekFrom::Start(span.offset))
             .map_err(|e| local("seek", e))?;
-        let n = io::copy(&mut file.take(span.length), out).map_err(|e| local("copy", e))?;
-        if n != span.length {
-            return Err(RemoteError::Integrity(format!("{name} shrank while read")));
+        let mut buffer = [0u8; 256 * 1024];
+        let mut left = span.length;
+        let mut done = 0u64;
+        let mut meter = crate::backup::bucket::progress::StopMeter::new();
+        while left > 0 {
+            let want = left.min(buffer.len() as u64) as usize;
+            let n = file
+                .read(&mut buffer[..want])
+                .map_err(|e| local("copy", e))?;
+            if n == 0 {
+                return Err(RemoteError::Integrity(format!("{name} shrank while read")));
+            }
+            out.write_all(&buffer[..n]).map_err(|e| local("copy", e))?;
+            meter.advance(n as u64)?;
+            done += n as u64;
+            left -= n as u64;
         }
-        Ok(n)
+        Ok(done)
     }
 
     fn stat(&self, name: &str) -> Result<Option<Stat>, RemoteError> {

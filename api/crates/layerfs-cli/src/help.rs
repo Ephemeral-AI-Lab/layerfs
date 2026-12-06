@@ -191,7 +191,7 @@ fn top() -> String {
     ));
     text.push_str(
         "Exit 0 done · 1 a doctor's rollup reached its --fail-on status · 2 wrong command line · \
-         125 refused, with the reason on stderr\n",
+         125 refused · 130 stopped, with the reason on stderr\n",
     );
     text.push_str(
         "Root: LAYERFS_ROOT, else ~/.layerfs; its home is <root>/home · More: layerfs help <family> [<call>]\n",

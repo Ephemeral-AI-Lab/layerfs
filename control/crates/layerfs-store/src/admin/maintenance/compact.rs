@@ -41,7 +41,7 @@ use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
 use layerfs_persistence::PostgresHandles;
 use layerfs_persistence::{
@@ -239,6 +239,9 @@ pub(crate) fn settle(
 /// shape `store.move` sends) and written to the Store's `op`; the run's own
 /// record, which a live read shows, is written by the run, not from here.
 pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
+    if events.stopped() {
+        return Err(stopped(Some("mark"), false, None));
+    }
     let home = home.to_path_buf();
     handoff::recover(&home, store, intent::COMPACT, None).inspect_err(note_refusal)?;
     settle::touch(&home, store, Caller::Compact).inspect_err(note_refusal)?;
@@ -274,6 +277,7 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
                 (store, IN_THIS_PROCESS),
                 &record,
                 &mut |phase| marker.at(phase),
+                None,
             );
             // the run's own record beside the Store says whether it settled
             let path = paths::store_file(&home, store);
@@ -281,21 +285,54 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
             (outcome, left, !left)
         }
         Executor::Worker(mut worker) => {
+            if events.stopped() {
+                marker.end(false, false, &Err(stopped(Some("mark"), false, None)));
+                return Err(stopped(Some("mark"), false, None));
+            }
             // S6: the rebuild runs on the machine that holds the file. This
             // process keeps the Store's lease while the worker runs it, so a
             // move or remove cannot start; the worker's phases come back as
             // they are sent. A lost answer is `Unknown`, never resent: the
             // run's own op record lets the next compaction judge it (§9).
+            let op_id = layerfs_protocol::sdk::hex(&gc_admission::op_id());
             let request = SdkValue::map([
                 ("store", SdkValue::text(store)),
                 ("store_record", record.to_record().clone()),
+                ("op", SdkValue::text(&op_id)),
             ]);
-            let outcome = worker.call(WORKER_OP, request, &mut |event| {
-                let phase = event.get("progress").and_then(|p| p.get_text("phase"));
-                if let Some(phase) = phase {
-                    marker.at(phase);
-                }
-                events.event(event)
+            let stop = events.stop().share();
+            let (begun, done) = (
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+            );
+            let mut canceller = worker.clone();
+            let outcome = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        if begun.load(std::sync::atomic::Ordering::SeqCst)
+                            && stop.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let args = SdkValue::map([("op", SdkValue::text(&op_id))]);
+                            let _ = canceller.call(
+                                crate::admin::maintenance::upgrade::CANCEL_OP,
+                                args,
+                                &mut |_| {},
+                            );
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                });
+                let outcome = worker.call(WORKER_OP, request, &mut |event| {
+                    let phase = event.get("progress").and_then(|p| p.get_text("phase"));
+                    if let Some(phase) = phase {
+                        marker.at(phase);
+                        begun.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    events.event(event)
+                });
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                outcome
             });
             // the worker's record is not readable here: a lost answer, or a
             // run that reports a residue, leaves the outcome unresolved
@@ -483,6 +520,11 @@ pub fn in_worker(
         ));
     }
     let _lease = lease::hold_locked(root, store)?;
+    let running = args
+        .get_text("op")
+        .map(crate::admin::maintenance::upgrade::Running::register)
+        .transpose()?;
+    let worker_stop = running.as_ref().map(|r| r.share());
     let mut sink = |event| {
         let _ = events(event);
     };
@@ -494,6 +536,7 @@ pub fn in_worker(
         (store, ON_THAT_MACHINE),
         &record,
         &mut |_| {},
+        worker_stop,
     )
 }
 
@@ -512,7 +555,12 @@ fn compact_sqlite(
     (store, here): (&str, &str),
     record: &StoreRecord,
     on_phase: &mut dyn FnMut(&str),
+    worker_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Outcome {
+    let stop = worker_stop.unwrap_or_else(|| events.stop().share());
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(stopped(Some("mark"), false, None));
+    }
     let home = home.to_path_buf();
     let path = paths::store_file(&home, store);
     // A cached open in this process must end first. A call still running on
@@ -539,6 +587,7 @@ fn compact_sqlite(
     let op_id = gc_admission::op_id();
     let (owner_runtime, owner_boot) =
         gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
+    let mut last_phase = "mark".to_owned();
     let receipt = handles
         .compact_observed(
             &CompactRequest {
@@ -550,14 +599,19 @@ fn compact_sqlite(
                 owner_boot: Some(owner_boot),
                 owner_live: Some(layerfs_home::record::process::recorded_owner_alive),
                 failpoint: crash_failpoint(),
+                stop: Some(stop),
                 ..CompactRequest::default()
             },
             &mut |phase| {
+                last_phase = phase.to_owned();
                 on_phase(phase);
                 progress(events, phase, None)
             },
         )
         .map_err(|error| {
+            if matches!(error, layerfs_history::HistoryError::Stopped) {
+                return stopped(Some(&last_phase), false, None);
+            }
             let refusal = lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id));
             naming_live_run(refusal, &path)
         })?;
@@ -606,6 +660,7 @@ fn compact_postgresql(
         let op_id = gc_admission::op_id();
         let (owner_runtime, owner_boot) =
             gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
+        let mut last_phase = "mark".to_owned();
         let receipt = handles
             .compact_observed(
                 &CompactRequest {
@@ -615,14 +670,19 @@ fn compact_postgresql(
                     owner_pid_boot,
                     owner_runtime: Some(owner_runtime),
                     owner_boot: Some(owner_boot),
+                    stop: Some(events.stop().share()),
                     ..CompactRequest::default()
                 },
                 &mut |phase| {
+                    last_phase = phase.to_owned();
                     marker.at(phase);
                     progress(events, phase, None)
                 },
             )
             .map_err(|error| {
+                if matches!(error, layerfs_history::HistoryError::Stopped) {
+                    return stopped(Some(&last_phase), false, None);
+                }
                 lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
             })?;
         Ok(crate::admin::maintenance::compact_report::compact_report(

@@ -4,7 +4,7 @@
 use crate::data::project::init::staged;
 use crate::data::project::init::tree::{Reader, Record};
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{refused, stopped};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -133,6 +133,9 @@ impl LocalWriter {
         }
         // `finalize` is the last event and means the folder is in place: a
         // publish that fails emits none
+        if context.stopped() {
+            return Err(stopped(Some("export"), false, None));
+        }
         let finalize = self.phase_event("finalize", SdkValue::Int(self.bytes as i64));
         self.guard.publish(dest)?;
         context.progress(finalize);

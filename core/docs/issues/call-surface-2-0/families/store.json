@@ -829,7 +829,7 @@
     {
       "call": "store.upgrade",
       "badge": "new",
-      "note": "Brings an older-format Store in place, in one transaction, to the latest format this build writes, keeping everything it holds (#804; DECISIONS.md, 2026-11-25). One argument and nothing to choose: no <code>--to</code>, <code>--force</code> or <code>--dry-run</code>. It runs where the Store's record says, as every Store call: a sqlite Store on <code>native</code> in this process, on another machine in that machine's worker, a PostgreSQL Store from this process. A Store already at the latest format answers <code>current</code> and changes nothing. Phases, one event as each starts: <code>check, convert, verify, commit</code> (SQLite), <code>check, convert</code> (PostgreSQL); <code>commit</code> is the point of no return. Ctrl-C (SIGINT) or SIGTERM cancels it before COMMIT; a second signal exits at once, its outcome <code>Unknown</code>. <code>warnings</code> lists what failed after COMMIT (a busy checkpoint, a sidecar left, the confirming open), which never makes the call fail. The steps today: SQLite 2 to 3 and PostgreSQL 3 to 4, each adding <code>commit.attempt</code> and its index.",
+      "note": "Brings an older-format Store in place, in one transaction, to the latest format this build writes, keeping everything it holds (#804; DECISIONS.md, 2026-11-25). One argument and nothing to choose: no <code>--to</code>, <code>--force</code> or <code>--dry-run</code>. It runs where the Store's record says, as every Store call: a sqlite Store on <code>native</code> in this process, on another machine in that machine's worker, a PostgreSQL Store from this process. A Store already at the latest format answers <code>current</code> and changes nothing. Phases, one event as each starts: <code>check, convert, verify, commit</code> (SQLite), <code>check, convert</code> (PostgreSQL); <code>commit</code> is the point of no return. A per-call stop request (Node <code>AbortSignal</code>) stops it before COMMIT with <code>Stopped</code>; an OS signal terminates the CLI process. <code>warnings</code> lists what failed after COMMIT (a busy checkpoint, a sidecar left, the confirming open), which never makes the call fail. The steps today: SQLite 2 to 3 and PostgreSQL 3 to 4, each adding <code>commit.attempt</code> and its index.",
       "today": [],
       "help": "bring an older Store to the latest format, in place",
       "cli": "layerfs store upgrade <store>",
@@ -870,7 +870,7 @@
         "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
       },
       "dropped": [],
-      "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Cancel: the layerfs command blocks SIGINT and SIGTERM for this call and a thread sets the process-wide cancel request; a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. The Cancelled refusal is folded into Failed.",
+      "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI exits on OS signals without intercepting them); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where: null}.",
       "refusals": [
         {
           "error": "InUse",
@@ -905,7 +905,12 @@
         },
         {
           "error": "Failed",
-          "when": "a check before COMMIT failed (the message names it), or cancelled: detail.code Cancelled, message \"cancelled before COMMIT; nothing changed\"",
+          "when": "a check before COMMIT failed (the message names it)",
+          "adds": []
+        },
+        {
+          "error": "Stopped",
+          "when": "stopped by the caller before COMMIT (detail {phase, committed: false, where: null})",
           "adds": []
         },
         {

@@ -427,7 +427,7 @@ fn a_cancel_in_each_phase_before_commit_changes_nothing_and_at_commit_is_too_lat
         if at == "commit" {
             assert_eq!(answer.unwrap().outcome, UpgradeOutcome::Upgraded);
         } else {
-            assert_eq!(answer.unwrap_err(), UpgradeError::Cancelled, "{at}");
+            assert_eq!(answer.unwrap_err(), UpgradeError::Stopped, "{at}");
             assert_eq!(store_state(&path), state, "{at}");
         }
     }

@@ -31,7 +31,10 @@ use std::{
     fs::{self, File},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -69,6 +72,7 @@ pub(crate) fn save_files(
     let policy = store.policy().construction();
     let capacities = policy.capacities();
     let deadline = progress.deadline();
+    let stop = progress.stop().map(Arc::clone);
     progress.counters.step(InitStep::Files);
     let counters = Arc::clone(&progress.counters);
     let (feed, jobs) = mpsc::sync_channel::<Job>(WINDOW_ROWS);
@@ -90,12 +94,14 @@ pub(crate) fn save_files(
             let took = took.clone();
             let jobs = &jobs;
             let counters = &counters;
+            let stop = stop.as_deref();
             constructors.push(workers.spawn(move || {
                 // This constructor's logical bytes, merged once at the end.
                 let mut logical = 0u128;
                 let mut producer = BatchProducer::new(&sender);
                 while let Some(job) = next_job(jobs, (&took, me), &mut producer) {
-                    let result = construct_file(&job, policy, &capacities, &mut producer, deadline);
+                    let result =
+                        construct_file(&job, policy, &capacities, &mut producer, deadline, stop);
                     if result.is_ok() {
                         counters.built(job.stamp.len);
                         logical += u128::from(job.stamp.len);
@@ -256,29 +262,67 @@ fn check_aliases(backing: &Backing<'_>, progress: &mut ImportProgress) -> Result
     Ok(logical)
 }
 
+struct StopReader<'a, R> {
+    inner: R,
+    stop: Option<&'a AtomicBool>,
+    since_check: usize,
+}
+
+impl<R: std::io::Read> std::io::Read for StopReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const CHUNK: usize = 8 << 20;
+        let max = buf.len().min(CHUNK);
+        let n = self.inner.read(&mut buf[..max])?;
+        self.since_check += n;
+        if self.since_check >= CHUNK {
+            self.since_check %= CHUNK;
+            if self.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
 fn construct_file(
     job: &Job,
     policy: layerfs_content::ConstructionPolicy,
     capacities: &layerfs_content::ConstructionCapacities,
     producer: &mut BatchProducer<'_>,
     deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<ObjectId, Failure> {
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(Failure::History(layerfs_history::HistoryError::Stopped));
+    }
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
     }
-    let mut file = File::open(&job.path)?;
+    let file = File::open(&job.path)?;
     if !job.stamp.matches_file(&file.metadata()?) {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }
+    let mut reader = StopReader {
+        inner: file,
+        stop,
+        since_check: 0,
+    };
     let (result, _) = Timing::disabled("history.import_file", |scope| {
         construct_stream(
             policy,
             capacities,
-            &mut file,
+            &mut reader,
             producer,
             scope.child("content.construct"),
         )
     });
+    let file = reader.inner;
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(Failure::History(layerfs_history::HistoryError::Stopped));
+    }
     let built = result.map_err(content)?;
     if built.logical_len != job.stamp.len
         || !job.stamp.matches_file(&file.metadata()?)

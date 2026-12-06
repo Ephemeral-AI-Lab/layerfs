@@ -15,8 +15,8 @@ use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::flock::{try_lock, unlock};
-use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::events::{Events, Stop};
+use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -72,6 +72,9 @@ pub struct BackupCreate {
 /// `op` (`backup`) from its check to its end ([`intent`]); phases `check`,
 /// `snapshot`, `send` (from a machine, bytes), `hash` and `upload` (bytes).
 pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> Outcome {
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     let home = home.to_path_buf();
     let (store, bucket) = (request.store.as_str(), request.bucket.as_str());
     let file = request.file.as_deref().unwrap_or(store).to_owned();
@@ -144,19 +147,36 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
     }
     let mut staged_any = false;
     let result = (|| {
+        if events.stopped() {
+            return Err(stopped(Some("check"), false, None));
+        }
         check(driver.as_ref(), &object, expected, &home_id)?;
+        if events.stopped() {
+            return Err(stopped(Some("check"), false, None));
+        }
         intent::advance(&home, store, &mut op, "snapshot")?;
         shown.phase(events, "snapshot");
         staged_any = true;
         let staged = step(StoreStep::Stage)?;
+        if events.stopped() {
+            return Err(stopped(Some("snapshot"), false, None));
+        }
         if !local_steps {
             intent::advance(&home, store, &mut op, "send")?;
             let total = staged.get_int("bytes").map(|n| n as u64);
             shown.bytes(events, "send", 0, total);
-            fetch_staged(&step, &local, &mut |done| {
+            let stop = events.stop().clone();
+            fetch_staged(&step, &local, &stop, &mut |done| {
                 shown.bytes(events, "send", done, total)
             })?;
-            let (_, sha256) = pieces::sha256_file(&local, None).map_err(remote_error)?;
+            let (_, sha256) = pieces::sha256_file_stoppable(&local, None, Some(events.stop_flag()))
+                .map_err(|err| {
+                    if matches!(err, RemoteError::Stopped) {
+                        stopped(Some("send"), false, None)
+                    } else {
+                        remote_error(err)
+                    }
+                })?;
             if Some(hex(&sha256).as_str()) != staged.get_text("sha256") {
                 return Err(refused(
                     "Failed",
@@ -191,7 +211,13 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
             .transfer(events, || {
                 pieces::upload_announced(driver.as_ref(), &object, &local, &metadata, &mut announce)
             })
-            .map_err(remote_error)?;
+            .map_err(|err| {
+                if matches!(err, RemoteError::Stopped) {
+                    stopped(Some(shown.current_phase().unwrap_or("upload")), false, None)
+                } else {
+                    remote_error(err)
+                }
+            })?;
         Ok((moved, heads))
     })();
     let mut staged_left = false;
@@ -302,10 +328,18 @@ type Step<'a> = dyn Fn(StoreStep) -> Outcome + 'a;
 
 /// Copies the snapshot a worker staged to `local`, in pieces of [`CHUNK`],
 /// telling `sent` the bytes copied after each.
-fn fetch_staged(step: &Step<'_>, local: &Path, sent: &mut dyn FnMut(u64)) -> Result<()> {
+fn fetch_staged(
+    step: &Step<'_>,
+    local: &Path,
+    stop: &Stop,
+    sent: &mut dyn FnMut(u64),
+) -> Result<()> {
     let mut out = std::fs::File::create(local).map_err(failed)?;
     let mut offset = 0u64;
     loop {
+        if stop.requested() {
+            return Err(stopped(Some("send"), false, None));
+        }
         let piece = step(StoreStep::Read {
             offset,
             len: CHUNK,
@@ -317,6 +351,9 @@ fn fetch_staged(step: &Step<'_>, local: &Path, sent: &mut dyn FnMut(u64)) -> Res
         std::io::Write::write_all(&mut out, bytes).map_err(failed)?;
         offset += bytes.len() as u64;
         sent(offset);
+        if stop.requested() {
+            return Err(stopped(Some("send"), false, None));
+        }
         if (bytes.len() as u64) < CHUNK {
             return Ok(());
         }

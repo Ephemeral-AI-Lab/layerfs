@@ -24,7 +24,7 @@ use crate::data::project::frame::CopyCounts;
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
 use layerfs_content::PathName;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{refused, stopped};
 use layerfs_project::SourceRefusal;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::ffi::{OsStr, OsString};
@@ -236,8 +236,20 @@ fn walk(folder: &Path, project: &str, visit: &mut Visitor<'_>) -> Result<()> {
 /// answers the bytes of its regular files, for the room check and the
 /// progress total. What the copy must hold is counted by [`send`] itself.
 pub fn measure(folder: &Path, project: &str) -> Result<u64> {
+    measure_stoppable(folder, project, None)
+}
+
+/// [`measure`], checking `stop` during the walk.
+pub fn measure_stoppable(
+    folder: &Path,
+    project: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<u64> {
     let mut total = 0u64;
     walk(folder, project, &mut |_, _, visit| {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(stopped(Some("check"), false, None));
+        }
         if let Visit::File(meta) = visit {
             total = total.saturating_add(meta.len());
         }
@@ -313,6 +325,9 @@ struct Sender<'s, 'c> {
 impl Sender<'_, '_> {
     /// Sends the data part being filled, if it holds anything.
     fn flush(&mut self) -> Result<()> {
+        if self.events.stopped() {
+            return Err(stopped(Some("send"), false, None));
+        }
         if self.data.is_empty() {
             return Ok(());
         }
@@ -327,6 +342,9 @@ impl Sender<'_, '_> {
         self.flush()?;
         self.parts.settle(self.events);
         self.parts.check()?;
+        if self.events.stopped() {
+            return Err(stopped(Some("send"), false, None));
+        }
         if self.meta.is_empty() {
             return Ok(());
         }
@@ -392,6 +410,9 @@ impl Sender<'_, '_> {
         let fixed = header(rel) + 8 + 4;
         let mut offset = 0u64;
         loop {
+            if self.events.stopped() {
+                return Err(stopped(Some("send"), false, None));
+            }
             let mut room = (CHUNK as usize).saturating_sub(self.data.len() + fixed);
             let left = len - offset;
             if room < MIN_PIECE.min(left as usize) {
@@ -466,6 +487,9 @@ pub fn send(
         buffer: Vec::new(),
     };
     let walked = walk(copy.folder, copy.name, &mut |rel, path, visit| {
+        if sender.events.stopped() {
+            return Err(stopped(Some("send"), false, None));
+        }
         tally(&mut sent, &visit);
         sender.visit(rel, path, visit)
     });

@@ -71,6 +71,7 @@
   "InvalidInput",
   "Unsupported",
   "Unavailable",
+  "Stopped",
   "Failed",
   "Unknown"
  ],
@@ -79,6 +80,7 @@
   "1": "a doctor's --fail-on <status> matched the rollup, or backup test-write answered ok: false; shell only",
   "2": "wrong command line; nothing was called",
   "125": "refused or failed; the refusal is on stderr, one line of JSON when stdout gets JSON, else readable error: and fix: lines (V22)",
+  "130": "stopped by the caller (Stopped); the refusal is on stderr in the same form",
   "command": "workspace exec exits with the command's own code (0 when it has none, 1 for a code outside 0 to 255) and prints its result JSON on stdout; a refusal still exits 125 with {\"error\",...} on stderr and nothing on stdout"
  },
  "with_values": [
@@ -443,6 +445,7 @@
    "InvalidInput",
    "Unsupported",
    "Unavailable",
+   "Stopped",
    "Failed",
    "Unknown"
   ],
@@ -497,8 +500,7 @@
     "Timeout"
    ],
    "Failed": [
-    "UnknownMethod",
-    "Cancelled"
+    "UnknownMethod"
    ]
   }
  },
@@ -8199,7 +8201,7 @@
       "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
      },
      "dropped": [],
-     "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Cancel: the layerfs command blocks SIGINT and SIGTERM for this call and a thread sets the process-wide cancel request; a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. The Cancelled refusal is folded into Failed.",
+     "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI exits on OS signals without intercepting them); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where: null}.",
      "refusals": [
       {
        "error": "InUse",
@@ -8234,7 +8236,12 @@
       },
       {
        "error": "Failed",
-       "when": "a check before COMMIT failed (the message names it), or cancelled: detail.code Cancelled, message \"cancelled before COMMIT; nothing changed\"",
+       "when": "a check before COMMIT failed (the message names it)",
+       "adds": []
+      },
+      {
+       "error": "Stopped",
+       "when": "stopped by the caller before COMMIT (detail {phase, committed: false, where: null})",
        "adds": []
       },
       {

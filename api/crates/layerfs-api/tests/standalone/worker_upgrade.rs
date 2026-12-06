@@ -446,16 +446,16 @@ fn the_format_section_names_each_status_and_its_fix() {
     assert_eq!(newer.get("fix"), Some(&SdkValue::Null));
 }
 
-/// A cancel is the internal `Cancelled`, folded to the public `Failed`.
+/// A stop is the public `Stopped` code with its own message.
 #[test]
-fn a_cancel_folds_to_failed() {
+fn a_stop_is_public_stopped() {
     assert_eq!(
-        layerfs_home::reply::outcome::public_code("Cancelled"),
-        "Failed"
+        layerfs_home::reply::outcome::public_code("Stopped"),
+        "Stopped"
     );
     assert_eq!(
-        layerfs_store::upgrade::CANCELLED,
-        "cancelled before COMMIT; nothing changed"
+        layerfs_store::upgrade::STOPPED,
+        "stopped before COMMIT; nothing changed"
     );
 }
 

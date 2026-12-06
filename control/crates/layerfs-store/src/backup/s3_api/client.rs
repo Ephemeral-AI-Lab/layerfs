@@ -139,11 +139,13 @@ pub(crate) fn xml_text(text: &str, tag: &str) -> Option<String> {
 
 /// The sha256 of `span` of `file`, read once before the request that sends it.
 pub(crate) fn hash_span(file: &mut File, span: Span) -> Result<[u8; 32], RemoteError> {
+    crate::backup::bucket::progress::check_stop()?;
     file.seek(SeekFrom::Start(span.offset))
         .map_err(|e| local("seek", e))?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
     let mut left = span.length;
+    let mut meter = crate::backup::bucket::progress::StopMeter::new();
     while left > 0 {
         let want = left.min(buffer.len() as u64) as usize;
         let n = file
@@ -153,6 +155,7 @@ pub(crate) fn hash_span(file: &mut File, span: Span) -> Result<[u8; 32], RemoteE
             return Err(RemoteError::Local("upload source shrank".to_owned()));
         }
         digest.update(&buffer[..n]);
+        meter.advance(n as u64)?;
         left -= n as u64;
     }
     Ok(digest.finalize().into())
