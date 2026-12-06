@@ -147,8 +147,9 @@ A machine's record and state, as a `list` row with `platform` and `state`
 first. `--with live` probes it once, as `list --with live` does, and adds
 the `live` section: `disk_free_bytes`, `tool_version` (the provider tool's
 first line of `--version`) and `worker` (`{protocol, bundle}` as it
-answered), each null when not read. A machine held by a live `op` (or a
-dead `create`/`remove`) is not probed; reads never drop, clear or settle an `op`,
+answered), each null when not read. A machine held by a live `op` or a
+dead `create` is not probed (a dead `remove` is still probed and preserves its
+`op` without writing `last_op`); reads never drop, clear or settle an `op`,
 and dead machine ops settle into `last_op` on the next machine write.
 
 ```console

@@ -191,7 +191,7 @@ call:
 | `project.export` | `done` the bytes written so far, `total` always null (no prescan) | [`project/export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs) `phase_event` |
 | `store.compact` | bytes during SQLite `build`, else null (periodic `alive_ms` heartbeats when a phase runs > 3 s) | [`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs), [`build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs) |
 | `store.upgrade` | null (`alive_ms` heartbeats at most every 5 s while a phase runs) | [`upgrade.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/upgrade.rs) |
-| `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `machine.load_image`, `sandbox.create`, `sandbox.remove` | the call's phases: `done` those finished, `total` how many there are (`boot` in `machine.create`/`machine.start`, `stop` in `machine.stop`, and `delete` in `machine.remove` are marked `commit` and emit `alive_ms` heartbeats while blocking; a copied image's `send` counts bytes) | [`src/lifecycle/progress.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/progress.rs) `Phases` |
+| `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `machine.load_image`, `sandbox.create`, `sandbox.remove` | the call's phases: `done` those finished, `total` how many there are (`boot` in `machine.create`/`machine.start`, `stop` in `machine.stop`, and `delete` in `machine.remove` are marked `commit`; `bundle`/`boot` in `machine.create`/`machine.start`, `check`/`stop` in `machine.stop`, and `check`/`delete` in `machine.remove` emit `alive_ms` heartbeats while waiting on a provider; a copied image's `send` counts bytes) | [`src/lifecycle/progress.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/progress.rs) `Phases` |
 | `home.doctor`, `project.doctor`, `sandbox.doctor`, `machine.doctor`, `store.doctor` | things checked; each event adds `node`, the finished check | [`doctor/runner.rs`](../../../../control/crates/layerfs-inspect/src/doctor/runner.rs) `finished` |
 | `workspace.exec` | `{ phase: "start", done: 0, total: 1, exec }`, once, before the command starts; `exec` is the id `workspace.cancel --exec` takes | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
 
@@ -205,10 +205,10 @@ call:
 | `backup.create` | `check`, `snapshot`, `send` (from a machine to this computer), `hash`, `upload` |
 | `backup.restore` | `check`, `download`, `verify`, `install` |
 | `machine.load_image` | `inspect`, `lock`, `export`, `send`, `unpack` |
-| `machine.start` | `bundle`, `image` (a docker machine loading the bundle's image), `boot` (`commit`, `alive_ms` heartbeats), `worker` |
-| `machine.stop` | `check`, `stop` (`commit`, `alive_ms` heartbeats) |
-| `machine.create` | `bundle`, `boot` (`commit`, `alive_ms` heartbeats), `worker` |
-| `machine.remove` | `check`, `delete` (`commit`, `alive_ms` heartbeats) |
+| `machine.start` | `bundle` (`alive_ms` heartbeats while settling/probing), `image` (a docker machine loading the bundle's image), `boot` (`commit`, `alive_ms` heartbeats), `worker` |
+| `machine.stop` | `check` (`alive_ms` heartbeats while settling/probing), `stop` (`commit`, `alive_ms` heartbeats) |
+| `machine.create` | `bundle` (`alive_ms` heartbeats while settling/cleaning), `boot` (`commit`, `alive_ms` heartbeats), `worker` |
+| `machine.remove` | `check` (`alive_ms` heartbeats while settling), `delete` (`commit`, `alive_ms` heartbeats) |
 | `sandbox.create` | with `--image`, the copy's `inspect`, `lock`, `export`, `send`, `unpack`; then `start` and, with `--mount`, `mount` |
 | `sandbox.remove` | `cancel` (with `--force`), `stop`, `delete` |
 | `home.doctor` | `self`, then `machines`, `stores`, `buckets` |
