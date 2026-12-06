@@ -224,27 +224,24 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// The run ended with `outcome`: an answer drops the operation; a
-    /// refusal puts back the upgrade it adopted (or drops it); an unknown
-    /// outcome leaves it unresolved, with no owner.
+    /// refusal puts back the upgrade it adopted (or drops it), or settles a
+    /// cooperative stop into `last_op`; an unknown outcome leaves it
+    /// unresolved, with no owner.
     fn end(&self, outcome: &Outcome) {
         match outcome {
             Ok(_) => {
                 let _ = intent::finish(self.home, self.store, &self.op);
             }
-            Err(refusal) if refusal.code == "Unknown" => {
-                intent::leave(self.home, self.store, &self.op, &refusal.message)
-            }
-            Err(refusal) if refusal.code == "Stopped" => {
-                let phase = refusal
-                    .detail
-                    .get_text("phase")
-                    .unwrap_or_else(|| self.op.phase());
-                let stopped_op = self.op.clone().at(phase);
-                let _ = intent::stop(self.home, self.store, &stopped_op);
-            }
-            Err(_) => {
-                let previous = self.previous.as_ref();
-                let _ = family::replace_op(self.home, self.store, self.op.id(), previous);
+            Err(refusal) => {
+                let _ = intent::end_refusal(
+                    self.home,
+                    self.store,
+                    &self.op,
+                    refusal,
+                    refusal.code == "Unknown",
+                    self.previous.as_ref(),
+                    |record, _| record,
+                );
             }
         }
     }

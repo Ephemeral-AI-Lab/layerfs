@@ -88,7 +88,14 @@ full per-call table is "Where each call runs" in [Control](../README.md).
 ```
 
 A live exclusive `op` refuses every lease, Store call and new operation (`Busy`),
-this process included. A dead Store `op` (whether certain or `uncertain: true`)
+this process included. Every Store operation that writes `op` settles its end
+through [`intent.rs`](../../../../control/crates/layerfs-store/src/admin/record/intent.rs)
+(`finish` / `finish_with` on success, `end_refusal` on refusal): a cooperative
+`Stopped` settles `op` (at the reported `phase`) into
+`last_op { name, phase, at, outcome: "stopped" }`, an uncertain outcome
+(`Unknown` or `store.move`'s `record` failure) leaves `op` unowned and
+`uncertain: true`, and an ordinary refusal drops `op` (or restores `previous`)
+without writing `last_op`. A dead Store `op` (whether certain or `uncertain: true`)
 does not block calls or make the Store `broken` `unresolved`; instead, the next
 call that takes or uses the Store's record settles it under the Store's lock into
 `last_op { name, phase, at, outcome: "stopped" }` alongside any implied

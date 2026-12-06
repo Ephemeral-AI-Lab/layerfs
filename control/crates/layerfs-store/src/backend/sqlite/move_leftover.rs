@@ -247,7 +247,7 @@ fn unretired(record: &StoreRecord, machine: &str) -> Option<Leftover> {
 
 /// A move to a machine that failed certain at `send`, `verify` or `install` left a
 /// partial copy on its target and dropped the intent that named it
-/// ([`note_incoming`] recorded it).
+/// (`leftovers` recorded it).
 fn partial(record: &StoreRecord, machine: &str) -> Option<Leftover> {
     let on = match record.field("incoming_on") {
         Some(SdkValue::Text(on)) => on.clone(),
@@ -286,24 +286,6 @@ pub fn partial_on(record: &StoreRecord) -> Option<String> {
         Some(SdkValue::Text(machine)) => Some(machine.clone()),
         _ => None,
     }
-}
-
-/// Records that a certain failure of a move to `to` left a partial copy
-/// there in `leftovers` (replacing legacy `incoming_on`), so the doctor
-/// reports it and the next `store.move` or `store.remove` deletes it.
-pub(crate) fn note_incoming(home: &Path, name: &str, to: &str, by: &str) -> Result<()> {
-    let _store = store::lock(home, name)?;
-    let record = StoreRecord::of(home, name)?;
-    settle::add_leftover(
-        record,
-        settle::Leftover {
-            kind: Kind::Partial,
-            on: to.to_owned(),
-            by: by.to_owned(),
-            at: now_ms(),
-        },
-    )
-    .write(home)
 }
 
 /// Settles any dead `op` and deletes leftover copies recorded on Store `name`

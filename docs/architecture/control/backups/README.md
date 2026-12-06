@@ -72,7 +72,7 @@ A PostgreSQL Store is not backed up here.
 | 4 | Worker only (`send`): read the copy in 8 MiB steps into `store/<s>/backup.staging` and compare its sha256 with the worker's. | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), `fetch_staged` |
 | 5 | Metadata: `layerfs-sqlite`, `layerfs-binding` (hex; not a secret; the cursor key never leaves its holder), `layerfs-exported-from` (`<home id>/<machine>`), `layerfs-heads` when readable. | same; [`create.rs` (bucket)](../../../../control/crates/layerfs-store/src/backup/copy/object.rs) |
 | 6 | `check` again, then `pieces::upload_announced` (`hash`, `upload`): once the copy is hashed and before any request, the link names it as `sending` under the Store's lock. A create killed, or whose answer is lost, after its upload replaced the object leaves the link naming that copy, so the next create's `check` takes it as this home's. | [`pieces.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/pieces.rs) |
-| 7 | Remove the staged copies (`unstage`) whatever happened; on success save the link and clear any prior `last_op` for `backup.create` (`ended::finished`). Failures record `attempt` on the link (`ended::create_failed`) and record `backup_staged` in `leftovers` when staged copies may still exist. | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), [`ended.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/ended.rs) |
+| 7 | Remove the staged copies (`unstage`) whatever happened; on success save the link and clear any prior `last_op` for `backup.create` (`ended::finished`). Cooperative stops settle `op` into `last_op { outcome: "stopped" }` via `intent::end_refusal`, while ordinary failures drop `op` without writing `last_op`; both record `attempt` on the link (`ended::create_failed`) and record `backup_staged` in `leftovers` when staged copies may still exist. | [`create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs), [`ended.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/ended.rs) |
 
 ### `backup.restore`
 
@@ -89,7 +89,7 @@ The download, its checks and reading the Store's projects run before the home
 lock; the home lock covers planning each project's record (without the Store
 lock), recording `install` `op`, the install (taking the Store lock only to re-check and rename over an
 existing Store), writing the project records (without the Store lock) and
-`ended::finished` (dropping `op`, clearing any prior `last_op` for `backup.restore`, and writing the link under the Store lock).
+`ended::finished` (dropping `op`, clearing any prior `last_op` for `backup.restore`, and writing the link under the Store lock); a refusal routes through `ended::failed` (`intent::end_refusal`), settling a cooperative `Stopped` into `last_op { outcome: "stopped" }` and dropping `op` on ordinary failures while recording `attempt` on the link.
 When a `backup.restore` is interrupted and settled later (`settle::touch` -> `restore::settle`),
 `store.sqlite`'s `(dev, ino)` is compared
 against `op.args.staged` (falling back to heads on legacy records): before

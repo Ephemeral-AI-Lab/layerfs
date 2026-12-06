@@ -123,20 +123,52 @@ impl<'a> Marker<'a> {
     /// still carry residue; `clear_leftover` removes any `compaction` residue
     /// once confirmed absent.
     fn end(self, left: bool, clear_leftover: bool, outcome: &Outcome) {
-        let refused_busy = matches!(outcome, Err(refusal) if refusal.code == "Busy");
-        if left && !refused_busy {
-            if let Some(op) = &self.op {
-                let message = match outcome {
-                    Ok(_) => "the compaction left a residue",
-                    Err(refusal) => refusal.message.as_str(),
-                };
-                intent::leave(self.home, self.store, op, message);
+        let remove_compaction = |record: StoreRecord| {
+            if clear_leftover {
+                settle::remove_kind(record, settle::Kind::Compaction)
+            } else {
+                record
+            }
+        };
+        if let Some(op) = &self.op {
+            match outcome {
+                Ok(_) if !left => {
+                    let _ = intent::finish_with(self.home, self.store, op, remove_compaction);
+                }
+                Ok(_) => intent::leave(self.home, self.store, op, "the compaction left a residue"),
+                Err(refusal) => {
+                    let stopped = refusal.code == "Stopped";
+                    let uncertain = left && refusal.code != "Busy" && !stopped;
+                    let _ = intent::end_refusal(
+                        self.home,
+                        self.store,
+                        op,
+                        refusal,
+                        uncertain,
+                        None,
+                        |next, settled| {
+                            if stopped && left {
+                                let on = next.machine().unwrap_or_else(|_| "postgresql".to_owned());
+                                settle::add_leftover(
+                                    next,
+                                    settle::Leftover {
+                                        kind: settle::Kind::Compaction,
+                                        on,
+                                        by: settled.id().to_owned(),
+                                        at: settled.started_ms().unwrap_or(0),
+                                    },
+                                )
+                            } else {
+                                remove_compaction(next)
+                            }
+                        },
+                    );
+                }
             }
             return;
         }
-        let op_id = self.op.as_ref().map(|op| op.id());
         let succeeded = outcome.is_ok() && !left;
-        if op_id.is_none() && !clear_leftover && !succeeded {
+        if !clear_leftover && !succeeded {
             return;
         }
         let Ok(_store) = store::lock(self.home, self.store) else {
@@ -146,28 +178,11 @@ impl<'a> Marker<'a> {
             return;
         };
         let mut next = current.clone();
-        let mut changed = false;
-        if let Some(id) = op_id {
-            if next.op().is_some_and(|cur| cur.id() == id) {
-                next = next.without(layerfs_home::record::intent::FIELD);
-                changed = true;
-            }
-        }
         if succeeded {
-            let cleared = next.clone().clear_last_op_for(intent::COMPACT);
-            if cleared.to_record() != next.to_record() {
-                next = cleared;
-                changed = true;
-            }
+            next = next.clear_last_op_for(intent::COMPACT);
         }
-        if clear_leftover {
-            let cleaned = settle::remove_kind(next.clone(), settle::Kind::Compaction);
-            if cleaned.to_record() != next.to_record() {
-                next = cleaned;
-                changed = true;
-            }
-        }
-        if changed {
+        next = remove_compaction(next);
+        if next.to_record() != current.to_record() {
             let _ = next.write(self.home);
         }
     }

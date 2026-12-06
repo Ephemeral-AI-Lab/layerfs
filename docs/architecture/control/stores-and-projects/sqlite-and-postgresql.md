@@ -74,8 +74,9 @@ running on it is `InUse`
 
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
-| a phase fails certain | whatever exists; the refusal names the phase | — |
-| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain until next call taking the record; `log/uncertain.jsonl` | the next call taking the Store's record settles `op` into `last_op` and appends `leftovers` (`store_copy` / `partial`); a moving `store move` or `store remove` deletes leftover copies (`unchanged` to the current machine settles any dead `op` + `leftovers`, clears `last_op` when it was `store.move`, and leaves the target intact) |
+| a phase stops cooperatively (`Stopped`) | `last_op { name: "store.move", phase, at, outcome: "stopped" }` written under `intent::end_refusal` (plus `partial` on `to` at `send`/`verify`/`install`, `store_copy` on `to` at `record`, or `store_copy` on `from` + `last_transfer.retired: false` at `retire`) | the next `store move` (clears `last_op` on success and deletes leftover copies) or `store remove` |
+| a phase fails certain | whatever exists; `op` dropped without writing `last_op`; the refusal names the phase | — |
+| `Unknown`, or a non-`Stopped` failure at `record` (both copies exist) | both copies; `op` uncertain until next call taking the record; `log/uncertain.jsonl` | the next call taking the Store's record settles `op` into `last_op` and appends `leftovers` (`store_copy` / `partial`); a moving `store move` or `store remove` deletes leftover copies (`unchanged` to the current machine settles any dead `op` + `leftovers`, clears `last_op` when it was `store.move`, and leaves the target intact) |
 | a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
 | a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports it) |
 

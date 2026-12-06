@@ -12,9 +12,9 @@ use crate::admin::record::settle::{self, Kind, Leftover};
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{
-    advance, begin_maintenance, ended, progress, settle, step_observed, step_on,
+    advance, begin_maintenance, ended_with, progress, settle, step_observed, step_on,
 };
-use crate::backend::sqlite::move_leftover::{note_incoming, retired};
+use crate::backend::sqlite::move_leftover::retired;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::Related;
@@ -69,21 +69,50 @@ fn transfer(
     let mut written = None;
     let result = run(&home, events, name, target, call, &mut written, related);
     if let (Err((phase, refusal)), Some(op)) = (&result, &written) {
+        let stopped = refusal.code == "Stopped";
         // past install both copies exist: a record phase that failed (its
         // lock wait expired, say) leaves the outcome open; a certain install
         // failure put nothing in place; past record the Store is on `to`,
         // and a retire that did not finish leaves `last_transfer` saying so
-        let uncertain = *phase != "retire" && (refusal.code == "Unknown" || *phase == "record");
+        let uncertain =
+            !stopped && *phase != "retire" && (refusal.code == "Unknown" || *phase == "record");
         // a move that failed certain at `send`, `verify` or `install` keeps
         // its target's partial copy in `leftovers` and drops the intent that
         // named that machine, so the doctor reports it and the next move or
         // remove deletes it there (§7.3 P6; #225 §5.9)
-        if !uncertain && matches!(*phase, "send" | "verify" | "install") {
-            if let Some(to) = op.args().get_text("to") {
-                let _ = note_incoming(&home, name, to, op.id());
-            }
-        }
-        ended(&home, name, op, phase, refusal, uncertain, None);
+        let leftover_kind = if !uncertain && matches!(*phase, "send" | "verify" | "install") {
+            Some(Kind::Partial)
+        } else if stopped && *phase == "record" {
+            Some(Kind::StoreCopy)
+        } else {
+            None
+        };
+        ended_with(
+            &home,
+            name,
+            op,
+            phase,
+            refusal,
+            uncertain,
+            None,
+            |record, settled| {
+                let Some(kind) = leftover_kind else {
+                    return record;
+                };
+                let Some(to) = settled.args().get_text("to").map(str::to_owned) else {
+                    return record;
+                };
+                settle::add_leftover(
+                    record,
+                    Leftover {
+                        kind,
+                        on: to,
+                        by: settled.id().to_owned(),
+                        at: disk::now_ms(),
+                    },
+                )
+            },
+        );
     }
     let verb = "store move";
     result.map_err(|(phase, mut refusal)| {
