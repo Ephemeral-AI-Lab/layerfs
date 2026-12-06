@@ -1419,7 +1419,7 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
         .any(|option| option.get_text("name") == Some("fail_on")));
     assert_eq!(
         keys(at(&spec, "exit_codes")),
-        ["0", "1", "2", "125", "command"]
+        ["0", "1", "2", "125", "130", "command"]
     );
     // `--full` left project.doctor and backup.doctor with no alias; the
     // other doctors and the trees take it

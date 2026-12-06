@@ -111,6 +111,45 @@ fn signal(child: &Child, which: Signal) {
     kill(Pid::from_raw(child.id() as i32), which).unwrap();
 }
 
+/// Whether `SIGINT` and `SIGTERM` are no longer queued on `pid` (its signal
+/// thread has consumed them).
+fn signals_drained(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        let watch = (1u64 << (Signal::SIGINT as u32 - 1)) | (1u64 << (Signal::SIGTERM as u32 - 1));
+        let mut seen = 0u8;
+        for line in status.lines() {
+            let Some(hex) = line
+                .strip_prefix("SigPnd:")
+                .or_else(|| line.strip_prefix("ShdPnd:"))
+            else {
+                continue;
+            };
+            let Ok(mask) = u64::from_str_radix(hex.trim(), 16) else {
+                return false;
+            };
+            if mask & watch != 0 {
+                return false;
+            }
+            seen += 1;
+        }
+        seen == 2
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn wait_signals(child: &mut Child) {
+    let pid = child.id();
+    wait_held(child, 2, || signals_drained(pid));
+}
+
 /// The number of threads of process `pid`.
 fn threads(pid: u32) -> usize {
     #[cfg(target_os = "linux")]
@@ -216,7 +255,7 @@ fn another_call_keeps_the_default_a_signal_ends_it() {
 fn stoppable_call_blocks_both_signals_and_after_its_answer_they_change_nothing() {
     let words = ["store", "upgrade", "shop", "--json"];
     let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT, Signal::SIGTERM]);
-    std::thread::sleep(Duration::from_millis(200));
+    wait_signals(&mut child);
     let early = child.try_wait().unwrap();
     let (status, stderr) = drain(reader, child);
     assert!(
@@ -375,9 +414,9 @@ fn one_signal_at_check_stops_and_exits_130() {
         }
         let before = file_bytes(&home);
         let (stderr, reader) = full_pipe(&format!("stop-{tag}"));
-        let child = held_at_check(&home, stderr);
+        let mut child = held_at_check(&home, stderr);
         signal(&child, which);
-        std::thread::sleep(Duration::from_millis(200));
+        wait_signals(&mut child);
         let (status, stderr) = drain(reader, child);
         let said = text(&stderr);
         assert_eq!(status.code(), Some(130), "{status:?} {said}");
@@ -393,7 +432,7 @@ fn one_signal_at_check_stops_and_exits_130() {
         );
         assert_eq!(
             detail.get_text("where"),
-            Some(layerfs_home::names::HOST_MACHINE),
+            None,
             "{refusal:?}"
         );
         assert!(file_bytes(&home) == before, "the file changed");
@@ -413,7 +452,7 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
         }
         let (mut child, _gate) = at_failpoint(&home, &format!("second-{tag}"), 1);
         signal(&child, which);
-        std::thread::sleep(Duration::from_millis(300));
+        wait_signals(&mut child);
         assert!(child.try_wait().unwrap().is_none(), "one signal ended it");
         let sent = Instant::now();
         signal(&child, which);

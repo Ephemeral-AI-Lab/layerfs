@@ -389,3 +389,112 @@ fn a_pull_reads_each_piece_once() {
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// #225 step 2e: a dead `Stale` pull killed during `send` makes `store.sqlite.incoming`
+/// visible in `store.doctor`; completing the pull cleans the host incoming file
+/// and recorded move leftovers while preserving top-level unknown fields and
+/// non-move / unknown `leftovers` entries (including their extra fields).
+#[test]
+fn pull_recovery_clears_move_leftovers_and_preserves_unknown_record_fields() {
+    let (home, root) = home_with_box("pull-leftover");
+    store_on_box(&home, &root);
+
+    let incoming = paths::store_file(&home, "shop").with_file_name("store.sqlite.incoming");
+    private_dir(incoming.parent().unwrap()).unwrap();
+    std::fs::write(&incoming, b"half-sent-pull").unwrap();
+
+    let host = layerfs_home::names::HOST_MACHINE;
+    let dead_pull = SdkValue::map([
+        ("id", t("op-pull-dead")),
+        ("name", t("store.move")),
+        ("phase", t("send")),
+        ("args", SdkValue::map([("from", t("box")), ("to", t(host))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("started", SdkValue::Int(1)),
+        ("updated", SdkValue::Int(1)),
+        ("uncertain", SdkValue::Bool(false)),
+    ]);
+    let record = StoreRecord::read(&home, "shop")
+        .unwrap()
+        .unwrap()
+        .with("op", dead_pull)
+        .with(
+            "future_field",
+            SdkValue::map([("keep", SdkValue::Bool(true))]),
+        )
+        .with(
+            "leftovers",
+            SdkValue::List(vec![
+                SdkValue::map([
+                    ("kind", t("partial")),
+                    ("on", t(host)),
+                    ("by", t("op-pull-dead")),
+                    ("at", SdkValue::Int(10)),
+                ]),
+                SdkValue::map([
+                    ("kind", t("future_staged")),
+                    ("on", t("bucket")),
+                    ("by", t("op-future")),
+                    ("at", SdkValue::Int(20)),
+                    ("extra", t("kept")),
+                ]),
+            ]),
+        );
+    record.write(&home).unwrap();
+
+    // Before recovery: `settle::visible` sees both `partial` and `future_staged`.
+    let before_visible = layerfs_store::admin::record::settle::visible(&record);
+    assert!(
+        before_visible
+            .iter()
+            .any(|v| v.kind == "partial" && v.on == host),
+        "{before_visible:?}"
+    );
+    assert!(
+        before_visible
+            .iter()
+            .any(|v| v.kind == "future_staged" && v.on == "bucket"),
+        "{before_visible:?}"
+    );
+
+    // Executing `store.move` to `host` cleans `partial` + `store.sqlite.incoming`, retires `box`,
+    // and preserves `future_field` and `future_staged` (with its extra field).
+    let mut move_sink = |_: SdkValue| {};
+    let mut move_events = Events::new(&mut move_sink);
+    move_phases::move_to(&home, &mut move_events, "shop", host, related()).unwrap();
+
+    assert!(
+        !incoming.exists(),
+        "partial incoming must be deleted by move"
+    );
+    let after_record = StoreRecord::read(&home, "shop").unwrap().unwrap();
+    assert_eq!(after_record.machine().unwrap(), host);
+    assert_eq!(
+        after_record
+            .field("future_field")
+            .and_then(|v| v.get("keep")),
+        Some(&SdkValue::Bool(true))
+    );
+    let kept_leftovers = after_record.leftovers();
+    assert_eq!(kept_leftovers.len(), 1, "{kept_leftovers:?}");
+    assert_eq!(kept_leftovers[0].kind, "future_staged");
+    assert_eq!(
+        after_record.field("leftovers").and_then(|v| match v {
+            SdkValue::List(items) => items.first().and_then(|i| i.get_text("extra")),
+            _ => None,
+        }),
+        Some("kept")
+    );
+
+    // Removing the synthetic `future_staged` entry leaves no recorded leftovers.
+    after_record.without("leftovers").write(&home).unwrap();
+    let clean_record = StoreRecord::read(&home, "shop").unwrap().unwrap();
+    assert!(
+        layerfs_store::admin::record::settle::visible(&clean_record).is_empty(),
+        "{:?}",
+        layerfs_store::admin::record::settle::visible(&clean_record)
+    );
+
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
