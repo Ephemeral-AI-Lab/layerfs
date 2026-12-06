@@ -94,6 +94,24 @@ pub fn make_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
     Ok(entry)
 }
 
+fn worker_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
+    let directory = store_dir(home, store)?;
+    layerfs_home::disk::private_dir(&directory.join("project"))?;
+    let entry = paths::project_dir(home, store, name);
+    layerfs_home::disk::private_dir(&entry)?;
+    let meta = std::fs::symlink_metadata(&entry).map_err(failed)?;
+    if meta.file_type().is_symlink() {
+        return Err(refused(
+            "Unauthorized",
+            format!("{} must be owned by this user and private", entry.display()),
+        ));
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    discovery::private(&entry, true)?;
+    Ok(entry)
+}
+
 /// A project name the caller's home already records: `NameTaken` with its
 /// `home` source, decided before the Store is asked anything. An entry
 /// with no record is not a project: its refusal carries the `project
@@ -229,7 +247,8 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
     let (entry, _worker_guard) = match entry {
         Some(entry) => (entry, None),
         None => {
-            let entry = make_entry(&home, store, name)?;
+            // Store commit succeeded; reuse an existing empty dir on the worker instead of refusing `NameTaken`.
+            let entry = worker_entry(&home, store, name)?;
             let guard = discovery::guard(&entry)?;
             (entry, Some(guard))
         }
