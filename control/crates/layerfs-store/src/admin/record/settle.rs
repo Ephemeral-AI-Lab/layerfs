@@ -116,7 +116,7 @@ pub(crate) enum Caller {
 }
 
 pub(crate) use super::leftovers::{
-    clean_init_staged, discard_init_staged_copy, record_init_staged,
+    clean_init_staged, clean_init_staged_best_effort, discard_init_staged_copy, record_init_staged,
 };
 pub use super::leftovers::{leftovers, visible, VisibleLeftover};
 /// One read-only leftover residue visible on `record`: from `leftovers`
@@ -701,18 +701,40 @@ pub fn clean_items(
     Ok(())
 }
 
-/// Deletes recorded leftover bytes on `store`; fails without changing `op` when
-/// no cleanup could run.
-pub(crate) fn clean(home: &Path, store: &str) -> Result<()> {
-    clean_matching(home, store, |_| true)
+/// Best-effort cleanup of recorded leftover bytes on `store`: skips entries
+/// whose machine cannot currently be reached and keeps them for the next call
+/// or doctor, propagating only stop requests and active Store holds.
+pub fn clean_best_effort(home: &Path, store: &str) -> Result<()> {
+    clean_best_effort_matching(home, store, |_| true)
 }
 
-/// Like [`clean`], skipping `BackupStaged` for callers that already hold `Creating`.
-pub(crate) fn clean_non_backup(home: &Path, store: &str) -> Result<()> {
-    clean_matching(home, store, |item| item.kind != Kind::BackupStaged)
+/// Like [`clean_best_effort`], skipping `BackupStaged` for callers that already hold `Creating`.
+pub(crate) fn clean_non_backup_best_effort(home: &Path, store: &str) -> Result<()> {
+    clean_best_effort_matching(home, store, |item| item.kind != Kind::BackupStaged)
 }
 
-fn clean_matching(home: &Path, store: &str, keep: impl Fn(&Pending) -> bool) -> Result<()> {
+/// Best-effort dead-intent settlement and leftover cleanup run before `store.doctor`.
+pub fn doctor_clean(home: &Path, store: &str, stop: Option<&AtomicBool>) {
+    let Ok(Some(record)) = StoreRecord::read(home, store) else {
+        return;
+    };
+    let needs_touch = record.op().is_some_and(|op| !op.owner_alive());
+    let has_leftovers = !pending_cleanups(&record).is_empty();
+    if !needs_touch && !has_leftovers {
+        return;
+    }
+    if needs_touch {
+        let _ = touch_stoppable(home, store, Caller::Use, stop);
+    }
+    let _ = clean_best_effort(home, store);
+    let _ = clean_init_staged_best_effort(home, store);
+}
+
+fn clean_best_effort_matching(
+    home: &Path,
+    store: &str,
+    keep: impl Fn(&Pending) -> bool,
+) -> Result<()> {
     let initial = StoreRecord::of(home, store)?;
     initial.unheld()?;
     let items: Vec<Pending> = pending_cleanups(&initial)
@@ -724,5 +746,13 @@ fn clean_matching(home: &Path, store: &str, keep: impl Fn(&Pending) -> bool) -> 
         store_idle_except: None,
         can_remove_project: |_, _| Ok(()),
     };
-    clean_items(home, store, unused, None, &items)
+    for item in items {
+        if let Err(err) = clean_items(home, store, unused, None, std::slice::from_ref(&item)) {
+            if err.code == "Stopped" {
+                return Err(err);
+            }
+            StoreRecord::of(home, store)?.unheld()?;
+        }
+    }
+    Ok(())
 }

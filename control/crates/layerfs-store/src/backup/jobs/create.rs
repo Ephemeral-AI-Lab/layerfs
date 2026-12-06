@@ -133,7 +133,7 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
     if !cleaned_here {
         let _ = settle::unstage_backup(&home, store, &machine, Some(&mut executor.borrow_mut()));
     }
-    settle::clean_non_backup(&home, store)
+    settle::clean_non_backup_best_effort(&home, store)
         .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
     let record = StoreRecord::of(&home, store)
         .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;

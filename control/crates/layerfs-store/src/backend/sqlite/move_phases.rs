@@ -215,7 +215,7 @@ fn run(
         held_now(&home, name, related, worker.as_ref(), Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
-    at("check", settle::clean_init_staged(&home, name, None))?;
+    at("check", settle::clean_init_staged_best_effort(&home, name))?;
     crate::data::project::export::sweep_dead_staging(&home, name, record.binding());
     at(
         "check",

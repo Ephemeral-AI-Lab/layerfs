@@ -90,7 +90,7 @@ pub fn restore(
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
         let _touched = settle::touch_stoppable(&home, store, Caller::Restore, Some(&stop_flag))
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
-        settle::clean(&home, store)
+        settle::clean_best_effort(&home, store)
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
         let touched = StoreRecord::of(&home, store)
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;

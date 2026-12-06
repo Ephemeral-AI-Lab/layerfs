@@ -49,6 +49,8 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
             _ => {}
         }
     }
+    let stop = context.stop().share();
+    layerfs_store::admin::record::settle::doctor_clean(&context.home, store, Some(&stop));
     let options = Options {
         machine,
         ..doctor::options(args)

@@ -296,7 +296,7 @@ pub fn partial_on(record: &StoreRecord) -> Option<String> {
 pub fn resolve(home: &Path, name: &str, _to: &str, _related: Related) -> Result<()> {
     let record = settle::touch(home, name, Caller::Move)?;
     record.unheld()?;
-    settle::clean(home, name)
+    settle::clean_best_effort(home, name)
 }
 
 /// Under the Store's lock: drops `op` while it is still the operation `id`,
