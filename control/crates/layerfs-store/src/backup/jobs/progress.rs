@@ -164,11 +164,12 @@ impl Shown {
             }
         }
 
-        let (wake_tx, wake_rx) = mpsc::channel();
-        let recorder = Arc::new(Recorder::new(wake_tx.clone()));
-        let reporting: Arc<dyn Progress> = recorder.clone();
         let stop = events.stop().clone();
         std::thread::scope(|scope| {
+            // Drop `wake_rx` before `scope` joins `worker` if `on_progress` unwinds.
+            let (wake_tx, wake_rx) = mpsc::channel();
+            let recorder = Arc::new(Recorder::new(wake_tx.clone()));
+            let reporting: Arc<dyn Progress> = recorder.clone();
             // dropped when `work` returns or unwinds
             let worker = scope.spawn(move || {
                 let _done = Done(wake_tx);
