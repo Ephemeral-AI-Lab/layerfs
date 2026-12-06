@@ -77,6 +77,21 @@ impl SqliteHandles {
         request: &CompactRequest,
         on_phase: &mut dyn FnMut(&'static str),
     ) -> HistoryResult<CompactReceipt> {
+        let mut on_progress = |phase: &'static str, bytes: Option<(u64, u64)>| {
+            if bytes.is_none() {
+                on_phase(phase);
+            }
+        };
+        self.compact_observed_progress(request, &mut on_progress)
+    }
+
+    /// [`Self::compact_observed`], also reporting byte counts (`Some((done, total))`)
+    /// during `build`.
+    pub fn compact_observed_progress(
+        self,
+        request: &CompactRequest,
+        on_progress: &mut dyn FnMut(&'static str, Option<(u64, u64)>),
+    ) -> HistoryResult<CompactReceipt> {
         let store = self.storage.session.path.clone();
         // §9: once the run stops, by a reply or by a panic that unwinds out
         // of it, its own record (when it leaves one) is no longer in flight;
@@ -86,7 +101,7 @@ impl SqliteHandles {
             store: &store,
             op_id: &request.op_id,
         };
-        let mut metrics = RunMetrics::start(None, on_phase);
+        let mut metrics = RunMetrics::start(None, on_progress);
         let result = self.compact_measured(request, &mut metrics);
         // Mark it before the reply so the next `store.compact` judges the
         // leftover even while this process is still alive; the window before
@@ -427,6 +442,9 @@ impl SqliteHandles {
                 return Err(error);
             }
             let capacity = request.failpoint == Some(CompactFailpoint::CapacityAtBuild);
+            let mut build_bytes = |done: u64, total: u64| {
+                metrics.report_bytes("build", done, total);
+            };
             let built = match build(
                 BuildInput {
                     facts: &facts,
@@ -440,6 +458,7 @@ impl SqliteHandles {
                 capacity,
                 request,
                 &op,
+                &mut build_bytes,
             ) {
                 Ok(built) => built,
                 // A stop point leaves the crash state on purpose: never abort

@@ -192,12 +192,15 @@ fn route(
     }
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
-    let added = add_project_stoppable(&add, Some(events.stop().share())).map_err(|r| {
-        if r.code == "Stopped" {
-            stopped(Some("install"), false, None)
-        } else {
-            r
-        }
+    let stop = events.stop().share();
+    let added = events.run_alive("install", || {
+        add_project_stoppable(&add, Some(stop)).map_err(|r| {
+            if r.code == "Stopped" {
+                stopped(Some("install"), false, None)
+            } else {
+                r
+            }
+        })
     })?;
     // the project's record keeps when it was made, and the Init's `op` ends
     progress(events, "record", None);
@@ -290,7 +293,11 @@ fn init_on_worker(
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
     let sent_ms = layerfs_home::disk::now_ms();
-    let added = worker.call("project.init", request, &mut |event| events.event(event));
+    let added = events.run_phased(Some("install"), |tx| {
+        worker.call("project.init", request, &mut |event| {
+            let _ = tx.send(PhaseUpdate::Event(event));
+        })
+    });
     drop(lease);
     let added = added.map_err(|refusal| {
         // A lost answer is `Unknown`; name the project it may have
@@ -391,16 +398,18 @@ fn init_postgresql(
     }
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
-    let added = crate::data::project::init::postgresql::add_project_stoppable(
-        &add,
-        Some(events.stop().share()),
-    )
-    .map_err(|r| {
-        if r.code == "Stopped" {
-            stopped(Some("install"), false, None)
-        } else {
-            r
-        }
+    let stop = events.stop().share();
+    let added = events.run_alive("install", || {
+        crate::data::project::init::postgresql::add_project_stoppable(&add, Some(stop)).map_err(
+            |r| {
+                if r.code == "Stopped" {
+                    stopped(Some("install"), false, None)
+                } else {
+                    r
+                }
+            },
+        )
+    })?;
     })?;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);

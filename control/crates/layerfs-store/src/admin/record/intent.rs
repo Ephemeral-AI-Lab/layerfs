@@ -18,6 +18,7 @@ use layerfs_home::record::intent::{self, Op, Standing};
 use layerfs_home::reply::time;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -97,8 +98,21 @@ pub fn shown_as(name: &str, phase: &str, started: Option<i64>) -> SdkValue {
 /// `last_op`. Answers the operation, for [`advance`], [`clear`] and
 /// [`leave`].
 pub fn begin(home: &Path, store: &str, name: &str, phase: &str, args: SdkValue) -> Result<Op> {
+    begin_stop(home, store, name, phase, args, None)
+}
+
+/// [`begin`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock.
+pub fn begin_stop(
+    home: &Path,
+    store: &str,
+    name: &str,
+    phase: &str,
+    args: SdkValue,
+    stop: Option<&AtomicBool>,
+) -> Result<Op> {
     let op = Op::begin(name, phase, args)?;
-    let _store = store::lock(home, store)?;
+    let _store = store::lock_stoppable(home, store, stop)?;
     let mut record = StoreRecord::of(home, store)?;
     record.unheld()?;
     if let Some(held) = record.op() {
@@ -148,8 +162,22 @@ pub fn mark(
 /// `op` moved to `phase`, in Store `store`'s record too while the record
 /// still holds it.
 pub fn advance(home: &Path, store: &str, op: &mut Op, phase: &str) -> Result<()> {
-    *op = op.clone().at(phase);
-    replace(home, store, op.id(), Some(op))
+    advance_stop(home, store, op, phase, None)
+}
+
+/// [`advance`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock without mutating `op`.
+pub fn advance_stop(
+    home: &Path,
+    store: &str,
+    op: &mut Op,
+    phase: &str,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let next = op.clone().at(phase);
+    replace_stop(home, store, op.id(), Some(&next), stop)?;
+    *op = next;
+    Ok(())
 }
 
 /// Drops `op` from Store `store`'s record: its outcome is known. Nothing
@@ -161,12 +189,90 @@ pub fn clear(home: &Path, store: &str, op: &Op) -> Result<()> {
 /// Completes `op` on Store `store`: drops `op` while its id still matches
 /// and clears any prior `last_op` for the same operation name.
 pub fn finish(home: &Path, store: &str, op: &Op) -> Result<()> {
-    let _store = store::lock(home, store)?;
+    finish_with(home, store, op, |record| record)
+}
+
+/// [`finish`], applying `extra` under the Store's lock before writing.
+pub(crate) fn finish_with(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    extra: impl FnOnce(StoreRecord) -> StoreRecord,
+) -> Result<()> {
+    finish_with_stop(home, store, op, None, extra)
+}
+
+/// [`finish_with`], waking and returning `Stopped` when `stop` is raised
+/// while waiting on the Store's lock.
+pub(crate) fn finish_with_stop(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    stop: Option<&AtomicBool>,
+    extra: impl FnOnce(StoreRecord) -> StoreRecord,
+) -> Result<()> {
+    let _store = store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::of(home, store)?;
     if record.op().is_none_or(|held| held.id() != op.id()) {
         return Ok(());
     }
-    record.finish_op(op.name()).write(home)
+    extra(record.finish_op(op.name())).write(home)?;
+    Op::clear_ended_in_process(op.id());
+    Ok(())
+}
+
+/// Ends active `op` on Store `store` after a refusal: `uncertain` leaves `op`
+/// unowned and uncertain; `"Stopped"` settles `op` (at `refusal`'s phase when
+/// present) into `last_op` (`"stopped"`); any other refusal drops `op` or
+/// restores `previous`. Applies `extra` under the Store's lock on definite
+/// outcomes while `op.id()` still holds the record.
+pub(crate) fn end_refusal(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    refusal: &SdkRefusal,
+    uncertain: bool,
+    previous: Option<&Op>,
+    extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
+) -> Result<()> {
+    if uncertain {
+        leave(home, store, op, &refusal.message);
+        return Ok(());
+    }
+    let stopped = (refusal.code == "Stopped").then(|| {
+        let phase = refusal
+            .detail
+            .get_text("phase")
+            .unwrap_or_else(|| op.phase());
+        op.clone().at(phase)
+    });
+    let result = (|| {
+        let _store = if stopped.is_some() {
+            store::lock_brief(home, store)?
+        } else {
+            store::lock(home, store)?
+        };
+        let record = StoreRecord::of(home, store)?;
+        if record.op().is_none_or(|held| held.id() != op.id()) {
+            return Ok(());
+        }
+        let target = stopped.as_ref().unwrap_or(op);
+        let next = match &stopped {
+            Some(stopped) => record.settle_op_as(stopped, "stopped", layerfs_home::disk::now_ms()),
+            None => match previous {
+                Some(prev) => record.with(intent::FIELD, prev.to_record().clone()),
+                None => record.without(intent::FIELD),
+            },
+        };
+        extra(next, target).write(home)
+    })();
+    if stopped.is_some() {
+        match &result {
+            Ok(()) => Op::clear_ended_in_process(op.id()),
+            Err(_) => op.end_in_process(),
+        }
+    }
+    result
 }
 
 /// Clears `last_op` on Store `store` when it names `call` and no operation
@@ -214,7 +320,40 @@ fn unowned(op: Op) -> Op {
 /// drops it) while it is still the operation `id`: an operation never
 /// overwrites another's.
 pub fn replace(home: &Path, store: &str, id: &str, op: Option<&Op>) -> Result<()> {
-    let _store = store::lock(home, store)?;
+    replace_stop(home, store, id, op, None)
+}
+
+/// [`replace`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock.
+pub fn replace_stop(
+    home: &Path,
+    store: &str,
+    id: &str,
+    op: Option<&Op>,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    replace_locked(
+        home,
+        store,
+        id,
+        op,
+        store::lock_stoppable(home, store, stop)?,
+    )
+}
+
+/// [`replace`] using a brief lock wait for shutdown cleanup under lock
+/// contention.
+pub(crate) fn replace_brief(home: &Path, store: &str, id: &str, op: Option<&Op>) -> Result<()> {
+    replace_locked(home, store, id, op, store::lock_brief(home, store)?)
+}
+
+fn replace_locked(
+    home: &Path,
+    store: &str,
+    id: &str,
+    op: Option<&Op>,
+    _lock: impl Sized,
+) -> Result<()> {
     let record = StoreRecord::of(home, store)?;
     if record.op().is_none_or(|held| held.id() != id) {
         return Ok(());

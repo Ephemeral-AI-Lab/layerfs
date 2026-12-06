@@ -28,11 +28,11 @@ use crate::admin::record::intent;
 use crate::admin::record::settle::{self, Caller, Settled};
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
-use crate::backend::sqlite::family::{self, progress};
+use crate::backend::sqlite::family;
 use crate::Related;
 use layerfs_home::disk::paths;
-use layerfs_home::record::intent::Op;
-use layerfs_home::reply::events::Events;
+use layerfs_home::record::intent::{Op, Standing};
+use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
     upgrade_postgresql, upgrade_sqlite, UpgradeError, UpgradeReport, UpgradeRequest,
@@ -223,12 +223,6 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// The run entered `phase`: written to the operation, then sent.
-    fn at(&mut self, events: &mut Events<'_>, phase: &str) {
-        let _ = intent::advance(self.home, self.store, &mut self.op, phase);
-        progress(events, phase, None);
-    }
-
     /// The run ended with `outcome`: an answer drops the operation; a
     /// refusal puts back the upgrade it adopted (or drops it); an unknown
     /// outcome leaves it unresolved, with no owner.
@@ -254,8 +248,19 @@ impl Run<'_> {
             cancel,
             failpoint: crash_failpoint(),
         };
-        let report = upgrade_sqlite(&path, &request, &mut |phase| self.at(events, phase));
-        let phase = self.op.phase().to_owned();
+        let (home, store, op) = (self.home, self.store, &mut self.op);
+        let report = events.run_phased_with(
+            None,
+            |tx| {
+                upgrade_sqlite(&path, &request, &mut |phase| {
+                    let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
+                })
+            },
+            &mut |phase| {
+                let _ = intent::advance(home, store, op, phase);
+            },
+        );
+>>>>>>> theirs
         report
             .map(|report| answer(self.store, &report))
             .map_err(|error| refusal(error, &phase))
@@ -275,9 +280,19 @@ impl Run<'_> {
             cancel,
             failpoint: None,
         };
-        let report =
-            upgrade_postgresql(&url, &schema, &request, &mut |phase| self.at(events, phase));
-        let phase = self.op.phase().to_owned();
+        let (home, store, op) = (self.home, self.store, &mut self.op);
+        let report = events.run_phased_with(
+            None,
+            |tx| {
+                upgrade_postgresql(&url, &schema, &request, &mut |phase| {
+                    let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
+                })
+            },
+            &mut |phase| {
+                let _ = intent::advance(home, store, op, phase);
+            },
+        );
+>>>>>>> theirs
         report
             .map(|report| answer(self.store, &report))
             .map_err(|error| refusal(error, &phase))
@@ -319,10 +334,13 @@ impl Run<'_> {
                 }
             });
             let outcome = worker.call(WORKER_OP, request, &mut |event| {
-                let phase = event.get("progress").and_then(|p| p.get_text("phase"));
-                if let Some(phase) = phase {
-                    let _ = intent::advance(self.home, self.store, &mut self.op, phase);
-                    begun.store(true, Ordering::SeqCst);
+                let p = event.get("progress");
+                let alive = p.and_then(|p| p.get("alive_ms")).is_some();
+                if !alive {
+                    if let Some(phase) = p.and_then(|p| p.get_text("phase")) {
+                        let _ = intent::advance(self.home, self.store, &mut self.op, phase);
+                        begun.store(true, Ordering::SeqCst);
+                    }
                 }
                 events.event(event);
             });
@@ -483,13 +501,13 @@ pub fn in_worker(
         cancel: running.flag(),
         failpoint: crash_failpoint(),
     };
-    let mut current_phase = "check";
-    upgrade_sqlite(&file, &request, &mut |phase| {
-        current_phase = phase;
-        progress(&mut events, phase, None);
-    })
-    .map(|report| answer(store, &report))
-    .map_err(|error| refusal(error, current_phase))
+    let report = events.run_phased(None, |tx| {
+        upgrade_sqlite(&file, &request, &mut |phase| {
+            let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
+        })
+    });
+    report.map(|report| answer(store, &report)).map_err(refusal)
+>>>>>>> theirs
 }
 
 /// The worker's `store.cancel { op }`: sets the running upgrade's flag and

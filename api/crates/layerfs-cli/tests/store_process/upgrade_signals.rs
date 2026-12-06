@@ -432,7 +432,7 @@ fn one_signal_at_check_stops_and_exits_130() {
         );
         assert_eq!(
             detail.get_text("where"),
-            None,
+            Some(layerfs_home::names::HOST_MACHINE),
             "{refusal:?}"
         );
         assert!(file_bytes(&home) == before, "the file changed");

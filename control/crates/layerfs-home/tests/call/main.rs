@@ -1,4 +1,5 @@
 mod cursor;
+mod events;
 mod json_codec;
 mod json_stream;
 mod ordered_token;

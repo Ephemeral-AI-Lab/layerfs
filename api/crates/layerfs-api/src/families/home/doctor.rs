@@ -3,7 +3,7 @@
 //! `--full`, every level below (layerfs-project#227 D3). It changes
 //! nothing, not even a home that does not exist yet.
 use crate::dispatch::table::Kind::Bool;
-use crate::dispatch::table::{call, opt, Call, PROGRESS};
+use crate::dispatch::table::{call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, HOME};
 use layerfs_home::reply::outcome::Outcome;
@@ -20,7 +20,13 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&HOME);
+.form(&HOME)
+.phases(&[
+    phase("self"),
+    phase("machines"),
+    phase("stores"),
+    phase("buckets"),
+]);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     doctor::run(context, Id::home(), doctor::options(args))

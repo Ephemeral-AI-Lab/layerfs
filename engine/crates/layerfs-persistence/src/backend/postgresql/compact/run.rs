@@ -258,7 +258,12 @@ impl PostgresHandles {
         request: &CompactRequest,
         on_phase: &mut dyn FnMut(&'static str),
     ) -> HistoryResult<CompactReceipt> {
-        let mut metrics = RunMetrics::start(Some(0), on_phase);
+        let mut on_progress = |phase: &'static str, bytes: Option<(u64, u64)>| {
+            if bytes.is_none() {
+                on_phase(phase);
+            }
+        };
+        let mut metrics = RunMetrics::start(Some(0), &mut on_progress);
         let result = self.compact_measured(request, &mut metrics);
         metrics.finish(&result);
         result

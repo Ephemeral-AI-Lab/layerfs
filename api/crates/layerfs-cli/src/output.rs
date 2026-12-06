@@ -391,14 +391,13 @@ fn is_size(key: &str) -> bool {
 
 /// The progress phases whose `done` and `total` are bytes: a Store, a
 /// project's parts or an image sent to a machine (`send`), a Store move's
-/// `snapshot` and `verify` (each hashes the file), a backup's `hash`,
-/// `upload` and `download`, and the bytes `project.export` wrote
-/// (`export` and its last event `finalize`; an image copy's `export`
-/// carries no counts). Every other
-/// phase with counts counts steps or things: a doctor's, a create's,
-/// a start's, a remove's.
-const BYTE_PHASES: [&str; 8] = [
-    "send", "snapshot", "verify", "hash", "upload", "download", "export", "finalize",
+/// `snapshot` and `verify` (each hashes the file), a Store compaction's
+/// `build`, a backup's `hash`, `upload` and `download`, and the bytes
+/// `project.export` wrote (`export` and its last event `finalize`; an
+/// image copy's `export` carries no counts). Every other phase with counts
+/// counts steps or things: a doctor's, a create's, a start's, a remove's.
+const BYTE_PHASES: [&str; 9] = [
+    "send", "snapshot", "verify", "hash", "upload", "download", "export", "finalize", "build",
 ];
 
 /// One progress event as the terminal line shows it, `elapsed` seconds

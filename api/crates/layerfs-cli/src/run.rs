@@ -192,7 +192,10 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
                 let now = std::time::Instant::now();
                 let start = *progress_start.get_or_insert(now);
                 let elapsed = (now - start).as_secs_f64();
-                let status = output::progress_line(phase, done, total, elapsed);
+                let mut status = output::progress_line(phase, done, total, elapsed);
+                if let Some(alive_ms) = p.get_int("alive_ms") {
+                    status.push_str(&format!("  ({:.1}s)", alive_ms as f64 / 1000.0));
+                }
                 let len = status.chars().count();
                 let pad = if last_progress_len > len {
                     " ".repeat(last_progress_len - len)

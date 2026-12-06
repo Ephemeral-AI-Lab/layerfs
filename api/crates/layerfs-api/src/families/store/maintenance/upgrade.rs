@@ -3,7 +3,7 @@
 //! every Store call does; the `layerfs` command turns its first SIGINT or
 //! SIGTERM into the process-wide cancel request, read until `commit`.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form};
 use layerfs_home::names::StoreName;
 use layerfs_home::reply::outcome::Outcome;
@@ -35,7 +35,13 @@ pub(crate) const CALL: Call = call(
     "bring an older Store to the latest format, in place",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("check"),
+    phase("convert"),
+    phase("verify"),
+    phase("commit").commit(),
+]);
 
 /// Runs `store.upgrade`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

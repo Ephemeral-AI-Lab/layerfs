@@ -4,11 +4,12 @@
 //! calls take turns before the file lock, since `flock` is held per open
 //! file description. A thread that holds it takes it again at once, so a
 //! record writer can take it whether or not its caller already holds it.
-use crate::reply::outcome::{failed, refused};
+use crate::reply::outcome::{failed, refused, stopped};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -51,6 +52,15 @@ fn release(home: &Path) {
 
 /// Takes the lock of `home`, waiting up to [`WAIT`] for its holder.
 pub fn take(home: &Path) -> Result<HomeLock, SdkRefusal> {
+    take_stoppable(home, None)
+}
+
+/// Like [`take`], stopping at once with `Stopped` if `stop` is requested while waiting.
+pub fn take_stoppable(home: &Path, stop: Option<&AtomicBool>) -> Result<HomeLock, SdkRefusal> {
+    let is_stopped = || stop.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_stopped() {
+        return Err(stopped(None, false, None));
+    }
     let deadline = Instant::now() + WAIT;
     let home = home.to_owned();
     let me = std::thread::current().id();
@@ -65,12 +75,20 @@ pub fn take(home: &Path) -> Result<HomeLock, SdkRefusal> {
                 }
                 Some(_) => {}
             }
+            if is_stopped() {
+                return Err(stopped(None, false, None));
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(expired(&home));
             }
+            let slice = if stop.is_some() {
+                left.min(PAUSE)
+            } else {
+                left
+            };
             held = FREED
-                .wait_timeout(held, left)
+                .wait_timeout(held, slice)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -94,6 +112,10 @@ pub fn take(home: &Path) -> Result<HomeLock, SdkRefusal> {
         }
     };
     loop {
+        if is_stopped() {
+            release(&home);
+            return Err(stopped(None, false, None));
+        }
         match crate::lock::flock::try_lock(&file, true) {
             Ok(true) => {
                 return Ok(HomeLock {

@@ -3,7 +3,7 @@
 //! there).
 use super::get::facts;
 use crate::dispatch::table::Kind::{Image, Int, Name};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
@@ -43,6 +43,14 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .form(&FORM)
+.phases(&[
+    phase("inspect"),
+    phase("lock"),
+    phase("export"),
+    phase("send").bytes(),
+    phase("unpack"),
+    phase("start"),
+])
 .agent()
 .policy(Policy::NewSandbox);
 

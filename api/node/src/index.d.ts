@@ -14,7 +14,7 @@ export type WholeNumber = number | bigint;
 export type Size = WholeNumber | string;
 /** File content: text, or bytes. */
 export type Content = string | Uint8Array;
-/** Receives each progress update of the call. */
+/** Receives each progress update of the call (`{ phase, done, total, alive_ms? }`). */
 export type ProgressHandler = (progress: Value) => void;
 /** Receives command output as it is passed on: a string when the bytes are UTF-8, else a Buffer. */
 export type OutputHandler = (bytes: string | Buffer) => void;
@@ -86,6 +86,12 @@ export interface CallArg {
   repeat?: boolean;
   required?: boolean;
 }
+/** One progress phase of a call (`form.phases`), in order. */
+export interface CallPhase {
+  name: string;
+  commit: boolean;
+  bytes: boolean;
+}
 export interface CallSpec {
   family: string;
   call: string;
@@ -97,6 +103,7 @@ export interface CallSpec {
     with: { readonly [section: string]: { where: "own" | "item" | "top"; keys: readonly string[]; form?: CallForm } };
     paging: "cursor" | "line" | "byte" | null;
     progress: boolean;
+    phases?: readonly CallPhase[];
     quiet: boolean;
     profile: "agent" | "full";
   };

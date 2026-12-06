@@ -737,9 +737,11 @@ PostgreSQL `gc_op` outside the Store lock and recording `compaction` in
 adopted and settled under the engine's writer lane by the next `store compact`,
 which clears `compaction` from `leftovers` once confirmed clean
 ([`compact_report.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact_report.rs)).
-Progress phases, sent as each starts with null counts: `mark`, `build`,
-`verify`, `install` (SQLite; an `unchanged` run sends `mark` only), `mark`,
-`build`, `swap`, `cleanup` (PostgreSQL).
+Progress phases: `mark`, `build` (byte-counted on SQLite from retained pack
+bytes), `verify`, `install` (SQLite; an `unchanged` run sends `mark` only),
+and `mark`, `build`, `swap`, `cleanup` (PostgreSQL). Phases without byte
+counts emit `{ phase, done: null, total: null, alive_ms }` at most every 5 s
+while active.
 
 | Refusal | When | Next |
 | --- | --- | --- |
@@ -795,9 +797,9 @@ machine's worker, a PostgreSQL Store from this process. `outcome` is
 not changed; `steps` lists the steps applied (`["2->3"]`, `[]` when
 current) and `warnings` what failed after COMMIT (a busy checkpoint, a
 sidecar left, the confirming open), which never fails the call. Progress
-phases, sent as each starts with null counts: `check`, `convert`, `verify`,
-`commit` (SQLite), `check`, `convert` (PostgreSQL); `commit` is the point of
-no return.
+phases, sent as each starts with null counts (and `alive_ms` heartbeats at most
+every 5 s while a phase stays active): `check`, `convert`, `verify`, `commit`
+(SQLite), `check`, `convert` (PostgreSQL); `commit` is the point of no return.
 
 **Stop.** `store.upgrade` takes a per-call stop request (`Events::stopped()`,
 triggered in Node by `{ signal }`, and in the `layerfs` CLI by the first

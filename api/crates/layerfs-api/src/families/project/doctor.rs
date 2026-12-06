@@ -4,7 +4,7 @@
 //! `project verify` (D7), and `--full` is refused as an unknown option,
 //! with no alias.
 use crate::dispatch::table::Kind::Project;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, PROJECT};
 use layerfs_home::reply::outcome::Outcome;
@@ -22,7 +22,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&PROJECT);
+.form(&PROJECT)
+.phases(&[phase("self")]);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let project = args.get_text("project").unwrap_or("");

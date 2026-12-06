@@ -1,6 +1,6 @@
 //! `machine.create`: create a VM machine.
 use crate::dispatch::table::Kind::{Int, Name, Size, Text};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 #[cfg(feature = "machine")]
 use crate::dispatch::Context;
 use crate::dispatch::{Form, Policy};
@@ -45,7 +45,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .policy(Policy::Platform("platform"))
-.form(&FORM);
+.form(&FORM)
+.phases(&[phase("bundle"), phase("boot"), phase("worker")]);
 
 /// Runs `machine.create`: `{ phase, done, total }` events, phases
 /// `bundle`, `boot` and `worker`.

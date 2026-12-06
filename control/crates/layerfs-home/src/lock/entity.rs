@@ -5,11 +5,12 @@
 //! or a byte transfer, except the start lock across the start it guards:
 //! the `op` intent keeps other operations out meanwhile. A wait for a
 //! holder is bounded and is a readiness wait, not a retry.
-use crate::reply::outcome::{failed, refused};
+use crate::reply::outcome::{failed, refused, stopped};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a Store or Sandbox lock waits for its holder.
@@ -61,14 +62,20 @@ fn lock_until(
     wait: Duration,
     deadline: Instant,
     held: &str,
+    stop: Option<&AtomicBool>,
 ) -> Result<(), SdkRefusal> {
-    while !crate::lock::flock::try_lock(file, true).map_err(failed)? {
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(stopped(None, false, None));
+        }
+        if crate::lock::flock::try_lock(file, true).map_err(failed)? {
+            return Ok(());
+        }
         if Instant::now() >= deadline {
             return Err(unavailable(wait, held));
         }
         std::thread::sleep(PAUSE);
     }
-    Ok(())
 }
 
 fn same_inode(file: &File, path: &Path) -> Result<bool, SdkRefusal> {
@@ -86,18 +93,38 @@ fn same_inode(file: &File, path: &Path) -> Result<bool, SdkRefusal> {
 /// `wait`; past it the call is refused `Unavailable` with `held`, and
 /// nothing was changed.
 pub fn take(path: &Path, wait: Duration, held: &str) -> Result<EntityLock, SdkRefusal> {
+    take_stoppable(path, wait, held, None)
+}
+
+/// Like [`take`], stopping at once with `Stopped` if `stop` is requested while waiting.
+pub fn take_stoppable(
+    path: &Path,
+    wait: Duration,
+    held: &str,
+    stop: Option<&AtomicBool>,
+) -> Result<EntityLock, SdkRefusal> {
     let file = open_lock(path)?;
-    lock_until(&file, wait, Instant::now() + wait, held)?;
+    lock_until(&file, wait, Instant::now() + wait, held, stop)?;
     Ok(EntityLock(file))
 }
 
 /// Takes `path` like [`take`], verifying after locking that `path` still
 /// points to the locked inode so [`EntityLock::remove`] cannot race with waiters.
 pub fn take_current(path: &Path, wait: Duration, held: &str) -> Result<EntityLock, SdkRefusal> {
+    take_current_stoppable(path, wait, held, None)
+}
+
+/// Like [`take_current`], stopping at once with `Stopped` if `stop` is requested while waiting.
+pub fn take_current_stoppable(
+    path: &Path,
+    wait: Duration,
+    held: &str,
+    stop: Option<&AtomicBool>,
+) -> Result<EntityLock, SdkRefusal> {
     let deadline = Instant::now() + wait;
     for attempt in 0usize.. {
         let file = open_lock(path)?;
-        lock_until(&file, wait, deadline, held)?;
+        lock_until(&file, wait, deadline, held, stop)?;
         if same_inode(&file, path)? {
             return Ok(EntityLock(file));
         }

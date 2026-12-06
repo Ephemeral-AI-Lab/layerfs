@@ -167,20 +167,28 @@ worker's event as it came, `output(stream, bytes)` sends `{ stream, bytes }`. Ev
 the call's own thread, before it returns.
 
 Twenty calls declare the shared `PROGRESS` option (`on_progress`; CLI
-`--progress`) in their entries; `help --json` shows them as `progress: true`.
+`--progress`) in their entries; `help --json` and Node's `table` show them as
+`progress: true` and list their ordered `phases: [{ name, commit, bytes }]`
+under `form` (`commit` marks the atomic commit point; `bytes` marks phases
+whose `done` and `total` count bytes).
 `workspace.exec` alone also declares the `stdout` and `stderr` functions. A
 function never crosses into the library:
 [`guard/arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs)
 refuses one as a value.
 
 Every progress event is `{ phase, done, total }`; two kinds of call add a
-key. What `done` and `total` count depends on the call:
+key (`node` for doctors, `exec` for `workspace.exec`), and a phase without
+byte counts emits `{ phase, done: null, total: null, alive_ms }` at most every
+5 s (`HEARTBEAT_INTERVAL` = 3 s) while it runs so long phases such as `build`
+or `convert` visibly stay alive. What `done` and `total` count depends on the
+call:
 
 | Calls | `done`, `total` | Source |
 | --- | --- | --- |
 | `project.init`, `store.move`, `backup.create`, `backup.restore` | bytes while a phase moves bytes, else null | [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs), [`jobs/progress.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/progress.rs) |
 | `project.export` | `done` the bytes written so far, `total` always null (no prescan) | [`project/export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs) `phase_event` |
-| `store.compact`, `store.upgrade` | null: one event as each phase starts | [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs) |
+| `store.compact` | bytes during SQLite `build`, else null (periodic `alive_ms` heartbeats when a phase runs > 3 s) | [`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs), [`build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs) |
+| `store.upgrade` | null (`alive_ms` heartbeats at most every 5 s while a phase runs) | [`upgrade.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/upgrade.rs) |
 | `machine.start`, `machine.stop`, `machine.create`, `machine.remove`, `machine.load_image`, `sandbox.create`, `sandbox.remove` | the call's phases: `done` those finished, `total` how many there are (a copied image's `send` counts bytes) | [`src/lifecycle/progress.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/progress.rs) `Phases` |
 | `home.doctor`, `project.doctor`, `sandbox.doctor`, `machine.doctor`, `store.doctor` | things checked; each event adds `node`, the finished check | [`doctor/runner.rs`](../../../../control/crates/layerfs-inspect/src/doctor/runner.rs) `finished` |
 | `project.verify`, `store.verify` | `physical`, `structural`, `content`; `done` and `total` count work in the phase when known | [`layers.rs`](../../../../control/crates/layerfs-store/src/admin/verify/layers.rs) |

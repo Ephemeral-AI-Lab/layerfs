@@ -40,7 +40,7 @@ use crate::backend::sqlite::step_request::StoreStep;
 use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
 use layerfs_persistence::PostgresHandles;
@@ -324,10 +324,13 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
                     }
                 });
                 let outcome = worker.call(WORKER_OP, request, &mut |event| {
-                    let phase = event.get("progress").and_then(|p| p.get_text("phase"));
-                    if let Some(phase) = phase {
-                        marker.at(phase);
-                        begun.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let p = event.get("progress");
+                    let alive = p.and_then(|p| p.get("alive_ms")).is_some();
+                    if !alive {
+                        if let Some(phase) = p.and_then(|p| p.get_text("phase")) {
+                            marker.at(phase);
+                            begun.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                     events.event(event)
                 });
@@ -574,12 +577,6 @@ fn compact_sqlite(
     }
     let args = OpenArgs::in_root(&home, store, Some(record.to_record().clone()));
     let identity = identity::identity(&args)?;
-    let handles = SqliteHandles::open_writable(
-        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
-        &identity.binding,
-        identity.cursor_key,
-    )
-    .map_err(open_refusal)?;
     let (owner_pid_start, owner_pid_boot) = match layerfs_home::record::process::me() {
         Some((start, boot)) => (Some(start), Some(boot)),
         None => (None, None),
@@ -587,34 +584,59 @@ fn compact_sqlite(
     let op_id = gc_admission::op_id();
     let (owner_runtime, owner_boot) =
         gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
-    let mut last_phase = "mark".to_owned();
-    let receipt = handles
-        .compact_observed(
-            &CompactRequest {
-                op_id,
-                owner_pid: Some(std::process::id()),
-                owner_pid_start,
-                owner_pid_boot,
-                owner_runtime: Some(owner_runtime),
-                owner_boot: Some(owner_boot),
-                owner_live: Some(layerfs_home::record::process::recorded_owner_alive),
-                failpoint: crash_failpoint(),
-                stop: Some(stop),
-                ..CompactRequest::default()
-            },
-            &mut |phase| {
-                last_phase = phase.to_owned();
-                on_phase(phase);
-                progress(events, phase, None)
-            },
-        )
-        .map_err(|error| {
-            if matches!(error, layerfs_history::HistoryError::Stopped) {
-                return stopped(Some(&last_phase), false, None);
-            }
-            let refusal = lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id));
-            naming_live_run(refusal, &path)
-        })?;
+    let failpoint = crash_failpoint();
+    let receipt = events.run_phased_with(
+        None,
+        |tx| {
+            let handles = SqliteHandles::open_writable(
+                PersistenceConfig::sqlite(&path)
+                    .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+                &identity.binding,
+                identity.cursor_key,
+            )
+            .map_err(open_refusal)?;
+            let mut last_phase = "mark".to_owned();
+            handles
+                .compact_observed_progress(
+                    &CompactRequest {
+                        op_id,
+                        owner_pid: Some(std::process::id()),
+                        owner_pid_start,
+                        owner_pid_boot,
+                        owner_runtime: Some(owner_runtime),
+                        owner_boot: Some(owner_boot),
+                        owner_live: Some(layerfs_home::record::process::recorded_owner_alive),
+                        failpoint,
+                        stop: Some(stop),
+                        ..CompactRequest::default()
+                    },
+                    &mut |phase, bytes| {
+                        if last_phase != phase {
+                            last_phase.clear();
+                            last_phase.push_str(phase);
+                        }
+                        let update = match bytes {
+                            Some((done, total)) => PhaseUpdate::Bytes {
+                                phase: phase.to_owned(),
+                                done,
+                                total: Some(total),
+                            },
+                            None => PhaseUpdate::Phase(phase.to_owned()),
+                        };
+                        let _ = tx.send(update);
+                    },
+                )
+                .map_err(|error| {
+                    if matches!(error, layerfs_history::HistoryError::Stopped) {
+                        return stopped(Some(&last_phase), false, None);
+                    }
+                    let refusal =
+                        lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id));
+                    naming_live_run(refusal, &path)
+                })
+        },
+        on_phase,
+    )?;
     Ok(crate::admin::maintenance::compact_report::compact_report(
         store, &receipt,
     ))
@@ -651,8 +673,6 @@ fn compact_postgresql(
     let selection = postgresql::open::selection(&url, schema, synchronous_commit);
     let mut marker = Marker::begin(home, store);
     let outcome: Outcome = (|| {
-        let handles = PostgresHandles::open_writable(&selection, &id.binding, id.cursor_key)
-            .map_err(open_refusal)?;
         let (owner_pid_start, owner_pid_boot) = match layerfs_home::record::process::me() {
             Some((start, boot)) => (Some(start), Some(boot)),
             None => (None, None),
@@ -660,31 +680,43 @@ fn compact_postgresql(
         let op_id = gc_admission::op_id();
         let (owner_runtime, owner_boot) =
             gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
-        let mut last_phase = "mark".to_owned();
-        let receipt = handles
-            .compact_observed(
-                &CompactRequest {
-                    op_id,
-                    owner_pid: Some(std::process::id()),
-                    owner_pid_start,
-                    owner_pid_boot,
-                    owner_runtime: Some(owner_runtime),
-                    owner_boot: Some(owner_boot),
-                    stop: Some(events.stop().share()),
-                    ..CompactRequest::default()
-                },
-                &mut |phase| {
-                    last_phase = phase.to_owned();
-                    marker.at(phase);
-                    progress(events, phase, None)
-                },
-            )
-            .map_err(|error| {
-                if matches!(error, layerfs_history::HistoryError::Stopped) {
-                    return stopped(Some(&last_phase), false, None);
-                }
-                lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
-            })?;
+        let stop = events.stop().share();
+        let receipt = events.run_phased_with(
+            None,
+            |tx| {
+                let handles =
+                    PostgresHandles::open_writable(&selection, &id.binding, id.cursor_key)
+                        .map_err(open_refusal)?;
+                let mut last_phase = "mark".to_owned();
+                handles
+                    .compact_observed(
+                        &CompactRequest {
+                            op_id,
+                            owner_pid: Some(std::process::id()),
+                            owner_pid_start,
+                            owner_pid_boot,
+                            owner_runtime: Some(owner_runtime),
+                            owner_boot: Some(owner_boot),
+                            stop: Some(stop),
+                            ..CompactRequest::default()
+                        },
+                        &mut |phase| {
+                            if last_phase != phase {
+                                last_phase.clear();
+                                last_phase.push_str(phase);
+                            }
+                            let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
+                        },
+                    )
+                    .map_err(|error| {
+                        if matches!(error, layerfs_history::HistoryError::Stopped) {
+                            return stopped(Some(&last_phase), false, None);
+                        }
+                        lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
+                    })
+            },
+            &mut |phase| marker.at(phase),
+        )?;
         Ok(crate::admin::maintenance::compact_report::compact_report(
             store, &receipt,
         ))
