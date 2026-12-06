@@ -506,7 +506,7 @@ fn concurrent_restores_under_a_new_name() {
     let hidden: Vec<_> = std::fs::read_dir(home.join("store"))
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".restore-"))
         .collect();
     assert!(hidden.is_empty(), "{hidden:?}");
     for dir in [home, folder] {

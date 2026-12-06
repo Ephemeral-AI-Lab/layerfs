@@ -96,6 +96,9 @@ pub fn run(root: &Path, frame: &StepFrame) -> Outcome {
 pub fn run_observed(root: &Path, frame: &StepFrame, progress: &mut dyn FnMut(u64, u64)) -> Outcome {
     let store = frame.store.as_str();
     layerfs_home::names::StoreName::parse(store)?;
+    let _step_lock = takes_step_lock(&frame.step)
+        .then(|| take_step_lock(root, store))
+        .transpose()?;
     let file = paths::store_file(root, store);
     let incoming = with_suffix(&file, ".incoming");
     // a compaction running here (its caller's lease may be gone after a
@@ -373,7 +376,39 @@ pub fn run_observed(root: &Path, frame: &StepFrame, progress: &mut dyn FnMut(u64
             if existed {
                 std::fs::remove_dir_all(&dir).map_err(failed)?;
             }
+            if let Some((path, lock)) = _step_lock {
+                lock.remove(&path)?;
+            }
             Ok(SdkValue::map([("removed", SdkValue::Bool(existed))]))
         }
     }
+}
+
+fn takes_step_lock(step: &StoreStep) -> bool {
+    match step {
+        StoreStep::Stat | StoreStep::Heads | StoreStep::CompactOp | StoreStep::Read { .. } => false,
+        StoreStep::Create
+        | StoreStep::Snapshot
+        | StoreStep::Stage
+        | StoreStep::Unstage
+        | StoreStep::Write { .. }
+        | StoreStep::Verify { .. }
+        | StoreStep::Install
+        | StoreStep::Retire
+        | StoreStep::Remove => true,
+    }
+}
+
+fn take_step_lock(
+    root: &Path,
+    store: &str,
+) -> Result<(PathBuf, layerfs_home::lock::entity::EntityLock), SdkRefusal> {
+    let path = paths::store_steps_lock(root, store);
+    if let Some(parent) = path.parent() {
+        layerfs_home::disk::private_dir(parent)?;
+    }
+    let held = format!("another Store {store} step held its lock");
+    let lock =
+        layerfs_home::lock::entity::take_current(&path, layerfs_home::lock::entity::WAIT, &held)?;
+    Ok((path, lock))
 }

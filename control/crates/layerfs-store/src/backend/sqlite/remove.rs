@@ -8,7 +8,7 @@ use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::{Op, Standing};
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// `store.remove`: deletes a sqlite Store wherever it is, with every project
@@ -141,9 +141,30 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     }
     let _lock = layerfs_home::lock::home::take(home)?;
     let _store = store::lock(home, name)?;
-    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
-    layerfs_home::record::generation::moved(home);
+    remove_store_dir(home, name)?;
     Ok(answer(name, Vec::new()))
+}
+
+fn remove_store_dir(home: &Path, name: &str) -> Result<(), SdkRefusal> {
+    let steps_lock = paths::store_steps_lock(home, name);
+    let held_steps = match std::fs::symlink_metadata(&steps_lock) {
+        Ok(_) => {
+            let held = format!("another Store {name} step held its lock");
+            Some(layerfs_home::lock::entity::take_current(
+                &steps_lock,
+                layerfs_home::lock::entity::WAIT,
+                &held,
+            )?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(failed(error)),
+    };
+    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
+    if let Some(lock) = held_steps {
+        lock.remove(&steps_lock)?;
+    }
+    layerfs_home::record::generation::moved(home);
+    Ok(())
 }
 
 /// What a remove answers: `left` (each sentence about what may remain)
@@ -199,8 +220,7 @@ fn forget_on_nameless(
             .filter(|l| l.on != machine)
             .map(|l| l.on)
             .collect();
-    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
-    layerfs_home::record::generation::moved(home);
+    remove_store_dir(home, name)?;
     let on = layerfs_machine::record::machine::MachineRecord::read(home, machine)?;
     let mut left = vec![match on.is_some_and(|record| record.nameless()) {
         true => format!(

@@ -42,6 +42,7 @@ home](#the-root-and-its-home) says where a call looks for its home.
                  backup.lock  backup.staging  store.sqlite.backup
                  open/<pid>   one lease per process using the Store
                  project/<p>/record.json
+   store/.<s>.steps.lock      per-Store step lock (outside store/<s>/)
    sandbox/<n>/  record.json  lock  serve.lock   (records layout 4)
                  daemon/<s>/record.json  daemon/<s>/control.json (0600)
                               one per Store a daemon of runs in it
@@ -56,6 +57,7 @@ home](#the-root-and-its-home) says where a call looks for its home.
  /layerfs/data/               a machine's data root: its worker's root
    store/<s>/    record.json (name and kind)  store.sqlite
                  store.sqlite.incoming  store.sqlite.backup
+   store/.<s>.steps.lock      per-Store step lock (outside store/<s>/)
    sandbox/<n>/  as in a home, for the Sandboxes its worker serves
    run/          a home's run root (machine/<host>/run/), at the top
    incoming/init-<16 hex>/    a project.init's folder copy, while it runs
@@ -256,6 +258,7 @@ is the home or a worker's root.
 | `machine/<m>/forward.log`, `forward.1.log` | the stderr of each detached `ssh -N -L` a `lima` machine's forwards run. Lima's `ssh.config` is not here: it stays in Lima's own instance folder and is only read | with the machine's folder, at `machine.remove` | [`setup/forward.rs`](../../../../control/crates/layerfs-machine/src/setup/forward.rs), [`lima/status.rs`](../../../../control/crates/layerfs-machine/src/platform/lima/status.rs) `tunnel` |
 | `machine/docker/worker.log.ended` | a copy of an ended worker's log, taken out of its stopped container | in the call that read it | [`docker/lifecycle.rs`](../../../../control/crates/layerfs-machine/src/platform/docker/lifecycle.rs) `ended` |
 | `<home>/run/image-lock/<machine>/<hex>.lock`, `<hex>.json` | one copy of an image on one machine: the `flock` it holds to its end, and its owner record (`pid`, `pid_start`, `pid_boot`, machine, image, since, `since_ms`, and `phase` once the copy names one: `export`, `send`, `unpack`), which `machine.images` reads for a copy's `busy` item, never testing the `flock`; the folder itself is the prune gate, an exclusive `flock` `machine.prune` holds while it runs and a copy passes before it writes | both end with the copy, and the next copy overwrites a record an owner left by dying; `machine.remove` deletes the machine's folder | [`lock.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/lock.rs) `ImageLock`, `PruneGate` |
+| `<root>/store/.<s>.steps.lock` | `store.file` mutating, snapshot and verify steps (`flock`, 120 s wait) | `StoreStep::Remove` and `store.remove` | [`sqlite/step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs), [`sqlite/remove.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/remove.rs) |
 | `<root>/store/<s>/store.sqlite.incoming` | the receiving side of a `store.move` | renamed to `store.sqlite` at install | [`sqlite/step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) |
 | `store/<s>/backup.lock` | `backup.create`, which holds its `flock` to its end | never; the file stays | [`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs) `Creating` |
 | `<root>/store/<s>/store.sqlite.backup`; `store/<s>/backup.staging` | `backup.create`: the snapshot staged beside the Store's file, and in the home the copy fetched from a worker | when the create ends | same, [`sqlite/step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) `Stage`, `Unstage` |

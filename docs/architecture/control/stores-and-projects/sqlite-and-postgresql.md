@@ -64,7 +64,10 @@ its own operation; on a host with no such machine every move is
 
 Steps run in the caller's process for the host machine and in the machine's worker
 (`store.file`, decoded once into `StepFrame`) for every other machine.
-Paths come from the root and the Store's name only. A step that reads,
+Paths come from the root and the Store's name only. `Create`, `Snapshot`,
+`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove`
+serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
+removed by `Remove` and `store.remove`. A step that reads,
 replaces or deletes the file first closes this process's open copy; a call
 running on it is `InUse`
 ([`step_request.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_request.rs)).
