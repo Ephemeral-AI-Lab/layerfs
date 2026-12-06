@@ -181,6 +181,7 @@ fn fixture(tag: &str) -> (PathBuf, PathBuf, u64, Vec<(String, String)>) {
     std::fs::write(source.join("a.txt"), b"the retained bytes\n").unwrap();
     call(&home, &["store", "create", "s"]);
     call(&home, &["project", "init", "s/p", source.to_str().unwrap()]);
+    call(&home, &["branch", "fork", "s/p", "check-mount", "main"]);
     call(&home, &["branch", "fork", "s/p", "dev", "main"]);
     // A large blob so its pack is wholly dead once `dev` is soft-removed, and
     // large enough that the rebuild threshold (`dead >= 10% of total`) holds.
@@ -287,9 +288,12 @@ fn exercise(arm: Arm) {
                 path: "/a.txt",
                 expected_text: Some("the retained bytes\n"),
             }),
-            mount: MountCheck::NotApplicable(
-                "workspace mount deferred until after compact recovery to preserve generation",
-            ),
+            mount: MountCheck::HostExisting {
+                project: "s/p",
+                branch: "check-mount",
+                verify_path: Some("/a.txt"),
+                verify_text: Some("the retained bytes\n"),
+            },
             leftovers: None,
         },
     );

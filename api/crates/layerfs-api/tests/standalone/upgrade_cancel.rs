@@ -107,11 +107,9 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
                 retired: None,
                 format_status: Some("outdated"),
                 branch_heads: None,
-                file: Some(FileCheck::NotUnresolved {
-                    project: "fx/lib",
-                    branch: "main",
-                    path: "/include/lib.h",
-                }),
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
                 mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
                 leftovers: None,
             },

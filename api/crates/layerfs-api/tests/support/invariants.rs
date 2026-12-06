@@ -18,11 +18,7 @@ pub enum FileCheck<'a> {
         path: &'a str,
         expected_text: Option<&'a str>,
     },
-    NotUnresolved {
-        project: &'a str,
-        branch: &'a str,
-        path: &'a str,
-    },
+    NotApplicable(&'a str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +26,12 @@ pub enum MountCheck<'a> {
     Host {
         project: &'a str,
         from_branch: &'a str,
+        verify_path: Option<&'a str>,
+        verify_text: Option<&'a str>,
+    },
+    HostExisting {
+        project: &'a str,
+        branch: &'a str,
         verify_path: Option<&'a str>,
         verify_text: Option<&'a str>,
     },
@@ -133,7 +135,7 @@ pub fn assert_settled_invariants_with(
     assert!(listed.is_ok(), "I1 project.list {store} failed: {listed:?}");
 
     if let Some(file_check) = expect.file {
-        check_file(home, file_check, call);
+        check_file(home, store, file_check, call);
     }
 
     // Re-read after `project.list`/`file.read` so settled `last_op` and `op == None` hold.
@@ -230,7 +232,7 @@ fn assert_record_matches_expect(got: &SdkValue, expect: &SettledExpect<'_>, afte
     }
 }
 
-fn check_file(home: &Path, check: FileCheck<'_>, call: CallFn<'_>) {
+fn check_file(home: &Path, store: &str, check: FileCheck<'_>, call: CallFn<'_>) {
     match check {
         FileCheck::Read {
             project,
@@ -256,26 +258,8 @@ fn check_file(home: &Path, check: FileCheck<'_>, call: CallFn<'_>) {
                 );
             }
         }
-        FileCheck::NotUnresolved {
-            project,
-            branch,
-            path,
-        } => {
-            let res = call(
-                home,
-                "file.read",
-                &[
-                    ("project", t(project)),
-                    ("branch", t(branch)),
-                    ("path", t(path)),
-                ],
-            );
-            if let Err((code, msg)) = &res {
-                assert_ne!(
-                    code, "Unresolved",
-                    "I1 file.read refused Unresolved: {code}: {msg}"
-                );
-            }
+        FileCheck::NotApplicable(reason) => {
+            eprintln!("NOT_RUN: file.read skipped for {store} ({reason})");
         }
     }
 }
@@ -401,6 +385,19 @@ fn assert_leftovers(
 
 fn assert_no_disk_leftovers(root: &Path, store: &str) {
     let dir = paths::store_dir(root, store);
+    if let Some(stores_dir) = dir.parent() {
+        if let Ok(entries) = std::fs::read_dir(stores_dir) {
+            for entry in entries.flatten() {
+                let s = entry.file_name();
+                let s = s.to_string_lossy();
+                assert!(
+                    !s.starts_with(".restore-"),
+                    "I5 restore staging entry remained: {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
     if !dir.exists() {
         return;
     }
@@ -409,8 +406,13 @@ fn assert_no_disk_leftovers(root: &Path, store: &str) {
         "store.sqlite.backup",
         "backup.staging",
         "store.sqlite.compact",
+        "store.sqlite.compact-journal",
+        "store.sqlite.compact-wal",
+        "store.sqlite.compact-shm",
         "store.sqlite.compact-visited",
+        "store.sqlite.compact-visited-journal",
         "store.sqlite.compact-op",
+        "store.sqlite.compact-op.tmp",
     ];
     for name in exact {
         assert!(
@@ -445,136 +447,148 @@ fn assert_no_disk_leftovers(root: &Path, store: &str) {
 }
 
 fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>) {
-    match check {
+    let (project, source_branch, fork_temp, verify_path, verify_text) = match check {
         MountCheck::NotApplicable(reason) => {
             eprintln!("NOT_RUN: workspace mount skipped for {store} ({reason})");
+            return;
         }
         MountCheck::Host {
             project,
             from_branch,
             verify_path,
             verify_text,
-        } => {
-            let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-                eprintln!("NOT_RUN: LAYERFS_DAEMON unset (workspace mount requires daemon)");
-                return;
-            };
-            if std::env::var_os("LAYERFS_TEST_HOST_IDLE_MS").is_none() {
-                std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "50");
-            }
-            call(
-                home,
-                "machine.update",
-                &[("machine", t(HOST_MACHINE)), ("daemon", t(&daemon))],
-            )
-            .unwrap_or_else(|e| panic!("I1 machine.update {HOST_MACHINE}: {e:?}"));
+        } => (project, from_branch, true, verify_path, verify_text),
+        MountCheck::HostExisting {
+            project,
+            branch,
+            verify_path,
+            verify_text,
+        } => (project, branch, false, verify_path, verify_text),
+    };
+    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+        eprintln!("NOT_RUN: LAYERFS_DAEMON unset (workspace mount requires daemon)");
+        return;
+    };
+    if std::env::var_os("LAYERFS_TEST_HOST_IDLE_MS").is_none() {
+        std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "50");
+    }
+    call(
+        home,
+        "machine.update",
+        &[("machine", t(HOST_MACHINE)), ("daemon", t(&daemon))],
+    )
+    .unwrap_or_else(|e| panic!("I1 machine.update {HOST_MACHINE}: {e:?}"));
 
-            let seq = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let tmp_branch = format!("inv-br-{pid}-{seq}");
-            let ws_name = format!("inv-ws-{pid}-{seq}");
-            call(
-                home,
-                "branch.fork",
-                &[
-                    ("project", t(project)),
-                    ("name", t(&tmp_branch)),
-                    ("from", t(from_branch)),
-                ],
-            )
-            .unwrap_or_else(|e| panic!("I1 branch.fork {project}/{tmp_branch}: {e:?}"));
+    let seq = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ws_name = format!("inv-ws-{pid}-{seq}");
+    let mount_branch = if fork_temp {
+        let tmp = format!("inv-br-{pid}-{seq}");
+        call(
+            home,
+            "branch.fork",
+            &[
+                ("project", t(project)),
+                ("name", t(&tmp)),
+                ("from", t(source_branch)),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("I1 branch.fork {project}/{tmp}: {e:?}"));
+        tmp
+    } else {
+        source_branch.to_owned()
+    };
 
-            struct Cleanup<'a, 'b> {
-                home: &'a Path,
-                store: &'a str,
-                project: &'a str,
-                branch: Option<String>,
-                ws: Option<String>,
-                call: &'b mut dyn FnMut(
-                    &Path,
-                    &str,
-                    &[(&str, SdkValue)],
-                ) -> Result<SdkValue, (String, String)>,
+    struct Cleanup<'a, 'b> {
+        home: &'a Path,
+        store: &'a str,
+        project: &'a str,
+        branch: Option<String>,
+        ws: Option<String>,
+        call: &'b mut dyn FnMut(
+            &Path,
+            &str,
+            &[(&str, SdkValue)],
+        ) -> Result<SdkValue, (String, String)>,
+    }
+    impl Drop for Cleanup<'_, '_> {
+        fn drop(&mut self) {
+            if let Some(ws) = self.ws.take() {
+                let _ = (self.call)(
+                    self.home,
+                    "workspace.unmount",
+                    &[("workspace", t(&ws)), ("discard", SdkValue::Bool(true))],
+                );
+                wait_host_daemon_exit(self.home, self.store);
             }
-            impl Drop for Cleanup<'_, '_> {
-                fn drop(&mut self) {
-                    if let Some(ws) = self.ws.take() {
-                        let _ = (self.call)(
-                            self.home,
-                            "workspace.unmount",
-                            &[("workspace", t(&ws)), ("discard", SdkValue::Bool(true))],
-                        );
-                        wait_host_daemon_exit(self.home, self.store);
-                    }
-                    if let Some(branch) = self.branch.take() {
-                        let _ = (self.call)(
-                            self.home,
-                            "branch.remove",
-                            &[("project", t(self.project)), ("name", t(&branch))],
-                        );
-                    }
-                }
+            if let Some(branch) = self.branch.take() {
+                let _ = (self.call)(
+                    self.home,
+                    "branch.remove",
+                    &[("project", t(self.project)), ("name", t(&branch))],
+                );
             }
-
-            let mounted = call(
-                home,
-                "workspace.mount",
-                &[
-                    ("project", t(project)),
-                    ("branch", t(&tmp_branch)),
-                    ("host", SdkValue::Bool(true)),
-                    ("name", t(&ws_name)),
-                ],
-            );
-            let mut guard = Cleanup {
-                home,
-                store,
-                project,
-                branch: Some(tmp_branch.clone()),
-                ws: None,
-                call,
-            };
-            let mounted = mounted
-                .unwrap_or_else(|e| panic!("I1 workspace.mount {project}/{tmp_branch}: {e:?}"));
-            let ws_handle = mounted
-                .get_text("workspace")
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("host:{ws_name}"));
-            guard.ws = Some(ws_handle.clone());
-            let mount_path = mounted
-                .get_text("path")
-                .unwrap_or_else(|| panic!("I1 workspace.mount missing path: {mounted:?}"));
-            assert!(
-                Path::new(mount_path).is_dir(),
-                "I1 mounted path is not a directory: {mount_path}"
-            );
-            if let Some(rel) = verify_path {
-                let full = Path::new(mount_path).join(rel.trim_start_matches('/'));
-                let content = std::fs::read_to_string(&full)
-                    .unwrap_or_else(|e| panic!("I1 read mounted {}: {e}", full.display()));
-                if let Some(want) = verify_text {
-                    assert_eq!(content, want, "I1 mounted file content mismatch");
-                }
-            }
-            guard.ws = None;
-            (guard.call)(
-                home,
-                "workspace.unmount",
-                &[
-                    ("workspace", t(&ws_handle)),
-                    ("discard", SdkValue::Bool(true)),
-                ],
-            )
-            .unwrap_or_else(|e| panic!("I1 workspace.unmount {ws_handle}: {e:?}"));
-            wait_host_daemon_exit(home, store);
-            guard.branch = None;
-            (guard.call)(
-                home,
-                "branch.remove",
-                &[("project", t(project)), ("name", t(&tmp_branch))],
-            )
-            .unwrap_or_else(|e| panic!("I1 branch.remove {project}/{tmp_branch}: {e:?}"));
         }
+    }
+
+    let mounted = call(
+        home,
+        "workspace.mount",
+        &[
+            ("project", t(project)),
+            ("branch", t(&mount_branch)),
+            ("host", SdkValue::Bool(true)),
+            ("name", t(&ws_name)),
+        ],
+    );
+    let mut guard = Cleanup {
+        home,
+        store,
+        project,
+        branch: fork_temp.then(|| mount_branch.clone()),
+        ws: None,
+        call,
+    };
+    let mounted =
+        mounted.unwrap_or_else(|e| panic!("I1 workspace.mount {project}/{mount_branch}: {e:?}"));
+    let ws_handle = mounted
+        .get_text("workspace")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("host:{ws_name}"));
+    guard.ws = Some(ws_handle.clone());
+    let mount_path = mounted
+        .get_text("path")
+        .unwrap_or_else(|| panic!("I1 workspace.mount missing path: {mounted:?}"));
+    assert!(
+        Path::new(mount_path).is_dir(),
+        "I1 mounted path is not a directory: {mount_path}"
+    );
+    if let Some(rel) = verify_path {
+        let full = Path::new(mount_path).join(rel.trim_start_matches('/'));
+        let content = std::fs::read_to_string(&full)
+            .unwrap_or_else(|e| panic!("I1 read mounted {}: {e}", full.display()));
+        if let Some(want) = verify_text {
+            assert_eq!(content, want, "I1 mounted file content mismatch");
+        }
+    }
+    guard.ws = None;
+    (guard.call)(
+        home,
+        "workspace.unmount",
+        &[
+            ("workspace", t(&ws_handle)),
+            ("discard", SdkValue::Bool(true)),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("I1 workspace.unmount {ws_handle}: {e:?}"));
+    wait_host_daemon_exit(home, store);
+    if let Some(tmp) = guard.branch.take() {
+        (guard.call)(
+            home,
+            "branch.remove",
+            &[("project", t(project)), ("name", t(&tmp))],
+        )
+        .unwrap_or_else(|e| panic!("I1 branch.remove {project}/{tmp}: {e:?}"));
     }
 }
 

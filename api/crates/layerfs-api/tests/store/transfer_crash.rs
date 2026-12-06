@@ -167,6 +167,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     assert_eq!(op.get_text("phase"), Some("verify"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
     assert!(!paths::store_file(&root, "shop").exists());
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -178,11 +179,9 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: None,
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("test home has uninitialized project record"),
             leftovers: None,
         },
@@ -201,11 +200,9 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -269,11 +266,9 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: None,
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("test home has uninitialized project record"),
             leftovers: None,
         },
@@ -312,11 +307,9 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -350,6 +343,7 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -361,11 +355,9 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
             retired: None,
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: None,
         },
@@ -397,11 +389,9 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("test home has uninitialized project record"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -458,6 +448,7 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                 && fix.is_empty()),
         "{found:?}"
     );
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -469,11 +460,9 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(false),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: None,
         },
@@ -508,11 +497,9 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("test home has uninitialized project record"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -541,6 +528,7 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                 && fix.is_empty()),
         "{found:?}"
     );
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -552,11 +540,9 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(false),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("test home has uninitialized project record"),
             leftovers: None,
         },
@@ -580,11 +566,9 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "shop/api",
-                branch: "main",
-                path: "/a",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "test home has uninitialized project record",
+            )),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),

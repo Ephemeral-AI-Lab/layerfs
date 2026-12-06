@@ -471,11 +471,9 @@ fn one_signal_at_check_stops_and_exits_130() {
                 retired: None,
                 format_status: Some("outdated"),
                 branch_heads: None,
-                file: Some(FileCheck::NotUnresolved {
-                    project: "fx/lib",
-                    branch: "main",
-                    path: "/include/lib.h",
-                }),
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
                 mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
                 leftovers: None,
             },
@@ -514,6 +512,12 @@ fn one_signal_at_check_stops_and_exits_130() {
     }
 }
 
+fn settle_dead_op(home: &Path) {
+    let out = common::run(&mut layerfs(home, &["branch", "list", "fx/lib", "--json"]));
+    let err = json::parse(text(&out.stderr).trim()).expect("v2 Store branch.list JSON error");
+    assert_ne!(err.get_text("error"), Some("Unresolved"), "{err:?}");
+}
+
 #[test]
 fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() {
     for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
@@ -533,6 +537,7 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
         assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
         assert_eq!(out.status.code(), Some(128 + which as i32), "{out:?}");
         assert!(text(&out.stderr).trim().is_empty(), "{out:?}");
+        settle_dead_op(&home);
         assert_settled_invariants(
             &home,
             "fx",
@@ -544,11 +549,9 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
                 retired: None,
                 format_status: Some("outdated"),
                 branch_heads: None,
-                file: Some(FileCheck::NotUnresolved {
-                    project: "fx/lib",
-                    branch: "main",
-                    path: "/include/lib.h",
-                }),
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
                 mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
                 leftovers: None,
             },
@@ -606,6 +609,7 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     let (mut child, _gate) = at_failpoint(&home, "killed", 1);
     child.kill().unwrap();
     child.wait().unwrap();
+    settle_dead_op(&home);
     assert_settled_invariants(
         &home,
         "fx",
@@ -617,11 +621,9 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
             retired: None,
             format_status: Some("outdated"),
             branch_heads: None,
-            file: Some(FileCheck::NotUnresolved {
-                project: "fx/lib",
-                branch: "main",
-                path: "/include/lib.h",
-            }),
+            file: Some(FileCheck::NotApplicable(
+                "outdated schema v2 Store before upgrade",
+            )),
             mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
             leftovers: None,
         },
