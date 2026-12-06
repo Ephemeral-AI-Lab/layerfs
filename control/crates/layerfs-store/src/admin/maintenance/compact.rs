@@ -291,6 +291,9 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     settle::touch_stoppable(&home, store, Caller::Compact, Some(&stop_flag))
         .map_err(map_stop)
         .inspect_err(note_refusal)?;
+    settle::clean(&home, store)
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
     settle::clean_init_staged(&home, store, None).inspect_err(note_refusal)?;
     crate::data::project::export::sweep_dead_staging(&home, store, None);
     crate::data::project::record::settle::settle_store_projects(&home, store)

@@ -5,7 +5,7 @@
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
-use crate::backend::sqlite::family::{begin, ended, step_on};
+use crate::backend::sqlite::family::{ended, step_on};
 use crate::backend::sqlite::step_request::StoreStep;
 use crate::data::project::record::restored::Records;
 use crate::Related;
@@ -571,7 +571,7 @@ fn check_held(record: &StoreRecord, store: &str, held: Option<&Op>) -> Result<()
 pub fn clean_items(
     home: &Path,
     store: &str,
-    related: Related,
+    _related: Related,
     held: Option<&Op>,
     items: &[Pending],
 ) -> Result<()> {
@@ -646,9 +646,14 @@ pub fn clean_items(
         if held.is_some_and(Op::uncertain) {
             op = op.as_uncertain();
         }
-        begin(home, store, &op, related, |now| {
-            check_held(now, store, held)?;
-            let still_pending = pending_cleanups(now)
+        {
+            // Serialize against concurrent Store moves/restores without checking active-machine
+            // leases/Sandboxes, since leftover bytes live on an inactive machine.
+            let _store = store::lock(home, store)?;
+            let now = StoreRecord::of(home, store)?;
+            now.admit_machine(home)?;
+            check_held(&now, store, held)?;
+            let still_pending = pending_cleanups(&now)
                 .iter()
                 .any(|p| p.on == item.on && p.kind == item.kind)
                 || held.is_some_and(|h| item.by.as_deref() == Some(h.id()));
@@ -658,8 +663,8 @@ pub fn clean_items(
                     format!("Store {store} changed meanwhile; nothing was deleted"),
                 ));
             }
-            Ok(())
-        })?;
+            now.with(op::FIELD, op.to_record().clone()).write(home)?;
+        }
         let step_result = match (&mut executor, item.kind) {
             (Executor::Local, Kind::Partial) => remove_local_incoming(home, store),
             (Executor::Local, _) => {
@@ -698,9 +703,26 @@ pub fn clean_items(
 
 /// Deletes recorded leftover bytes on `store`; fails without changing `op` when
 /// no cleanup could run.
-pub(crate) fn clean(home: &Path, store: &str, related: Related) -> Result<()> {
+pub(crate) fn clean(home: &Path, store: &str) -> Result<()> {
+    clean_matching(home, store, |_| true)
+}
+
+/// Like [`clean`], skipping `BackupStaged` for callers that already hold `Creating`.
+pub(crate) fn clean_non_backup(home: &Path, store: &str) -> Result<()> {
+    clean_matching(home, store, |item| item.kind != Kind::BackupStaged)
+}
+
+fn clean_matching(home: &Path, store: &str, keep: impl Fn(&Pending) -> bool) -> Result<()> {
     let initial = StoreRecord::of(home, store)?;
     initial.unheld()?;
-    let items = pending_cleanups(&initial);
-    clean_items(home, store, related, None, &items)
+    let items: Vec<Pending> = pending_cleanups(&initial)
+        .into_iter()
+        .filter(keep)
+        .collect();
+    let unused = Related {
+        store_idle: |_, _| Ok(()),
+        store_idle_except: None,
+        can_remove_project: |_, _| Ok(()),
+    };
+    clean_items(home, store, unused, None, &items)
 }

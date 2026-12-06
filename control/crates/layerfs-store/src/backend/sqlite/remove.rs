@@ -130,15 +130,19 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     });
     if let Err(refusal) = removed {
         let uncertain = refusal.code == "Unknown";
-        ended(
-            home,
-            name,
-            &op,
-            phase,
-            &refusal,
-            uncertain,
-            previous.as_ref(),
-        );
+        if uncertain {
+            let unknown = op.clone().at(phase).as_uncertain();
+            let _ = crate::backend::sqlite::family::replace_op(
+                home,
+                name,
+                unknown.id(),
+                Some(&unknown),
+            );
+            unknown.end_in_process();
+            unknown.log_uncertain(home, "store", name, &refusal.message);
+        } else {
+            ended(home, name, &op, phase, &refusal, false, previous.as_ref());
+        }
         return Err(refusal);
     }
     let _lock = layerfs_home::lock::home::take(home)?;

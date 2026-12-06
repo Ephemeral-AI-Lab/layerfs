@@ -88,7 +88,11 @@ pub fn restore(
         }
         handoff::recover_stoppable(&home, store, intent::RESTORE, None, Some(&stop_flag))
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
-        let touched = settle::touch_stoppable(&home, store, Caller::Restore, Some(&stop_flag))
+        let _touched = settle::touch_stoppable(&home, store, Caller::Restore, Some(&stop_flag))
+            .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        settle::clean(&home, store)
+            .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        let touched = StoreRecord::of(&home, store)
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
         where_machine = touched
             .sqlite_machine()

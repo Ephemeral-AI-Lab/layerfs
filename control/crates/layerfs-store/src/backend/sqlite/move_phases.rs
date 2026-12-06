@@ -15,7 +15,7 @@ use crate::backend::sqlite::family::{
     advance_stop, begin_maintenance_stoppable, ended_with, progress, settle_stoppable,
     step_observed, step_on,
 };
-use crate::backend::sqlite::move_leftover::retired;
+use crate::backend::sqlite::move_leftover::retired_stoppable;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::Related;
@@ -621,7 +621,12 @@ fn phases(
             &StepFrame::on(name, retire),
         ),
     )?;
-    at("retire", retired(&home, name, op.id()))?;
+    map_step(
+        "retire",
+        true,
+        to,
+        retired_stoppable(&home, name, op.id(), Some(events.stop_flag())).map(|()| SdkValue::Null),
+    )?;
     Ok(SdkValue::map([
         ("moved_bytes", SdkValue::Int(total as i64)),
         ("outcome", SdkValue::text("moved")),

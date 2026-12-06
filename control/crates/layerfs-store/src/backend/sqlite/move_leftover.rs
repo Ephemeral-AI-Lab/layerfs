@@ -18,6 +18,7 @@ use layerfs_home::reply::outcome::{refused, with_fix};
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -292,17 +293,26 @@ pub fn partial_on(record: &StoreRecord) -> Option<String> {
 
 /// Settles any dead `op` and deletes leftover copies recorded on Store `name`
 /// before the next move starts.
-pub fn resolve(home: &Path, name: &str, _to: &str, related: Related) -> Result<()> {
+pub fn resolve(home: &Path, name: &str, _to: &str, _related: Related) -> Result<()> {
     let record = settle::touch(home, name, Caller::Move)?;
     record.unheld()?;
-    settle::clean(home, name, related)
+    settle::clean(home, name)
 }
 
 /// Under the Store's lock: drops `op` while it is still the operation `id`,
 /// clears any leftover recorded by `id` (and legacy `incoming_on`), and marks
 /// a `last_transfer` not yet retired as retired.
 pub fn retired(home: &Path, name: &str, id: &str) -> Result<()> {
-    let _store = store::lock(home, name)?;
+    retired_stoppable(home, name, id, None)
+}
+
+pub(crate) fn retired_stoppable(
+    home: &Path,
+    name: &str,
+    id: &str,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let _store = store::lock_stoppable(home, name, stop)?;
     let mut now = StoreRecord::of(home, name)?;
     if now.op().is_some_and(|held| held.id() == id) {
         now = now.finish_op(intent::MOVE);
