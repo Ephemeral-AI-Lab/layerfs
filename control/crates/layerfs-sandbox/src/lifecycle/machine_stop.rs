@@ -23,7 +23,7 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) -> Outcome {
     let intent = Op::begin(
         "machine.stop",
-        "stop",
+        "check",
         SdkValue::map([("force", SdkValue::Bool(true))]),
     )?;
     let (spec, hosted, sandboxes) = {
@@ -64,6 +64,23 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
         }
         (spec, hosted, sandboxes)
     };
+    if let Err(stopped) = phases.checkpoint("check", name) {
+        let _home = lock::take(home)?;
+        let at = disk::now_ms();
+        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
+            update(home, machine, |record| {
+                record.with_last_op(&intent, "stopped", at)
+            })?;
+        }
+        return Err(stopped);
+    }
+    let intent = intent.at("stop");
+    {
+        let _home = lock::take(home)?;
+        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
+            update(home, machine, |record| record.with_op(&intent))?;
+        }
+    }
     phases.begin("stop");
     let mut unknown = Vec::new();
     let mut stopped = Vec::new();
@@ -123,7 +140,9 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
                 return Err(refusal);
             }
         } else {
-            layerfs_machine::platform::stop_force(&spec).map_err(refusal)?;
+            phases
+                .run_alive("stop", || layerfs_machine::platform::stop_force(&spec))
+                .map_err(refusal)?;
             for sandbox in &sandboxes {
                 mark(home, sandbox, true)?;
                 stopped.push(sandbox.name().to_owned());
@@ -160,7 +179,7 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
             for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
                 update(home, machine, |record| {
                     if uncertain {
-                        record.with_op(&intent.clone().as_uncertain())
+                        record.with_op(&intent.clone().as_uncertain().unowned())
                     } else {
                         record.without_op()
                     }

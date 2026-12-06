@@ -8,14 +8,13 @@ use super::start::done;
 use crate::platform::{self as adapters, Code, Platform};
 use crate::record::adapter_spec::{self as record, machine_of, refusal};
 use crate::record::machine::{MachineRecord, STOP};
-use crate::status::state::settle;
 use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::home;
 use layerfs_home::names::MachineName;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, with_fix, Outcome};
+use layerfs_home::reply::outcome::{failed, shell_word, with_fix, Outcome};
 use layerfs_home::reply::state::State;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -55,25 +54,34 @@ fn stopped(home: &Path, machine: &MachineRecord) -> bool {
 /// live` settles it.
 pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Events<'_>) -> Outcome {
     let home = home.to_path_buf();
+    super::settle::touch(&home, name.as_str())?;
     let machine = machine_of(&home, name)?;
     if machine.platform()? == Platform::Host || stopped(&home, &machine) {
         return Ok(done(name, None));
     }
     let mut phases = Phases::new(events, &STOP_PHASES);
     let _start = start_lock(&home, name)?;
+    super::settle::touch(&home, name.as_str())?;
     phases.begin("check");
-    let (spec, op) = {
+    let (spec, mut op) = {
         let _lock = home::take(&home)?;
         let machine = machine_of(&home, name)?;
         (related.can_stop)(&home, name)?;
         let spec = record::spec(&home, &machine)
             .map_err(|r| related.nameless_fix(&home, name.as_str(), r))?;
-        let op = Op::begin(STOP, "stop", SdkValue::Null)?;
+        let op = Op::begin(STOP, "check", SdkValue::Null)?;
         machine.with_op(&op).write(&home)?;
         (spec, op)
     };
-    phases.begin("stop");
-    let stopped = adapters::stop(&spec);
+    if let Err(stopped) = phases.checkpoint("check", name.as_str()) {
+        let _lock = home::take(&home)?;
+        record::update(&home, name, |record| {
+            record.with_last_op(&op, "stopped", layerfs_home::disk::now_ms())
+        })?;
+        return Err(stopped);
+    }
+    op = super::boot::enter(&home, name.as_str(), op, "stop", &mut phases)?;
+    let stopped = phases.run_alive("stop", || adapters::stop(&spec));
     let _lock = home::take(&home)?;
     match stopped {
         Ok(()) => {
@@ -96,12 +104,15 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
         }
         // a lost reply: whether it stopped is not known
         Err(error) if error.code == Code::Unknown => {
-            let op = op.as_uncertain();
+            let op = op.as_uncertain().unowned();
             record::update(&home, name, |record| {
                 (record.with_op(&op)).with("error", SdkValue::text(&error.message))
             })?;
             op.log_uncertain(&home, "machine", name, &error.message);
-            Err(with_fix(refusal(error), settle(name, &op)))
+            Err(with_fix(
+                refusal(error),
+                format!("layerfs machine stop {}", shell_word(name.as_str())),
+            ))
         }
         // refused: the machine is as it was
         Err(error) => {

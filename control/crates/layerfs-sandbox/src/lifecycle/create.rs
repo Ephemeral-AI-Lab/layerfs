@@ -167,8 +167,10 @@ fn started_on(
     if let Some(k) = request.workspaces {
         workspaces_bound(i64::from(k))?;
     }
-    let _lock = layerfs_home::lock::home::take(&home)?;
     let machine = named.unwrap_or(layerfs_home::names::HOST_MACHINE);
+    #[cfg(feature = "machine")]
+    layerfs_machine::settle_dead(&home, machine)?;
+    let _lock = layerfs_home::lock::home::take(&home)?;
     layerfs_machine::record::machine::MachineRecord::admit_host(&home, machine)?;
     #[cfg(not(feature = "machine"))]
     if layerfs_machine::record::machine::MachineRecord::read(&home, machine)?.is_none() {

@@ -222,11 +222,9 @@ fn probed(record: &MachineRecord) -> Result<bool> {
 }
 
 /// `record` as it is once the probe's finding is recorded: `running` or
-/// `stopped` with no reason, or broken for the reason found. An `op` no
-/// live process owns goes with it (a certain one meant nothing; an
-/// uncertain start or stop is settled by what was seen).
+/// `stopped` with no reason, or broken for the reason found. Any `op`
+/// already on the record is preserved (reads never settle or drop `op`).
 fn applied(record: MachineRecord, found: &Found) -> MachineRecord {
-    let record = record.without_op();
     match found.broken {
         None => record.with("state", SdkValue::text("running")).mended(),
         Some(None) => record.with("state", SdkValue::text("stopped")).mended(),

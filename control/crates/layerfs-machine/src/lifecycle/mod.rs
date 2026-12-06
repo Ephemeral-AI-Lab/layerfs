@@ -14,6 +14,8 @@ pub(crate) mod progress;
 #[cfg(feature = "machine")]
 pub(crate) mod remove;
 #[cfg(feature = "machine")]
+pub(crate) mod settle;
+#[cfg(feature = "machine")]
 pub(crate) mod start;
 #[cfg(feature = "machine")]
 pub(crate) mod stop;

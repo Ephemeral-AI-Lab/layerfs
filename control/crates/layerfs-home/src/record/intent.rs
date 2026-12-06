@@ -15,11 +15,7 @@
 use crate::reply::outcome::refused;
 use crate::{disk, record::process};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-
-static ENDED_IN_PROCESS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 /// The record field that holds the intent.
 pub const FIELD: &str = "op";
@@ -144,43 +140,9 @@ impl Op {
         }
     }
 
-    /// Marks `self.id()` as ended in this process when a stopped operation
-    /// could not settle its on-disk record under a contested Store lock.
-    pub fn end_in_process(&self) {
-        let id = self.id();
-        if id.is_empty() {
-            return;
-        }
-        ENDED_IN_PROCESS
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id.to_owned());
-    }
-
-    /// Clears `id` from the in-process ended set once settled on disk.
-    pub fn clear_ended_in_process(id: &str) {
-        if let Some(ended) = ENDED_IN_PROCESS.get() {
-            ended
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(id);
-        }
-    }
-
     /// Whether its owner is the process it names: by id, kernel start
     /// time and boot, so a reused id is not its owner.
     pub fn owner_alive(&self) -> bool {
-        if self.pid() == i64::from(std::process::id())
-            && ENDED_IN_PROCESS.get().is_some_and(|ended| {
-                ended
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .contains(self.id())
-            })
-        {
-            return false;
-        }
         (self.fields.get("owner")).is_some_and(process::recorded_alive)
     }
 

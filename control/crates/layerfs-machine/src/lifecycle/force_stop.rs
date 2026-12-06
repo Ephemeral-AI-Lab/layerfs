@@ -23,8 +23,10 @@ pub(crate) fn stop(
     let name = name.as_str();
     let mut phases = Phases::new(events, &STOP_PHASES);
     phases.begin("check");
+    super::settle::touch(home, name)?;
     force_record(home, name)?;
     let _start = crate::force_stop_lock(home, name)?;
+    super::settle::touch(home, name)?;
     users.force_stop(home, name, phases)
 }
 
@@ -39,17 +41,10 @@ pub(crate) fn host_locked(
     users.force_stop(home, name.as_str(), phases)
 }
 
-/// A new explicit force call may reconcile an unknown stop that this
-/// process left, or one whose owner has ended (`Unresolved`); one a live
-/// process still holds stays `Busy`. It never silently retries, nor clears
-/// another kind of unresolved operation.
+/// Refuses only while a live process holds the machine (`Busy`), or a dead
+/// `create`/`remove` remains unresolved; dead `start`/`stop` settles on write.
 pub fn force_record(home: &Path, name: &str) -> Result<MachineRecord> {
     let record = MachineRecord::of(home, name)?;
-    if record.op().is_some_and(|op| {
-        op.name() == "machine.stop" && op.uncertain() && (op.mine() || !op.owner_alive())
-    }) {
-        return Ok(record);
-    }
     record.not_held()?;
     Ok(record)
 }

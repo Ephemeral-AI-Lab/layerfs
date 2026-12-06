@@ -186,4 +186,20 @@ fn progress_calls_declare_phases_in_form_with_commit_and_bytes_flags() {
             ("retire".to_owned(), false, false),
         ]
     );
+    assert_eq!(
+        find("machine.start"),
+        vec![
+            ("bundle".to_owned(), false, false),
+            ("image".to_owned(), false, false),
+            ("boot".to_owned(), true, false),
+            ("worker".to_owned(), false, false),
+        ]
+    );
+    assert_eq!(
+        find("machine.stop"),
+        vec![
+            ("check".to_owned(), false, false),
+            ("stop".to_owned(), true, false),
+        ]
+    );
 }

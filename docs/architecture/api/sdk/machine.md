@@ -147,9 +147,9 @@ A machine's record and state, as a `list` row with `platform` and `state`
 first. `--with live` probes it once, as `list --with live` does, and adds
 the `live` section: `disk_free_bytes`, `tool_version` (the provider tool's
 first line of `--version`) and `worker` (`{protocol, bundle}` as it
-answered), each null when not read. A machine held by an `op` is not
-probed; `get` never clears an `op`. It is the read that settles a lost
-reply of `machine start` or `stop`.
+answered), each null when not read. A machine held by a live `op` (or a
+dead `create`/`remove`) is not probed; reads never drop or clear an `op`,
+and dead `start`/`stop` ops settle into `last_op` on the next machine write.
 
 ```console
 $ layerfs machine get docker
@@ -556,7 +556,8 @@ the bundle's image loaded once; `lima` and `apple-container` boot the VM.
 Guest installation copies only changed or absent bundle files and publishes
 the manifest last ([`start.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/start.rs)).
 Progress phases: `bundle`, `image` (the docker machine loading the bundle's
-image), `boot`, `worker`.
+image), `boot` (`commit`, emits periodic `alive_ms` heartbeats), `worker`.
+Supports cooperative stop before entering `boot`.
 
 Before it launches a worker, a start stops the one it recorded and confirms
 both the provider state and the recorded endpoint say it is gone. Only then
@@ -574,7 +575,7 @@ the same value. A start that cannot confirm the old worker is refused
 | `Failed` | the old worker did not stop (the provider still reports it running, or broken where the provider cannot replace it, or its recorded endpoint still answers): no ordered incarnation is minted and no intent is settled | |
 | `Busy` | another operation on the machine runs; it names the `op` | |
 | `Unsupported` | no sealed Linux bundle (`detail.missing`); `docker` with no image ([`bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)) | |
-| `Unknown` | a provider command timed out or its reply was lost: the machine is `broken` `unresolved` | `fix: layerfs machine get <machine> --with live`, which settles it by observing |
+| `Unknown` | a provider command timed out or its reply was lost: `op` stays `uncertain: true` (with no owner) and settles into `last_op` on the next machine write instead of blocking `Unresolved` | `fix: layerfs machine start <machine>`, which converges on rerun |
 
 ```console
 $ layerfs machine start macos-host
@@ -607,7 +608,8 @@ stay. The host machine stops nothing; `docker` ends its worker container only;
 `lima` and `apple-container` end the worker and VM. It runs under
 `start.lock` and removes `worker.json`: a later call that needs the machine
 is `Unavailable` until `machine start`. A stopped machine answers
-`{"unchanged":true}`. Progress phases: `check`, `stop`.
+`{"unchanged":true}`. Progress phases: `check`, `stop` (`commit`, emits
+periodic `alive_ms` heartbeats), with cooperative stop before entering `stop`.
 
 Without `--force` it is refused `InUse` while Sandboxes are recorded on the
 machine (`detail.related` lists them): the message names them and `--force`
@@ -627,8 +629,7 @@ the machine stays `ready`. Stopped Sandboxes are recorded `broken`
 `missing`, or `unresolved` when the stop could not be confirmed. A provider
 failure or uncertain outcome is reported, never replayed or turned into
 success ([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs)).
-A lost reply leaves the machine `broken` `unresolved` with `fix: layerfs
-machine get <machine> --with live`.
+A lost reply keeps `op` (`uncertain: true`, unowned) without blocking reads or writes as `Unresolved`, and settles into `last_op` on the next machine write (`fix: layerfs machine stop <machine>`).
 
 ```console
 $ layerfs machine stop macos-host

@@ -24,7 +24,7 @@ use crate::record::adapter_spec::{
 };
 use crate::record::machine::{MachineRecord, START};
 use crate::route::{self, Endpoint};
-use crate::status::state::{replace_worker, settle};
+use crate::status::state::replace_worker;
 use crate::Related;
 use layerfs_home::lock::home;
 use layerfs_home::record::intent::Op;
@@ -69,10 +69,12 @@ pub(super) fn bring_up(
     if kind.route(HostOs::current()) == Route::InProcess {
         return Ok(false);
     }
+    super::settle::touch(home, name)?;
     if answers(home, name, &record, related)? == Answer::Ready {
         return Ok(false);
     }
     let _start = start_lock(home, name)?;
+    super::settle::touch(home, name)?;
     // another process may have started it, or removed it, meanwhile
     let record = machine_of(home, name)?;
     match answers(home, name, &record, related)? {
@@ -275,22 +277,29 @@ fn start(
             let _lock = home::take(home).map_err(Ended::Before)?;
             record_socket(home, name, &socket).map_err(Ended::Before)?;
         }
+        phases.checkpoint("bundle", name).map_err(Ended::Before)?;
         if loads {
             op = enter(home, name, op.clone(), "image", &mut phases).map_err(Ended::Before)?;
             let image = crate::setup::default_image::docker_default(home).map_err(Ended::Before)?;
             spec.os_image = Some(image);
+            phases.checkpoint("image", name).map_err(Ended::Before)?;
         }
         // A new worker must replace a stopped one: its fresh incarnation
         // would mark every intent the old worker still serves dead. Stop it
         // and confirm the provider and its endpoint are gone; a start that
         // cannot confirm mints no token and settles nothing.
         stop_old(home, name, &spec).map_err(Ended::Before)?;
+        let pre_boot = if loads { "image" } else { "bundle" };
+        phases.checkpoint(pre_boot, name).map_err(Ended::Before)?;
         // Persist the ordered token before the worker exists, so the worker
         // serves with a value that is already durable in the home record.
         let incarnation = mint_incarnation(home, name).map_err(Ended::Before)?;
         spec.incarnation = Some(incarnation);
         op = enter(home, name, op.clone(), "boot", &mut phases).map_err(Ended::Before)?;
-        let Some(running) = adapters::start(&spec, &bundle).map_err(Ended::Provider)? else {
+        let Some(running) = phases
+            .run_alive("boot", || adapters::start(&spec, &bundle))
+            .map_err(Ended::Provider)?
+        else {
             return Ok(None);
         };
         let unready = |reason, refusal| Ended::Unready(Box::new(running.clone()), reason, refusal);
@@ -325,7 +334,13 @@ fn start(
             Ok(false)
         }
         Err(Ended::Before(refusal)) => {
-            record::update(home, name, MachineRecord::without_op)?;
+            record::update(home, name, |record| {
+                if refusal.code == "Stopped" {
+                    record.with_last_op(&op, "stopped", layerfs_home::disk::now_ms())
+                } else {
+                    record.without_op()
+                }
+            })?;
             Err(refusal)
         }
         Err(Ended::Unready(running, reason, refusal)) => {
@@ -338,12 +353,15 @@ fn start(
         }
         // a lost reply: what the provider did is not known
         Err(Ended::Provider(error)) if error.code == Code::Unknown => {
-            let op = op.as_uncertain();
+            let op = op.as_uncertain().unowned();
             record::update(home, name, |record| {
                 (record.with_op(&op)).with("error", SdkValue::text(&error.message))
             })?;
             op.log_uncertain(home, "machine", name, &error.message);
-            Err(with_fix(refusal(error), settle(name, &op)))
+            Err(with_fix(
+                refusal(error),
+                format!("layerfs machine start {}", shell_word(name)),
+            ))
         }
         Err(Ended::Provider(error)) => {
             let reason = match error.code {

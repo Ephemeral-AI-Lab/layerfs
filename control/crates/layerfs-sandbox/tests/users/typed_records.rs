@@ -228,24 +228,22 @@ mod machines {
             (Reason::Unresolved, Some("layerfs machine remove dev"))
         );
         let lost_start = held("machine.start", 0, true);
-        assert_eq!(
-            broken(&lost_start.recorded(0)),
-            (
-                Reason::Unresolved,
-                Some("layerfs machine get dev --with live")
-            )
-        );
+        assert_eq!(lost_start.recorded(0), State::Ready);
         let stale = held("machine.remove", 0, false);
         assert_eq!(stale.recorded(0), State::Ready);
         stale.not_held().unwrap();
         let busy = starting.not_held().unwrap_err();
         assert_eq!(busy.code, "Busy");
-        let refused = lost_start.not_held().unwrap_err();
-        assert_eq!(refused.code, "Unresolved");
-        assert_eq!(
-            refused.detail.get_text("fix"),
-            Some("layerfs machine get dev --with live")
-        );
+        lost_start.not_held().unwrap();
+        let settled = lost_start
+            .clone()
+            .with_last_op(&lost_start.op().unwrap(), "stopped", 42);
+        assert!(settled.op().is_none());
+        let last = settled.field("last_op").unwrap();
+        assert_eq!(last.get_text("name"), Some("machine.start"));
+        assert_eq!(last.get_text("phase"), Some("boot"));
+        assert_eq!(last.get_int("at"), Some(42));
+        assert_eq!(last.get_text("outcome"), Some("stopped"));
         // a remove clears an unresolved intent, never a live one
         unresolved.not_running().unwrap();
         assert_eq!(starting.not_running().unwrap_err().code, "Busy");

@@ -32,7 +32,7 @@ pub(crate) const CALL: Call = call(
 .phases(&[
     phase("bundle"),
     phase("image"),
-    phase("boot"),
+    phase("boot").commit(),
     phase("worker"),
 ]);
 

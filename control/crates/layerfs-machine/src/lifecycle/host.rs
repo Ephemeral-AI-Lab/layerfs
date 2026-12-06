@@ -28,6 +28,7 @@ fn set(home: &Path, name: &MachineName, stopped: bool) -> Result<bool, SdkRefusa
 
 pub(crate) fn start(home: &Path, name: &MachineName) -> Outcome {
     let _operation = crate::force_stop_lock(home, name.as_str())?;
+    super::settle::touch(home, name.as_str())?;
     let record = crate::machine_of(home, name.as_str())?;
     let paths = HostPaths::new(home)?;
     if record.recorded_state() == Some("stopped") && paths.fits() {
@@ -61,6 +62,7 @@ pub(crate) fn stop(
     users: &dyn crate::MachineUsers,
 ) -> Outcome {
     let _operation = crate::force_stop_lock(home, name.as_str())?;
+    super::settle::touch(home, name.as_str())?;
     if force {
         crate::lifecycle::force_stop::force_record(home, name.as_str())?;
     } else {

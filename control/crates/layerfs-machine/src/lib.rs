@@ -39,6 +39,8 @@ pub use lifecycle::progress::Phases;
 #[cfg(feature = "machine")]
 pub use lifecycle::remove::remove;
 #[cfg(feature = "machine")]
+pub use lifecycle::settle::touch as settle_dead;
+#[cfg(feature = "machine")]
 pub use lifecycle::start::{done, start};
 #[cfg(feature = "machine")]
 pub use lifecycle::stop::{stop, with_stopped, STOP_PHASES};

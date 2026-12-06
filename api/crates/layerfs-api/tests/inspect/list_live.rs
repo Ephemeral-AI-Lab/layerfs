@@ -322,8 +322,8 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     assert_eq!(mute.join().unwrap(), None);
     assert_eq!(old.join().unwrap(), Some(false));
 
-    // a start whose owner is gone and whose outcome is not known is
-    // unresolved; a live read settles it by what it sees
+    // a dead start op never answers unresolved and is preserved by read-only checks;
+    // the next machine write settles it into `last_op`.
     let lost = SdkValue::map([
         ("id", SdkValue::text("op-0000000000000001")),
         ("name", SdkValue::text("machine.start")),
@@ -335,14 +335,31 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     let held = layerfs_api::home::with_field(record(&home, "settle"), "op", lost);
     write_record(&paths::machine_record(&home, "settle"), &held).unwrap();
     let got = call(&home, "machine.get", &[("machine", "settle")], false);
-    assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
-    assert_eq!(
-        got.get_text("fix"),
-        Some("layerfs machine get settle --with live")
-    );
+    assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
+    assert_eq!(got.get_text("reason"), None, "{got:?}");
+    assert_eq!(got.get_text("fix"), None, "{got:?}");
     let got = call(&home, "machine.get", &[("machine", "settle")], true);
     assert_eq!(got.get_text("state"), Some("stopped"), "{got:?}");
-    assert_eq!(record(&home, "settle").get("op"), None);
+    assert!(
+        record(&home, "settle").get("op").is_some(),
+        "live read must preserve dead op"
+    );
+    layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "machine.update",
+        SdkValue::map([
+            ("machine", SdkValue::text("settle")),
+            ("image", SdkValue::text("/x.tar")),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+    let settled = record(&home, "settle");
+    assert_eq!(settled.get("op"), None, "{settled:?}");
+    let last_op = settled.get("last_op").expect("last_op");
+    assert_eq!(last_op.get_text("name"), Some("machine.start"));
+    assert_eq!(last_op.get_text("phase"), Some("boot"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
 
     // nothing was started: the stand-in saw only probes
     let log = log(&tools);

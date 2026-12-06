@@ -8,8 +8,9 @@
 //! or `stopped`); and,
 //! while the machine is broken, `reason` (a [`Reason`] word) with the
 //! sentence behind it in `error`. In order: a live owner's `op` is `busy`;
-//! a gone owner's uncertain `op` is `broken` `unresolved`; a gone owner's
-//! certain `op` is ignored (a read writes nothing); a platform removed in
+//! a gone owner's uncertain `create` or `remove` `op` is `broken`
+//! `unresolved`; a gone owner's `start`, `stop` or certain `op` is
+//! ignored (a read writes nothing); a platform removed in
 //! 2.0 is `broken` `unsupported`; a machine whose platform has no provider
 //! (`native`) is always `ready`; a record
 //! with no `vm_name` (an earlier build's) is `broken` `outdated` with the
@@ -66,8 +67,8 @@ pub fn replace_worker(machine: &str, sandboxes: usize) -> String {
 }
 
 /// The call that settles an unresolved `op`: a create or remove is cleared
-/// by `machine remove`; a start or stop by a live read, which observes the
-/// machine (correction C13).
+/// by `machine remove`; a dead `start` or `stop` settles on the next machine
+/// write.
 pub fn settle(machine: &str, op: &Op) -> String {
     match op.name() {
         CREATE | REMOVE => format!(
@@ -75,7 +76,7 @@ pub fn settle(machine: &str, op: &Op) -> String {
             machine = shell_word(machine)
         ),
         _ => format!(
-            "layerfs machine get {machine} --with live",
+            "layerfs machine start {machine}",
             machine = shell_word(machine)
         ),
     }
@@ -175,10 +176,10 @@ impl MachineRecord {
                         started_ms: op.started_ms(),
                     }
                 }
-                Standing::Unresolved => {
+                Standing::Unresolved if matches!(op.name(), CREATE | REMOVE) => {
                     return State::broken(Reason::Unresolved, Some(&settle(name, &op)))
                 }
-                Standing::Stale => {}
+                Standing::Unresolved | Standing::Stale => {}
             }
         }
         if removed {

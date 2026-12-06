@@ -6201,7 +6201,7 @@
        "stopped: {\"platform\":\"docker\",\"state\":\"stopped\"}",
        "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}",
        "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}",
-       "lost reply on a start: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine get dev --with live\"}",
+       "lost reply on a create: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine remove dev\"}",
        "--with live, Docker not running: {\"platform\":\"docker\",\"state\":\"broken\",\"reason\":\"engine_down\",\"fix\":\"open -a Docker\"}",
        "--with live: {\"platform\":\"lima\",\"state\":\"ready\",\"observed_at\":\"2026-11-18T09:16:59Z\",\"live\":{\"disk_free_bytes\":52613349376,\"tool_version\":\"1.2.3\",\"worker\":{\"protocol\":3,\"bundle\":\"8888888888888888888888888888888888888888888888888888888888888888\"}}}",
        "--with live, the probe did not answer: {\"platform\":\"lima\",\"state\":\"unknown\",\"observed_at\":\"2026-11-18T09:15:59Z\"}"
@@ -6215,7 +6215,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Records-only state with the six states and reason codes (see machine.list). `--with live` adds one worker hello to today's provider probe, so it can tell not_answering and outdated; today machine.status asks the provider only. `engine_down` and the other codes replace today's `down_reason` sentence; the `fix` that starts Docker (`open -a Docker` on macOS, `sudo systemctl start docker` on Linux) is new. Settling: with `--with live`, an uncertain start or stop whose owner is gone is dropped once the probe answers and the observed state is recorded (C13); today a read never clears an intent and only `machine remove` clears one. An uncertain create or remove still needs `machine remove`. A live read writing the record when the state word or reason changes, the observation file for `observed_at`, and the `--force` form of the outdated fix with the Sandbox count in `message` are new.",
+     "new_work": "Records-only state with the six states and reason codes (see machine.list). `--with live` adds one worker hello to today's provider probe, so it can tell not_answering and outdated; today machine.status asks the provider only. `engine_down` and the other codes replace today's `down_reason` sentence; the `fix` that starts Docker (`open -a Docker` on macOS, `sudo systemctl start docker` on Linux) is new. Dead `start`/`stop` ops never read `unresolved` and never get dropped by reads (they settle into `last_op` on the next machine write); an uncertain `create` or `remove` still stays `unresolved` until `machine remove`. A live read writing the record when the state word or reason changes, the observation file for `observed_at`, and the `--force` form of the outdated fix with the Sandbox count in `message` are new.",
      "states": {
       "reasons": [
        "engine_down",
@@ -6886,7 +6886,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Recording an `op` for a start is new: today only create, remove and a forced stop record one, so a start shows as busy only in the client that made it. The four phase names and the {phase, done, total} events (done and total count phases) replace today's {stage, state, elapsed_ms} events. An uncertain start settled by `machine get --with live` is new. A start that finds a worker of another build must record the reason code `outdated`. `unchanged` is today's silent success on a running machine, now said."
+     "new_work": "Recording an `op` for a start is new: today only create, remove and a forced stop record one, so a start shows as busy only in the client that made it. The four phase names and the {phase, done, total} events (done and total count phases) replace today's {stage, state, elapsed_ms} events, with `boot` marked as the commit phase and pre-commit cooperative stop checks. Dead/uncertain start ops settle into `last_op` on the next machine write and never refuse `Unresolved`. A start that finds a worker of another build must record the reason code `outdated`. `unchanged` is today's silent success on a running machine, now said."
     },
     {
      "call": "machine.stop",
@@ -6961,7 +6961,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Recording an `op` for a plain stop is new (a forced stop records one today). Progress events on a stop are new: today's call takes no on_progress. An uncertain stop settled by `machine get --with live` is new; today a new `machine stop --force` reconciles a forced stop it left."
+     "new_work": "Recording an `op` for a plain stop is new (a forced stop records one today). Progress events on a stop are new: today's call takes no on_progress; `stop` is marked as the commit phase with pre-commit cooperative stop at `check`. Dead/uncertain stop ops settle into `last_op` on the next machine write and never refuse `Unresolved`."
     },
     {
      "call": "machine.create",
