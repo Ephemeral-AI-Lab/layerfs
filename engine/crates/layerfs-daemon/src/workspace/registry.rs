@@ -4,7 +4,7 @@ use super::{
     Failure,
 };
 use layerfs_history::{BranchSnapshot, CommitOutcome, WorkspaceId};
-use layerfs_protocol::daemon::{Activity, ControlCode, WorkspaceToken};
+use layerfs_protocol::daemon::{Activity, ControlCode, MountPhase, TeardownStage, WorkspaceToken};
 use layerfs_store_service::{
     store::{BoundWorkspace, Store},
     Owner, OwnerClient,
@@ -290,6 +290,135 @@ impl Service {
         }
         // Their last producer handle returns its kept ordinals (#768).
         self.store.release_producer();
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_panicked_kernel(
+        &self,
+        token: WorkspaceToken,
+        mut kept: super::fuse::dispatcher::Kept,
+    ) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(binding) = bound_mut(&mut entries, token) else {
+            return;
+        };
+        if let Kernel::Leaving(leaving) = &binding.kernel {
+            if kept.ready.is_none() {
+                kept.ready = Some(leaving.ready.clone());
+            }
+            if kept.observer.is_none() {
+                kept.observer = Some(leaving.observer.clone());
+            }
+        }
+        binding.kernel = Kernel::Retained(Box::new(kept));
+        let activity = if binding.published.is_some() {
+            Activity::LocalFailure
+        } else {
+            Activity::Uncertain
+        };
+        binding.enter(activity);
+        binding.epoch = binding.epoch.saturating_add(1);
+    }
+
+    pub(super) fn guard_custody<T>(&self, token: WorkspaceToken, run: impl FnOnce() -> T) -> T {
+        let mut custody = CustodyGuard::arm(self, token);
+        let outcome = run();
+        custody.disarm();
+        outcome
+    }
+    /// Ensures an entry that entered a transient `Activity` (`Committing`,
+    /// `Attaching`, `Closing`) or leaving kernel state does not stay busy if
+    /// an operation unwinds before settling it.
+    pub(super) fn recover_custody(&self, token: WorkspaceToken) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(binding) = bound_mut(&mut entries, token) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        if matches!(binding.kernel, Kernel::Leaving(_)) {
+            let Kernel::Leaving(leaving) =
+                std::mem::replace(&mut binding.kernel, Kernel::Attaching)
+            else {
+                unreachable!();
+            };
+            let stage = if matches!(leaving.phase, MountPhase::Draining) {
+                TeardownStage::Close
+            } else {
+                TeardownStage::Detach
+            };
+            binding.kernel = Kernel::Retained(Box::new(super::fuse::dispatcher::Kept {
+                ready: Some(leaving.ready),
+                stage,
+                detail: "teardown panicked".into(),
+                observer: Some(leaving.observer),
+                evidence: super::fuse::dispatcher::Evidence::Other(Box::new("teardown panicked")),
+                forced: None,
+            }));
+        }
+        if matches!(binding.kernel, Kernel::ExportLeaving(_)) {
+            let Kernel::ExportLeaving(leaving) =
+                std::mem::replace(&mut binding.kernel, Kernel::Attaching)
+            else {
+                unreachable!();
+            };
+            let stage = if matches!(leaving.phase, MountPhase::Draining) {
+                TeardownStage::Revoke
+            } else {
+                TeardownStage::Detach
+            };
+            binding.kernel = Kernel::ExportKept(Box::new(super::nfs::custody::ExportKept {
+                ready: Some(leaving.ready),
+                stage,
+                detail: "export teardown panicked".into(),
+                work: Some(leaving.work),
+                exported: None,
+                evidence: Box::new("export teardown panicked"),
+                forced: None,
+            }));
+        }
+        if matches!(
+            binding.activity,
+            Activity::Committing | Activity::Attaching | Activity::Closing
+        ) {
+            // Forced admission requires `(LocalFailure, Some(published))` or
+            // `(Uncertain, _)`: never set `LocalFailure` without publication.
+            let activity = if binding.published.is_some() {
+                Activity::LocalFailure
+            } else {
+                Activity::Uncertain
+            };
+            binding.enter(activity);
+            binding.epoch = binding.epoch.saturating_add(1);
+        }
+    }
+}
+
+/// Restores retained/uncertain custody when an admitted operation unwinds
+/// before settling its registry entry.
+pub(super) struct CustodyGuard<'a> {
+    service: &'a Service,
+    token: WorkspaceToken,
+    armed: bool,
+}
+
+impl<'a> CustodyGuard<'a> {
+    pub(super) fn arm(service: &'a Service, token: WorkspaceToken) -> Self {
+        Self {
+            service,
+            token,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CustodyGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service.recover_custody(self.token);
+        }
     }
 }
 
