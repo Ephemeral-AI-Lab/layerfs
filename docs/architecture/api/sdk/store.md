@@ -546,7 +546,8 @@ is never resent; every refusal's message starts `store move, <phase>:` and
 carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 A move whose owner is gone is settled from the record's `machine` by the
-same move (`settle::touch` + `settle::clean`, recording any leftover copies
+same move (`settle::clean_unresolved` / `settle::touch` + `settle::clean`,
+keeping `Unresolved` if recovery fails and recording any leftover copies
 in `leftovers` before deleting them, while still reading legacy `incoming_on`
 and `last_transfer.retired: false`) or cleared by `store remove`. It replaces `store.push` and `store.pull`, removed with no alias.
 

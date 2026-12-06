@@ -72,9 +72,9 @@ running on it is `InUse`
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
 | a phase fails certain | whatever exists; the refusal names the phase | — |
-| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move` to the same target, which settles by the record's `machine` (`settle::touch`) and deletes leftovers (`settle::clean`) first |
+| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move` to the same target, which deletes leftovers before dropping the `Unresolved` intent (so a failed recovery keeps `Unresolved`) |
 | a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
-| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (doctor reports it) |
+| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports it) |
 
 The copy the record names is never touched, and nothing is deleted while
 another operation holds the Store

@@ -8,9 +8,10 @@
 //! another operation holds the Store.
 
 use crate::admin::record::intent;
-use crate::admin::record::settle::{self, Caller, Kind, Settled, Side};
+use crate::admin::record::settle::{self, Caller, Kind, Settled};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::Related;
+use layerfs_home::disk::now_ms;
 use layerfs_home::record::intent::{self as op, Op, Standing};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix};
@@ -35,10 +36,8 @@ pub struct Leftover {
 }
 
 /// Decides a dead owner's `store.move` intent from the Store record's
-/// `machine` truth without byte I/O (#225 R2). Returns `None` if the owner
-/// is alive, the intent is `worker-close` or not a move, or `machine` does
-/// not match either side of the move.
-pub fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
+/// `machine` truth without byte I/O (#225 R2).
+pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE || !intent::is_move(op.name()) {
         return Ok(None);
     }
@@ -49,7 +48,7 @@ pub fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
         return Ok(None);
     };
     let cleared = record.clone().without(op::FIELD);
-    let at = settle::stamp();
+    let at = now_ms();
     if machine == from {
         let kind = if matches!(op.phase(), "send" | "verify") {
             Some(Kind::Partial)
@@ -74,7 +73,6 @@ pub fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
             .into_iter()
             .collect();
         return Ok(Some(Settled {
-            side: Side::Before,
             record: cleared,
             left,
         }));
@@ -94,7 +92,6 @@ pub fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
             Vec::new()
         };
         return Ok(Some(Settled {
-            side: Side::After,
             record: cleared,
             left,
         }));
@@ -197,45 +194,26 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
 fn collect_recorded(record: &StoreRecord, machine: &str, found: &mut Vec<Leftover>) {
     let unretired_entry = unretired(record, machine);
     for item in settle::leftovers(record) {
-        match item.kind {
-            Kind::Partial => {
-                let from = if item.on != machine {
-                    machine.to_owned()
-                } else {
-                    here().unwrap_or(machine).to_owned()
-                };
-                push_unique(
-                    found,
-                    Leftover {
-                        call: intent::MOVE.to_owned(),
-                        from,
-                        to: item.on.clone(),
-                        on: item.on,
-                    },
-                );
+        if item.kind == Kind::StoreCopy {
+            if let Some(unret) = unretired_entry.as_ref().filter(|u| u.on == item.on) {
+                push_unique(found, unret.clone());
+                continue;
             }
-            Kind::StoreCopy => {
-                if let Some(unret) = unretired_entry.as_ref().filter(|u| u.on == item.on) {
-                    push_unique(found, unret.clone());
-                } else {
-                    let from = if item.on != machine {
-                        machine.to_owned()
-                    } else {
-                        here().unwrap_or(machine).to_owned()
-                    };
-                    push_unique(
-                        found,
-                        Leftover {
-                            call: intent::MOVE.to_owned(),
-                            from,
-                            to: item.on.clone(),
-                            on: item.on,
-                        },
-                    );
-                }
-            }
-            Kind::BackupStaged | Kind::RestoreStaging | Kind::Compaction => {}
         }
+        let from = if item.on != machine {
+            machine.to_owned()
+        } else {
+            here().unwrap_or(machine).to_owned()
+        };
+        push_unique(
+            found,
+            Leftover {
+                call: intent::MOVE.to_owned(),
+                from,
+                to: item.on.clone(),
+                on: item.on,
+            },
+        );
     }
     if let Some(unret) = unretired_entry {
         push_unique(found, unret);
@@ -308,7 +286,7 @@ pub fn partial_on(record: &StoreRecord) -> Option<String> {
 /// Records that a certain failure of a move to `to` left a partial copy
 /// there in `leftovers` (replacing legacy `incoming_on`), so the doctor
 /// reports it and the next `store.move` or `store.remove` deletes it.
-pub fn note_incoming(home: &Path, name: &str, to: &str, by: &str) -> Result<()> {
+pub(crate) fn note_incoming(home: &Path, name: &str, to: &str, by: &str) -> Result<()> {
     let _store = store::lock(home, name)?;
     let record = StoreRecord::of(home, name)?;
     settle::add_leftover(
@@ -317,7 +295,7 @@ pub fn note_incoming(home: &Path, name: &str, to: &str, by: &str) -> Result<()> 
             kind: Kind::Partial,
             on: to.to_owned(),
             by: by.to_owned(),
-            at: settle::stamp(),
+            at: now_ms(),
         },
     )
     .write(home)
@@ -325,10 +303,20 @@ pub fn note_incoming(home: &Path, name: &str, to: &str, by: &str) -> Result<()> 
 
 /// Settles any dead `store.move` intent and deletes leftover copies recorded on
 /// Store `name` before the next move to `to` starts (#225 step 2).
-/// An unresolved intent belonging to a different call or move target still
-/// refuses `Unresolved` without deleting anything.
+/// An unresolved intent targeting `to` stays on the record until cleanup
+/// succeeds, so a failed recovery still refuses `Unresolved`.
 pub fn resolve(home: &Path, name: &str, to: &str, related: Related) -> Result<()> {
-    let record = settle::touch(home, name, Caller::Move { to })?;
+    let record = settle::touch(home, name, Caller::Move)?;
+    if let Some(op) = record.op().filter(|op| {
+        op.standing() == Standing::Unresolved
+            && op.phase() != intent::WORKER_CLOSE
+            && intent::is_move(op.name())
+            && op.args().get_text("to") == Some(to)
+    }) {
+        if let Some(settled) = settle(&record, &op)? {
+            return settle::clean_unresolved(home, name, &op, settled, related);
+        }
+    }
     record.unheld()?;
     settle::clean(home, name, related)
 }

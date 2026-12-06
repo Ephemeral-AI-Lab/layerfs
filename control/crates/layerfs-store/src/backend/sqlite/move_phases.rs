@@ -8,6 +8,7 @@
 //! first; a host with no such machine refuses every move.
 use crate::admin::host_worker::handoff::{self, Worker};
 use crate::admin::record::intent;
+use crate::admin::record::settle::{self, Kind, Leftover};
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{
@@ -432,10 +433,10 @@ fn phases(
             let _store = store::lock(&home, name)?;
             let record = StoreRecord::of(&home, name)?.with("machine", SdkValue::text(to));
             let record = record.with("last_transfer", last.clone());
-            let record = crate::admin::record::settle::add_leftover(
+            let record = settle::add_leftover(
                 record,
-                crate::admin::record::settle::Leftover {
-                    kind: crate::admin::record::settle::Kind::StoreCopy,
+                Leftover {
+                    kind: Kind::StoreCopy,
                     on: from.to_owned(),
                     by: op.id().to_owned(),
                     at: disk::now_ms(),
