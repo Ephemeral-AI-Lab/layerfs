@@ -234,6 +234,14 @@ impl Run<'_> {
             Err(refusal) if refusal.code == "Unknown" => {
                 intent::leave(self.home, self.store, &self.op, &refusal.message)
             }
+            Err(refusal) if refusal.code == "Stopped" => {
+                let phase = refusal
+                    .detail
+                    .get_text("phase")
+                    .unwrap_or_else(|| self.op.phase());
+                let stopped_op = self.op.clone().at(phase);
+                let _ = intent::stop(self.home, self.store, &stopped_op);
+            }
             Err(_) => {
                 let previous = self.previous.as_ref();
                 let _ = family::replace_op(self.home, self.store, self.op.id(), previous);

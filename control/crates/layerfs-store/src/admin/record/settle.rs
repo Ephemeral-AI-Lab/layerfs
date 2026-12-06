@@ -381,7 +381,11 @@ fn apply_locked_record(
     if let Some(projects) = projects {
         projects.write(home)?;
     }
-    let mut record = record.settle_op_as(settled_op, "stopped", layerfs_home::disk::now_ms());
+    let settled_op = record
+        .op()
+        .filter(|op| op.id() == settled_op.id())
+        .unwrap_or_else(|| settled_op.clone());
+    let mut record = record.settle_op_as(&settled_op, "stopped", layerfs_home::disk::now_ms());
     for item in left {
         record = add_leftover(record, item);
     }

@@ -546,9 +546,7 @@ impl SqliteHandles {
                 return Err(error);
             }
             stop_at(request, CompactFailpoint::AfterVerify, &op, &store)?;
-            metrics.end_phase();
 
-            metrics.begin_phase(CompactPhase::Install);
             if let Some(hook) = request.before_install_hook {
                 hook(&facts.path);
             }
@@ -574,6 +572,7 @@ impl SqliteHandles {
                 return Err(HistoryError::Stopped);
             }
 
+            metrics.begin_phase(CompactPhase::Install);
             if std::fs::rename(&built.target, &facts.path).is_err() {
                 // Installed-but-uncertain: never delete the new Store as if
                 // nothing happened (§7 step 8, §9).

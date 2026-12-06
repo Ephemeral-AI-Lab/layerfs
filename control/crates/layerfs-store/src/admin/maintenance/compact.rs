@@ -181,7 +181,7 @@ pub(crate) fn settle(
     op: &Op,
 ) -> Result<Option<Settled>, SdkRefusal> {
     let store = record.name();
-    let settled = |has_residue: bool, on: String| {
+    let settled = |has_residue: bool, on: String, phase: Option<&str>| {
         let left = if has_residue {
             vec![settle::Leftover {
                 kind: settle::Kind::Compaction,
@@ -192,8 +192,15 @@ pub(crate) fn settle(
         } else {
             Vec::new()
         };
+        let record = match phase {
+            Some(phase) => record.clone().with(
+                layerfs_home::record::intent::FIELD,
+                op.clone().at(phase).to_record().clone(),
+            ),
+            None => record.clone().without(layerfs_home::record::intent::FIELD),
+        };
         Ok(Some(Settled {
-            record: record.clone().without(layerfs_home::record::intent::FIELD),
+            record,
             left,
             projects: None,
         }))
@@ -209,10 +216,13 @@ pub(crate) fn settle(
             let Ok(status) = step_on(home, &mut on, store, StoreStep::CompactOp) else {
                 return Ok(None);
             };
+            let phase = status
+                .get_text("phase")
+                .filter(|phase| layerfs_persistence::SQLITE_COMPACT_PHASES.contains(phase));
             match status.get_text("state") {
                 Some("busy") => Ok(None),
-                Some("unresolved") => settled(true, machine.to_owned()),
-                _ => settled(false, machine.to_owned()),
+                Some("unresolved") => settled(true, machine.to_owned(), phase),
+                _ => settled(false, machine.to_owned(), phase),
             }
         }
         StoreRef::Postgres { .. } => {
@@ -221,12 +231,18 @@ pub(crate) fn settle(
             };
             match layerfs_persistence::postgresql_compact_status(&url, postgresql::connect::SCHEMA)
             {
-                Ok(None) => settled(false, "postgresql".to_owned()),
-                Ok(Some(pg_op)) => match pg_op.status().state {
-                    "busy" => Ok(None),
-                    "unresolved" => settled(true, "postgresql".to_owned()),
-                    _ => settled(false, "postgresql".to_owned()),
-                },
+                Ok(None) => settled(false, "postgresql".to_owned(), None),
+                Ok(Some(pg_op)) => {
+                    let status = pg_op.status();
+                    let phase = layerfs_persistence::POSTGRES_COMPACT_PHASES
+                        .contains(&status.phase.as_str())
+                        .then_some(status.phase.as_str());
+                    match status.state {
+                        "busy" => Ok(None),
+                        "unresolved" => settled(true, "postgresql".to_owned(), phase),
+                        _ => settled(false, "postgresql".to_owned(), phase),
+                    }
+                }
                 Err(_) => Ok(None),
             }
         }
