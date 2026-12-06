@@ -587,3 +587,73 @@ fn reclaimable_counts_what_an_unused_prune_frees() {
     assert_eq!(list::reclaimable(&listed), 100 + 7 + 20 + 3);
     assert_eq!(list::reclaimable(&SdkValue::map([])), 0);
 }
+
+#[test]
+fn a_stopped_image_load_releases_its_lock_and_next_copy_sweeps_and_finishes() {
+    use layerfs_home::reply::events::Stop;
+    use layerfs_sandbox::image::copy::load::ImageLock;
+
+    for trigger_phase in ["export", "send"] {
+        let (_scratch, standin, home) = setup(&format!("stop-{trigger_phase}"));
+        let cache_dir = cache::cache(&home);
+        fs::create_dir_all(&cache_dir).unwrap();
+        // A stale temporary file from an earlier aborted copy that the resumed
+        // load must sweep after the stopped call releases its lock.
+        let stale_tmp = cache_dir.join(format!(".tmp-{HEX}.2-stale"));
+        fs::write(&stale_tmp, b"partial").unwrap();
+
+        let stop = Stop::new();
+        let stop_hook = stop.clone();
+        let mut sink = |event: SdkValue| {
+            if let Some(progress) = event.get("progress") {
+                if progress.get_text("phase") == Some(trigger_phase) {
+                    stop_hook.request();
+                }
+            }
+        };
+        let mut events = Events::with_stop(&mut sink, stop);
+        let refused = load(
+            &standin.docker(),
+            &mut events,
+            &mut Target::local(&home, layerfs_home::names::HOST_MACHINE),
+            None,
+            "demo/pg:17",
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "Stopped", "{trigger_phase}: {refused:?}");
+        assert_eq!(
+            refused.detail.get_text("phase"),
+            Some("send"),
+            "{trigger_phase}: {refused:?}"
+        );
+        assert_eq!(
+            refused.detail.get("committed"),
+            Some(&SdkValue::Bool(false)),
+            "{trigger_phase}: {refused:?}"
+        );
+        assert_eq!(
+            refused.detail.get_text("where"),
+            Some(layerfs_home::names::HOST_MACHINE),
+            "{trigger_phase}: {refused:?}"
+        );
+
+        // Lock was released cleanly on Stop: an immediate lock check succeeds.
+        assert!(
+            ImageLock::try_take(&home, layerfs_home::names::HOST_MACHINE, ID)
+                .unwrap()
+                .is_some(),
+            "stopped load must release ImageLock ({trigger_phase})"
+        );
+        assert!(
+            !cache_dir.join(format!("{HEX}.2")).exists(),
+            "stopped send must not publish committed rootfs ({trigger_phase})"
+        );
+
+        // Next copy sweeps residual temp/container state and finishes cleanly.
+        let (resumed, _) = run(&standin, &home, "demo/pg:17");
+        let loaded = resumed.unwrap();
+        assert_eq!(loaded.id, ID);
+        assert!(!stale_tmp.exists(), "next copy sweeps stale temp");
+        assert!(cache_dir.join(format!("{HEX}.2")).exists());
+    }
+}

@@ -31,7 +31,7 @@ use layerfs_home::disk::{self, paths, read_record, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
 use layerfs_home::record::fields::{self, Fields};
 use layerfs_home::record::intent::{self, Op};
-use layerfs_home::reply::outcome::{failed, with_fix, with_next};
+use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, with_next};
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_protocol::daemon::MountPlace;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -98,6 +98,7 @@ enum Field {
     Created(i64),
     Generation(String),
     Op(Op),
+    LastOp(SdkValue),
     Id(String),
     Platform(String),
     Runtime(String),
@@ -133,6 +134,7 @@ impl fields::Field for Field {
             "created" => Self::Created(fields::int(value)?),
             "generation" => Self::Generation(text()?),
             intent::FIELD => Self::Op(Op::decode(value)?),
+            intent::LAST_OP => Self::LastOp(value.clone()),
             "id" => Self::Id(text()?),
             "platform" => Self::Platform(text()?),
             "runtime" => Self::Runtime(text()?),
@@ -167,6 +169,7 @@ impl fields::Field for Field {
             Self::Created(_) => "created",
             Self::Generation(_) => "generation",
             Self::Op(_) => intent::FIELD,
+            Self::LastOp(_) => intent::LAST_OP,
             Self::Id(_) => "id",
             Self::Platform(_) => "platform",
             Self::Runtime(_) => "runtime",
@@ -189,6 +192,7 @@ impl fields::Field for Field {
                 SdkValue::Int(*n)
             }
             Self::Op(op) => op.to_record().clone(),
+            Self::LastOp(last) => last.clone(),
             Self::Daemons(daemons) => {
                 SdkValue::List(daemons.iter().map(DaemonEntry::to_record).collect())
             }
@@ -332,6 +336,14 @@ impl SandboxRecord {
             .cloned()
     }
 
+    /// The last settled or cooperatively stopped operation summary, if any.
+    pub fn last_op(&self) -> Option<&SdkValue> {
+        self.fields.get(|field| match field {
+            Field::LastOp(last) => Some(last),
+            _ => None,
+        })
+    }
+
     /// The record holding intent `op`.
     pub fn with_op(mut self, op: &Op) -> Self {
         self.fields.set(Field::Op(op.clone()));
@@ -341,6 +353,13 @@ impl SandboxRecord {
     /// The record with no intent.
     pub fn without_op(mut self) -> Self {
         self.fields.remove(intent::FIELD);
+        self
+    }
+
+    /// The record with `op` settled into `last_op` and active `op` removed.
+    pub fn with_last_op(mut self, op: &Op, outcome: &str, at_ms: i64) -> Self {
+        self.fields.remove(intent::FIELD);
+        self.fields.set(Field::LastOp(op.last_op(outcome, at_ms)));
         self
     }
 
@@ -363,6 +382,15 @@ impl SandboxRecord {
                 _ => None,
             })
             .and_then(|n| u32::try_from(n).ok())
+    }
+
+    /// Updates or removes the recorded daemon `workspaces` limit.
+    pub fn with_workspaces(mut self, workspaces: Option<u32>) -> Self {
+        match workspaces {
+            Some(k) => self.fields.set(Field::Workspaces(i64::from(k))),
+            None => self.fields.remove("workspaces"),
+        }
+        self
     }
 
     /// Its daemons, one per Store, as its home records them.
@@ -446,22 +474,25 @@ impl SandboxRecord {
         self
     }
 
-    /// Refuses a new operation on this Sandbox while its intent holds it:
-    /// `Busy` while its owner lives, `Unresolved` (naming `sandbox get` and,
-    /// as its `fix`, `sandbox remove`) once a gone owner left it uncertain.
-    /// Either names the `op` for the caller's next step.
+    /// Refuses a new operation on this Sandbox while a live owner holds it
+    /// (`Busy`), or while an incomplete `sandbox.create` left no runtime
+    /// (`Unavailable` naming create takeover or remove). A dead
+    /// `sandbox.remove` intent never blocks and settles on the next write.
     pub fn free(&self) -> Result<()> {
         let Some(op) = self.op() else {
             return Ok(());
         };
         let name = &self.name;
-        let Err(mut refusal) = op.blocks("sandbox", name, "sandbox get", "sandbox remove") else {
-            return Ok(());
-        };
-        if refusal.code == "Unresolved" {
-            refusal = with_fix(refusal, crate::status::state::remove_fix(name));
+        if op.owner_alive() {
+            let Err(refusal) = op.blocks("sandbox", name, "sandbox get", "sandbox remove") else {
+                return Ok(());
+            };
+            return Err(with_next(refusal, "op", op.shown()));
         }
-        Err(with_next(refusal, "op", op.shown()))
+        if op.name() == "sandbox.create" {
+            return Err(incomplete_create_refusal(name, Some(op.phase())));
+        }
+        Ok(())
     }
 
     /// The Sandbox's folder in the home.
@@ -552,6 +583,14 @@ impl SandboxRecord {
     pub fn route(&self) -> Option<&str> {
         self.text(|f| match f {
             Field::Route(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    /// Its runtime identity, as recorded.
+    pub fn runtime_id(&self) -> Option<&str> {
+        self.text(|f| match f {
+            Field::RuntimeId(text) => Some(text),
             _ => None,
         })
     }
@@ -729,4 +768,25 @@ pub fn sandboxes(home: &Path) -> Result<Vec<SandboxRecord>> {
 /// The Sandbox named `name`: one read of `sandbox/<name>/record.json`.
 pub fn sandbox(home: &Path, name: &str) -> Result<Option<SandboxRecord>> {
     SandboxRecord::read(home, name)
+}
+
+/// Refusal returned when a Sandbox has no started runtime (e.g. a dead,
+/// uncertain or cooperatively stopped `sandbox.create`), pointing to takeover
+/// or removal instead of `Unresolved`.
+pub fn incomplete_create_refusal(name: &str, phase: Option<&str>) -> SdkRefusal {
+    let word = shell_word(name);
+    let message = match phase {
+        Some(phase) => format!(
+            "Sandbox {name}'s create stopped in phase {phase}; \
+             `layerfs sandbox create {word}` takes it over or `layerfs sandbox remove {word}` removes it"
+        ),
+        None => format!(
+            "Sandbox {name} has no runtime: `layerfs sandbox create {word}` creates it \
+             or `layerfs sandbox remove {word}` removes it"
+        ),
+    };
+    with_fix(
+        refused("Unavailable", message),
+        format!("layerfs sandbox create {word} # or remove: layerfs sandbox remove {word}"),
+    )
 }

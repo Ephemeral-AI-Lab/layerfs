@@ -3,16 +3,17 @@
 //! probe, so `sandbox list`, `sandbox get`, the home's tree, the Sandbox
 //! doctor and the Workspace calls all say the same thing of it.
 //!
-//! In order: a live owner's `op` is `busy` (`create` or `remove`); a gone
-//! owner's uncertain `op`, or a machine stop whose outcome is not known, is
-//! `broken` `unresolved`; a record with no runtime id, or a runtime a
-//! confirmed stop ended, is `broken` `missing`; a machine that is not
-//! ready makes it `blocked`; a record of the retired docker backend is
-//! `broken` `unsupported`; a `reason` a live read recorded (`lost`,
-//! `not_answering`) is `broken` with it; anything else is `ready`. Every
-//! `fix` is `layerfs sandbox remove <sandbox>`. `unknown` is never derived
-//! from records: only `sandbox get` answers it, when its machine does not
-//! answer.
+//! In order: a live owner's `op` is `busy` (`create` or `remove`); a
+//! forced `machine.stop` whose outcome is not known (`machine_stop_unknown`)
+//! is `broken` `unresolved`; a dead `sandbox.create` or `sandbox.remove`
+//! `op` is ignored on read (settling into `last_op` on the next write); a
+//! record with no runtime id, or a runtime a confirmed stop ended, is
+//! `broken` `missing`; a machine that is not ready makes it `blocked`; a
+//! record of the retired docker backend is `broken` `unsupported`; a
+//! `reason` a live read recorded (`lost`, `not_answering`) is `broken`
+//! with it; anything else is `ready`. Every `fix` is `layerfs sandbox
+//! remove <sandbox>`. `unknown` is never derived from records: only
+//! `sandbox get` answers it, when its machine does not answer.
 //!
 //! A Workspace's state comes from its daemon's `activity` ([`activity`]).
 use super::super::record::SandboxRecord;
@@ -44,16 +45,12 @@ impl SandboxRecord {
     pub fn status(&self, machine: &State) -> State {
         let broken = |reason| State::broken(reason, Some(&remove_fix(self.name())));
         if let Some(op) = self.op() {
-            match op.standing() {
-                Standing::Running => {
-                    return State::Busy {
-                        name: op.word().to_owned(),
-                        phase: op.phase().to_owned(),
-                        started_ms: op.started_ms(),
-                    }
-                }
-                Standing::Unresolved => return broken(Reason::Unresolved),
-                Standing::Stale => {}
+            if op.standing() == Standing::Running {
+                return State::Busy {
+                    name: op.word().to_owned(),
+                    phase: op.phase().to_owned(),
+                    started_ms: op.started_ms(),
+                };
             }
         }
         if self.machine_stop_unknown() {

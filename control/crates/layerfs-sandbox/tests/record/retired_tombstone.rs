@@ -394,6 +394,7 @@ fn started_here(
         runtime_id: Some("ab".repeat(32)),
         network: None,
         control: None,
+        existing: false,
     }
     .encode())
 }

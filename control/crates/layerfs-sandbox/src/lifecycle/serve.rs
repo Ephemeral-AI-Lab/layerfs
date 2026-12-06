@@ -10,9 +10,10 @@
 //! layout (3), or one whose name this home does not give, is forgotten by
 //! `sandbox remove`, which removes its records alone. Nothing is retried on
 //! the caller's behalf.
-use crate::record::DaemonRecord;
+use crate::record::{DaemonRecord, SandboxRecord};
 use crate::route::daemon::refusal;
 use crate::route::machine::{Deploy, Host, Started};
+use crate::Sandbox;
 use layerfs_home::lock::mutex::lock;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
@@ -263,7 +264,12 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
     let platform = crate::backend::select::platform(named, deploy)?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
     layerfs_home::disk::private_dir(&directory)?;
-    let made = (|| {
+    let id = host.sandbox()?;
+    enum CreatedEnv {
+        Existing(Box<Started>),
+        Fresh(Arc<Sandbox>),
+    }
+    let made = (|| -> Result<CreatedEnv, SdkRefusal> {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
         // a record of the retired docker backend is forgotten, as `sandbox
         // remove` forgets it, so its name is free again (D-8): nothing it
@@ -273,11 +279,38 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
                 .layout_3_daemon()
                 .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
             if !(outdated.retired() || daemon.retired()) {
-                return Err(crate::record::reopen::layout_3(host.sandbox()?));
+                return Err(crate::record::reopen::layout_3(id));
             }
             discard(&directory, &daemon)?;
         }
-        if crate::record::discovery::started(&directory)?.is_some() {
+        if let Some(environment) = crate::record::discovery::started(&directory)? {
+            let recorded = SandboxRecord::read_in(&directory, id)?;
+            let same_place = place.as_ref().is_some_and(|(machine, generation)| {
+                recorded.as_ref().is_some_and(|record| {
+                    record.machine() == machine && record.generation() == Some(generation.as_str())
+                })
+            });
+            if same_place {
+                let name = environment
+                    .name()
+                    .map(str::to_owned)
+                    .unwrap_or(sandbox_name(host.deploy(), id)?);
+                return Ok(CreatedEnv::Existing(Box::new(Started {
+                    sandbox: Some(id.to_owned()),
+                    name: Some(name),
+                    image: environment.image().map(str::to_owned),
+                    platform: environment.platform().map(str::to_owned),
+                    runtime: environment.runtime().map(str::to_owned),
+                    route: recorded.as_ref().and_then(|r| r.route().map(str::to_owned)),
+                    runtime_id: recorded
+                        .as_ref()
+                        .and_then(|r| r.runtime_id().map(str::to_owned))
+                        .or_else(|| environment.container().map(str::to_owned)),
+                    network: environment.network().map(str::to_owned),
+                    control: None,
+                    existing: true,
+                })));
+            }
             return Err(refused(
                 "Exists",
                 format!(
@@ -286,10 +319,11 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
                 ),
             ));
         }
-        start((host, &platform, place), &directory)
+        start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
     })();
     let runtime = match made {
-        Ok(runtime) => runtime,
+        Ok(CreatedEnv::Existing(started)) => return Ok(started.encode()),
+        Ok(CreatedEnv::Fresh(runtime)) => runtime,
         Err(refusal) => {
             // a worker's folder held only this call's turn; on `native` the
             // folder keeps the caller's record, which the caller removes
@@ -302,7 +336,6 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
             return Err(refusal);
         }
     };
-    let id = host.sandbox()?;
     let started = Started {
         sandbox: Some(id.to_owned()),
         name: Some(sandbox_name(host.deploy(), id)?),
@@ -313,6 +346,7 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
         runtime_id: Some(runtime.identity().to_string()),
         network: crate::backend::select::network(&runtime),
         control: None,
+        existing: false,
     };
     Ok(started.encode())
 }

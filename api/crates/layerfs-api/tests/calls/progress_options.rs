@@ -202,4 +202,33 @@ fn progress_calls_declare_phases_in_form_with_commit_and_bytes_flags() {
             ("stop".to_owned(), true, false),
         ]
     );
+    assert_eq!(
+        find("machine.load_image"),
+        vec![
+            ("inspect".to_owned(), false, false),
+            ("lock".to_owned(), false, false),
+            ("export".to_owned(), false, false),
+            ("send".to_owned(), false, true),
+            ("unpack".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("sandbox.create"),
+        vec![
+            ("inspect".to_owned(), false, false),
+            ("lock".to_owned(), false, false),
+            ("export".to_owned(), false, false),
+            ("send".to_owned(), false, true),
+            ("unpack".to_owned(), false, false),
+            ("start".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("sandbox.remove"),
+        vec![
+            ("cancel".to_owned(), false, false),
+            ("stop".to_owned(), true, false),
+            ("delete".to_owned(), false, false),
+        ]
+    );
 }

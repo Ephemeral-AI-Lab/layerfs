@@ -394,14 +394,36 @@ fn a_sandbox_state_is_derived_from_its_record_and_intent() {
         busy(true, "sandbox.remove"),
         ("remove".into(), "stop".into())
     );
-    // a gone owner (id 0): uncertain is unresolved, certain is ignored
+    // a gone owner (id 0): dead create/remove ops do not read unresolved
     assert_eq!(
         sandbox_with(true, Some(("sandbox.remove", 0, true))).status(&ready),
-        broken(Reason::Unresolved)
+        State::Ready
     );
     assert_eq!(
         sandbox_with(true, Some(("sandbox.remove", 0, false))).status(&ready),
         State::Ready
+    );
+    assert_eq!(
+        sandbox_with(false, Some(("sandbox.create", 0, true))).status(&ready),
+        broken(Reason::Missing)
+    );
+    let lost_remove = sandbox_with(true, Some(("sandbox.remove", 0, true)));
+    lost_remove.free().unwrap();
+    let op = lost_remove.op().unwrap();
+    let settled = lost_remove.with_last_op(&op, "stopped", 42);
+    assert!(settled.op().is_none());
+    let last = settled.last_op().unwrap();
+    assert_eq!(last.get_text("name"), Some("sandbox.remove"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    let lost_create = sandbox_with(false, Some(("sandbox.create", 0, true)));
+    let err = lost_create.free().unwrap_err();
+    assert_eq!(err.code, "Unavailable");
+    assert!(
+        err.detail
+            .get_text("fix")
+            .unwrap_or("")
+            .contains("layerfs sandbox create b"),
+        "{err:?}"
     );
     // the op shows as `{name, phase, started_at}`, never its owner
     let record = sandbox_with(true, Some(("sandbox.remove", 0, true)));

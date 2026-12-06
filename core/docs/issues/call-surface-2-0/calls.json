@@ -2596,11 +2596,13 @@
      "short": {
       "always": [],
       "sometimes": [
-       "ok"
+       "ok",
+       "unchanged"
       ]
      },
      "long": [
       "ok",
+      "unchanged",
       "outcome",
       "sandbox",
       "machine",
@@ -2615,9 +2617,10 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true}"
+       "{\"ok\":true}",
+       "already created on takeover: {\"unchanged\":true}"
       ],
-      "long": "{\"ok\":true,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
      },
      "dropped": [
       {
@@ -2631,7 +2634,7 @@
        "why": "anything optional is an option"
       }
      ],
-     "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`.",
+     "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`. `start` is marked as the commit phase with pre-commit cooperative stop checks (writing `last_op`), `start` emits periodic `alive_ms` heartbeats while blocking, and rerunning `sandbox.create` after a dead or stopped attempt takes over (`unchanged: true, outcome: \"unchanged\"` when already committed on the machine with matching settings; `Exists` with `sandbox remove` fix when settings differ or an older worker rejects it).",
      "refusals": [
       {
        "error": "InvalidInput",
@@ -2763,7 +2766,7 @@
        "why": "a state comes from records; `sandbox get` asks one Sandbox and `machine stats` counts a machine's running daemons"
       }
      ],
-     "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a recorded `op` is `busy` (`op.name` is `create` or `remove`), an operation whose outcome is not known is `broken` with `reason: unresolved`, a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
+     "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a live recorded `op` is `busy` (`op.name` is `create` or `remove`), a dead `create` or `remove` `op` never blocks or reads `unresolved` (settling into `last_op` on the next write; unconfirmed forced `machine.stop` keeps `unresolved`), a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
      "nested": {
       "workspaces": {
        "short": {
@@ -3058,7 +3061,7 @@
        "why": "a thing goes by its own word"
       }
      ],
-     "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` and `delete`.",
+     "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` (marked `commit` with pre-commit cooperative stop checks and `alive_ms` heartbeats) and `delete`; a dead or `Unknown` remove op never blocks as `Unresolved` and settles into `last_op` on the next write.",
      "refusals": [
       {
        "error": "Busy",
@@ -6396,7 +6399,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "v19: `dropped` (the FIFO and device paths, first 20, with `dropped_count`) and `expanded_bytes` come from the copy's tar filter report, which today's answer carries as `dropped {fifos, devices, init}` and `sparse`; init files leave the answer. The `lock` phase is `{phase: lock}` without today's `waiting` and `holder` (a pid). `Capacity` carries the prune fix and `{needed_bytes, free_bytes, path}` (today `{needed, free, where}`); `Unsupported` carries `{architecture}` or `{os}` (today `{reason, value}`); an ambiguous reference carries `{images}` (today `{reason, ref, ids}`); a staged part that does not match and a frame out of order are `Failed` (today `InvalidInput`). A reused image's `size` is the tar bytes its sidecar records, never Docker's own size.",
+     "new_work": "v19: `dropped` (the FIFO and device paths, first 20, with `dropped_count`) and `expanded_bytes` come from the copy's tar filter report, which today's answer carries as `dropped {fifos, devices, init}` and `sparse`; init files leave the answer. The `lock` phase is `{phase: lock}` without today's `waiting` and `holder` (a pid). `send` checks cooperative stop on each frame and before `unpack`, which is marked as the `commit` phase with `alive_ms` heartbeats while publishing (alongside `export`). `Capacity` carries the prune fix and `{needed_bytes, free_bytes, path}` (today `{needed, free, where}`); `Unsupported` carries `{architecture}` or `{os}` (today `{reason, value}`); an ambiguous reference carries `{images}` (today `{reason, ref, ids}`); a staged part that does not match and a frame out of order are `Failed` (today `InvalidInput`). A reused image's `size` is the tar bytes its sidecar records, never Docker's own size.",
      "refusals": [
       {
        "error": "Capacity",

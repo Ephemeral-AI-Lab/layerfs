@@ -13,7 +13,7 @@
   {
    "call": "sandbox.create",
    "badge": "reshaped",
-   "note": "starts a Sandbox: an environment on a machine, bound to no project (records layout 4). It runs no daemon until a mount names a project: <code>workspace mount &lt;project&gt; &lt;branch&gt; --sandbox S</code> starts that project's Store daemon in it when none runs, and one daemon serves every project of its Store. <code>--machine</code> defaults to this host's machine. <code>--workspaces K</code> (1 to 256) is the Workspaces each of its daemons holds at most; without it, its machine's (<code>machine update --workspaces</code>), else 16. The names <code>native</code>, <code>docker</code> and <code>*.root</code> stay refused. With <code>--image</code> the image is copied as <code>machine load-image</code> copies it, and the call refuses what that call refuses, with the same shapes (<code>Capacity</code> included); the copy's lock is held until the Sandbox is built on the image. A Sandbox recorded by an earlier build (one project, one daemon) is refused with a message to remove and create it again. Progress phases: <code>inspect</code>, <code>lock</code>, <code>export</code>, <code>send</code> (bytes), <code>unpack</code>, <code>start</code>",
+   "note": "starts a Sandbox: an environment on a machine, bound to no project (records layout 4). It runs no daemon until a mount names a project: <code>workspace mount &lt;project&gt; &lt;branch&gt; --sandbox S</code> starts that project's Store daemon in it when none runs, and one daemon serves every project of its Store. <code>--machine</code> defaults to this host's machine. <code>--workspaces K</code> (1 to 256) is the Workspaces each of its daemons holds at most; without it, its machine's (<code>machine update --workspaces</code>), else 16. The names <code>native</code>, <code>docker</code> and <code>*.root</code> stay refused. With <code>--image</code> the image is copied as <code>machine load-image</code> copies it (including cooperative stop checks during <code>send</code> and before <code>unpack</code>), and the call refuses what that call refuses, with the same shapes (<code>Capacity</code> included); the copy's lock is held until the Sandbox is built on the image. A Sandbox recorded by an earlier build (one project, one daemon) is refused with a message to remove and create it again. Progress phases: <code>inspect</code>, <code>lock</code>, <code>export</code>, <code>send</code> (bytes), <code>unpack</code>, <code>start</code> (<code>commit</code>, with cooperative stop check before entering <code>start</code> and <code>alive_ms</code> heartbeats while blocking). A dead or cooperatively stopped <code>sandbox.create</code> never reads or blocks as <code>unresolved</code>; rerunning <code>sandbox.create</code> takes it over (answering <code>{\"unchanged\":true}</code> / <code>outcome: \"unchanged\"</code> when already committed on the machine with matching arguments, or <code>Exists</code> with fix <code>sandbox remove</code> when settings differ or an older worker rejects it)",
    "today": [
     "sandbox.create"
    ],
@@ -51,11 +51,13 @@
    "short": {
     "always": [],
     "sometimes": [
-     "ok"
+     "ok",
+     "unchanged"
     ]
    },
    "long": [
     "ok",
+    "unchanged",
     "outcome",
     "sandbox",
     "machine",
@@ -70,9 +72,10 @@
    "item": null,
    "examples": {
     "short": [
-     "{\"ok\":true}"
+     "{\"ok\":true}",
+     "already created on takeover: {\"unchanged\":true}"
     ],
-    "long": "{\"ok\":true,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
+    "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
    },
    "dropped": [
     {
@@ -86,7 +89,7 @@
      "why": "anything optional is an option"
     }
    ],
-   "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`.",
+   "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`. `start` is marked as the commit phase with pre-commit cooperative stop checks (writing `last_op`), `start` emits periodic `alive_ms` heartbeats while blocking, and rerunning `sandbox.create` after a dead or stopped attempt takes over (`unchanged: true, outcome: \"unchanged\"` when already committed on the machine with matching settings; `Exists` with `sandbox remove` fix when settings differ or an older worker rejects it).",
    "refusals": [
     {
      "error": "InvalidInput",
@@ -219,7 +222,7 @@
      "why": "a state comes from records; `sandbox get` asks one Sandbox and `machine stats` counts a machine's running daemons"
     }
    ],
-   "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a recorded `op` is `busy` (`op.name` is `create` or `remove`), an operation whose outcome is not known is `broken` with `reason: unresolved`, a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
+   "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a live recorded `op` is `busy` (`op.name` is `create` or `remove`), a dead `create` or `remove` `op` never blocks or reads `unresolved` (settling into `last_op` on the next write; unconfirmed forced `machine.stop` keeps `unresolved`), a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
    "nested": {
     "workspaces": {
      "short": {
@@ -461,7 +464,7 @@
   {
    "call": "sandbox.remove",
    "badge": "renamed",
-   "note": "renamed from <code>close</code>: it stops the Sandbox and deletes its runtime and its record. Without <code>--force</code> it is refused <code>Busy</code> while a command runs (the refusal lists the exec ids as <code>running</code>) and <code>InUse</code> while a Workspace is mounted (it lists <code>workspaces</code>). With <code>--force</code> each running command is cancelled first; one whose cancel is not confirmed refuses the call <code>Unknown</code> and nothing more is done. <code>unmounted</code> lists the Workspaces a forced removal ended: their uncommitted changes are gone. Of a Sandbox of the retired docker backend only the records go (<code>already_gone</code>): its container is not touched, and <code>left</code> names it when its record keeps the name (this build computes no older name). A Sandbox whose record names a run folder this home does not give it (an earlier build's <code>lfs-</code> name) also goes by its records alone (<code>already_gone</code>); <code>left</code> names that folder and its daemon process, neither touched. <code>left</code> says what may remain on its machine unrecorded. A lost reply leaves the record <code>broken</code> with <code>reason: unresolved</code>; another <code>sandbox remove</code> settles it",
+   "note": "renamed from <code>close</code>: it stops the Sandbox and deletes its runtime and its record. Without <code>--force</code> it is refused <code>Busy</code> while a command runs (the refusal lists the exec ids as <code>running</code>) and <code>InUse</code> while a Workspace is mounted (it lists <code>workspaces</code>). With <code>--force</code> each running command is cancelled first; one whose cancel is not confirmed refuses the call <code>Unknown</code> and nothing more is done. <code>unmounted</code> lists the Workspaces a forced removal ended: their uncommitted changes are gone. Of a Sandbox of the retired docker backend only the records go (<code>already_gone</code>): its container is not touched, and <code>left</code> names it when its record keeps the name (this build computes no older name). A Sandbox whose record names a run folder this home does not give it (an earlier build's <code>lfs-</code> name) also goes by its records alone (<code>already_gone</code>); <code>left</code> names that folder and its daemon process, neither touched. <code>left</code> says what may remain on its machine unrecorded. <code>stop</code> is marked as the <code>commit</code> phase, emits periodic <code>alive_ms</code> heartbeats while blocking, and checks cooperative stop before entering <code>stop</code> (writing <code>last_op</code>); a dead or lost <code>Unknown</code> remove <code>op</code> never blocks reads or writes as <code>Unresolved</code> and settles into <code>last_op</code> on the next write",
    "today": [
     "sandbox.close"
    ],
@@ -516,7 +519,7 @@
      "why": "a thing goes by its own word"
     }
    ],
-   "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` and `delete`.",
+   "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` (marked `commit` with pre-commit cooperative stop checks and `alive_ms` heartbeats) and `delete`; a dead or `Unknown` remove op never blocks as `Unresolved` and settles into `last_op` on the next write.",
    "refusals": [
     {
      "error": "Busy",

@@ -265,9 +265,13 @@ its bytes hash as this export's prefix, else restarted. `dropped` lists the
 FIFO and device paths the copy left out (the first 20, `dropped_count` only
 past those); `expanded_bytes` (long form) counts sparse expansion.
 
-Progress: `inspect`, `lock`, `export`, `send` (`done`, `total`: an
-estimate, never below `done`, until the last `send` event, whose `done` and
-`total` are the bytes sent), `unpack`.
+Progress: `inspect`, `lock`, `export` (`alive_ms` heartbeats), `send` (`done`,
+`total`: an estimate, never below `done`, until the last `send` event, whose
+`done` and `total` are the bytes sent; checks cooperative stop on every chunk
+including the first and before `unpack`), `unpack` (`commit`, `alive_ms`
+heartbeats). A cooperative stop in `send` (or before `unpack`) releases the
+`ImageLock` and returns `Stopped { phase: "send", committed: false, where }`;
+any leftover export container and `.tmp-*` are swept by the next copy.
 
 | Refusal | When | Next |
 | --- | --- | --- |
@@ -625,8 +629,11 @@ unmount Workspaces one by one, and deletes no record; it answers
 not be confirmed; these are not saved Commits), each the first 20 with its
 count past those. On the host machine it ends only this home's recorded Sandbox
 runtimes and commands, without opening the Store or calling the daemon, and
-the machine stays `ready`. Stopped Sandboxes are recorded `broken`
-`missing`, or `unresolved` when the stop could not be confirmed. A provider
+the machine stays `ready`. Stopped Sandboxes are recorded `broken` `missing`, or `unresolved` when the
+stop could not be confirmed (`machine_stop_unknown`, which settles to
+`machine_stopped: true` on the next machine write if the provider reports
+`Stopped`/`Missing` and the Sandbox's `runtime_id` is unchanged, else remains as
+it was while still running). A provider
 failure or uncertain outcome is reported, never replayed or turned into
 success ([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs)).
 A lost reply keeps `op` (`uncertain: true`, unowned) without blocking reads or writes as `Unresolved`, and settles into `last_op` on the next machine write (`fix: layerfs machine stop <machine>`).

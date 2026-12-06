@@ -12,9 +12,10 @@ use layerfs_sandbox::family::{create, CreateRequest};
 /// Its answer: `ok`.
 const FORM: Form = Form::of(
     &[],
-    &["ok"],
+    &["ok", "unchanged"],
     &[
         "ok",
+        "unchanged",
         "outcome",
         "sandbox",
         "machine",
@@ -49,7 +50,7 @@ pub(crate) const CALL: Call = call(
     phase("export"),
     phase("send").bytes(),
     phase("unpack"),
-    phase("start"),
+    phase("start").commit(),
 ])
 .agent()
 .policy(Policy::NewSandbox);
@@ -78,8 +79,14 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let created = create(home, events, &request).map_err(|refusal| {
         layerfs_inspect::home::get::native_start(home, crate::families::home::build(), refusal)
     })?;
+    let outcome = if created.unchanged {
+        "unchanged"
+    } else {
+        "created"
+    };
     let mut fields = vec![
-        ("outcome", SdkValue::text("created")),
+        ("unchanged", SdkValue::Bool(created.unchanged)),
+        ("outcome", SdkValue::text(outcome)),
         ("state", SdkValue::text("ready")),
         (
             "workspaces",
