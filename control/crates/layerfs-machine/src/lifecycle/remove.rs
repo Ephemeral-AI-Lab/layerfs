@@ -75,9 +75,9 @@ fn take_down(
             format!("{name} is built in and never removed"),
         ));
     }
-    super::settle::touch(&home, name.as_str())?;
+    super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
     let _start = super::boot::start_lock(&home, name)?;
-    super::settle::touch(&home, name.as_str())?;
+    super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
     phases.begin("check");
     let (record, spec, op) = {
         let _lock = home::take(&home)?;

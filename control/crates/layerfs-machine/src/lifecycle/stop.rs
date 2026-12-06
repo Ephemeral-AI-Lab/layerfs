@@ -30,19 +30,23 @@ pub const STOP_PHASES: [&str; 2] = ["check", "stop"];
 /// Whether machine `record` describes is stopped already: its record says
 /// so, no worker is recorded for it, and its provider agrees. A provider
 /// that cannot be asked answers no: the stop then runs and says why.
-fn stopped(home: &Path, machine: &MachineRecord) -> bool {
+fn stopped(home: &Path, machine: &MachineRecord, events: &mut Events<'_>) -> bool {
     let name = machine.name();
     if machine.recorded(0) != State::Stopped || paths::worker_record(home, name).exists() {
         return false;
     }
-    let spec = record::provider_spec(home, machine);
-    let seen = spec.map(|spec| adapters::provider_within(&spec, Instant::now() + CHECK));
+    let Ok(spec) = record::provider_spec(home, machine) else {
+        return false;
+    };
+    let seen = events.run_alive("check", || {
+        adapters::provider_within(&spec, Instant::now() + CHECK)
+    });
     matches!(
         seen,
-        Ok(Ok(adapters::Status {
+        Ok(adapters::Status {
             state: adapters::State::Stopped | adapters::State::Missing,
             ..
-        }))
+        })
     )
 }
 
@@ -55,14 +59,14 @@ fn stopped(home: &Path, machine: &MachineRecord) -> bool {
 /// preserves `op`).
 pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Events<'_>) -> Outcome {
     let home = home.to_path_buf();
-    super::settle::touch(&home, name.as_str())?;
+    super::settle::touch_with(&home, name.as_str(), Some((events, "check")))?;
     let machine = machine_of(&home, name)?;
-    if machine.platform()? == Platform::Host || stopped(&home, &machine) {
+    if machine.platform()? == Platform::Host || stopped(&home, &machine, events) {
         return Ok(done(name, None));
     }
     let mut phases = Phases::new(events, &STOP_PHASES);
     let _start = start_lock(&home, name)?;
-    super::settle::touch(&home, name.as_str())?;
+    super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
     phases.begin("check");
     let (spec, mut op) = {
         let _lock = home::take(&home)?;

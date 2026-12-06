@@ -283,7 +283,7 @@ pub fn create(
     }
     let id = home_id(&home)?;
     check_name_syntax(&home, &id, kind, name)?;
-    if let Some(existing) = super::settle::touch(&home, name)? {
+    if let Some(existing) = super::settle::touch_with(&home, name, Some((events, "bundle")))? {
         existing.not_running()?;
         match classify(&home, name, &existing) {
             Existing::RetryStart => {
@@ -347,7 +347,9 @@ pub fn create(
     let op = Op::begin(CREATE, "bundle", SdkValue::Null)?;
     let record = MachineRecord::from_record(name, SdkValue::Map(fields.collect())).with_op(&op);
     let _start = super::boot::start_lock(&home, name)?;
-    let takeover = if let Some(existing) = super::settle::touch(&home, name)? {
+    let takeover = if let Some(existing) =
+        super::settle::touch_with(&home, name, Some((phases.events(), "bundle")))?
+    {
         existing.not_running()?;
         match classify(&home, name, &existing) {
             Existing::RetryStart => {

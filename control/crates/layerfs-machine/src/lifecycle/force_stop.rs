@@ -23,10 +23,10 @@ pub(crate) fn stop(
     let name = name.as_str();
     let mut phases = Phases::new(events, &STOP_PHASES);
     phases.begin("check");
-    super::settle::touch(home, name)?;
+    super::settle::touch_with(home, name, Some((phases.events(), "check")))?;
     force_record(home, name)?;
     let _start = crate::force_stop_lock(home, name)?;
-    super::settle::touch(home, name)?;
+    super::settle::touch_with(home, name, Some((phases.events(), "check")))?;
     users.force_stop(home, name, phases)
 }
 

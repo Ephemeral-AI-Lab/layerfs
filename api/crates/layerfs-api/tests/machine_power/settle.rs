@@ -257,7 +257,9 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
         );
     }
 
-    // 2. Dead `machine.remove` is ignored on read (keeps `stopped`), never `unresolved`.
+    // 2. Dead `machine.remove` is ignored on cached read (keeps `stopped`), never
+    // `unresolved`; explicit `--with live` still probes the provider while
+    // preserving `op` and without settling into `last_op`.
     write_machine(
         &f.home,
         "vm",
@@ -269,17 +271,53 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
             ("error", t("lost reply")),
         ],
     );
-
-    for extra in [&[][..], &[("with", SdkValue::List(vec![t("live")]))][..]] {
-        let mut args = vec![("machine", t("vm"))];
-        args.extend_from_slice(extra);
-        let got = call(&f.home, "machine.get", &args, &mut |_| {}).unwrap();
-        assert_eq!(got.get_text("state"), Some("stopped"), "{got:?}");
-        assert!(
-            got.get("reason").is_none() || got.get("reason") == Some(&SdkValue::Null),
-            "{got:?}"
-        );
-    }
+    let cached = call(&f.home, "machine.get", &[("machine", t("vm"))], &mut |_| {}).unwrap();
+    assert_eq!(cached.get_text("state"), Some("stopped"), "{cached:?}");
+    assert!(
+        cached.get("reason").is_none() || cached.get("reason") == Some(&SdkValue::Null),
+        "{cached:?}"
+    );
+    f.clear_docker_calls();
+    f.docker_script("printf 'dead\\tmachine-worker\\n'");
+    write_machine(
+        &f.home,
+        "docker",
+        &[
+            ("platform", t("docker")),
+            ("vm_name", t(&vm)),
+            ("state", t("stopped")),
+            ("op", dead_op("machine.remove", "delete", false)),
+        ],
+    );
+    let live_remove = call(
+        &f.home,
+        "machine.get",
+        &[
+            ("machine", t("docker")),
+            ("with", SdkValue::List(vec![t("live")])),
+        ],
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        live_remove.get_text("state"),
+        Some("broken"),
+        "{live_remove:?}"
+    );
+    assert_eq!(
+        live_remove.get_text("reason"),
+        Some("failed"),
+        "{live_remove:?}"
+    );
+    assert!(f.docker_calls().contains("inspect"), "{}", f.docker_calls());
+    let live_raw = read_record(&paths::machine_record(&f.home, "docker"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live_raw.get("op").and_then(|o| o.get_text("name")),
+        Some("machine.remove")
+    );
+    assert!(live_raw.get("last_op").is_none(), "{live_raw:?}");
     let vm_doc = call(
         &f.home,
         "machine.doctor",

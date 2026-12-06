@@ -15,14 +15,14 @@
 //! and only that write moves the home's generation; when the probe
 //! answered is kept beside the record (`observed.json`), which the
 //! generation does not cover. A machine a live process holds, or whose record
-//! still has a dead `create` or `remove` `op`, is not probed: live reads never
+//! still has a dead `create` `op`, is not probed: live reads never
 //! drop or settle `op`. Nor is a machine whose record alone makes it broken
 //! (a removed platform's, `unsupported`; an earlier build's with no
 //! `vm_name`, `outdated`): its record's state, reason and fix win over the
 //! live read (UI pass 2, F1).
 use crate::platform::{self as adapters, Code, Spec};
 use crate::record::adapter_spec::{self as record, refusal};
-use crate::record::machine::{MachineRecord, CREATE, REMOVE};
+use crate::record::machine::{MachineRecord, CREATE};
 use crate::route::{self, Endpoint, Hello};
 use crate::Related;
 use layerfs_home::disk::{self, paths};
@@ -198,10 +198,9 @@ fn probe(
 /// Whether a live read probes the machine `record` describes: not one
 /// whose platform has no provider (`native`), not one of a removed platform, not one whose record has no
 /// `vm_name` (an earlier build's, `broken` `outdated` by its record alone),
-/// not one a live process holds, and not one a dead `create` or `remove` left
-/// unsettled. A machine not probed keeps the state its record gives it,
-/// with its reason and fix: a live read never answers it `unknown` or writes
-/// its record.
+/// not one a live process holds, and not one a dead `create` left unsettled.
+/// A machine not probed keeps the state its record gives it, with its reason
+/// and fix: a live read never answers it `unknown` or writes `last_op`.
 fn probed(record: &MachineRecord) -> Result<bool> {
     if record.removed().is_some() || !record.platform()?.provided() {
         return Ok(false);
@@ -210,7 +209,7 @@ fn probed(record: &MachineRecord) -> Result<bool> {
         return Ok(false);
     }
     Ok(match record.op() {
-        Some(op) => !op.owner_alive() && !matches!(op.name(), CREATE | REMOVE),
+        Some(op) => !op.owner_alive() && op.name() != CREATE,
         None => true,
     })
 }

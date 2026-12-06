@@ -43,6 +43,11 @@ impl<'e, 'a> Phases<'e, 'a> {
         self.events.run_alive(phase, work)
     }
 
+    /// Borrows the underlying event stream.
+    pub(crate) fn events(&mut self) -> &mut Events<'a> {
+        self.events
+    }
+
     /// The last phase ended: all are done.
     pub fn end(&mut self) {
         let last = self.names.last().copied().unwrap_or_default();

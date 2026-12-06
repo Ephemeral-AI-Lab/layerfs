@@ -10,6 +10,7 @@ use crate::record::machine::{MachineRecord, CREATE, REMOVE, START, STOP};
 use layerfs_home::disk;
 use layerfs_home::lock::home as lock;
 use layerfs_home::record::intent::Op;
+use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
 use layerfs_home::reply::state::Reason;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -67,7 +68,12 @@ fn settle_from_provider(record: &MachineRecord, op: &Op, state: adapters::State)
     }
 }
 
-pub(crate) fn decide(home: &Path, record: &MachineRecord, op: &Op) -> Decision {
+pub(crate) fn decide(
+    home: &Path,
+    record: &MachineRecord,
+    op: &Op,
+    progress: Option<(&mut Events<'_>, &str)>,
+) -> Decision {
     match op.name() {
         START | STOP => Decision::Settled(Settled {
             record: record.clone().with_last_op(op, "stopped", disk::now_ms()),
@@ -83,7 +89,13 @@ pub(crate) fn decide(home: &Path, record: &MachineRecord, op: &Op) -> Decision {
                 Err(why) => return Decision::Unavailable(why.message),
             };
             let deadline = Instant::now() + super::stop::CHECK;
-            match adapters::provider_within(&spec, deadline) {
+            let status = match progress {
+                Some((events, phase)) => {
+                    events.run_alive(phase, || adapters::provider_within(&spec, deadline))
+                }
+                None => adapters::provider_within(&spec, deadline),
+            };
+            match status {
                 Ok(status) => Decision::Settled(Settled {
                     record: settle_from_provider(record, op, status.state),
                 }),
@@ -115,6 +127,7 @@ pub(crate) fn apply(
     mut current: MachineRecord,
     mut op: Op,
     mut settled: Settled,
+    mut progress: Option<(&mut Events<'_>, &str)>,
 ) -> Result<Option<MachineRecord>> {
     loop {
         {
@@ -135,7 +148,10 @@ pub(crate) fn apply(
             current = now;
             op = now_op;
         }
-        settled = match decide(home, &current, &op) {
+        let next = progress
+            .as_mut()
+            .map(|(events, phase)| (&mut **events, *phase));
+        settled = match decide(home, &current, &op, next) {
             Decision::Settled(next) => next,
             Decision::Unavailable(detail) => return Err(provider_unavailable(name, &op, &detail)),
             Decision::Ignore => return Ok(Some(current)),
@@ -143,9 +159,12 @@ pub(crate) fn apply(
     }
 }
 
-/// If machine `name`'s record exists and holds a dead intent, settles it into
-/// `last_op` and returns the updated record. Read calls must never call this.
-pub fn touch(home: &Path, name: &str) -> Result<Option<MachineRecord>> {
+/// Settles a dead intent on machine `name` while emitting heartbeats on `progress`.
+pub(crate) fn touch_with(
+    home: &Path,
+    name: &str,
+    mut progress: Option<(&mut Events<'_>, &str)>,
+) -> Result<Option<MachineRecord>> {
     let Some(record) = MachineRecord::read(home, name)? else {
         return Ok(None);
     };
@@ -155,9 +174,18 @@ pub fn touch(home: &Path, name: &str) -> Result<Option<MachineRecord>> {
     if op.owner_alive() {
         return Ok(Some(record));
     }
-    match decide(home, &record, &op) {
-        Decision::Settled(settled) => apply(home, name, record, op, settled),
+    let first = progress
+        .as_mut()
+        .map(|(events, phase)| (&mut **events, *phase));
+    match decide(home, &record, &op, first) {
+        Decision::Settled(settled) => apply(home, name, record, op, settled, progress),
         Decision::Unavailable(detail) => Err(provider_unavailable(name, &op, &detail)),
         Decision::Ignore => Ok(Some(record)),
     }
+}
+
+/// If machine `name`'s record exists and holds a dead intent, settles it into
+/// `last_op` and returns the updated record. Read calls must never call this.
+pub fn touch(home: &Path, name: &str) -> Result<Option<MachineRecord>> {
+    touch_with(home, name, None)
 }

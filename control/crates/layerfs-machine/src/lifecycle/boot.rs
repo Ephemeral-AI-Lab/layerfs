@@ -65,7 +65,7 @@ pub(super) fn bring_up(
     related: Related,
     events: &mut Events<'_>,
 ) -> Result<bool> {
-    super::settle::touch(home, name)?;
+    super::settle::touch_with(home, name, Some((events, "bundle")))?;
     let record = machine_of(home, name)?;
     let kind = record.platform()?;
     if kind.route(HostOs::current()) == Route::InProcess {
@@ -75,12 +75,12 @@ pub(super) fn bring_up(
         return Ok(false);
     }
     let _start = start_lock(home, name)?;
-    super::settle::touch(home, name)?;
+    super::settle::touch_with(home, name, Some((events, "bundle")))?;
     // another process may have started it, or removed it, meanwhile
     let record = machine_of(home, name)?;
     match answers(home, name, &record, related)? {
         Answer::Ready => return Ok(false),
-        Answer::Silent(silent) => not_running(home, name, &record, related, silent)?,
+        Answer::Silent(silent) => not_running(home, name, &record, related, silent, events)?,
         Answer::Unrecorded => {}
     }
     start(home, name, &record, related, events)
@@ -144,10 +144,13 @@ fn not_running(
     record: &MachineRecord,
     related: Related,
     silent: SdkRefusal,
+    events: &mut Events<'_>,
 ) -> Result<()> {
     let spec =
         record::provider_spec(home, record).map_err(|r| related.nameless_fix(home, name, r))?;
-    let said = match adapters::provider_within(&spec, Instant::now() + CHECK) {
+    let said = match events.run_alive("bundle", || {
+        adapters::provider_within(&spec, Instant::now() + CHECK)
+    }) {
         Ok(status) if status.state != adapters::State::Running => return Ok(()),
         Ok(_) => format!("it runs and its worker does not answer: {}", silent.message),
         Err(error) => {
