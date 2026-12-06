@@ -213,6 +213,21 @@ pub(crate) fn discard_init_staged_copy(
 /// one `project`), removing each cleared entry from `StoreRecord.leftovers`.
 /// Returns how many matching `init_staged` entries were cleaned.
 pub(crate) fn clean_init_staged(home: &Path, store: &str, project: Option<&str>) -> Result<usize> {
+    clean_init_staged_inner(home, store, project, false)
+}
+
+/// Best-effort variant of [`clean_init_staged`] for maintenance callers:
+/// leaves entries on unreachable workers in `leftovers` instead of failing the call.
+pub(crate) fn clean_init_staged_best_effort(home: &Path, store: &str) -> Result<usize> {
+    clean_init_staged_inner(home, store, None, true)
+}
+
+fn clean_init_staged_inner(
+    home: &Path,
+    store: &str,
+    project: Option<&str>,
+    best_effort: bool,
+) -> Result<usize> {
     let Some(initial) = StoreRecord::read(home, store)? else {
         return Ok(0);
     };
@@ -231,16 +246,25 @@ pub(crate) fn clean_init_staged(home: &Path, store: &str, project: Option<&str>)
     if items.is_empty() {
         return Ok(0);
     }
-    let count = items.len();
+    let mut cleaned = 0usize;
     for item in &items {
         if let (Some(name), Some(copy)) = (item.project.as_deref(), item.copy.as_deref()) {
-            discard_init_staged_copy(home, store, name, &item.on, copy)?;
+            if let Err(err) = discard_init_staged_copy(home, store, name, &item.on, copy) {
+                if !best_effort || err.code == "Stopped" {
+                    return Err(err);
+                }
+                if let Some(now) = StoreRecord::read(home, store)? {
+                    now.unheld()?;
+                }
+                continue;
+            }
         }
         let _home = layerfs_home::lock::home::take(home)?;
         let _store = store::lock(home, store)?;
         if let Some(now) = StoreRecord::read(home, store)? {
             remove_pending_entry(now, item).write(home)?;
         }
+        cleaned += 1;
     }
-    Ok(count)
+    Ok(cleaned)
 }

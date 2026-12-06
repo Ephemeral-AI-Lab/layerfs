@@ -139,6 +139,8 @@ pub fn upgrade_with(
     }
     let seen = settle::touch_stoppable(home, store, Caller::Upgrade, Some(&stop_flag))
         .map_err(|r| stop_as(seen.sqlite_machine(), r))?;
+    settle::clean_best_effort(home, store).map_err(|r| stop_as(seen.sqlite_machine(), r))?;
+    let seen = StoreRecord::of(home, store)?;
     let where_machine = seen.sqlite_machine().map(str::to_owned);
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
@@ -212,7 +214,7 @@ pub fn upgrade_with(
     })();
     run.end(&outcome);
     if outcome.is_ok() {
-        settle::clean_init_staged(home, store, None)?;
+        settle::clean_init_staged_best_effort(home, store)?;
         crate::data::project::export::sweep_dead_staging(home, store, None);
         crate::data::project::record::settle::settle_store_projects(home, store)?;
     }

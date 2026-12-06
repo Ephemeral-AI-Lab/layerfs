@@ -114,6 +114,17 @@ fn postgresql(record: &StoreRecord) -> bool {
     matches!(record.kind(), Ok(StoreKind::Postgresql))
 }
 
+fn local_residual_bytes(home: &Path, store: &str, kind: &str) -> Option<i64> {
+    let path = match kind {
+        "partial" => paths::store_file(home, store).with_file_name("store.sqlite.incoming"),
+        "store_copy" => paths::store_file(home, store),
+        _ => return None,
+    };
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| i64::try_from(meta.len()).ok())
+}
+
 /// The records under `kind/` of the home that read (`Ok`) and the names of
 /// those that cannot (`Err`).
 fn records<T>(
@@ -587,6 +598,48 @@ impl<'a> Reader<'a> {
             fields.push((
                 "machines",
                 layerfs_store::backend::postgresql::connect::machines(record, false),
+            ));
+        }
+        let residual = layerfs_store::admin::record::settle::visible(record);
+        if !residual.is_empty() {
+            let mut total_bytes: Option<i64> = None;
+            let last_transfer = record.field("last_transfer");
+            let items = residual
+                .into_iter()
+                .map(|item| {
+                    let bytes = item
+                        .bytes
+                        .or_else(|| {
+                            (item.kind == "store_copy")
+                                .then_some(last_transfer)
+                                .flatten()
+                                .and_then(|last| {
+                                    (last.get_text("from") == Some(item.on.as_str()))
+                                        .then(|| last.get_int("bytes"))
+                                        .flatten()
+                                })
+                        })
+                        .or_else(|| {
+                            records
+                                .machine(&item.on)
+                                .is_some_and(|m| m.here)
+                                .then(|| local_residual_bytes(self.home, name, &item.kind))
+                                .flatten()
+                        });
+                    if let Some(b) = bytes {
+                        total_bytes = Some(total_bytes.unwrap_or(0).saturating_add(b));
+                    }
+                    SdkValue::map([
+                        ("kind", text(&item.kind)),
+                        ("machine", text(&item.on)),
+                        ("bytes", bytes.map_or(SdkValue::Null, SdkValue::Int)),
+                    ])
+                })
+                .collect();
+            fields.push(("residual", SdkValue::List(items)));
+            fields.push((
+                "residual_bytes",
+                total_bytes.map_or(SdkValue::Null, SdkValue::Int),
             ));
         }
         Node {
