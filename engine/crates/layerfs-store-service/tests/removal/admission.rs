@@ -508,7 +508,7 @@ fn a_private_bind_records_no_place_authority() {
 
 /// A catalog that answers from `inner` but loses one admission write's
 /// answer, as persistence does at a lost reply.
-mod fault {
+pub(crate) mod fault {
     use layerfs_history::records::GcIntent;
     use layerfs_history::*;
 
@@ -525,6 +525,7 @@ mod fault {
             fn $name(&self, $($arg: $ty),*) -> $out { self.inner.$name($($arg),*) }
         )*};
     }
+    pub(crate) use forward;
 
     impl HistoryCatalog for Faulty<'_> {
         forward! {

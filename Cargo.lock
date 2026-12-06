@@ -1027,6 +1027,7 @@ dependencies = [
  "layerfs-protocol",
  "layerfs-sandbox",
  "layerfs-store",
+ "rusqlite",
 ]
 
 [[package]]

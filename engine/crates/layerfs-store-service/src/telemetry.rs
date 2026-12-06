@@ -319,7 +319,7 @@ pub fn delta(before: SaveCounters, after: SaveCounters) -> Option<SdkValue> {
 /// The scalar `SqlWork` counters, in `SQL_FIELDS` order. Observation
 /// sections 13 and 14 begin with the first `SQL_PHASED` of them, then the
 /// phase pairs, then the rest (PostgreSQL wire counters).
-pub fn sql_values(w: &SqlWork) -> [u64; 30] {
+pub fn sql_values(w: &SqlWork) -> [u64; 33] {
     [
         w.statements,
         w.vm_steps,
@@ -351,6 +351,9 @@ pub fn sql_values(w: &SqlWork) -> [u64; 30] {
         w.round_trips,
         w.prepares,
         w.connects,
+        w.returned_bytes,
+        w.connect_ns,
+        w.probe_connects,
     ]
 }
 
@@ -438,7 +441,7 @@ fn flatten(
 }
 
 /// The scalar Store SQL work counters, `SqlWork` names.
-pub const SQL_FIELDS: [&str; 30] = [
+pub const SQL_FIELDS: [&str; 33] = [
     "statements",
     "vm_steps",
     "fullscan_steps",
@@ -469,4 +472,7 @@ pub const SQL_FIELDS: [&str; 30] = [
     "round_trips",
     "prepares",
     "connects",
+    "returned_bytes",
+    "connect_ns",
+    "probe_connects",
 ];

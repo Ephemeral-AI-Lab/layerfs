@@ -1,6 +1,7 @@
 //! The caller's side: one request per connection, sent once.
-use super::frame::{frame_bytes, read_frame, read_frame_within, write_frame, MAX_HELLO};
+use super::frame::{frame_bytes, receive, write_frame, MAX_FRAME, MAX_HELLO};
 use super::hello::Hello;
+use super::observation::{ReadCause, ReadFailure};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{Read, Write};
@@ -142,7 +143,14 @@ pub fn send(
     let sent = send_once(endpoint, op, request, events, waits);
     let worker = endpoint.address.to_string();
     layerfs_home::log::trace::connection(&worker, op, sent.is_ok(), started);
-    sent
+    ordinary(sent)
+}
+
+type Observed = Result<Result<SdkValue, ReadFailure>, ReadFailure>;
+
+fn ordinary(sent: Observed) -> Result<Outcome, Unreached> {
+    sent.map(|answer| answer.map_err(|failure| failure.refusal))
+        .map_err(|failure| Unreached(failure.refusal))
 }
 
 /// [`send`] within `budget`: the connection, the worker's whole answer to
@@ -157,6 +165,17 @@ pub fn send_within(
     request: &[u8],
     budget: Budget,
 ) -> Result<Outcome, Unreached> {
+    ordinary(send_observed(endpoint, op, request, budget))
+}
+
+/// One bounded read. An outer failure precedes the request and an inner
+/// failure follows the send attempt. Both keep the observed cause.
+pub fn send_observed(
+    endpoint: &Endpoint,
+    op: &str,
+    request: &[u8],
+    budget: Budget,
+) -> Result<Result<SdkValue, ReadFailure>, ReadFailure> {
     let started = Instant::now();
     layerfs_home::log::trace::step("route");
     let waits = Waits {
@@ -189,9 +208,9 @@ fn send_once(
     request: &[u8],
     events: &mut EventSink<'_>,
     waits: Waits,
-) -> Result<Outcome, Unreached> {
-    let unavailable = |why: &dyn std::fmt::Display| {
-        Unreached(refused(
+) -> Observed {
+    let unavailable = |cause: ReadCause, why: &dyn std::fmt::Display| {
+        cause.failure(refused(
             "Unavailable",
             format!(
                 "the worker at {} does not answer: {why}; {op} was not sent",
@@ -201,17 +220,17 @@ fn send_once(
     };
     let (stream, hello) =
         greet(endpoint, waits.connect, waits.hello).map_err(|refusal| match refusal {
-            Greeting::Refused(refusal) => Unreached(refusal),
-            Greeting::Unanswered(why) => unavailable(&why),
+            Greeting::Refused(refusal) => ReadCause::Refused.failure(refusal),
+            Greeting::Unanswered(cause, why) => unavailable(cause, &why),
         })?;
     // a worker of another build is sent nothing
     if let Some(refusal) = hello.mismatch(&endpoint.address.to_string()) {
-        return Err(Unreached(refusal));
+        return Err(ReadCause::Refused.failure(refusal));
     }
     stream
         .set_read_timeout(waits.read)
         .and_then(|()| stream.set_write_timeout(waits.answer))
-        .map_err(|error| unavailable(&error))?;
+        .map_err(|error| unavailable(ReadCause::io(&error), &error))?;
     let end = waits.answer.map(|wait| Instant::now() + wait);
     // from here the request may have reached the worker: nothing is resent
     Ok(answer(stream, op, request, events, end))
@@ -222,7 +241,7 @@ enum Greeting {
     /// It refused (a wrong secret: `Denied`) or answered no known frame.
     Refused(SdkRefusal),
     /// It could not be reached or did not answer in time ([`HELLO_WAIT`]).
-    Unanswered(String),
+    Unanswered(ReadCause, String),
 }
 
 /// One new connection to the worker, its secret sent alone and answered:
@@ -234,25 +253,22 @@ fn greet(
     connect: Duration,
     hello: Duration,
 ) -> Result<(TcpStream, Hello), Greeting> {
-    let unanswered = |why: &dyn std::fmt::Display| Greeting::Unanswered(why.to_string());
-    let mut stream = TcpStream::connect_timeout(&endpoint.address, connect)
-        .map_err(|error| unanswered(&error))?;
+    let unanswered =
+        |error: std::io::Error| Greeting::Unanswered(ReadCause::io(&error), error.to_string());
+    let mut stream = TcpStream::connect_timeout(&endpoint.address, connect).map_err(unanswered)?;
     layerfs_home::log::trace::step("connect");
     let _ = stream.set_nodelay(true);
     // the secret first, alone: the worker answers it before the request
-    stream
-        .set_write_timeout(Some(hello))
-        .map_err(|error| unanswered(&error))?;
+    stream.set_write_timeout(Some(hello)).map_err(unanswered)?;
     let secret = SdkValue::map([("secret", SdkValue::text(&endpoint.secret))]);
-    write_frame(&mut stream, &secret).map_err(|error| unanswered(&error))?;
+    write_frame(&mut stream, &secret).map_err(unanswered)?;
     let mut answered = Until {
         stream: &stream,
         end: Some(Instant::now() + hello),
     };
-    let frame = read_frame_within(&mut answered, MAX_HELLO);
-    let reset = stream.set_write_timeout(None);
+    let frame = receive(&mut answered, MAX_HELLO);
+    stream.set_write_timeout(None).map_err(unanswered)?;
     match frame {
-        _ if reset.is_err() => Err(unanswered(&"its socket could not be set")),
         Ok(Some(frame)) if frame.get("ready").is_some() => {
             layerfs_home::log::trace::step("ready");
             let hello = Hello::of(&frame);
@@ -265,8 +281,14 @@ fn greet(
                 "the worker answered its secret with no known frame",
             ),
         })),
-        Ok(None) => Err(unanswered(&"it closed the connection")),
-        Err(refusal) => Err(unanswered(&refusal.message)),
+        Ok(None) => Err(Greeting::Unanswered(
+            ReadCause::Lost,
+            "it closed the connection".to_owned(),
+        )),
+        Err(error) => Err(Greeting::Unanswered(
+            ReadCause::frame(&error),
+            error.into_refusal().message,
+        )),
     }
 }
 
@@ -287,7 +309,7 @@ pub fn hello_within(endpoint: &Endpoint, wait: Duration) -> Result<Hello, SdkRef
     match greeted {
         Ok((_, hello)) => Ok(hello),
         Err(Greeting::Refused(refusal)) => Err(refusal),
-        Err(Greeting::Unanswered(why)) => Err(refused(
+        Err(Greeting::Unanswered(_, why)) => Err(refused(
             "Unavailable",
             format!("the worker at {} does not answer: {why}", endpoint.address),
         )),
@@ -302,15 +324,15 @@ fn answer(
     request: &[u8],
     events: &mut EventSink<'_>,
     end: Option<Instant>,
-) -> Outcome {
+) -> Result<SdkValue, ReadFailure> {
     stream
         .write_all(request)
         .and_then(|()| stream.flush())
         .map_err(|error| {
-            refused(
+            ReadCause::io(&error).failure(refused(
                 "Unknown",
                 format!("sending {op} to the worker failed part way ({error}); it was not resent"),
-            )
+            ))
         })?;
     layerfs_home::log::trace::step("request");
     loop {
@@ -318,15 +340,21 @@ fn answer(
             stream: &stream,
             end,
         };
-        let frame = match read_frame(&mut answered) {
+        let frame = match receive(&mut answered, MAX_FRAME) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return Err(lost(op, "the worker closed the connection")),
-            Err(refusal) => return Err(lost(op, &refusal.message)),
+            Ok(None) => {
+                return Err(ReadCause::Lost.failure(lost(op, "the worker closed the connection")))
+            }
+            Err(error) => {
+                return Err(
+                    ReadCause::frame(&error).failure(lost(op, &error.into_refusal().message))
+                )
+            }
         };
         if let Some(event) = frame.get("event") {
             if let Err(refusal) = events(event.clone()) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
-                return Err(refusal);
+                return Err(ReadCause::Refused.failure(refusal));
             }
             continue;
         }
@@ -338,12 +366,12 @@ fn answer(
         if let Some(value) = frame.get("value") {
             return Ok(value.clone());
         } else if let Some(refusal) = frame.get("refused") {
-            return Err(refusal_of(refusal));
+            return Err(ReadCause::Refused.failure(refusal_of(refusal)));
         } else {
-            return Err(refused(
+            return Err(ReadCause::Lost.failure(refused(
                 "Failed",
                 "the worker sent a frame of no known kind",
-            ));
+            )));
         }
     }
 }

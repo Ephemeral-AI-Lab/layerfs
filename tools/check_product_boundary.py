@@ -16,20 +16,61 @@ IMPL = re.compile(
     r"\b(?:struct|enum|trait|impl|union|static|const|let|if|else|match|loop|while|for)\b|\bmacro_rules\s*!"
 )
 DOC_CODE = re.compile(r"^\s*(?:///|//!)\s*```", re.MULTILINE)
-# The one test-only cargo feature product source may name (layerfs-project#177,
-# #179 E, owner 2026-11-15): the worker's fault switches, in the worker servers'
-# own files and nowhere else: the guest worker's in layerfs-api (`worker/`) and
-# the host worker's in layerfs-store (`admin/host_worker/`, #828). No shipped
-# build turns it on: `worker_fault_violations` refuses a default, or a feature
-# or dependency that turns it on, except layerfs-api's own feature forwarding
-# it to layerfs-store's.
-WORKER_FAULT = "worker-fault"
-WORKER_FAULT_CFG = re.compile(r'feature\s*=\s*"worker-fault"')
-WORKER_FAULT_FILES = {
-    "layerfs-api": ("src/worker/",),
-    "layerfs-store": ("src/admin/host_worker/",),
+# The test-only cargo features product source may name (worker-fault from
+# layerfs-project#177/#179 E/#828; daemon-fault and store-fault from #214). No
+# shipped build turns any of them on: `fault_feature_violations` refuses a
+# default, or a feature or dependency that turns one on, except the declared
+# forward edge from an upper owning crate to its lower owning crate.
+FAULT_FEATURES = {
+    "worker-fault": {
+        "files": {
+            "layerfs-api": ("src/worker/",),
+            "layerfs-store": ("src/admin/host_worker/",),
+        },
+        "forwards": {
+            "layerfs-api": ("layerfs-store/worker-fault",),
+        },
+    },
+    "daemon-fault": {
+        "files": {
+            "layerfs-daemon": (
+                "src/workspace/mod.rs",
+                "src/workspace/fault.rs",
+                "src/workspace/route/",
+                "src/workspace/fuse/",
+                "src/workspace/nfs/",
+                "src/workspace/teardown/",
+            ),
+            "layerfs-store-service": ("src/workspace/owner/reclaim/",),
+        },
+        "forwards": {
+            "layerfs-daemon": ("layerfs-store-service/daemon-fault",),
+        },
+    },
+    "store-fault": {
+        "files": {
+            "layerfs-persistence": (
+                "src/backend/mod.rs",
+                "src/backend/fault.rs",
+                "src/backend/sqlite/upgrade/",
+                "src/backend/sqlite/session/",
+                "src/backend/postgresql/upgrade/",
+                "src/internals.rs",
+            ),
+            "layerfs-store": (
+                "src/admin/mod.rs",
+                "src/admin/fault.rs",
+                "src/admin/maintenance/upgrade.rs",
+                "src/admin/open/close.rs",
+                "src/backup/jobs/",
+            ),
+        },
+        "forwards": {
+            "layerfs-store": ("layerfs-persistence/store-fault",),
+        },
+    },
 }
-WORKER_FAULT_FORWARD = ("layerfs-api", "layerfs-store/worker-fault")
+FAULT_FEATURE_CFGS = {name: re.compile(rf'feature\s*=\s*"{re.escape(name)}"') for name in FAULT_FEATURES}
 UNSAFE = re.compile(r"\bunsafe\b")
 # Names the owner removed for good (2026-12-02): the Commit producer-count
 # variable selected nothing (one producer holds by construction) and must not
@@ -38,6 +79,16 @@ UNSAFE = re.compile(r"\bunsafe\b")
 RETIRED_NAMES = ("LAYERFS_CONSTRUCTION" + "_WORKERS",)
 RETIRED_NAME = "retired name: removed by the owner (2026-12-02); it must not reappear"
 FROZEN_HISTORY = ("docs/release-notes/", "docs/releases/", "docs/research/")
+# No AI tool or bot is credited on a commit (owner, 2026-12-06): GitHub's
+# contributors graph counts commit authors and `Co-authored-by:` lines. Match
+# the tools' addresses and handles, not given names a person may have.
+AI_IDENTITY = re.compile(
+    r"@anthropic\.com|@openai\.com|@cursor\.com|cursoragent|devin-ai|\[bot\]|\bcodex\b|chatgpt|\bcopilot\b|gemini",
+    re.IGNORECASE,
+)
+CO_AUTHOR = re.compile(r"^\s*co-authored-by:(.*)$", re.IGNORECASE)
+AI_CO_AUTHOR = "AI co-author: commits credit no AI tool or bot (owner, 2026-12-06)"
+AI_AUTHOR = "AI author: a commit's author is a person (owner, 2026-12-06)"
 
 # Crates whose `unsafe` surface is bounded. layerfs-storage keeps one audited
 # FFI module (encoding/codec.rs); Persistence has the owner-authorized macOS
@@ -561,44 +612,970 @@ def unsafe_violations(path, source):
     return found
 
 
-def worker_fault_cfg(path, body):
-    """True for a cfg that names only the worker-fault feature, in a worker server's files."""
+def _matches_owned_path(relative, owned):
+    return any(relative.startswith(prefix) if prefix.endswith("/") else relative == prefix for prefix in owned)
+
+
+def fault_feature_cfg(path, body):
+    """True for a cfg naming only one declared fault feature in an owning file."""
     parts = path.parts
-    owned = WORKER_FAULT_FILES.get(crate_name(path))
-    if owned is None or "src" not in parts:
+    if "src" not in parts:
         return False
+    crate = crate_name(path)
     relative = "/".join(parts[parts.index("src") :])
-    if not any(relative.startswith(prefix) for prefix in owned):
-        return False
-    rest, named = WORKER_FAULT_CFG.subn("", body)
-    return named > 0 and not TEST_CFG.search(rest)
+    for feature, spec in FAULT_FEATURES.items():
+        owned = spec["files"].get(crate)
+        if owned is None or not _matches_owned_path(relative, owned):
+            continue
+        rest, named = FAULT_FEATURE_CFGS[feature].subn("", body)
+        if named > 0 and not TEST_CFG.search(rest):
+            return True
+    return False
 
 
-def worker_fault_violations(source):
-    """No default feature and no dependency edge turns the worker-fault feature on."""
+def fault_feature_violations(source, features_to_check=None):
+    """No default feature and no dependency edge turns any fault feature on."""
     manifest = tomllib.loads(source)
-    name = manifest.get("package", {}).get("name")
+    name = manifest.get("package", {}).get("name") or "workspace"
     found = []
     features = manifest.get("features", {})
-    if name not in WORKER_FAULT_FILES and WORKER_FAULT in features:
-        owners = " and ".join(sorted(WORKER_FAULT_FILES))
-        found.append((1, f"{WORKER_FAULT} is the feature of {owners} alone: {name}"))
-    for feature, enabled in features.items():
-        forwarded = (name, *enabled) == WORKER_FAULT_FORWARD and feature == WORKER_FAULT
-        if not forwarded and feature != WORKER_FAULT and any(WORKER_FAULT in item for item in enabled):
-            found.append((1, f"feature {feature} of {name} turns {WORKER_FAULT} on; it is for tests only"))
-        if feature == WORKER_FAULT and enabled and not forwarded:
-            found.append((1, f"feature {feature} of {name} turns on {enabled}; only {WORKER_FAULT_FORWARD[1]}"))
+    checked = FAULT_FEATURES if features_to_check is None else {k: FAULT_FEATURES[k] for k in features_to_check}
+    for fault_name, spec in checked.items():
+        files = spec["files"]
+        forwards = spec["forwards"]
+        if name not in files and fault_name in features:
+            owners = " and ".join(sorted(files))
+            found.append((1, f"{fault_name} is the feature of {owners} alone: {name}"))
+        allowed = forwards.get(name, ())
+        for feature, enabled in features.items():
+            if feature == fault_name:
+                if enabled and tuple(enabled) != allowed:
+                    only = ", ".join(allowed) if allowed else "nothing"
+                    found.append((1, f"feature {feature} of {name} turns on {enabled}; only {only}"))
+            elif any(fault_name in item for item in enabled):
+                found.append((1, f"feature {feature} of {name} turns {fault_name} on; it is for tests only"))
     kinds = ("dependencies", "build-dependencies", "dev-dependencies")
     sections = [manifest.get(key, {}) for key in kinds]
+    workspace_deps = manifest.get("workspace", {}).get("dependencies", {})
+    if isinstance(workspace_deps, dict):
+        sections.append(workspace_deps)
     for target in manifest.get("target", {}).values():
         sections.extend(target.get(key, {}) for key in kinds)
     for section in sections:
         for alias, specification in section.items():
             wanted = specification.get("features", []) if isinstance(specification, dict) else []
-            if any(WORKER_FAULT in item for item in wanted):
-                found.append((1, f"dependency {alias} of {name} turns {WORKER_FAULT} on; it is for tests only"))
+            for fault_name in checked:
+                if any(fault_name in item for item in wanted):
+                    found.append((1, f"dependency {alias} of {name} turns {fault_name} on; it is for tests only"))
     return found
+
+
+# layerfs-project#213: a thread the OS refuses to start must be the call's
+# refusal, never a panic. `std::thread::spawn`, a `Scope`'s `spawn` and the
+# names they are imported under panic on that refusal; a `Builder` start
+# returns it. The rule reads tokens, so a comment or a literal holds no code.
+BARE_SPAWN = (
+    "bare thread start: it panics when the OS refuses the thread; start a named Builder thread and answer its error"
+)
+RUST_TOKEN = re.compile(
+    r"""
+    (?P<space>\s+)
+    | (?P<comment>//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/)
+    | (?P<raw>(?:br|cr|r)\#*")
+    | (?P<string>(?:b|c)?"(?:[^"\\]|\\.)*")
+    | (?P<char>(?:b?'(?:[^'\\]|\\.|\\u\{[0-9a-fA-F]{1,6}\})'))
+    | (?P<lifetime>'[A-Za-z_]\w*)
+    | (?P<number>\d[\w.]*)
+    | (?P<ident>(?:r\#)?[A-Za-z_]\w*)
+    | (?P<punct>::|->|=>|[{}()\[\],;:.#&|!?<>=+\-*/%^~@$\\])
+    | (?P<other>.)
+    """,
+    re.DOTALL | re.VERBOSE,
+)
+BLOCK_EDGE = re.compile(r"/\*|\*/")
+OPENING, CLOSING = "([{", ")]}"
+PUNCTUATION = frozenset("{}()[],;:.#&|!?<>=+-*/%^~@$\\") | {"::", "->", "=>"}
+ITEM_KEYWORDS = frozenset(
+    (
+        "async",
+        "const",
+        "enum",
+        "extern",
+        "fn",
+        "impl",
+        "let",
+        "macro_rules",
+        "mod",
+        "pub",
+        "static",
+        "struct",
+        "trait",
+        "type",
+        "union",
+        "unsafe",
+        "use",
+    )
+)
+# A bar after any of these opens a closure, not a bitwise or.
+BEFORE_CLOSURE = frozenset(("as", "break", "const", "do", "else", "for", "in", "move", "return", "static", "yield"))
+NON_PATH_KEYWORDS = (
+    ITEM_KEYWORDS
+    | BEFORE_CLOSURE
+    | frozenset(("await", "become", "box", "dyn", "if", "loop", "match", "mut", "ref", "try", "where", "while"))
+)
+LOCAL_ITEM_KEYWORDS = frozenset(("fn", "mod", "struct", "enum", "trait"))
+SCOPE_FUNCTIONS = ("scope", "scope_silent")
+NON_BINDING_PATTERNS = frozenset(("mut", "ref", "box", "_"))
+NON_VALUE_BEFORE = frozenset(
+    (
+        "::",
+        ".",
+        "fn",
+        "let",
+        "mut",
+        "ref",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "mod",
+        "macro_rules",
+        "const",
+        "static",
+        "crate",
+        "pub",
+    )
+)
+
+
+def block_comment_end(source, start):
+    """Offset just past the block comment nested `/* … */` that starts at `start`."""
+    depth = 1
+    for match in BLOCK_EDGE.finditer(source, start + 2):
+        depth += 1 if match.group() == "/*" else -1
+        if depth == 0:
+            return match.end()
+    return len(source)
+
+
+def rust_tokens(source):
+    """`([token, …], [offset, …])` of Rust code with comments, strings, characters, lifetimes and
+    numbers left out: identifiers (a raw one without `r#`) and punctuation, each at the offset
+    where it starts."""
+    tokens, offsets = [], []
+    position = 0
+    while match := RUST_TOKEN.match(source, position):
+        kind = match.lastgroup
+        position = match.end()
+        if kind == "space":
+            continue
+        text = match.group()
+        if kind == "raw":
+            hashes = text.count("#")
+            end = source.find('"' + "#" * hashes, position)
+            position = len(source) if end == -1 else end + 1 + hashes
+        elif kind == "comment":
+            if text.startswith("/*") and "/*" in text[2:]:
+                position = block_comment_end(source, match.start())
+        elif kind in ("ident", "punct"):
+            tokens.append(text.removeprefix("r#"))
+            offsets.append(match.start())
+    return tokens, offsets
+
+
+def matching(tokens, at):
+    """Index of the bracket that closes the one at `at`, or `len(tokens)`."""
+    depth = 0
+    for index in range(at, len(tokens)):
+        if tokens[index] in OPENING:
+            depth += 1
+        elif tokens[index] in CLOSING:
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(tokens)
+
+
+def split_arguments(tokens):
+    """The comma-separated parts of a bracket's contents, each at its own depth."""
+    parts, depth, start = [], 0, 0
+    for index, token in enumerate(tokens):
+        if token in OPENING:
+            depth += 1
+        elif token in CLOSING:
+            depth -= 1
+        elif token == "," and depth == 0:
+            parts.append(tokens[start:index])
+            start = index + 1
+    parts.append(tokens[start:])
+    return parts
+
+
+def implies_test(tokens):
+    """Whether a cfg predicate holds only under `test`: `test`, or `all(…)` with such a part."""
+    if tokens == ["test"]:
+        return True
+    if len(tokens) > 3 and tokens[:2] == ["all", "("] and tokens[-1] == ")":
+        return any(implies_test(part) for part in split_arguments(tokens[2:-1]))
+    return False
+
+
+def test_only_attribute(tokens):
+    """A `test` or `bench` attribute, or a cfg that implies `test`. `any(test, …)` and `not(test)`
+    leave the item reachable from a product build."""
+    if TEST_ATTR.match(" ".join(tokens)):
+        return True
+    return tokens[:1] == ["cfg"] and implies_test(tokens[2:-1])
+
+
+def item_end(tokens, at, inner):
+    """Index past what an attribute describes: its brace-balanced body when it has one, else the
+    `;` or `,` that ends it, so `mod name;` takes nothing that follows. An inner attribute
+    describes the rest of its enclosing block, or the rest of the file at top level."""
+    if inner:
+        depth = 0
+        for index in range(at, len(tokens)):
+            token = tokens[index]
+            if token in OPENING:
+                depth += 1
+            elif token in CLOSING:
+                if depth == 0 and token == "}":
+                    return index
+                depth = max(0, depth - 1)
+        return len(tokens)
+    depth, item = 0, at < len(tokens) and tokens[at] in ITEM_KEYWORDS
+    for index in range(at, len(tokens)):
+        token = tokens[index]
+        if token == "{":
+            if depth == 0:
+                return matching(tokens, index) + 1
+            depth += 1
+        elif token in "([":
+            depth += 1
+        elif token in ")]":
+            depth -= 1
+        elif token == "}":
+            if depth == 0:
+                return index + 1
+            depth -= 1
+        elif depth == 0 and (token == ";" or (token == "," and not item)):
+            return index + 1
+    return len(tokens)
+
+
+def test_only(tokens):
+    """`[start, end)` token ranges of what a test-only attribute describes; the other rules still
+    read them."""
+    ranges, index = [], 0
+    while index < len(tokens):
+        try:
+            index = tokens.index("#", index)
+        except ValueError:
+            return ranges
+        inner = tokens[index + 1 : index + 3] == ["!", "["]
+        if not inner and tokens[index + 1 : index + 2] != ["["]:
+            index += 1
+            continue
+        bodies, index = [], index + (3 if inner else 2)
+        while True:
+            end = matching(tokens, index - 1)
+            bodies.append(tokens[index:end])
+            if tokens[end + 1 : end + 3] != ["#", "["]:
+                break
+            index = end + 3
+        index = end + 1
+        if any(test_only_attribute(body) for body in bodies):
+            ranges.append((index, item_end(tokens, index, inner)))
+    return ranges
+
+
+def use_paths(tokens, index):
+    """The `use` item whose `use` is at `index`: `([(path segments, alias or None)], index past
+    its `;`)`."""
+    paths = []
+
+    def branch(at, prefix):
+        at += tokens[at] == "::"
+        segments = []
+        while tokens[at + 1 : at + 2] == ["::"]:
+            segments.append(tokens[at])
+            at += 2
+        if tokens[at] == "{":
+            at += 1
+            while tokens[at] != "}":
+                at = branch(at, prefix + segments)
+                at += tokens[at] == ","
+            return at + 1
+        if tokens[at] == "*":
+            paths.append((prefix + segments + ["*"], None))
+            return at + 1
+        path = prefix + segments + [tokens[at]]
+        if tokens[at + 1 : at + 2] == ["as"]:
+            paths.append((path, tokens[at + 2]))
+            return at + 3
+        paths.append((path, None))
+        return at + 1
+
+    end = branch(index + 1, [])
+    return paths, end + (tokens[end : end + 1] == [";"])
+
+
+def scope_tree(tokens):
+    """`(use_items, token_scope, scope_meta)`: parses every `use` once and builds the lexical
+    brace-block hierarchy without confusing `use a::{b, c}` braces for blocks."""
+    use_map = {}
+    uses, index = [], 0
+    while index < len(tokens):
+        try:
+            index = tokens.index("use", index)
+        except ValueError:
+            break
+        start = index
+        try:
+            paths, end = use_paths(tokens, start)
+        except IndexError:
+            break
+        uses.append((start, end))
+        use_map[start] = (end, paths)
+        index = end
+
+    # Scope id 0 is the root file `(0, len(tokens))`, treated as a module scope.
+    scopes = [{"start": 0, "end": len(tokens), "parent": None, "parent_mod": None, "is_mod": True}]
+    token_scope = [0] * len(tokens)
+    stack = [0]
+    mod_stack = [0]
+    use_entries = []
+    index = 0
+    while index < len(tokens):
+        if index in use_map:
+            end, paths = use_map[index]
+            token_scope[index:end] = [stack[-1]] * (end - index)
+            use_entries.append((index, end, stack[-1], paths))
+            index = end
+            continue
+        token = tokens[index]
+        token_scope[index] = stack[-1]
+        if token == "{":
+            is_mod = index >= 2 and tokens[index - 2] == "mod" and tokens[index - 1] not in PUNCTUATION
+            scope_id = len(scopes)
+            scopes.append(
+                {
+                    "start": index + 1,
+                    "end": len(tokens),
+                    "parent": stack[-1],
+                    "parent_mod": mod_stack[-1],
+                    "is_mod": is_mod,
+                }
+            )
+            stack.append(scope_id)
+            if is_mod:
+                mod_stack.append(scope_id)
+        elif token == "}" and len(stack) > 1:
+            closed = stack.pop()
+            scopes[closed]["end"] = index
+            if scopes[closed]["is_mod"]:
+                mod_stack.pop()
+        index += 1
+    return uses, use_entries, scopes, token_scope
+
+
+def collect_local_items(tokens, masked, scopes, token_scope):
+    """Per-scope set of local item names (`fn`/`mod`/`struct`/`enum`/`trait`) in each scope."""
+    local_items = [set() for _ in scopes]
+    for index, token in enumerate(tokens):
+        if token in LOCAL_ITEM_KEYWORDS and not masked[index] and index + 1 < len(tokens):
+            name = tokens[index + 1]
+            if name not in PUNCTUATION:
+                local_items[token_scope[index]].add(name)
+    return local_items
+
+
+def resolve_import_path(path, scope_id, scopes, env):
+    """Expand leading `self::` / `super::` and two-level `std` / `std::thread` aliases in `env`."""
+    cur_scope = scope_id
+    cur_mod = scope_id if scopes[scope_id]["is_mod"] else scopes[scope_id]["parent_mod"]
+    while path:
+        if path[0] == "self":
+            cur_scope = cur_mod
+            path = path[1:]
+        elif path[0] == "super":
+            parent_mod = scopes[cur_mod]["parent_mod"]
+            if parent_mod is None:
+                return None
+            cur_scope = parent_mod
+            cur_mod = parent_mod
+            path = path[1:]
+        else:
+            break
+    if not path:
+        return None
+    head = path[0]
+    cur_env = env[cur_scope]
+    if path[:2] == ["std", "thread"]:
+        return ("thread", path[2:])
+    if path == ["std"]:
+        return ("std", [])
+    if head in cur_env["std_mods"]:
+        if path[1:2] == ["thread"]:
+            return ("thread", path[2:])
+        if len(path) == 1:
+            return ("std", [])
+    if head in cur_env["thread_mods"]:
+        return ("thread", path[1:])
+    if len(path) == 1:
+        if head in (cur_env["spawns"] | cur_env["glob_spawns"]) and head not in cur_env["blocked"]:
+            return ("thread", ["spawn"])
+        scope_target = cur_env["scopes"].get(head) or cur_env["glob_scopes"].get(head)
+        if scope_target and head not in cur_env["blocked"]:
+            return ("thread", [scope_target])
+        if path == ["*"] and cur_scope != scope_id:
+            return ("glob", cur_scope)
+    return None
+
+
+def thread_imports(tokens, masked):
+    """`(scope_env_by_id, token_scope, [use ranges], scopes)`: resolves `std::thread` modules,
+    `spawn` aliases, `scope` aliases, and shadowed non-std imports per lexical scope."""
+    uses, use_entries, scopes, token_scope = scope_tree(tokens)
+    local_items = collect_local_items(tokens, masked, scopes, token_scope)
+    env = [
+        {
+            "std_mods": set(),
+            "thread_mods": set(),
+            "spawns": set(),
+            "scopes": {},
+            "glob_spawns": set(),
+            "glob_scopes": {},
+            "blocked": set(),
+        }
+        for _ in scopes
+    ]
+
+    changed = True
+    while changed:
+        changed = False
+        for scope_id, info in enumerate(scopes):
+            cur = env[scope_id]
+            snapshot = (
+                frozenset(cur["std_mods"]),
+                frozenset(cur["thread_mods"]),
+                frozenset(cur["spawns"]),
+                frozenset(cur["scopes"].items()),
+                frozenset(cur["glob_spawns"]),
+                frozenset(cur["glob_scopes"].items()),
+                frozenset(cur["blocked"]),
+            )
+            parent = info["parent"]
+            if parent is not None and not info["is_mod"]:
+                p = env[parent]
+                for field in ("std_mods", "thread_mods", "spawns", "glob_spawns", "blocked"):
+                    cur[field].update(p[field])
+                cur["scopes"].update(p["scopes"])
+                cur["glob_scopes"].update(p["glob_scopes"])
+            for item_name in local_items[scope_id]:
+                cur["blocked"].add(item_name)
+            for start, _end, use_scope, paths in use_entries:
+                if use_scope != scope_id or masked[start]:
+                    continue
+                for raw_path, alias in paths:
+                    path = raw_path[:-1] if raw_path[-1:] == ["self"] else raw_path
+                    resolved = resolve_import_path(path, scope_id, scopes, env)
+                    if resolved is None:
+                        bound = alias or (path[-1] if path else None)
+                        if bound and bound != "*":
+                            cur["blocked"].add(bound)
+                        continue
+                    kind, rest = resolved
+                    if kind == "std":
+                        if not rest:
+                            cur["std_mods"].add(alias or "std")
+                        continue
+                    if kind == "glob":
+                        src = env[rest]
+                        local = local_items[scope_id]
+                        for name in (src["spawns"] | src["glob_spawns"]) - src["blocked"]:
+                            if name not in local:
+                                cur["glob_spawns"].add(name)
+                        for name, target in {**src["glob_scopes"], **src["scopes"]}.items():
+                            if name not in src["blocked"] and name not in local:
+                                cur["glob_scopes"][name] = target
+                        for name in src["thread_mods"] - src["blocked"]:
+                            if name not in local:
+                                cur["thread_mods"].add(name)
+                        for name in src["std_mods"] - src["blocked"]:
+                            if name not in local:
+                                cur["std_mods"].add(name)
+                        continue
+                    if not rest:
+                        name = alias or "thread"
+                        cur["thread_mods"].add(name)
+                        cur["blocked"].discard(name)
+                    elif rest == ["spawn"]:
+                        name = alias or "spawn"
+                        cur["spawns"].add(name)
+                        cur["blocked"].discard(name)
+                    elif len(rest) == 1 and rest[0] in SCOPE_FUNCTIONS:
+                        name = alias or rest[0]
+                        cur["scopes"][name] = rest[0]
+                        cur["blocked"].discard(name)
+                    elif rest == ["*"]:
+                        if "spawn" not in local_items[scope_id]:
+                            cur["glob_spawns"].add("spawn")
+                        for fn_name in SCOPE_FUNCTIONS:
+                            if fn_name not in local_items[scope_id]:
+                                cur["glob_scopes"][fn_name] = fn_name
+            after = (
+                frozenset(cur["std_mods"]),
+                frozenset(cur["thread_mods"]),
+                frozenset(cur["spawns"]),
+                frozenset(cur["scopes"].items()),
+                frozenset(cur["glob_spawns"]),
+                frozenset(cur["glob_scopes"].items()),
+                frozenset(cur["blocked"]),
+            )
+            if after != snapshot:
+                changed = True
+
+    for cur in env:
+        cur["spawns"] = (cur["spawns"] | cur["glob_spawns"]) - cur["blocked"]
+        for name, target in cur["glob_scopes"].items():
+            if name not in cur["blocked"] and name not in cur["scopes"]:
+                cur["scopes"][name] = target
+        for name in list(cur["scopes"]):
+            if name in cur["blocked"]:
+                del cur["scopes"][name]
+        cur["thread_mods"] -= cur["blocked"]
+    return env, token_scope, uses, scopes
+
+
+def is_root_before(token):
+    """Whether `token` cannot precede `::` or `self::`/`super::` as a path receiver."""
+    return token is None or (token in PUNCTUATION and token not in ("::", ".")) or token in NON_PATH_KEYWORDS
+
+
+def module_prefix_scope(tokens, at, cur_scope, scopes):
+    """`(target_scope, allow_local_shadows)` for a bare name or `self::` / `super::...` path."""
+    if at == 0 or tokens[at - 1] not in NON_VALUE_BEFORE:
+        return cur_scope, True
+    if tokens[at - 1] != "::":
+        return None, False
+    cur_mod = cur_scope if scopes[cur_scope]["is_mod"] else scopes[cur_scope]["parent_mod"]
+    if at >= 2 and tokens[at - 2] == "self":
+        prev = tokens[at - 3] if at >= 3 else None
+        return (cur_mod, False) if is_root_before(prev) else (None, False)
+    pos = at
+    target = cur_mod
+    while pos >= 2 and tokens[pos - 1] == "::" and tokens[pos - 2] == "super":
+        target = scopes[target]["parent_mod"] if target is not None else None
+        if target is None:
+            return None, False
+        pos -= 2
+    if pos < at:
+        prev = tokens[pos - 1] if pos >= 1 else None
+        return (target, False) if is_root_before(prev) else (None, False)
+    return None, False
+
+
+def called(tokens, at):
+    """Whether the function named at `at` is called, plainly or through a turbofish."""
+    return tokens[at + 1 : at + 2] == ["("] or tokens[at + 1 : at + 3] == ["::", "<"]
+
+
+def thread_owned(tokens, at, env, cur_scope, scopes):
+    """Whether the path to the function named at `at` is `[::std ::] thread`, or a name
+    `std::thread` was imported under, with nothing before it: `tokio::thread::spawn` is another."""
+
+    def token(pos):
+        return tokens[pos] if 0 <= pos < len(tokens) else None
+
+    if token(at - 1) != "::" or at < 2:
+        return False
+    mod_pos = at - 2
+    mod_name = tokens[mod_pos]
+    cur = env[cur_scope]
+    if mod_name == "thread":
+        if token(mod_pos - 1) != "::":
+            return (mod_pos == 0 or token(mod_pos - 1) not in NON_VALUE_BEFORE) and "thread" not in cur["blocked"]
+        if token(mod_pos - 2) == "std" and (token(mod_pos - 3) != "::" or is_root_before(token(mod_pos - 4))):
+            return True
+        std_alias = token(mod_pos - 2)
+        if std_alias and mod_pos >= 2:
+            target, _ = module_prefix_scope(tokens, mod_pos - 2, cur_scope, scopes)
+            if target is not None and std_alias in env[target]["std_mods"]:
+                return True
+        target, allow_shadow = module_prefix_scope(tokens, mod_pos, cur_scope, scopes)
+        return not allow_shadow and target is not None and "thread" in env[target]["thread_mods"]
+    target, _ = module_prefix_scope(tokens, mod_pos, cur_scope, scopes)
+    return target is not None and mod_name in env[target]["thread_mods"]
+
+
+def angle_end(tokens, at):
+    """Index past the `>` that closes the `<` at `at`."""
+    depth = 0
+    for index in range(at, len(tokens)):
+        if tokens[index] == "<":
+            depth += 1
+        elif tokens[index] == ">":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return len(tokens)
+
+
+def parameter_name(tokens):
+    """The name a closure parameter's pattern binds; `None` when it is not a plain one."""
+    tokens = [token for token in tokens if token not in ("&", "mut", "ref")]
+    return tokens[0] if tokens and tokens[0] not in PUNCTUATION else None
+
+
+def closure_parameters(tokens, at):
+    """`(names, index past the closing bar)` of the closure whose first bar is at `at`: the name
+    each top-level parameter binds. `(None, at)` when no closing bar makes it one."""
+    index, depth, start = at + 1, 0, at + 1
+    if tokens[index : index + 1] == ["|"]:
+        return [], index + 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in OPENING:
+            depth += 1
+        elif token in CLOSING:
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and token in (";", "{"):
+            break
+        elif token == "|" and depth == 0:
+            return [parameter_name(part) for part in split_arguments(tokens[start:index])], index + 1
+        index += 1
+    return None, at
+
+
+def closure_body(tokens, limit, at):
+    """`(start, end)` of the closure body that starts at `at`: its brace-balanced block when `{…}`,
+    else the brace-balanced expression up to `,`, `;`, or an unmatched closing bracket before
+    `limit`."""
+    if tokens[at : at + 1] == ["{"]:
+        return at, matching(tokens, at) + 1
+    depth = 0
+    for index in range(at, limit):
+        token = tokens[index]
+        if token in OPENING:
+            depth += 1
+        elif token in CLOSING:
+            if depth == 0:
+                return at, index
+            depth -= 1
+        elif depth == 0 and token in (",", ";"):
+            return at, index
+    return at, limit
+
+
+def block_start(tokens, at):
+    """Index of the `{` of a closure's block, past the return type that starts at `at` (its `->`):
+    a comma inside the type's `<…>` does not end it. `at` when there is no such type or block."""
+    if tokens[at : at + 1] != ["->"]:
+        return at
+    depth = 0
+    for index in range(at + 1, len(tokens)):
+        if tokens[index] in "(<[":
+            depth += 1
+        elif tokens[index] in ")>]":
+            depth -= 1
+        elif tokens[index] == "{" and depth == 0:
+            return index
+        elif depth < 0:
+            break
+    return at
+
+
+def scope_closure(tokens, at):
+    """`(the parameter's name, (start, end) of its body)` when the argument of the call whose
+    function name is at `at` is a closure that names its parameter, else `(None, None)`."""
+    index = at + 1
+    if tokens[index : index + 2] == ["::", "<"]:
+        index = angle_end(tokens, index + 1)
+    if tokens[index : index + 1] != ["("]:
+        return None, None
+    limit = matching(tokens, index)
+    index += 1
+    while tokens[index : index + 1] == ["("]:
+        inner_limit = matching(tokens, index)
+        limit = min(limit, inner_limit)
+        index += 1
+    while tokens[index : index + 1] and tokens[index] in ("for", "static", "move"):
+        index = angle_end(tokens, index + 1) if tokens[index] == "for" else index + 1
+    if tokens[index : index + 1] != ["|"]:
+        return None, None
+    names, index = closure_parameters(tokens, index)
+    if not names or not names[0]:
+        return None, None
+    return names[0], closure_body(tokens, limit, block_start(tokens, index))
+
+
+def pattern_binds_name(tokens, name, start, end):
+    """Whether `name` appears as a bound variable inside the Rust pattern `tokens[start:end]`."""
+    for index in range(start, end):
+        if tokens[index] != name:
+            continue
+        prev = tokens[index - 1 : index]
+        nxt = tokens[index + 1 : index + 2]
+        if prev != ["::"] and nxt not in (["::"], ["!"], [":"], ["{"], ["("]):
+            return True
+    return False
+
+
+def local_shadows(tokens, name, start, end, hide_nested_items=False):
+    """`(shadow_ranges, binding_positions)` where local `let`/`for`/`if let`/`while let`, closures,
+    or function parameters bind `name` within `[start, end)`."""
+    shadows, bindings = [], set()
+    brace_stack = []
+    block_ends = {}
+    depth = 0
+    for index in range(start, end):
+        token = tokens[index]
+        if token == "{":
+            brace_stack.append((index, depth))
+            depth += 1
+        elif token == "}" and brace_stack and brace_stack[-1][1] == depth - 1:
+            depth -= 1
+            open_idx, _ = brace_stack.pop()
+            block_ends[open_idx] = index
+        elif token in OPENING:
+            depth += 1
+        elif token in CLOSING:
+            depth = max(0, depth - 1)
+
+    enclosing = []
+    index = start
+    while index < end:
+        token = tokens[index]
+        while enclosing and index >= enclosing[-1]:
+            enclosing.pop()
+        if token == "{":
+            close = block_ends.get(index, end)
+            enclosing.append(close)
+            index += 1
+            continue
+        if token in ("fn", "mod", "impl", "trait") and tokens[index + 1 : index + 2] != ["("]:
+            if hide_nested_items:
+                scan = index + 1
+                while scan < end and tokens[scan] not in ("{", ";"):
+                    scan += 1
+                if scan < end and tokens[scan] == "{":
+                    close = block_ends.get(scan, end)
+                    shadows.append((scan, close + 1))
+                    index = close + 1
+                    continue
+            elif token == "fn" and index + 1 < end and tokens[index + 1] != "(":
+                sig = index + 1
+                while sig < end and tokens[sig] not in ("{", ";"):
+                    if tokens[sig] == "(":
+                        p_close = matching(tokens, sig)
+                        for p in range(sig + 1, min(p_close, end)):
+                            if tokens[p] == name and tokens[p + 1 : p + 2] == [":"]:
+                                bindings.add(p)
+                                body = p_close + 1
+                                while body < end and tokens[body] not in ("{", ";"):
+                                    body += 1
+                                if body < end and tokens[body] == "{":
+                                    shadows.append((body, block_ends.get(body, end) + 1))
+                        sig = p_close + 1
+                        continue
+                    sig += 1
+        if token == "let":
+            prev = tokens[index - 1 : index]
+            is_cond = prev in (["if"], ["while"])
+            pat_start = index + 1
+            pat_end = pat_start
+            p_depth = 0
+            while pat_end < end:
+                t = tokens[pat_end]
+                if t in OPENING:
+                    p_depth += 1
+                elif t in CLOSING:
+                    if p_depth == 0:
+                        break
+                    p_depth -= 1
+                elif p_depth == 0 and t in ("=", ":", ";"):
+                    break
+                pat_end += 1
+            if pattern_binds_name(tokens, name, pat_start, pat_end):
+                for p in range(pat_start, pat_end):
+                    if tokens[p] == name:
+                        bindings.add(p)
+                if is_cond:
+                    scan, b_depth = pat_end, 0
+                    while scan < end:
+                        t = tokens[scan]
+                        if t in "([":
+                            b_depth += 1
+                        elif t in ")]":
+                            b_depth -= 1
+                        elif t == "{" and b_depth == 0:
+                            shadows.append((scan, block_ends.get(scan, end) + 1))
+                            break
+                        scan += 1
+                else:
+                    semi, s_depth = pat_end, 0
+                    while semi < end:
+                        t = tokens[semi]
+                        if t in OPENING:
+                            s_depth += 1
+                        elif t in CLOSING:
+                            if s_depth == 0:
+                                break
+                            s_depth -= 1
+                        elif s_depth == 0 and t == ";":
+                            outer_end = enclosing[-1] if enclosing else end
+                            shadows.append((semi + 1, outer_end))
+                            break
+                        semi += 1
+        elif token == "for" and tokens[index + 1 : index + 2] != ["<"]:
+            pat_start = index + 1
+            pat_end = pat_start
+            p_depth = 0
+            while pat_end < end:
+                t = tokens[pat_end]
+                if t in OPENING:
+                    p_depth += 1
+                elif t in CLOSING:
+                    if p_depth == 0:
+                        break
+                    p_depth -= 1
+                elif p_depth == 0 and t == "in":
+                    break
+                pat_end += 1
+            if pattern_binds_name(tokens, name, pat_start, pat_end):
+                for p in range(pat_start, pat_end):
+                    if tokens[p] == name:
+                        bindings.add(p)
+                scan, b_depth = pat_end, 0
+                while scan < end:
+                    t = tokens[scan]
+                    if t in "([":
+                        b_depth += 1
+                    elif t in ")]":
+                        b_depth -= 1
+                    elif t == "{" and b_depth == 0:
+                        shadows.append((scan, block_ends.get(scan, end) + 1))
+                        break
+                    scan += 1
+        elif token == "|":
+            before = tokens[max(0, index - 1) : index]
+            if not before or not (
+                before[0] in CLOSING or (before[0] not in PUNCTUATION and before[0] not in BEFORE_CLOSURE)
+            ):
+                names, after = closure_parameters(tokens, index)
+                if names and name in names:
+                    shadows.append(closure_body(tokens, end, block_start(tokens, after)))
+        index += 1
+    return shadows, bindings
+
+
+def scoped_spawns(tokens, masked, parameter, body):
+    """Indexes of the `spawn`s that `parameter`, a `Scope`, starts in `body`; inner closures,
+    nested items, or `let`/`for` bindings of the same name are left out."""
+    start, end = body
+    shadowed, _ = local_shadows(tokens, parameter, start, end, hide_nested_items=True)
+    found, index = [], start
+    while True:
+        try:
+            index = tokens.index(parameter, index, end)
+        except ValueError:
+            return found
+        if (
+            tokens[index + 1 : index + 3] == [".", "spawn"]
+            and called(tokens, index + 2)
+            and tokens[max(0, index - 1) : index] != ["."]
+            and not masked[index + 2]
+            and not any(inside <= index < beyond for inside, beyond in shadowed)
+        ):
+            found.append(index + 2)
+        index += 1
+
+
+def positions(tokens, name, masked):
+    """Indexes of the `name` tokens that are not masked."""
+    found, index = [], 0
+    while True:
+        try:
+            index = tokens.index(name, index)
+        except ValueError:
+            return found
+        if not masked[index]:
+            found.append(index)
+        index += 1
+
+
+def bare_thread_spawns(source):
+    """Line numbers of the thread starts that panic when the OS refuses them: `std::thread::spawn`,
+    a `Scope`'s `spawn`, and the names they are imported under."""
+    if "spawn" not in source:
+        return []
+    tokens, offsets = rust_tokens(source)
+    masked = bytearray(len(tokens))
+    for start, end in test_only(tokens):
+        masked[start:end] = b"\1" * (end - start)
+    env, token_scope, uses, scopes = thread_imports(tokens, masked)
+    for start, end in uses:
+        masked[start:end] = b"\1" * (end - start)
+    found = []
+    # through a path, called or taken as a value: `thread::spawn`, `std::thread::spawn`,
+    # `::std::thread::spawn`, a module alias's, and `thread::Scope::spawn`
+    for at in positions(tokens, "spawn", masked):
+        if tokens[at - 1 : at] != ["::"]:
+            continue
+        cur_scope = token_scope[at]
+        scope_start = tokens[max(0, at - 2) : at] == ["Scope", "::"]
+        if thread_owned(tokens, at, env, cur_scope, scopes) or (
+            scope_start and thread_owned(tokens, at - 2, env, cur_scope, scopes)
+        ):
+            found.append(offsets[at])
+    # by an imported name (bare or via `self::` / `super::`, called or taken as a value)
+    imported_spawns = sorted({name for cur in env for name in cur["spawns"]})
+    for name in imported_spawns:
+        shadows, bindings = local_shadows(tokens, name, 0, len(tokens))
+        for at in positions(tokens, name, masked):
+            target, allow_shadow = module_prefix_scope(tokens, at, token_scope[at], scopes)
+            if target is None or name not in env[target]["spawns"]:
+                continue
+            if allow_shadow and (at in bindings or any(inside <= at < beyond for inside, beyond in shadows)):
+                continue
+            if tokens[at + 1 : at + 2] != [":"]:
+                found.append(offsets[at])
+    # a `Scope`'s own spawn, on the parameter of `thread::scope`'s closure
+    imported_scopes = sorted({name for cur in env for name in cur["scopes"]})
+    for name in sorted(set(imported_scopes) | set(SCOPE_FUNCTIONS)):
+        scope_shadows = None
+        for at in positions(tokens, name, masked):
+            if not called(tokens, at):
+                continue
+            cur_scope = token_scope[at]
+            before = tokens[max(0, at - 1) : at]
+            threaded = before == ["::"] and thread_owned(tokens, at, env, cur_scope, scopes)
+            imported_scope = False
+            if not threaded:
+                target, allow_shadow = module_prefix_scope(tokens, at, cur_scope, scopes)
+                if target is not None and name in env[target]["scopes"]:
+                    if not allow_shadow:
+                        imported_scope = True
+                    else:
+                        if scope_shadows is None:
+                            scope_shadows = local_shadows(tokens, name, 0, len(tokens))
+                        shadows, bindings = scope_shadows
+                        imported_scope = at not in bindings and not any(
+                            inside <= at < beyond for inside, beyond in shadows
+                        )
+            if threaded or imported_scope:
+                parameter, body = scope_closure(tokens, at)
+                if parameter:
+                    found.extend(offsets[index] for index in scoped_spawns(tokens, masked, parameter, body))
+    return sorted({source.count("\n", 0, offset) + 1 for offset in found})
+
+
+def worker_fault_violations(source):
+    """Compatibility wrapper: enforces all declared test-only fault features."""
+    return fault_feature_violations(source)
 
 
 def violations(path, source):
@@ -616,7 +1593,7 @@ def violations(path, source):
     for match in ATTR.finditer(source):
         body = match[1].strip()
         if TEST_ATTR.match(body) or (re.match(r"cfg(?:_attr)?\b", body) and TEST_CFG.search(body)):
-            if re.match(r"cfg\b", body) and worker_fault_cfg(path, body):
+            if re.match(r"cfg\b", body) and fault_feature_cfg(path, body):
                 continue
             found.append((source.count("\n", 0, match.start()) + 1, "test-only attribute in product source"))
     for match in CFG_MACRO.finditer(source):
@@ -624,6 +1601,7 @@ def violations(path, source):
             found.append((source.count("\n", 0, match.start()) + 1, "test-only cfg! in product source"))
     if DOC_CODE.search(source):
         found.append((1, "put fenced executable documentation examples outside src/"))
+    found.extend((line, BARE_SPAWN) for line in bare_thread_spawns(source))
     if entry:
         for number, line in enumerate(lines, 1):
             code = line.split("//", 1)[0].strip()
@@ -709,6 +1687,47 @@ def retired_names_main(root):
     return 0
 
 
+def ai_attribution_violations(author, message):
+    """`[(line, reason)]` for one commit: an AI or bot author (line 0) or `Co-authored-by:` line."""
+    found = [(0, f"{AI_AUTHOR}: {author}")] if author and AI_IDENTITY.search(author) else []
+    for number, line in enumerate(message.splitlines(), 1):
+        match = CO_AUTHOR.match(line)
+        if match and AI_IDENTITY.search(match.group(1)):
+            found.append((number, f"{AI_CO_AUTHOR}: {match.group(1).strip()}"))
+    return found
+
+
+def commits_in(root, revisions):
+    """`[(sha, author, message)]` for each commit `git log <revisions>` lists."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "log", "-z", "--format=%H%x1f%an <%ae>%x1f%B", revisions],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout.decode()
+    return [tuple(entry.split("\x1f", 2)) for entry in listed.split("\0") if entry.strip()]
+
+
+def ai_co_authors_main(root, target):
+    """`--ai-co-authors [RANGE|FILE]`: refuse AI credit in a range's commits or in one message file."""
+    if Path(target).is_file():
+        checked = [(target, "", Path(target).read_text())]
+    else:
+        checked = commits_in(root, target)
+    found = [
+        (name, line, reason)
+        for name, author, message in checked
+        for line, reason in ai_attribution_violations(author, message)
+    ]
+    for name, line, reason in found:
+        print(f"{name[:10] if len(name) == 40 else name}:{line}: {reason}")
+    if found:
+        print(f"FAIL: {len(found)} AI attribution(s) in {target}")
+        return 1
+    print(f"PASS: no AI author or co-author in {len(checked)} commit message(s) ({target})")
+    return 0
+
+
 def production_files(root, include_sdk=True):
     """Known product inputs; tests/examples/tools are deliberately outside this scope."""
     files = set()
@@ -725,18 +1744,31 @@ def production_files(root, include_sdk=True):
     return sorted(files)
 
 
+def source_findings(root, files):
+    """Each product file's findings, judged on its path from the repository root down:
+    a checkout under a folder named `src` or `crates` must not move a crate's `src`."""
+    found = []
+    for path in files:
+        relative = path.relative_to(root)
+        found.extend((relative, line, reason) for line, reason in violations(relative, path.read_text()))
+    return found
+
+
 def main():
     # --skip-sdk leaves the Node binding and api/'s JS packages out of the scan; CI uses it (owner, 2026-10-23).
     # --retired-names runs only the retired-name scan.
+    # --ai-co-authors [RANGE|FILE] checks commit messages only (default origin/main..HEAD).
     root = Path(__file__).resolve().parents[1]
     if "--retired-names" in sys.argv[1:]:
         return retired_names_main(root)
+    if "--ai-co-authors" in sys.argv[1:]:
+        rest = sys.argv[sys.argv.index("--ai-co-authors") + 1 :]
+        return ai_co_authors_main(root, rest[0] if rest else "origin/main..HEAD")
     files = production_files(root, include_sdk="--skip-sdk" not in sys.argv[1:])
     failures = 0
-    for path in files:
-        for line, reason in violations(path, path.read_text()):
-            print(f"{path.relative_to(root)}:{line}: {reason}")
-            failures += 1
+    for relative, line, reason in source_findings(root, files):
+        print(f"{relative}:{line}: {reason}")
+        failures += 1
     for name in RETIRED_PACKAGES:
         if any((root / relative / name).exists() for relative in CRATE_ROOTS):
             print(f"crates/{name}: {RETIRED_PACKAGE}")
@@ -744,8 +1776,14 @@ def main():
     manifests = {root / "Cargo.toml" for root in crate_directories(root) if (root / "Cargo.toml").is_file()}
     packages = {manifest.parent: tomllib.loads(manifest.read_text())["package"]["name"] for manifest in manifests}
     for manifest in sorted(manifests):
-        for line, reason in dependency_violations(manifest.read_text()) + worker_fault_violations(manifest.read_text()):
+        manifest_text = manifest.read_text()
+        for line, reason in dependency_violations(manifest_text) + fault_feature_violations(manifest_text):
             print(f"{manifest.relative_to(root)}:{line}: {reason}")
+            failures += 1
+    root_manifest = root / "Cargo.toml"
+    if root_manifest.is_file():
+        for line, reason in fault_feature_violations(root_manifest.read_text()):
+            print(f"{root_manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     parsed = {
         str(path.relative_to(root)): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}

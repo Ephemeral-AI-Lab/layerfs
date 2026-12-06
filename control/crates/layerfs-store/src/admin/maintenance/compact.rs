@@ -40,12 +40,12 @@ use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
-use layerfs_persistence::PostgresHandles;
 use layerfs_persistence::{
     CompactFailpoint, CompactRequest, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
 };
+use layerfs_persistence::{PostgresCompactError, PostgresHandles};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{history::gc_admission, lookup};
 use std::path::Path;
@@ -596,7 +596,7 @@ fn compact_postgresql(
         let (owner_runtime, owner_boot) =
             gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
         let receipt = handles
-            .compact_observed(
+            .compact_with_release_status(
                 &CompactRequest {
                     op_id,
                     owner_pid: Some(std::process::id()),
@@ -611,8 +611,15 @@ fn compact_postgresql(
                     progress(events, phase, None)
                 },
             )
-            .map_err(|error| {
-                lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
+            .map_err(|error| match error {
+                PostgresCompactError::History(error) => {
+                    lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
+                }
+                PostgresCompactError::Release {
+                    op_id,
+                    generation,
+                    error,
+                } => compact_release_refusal(store, &op_id, generation, &error),
             })?;
         Ok(crate::admin::maintenance::compact_report::compact_report(
             store, &receipt,
@@ -631,6 +638,45 @@ fn compact_postgresql(
     };
     marker.end(left, clear_leftover, &outcome);
     outcome
+}
+
+/// The PostgreSQL result is known; only release is pending or uncertain.
+fn compact_release_refusal(
+    store: &str,
+    op_id: &[u8; 16],
+    generation: u64,
+    error: &layerfs_history::error::HistoryError,
+) -> SdkRefusal {
+    let op = layerfs_protocol::sdk::hex(op_id);
+    let message = format!(
+        "Store {store} compaction {op} settled at generation {generation}, but intent release did not finish: {error}"
+    );
+    let refusal = if error.unknown() {
+        let mut refusal = lookup::history_in(
+            error.clone(),
+            GcScopeKind::Store,
+            store,
+            Some("cleanup"),
+            Some(op_id),
+        );
+        refusal.message = message;
+        refusal
+    } else {
+        refused("Failed", message)
+    };
+    let refusal = with_next(
+        refusal,
+        "cleanup",
+        SdkValue::map([
+            ("phase", SdkValue::text("release")),
+            ("op", SdkValue::text(op)),
+            (
+                "generation",
+                SdkValue::Int(i64::try_from(generation).unwrap_or(i64::MAX)),
+            ),
+        ]),
+    );
+    with_fix(refusal, format!("layerfs store compact {store}"))
 }
 
 /// An open refusal before the run: `Busy` is definite, everything else a

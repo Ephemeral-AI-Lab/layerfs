@@ -332,7 +332,23 @@ impl Overlay {
         }
         for inode in &changes.inodes {
             if inode.kind == crate::InodeKind::File || changes.detached == Some(inode.serial) {
-                self.detach_orphan(&state, inode)?;
+                let fresh_active = layers
+                    .iter()
+                    .find(|(owner, _)| *owner == inode.serial)
+                    .is_some_and(|(_, l)| {
+                        l.gen == state.active.0 && l.sequence < 0 && l.height == 0
+                    });
+                let clean_active_only = fresh_active
+                    && state.active.0 == state.installed + 1
+                    && changes
+                        .cell
+                        .as_ref()
+                        .is_none_or(|(s, _)| *s != inode.serial)
+                    && changes
+                        .write
+                        .as_ref()
+                        .is_none_or(|w| w.serial != inode.serial);
+                self.detach_orphan(&state, inode, clean_active_only)?;
             }
         }
         self.follow_digests(&state, changes, &carried)?;

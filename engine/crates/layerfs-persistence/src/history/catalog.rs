@@ -67,6 +67,84 @@ impl HistoryCatalog for HistoryProvider {
         layers.sort_unstable();
         layers.dedup();
         let mut out = std::collections::BTreeMap::new();
+        if let crate::backend::Engine::Postgres(session) = &self.engine {
+            use crate::backend::postgresql::session::transaction::READ_FLIGHT_BYTES;
+            // Each ID can return one fixed-size ID/root row. Allow room
+            // for row framing, encoded input and fixed flight overhead.
+            const NODE_REPLY_BYTES: u64 = 128;
+            const MAX_FLIGHT_NODES: u64 = READ_FLIGHT_BYTES / 256 - 16;
+            let count = commits.len().saturating_add(layers.len()) as u64;
+            if session.paired_immutable_reads
+                && !commits.is_empty()
+                && !layers.is_empty()
+                && count <= MAX_FLIGHT_NODES
+            {
+                let commit_bytes: Vec<Vec<u8>> =
+                    commits.iter().map(|id| id.as_slice().to_vec()).collect();
+                let layer_bytes: Vec<Vec<u8>> =
+                    layers.iter().map(|id| id.as_slice().to_vec()).collect();
+                let commit_bound = commit_bytes.iter().map(|b| b.len() as u64).sum();
+                let layer_bound = layer_bytes.iter().map(|b| b.len() as u64).sum();
+                let (commit_rows, layer_rows) =
+                    session.read_immutable(|tx| -> HistoryResult<_> {
+                        use crate::backend::postgresql::history::statements;
+                        use crate::backend::postgresql::session::transaction::TypedQuery;
+                        let c_sql = statements::arrays("commit_roots_by_ids")
+                            .ok_or(crate::backend::error::BackendError::Integrity)?
+                            .replace("{s}", tx.schema);
+                        let l_sql = statements::arrays("layer_roots_by_ids")
+                            .ok_or(crate::backend::error::BackendError::Integrity)?
+                            .replace("{s}", tx.schema);
+                        let queries = [
+                            TypedQuery {
+                                sql: &c_sql,
+                                params: &[&commit_bytes],
+                                bytes: commit_bound,
+                                reply_bytes: commits.len() as u64 * NODE_REPLY_BYTES,
+                            },
+                            TypedQuery {
+                                sql: &l_sql,
+                                params: &[&layer_bytes],
+                                bytes: layer_bound,
+                                reply_bytes: layers.len() as u64 * NODE_REPLY_BYTES,
+                            },
+                        ];
+                        let mut replies = tx.typed_flight(&queries)?.into_iter();
+                        let c_rows = replies
+                            .next()
+                            .ok_or(crate::backend::error::BackendError::Integrity)??;
+                        let l_rows = replies
+                            .next()
+                            .ok_or(crate::backend::error::BackendError::Integrity)??;
+                        Ok((c_rows, l_rows))
+                    })?;
+                for row in commit_rows {
+                    let id_bytes: Vec<u8> = row
+                        .try_get(0)
+                        .map_err(|_| layerfs_history::HistoryError::Integrity("Commit id"))?;
+                    let root_bytes: Vec<u8> = row
+                        .try_get(1)
+                        .map_err(|_| layerfs_history::HistoryError::Integrity("Commit root"))?;
+                    let id = CommitId::from_slice(&id_bytes)?;
+                    let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
+                        .map_err(|_| layerfs_history::HistoryError::Integrity("Commit root"))?;
+                    out.insert(NodeId::Commit(id), root);
+                }
+                for row in layer_rows {
+                    let id_bytes: Vec<u8> = row
+                        .try_get(0)
+                        .map_err(|_| layerfs_history::HistoryError::Integrity("Layer id"))?;
+                    let root_bytes: Vec<u8> = row
+                        .try_get(1)
+                        .map_err(|_| layerfs_history::HistoryError::Integrity("Layer root"))?;
+                    let id = LayerId::from_slice(&id_bytes)?;
+                    let root = layerfs_content::ObjectId::from_bytes(&root_bytes)
+                        .map_err(|_| layerfs_history::HistoryError::Integrity("Layer root"))?;
+                    out.insert(NodeId::Layer(id), root);
+                }
+                return Ok(out);
+            }
+        }
         if !commits.is_empty() {
             out.extend(self.read_statement(|tx| commit_roots(tx, &commits))?);
         }
@@ -95,7 +173,7 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn layer_stack(&self, id: LayerStackId) -> HistoryResult<Option<LayerStackRecord>> {
-        self.read(|tx| layerstack::layer_stack(tx, id))
+        self.read_statement_once(|tx| layerstack::layer_stack(tx, id))
     }
 
     fn layer_stacks(&self, page: &Page) -> HistoryResult<PageResult<LayerStackRecord>> {
@@ -124,7 +202,7 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn branch(&self, id: BranchId) -> HistoryResult<Option<BranchRecord>> {
-        self.read(|tx| branch::branch(tx, id))
+        self.read_statement_once(|tx| branch::branch(tx, id))
     }
 
     // One statement, no visibility filter: rendering keeps a retired Branch.
@@ -201,7 +279,15 @@ impl HistoryCatalog for HistoryProvider {
         inclusive: bool,
         limit: u16,
     ) -> HistoryResult<Vec<BranchRecord>> {
-        self.read(|tx| branch::branches_from(tx, stack, from, inclusive, limit))
+        match &self.engine {
+            // Single fenced autocommit snapshot (layerfs-project#290 R2).
+            crate::backend::Engine::Postgres(_) => self.read_statement_once(|tx| {
+                branch::branches_from_checked(tx, stack, from, inclusive, limit)
+            }),
+            crate::backend::Engine::Sqlite(_) => {
+                self.read(|tx| branch::branches_from(tx, stack, from, inclusive, limit))
+            }
+        }
     }
 
     fn nodes_between(
@@ -514,9 +600,10 @@ impl HistoryCatalog for HistoryProvider {
     fn gc_remove_path(
         &self,
         request: &PathRemovalRequest,
+        checked: &[NodeId],
         intent: &GcIntent,
     ) -> HistoryResult<PathRemovalOutcome> {
-        super::super::gc::admission::intents::remove_path(self, request, intent)
+        super::super::gc::admission::intents::remove_path(self, request, checked, intent)
     }
 
     fn gc_intents(&self, scope_kind: GcScopeKind, scope_id: &[u8]) -> HistoryResult<Vec<GcIntent>> {

@@ -1,0 +1,214 @@
+//! Injected-panic recovery tests for `layerfs-persistence` (#214),
+//! compiled only when the `store-fault` feature is enabled:
+//! `cargo test -p layerfs-persistence --features store-fault --test store_fault`
+#![cfg(feature = "store-fault")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "support/mod.rs"]
+mod support;
+
+use layerfs_content::{construct_bytes, read_range};
+use layerfs_history::HistoryCatalogConfig;
+use layerfs_persistence::internals::checkpointer_failure;
+use layerfs_persistence::internals::fault::{arm, FaultPoint};
+use layerfs_persistence::upgrade::{
+    upgrade_postgresql, upgrade_sqlite, UpgradeOutcome, UpgradeRequest,
+};
+use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile, StoreFile};
+use layerfs_storage::{Storage, StoragePolicy};
+use layerfs_telemetry::timer::Timing;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use support::pg::fixture::{FixtureDb, SCHEMA};
+use support::upgrade::sqlite_fixture_copy;
+use support::Temp;
+
+static FAULT_SERIAL: Mutex<()> = Mutex::new(());
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+#[test]
+fn sqlite_upgrade_panic_stops_watcher_and_releases_writer_lane() {
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = Temp::new("sqlite-upgrade-fault");
+    let path = sqlite_fixture_copy(temp.path(), "sqlite/v2");
+    let cancel = AtomicBool::new(false);
+    let request = UpgradeRequest {
+        cancel: &cancel,
+        failpoint: None,
+    };
+
+    // 1. Panic at the start of the scoped watcher section (`store-fault`).
+    let outcome = {
+        let _guard = arm(FaultPoint::SqliteUpgrade);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            upgrade_sqlite(&path, &request, &mut |_| {})
+        }))
+    };
+    assert!(
+        outcome.is_err(),
+        "expected injected panic during sqlite upgrade"
+    );
+
+    // 2. Panic inside `transaction` (`phase("convert")`) after `BEGIN IMMEDIATE`
+    //    and while the scoped cancel watcher is active.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        upgrade_sqlite(&path, &request, &mut |phase| {
+            if phase == "convert" {
+                panic!("simulated callback panic during convert");
+            }
+        })
+    }));
+    assert!(outcome.is_err(), "expected panic in convert phase callback");
+
+    // Both watcher join and Cleanup Drop (ROLLBACK -> close -> Writer release)
+    // must have completed cleanly so the next upgrade immediately succeeds.
+    let mut phases = Vec::new();
+    let report = upgrade_sqlite(&path, &request, &mut |phase| phases.push(phase))
+        .expect("Writer lane and Store connection must be released after panic");
+    assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
+    assert_eq!(phases, ["check", "convert", "verify", "commit"]);
+}
+
+#[test]
+fn postgresql_upgrade_panic_stops_cancel_watcher() {
+    let Some(admin) = support::pg::url() else {
+        return;
+    };
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let db = FixtureDb::restore(&admin, "upgrade_panic_watcher");
+    let cancel = AtomicBool::new(false);
+    let request = UpgradeRequest {
+        cancel: &cancel,
+        failpoint: None,
+    };
+    let outcome = {
+        let _guard = arm(FaultPoint::PostgresUpgrade);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            upgrade_postgresql(&db.url, SCHEMA, &request, &mut |_| {})
+        }))
+    };
+    assert!(
+        outcome.is_err(),
+        "expected injected panic in PG upgrade scope"
+    );
+
+    // Must not hang joining watcher, and the next upgrade finishes cleanly.
+    let report = upgrade_postgresql(&db.url, SCHEMA, &request, &mut |_| {})
+        .expect("PostgreSQL upgrade succeeds after prior panic");
+    assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
+}
+
+#[test]
+fn sqlite_checkpointer_panic_clears_poison_and_keeps_serving() {
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = Temp::new("checkpointer-fault");
+    let path = temp.join("store.sqlite");
+    let handles = SqliteHandles::create(
+        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: b"checkpointer-fault".to_vec(),
+            cursor_key: [51; 32],
+            incarnation: 1,
+        },
+    )
+    .expect("create Normal SQLite Store");
+    let storage = Storage::new(handles.storage.clone()).expect("storage");
+
+    // Write > 4 MiB so `committed()` wakes the checkpointer while `CheckpointPass`
+    // is armed. The first pass panics inside `pass` lock, clears poison,
+    // records the error, and stays alive for subsequent writes.
+    let first = random_bytes(6 << 20);
+    {
+        let _guard = arm(FaultPoint::CheckpointPass);
+        let save = storage.begin_save().unwrap();
+        let _ = Timing::disabled("construct-first", |scope| {
+            construct_bytes(
+                storage.policy().construction(),
+                &storage.policy().construction().capacities(),
+                &first,
+                &mut save.sink(),
+                scope.child("content"),
+            )
+        })
+        .0
+        .unwrap();
+        save.finish().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while checkpointer_failure(&handles).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let recorded = checkpointer_failure(&handles).expect("checkpointer failure recorded");
+    assert!(
+        recorded.contains("CheckpointPass"),
+        "unexpected failure: {recorded}"
+    );
+    let size_after_panic = file_size(&path);
+
+    // Second write > 4 MiB wakes the SAME surviving checkpointer thread, which
+    // now copies accumulated WAL frames into the main Store file.
+    let second = random_bytes(16 << 20);
+    let save2 = storage.begin_save().unwrap();
+    let saved2 = Timing::disabled("construct-second", |scope| {
+        construct_bytes(
+            storage.policy().construction(),
+            &storage.policy().construction().capacities(),
+            &second,
+            &mut save2.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap();
+    save2.finish().unwrap();
+
+    let min_growth = 8u64 << 20;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while file_size(&path) < size_after_panic + min_growth && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        file_size(&path) >= size_after_panic + min_growth,
+        "surviving checkpointer must flush WAL frames to Store file ({} -> {}, expected +{min_growth})",
+        size_after_panic,
+        file_size(&path),
+    );
+
+    let mut read_back = Vec::new();
+    Timing::disabled("read-second", |scope| {
+        read_range(
+            &storage.reader().unwrap(),
+            saved2.root,
+            0..second.len() as u64,
+            &mut read_back,
+            scope.child("read"),
+        )
+    })
+    .0
+    .unwrap();
+    assert!(read_back == second);
+
+    // `hold()` and idle checkpoint must succeed with no poisoned pass mutex.
+    assert!(StoreFile::checkpoint(&*handles.storage).unwrap());
+    drop(storage);
+    drop(handles);
+}

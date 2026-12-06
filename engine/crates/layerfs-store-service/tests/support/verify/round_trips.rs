@@ -72,8 +72,16 @@ pub fn counts(work: &SqlWork) -> Counts {
 
 pub fn work_json(w: &SqlWork) -> String {
     format!(
-        "{{\"connects\":{},\"round_trips\":{},\"prepares\":{},\"statements\":{},\"transactions\":{},\"returned_rows\":{}}}",
-        w.connects, w.round_trips, w.prepares, w.statements, w.transactions, w.returned_rows
+        "{{\"connects\":{},\"probe_connects\":{},\"connect_ns\":{},\"round_trips\":{},\"prepares\":{},\"statements\":{},\"transactions\":{},\"returned_rows\":{},\"returned_bytes\":{}}}",
+        w.connects,
+        w.probe_connects,
+        w.connect_ns,
+        w.round_trips,
+        w.prepares,
+        w.statements,
+        w.transactions,
+        w.returned_rows,
+        w.returned_bytes,
     )
 }
 

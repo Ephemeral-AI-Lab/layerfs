@@ -1,9 +1,9 @@
 //! `PostgresHandles` compaction: the §8 orchestration (round, settle, entry).
 
 use super::build::build;
-use super::cleanup::cleanup;
 use super::cleanup::resolve_lost_commit;
 use super::cleanup::settle_leftover;
+use super::cleanup::{cleanup, release_completed};
 use super::op;
 use super::op::clear_round;
 use super::op::persist_mark;
@@ -14,8 +14,8 @@ use super::op::stop;
 use super::op::Marked;
 use super::receipt::report;
 use super::swap::swap;
-use super::sync::effective_sync_rank;
 use super::sync::standby_precheck;
+use super::types::PostgresCompactError;
 use crate::backend::postgresql::server::access::compaction_missing;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::seam::Param;
@@ -34,6 +34,7 @@ use layerfs_history::records::GcIntent;
 use layerfs_history::records::GcIntentKind;
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::HistoryCatalog;
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// One round after admission: mark, decide, build, swap, cleanup.
@@ -43,6 +44,7 @@ pub(crate) fn round(
     schema: &str,
     request: &CompactRequest,
     metrics: &mut RunMetrics,
+    standby_refused: &Cell<bool>,
 ) -> HistoryResult<CompactReceipt> {
     metrics.begin_phase(CompactPhase::PostgresMark);
     let Marked {
@@ -63,8 +65,7 @@ pub(crate) fn round(
     let kept = CompactKeptWaste::from_waste(mark.objects().waste());
     if !rebuild {
         metrics.end_phase();
-        clear_round(session, schema)?;
-        let _ = handles.history.gc_release(&request.op_id);
+        clear_round(session, schema, Some(dead_bytes))?;
         return Ok(report(
             CompactPath::None,
             generation,
@@ -117,19 +118,19 @@ pub(crate) fn round(
         )?;
         metrics.begin_phase(CompactPhase::PostgresSwap);
         swap(
-            handles,
             session,
             schema,
             &tuple,
             &mark,
             &built,
             &request.op_id,
+            standby_refused,
         )
     })();
     let swapped = match swapped {
         Ok(swapped) => swapped,
         Err(error) => {
-            if !error.unknown() {
+            if !standby_refused.get() && !error.unknown() {
                 let _ = stage(session, |tx| {
                     tx.batch(&format!(
                         "UPDATE {schema}.gc_op \
@@ -154,21 +155,12 @@ pub(crate) fn round(
     let logical_discarded = u64::try_from(swapped.dead.canonical).unwrap_or(0);
     metrics.begin_phase(CompactPhase::PostgresCleanup);
     cleanup(
-        handles,
         session,
         schema,
         swapped.dead,
         false,
         Some(request.op_id),
         Some(&scratch),
-    )?;
-    metrics.end_phase();
-    stop(
-        request,
-        CompactFailpoint::PostgresAfterCleanup,
-        session,
-        schema,
-        "cleanup",
     )?;
     let shrink = swapped
         .physical_before
@@ -252,9 +244,27 @@ impl PostgresHandles {
         request: &CompactRequest,
         on_phase: &mut dyn FnMut(&'static str),
     ) -> HistoryResult<CompactReceipt> {
+        self.compact_with_release_status(request, on_phase)
+            .map_err(PostgresCompactError::into_history)
+    }
+
+    /// Compacts the Store and reports the installed generation and operation
+    /// ID if the final intent release fails after storage changes have settled.
+    pub fn compact_with_release_status(
+        &self,
+        request: &CompactRequest,
+        on_phase: &mut dyn FnMut(&'static str),
+    ) -> Result<CompactReceipt, PostgresCompactError> {
         let mut metrics = RunMetrics::start(Some(0), on_phase);
         let result = self.compact_measured(request, &mut metrics);
-        metrics.finish(&result);
+        let installed = match &result {
+            Err(PostgresCompactError::Release { generation, .. }) => Some(*generation),
+            _ => None,
+        };
+        metrics.finish(
+            result.as_ref().map_err(PostgresCompactError::history),
+            installed,
+        );
         result
     }
 
@@ -263,19 +273,20 @@ impl PostgresHandles {
         &self,
         request: &CompactRequest,
         metrics: &mut RunMetrics,
-    ) -> HistoryResult<CompactReceipt> {
+    ) -> Result<CompactReceipt, PostgresCompactError> {
         let session = self.storage.session.clone();
         let schema = session.settings.schema.clone();
         // AC-44: a restricted role is refused before the intent, the mark and
         // the scratch schema; the missing privilege is named, never a raw
         // `42501` from whichever statement happened to run first.
         if let Some(missing) = compaction_missing(&session)? {
-            return Err(HistoryError::Unsupported(missing));
+            return Err(HistoryError::Unsupported(missing).into());
         }
+        standby_precheck(&session, &request.op_id)?;
         // §5: an unfinished Init or merge holds the Store; a compaction must
         // refuse rather than wipe its working rows in Phase C.
         if unfinished_work(&session, &schema)? {
-            return Err(HistoryError::Busy);
+            return Err(HistoryError::Busy.into());
         }
         // §8 lost `COMMIT`: a recorded owner that no longer holds the
         // exclusive Store key may have lost its COMMIT reply. Resolve it on a
@@ -295,7 +306,7 @@ impl PostgresHandles {
             std::sync::atomic::Ordering::SeqCst,
         );
         metrics.generation_before = u64::try_from(generation).unwrap_or(0);
-        if let Some(receipt) = settle_leftover(self, &session, &schema, metrics)? {
+        if let Some(receipt) = settle_leftover(&session, &schema, metrics)? {
             return Ok(receipt);
         }
         let intent = GcIntent::operation(
@@ -313,14 +324,35 @@ impl PostgresHandles {
         // claim then leaves exactly that level held until `gc_release`.
         self.history.gc_register(&intent)?;
         drop(claim);
-        let result = (|| {
-            let rank = effective_sync_rank(&session)?;
-            standby_precheck(&session, rank, &request.op_id, "mark")?;
-            round(self, &session, &schema, request, metrics)
-        })();
-        if result.is_err() {
-            let _ = self.history.gc_release(&request.op_id);
+        let standby_refused = Cell::new(false);
+        let receipt = match round(self, &session, &schema, request, metrics, &standby_refused) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if standby_refused.get() {
+                    // Clearing either record would write WAL and wait on
+                    // this same quorum. Close the writer to give back its keys
+                    // and leave the records for a later explicit recovery.
+                    let _ = session.decided_turn(|turn| {
+                        turn.abandon_operation(&request.op_id);
+                        Ok(())
+                    });
+                } else {
+                    let _ = self.history.gc_release(&request.op_id);
+                }
+                return Err(error.into());
+            }
+        };
+        release_completed(&session, request.op_id, receipt.generation_after)?;
+        metrics.end_phase();
+        if receipt.path == CompactPath::Rebuild {
+            stop(
+                request,
+                CompactFailpoint::PostgresAfterCleanup,
+                &session,
+                &schema,
+                "cleanup",
+            )?;
         }
-        result
+        Ok(receipt)
     }
 }

@@ -30,6 +30,7 @@
 //! `modified` by its inode's, when those are two pages.
 use super::super::{Failure, Service};
 use super::dirty::{join, Names, DEPTH, WALK};
+use super::scoped;
 use crate::store::BoundWorkspace;
 use layerfs_content::compare::{locate, TreeTable};
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
@@ -200,14 +201,48 @@ impl Service {
         let mut partial = next.is_some() && page.is_none();
         // which inode each binding of the generation binds: this read's
         // own, and on a page that holds only some, the rest streamed
-        let mut local = (names.iter())
-            .filter_map(|entry| {
-                let serial = entry.serial?;
-                let name = String::from_utf8_lossy(&entry.name).into_owned();
-                Some((serial, (entry.parent, name)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        if page.is_some() && !every_name {
+        let under = under
+            .map(|folder| folder.trim_matches('/'))
+            .filter(|folder| !folder.is_empty())
+            .map(|folder| format!("/{folder}"));
+        let target_inodes = if under.is_some() {
+            inodes.iter().map(|inode| inode.serial).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut bindings = BTreeSet::new();
+        let mut local = BTreeMap::new();
+        let mut remember = |entry: &layerfs_overlay::DirectoryEntry, own_page: bool| {
+            let Some(serial) = entry.serial else { return };
+            if let Some(scope) = &under {
+                // Only changed inodes on this page can need suppression. For all
+                // their aliases in one parent, one bit distinguishes the exact
+                // selected name from a sibling just outside the selected path.
+                if target_inodes.contains(&serial) {
+                    let exact = scope
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.as_bytes() == entry.name);
+                    bindings.insert((serial, entry.parent, exact));
+                }
+            } else {
+                let binding = || {
+                    (
+                        entry.parent,
+                        String::from_utf8_lossy(&entry.name).into_owned(),
+                    )
+                };
+                if own_page {
+                    local.insert(serial, binding());
+                } else {
+                    local.entry(serial).or_insert_with(binding);
+                }
+            }
+        };
+        for entry in &names {
+            remember(entry, true);
+        }
+        if page.is_some() && !every_name && (under.is_none() || !target_inodes.is_empty()) {
             let mut after: Option<(u64, Vec<u8>)> = None;
             let mut streamed = 0;
             loop {
@@ -221,11 +256,8 @@ impl Service {
                 let Some(last) = window.last() else { break };
                 after = Some((last.parent, last.name.clone()));
                 streamed += window.len();
-                for entry in window {
-                    if let Some(serial) = entry.serial {
-                        let name = String::from_utf8_lossy(&entry.name).into_owned();
-                        local.entry(serial).or_insert((entry.parent, name));
-                    }
+                for entry in &window {
+                    remember(entry, false);
                 }
             }
         }
@@ -310,19 +342,72 @@ impl Service {
             .map(|entry| entry.parent)
             .chain(files.iter().copied())
             .chain(modes.iter().copied());
-        let wanted = unbound(&local, starts);
+        let mut represented = BTreeSet::new();
+        let mut removed_parents = BTreeMap::new();
+        let base_paths = if let Some(scope) = &under {
+            let wanted = starts
+                .chain(bindings.iter().map(|(_, parent, _)| *parent))
+                .collect();
+            let whiteout_parents = names
+                .iter()
+                .filter(|entry| entry.serial.is_none() && entry.inherited)
+                .map(|entry| entry.parent)
+                .collect();
+            let scoped = scoped::locate(
+                workspace,
+                state.base_root,
+                scope,
+                &wanted,
+                &whiteout_parents,
+            )?;
+            if !scoped.removed_parents.is_empty() {
+                removed_parents = locate(reader.as_ref(), &tree, &scoped.removed_parents, WALK)
+                    .map_err(failed)?;
+                partial |= removed_parents.len() != scoped.removed_parents.len();
+            }
+            partial |= scoped.partial;
+            let (parent_path, _) = scope.rsplit_once('/').expect("absolute scope");
+            let parent_path = if parent_path.is_empty() {
+                "/"
+            } else {
+                parent_path
+            };
+            for (serial, parent, exact) in bindings {
+                if scoped.names.get(&parent).is_some_and(|path| {
+                    scoped::inside(path, scope) || (exact && path == parent_path)
+                }) {
+                    represented.insert(serial);
+                }
+            }
+            scoped.names
+        } else {
+            locate(reader.as_ref(), &tree, &unbound(&local, starts), WALK).map_err(failed)?
+        };
         let found = Names {
             root: tree.root_serial(),
-            base: locate(reader.as_ref(), &tree, &wanted, WALK).map_err(failed)?,
+            base: base_paths,
             local,
         };
         let mut changes: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
         for entry in &names {
-            let Some(parent) = found.path(entry.parent, 0) else {
-                partial = true;
+            let parent = found.path(entry.parent, 0).or_else(|| {
+                if entry.serial.is_none() && entry.inherited {
+                    removed_parents.get(&entry.parent).cloned()
+                } else {
+                    None
+                }
+            });
+            let Some(parent) = parent else {
+                partial |= under.is_none();
                 continue;
             };
             let path = join(&parent, &String::from_utf8_lossy(&entry.name));
+            if under
+                .as_ref()
+                .is_some_and(|scope| !scoped::inside(&path, scope))
+            {
+                continue;
+            }
             let (change, folder) = match (entry.serial, entry.inherited) {
                 (Some(serial), true) => ("modified", kinds.get(&serial) == Some(&true)),
                 (Some(serial), false) => ("added", kinds.get(&serial) == Some(&true)),
@@ -349,30 +434,35 @@ impl Service {
         }
         let files = files.into_iter().map(|serial| (serial, false));
         for (serial, folder) in files.chain(modes.into_iter().map(|serial| (serial, true))) {
+            if represented.contains(&serial) {
+                continue;
+            }
             match found.path(serial, 0) {
-                Some(path) => {
+                Some(path)
+                    if under
+                        .as_ref()
+                        .is_none_or(|scope| scoped::inside(&path, scope)) =>
+                {
                     changes.entry(path).or_insert(("modified", folder));
                 }
-                None => partial = true,
+                None => partial |= under.is_none(),
+                _ => {}
             }
         }
-        let under = under
-            .map(|folder| folder.trim_matches('/'))
-            .filter(|folder| !folder.is_empty())
-            .map(|folder| format!("/{folder}"));
-        let inside = |path: &str| match under.as_deref() {
-            None => true,
-            Some(folder) => {
-                path == folder
-                    || path
-                        .strip_prefix(folder)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }
-        };
         let entries = (changes.into_iter())
-            .filter(|(path, _)| inside(path))
             .map(|(path, (change, folder))| (path, change, folder))
             .collect();
+        // Each job has its own short observation. A moving namespace cannot
+        // prove a negative for the selected subtree across those observations.
+        if under.is_some() {
+            let end = self.job(route, |client, route| client.observe_state(route))?;
+            partial |= end.revision != state.revision
+                || end.active != state.active
+                || end.installed != state.installed
+                || end.captured != state.captured
+                || end.consolidating != state.consolidating
+                || end.base_root != state.base_root;
+        }
         Ok(Changed {
             entries,
             partial,

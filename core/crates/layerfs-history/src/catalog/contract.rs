@@ -877,10 +877,19 @@ pub trait HistoryCatalog: Send + Sync {
     }
 
     /// `project.hide_path`: admits at project scope and advances the marker
-    /// in one write transaction.
+    /// in one write transaction. `checked` names the heads the caller
+    /// validated the path against, main's head Layer and every Branch head:
+    /// the marker is written only while every head of the project is one of
+    /// them ([`crate::error::HistoryError::Conflict`], nothing written), so
+    /// no head the marker hides the path at went unchecked. A Branch removed
+    /// since, or forked since at a checked head, is accepted. Only the heads
+    /// are checked, not the older nodes below the frontier. The default is
+    /// the unadmitted [`Self::remove_path`], which ignores `checked`: a
+    /// catalog that implements `remove_path` implements this too.
     fn gc_remove_path(
         &self,
         request: &PathRemovalRequest,
+        _checked: &[NodeId],
         _intent: &GcIntent,
     ) -> HistoryResult<PathRemovalOutcome> {
         self.remove_path(request)

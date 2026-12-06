@@ -10,6 +10,8 @@
 //! `refused` with its refusal in `message`). Rows are ordered by Sandbox,
 //! then name, and paged by cursor: a cursor carries the `--sandbox` filter
 //! and the last row's place.
+mod index;
+
 use layerfs_home::disk::paths;
 use layerfs_home::json;
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -79,6 +81,65 @@ fn row(sandbox: &str, record: &SdkValue) -> Row {
     }
 }
 
+/// A source contributes its ordered prefix and whether it saw another row.
+/// The same byte accounting is used in the record owner and in the caller.
+struct Page {
+    limit: usize,
+    bytes: usize,
+    rows: Vec<Row>,
+    more: bool,
+}
+
+impl Page {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: 0,
+            rows: Vec::new(),
+            more: false,
+        }
+    }
+
+    fn push(&mut self, row: Row) -> bool {
+        if self.rows.len() == self.limit || self.bytes > PAGE_BYTES {
+            self.more = true;
+            return false;
+        }
+        self.bytes += json::print(&row.item).len();
+        self.rows.push(row);
+        true
+    }
+
+    fn sandbox(&mut self, name: &str, dir: &Path, after: Option<&(String, String)>) -> Result<()> {
+        if self.more || after.is_some_and(|(at, _)| name < at.as_str()) {
+            return Ok(());
+        }
+        let key = after
+            .filter(|(at, _)| at == name)
+            .map(|(_, key)| key.as_str());
+        let remaining = if self.bytes > PAGE_BYTES {
+            1
+        } else {
+            self.limit - self.rows.len() + 1
+        };
+        index::visit(dir, key, remaining, |record| {
+            self.push(row(name, &shown(&record)))
+        })
+    }
+
+    fn merge(&mut self, mut other: Vec<Row>, more: bool) {
+        other.append(&mut self.rows);
+        other.sort_unstable_by(|a, b| (&a.sandbox, &a.name).cmp(&(&b.sandbox, &b.name)));
+        self.bytes = 0;
+        self.more |= more;
+        for row in other {
+            if !self.push(row) {
+                break;
+            }
+        }
+    }
+}
+
 /// The records a Sandbox folder `dir` holds, each `{ name, branch, path,
 /// created }`.
 fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
@@ -99,10 +160,9 @@ fn shown(record: &WorkspaceRecord) -> SdkValue {
     ])
 }
 
-/// What a worker's `workspace.list` request runs: `{ sandboxes: [name] }`
-/// answered `{ sandboxes: [{ sandbox, workspaces: [record] }] }` from the
-/// Sandbox folders under its `root`; a Sandbox it holds no folder of has
-/// no records. It reads files only.
+/// Answers an ordered group of Sandboxes from this worker's records. A paged
+/// request carries the exclusive cursor and row budget; an earlier caller
+/// that sends only Sandbox names receives the original grouped record reply.
 pub fn in_worker(root: &Path, args: &SdkValue) -> Outcome {
     let names = match args.get("sandboxes") {
         Some(SdkValue::List(names)) => names.clone(),
@@ -113,6 +173,42 @@ pub fn in_worker(root: &Path, args: &SdkValue) -> Outcome {
             ))
         }
     };
+    // A worker paired with an earlier caller keeps its original reply shape.
+    if let Some(limit) = args.get_int("limit") {
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(refused(
+                "InvalidInput",
+                "workspace.list: invalid worker page limit",
+            ));
+        }
+        let mut page = Page::new(limit as usize);
+        let after = match (args.get_text("after_sandbox"), args.get_text("after_name")) {
+            (Some(s), Some(n)) => Some((s.to_owned(), n.to_owned())),
+            (None, None) => None,
+            _ => {
+                return Err(refused(
+                    "InvalidInput",
+                    "workspace.list: incomplete worker cursor",
+                ))
+            }
+        };
+        // The caller groups its globally sorted Sandbox inventory by machine.
+        for name in names {
+            let SdkValue::Text(name) = name else { continue };
+            let checked = layerfs_home::names::SandboxName::parse(&name)?;
+            page.sandbox(&name, &paths::sandbox_dir(root, &checked), after.as_ref())?;
+            if page.more {
+                break;
+            }
+        }
+        return Ok(SdkValue::map([
+            (
+                "items",
+                SdkValue::List(page.rows.into_iter().map(|row| row.item).collect()),
+            ),
+            ("more", SdkValue::Bool(page.more)),
+        ]));
+    }
     let mut answered = Vec::new();
     for name in names {
         let SdkValue::Text(name) = name else { continue };
@@ -191,16 +287,6 @@ fn resume(text: &str, filter: Option<&str>) -> Result<((String, String), Option<
     Ok((place, carried))
 }
 
-/// Why a worker's refusal leaves its Sandboxes out.
-fn unanswered(refusal: &SdkRefusal) -> &'static str {
-    match refusal.code.as_str() {
-        "Busy" => "busy",
-        "Unavailable" | "Unknown" if refusal.message.contains("in time") => "timeout",
-        "Unavailable" | "Unknown" => "lost",
-        _ => "refused",
-    }
-}
-
 /// `workspace.list`: `{ items, next_cursor, not_listed }`.
 pub fn list(home: &Path, request: &ListRequest) -> Outcome {
     let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
@@ -227,7 +313,7 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             .as_ref()
             .is_none_or(|(sandbox, _)| record.name() >= sandbox.as_str())
     });
-    let mut rows = Vec::new();
+    let mut page = Page::new(limit as usize);
     let mut skipped: Vec<(String, SdkValue)> = Vec::new();
     // the Sandboxes each ready machine's worker is asked for
     let mut asked: BTreeMap<String, Vec<&SandboxRecord>> = BTreeMap::new();
@@ -250,9 +336,7 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
                 Ok(Executor::Local)
             );
         if local {
-            for value in records_in(&record.dir(home))? {
-                rows.push(row(name, &value));
-            }
+            page.sandbox(name, &record.dir(home), after.as_ref())?;
         } else {
             asked.entry(machine.to_owned()).or_default().push(record);
         }
@@ -262,52 +346,82 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             .iter()
             .map(|record| SdkValue::text(record.name()))
             .collect();
-        let args = SdkValue::map([("sandboxes", SdkValue::List(names))]);
+        let mut fields = vec![
+            ("sandboxes".to_owned(), SdkValue::List(names)),
+            ("limit".to_owned(), SdkValue::Int(limit)),
+        ];
+        if let Some((sandbox, name)) = &after {
+            fields.push(("after_sandbox".to_owned(), SdkValue::text(sandbox)));
+            fields.push(("after_name".to_owned(), SdkValue::text(name)));
+        }
+        let args = SdkValue::Map(fields);
         let answer = match executor::on_machine_read(home, &machine) {
-            Ok(Executor::Worker(mut worker)) => worker.read(OP, args, executor::READ),
-            Ok(Executor::Local) => Err(refused("Failed", "the machine runs here")),
-            Err(refusal) => Err(refusal),
+            Ok(Executor::Worker(mut worker)) => worker.read_observed(OP, args, executor::READ),
+            Ok(Executor::Local) => Err(executor::ReadFailure::route(refused(
+                "Failed",
+                "the machine runs here",
+            ))),
+            Err(refusal) => Err(executor::ReadFailure::route(refusal)),
         };
         let answer = match answer {
             Ok(answer) => answer,
-            Err(refusal) => {
-                let reason = unanswered(&refusal);
+            Err(failure) => {
+                let reason = failure.reason();
                 for record in held {
-                    let entry =
-                        not_listed(record.name(), None, Some(reason), refusal.message.clone());
+                    let entry = not_listed(
+                        record.name(),
+                        None,
+                        Some(reason),
+                        failure.refusal.message.clone(),
+                    );
                     skipped.push((record.name().to_owned(), entry));
                 }
                 continue;
             }
         };
-        let Some(SdkValue::List(listed)) = answer.get("sandboxes") else {
-            continue;
-        };
-        for listed in listed {
-            let name = listed.get_text("sandbox").unwrap_or("");
-            if !held.iter().any(|record| record.name() == name) {
-                continue;
+        let owns = |name: &str| held.binary_search_by(|r| r.name().cmp(name)).is_ok();
+        let mut rows = Vec::new();
+        if let Some(SdkValue::List(items)) = answer.get("items") {
+            for item in items {
+                let sandbox = item.get_text("sandbox").unwrap_or("");
+                if !owns(sandbox) {
+                    continue;
+                }
+                let name = item
+                    .get_text("workspace")
+                    .and_then(|w| w.strip_prefix(sandbox))
+                    .and_then(|suffix| suffix.strip_prefix(':'))
+                    .ok_or_else(|| {
+                        refused("Failed", "workspace.list: missing worker row handle")
+                    })?;
+                rows.push(Row {
+                    sandbox: sandbox.to_owned(),
+                    name: name.to_owned(),
+                    item: item.clone(),
+                });
             }
-            if let Some(SdkValue::List(values)) = listed.get("workspaces") {
-                for value in values {
-                    rows.push(row(name, value));
+        } else if let Some(SdkValue::List(listed)) = answer.get("sandboxes") {
+            // A worker from before record pagination answers with its full inventory.
+            for group in listed {
+                let sandbox = group.get_text("sandbox").unwrap_or("");
+                if !owns(sandbox) {
+                    continue;
+                }
+                if let Some(SdkValue::List(values)) = group.get("workspaces") {
+                    rows.extend(values.iter().map(|value| row(sandbox, value)));
                 }
             }
         }
+        rows.retain(|r| {
+            after
+                .as_ref()
+                .is_none_or(|(s, n)| (&r.sandbox, &r.name) > (s, n))
+        });
+        page.merge(rows, answer.get("more") == Some(&SdkValue::Bool(true)));
     }
-    rows.sort_by(|a, b| (&a.sandbox, &a.name).cmp(&(&b.sandbox, &b.name)));
-    if let Some((sandbox, name)) = &after {
-        rows.retain(|row| (&row.sandbox, &row.name) > (sandbox, name));
-    }
-    let (mut page, mut bytes, mut more) = (Vec::new(), 0usize, false);
-    for row in rows {
-        if page.len() as i64 == limit || bytes > PAGE_BYTES {
-            more = true;
-            break;
-        }
-        bytes += json::print(&row.item).len();
-        page.push(row);
-    }
+    let Page {
+        rows: page, more, ..
+    } = page;
     let next = match (more, page.last()) {
         (true, Some(last)) => SdkValue::Text(cursor(filter.as_deref(), last)),
         _ => SdkValue::Null,
@@ -322,7 +436,7 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
         .filter(|(sandbox, _)| {
             after
                 .as_ref()
-                .is_none_or(|(at, _)| sandbox.as_str() > at.as_str())
+                .is_none_or(|(at, _)| sandbox.as_str() >= at.as_str())
         })
         .map(|(_, entry)| entry)
         .collect();

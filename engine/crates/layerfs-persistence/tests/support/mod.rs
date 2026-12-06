@@ -7,7 +7,8 @@
 
 use layerfs_content::ObjectId;
 use layerfs_history::{
-    BranchId, CatalogId, HistoryCatalogConfig, HistoryName, LayerId, LayerStackId, WorkspaceId,
+    BranchId, CatalogId, HistoryCatalog, HistoryCatalogConfig, HistoryName, LayerId, LayerStackId,
+    NodeId, WorkspaceId,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,6 +101,31 @@ pub fn name(text: &str) -> HistoryName {
 /// The genesis Layer identity of one stack and root.
 pub fn genesis(stack: LayerStackId, root: ObjectId) -> LayerId {
     LayerId::derive(stack, None, root)
+}
+
+/// The heads a `project.hide_path` caller validates its path against and
+/// names to `gc_remove_path`, as `store-service` does: main's head Layer and
+/// every Branch head, in pages.
+pub fn checked(history: &dyn HistoryCatalog, stack: LayerStackId) -> Vec<NodeId> {
+    let record = history.layer_stack(stack).unwrap().expect("the project");
+    let mut heads = vec![NodeId::Layer(record.head_layer)];
+    let mut page = layerfs_history::Page {
+        cursor: None,
+        limit: layerfs_history::MAXIMUM_PAGE_RECORDS,
+    };
+    loop {
+        let found = history.branches(stack, &page).unwrap();
+        heads.extend(found.records.iter().map(|branch| {
+            branch
+                .head_commit
+                .map_or(NodeId::Layer(branch.base_layer), NodeId::Commit)
+        }));
+        match found.continuation {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    heads
 }
 
 // Test-only public API fixture facade; no engine imports in domain source.

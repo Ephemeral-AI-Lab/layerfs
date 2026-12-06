@@ -4,10 +4,10 @@ mod adversary;
 mod audit_cost;
 mod control_reader;
 mod custody;
-mod fold_back_verdicts;
 #[allow(dead_code)]
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
+mod fold_back_verdicts;
 mod lost_backend;
 mod one_call;
 mod orphan_release;

@@ -20,7 +20,8 @@
 //! Refused before any effect while anything runs in the home: an open
 //! host-machine Sandbox (its record has a runtime `id` or an `op`; the
 //! host environment only while a daemon of it runs), a live
-//! Store lease, or the host worker. It holds the home lock throughout.
+//! Store lease, a backup restore downloading into it, or the host worker.
+//! It holds the home lock throughout.
 use layerfs_home::disk::layout::{detect, Layout, INTEGRATION, LAYOUT_VERSION, OWN};
 use layerfs_home::disk::{paths, private_dir, read_record, write_record};
 use layerfs_home::reply::outcome::{failed, refused, with_fix, Outcome};
@@ -268,7 +269,7 @@ fn same_filesystem(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Refuses while anything runs in the home: the host worker, a live Store
-/// lease or an open host-machine Sandbox.
+/// lease, a restore downloading into it or an open host-machine Sandbox.
 fn nothing_runs(home: &Path) -> Result<()> {
     for lock in [
         paths::host_worker_startup_lock(home),
@@ -298,6 +299,15 @@ fn nothing_runs(home: &Path) -> Result<()> {
                 ),
             ));
         }
+    }
+    if let Some(dir) = layerfs_store::backup::jobs::restore::downloading(home)? {
+        return Err(refused(
+            "InUse",
+            format!(
+                "a backup restore is downloading into {}; let it end, then move the home",
+                dir.display()
+            ),
+        ));
     }
     let mut open = Vec::new();
     for name in paths::names(&home.join("sandbox")).map_err(failed)? {
@@ -336,9 +346,17 @@ fn nothing_runs(home: &Path) -> Result<()> {
 /// Renames each entry into `to`; when one fails, the ones already moved
 /// are put back and the failure is answered.
 fn rename_all(from: &Path, to: &Path, names: &[String]) -> Result<()> {
-    // `layerfs.json` last: until it moves, the old path is still the home
-    let mut ordered: Vec<&String> = names.iter().filter(|n| *n != "layerfs.json").collect();
-    ordered.extend(names.iter().filter(|n| *n == "layerfs.json"));
+    // `layerfs.json`, then `layerfs.lock`, last: until `layerfs.json` moves
+    // the old path is still the home, and the lock this move holds stays at
+    // that path until then, so another process taking the old home's lock
+    // waits for this move, or makes a new lock where `layerfs.json` is gone
+    let last = |name: &str| match name {
+        "layerfs.json" => 1,
+        "layerfs.lock" => 2,
+        _ => 0,
+    };
+    let mut ordered: Vec<&String> = names.iter().collect();
+    ordered.sort_by_key(|name| last(name));
     for (done, name) in ordered.iter().enumerate() {
         if let Err(error) = std::fs::rename(from.join(name), to.join(name)) {
             let mut message = format!("moving {name}: {error}; nothing moved");

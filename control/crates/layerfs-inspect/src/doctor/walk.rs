@@ -294,19 +294,28 @@ impl Walk<'_> {
         let next = AtomicUsize::new(0);
         let (sender, receiver) = mpsc::channel();
         std::thread::scope(|scope| {
+            // a thread the OS refuses adds no worker: those started take the
+            // machines left, and none left is added after a refusal
+            let mut refused = false;
             for _ in 0..machines.len().min(MACHINES_AT_ONCE) {
+                if refused {
+                    break;
+                }
                 let (sender, next, machines) = (sender.clone(), &next, &machines);
-                scope.spawn(move || {
-                    while let Some((at, machine)) =
-                        machines.get(next.fetch_add(1, Ordering::SeqCst))
-                    {
-                        let mut emit = |finished| {
-                            let _ = sender.send(Message::Finished(finished));
-                        };
-                        let walked = self.walk(machine.clone(), expand, &mut emit);
-                        let _ = sender.send(Message::Walked(*at, Box::new(walked)));
-                    }
-                });
+                let started = std::thread::Builder::new()
+                    .name("layerfs-doctor-machine".into())
+                    .spawn_scoped(scope, move || {
+                        while let Some((at, machine)) =
+                            machines.get(next.fetch_add(1, Ordering::SeqCst))
+                        {
+                            let mut emit = |finished| {
+                                let _ = sender.send(Message::Finished(finished));
+                            };
+                            let walked = self.walk(machine.clone(), expand, &mut emit);
+                            let _ = sender.send(Message::Walked(*at, Box::new(walked)));
+                        }
+                    });
+                refused = started.is_err();
             }
             drop(sender);
             // ends when every thread has finished and dropped its sender
@@ -317,6 +326,21 @@ impl Walk<'_> {
                 }
             }
         });
+        // a machine no thread walked is not checked, reason busy, and is
+        // still a node of the walk
+        for (at, machine) in &machines {
+            if slots[*at].is_none() {
+                let verdict = Verdict::unchecked(Reason::Busy, None);
+                progress.send(
+                    Finished {
+                        phase: machine.id.kind.list(),
+                        node: super::answer::entry(machine, &verdict),
+                    },
+                    self.listed(),
+                );
+                slots[*at] = Some(finish(machine.clone(), verdict, Vec::new(), Vec::new()));
+            }
+        }
     }
 
     /// One node below the named one and, as `expand` says, what is below it.

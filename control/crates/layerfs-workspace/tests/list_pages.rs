@@ -1,0 +1,362 @@
+//! workspace.list's public cursor and its worker-side ordered record window.
+use layerfs_home::disk::{paths, write_entity};
+use layerfs_protocol::sdk::SdkValue;
+use layerfs_workspace::list::{in_worker, list, ListRequest};
+use std::path::{Path, PathBuf};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(case: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("layerfs-list-{case}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        layerfs_home::disk::open(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn sandbox(&self, name: &str, machine: &str) {
+        write_entity(
+            &paths::sandbox_record(&self.0, name),
+            &SdkValue::map([
+                ("name", SdkValue::text(name)),
+                ("machine", SdkValue::text(machine)),
+                ("id", SdkValue::text("runtime")),
+            ]),
+        )
+        .unwrap();
+    }
+
+    fn record(&self, sandbox: &str, id: usize, name: Option<&str>, path: &str) -> PathBuf {
+        let file = paths::workspace_dir(&self.0, sandbox).join(format!("{id:064x}.json"));
+        layerfs_sandbox::record::WorkspaceRecord::mounted(
+            format!("{id:064x}"),
+            name,
+            ("project", "store"),
+            ("dev", path),
+            id as i64,
+        )
+        .write(&file)
+        .unwrap();
+        file
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn worker(root: &Path, names: &[&str], after: Option<(&str, &str)>, limit: i64) -> SdkValue {
+    let mut args = vec![
+        (
+            "sandboxes".to_owned(),
+            SdkValue::List(names.iter().map(|s| SdkValue::text(*s)).collect()),
+        ),
+        ("limit".to_owned(), SdkValue::Int(limit)),
+    ];
+    if let Some((s, n)) = after {
+        args.extend([
+            ("after_sandbox".to_owned(), SdkValue::text(s)),
+            ("after_name".to_owned(), SdkValue::text(n)),
+        ]);
+    }
+    in_worker(root, &SdkValue::Map(args)).unwrap()
+}
+
+fn rows<'a>(reply: &'a SdkValue, field: &str, item: &str) -> Vec<&'a str> {
+    let Some(SdkValue::List(rows)) = reply.get(field) else {
+        panic!("missing {field}: {reply:?}");
+    };
+    rows.iter().map(|row| row.get_text(item).unwrap()).collect()
+}
+
+#[test]
+fn worker_seeks_in_effective_name_order_and_observes_atomic_old_writer_changes() {
+    let fx = Fixture::new("ordered");
+    for i in (0..128).rev() {
+        fx.record("s", 127 - i, Some(&format!("ws{i:03}")), "/w");
+    }
+    let first = worker(&fx.0, &["s"], None, 1);
+    assert_eq!(rows(&first, "items", "workspace"), ["s:ws000"]);
+    assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
+    assert!(paths::sandbox_dir(&fx.0, "s")
+        .join("workspace-list.index")
+        .is_file());
+    for i in 1..128 {
+        let answer = worker(&fx.0, &["s"], Some(("s", &format!("ws{:03}", i - 1))), 1);
+        assert_eq!(rows(&answer, "items", "workspace"), [format!("s:ws{i:03}")]);
+        assert_eq!(answer.get("more"), Some(&SdkValue::Bool(i < 127)));
+    }
+    // Replace an existing ID's JSON atomically as an older writer would.
+    let file = fx.record("s", 1, None, "/old/name");
+    assert_eq!(
+        rows(&worker(&fx.0, &["s"], None, 1), "items", "workspace"),
+        ["s:/old/name"]
+    );
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(
+        rows(&worker(&fx.0, &["s"], None, 1), "items", "workspace"),
+        ["s:ws000"]
+    );
+}
+
+#[test]
+fn worker_bounds_bytes_and_stops_before_a_later_sandbox() {
+    let fx = Fixture::new("bytes");
+    fx.record("a", 1, Some("large"), &"p".repeat(65537));
+    fx.record("b", 2, Some("next"), "/b");
+    // The first non-returned row in B proves continuation. C is unreachable
+    // from this page and a damaged record there must not break it.
+    let file = fx.record("c", 3, Some("last"), "/c");
+    std::fs::write(file, b"bad").unwrap();
+    let first = worker(&fx.0, &["a", "b", "c"], None, 10);
+    assert_eq!(rows(&first, "items", "workspace"), ["a:large"]);
+    assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
+    assert_eq!(
+        rows(
+            &worker(&fx.0, &["a", "b"], Some(("a", "large")), 10),
+            "items",
+            "workspace"
+        ),
+        ["b:next"]
+    );
+}
+
+#[test]
+fn public_pages_report_only_reached_sandboxes_including_a_newly_blocked_cursor_owner() {
+    let fx = Fixture::new("skipped");
+    let host = layerfs_home::names::HOST_MACHINE;
+    for s in ["b", "d"] {
+        fx.sandbox(s, host);
+    }
+    for s in ["a", "c", "e"] {
+        fx.sandbox(s, "stopped");
+    }
+    write_entity(
+        &paths::machine_record(&fx.0, "stopped"),
+        &SdkValue::map([
+            ("name", SdkValue::text("stopped")),
+            ("platform", SdkValue::text("lima")),
+            ("state", SdkValue::text("stopped")),
+        ]),
+    )
+    .unwrap();
+    fx.record("b", 1, Some("one"), "/1");
+    fx.record("b", 2, Some("two"), "/2");
+    fx.record("d", 3, Some("three"), "/3");
+    let first = list(
+        &fx.0,
+        &ListRequest {
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&first, "items", "workspace"), ["b:one"]);
+    assert_eq!(rows(&first, "not_listed", "sandbox"), ["a"]);
+    fx.sandbox("b", "stopped");
+    let last = list(
+        &fx.0,
+        &ListRequest {
+            limit: Some(1),
+            cursor: Some(first.get_text("next_cursor").unwrap().to_owned()),
+            sandbox: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&last, "items", "workspace"), ["d:three"]);
+    assert_eq!(rows(&last, "not_listed", "sandbox"), ["b", "c", "e"]);
+    assert_eq!(last.get("next_cursor"), Some(&SdkValue::Null));
+}
+
+#[test]
+fn a_replaced_or_incomplete_index_is_rebuilt_from_the_id_records() {
+    let fx = Fixture::new("corrupt-cache");
+    fx.record("s", 1, Some("a"), "/a");
+    fx.record("s", 2, Some("b"), "/b");
+    let original = worker(&fx.0, &["s"], None, 2);
+    let dir = paths::sandbox_dir(&fx.0, "s");
+    let index = dir.join("workspace-list.index");
+    // An interrupted copy or an unrelated empty SQLite database cannot
+    // turn the authoritative list into an apparently successful empty page.
+    std::fs::write(&index, b"incomplete index").unwrap();
+    assert_eq!(worker(&fx.0, &["s"], None, 2), original);
+    std::fs::remove_file(dir.join("workspace-list.seal")).unwrap();
+    assert_eq!(worker(&fx.0, &["s"], None, 2), original);
+}
+
+#[test]
+fn read_only_inventory_can_return_a_page_without_creating_an_index() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new("read-only");
+    fx.record("s", 1, Some("z"), "/z");
+    fx.record("s", 2, Some("a"), "/a");
+    let dir = paths::sandbox_dir(&fx.0, "s");
+    // The build lock also keeps this a read-only-path test under root,
+    // whose open would otherwise bypass 0500 permissions.
+    let lock = layerfs_home::lock::entity::take(
+        &dir.join(".workspace-list.lock"),
+        std::time::Duration::ZERO,
+        "test owns cache lock",
+    )
+    .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first = worker(&fx.0, &["s"], None, 1);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(lock);
+    assert_eq!(rows(&first, "items", "workspace"), ["s:a"]);
+    assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
+    assert!(!dir.join("workspace-list.index").exists());
+}
+
+#[test]
+fn a_worker_prefix_merges_with_interleaved_local_sandboxes_at_the_byte_boundary() {
+    use layerfs_home::disk::write_record;
+    use layerfs_machine::route::{read_frame, write_frame, Hello};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let fx = Fixture::new("mixed-owner");
+    let worker_records = Fixture::new("mixed-owner-worker");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    write_record(
+        &paths::machine_record(&fx.0, "box"),
+        &SdkValue::map([
+            ("name", SdkValue::text("box")),
+            ("platform", SdkValue::text("lima")),
+            ("vm_name", SdkValue::text("layerfs-00000000-box")),
+            ("state", SdkValue::text("running")),
+        ]),
+    )
+    .unwrap();
+    let secret = "0123456789abcdef0123456789abcdef";
+    write_record(
+        &paths::worker_record(&fx.0, "box"),
+        &SdkValue::map([
+            (
+                "address",
+                SdkValue::text(listener.local_addr().unwrap().to_string()),
+            ),
+            ("secret", SdkValue::text(secret)),
+        ]),
+    )
+    .unwrap();
+    for s in ["a", "d"] {
+        fx.sandbox(s, "box");
+        worker_records.record(s, 1, Some("w"), "/w");
+    }
+    for s in ["b", "c"] {
+        fx.sandbox(s, layerfs_home::names::HOST_MACHINE);
+    }
+    fx.record("b", 2, Some("w"), &"x".repeat(65537));
+    fx.record("c", 3, Some("w"), "/c");
+
+    let worker_root = worker_records.0.clone();
+    let server = std::thread::spawn(move || {
+        for (expected_names, after) in [(vec!["a", "d"], None), (vec!["d"], Some("b"))] {
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut socket).unwrap().unwrap().get_text("secret"),
+                Some(secret)
+            );
+            write_frame(&mut socket, &Hello::own().to_frame()).unwrap();
+            let request = read_frame(&mut socket).unwrap().unwrap();
+            assert_eq!(request.get_text("op"), Some(layerfs_workspace::list::OP));
+            let args = request.get("args").unwrap();
+            assert_eq!(args.get_int("limit"), Some(3));
+            assert_eq!(args.get_text("after_sandbox"), after);
+            assert_eq!(
+                args.get("sandboxes"),
+                Some(&SdkValue::List(
+                    expected_names.into_iter().map(SdkValue::text).collect()
+                ))
+            );
+            let answer = in_worker(&worker_root, args).unwrap();
+            write_frame(&mut socket, &SdkValue::map([("value", answer)])).unwrap();
+        }
+    });
+    let first = list(
+        &fx.0,
+        &ListRequest {
+            limit: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&first, "items", "workspace"), ["a:w", "b:w"]);
+    let second = list(
+        &fx.0,
+        &ListRequest {
+            limit: Some(3),
+            cursor: Some(first.get_text("next_cursor").unwrap().to_owned()),
+            sandbox: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&second, "items", "workspace"), ["c:w", "d:w"]);
+    assert_eq!(second.get("next_cursor"), Some(&SdkValue::Null));
+    server.join().unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn inventories_crossing_either_sort_bound_seek_the_same_flat_index() {
+    let fx = Fixture::new("spill");
+    for i in (0..300).rev() {
+        fx.record("count", 300 - i, Some(&format!("w{i:03}")), "/w");
+    }
+    let huge = format!("/old/{}", "x".repeat(33 * 1024));
+    fx.record("bytes", 1, None, &huge);
+    fx.record("bytes", 2, Some("z"), "/z");
+    for (s, after, last) in [
+        ("count", "w298", "count:w299"),
+        ("bytes", huge.as_str(), "bytes:z"),
+    ] {
+        let first = worker(&fx.0, &[s], None, 1);
+        assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
+        let index = paths::sandbox_dir(&fx.0, s).join("workspace-list.index");
+        let bytes = std::fs::read(index).unwrap();
+        assert_eq!(&bytes[..8], b"LFSWLI01");
+        let end = worker(&fx.0, &[s], Some((s, after)), 1);
+        assert_eq!(rows(&end, "items", "workspace"), [last]);
+        assert_eq!(end.get("more"), Some(&SdkValue::Bool(false)));
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn either_nonregular_cache_sidecar_is_replaced_from_records() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new("nonregular");
+    fx.record("s", 1, Some("a"), "/a");
+    let answer = worker(&fx.0, &["s"], None, 1);
+    let dir = paths::sandbox_dir(&fx.0, "s");
+    for name in ["workspace-list.seal", "workspace-list.index"] {
+        let path = dir.join(name);
+        let copy = dir.join(format!("{name}.copy"));
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&copy, &path).unwrap();
+        assert_eq!(worker(&fx.0, &["s"], None, 1), answer);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert!(copy.is_file());
+    }
+}

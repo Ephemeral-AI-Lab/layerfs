@@ -16,5 +16,7 @@ mod probe_store_reach;
 mod probe_worker;
 mod probe_workspace;
 mod remedy_table;
+#[path = "../../../layerfs-machine/tests/support/thread_limit.rs"]
+mod thread_limit;
 mod tree;
 mod walk;

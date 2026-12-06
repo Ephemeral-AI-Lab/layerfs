@@ -14,7 +14,7 @@
 //! pollute the observation.
 
 use crate::gc::compact::{CompactKeptWaste, CompactPath, CompactReceipt};
-use layerfs_history::error::{HistoryError, HistoryResult};
+use layerfs_history::error::HistoryError;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -27,7 +27,7 @@ pub enum CompactOutcome {
     Rebuild,
     /// The `none` path: mark only, generation unchanged.
     None,
-    /// A definite failure that left the live Store unchanged.
+    /// A definite failure to complete compaction, including final intent release.
     Failed,
     /// A failed or stopped run whose persistence outcome is unknown (§9).
     Uncertain,
@@ -736,7 +736,11 @@ impl<'a> RunMetrics<'a> {
     /// Records this run once, whatever its result. The outcome and refusal
     /// come from the typed error, so a `Busy`/`Unresolved` refusal is counted
     /// without changing the error the caller receives.
-    pub(crate) fn finish(mut self, result: &HistoryResult<CompactReceipt>) {
+    pub(crate) fn finish(
+        mut self,
+        result: Result<&CompactReceipt, &HistoryError>,
+        installed_generation: Option<u64>,
+    ) {
         self.end_phase();
         let total_nanos = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let (outcome, refusal) = match result {
@@ -756,7 +760,9 @@ impl<'a> RunMetrics<'a> {
                 (outcome, None)
             }
             Err(error) => {
-                if !error.unknown() {
+                if let Some(generation) = installed_generation {
+                    self.generation_after = generation;
+                } else if !error.unknown() {
                     self.generation_after = self.generation_before;
                 }
                 (

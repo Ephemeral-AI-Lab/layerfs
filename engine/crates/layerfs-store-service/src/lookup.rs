@@ -391,3 +391,34 @@ pub fn next_page(pos: u64, count: usize, more: bool) -> SdkValue {
         SdkValue::Null
     }
 }
+
+/// Whether a listing page takes an item of `cost` encoded bytes when it
+/// holds `taken` items of `spent` bytes; false ends the page before the item
+/// (`hasMore`). The first item is always taken, so a page that says more
+/// always has an item to continue from; an `item` that alone exceeds
+/// `budget` is refused by name rather than answered as an empty page.
+pub fn admit(
+    taken: usize,
+    limit: usize,
+    spent: usize,
+    cost: usize,
+    budget: usize,
+    item: impl FnOnce() -> String,
+) -> Result<bool, SdkRefusal> {
+    if taken > 0 {
+        return Ok(taken < limit && spent + cost <= budget);
+    }
+    if cost <= budget {
+        return Ok(true);
+    }
+    let item = item();
+    Err(refuse(
+        "Capacity",
+        format!("{item} alone needs {cost} answer bytes, over the {budget}-byte page budget"),
+        SdkValue::map([
+            ("item", SdkValue::text(item)),
+            ("bytes", SdkValue::Int(cost as i64)),
+            ("budget", SdkValue::Int(budget as i64)),
+        ]),
+    ))
+}

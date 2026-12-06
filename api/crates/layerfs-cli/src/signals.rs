@@ -127,10 +127,12 @@ fn unlocked(bytes: Vec<u8>) {
         return;
     };
     let (done, wait) = std::sync::mpsc::channel();
-    let started = std::thread::Builder::new().spawn(move || {
-        let _ = std::fs::File::from(fd).write_all(&bytes);
-        let _ = done.send(());
-    });
+    let started = std::thread::Builder::new()
+        .name("layerfs-signal-output".to_owned())
+        .spawn(move || {
+            let _ = std::fs::File::from(fd).write_all(&bytes);
+            let _ = done.send(());
+        });
     if started.is_ok() {
         let _ = wait.recv_timeout(WRITE_WAIT);
     }

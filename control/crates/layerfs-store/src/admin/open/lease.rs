@@ -105,8 +105,10 @@ fn hold_role_locked(root: &Path, store: &str, role: Option<&str>) -> Result<Leas
     let dir = paths::lease_dir(root, store);
     let path = dir.join(std::process::id().to_string());
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    let count = held.entry(path.clone()).or_insert(0);
-    if *count == 0 {
+    // The first use is counted only once the folder and the lease file
+    // exist: a creation that fails leaves no holder behind, so no later
+    // exclusive operation is refused `InUse` for a lease never taken.
+    if !held.contains_key(&path) {
         disk::private_dir(&dir)?;
         let mut text = disk::now_ms().to_string();
         if let Some((start, boot)) = me() {
@@ -118,11 +120,13 @@ fn hold_role_locked(root: &Path, store: &str, role: Option<&str>) -> Result<Leas
         }
         text.push('\n');
         if let Err(error) = std::fs::write(&path, text) {
-            held.remove(&path);
+            // a write that made the file and then failed (a full disk)
+            // leaves no lease file another process would count as held
+            let _ = std::fs::remove_file(&path);
             return Err(failed(error));
         }
     }
-    *held.get_mut(&path).expect("counted above") += 1;
+    *held.entry(path.clone()).or_insert(0) += 1;
     Ok(Lease { path: Some(path) })
 }
 

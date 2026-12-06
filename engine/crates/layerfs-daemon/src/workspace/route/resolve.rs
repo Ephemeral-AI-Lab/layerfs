@@ -2,7 +2,10 @@
 //! next Commit is requested (store-service `store/resolve.rs`). It is not a
 //! retry: nothing is resent. A record whose publication outcome the attempt
 //! could not determine stays for the next request, which only reads again.
-use super::super::{registry::bound_mut, Failure, Service};
+use super::super::{
+    registry::{bound_mut, CustodyGuard},
+    Failure, Service,
+};
 use crate::store::Resolution;
 use layerfs_protocol::daemon::{Activity, ControlCode, ControlRefusal, WorkspaceToken};
 
@@ -76,6 +79,7 @@ impl Service {
             value.epoch = value.epoch.saturating_add(1);
             (value.workspace.clone(), before)
         };
+        let mut custody = CustodyGuard::arm(self, token);
         let notifier = self.entry_notifier(token, true);
         let result = workspace.with_entry_notifier(notifier, || workspace.resolve_retained());
         // An install of a merged root replaced what the Workspace showed.
@@ -94,10 +98,12 @@ impl Service {
                 value.snapshot = workspace.snapshot().map_err(Failure::Workspace)?;
                 value.published = None;
                 value.enter(Activity::Idle);
+                custody.disarm();
                 invalidated
             }
             Ok(None) => {
                 value.enter(before);
+                custody.disarm();
                 Ok(())
             }
             Err(unresolved) => {
@@ -110,6 +116,7 @@ impl Service {
                 } else {
                     before
                 });
+                custody.disarm();
                 // A writeback install that only waits for the kernel to
                 // release a merged file answers as that Commit's own
                 // `LiveConflict` (`Busy`), its publication known.
