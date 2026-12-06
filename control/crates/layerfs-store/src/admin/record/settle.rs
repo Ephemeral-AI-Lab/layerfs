@@ -311,10 +311,10 @@ fn apply_settled(
             intent::UPGRADE => crate::admin::maintenance::upgrade::settle(&current, &cur_op)?,
             _ => None,
         };
-        match fresh {
-            Some(s) => (s.record, s.left),
-            None => (current, settled.left),
-        }
+        let Some(s) = fresh else {
+            return Ok(current);
+        };
+        (s.record, s.left)
     };
     apply_locked_record(home, record, left, None)
 }
@@ -636,10 +636,10 @@ fn clean_items(
         }
         if item.kind == Kind::RestoreStaging {
             let _home = layerfs_home::lock::home::take(home)?;
-            crate::backup::jobs::restore::sweep(&home.join("store"));
             let _store = store::lock(home, store)?;
             let mut now = StoreRecord::of(home, store)?;
             check_held(&now, store, held)?;
+            crate::backup::jobs::restore::sweep(&home.join("store"));
             if last_item && held.is_some_and(|h| now.op().is_some_and(|cur| cur.id() == h.id())) {
                 now = now.without(op::FIELD);
             }
