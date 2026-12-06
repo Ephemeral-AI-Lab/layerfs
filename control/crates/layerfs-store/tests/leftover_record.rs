@@ -167,3 +167,257 @@ fn visible_leftovers_surfaces_recorded_stale_pull_and_legacy_entries_without_dup
         "{visible_running:?}"
     );
 }
+
+mod lp224_fix1_stale_settle {
+    use layerfs_home::disk::{self, paths, write_entity};
+    use layerfs_home::record::intent as op;
+    use layerfs_protocol::sdk::SdkValue;
+    use layerfs_store::admin::record::intent;
+    use layerfs_store::admin::record::settle::{apply_settled, leftovers, Kind, Leftover, Settled};
+    use layerfs_store::admin::record::store::StoreRecord;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn new_home(tag: &str) -> std::path::PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layerfs-settle-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        disk::open(&root).unwrap();
+        root
+    }
+
+    fn dead_compact_op(id: &str) -> SdkValue {
+        SdkValue::map([
+            ("id", SdkValue::text(id)),
+            ("name", SdkValue::text(intent::COMPACT)),
+            ("phase", SdkValue::text("build")),
+            ("args", SdkValue::map([])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(1)),
+            ("uncertain", SdkValue::Bool(false)),
+        ])
+    }
+
+    fn compaction_leftovers(record: &StoreRecord) -> usize {
+        leftovers(record)
+            .into_iter()
+            .filter(|item| item.kind == Kind::Compaction)
+            .count()
+    }
+
+    #[test]
+    fn stale_settled_leftover_is_not_applied_to_a_changed_record() {
+        let home = new_home("changed-record");
+        let store = "shop";
+        let raw = SdkValue::map([
+            ("name", SdkValue::text(store)),
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
+            ("op", dead_compact_op("op-compact")),
+        ]);
+        write_entity(&paths::store_record(&home, store), &raw).unwrap();
+
+        let decided_on = StoreRecord::of(&home, store).unwrap();
+        let changed = decided_on
+            .clone()
+            .with("note", SdkValue::text("other writer"));
+        changed.write(&home).unwrap();
+
+        let settled = Settled {
+            record: decided_on.clone().without(op::FIELD),
+            left: vec![Leftover {
+                kind: Kind::Compaction,
+                on: "box".to_owned(),
+                by: "op-compact".to_owned(),
+                at: 7,
+            }],
+            projects: None,
+        };
+        let applied = apply_settled(&home, store, "op-compact", &decided_on, settled).unwrap();
+
+        assert_eq!(
+            compaction_leftovers(&applied),
+            0,
+            "the out-of-lock decision's compaction leftover was written to the changed record: {:?}",
+            applied.to_record()
+        );
+        let on_disk = StoreRecord::of(&home, store).unwrap();
+        assert_eq!(
+            compaction_leftovers(&on_disk),
+            0,
+            "the out-of-lock decision's compaction leftover reached the Store's record file: {:?}",
+            on_disk.to_record()
+        );
+        assert_eq!(
+            on_disk.op().map(|held| held.id().to_owned()),
+            Some("op-compact".to_owned()),
+            "the undecided operation was dropped without an in-lock decision: {:?}",
+            on_disk.to_record()
+        );
+        assert_eq!(
+            on_disk.text("note"),
+            Some("other writer"),
+            "the other writer's change was overwritten: {:?}",
+            on_disk.to_record()
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(unix)]
+mod lp224_fix1_restore_refusal {
+    use layerfs_home::disk::{self, paths, write_entity};
+    use layerfs_home::record::intent::Op;
+    use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+    use layerfs_store::admin::record::settle::{clean_items, Kind, Pending};
+    use layerfs_store::Related;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn new_home(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layerfs-settle-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        disk::open(&root).unwrap();
+        root
+    }
+
+    fn unused(_home: &Path, _name: &str) -> std::result::Result<(), SdkRefusal> {
+        Ok(())
+    }
+
+    fn related() -> Related {
+        Related {
+            store_idle: unused,
+            store_idle_except: None,
+            can_remove_project: unused,
+        }
+    }
+
+    fn dead_move_op() -> SdkValue {
+        SdkValue::map([
+            ("id", SdkValue::text("op-move-1")),
+            ("name", SdkValue::text("store.move")),
+            ("phase", SdkValue::text("retire")),
+            (
+                "args",
+                SdkValue::map([
+                    ("from", SdkValue::text("box")),
+                    ("to", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
+                ]),
+            ),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(1)),
+            ("uncertain", SdkValue::Bool(false)),
+        ])
+    }
+
+    fn record_bytes(home: &Path, value: &SdkValue) -> String {
+        let scratch = home.join("scratch-record.json");
+        write_entity(&scratch, value).unwrap();
+        std::fs::read_to_string(&scratch).unwrap()
+    }
+
+    /// Writes `text` to the FIFO at `path` and keeps the write descriptor open
+    /// so the caller can replace `path` before releasing EOF to the reader.
+    fn serve(path: &Path, text: &str) -> File {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut writer = loop {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    assert!(
+                        Instant::now() < until,
+                        "no read of {} arrived",
+                        path.display()
+                    );
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("open {} for writing: {error}", path.display()),
+            }
+        };
+        writer.write_all(text.as_bytes()).unwrap();
+        writer
+    }
+
+    #[test]
+    fn restore_staging_refusal_deletes_nothing() {
+        let home = new_home("restore-refusal");
+        let store = "shop";
+        disk::private_dir(&paths::store_dir(&home, store)).unwrap();
+        let record = paths::store_record(&home, store);
+        nix::unistd::mkfifo(
+            &record,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+
+        let staging = home.join("store").join(".restore-fixture");
+        disk::private_dir(&staging).unwrap();
+        std::fs::write(staging.join("lock"), b"").unwrap();
+        std::fs::write(staging.join("store.sqlite"), b"staged").unwrap();
+
+        let held = dead_move_op();
+        let record_with_op = SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", SdkValue::text(store)),
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
+            ("op", held.clone()),
+        ]);
+        let record_without_op = SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", SdkValue::text(store)),
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
+        ]);
+        let first = record_bytes(&home, &record_with_op);
+        let replacement = paths::store_dir(&home, store).join("record.next.json");
+        write_entity(&replacement, &record_without_op).unwrap();
+
+        let caller_home = home.clone();
+        let caller_op = Op::decode(&held).unwrap();
+        let items = [Pending {
+            kind: Kind::RestoreStaging,
+            on: "box".to_owned(),
+            by: Some("op-move-1".to_owned()),
+        }];
+        let worker = std::thread::spawn(move || {
+            clean_items(&caller_home, "shop", related(), Some(&caller_op), &items)
+        });
+
+        let writer = serve(&record, &first);
+        std::fs::rename(&replacement, &record).unwrap();
+        drop(writer);
+        let out = worker.join().unwrap();
+
+        let refusal = out.expect_err("a record changed meanwhile must be refused");
+        assert_eq!(refusal.code, "Conflict", "{}", refusal.message);
+        assert!(
+            refusal.message.contains("nothing was deleted"),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            staging.is_dir(),
+            "the refusal said nothing was deleted, but the staging folder was swept"
+        );
+        let _ = std::fs::remove_file(&record);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

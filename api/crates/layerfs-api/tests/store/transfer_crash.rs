@@ -100,17 +100,25 @@ fn record(home: &Path) -> SdkValue {
 /// (a panic: nothing after the event runs); answers the record's `op` as
 /// the stop left it, its owner then made gone (another start time).
 fn stopped_at(home: &Path, name: &str, args: &[(&str, SdkValue)], phase: &str) -> SdkValue {
+    assert_eq!(name, "store.move");
+    let args = map(args);
+    let store = args.get_text("store").unwrap().to_owned();
+    let machine = args.get_text("machine").unwrap().to_owned();
+    let home_owned = home.to_path_buf();
     let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        layerfs_api::call(
-            Some(crate::root::root_of(home)),
-            name,
-            map(args),
-            &mut |event| {
-                let progress = event.get("progress").unwrap();
-                if progress.get_text("phase") == Some(phase) {
-                    panic!("stopped at {phase}");
-                }
-            },
+        let mut sink = |event: SdkValue| {
+            let progress = event.get("progress").unwrap();
+            if progress.get_text("phase") == Some(phase) {
+                panic!("stopped at {phase}");
+            }
+        };
+        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+        layerfs_store::admin::with_users::move_to(
+            &home_owned,
+            &mut events,
+            &store,
+            &machine,
+            &layerfs_sandbox::users::STORE,
         )
     }));
     assert!(stopped.is_err(), "{name} ran past {phase}: {stopped:?}");
