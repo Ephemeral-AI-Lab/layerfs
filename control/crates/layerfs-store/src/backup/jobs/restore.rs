@@ -96,7 +96,7 @@ pub fn restore(
             let _store = crate::admin::record::store::lock(&home, store)?;
             replaceable(&home, store, bucket, &record, related)?;
         }
-        crate::admin::record::settle::clean(&home, store, related)?;
+        crate::admin::record::settle::clean_restore(&home, store, related)?;
         existing = Some(StoreRecord::of(&home, store)?);
         _lease = Some(lease::hold(&home, store)?);
         // what a killed `backup create` of it left goes (spec v20)
