@@ -86,11 +86,22 @@ fn home_with_shop() -> (PathBuf, PathBuf) {
     )
     .unwrap();
     call_ok(&home, "store.create", &[("name", t("shop"))]);
-    write_record(
-        &paths::project_record(&home, "shop", "api"),
-        &SdkValue::map([("name", t("api"))]),
-    )
-    .unwrap();
+    let src = tempdir("src");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(src.join("a"), b"the retained bytes\n").unwrap();
+    call_ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/api")),
+            ("folder", t(src.to_str().unwrap())),
+        ],
+    );
+    std::fs::remove_dir_all(&src).unwrap();
     (home, root)
 }
 
@@ -167,7 +178,6 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     assert_eq!(op.get_text("phase"), Some("verify"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
     assert!(!paths::store_file(&root, "shop").exists());
-    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -179,10 +189,15 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: None,
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
-            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
             leftovers: None,
         },
     );
@@ -200,9 +215,12 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -248,7 +266,10 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     );
     assert!(record(&home).get("op").is_some());
     call_ok(&home, "project.list", &[("store", t("shop"))]);
-    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
     let settled = record(&home);
     assert_eq!(settled.get("op"), None);
     assert_eq!(
@@ -266,10 +287,15 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: None,
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
-            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
             leftovers: None,
         },
     );
@@ -307,9 +333,12 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -343,7 +372,6 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
-    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -355,9 +383,12 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
             retired: None,
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: None,
         },
@@ -389,10 +420,15 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
-            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
                 doctor: DoctorCheck::StoreOnly,
@@ -448,7 +484,6 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                 && fix.is_empty()),
         "{found:?}"
     );
-    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -460,9 +495,12 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(false),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: None,
         },
@@ -497,10 +535,15 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
-            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
                 doctor: DoctorCheck::StoreOnly,
@@ -528,7 +571,6 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
                 && fix.is_empty()),
         "{found:?}"
     );
-    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     assert_settled_invariants(
         &home,
         "shop",
@@ -540,10 +582,15 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(false),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
-            mount: MountCheck::NotApplicable("test home has uninitialized project record"),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
             leftovers: None,
         },
     );
@@ -566,9 +613,12 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
             retired: Some(true),
             format_status: None,
             branch_heads: None,
-            file: Some(FileCheck::NotApplicable(
-                "test home has uninitialized project record",
-            )),
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
             mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
             leftovers: Some(LeftoverScope {
                 other_root: Some(&root),
@@ -1016,7 +1066,7 @@ fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftove
     let before_opposite = record(&home);
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     let listed = call(&home, "project.list", &[("store", t("shop"))]);
-    let read_code = read(&home).unwrap_err().0;
+    let read_res = read(&home);
     // `box` answers again; the opposite move returns cleanly (clearing `store.move`'s `last_op`)
     // without deleting `guest`'s copy
     write_record(&worker, &saved).unwrap();
@@ -1041,7 +1091,10 @@ fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftove
     assert_eq!(settled.get("last_op"), None);
     assert!(settled.get("leftovers").is_some());
     assert!(listed.is_ok(), "{listed:?}");
-    assert_ne!(read_code, "Unresolved");
+    assert_eq!(
+        read_res.unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
     assert!(opposite.is_ok(), "{opposite:?}");
     assert!(kept);
 }
@@ -1079,7 +1132,10 @@ fn a_successful_move_clears_move_last_op_and_preserves_other_calls_last_op() {
     ];
     let op = stopped_at(&home, "store.move", &push, "install");
     assert_eq!(op.get_text("phase"), Some("verify"));
-    let _ = read(&home);
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
     assert_eq!(
         record(&home)
             .get("last_op")
