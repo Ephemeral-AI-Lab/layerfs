@@ -464,14 +464,19 @@ pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
 /// Removes the restore folders under `parent` whose restore has ended: their
 /// lock can be taken. Also removes any orphan hard link left when a new-Store
 /// restore was killed between `hard_link` and `record.write`. A folder without
-/// a lock file is left alone.
+/// a lock file is left alone. The lock is held from the probe until the folder
+/// and its orphan links are gone, so a restore that starts meanwhile cannot
+/// have its folder swept out from under it; [`free`] only probes, for
+/// [`downloading`], where nothing is removed.
 pub(crate) fn sweep(parent: &Path) {
     for dir in folders(parent) {
-        if let Some(lock) = lock_of(&dir) {
-            if free(&dir, &lock).unwrap_or(false) {
-                sweep_orphan_link(parent, &dir);
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+        let Some(lock) = lock_of(&dir) else {
+            continue;
+        };
+        if try_lock(&lock, true).unwrap_or(false) {
+            sweep_orphan_link(parent, &dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            unlock(&lock);
         }
     }
 }
@@ -501,7 +506,9 @@ fn lock_of(dir: &Path) -> Option<File> {
 }
 
 /// Whether the lock of restore folder `dir` can be taken, so no restore
-/// holds it; a lock that can be taken is released again.
+/// holds it; a lock that can be taken is released again. Only for callers
+/// that remove nothing, such as [`downloading`]; [`sweep`] takes the lock
+/// itself and holds it until the folder is gone.
 fn free(dir: &Path, lock: &File) -> Result<bool> {
     match try_lock(lock, true) {
         Ok(taken) => {
