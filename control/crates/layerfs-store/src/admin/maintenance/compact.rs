@@ -267,9 +267,9 @@ pub(crate) fn settle(
 
 /// `store.compact(store)`: reclaim one Store's dead bytes, answering
 /// the report ([`crate::admin::maintenance::compact_report::compact_report`]). Each phase is sent to
-/// `events` as it starts, as `{ phase, done, total }` with null counts (the
-/// shape `store.move` sends) and written to the Store's `op`; the run's own
-/// record, which a live read shows, is written by the run, not from here.
+/// `events` as `{ phase, done, total }` — SQLite's `build` reports byte counts
+/// while uncounted phases emit null counts — and written to the Store's `op`;
+/// the run's own record, which a live read shows, is written by the run, not from here.
 pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     if events.stopped() {
         return Err(stopped(Some("mark"), false, None));

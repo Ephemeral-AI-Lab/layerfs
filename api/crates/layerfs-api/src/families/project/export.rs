@@ -41,7 +41,7 @@ pub(crate) const CALL: Call = call(
 .phases(&[
     phase("prepare"),
     phase("export").bytes(),
-    phase("finalize").commit(),
+    phase("finalize").commit().bytes(),
 ]);
 
 /// Runs `project.export`.
