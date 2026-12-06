@@ -229,7 +229,6 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `upload`, or `committed: true` if interrupted on post-upload Store lock wait, settling `op` into `last_op { outcome: "stopped" }` while preserving `sending`; `where` is the Store's machine) |
 | `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call taking its record, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
-
 ### backup.restore
 
 Restore a Store file from a bucket as a sqlite Store on this computer.

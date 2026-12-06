@@ -52,7 +52,7 @@ pub fn history(error: HistoryError) -> SdkRefusal {
         HistoryError::NotInHistory(_) => "NotInHistory",
         HistoryError::Busy => "Busy",
         HistoryError::MountsActive(_) => "MountsActive",
-        HistoryError::BusyOp(_) => "Busy",
+        HistoryError::BusyOp(_) | HistoryError::BusyWorkingRows(_) => "Busy",
         HistoryError::Unresolved(_) => "Unresolved",
         HistoryError::Capacity(_) => "Capacity",
         HistoryError::NameTaken(_) => "NameTaken",

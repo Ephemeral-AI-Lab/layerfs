@@ -41,14 +41,25 @@ pub fn claimed(home: &Path, store: &str, name: &str) -> Result<bool> {
     Ok(op.is_some_and(|op| op.name() == INIT && op.mine()))
 }
 
+/// Clears the owner of `op` so the returned call leaves no running lock in this process.
+pub(crate) fn unowned(op: Op) -> Op {
+    let fields = layerfs_home::disk::with_field(op.to_record().clone(), "owner", SdkValue::Null);
+    Op::decode(&fields).unwrap_or(op)
+}
+
 /// Claims project `name` of Store `store` for an Init of this process:
 /// under the home's lock its entry folder is made and its record written
 /// holding the Init's `op` at `phase`. An entry already there is
 /// `NameTaken` with its `home` source.
 pub fn claim(home: &Path, store: &str, name: &str, phase: &str) -> Result<()> {
+    claim_with(home, store, name, phase, SdkValue::Null)
+}
+
+/// [`claim`] recording initial `args` (such as source `folder`) on the Init's `op`.
+pub fn claim_with(home: &Path, store: &str, name: &str, phase: &str, args: SdkValue) -> Result<()> {
     let _lock = home::take(home)?;
     make_entry(home, store, name)?;
-    let op = Op::begin(INIT, phase, SdkValue::Null)?;
+    let op = Op::begin(INIT, phase, args)?;
     let fields = SdkValue::map([("name", SdkValue::text(name))]);
     let record = ProjectRecord::from_record(store, name, fields);
     holding(record, &op).write(home)
@@ -124,7 +135,7 @@ pub fn uncertain(home: &Path, store: &str, name: &str, message: &str, log: bool)
     };
     match record.op() {
         Some(op) if op.mine() => {
-            let op = op.as_uncertain();
+            let op = unowned(op.as_uncertain());
             if log {
                 op.log_uncertain(home, "project", &format!("{store}/{name}"), message);
             }
@@ -193,14 +204,39 @@ pub fn settle_init<T>(home: &Path, store: &str, name: &str, outcome: &Result<T>,
     };
     let record = ProjectRecord::read(home, store, name).ok().flatten();
     let op = record.and_then(|record| record.op());
-    let installing = op.is_some_and(|op| op.name() == INIT && op.mine() && op.phase() == "install");
+    let Some(op) = op.filter(|op| op.name() == INIT && op.mine()) else {
+        return;
+    };
+    if (op.phase() == "send" && refusal.code == "Unknown")
+        || (op.phase() == "install"
+            && refusal.code == "Unavailable"
+            && op.args().get_text("copy").is_some())
+    {
+        if let (Some(machine), Some(copy)) =
+            (op.args().get_text("machine"), op.args().get_text("copy"))
+        {
+            let _ = crate::admin::record::settle::record_init_staged(
+                home,
+                store,
+                machine,
+                op.id(),
+                layerfs_home::disk::now_ms(),
+                name,
+                copy,
+            );
+        }
+        let _ = abandon(home, store, name);
+        return;
+    }
+    let installing = op.phase() == "install";
     let unknown = match refusal.code.as_str() {
-        "Unknown" => true,
+        "Unknown" | "Stopped" => true,
         "Failed" => local,
         _ => false,
     };
+    let log = local && refusal.code != "Stopped";
     let _ = match installing && unknown {
-        true => uncertain(home, store, name, &refusal.message, local),
+        true => uncertain(home, store, name, &refusal.message, log),
         false => abandon(home, store, name),
     };
 }

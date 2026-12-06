@@ -152,9 +152,12 @@ and Sandbox [`create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecyc
 A read never clears an intent. An engine read that fails is a known `Failed`,
 never `Unknown` (`read_failure` in
 [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)).
-After an `Unknown` from `project.init` on a worker, the worker removes its
-staged copy when its Init ends
-([`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs)).
+After an `Unknown` from `project.init` on a worker, a staged copy left by
+`send` `Unknown` (or `install` `Unavailable`) is recorded as an `init_staged`
+leftover and cleaned by `project.delete`, `store.compact`, `store.move` or
+`store.remove`; an unsettled `install` `Unknown` is settled forward by write or
+maintenance calls ([`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs),
+[`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)).
 
 ## Progress events
 

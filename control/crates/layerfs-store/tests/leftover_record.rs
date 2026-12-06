@@ -396,6 +396,8 @@ mod lp224_fix1_restore_refusal {
             kind: Kind::RestoreStaging,
             on: "box".to_owned(),
             by: Some("op-move-1".to_owned()),
+            project: None,
+            copy: None,
         }];
         let worker = std::thread::spawn(move || {
             clean_items(&caller_home, "shop", related(), Some(&caller_op), &items)

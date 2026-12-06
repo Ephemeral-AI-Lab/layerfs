@@ -289,7 +289,7 @@ fn run(
     let mut shown = Shown::new();
     shown.phase(events, "check");
     if events.stopped() {
-        return Err(stopped(Some("check"), false, where_machine));
+        return Err(stopped(Some("check"), false, None));
     }
     let staging = Staging::make(home, Some(&stop_flag))
         .map_err(|r| stop_as(where_machine, "check", false, r))?;
@@ -319,18 +319,14 @@ fn run(
                 stopped(
                     Some(shown.current_phase().unwrap_or("download")),
                     false,
-                    where_machine,
+                    None,
                 )
             } else {
                 refused("Failed", failure.cause)
             }
         })?;
     if events.stopped() {
-        return Err(stopped(
-            Some(shown.current_phase().unwrap_or("verify")),
-            false,
-            where_machine,
-        ));
+        return Err(stopped(Some("verify"), false, None));
     }
     let record = match (existing, &identity) {
         (Some(record), Some(identity)) => {
@@ -386,9 +382,6 @@ fn run(
         &loaded.sha256,
         loaded.heads.as_ref(),
     );
-    if events.stopped() {
-        return Err(stopped(Some("install"), false, where_machine));
-    }
     let staged_id = file_identity(&staged)?;
     let args = install_args(bucket, file, staged_id, &loaded);
     let (install_record, new_op) = match op.as_mut() {

@@ -197,3 +197,47 @@ fn a_lost_init_names_its_copy_and_its_delete_removes_it() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), text);
     placed.remove();
 }
+
+#[test]
+fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
+    let (placed, faults) = with("sendunknown", Faults::default());
+    let folder = worker_store::folder(&placed.scratch, 4096);
+    // Drop reply during staging (`project.stage`) so `init` hits `Unknown` in phase `"send"`.
+    faults.on("project.stage", OpFault::Panic);
+    let lost = worker_store::init(&placed.home, "web", &folder)
+        .0
+        .unwrap_err();
+    assert_eq!(lost.code, "Unknown", "{lost:?}");
+
+    // Home entry was abandoned, while Store leftovers keep the `init_staged` entry.
+    assert!(
+        !paths::project_dir(&placed.home, "shop", "web").exists(),
+        "send Unknown should abandon caller project entry"
+    );
+    let sr = layerfs_store::admin::record::store::StoreRecord::of(&placed.home, "shop").unwrap();
+    let visible = layerfs_store::admin::record::settle::visible(&sr);
+    assert!(
+        visible.iter().any(|l| {
+            l.kind == "init_staged" && l.project.as_deref() == Some("web") && l.copy.is_some()
+        }),
+        "expected init_staged leftover in StoreRecord: {visible:?}"
+    );
+    assert!(!paths::project_dir(&placed.root, "shop", "web").exists());
+
+    // `OpFault::Panic` was consumed by the failed `project.stage`; `store.compact` cleans it up.
+    let mut sink = |_| {};
+    layerfs_api::call(
+        Some(crate::root::root_of(&placed.home)),
+        "store.compact",
+        SdkValue::map([("store", SdkValue::text("shop"))]),
+        &mut sink,
+    )
+    .unwrap();
+    let sr_after =
+        layerfs_store::admin::record::store::StoreRecord::of(&placed.home, "shop").unwrap();
+    assert!(
+        layerfs_store::admin::record::settle::leftovers(&sr_after).is_empty(),
+        "store.compact should clear init_staged leftovers"
+    );
+    placed.remove();
+}

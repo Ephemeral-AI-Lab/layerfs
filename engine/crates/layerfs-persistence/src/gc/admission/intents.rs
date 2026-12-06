@@ -653,7 +653,7 @@ pub(crate) fn store_advisory_key(catalog: CatalogId) -> i64 {
     let id = catalog.as_slice().to_vec();
     advisory_key(catalog, 1, &id)
 }
-pub(super) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
+pub(crate) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layerfs/advisory/v1\0");
     hasher.update(catalog.as_slice());
@@ -712,7 +712,7 @@ pub(super) fn scope_intents(
 type AdvisoryHolder = (i64, Option<String>, Option<String>);
 
 /// The live session holding one advisory key.
-pub(super) fn advisory_holder(
+pub(crate) fn advisory_holder(
     tx: &Transaction<'_>,
     key: i64,
 ) -> HistoryResult<Option<AdvisoryHolder>> {

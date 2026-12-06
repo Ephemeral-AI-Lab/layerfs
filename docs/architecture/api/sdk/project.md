@@ -76,21 +76,32 @@ Node    await layerfs.project.init(project, folder, { timeout, on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit` |
-| long | `commit, outcome, project, store, engine, machine, root, created_at` |
+| short | `commit`; when set: `unchanged` |
+| long | `commit, unchanged, outcome, project, store, engine, machine, root, created_at` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
 `init` never creates a Store; a missing one is `NotFound`. `folder` is read
-whole, with no Git-ignore filtering. The project's entry is claimed first
-(a name the home already holds is `Exists`), so the project is listed `busy`
-while Init runs; a refusal removes the entry, and an outcome that is not
-known (a lost reply) keeps it `broken` `unresolved`
+whole, with no Git-ignore filtering. On a clean entry whose recorded source
+`folder` matches an existing live project in the Store, re-running `init`
+converges idempotently (`{"commit": …, "unchanged": true}`, long
+`outcome: "unchanged"`); a different `folder` or a project no longer active in
+the Store still refuses `Exists`. Before Store commit on a worker route, the
+worker does not pre-create the `<root>/store/<store>/project/<name>/`
+directory. Otherwise the home's project entry is claimed first
+(a name the home already holds with another folder is `Exists`), so the
+project is listed `busy` while Init runs; a refusal before Store commit removes
+the entry (recording `init_staged` in Store `leftovers` on a `send` `Unknown`
+or an `install` `Unavailable` after staging), and an outcome not settled by the
+owner (`Unknown` or `Stopped` in `install`, or process crash) keeps it
+`broken` `unresolved` until a subsequent write or maintenance call forward-settles
+or removes it against Store truth (without changing any behavior on reads)
 ([`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs),
-[`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs)).
-`commit` is main's first publication; the long form adds `outcome`
-(`created`), `project`, `store`, `engine`, `machine`, `root` and
-`created_at`. Progress events are `{phase, done, total}`: `check`, `send`
-(bytes, to a worker only), `install`, `record`.
+[`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs),
+[`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)).
+`commit` is main's first publication; the long form adds `unchanged`,
+`outcome` (`created` or `unchanged`), `project`, `store`, `engine`, `machine`,
+`root` and `created_at`. Progress events are `{phase, done, total}`: `check`,
+`send` (bytes, to a worker only), `install`, `record`.
 
 | Store | Runs in |
 | --- | --- |

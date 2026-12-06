@@ -58,24 +58,37 @@ pub fn get(home: &Path, project: &ProjectRef) -> Outcome {
     ))
 }
 
+fn same_folder(recorded: &str, requested: &str) -> bool {
+    if Path::new(recorded) == Path::new(requested) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(recorded),
+        std::fs::canonicalize(requested),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// `project.init`'s answer: the project's record fields, `commit` (main's
-/// first Layer, the full id), `root` and `outcome` `created`. `added` is
-/// what the add answered (`layer`, `root`).
-fn created(
+/// first Layer, the full id), `unchanged`, `root` and `outcome`.
+fn init_answer(
     home: &Path,
     store: &StoreName,
     name: &str,
     record: &StoreRecord,
-    added: &SdkValue,
+    commit: SdkValue,
+    root: SdkValue,
+    unchanged: bool,
 ) -> Outcome {
     let project = ProjectRecord::read(home, store.as_str(), name)?
         .unwrap_or_else(|| ProjectRecord::from_record(store.as_str(), name, SdkValue::Null));
+    let outcome = if unchanged { "unchanged" } else { "created" };
     let mut fields: Vec<(String, SdkValue)> = vec![
-        (
-            "commit".to_owned(),
-            added.get("layer").cloned().unwrap_or_default(),
-        ),
-        ("outcome".to_owned(), SdkValue::text("created")),
+        ("commit".to_owned(), commit),
+        ("unchanged".to_owned(), SdkValue::Bool(unchanged)),
+        ("outcome".to_owned(), SdkValue::text(outcome)),
     ];
     fields.extend(
         project
@@ -83,11 +96,26 @@ fn created(
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v)),
     );
-    fields.push((
-        "root".to_owned(),
-        added.get("root").cloned().unwrap_or_default(),
-    ));
+    fields.push(("root".to_owned(), root));
     Ok(SdkValue::Map(fields))
+}
+
+fn created(
+    home: &Path,
+    store: &StoreName,
+    name: &str,
+    record: &StoreRecord,
+    added: &SdkValue,
+) -> Outcome {
+    init_answer(
+        home,
+        store,
+        name,
+        record,
+        added.get("layer").cloned().unwrap_or_default(),
+        added.get("root").cloned().unwrap_or_default(),
+        false,
+    )
 }
 
 /// The add of `folder` as project `name` of Store `store` in `home`.
@@ -143,9 +171,65 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
         )
     })?;
     record.unblocked()?;
+    crate::data::project::record::settle::settle_project(&home, store.as_str(), name)?;
+    if let Ok(Some(existing)) = ProjectRecord::read(&home, store.as_str(), name) {
+        if existing.op().is_none()
+            && existing
+                .field("folder")
+                .and_then(|v| match v {
+                    SdkValue::Text(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|recorded| same_folder(recorded, folder))
+        {
+            record.admit_machine(&home)?;
+            record.unheld()?;
+            if let Some(truth) = crate::data::project::record::settle::ensure_ready_for_init(
+                &home,
+                store.as_str(),
+                name,
+                &record,
+                &existing,
+            )? {
+                let mut updated = existing.clone();
+                let mut needs_write = updated.field("stack").is_none();
+                updated = updated.with("stack", truth.stack.clone());
+                if updated.created().is_none() {
+                    needs_write = true;
+                    updated = match truth.created {
+                        Some(ms) => updated.with("created", SdkValue::Int(ms)),
+                        None => updated.created_now(),
+                    };
+                }
+                if let Some(manifest) = &truth.manifest {
+                    if updated.field("manifest").is_none() {
+                        needs_write = true;
+                        updated = updated.with("manifest", manifest.clone());
+                    }
+                }
+                if let Some(installed) = &truth.installed {
+                    if updated.field("installed").is_none() {
+                        needs_write = true;
+                        updated = updated.with("installed", installed.clone());
+                    }
+                }
+                if needs_write {
+                    let _lock = layerfs_home::lock::home::take(&home)?;
+                    updated.write(&home)?;
+                }
+                return init_answer(&home, store, name, &record, truth.commit, truth.root, true);
+            }
+        }
+    }
     progress(events, "check", None);
     let timeout = request.timeout.unwrap_or(INIT_TIMEOUT_MS);
-    intent::claim(&home, store.as_str(), name, "check")?;
+    intent::claim_with(
+        &home,
+        store.as_str(),
+        name,
+        "check",
+        SdkValue::map([("folder", SdkValue::text(folder))]),
+    )?;
     // a local add keeps its entry for diagnosis on a failure it cannot
     // classify; a worker's or a PostgreSQL add says `Unknown` when it does
     // not know
@@ -185,7 +269,7 @@ fn route(
         };
         return init_on_worker(&home, events, worker, call);
     }
-    let (_lease, record) = lease::claim(&home, store)?;
+    let _lease = lease::hold(&home, store)?;
     let add = project_add(&home, store, name, folder, timeout);
     if events.stopped() {
         return Err(stopped(Some("check"), false, None));
@@ -207,10 +291,14 @@ fn route(
     {
         let _lock = layerfs_home::lock::home::take(&home)?;
         if let Some(project) = ProjectRecord::read(&home, store, name)? {
-            project.created_now().without(FIELD).write(&home)?;
+            project
+                .created_now()
+                .with("folder", SdkValue::text(folder))
+                .without(FIELD)
+                .write(&home)?;
         }
     }
-    created(&home, store, name, &record, &added)
+    created(&home, store, name, record, &added)
 }
 
 /// What one `project.init` into a worker's Store names.
@@ -265,6 +353,7 @@ fn init_on_worker(
     // the copy is named on the Init's `op`, so the call that settles an
     // Init whose owner is gone (`project delete`) removes it (spec v20)
     let left = SdkValue::map([
+        ("folder", SdkValue::text(folder)),
         ("copy", SdkValue::text(&copy.id)),
         ("machine", SdkValue::text(machine)),
     ]);
@@ -278,7 +367,27 @@ fn init_on_worker(
             step: StageStep::Discard,
         }
         .encode();
-        let _ = worker.call("project.stage", discard, &mut |_| {});
+        let discarded = worker
+            .call("project.stage", discard, &mut |_| {})
+            .is_ok_and(|reply| {
+                !matches!(reply.get("held"), Some(SdkValue::Bool(true)))
+                    || matches!(reply.get("discarded"), Some(SdkValue::Bool(true)))
+            });
+        if !discarded {
+            if let Ok(Some(rec)) = ProjectRecord::read(&home, store.as_str(), name) {
+                if let Some(op) = rec.op() {
+                    let _ = crate::admin::record::settle::record_init_staged(
+                        &home,
+                        store.as_str(),
+                        machine,
+                        op.id(),
+                        layerfs_home::disk::now_ms(),
+                        name,
+                        &copy.id,
+                    );
+                }
+            }
+        }
         return Err(stopped(Some("send"), false, None));
     }
     let request = InitFrame {
@@ -331,7 +440,8 @@ fn init_on_worker(
     // a complete Normal pair leaves it for a move or a Sandbox create
     // to complete from the Store file, the latter logged: the project is
     // already in the Store, so the Init does not fail over it
-    let initialised = ProjectRecord::initialised(store, name, stack);
+    let initialised =
+        ProjectRecord::initialised(store, name, stack).with("folder", SdkValue::text(folder));
     let project = match (added.get("manifest"), added.get("installed")) {
         (None, None) => initialised,
         (manifest, installed) => {
@@ -379,17 +489,15 @@ fn init_postgresql(
     name: &str,
     folder: &str,
     timeout: i64,
-    _record: &StoreRecord,
+    record: &StoreRecord,
 ) -> Outcome {
     let home = home.to_path_buf();
-    // this process uses the Store meanwhile, as a sqlite Init does
-    let (_lease, record) = lease::claim(&home, store)?;
     let add = PgProjectAdd {
         add: ProjectAdd {
             store_record: Some(record.to_record().clone()),
             ..project_add(&home, store, name, folder, timeout)
         },
-        postgresql: crate::backend::postgresql::connect::selection(&record)?,
+        postgresql: crate::backend::postgresql::connect::selection(record)?,
     };
     // this process uses the Store meanwhile, as a sqlite Init does
     let _lease = lease::hold(&home, store)?;
@@ -412,6 +520,11 @@ fn init_postgresql(
     })?;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);
-    ProjectRecord::initialised(store, name, stack).write(&home)?;
-    created(&home, store, name, &record, &added)
+    {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        ProjectRecord::initialised(store, name, stack)
+            .with("folder", SdkValue::text(folder))
+            .write(&home)?;
+    }
+    created(&home, store, name, record, &added)
 }

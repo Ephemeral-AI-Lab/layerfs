@@ -16,7 +16,7 @@ use layerfs_api::home::{self, paths};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
 
-fn tempdir(tag: &str) -> PathBuf {
+pub(super) fn tempdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("layerfs-pg-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -25,11 +25,15 @@ fn tempdir(tag: &str) -> PathBuf {
     dir
 }
 
-fn t(s: &str) -> SdkValue {
+pub(super) fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
 }
 
-fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, (String, String)> {
+pub(super) fn call(
+    home: &Path,
+    name: &str,
+    args: &[(&str, SdkValue)],
+) -> Result<SdkValue, (String, String)> {
     let args = SdkValue::Map(
         args.iter()
             .map(|(n, v)| ((*n).to_owned(), v.clone()))
@@ -39,13 +43,13 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, 
         .map_err(|r| (r.code, r.message))
 }
 
-fn ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
+pub(super) fn ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
     call(home, name, args).unwrap_or_else(|e| panic!("{name}: {e:?}"))
 }
 
 /// `url`'s address without its user, and the login: its user with
 /// LAYERFS_TEST_PG_PASSWORD.
-fn login(url: &str) -> (String, [(&'static str, SdkValue); 2]) {
+pub(super) fn login(url: &str) -> (String, [(&'static str, SdkValue); 2]) {
     let (scheme, rest) = url.split_once("://").unwrap();
     let (user, address) = rest.split_once('@').unwrap();
     let password = std::env::var("LAYERFS_TEST_PG_PASSWORD").unwrap();
@@ -113,19 +117,37 @@ fn connect_read_and_disconnect() {
     // a PostgreSQL Store is on no machine
     assert_eq!(made.get("machine"), Some(&SdkValue::Null));
     assert!(paths::project_record(&home, "pg", "api").is_file());
+    let same = ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("pg/api")),
+            ("folder", t(&folder.display().to_string())),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
+    assert_eq!(
+        same.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{same:?}"
+    );
+    assert_eq!(same.get_text("outcome"), Some("unchanged"), "{same:?}");
+    let other_folder = tempdir("other-folder");
+    std::fs::write(other_folder.join("OTHER.md"), "other\n").unwrap();
     assert_eq!(
         call(
             &home,
             "project.init",
             &[
                 ("project", t("pg/api")),
-                ("folder", t(&folder.display().to_string())),
+                ("folder", t(&other_folder.display().to_string())),
             ],
         )
         .unwrap_err()
         .0,
         "Exists"
     );
+    let _ = std::fs::remove_dir_all(&other_folder);
     let record = std::fs::read_to_string(paths::store_record(&home, "pg")).unwrap();
     assert!(
         !record.contains(&std::env::var("LAYERFS_TEST_PG_PASSWORD").unwrap()),

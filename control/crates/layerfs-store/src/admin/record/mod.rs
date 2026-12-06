@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub mod identity;
 pub mod intent;
+pub(crate) mod leftovers;
 pub mod settle;
 #[doc(hidden)]
 pub mod store;

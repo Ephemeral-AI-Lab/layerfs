@@ -551,10 +551,13 @@
       "always": [
        "commit"
       ],
-      "sometimes": []
+      "sometimes": [
+       "unchanged"
+      ]
      },
      "long": [
       "commit",
+      "unchanged",
       "outcome",
       "project",
       "store",
@@ -568,7 +571,7 @@
       "short": [
        "{\"commit\":\"32ab9e01\"}"
       ],
-      "long": "{\"commit\":\"32ab9e01\",\"outcome\":\"created\",\"project\":\"shop/api\",\"store\":\"shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"root\":\"9f3c0b7a\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
+      "long": "{\"commit\":\"32ab9e01\",\"unchanged\":false,\"outcome\":\"created\",\"project\":\"shop/api\",\"store\":\"shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"root\":\"9f3c0b7a\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
      },
      "dropped": [],
      "new_work": null

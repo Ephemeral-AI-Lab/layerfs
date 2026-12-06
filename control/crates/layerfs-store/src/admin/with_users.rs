@@ -175,6 +175,21 @@ pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
         .map(|made| layerfs_home::reply::cursor::resume(REPAIR, made, &filters))
         .transpose()?;
     let target = crate::admin::route::resolve::target(home, &request.project)?;
+    if request.action == "settle"
+        && matches!(
+            crate::data::project::record::settle::settle_project(
+                home,
+                &target.store,
+                &target.project,
+            )?,
+            crate::data::project::record::settle::SettleOutcome::RemovedEntry
+        )
+    {
+        return Err(refused(
+            "NoSuchProject",
+            format!("no project {}", request.project),
+        ));
+    }
     let sent = crate::admin::maintenance::repair_mount_holders::Repair {
         project: target.project.clone(),
         branch: request.branch.clone(),

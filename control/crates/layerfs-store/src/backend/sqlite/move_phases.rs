@@ -173,6 +173,12 @@ fn run(
     // the locks, where `op` is written
     progress(events, "check", None);
     let record = at("check", StoreRecord::of(&home, name))?;
+    if events.stopped() {
+        return Err((
+            "check",
+            stopped(Some("check"), false, record.sqlite_machine()),
+        ));
+    }
     if matches!(sides(&home, &record, target), Ok(None)) {
         let record = match at(
             "check",
@@ -209,7 +215,12 @@ fn run(
         held_now(&home, name, related, worker.as_ref(), Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
+    at("check", settle::clean_init_staged(&home, name, None))?;
     crate::data::project::export::sweep_dead_staging(&home, name, record.binding());
+    at(
+        "check",
+        crate::data::project::record::settle::settle_store_projects(&home, name),
+    )?;
     let (mut source, mut target_side) = at("check", reach(&home, name, &from, &to))?;
     let args = SdkValue::map([("from", SdkValue::text(&from)), ("to", SdkValue::text(&to))]);
     let op = at("check", Op::begin(call, "check", args))?;

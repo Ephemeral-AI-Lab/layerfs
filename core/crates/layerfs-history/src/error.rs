@@ -156,6 +156,8 @@ pub enum HistoryError {
     StaleStore,
     /// Immediate metadata admission was refused; the caller may retry later.
     Busy,
+    /// Compaction refused because live working rows remain in the Store.
+    BusyWorkingRows(&'static str),
     /// A mount or Sandbox holds the scope; the holders are the ones observed.
     MountsActive(Box<MountHolders>),
     /// A live operation holds the scope; its entity, phase and op are reported.
@@ -276,6 +278,7 @@ impl std::fmt::Display for HistoryError {
             Self::Conflict(what) => write!(formatter, "conflict: {what}"),
             Self::StaleStore => formatter.write_str("stale Store"),
             Self::Busy => formatter.write_str("busy"),
+            Self::BusyWorkingRows(why) => formatter.write_str(why),
             Self::MountsActive(state) => {
                 write!(
                     formatter,

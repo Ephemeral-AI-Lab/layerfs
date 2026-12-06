@@ -151,10 +151,13 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         Ok(scope) => scope,
         Err(refusal) => return output::refusal(&refusal, switches.detail, text),
     };
-    // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
     let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
+    let patch = call.name() == "commit.diff"
+        && args
+            .get_text(layerfs_api::WITH)
+            .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
     let stop = layerfs_api::Stop::new();
     let signal_guard = if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test
     {
@@ -172,10 +175,6 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     } else {
         None
     };
-    let patch = call.name() == "commit.diff"
-        && args
-            .get_text(layerfs_api::WITH)
-            .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
     let (progress, stream) = (switches.progress, switches.stream);
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();

@@ -58,20 +58,14 @@ fn call_ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
 /// root is a directory of its own) and Store `shop` on native with project
 /// `api` recorded.
 fn home_with_shop() -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempdir("home");
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     home::open(&home).unwrap();
-    let home_id = layerfs_home::disk::opened(&home).unwrap().id;
-    let box_vm = layerfs_machine::record::machine::vm_name(&home_id, "box");
-    let rec_v = SdkValue::Int(layerfs_home::disk::RECORD_VERSION);
     // `box` records its provider name, as every 2.0 create does
     for (name, platform, vm_name) in [
         (layerfs_home::names::HOST_MACHINE, "host", None),
-        ("box", "lima", Some(box_vm.as_str())),
+        ("box", "lima", Some("layerfs-test-box")),
     ] {
         let mut record = SdkValue::map([
-            ("v", rec_v.clone()),
             ("name", t(name)),
             ("platform", t(platform)),
             ("state", t("running")),
@@ -93,7 +87,11 @@ fn home_with_shop() -> (PathBuf, PathBuf) {
     .unwrap();
     call_ok(&home, "store.create", &[("name", t("shop"))]);
     let src = tempdir("src");
-    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     std::fs::write(src.join("a"), b"the retained bytes\n").unwrap();
     call_ok(
         &home,
@@ -117,25 +115,17 @@ fn record(home: &Path) -> SdkValue {
 /// (a panic: nothing after the event runs); answers the record's `op` as
 /// the stop left it, its owner then made gone (another start time).
 fn stopped_at(home: &Path, name: &str, args: &[(&str, SdkValue)], phase: &str) -> SdkValue {
-    assert_eq!(name, "store.move");
-    let args = map(args);
-    let store = args.get_text("store").unwrap().to_owned();
-    let machine = args.get_text("machine").unwrap().to_owned();
-    let home_owned = home.to_path_buf();
     let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut sink = |event: SdkValue| {
-            let progress = event.get("progress").unwrap();
-            if progress.get_text("phase") == Some(phase) {
-                panic!("stopped at {phase}");
-            }
-        };
-        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
-        layerfs_store::admin::with_users::move_to(
-            &home_owned,
-            &mut events,
-            &store,
-            &machine,
-            &layerfs_sandbox::users::STORE,
+        layerfs_api::call(
+            Some(crate::root::root_of(home)),
+            name,
+            map(args),
+            &mut |event| {
+                let progress = event.get("progress").unwrap();
+                if progress.get_text("phase") == Some(phase) {
+                    panic!("stopped at {phase}");
+                }
+            },
         )
     }));
     assert!(stopped.is_err(), "{name} ran past {phase}: {stopped:?}");
@@ -161,28 +151,19 @@ fn read(home: &Path) -> Result<SdkValue, (String, String)> {
     )
 }
 
-/// The home doctor's `home.record` findings on Store `shop` as `(status,
+/// The home doctor's records findings on Store `shop` as `(severity,
 /// message, fix)`.
 fn doctor_on_shop(home: &Path) -> Vec<(String, String, String)> {
     let report = call_ok(home, "home.doctor", &[("detail", SdkValue::Bool(true))]);
-    if report.get_text("check") != Some("home.record") {
-        return Vec::new();
-    }
-    let status = report.get_text("status").unwrap_or("").to_owned();
-    let fix = report.get_text("fix").unwrap_or("").to_owned();
-    let Some(SdkValue::List(items)) = report.get("evidence").and_then(|e| e.get("problems")) else {
-        return Vec::new();
+    let Some(SdkValue::List(items)) = report.get("findings") else {
+        panic!("{report:?}")
     };
+    let text = |v: &SdkValue, k: &str| v.get_text(k).unwrap_or("").to_owned();
     items
         .iter()
-        .filter(|p| p.get_text("kind") == Some("store") && p.get_text("name") == Some("shop"))
-        .map(|p| {
-            (
-                status.clone(),
-                p.get_text("message").unwrap_or("").to_owned(),
-                fix.clone(),
-            )
-        })
+        .filter(|f| f.get_text("store") == Some("shop"))
+        .filter(|f| f.get_text("check") == Some("home.records"))
+        .map(|f| (text(f, "severity"), text(f, "message"), text(f, "fix")))
         .collect()
 }
 
@@ -271,9 +252,8 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         Some(layerfs_home::names::HOST_MACHINE)
     );
 
-    // dead op does not mark `store.get` broken unresolved: `home.doctor` reports
-    // an unresolved `home.record` error while leaving `op` intact, and taking
-    // the record settles the dead op into `last_op` without `Unresolved`.
+    // dead op does not mark broken unresolved: read-only status/doctor stay clean,
+    // and taking the record settles the dead op into `last_op` without `Unresolved`.
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
@@ -281,9 +261,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     assert!(record(&home).get("op").is_some());
     let found = doctor_on_shop(&home);
     assert!(
-        found
-            .iter()
-            .any(|(status, message, _)| status == "error" && message.contains("unresolved")),
+        !found.iter().any(|(severity, _, _)| severity == "error"),
         "{found:?}"
     );
     assert!(record(&home).get("op").is_some());

@@ -1,6 +1,6 @@
 //! Full audit of a project's rows and live head closure.
 use crate::dispatch::answer::verify;
-use crate::dispatch::table::{a, call, phase, Call, Kind::Project, PROGRESS};
+use crate::dispatch::table::{a, call, Call, Kind::Project, PROGRESS};
 use crate::dispatch::Context;
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
@@ -14,8 +14,7 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&verify::PROJECT)
-.phases(&[phase("physical"), phase("structural"), phase("content")]);
+.form(&verify::PROJECT);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let project = args.get_text("project").unwrap_or_default();

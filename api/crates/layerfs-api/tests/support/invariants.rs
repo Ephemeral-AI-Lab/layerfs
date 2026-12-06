@@ -357,29 +357,28 @@ fn assert_leftovers(
             &[("store", t(store)), ("detail", SdkValue::Bool(true))],
         )
         .unwrap_or_else(|e| panic!("I5 store.doctor {store}: {e:?}"));
-        let status = doctor
-            .get_text("status")
-            .unwrap_or_else(|| panic!("I5 store.doctor missing status: {doctor:?}"));
-        assert_eq!(
-            status, "ok",
-            "I5 unexpected store.doctor status {status}: {doctor:?}"
-        );
-        if scope.doctor == DoctorCheck::All {
-            if let Some(rollup) = doctor.get("rollup").and_then(|r| r.get_text("status")) {
-                assert_eq!(
-                    rollup, "ok",
-                    "I5 unexpected store.doctor rollup {rollup}: {doctor:?}"
-                );
+        let Some(SdkValue::List(findings)) = doctor.get("findings") else {
+            panic!("I5 store.doctor missing findings: {doctor:?}");
+        };
+        for finding in findings {
+            let check = finding.get_text("check").unwrap_or("");
+            if scope.doctor == DoctorCheck::StoreOnly && !check.starts_with("store.") {
+                continue;
             }
-            if let Some(SdkValue::List(projects)) = doctor.get("projects") {
-                for project in projects {
-                    let p_status = project.get_text("status").unwrap_or("ok");
-                    assert_eq!(
-                        p_status, "ok",
-                        "I5 unexpected project doctor status {p_status}: {project:?}"
-                    );
-                }
-            }
+            assert_eq!(
+                check, "store.operation",
+                "I5 unexpected doctor finding: {doctor:?}"
+            );
+            assert_eq!(
+                finding.get_text("severity"),
+                Some("notice"),
+                "I5 doctor finding not a notice: {doctor:?}"
+            );
+            let message = finding.get_text("message").unwrap_or_default();
+            assert!(
+                message.contains("including host worker"),
+                "I5 unexpected store.operation notice: {doctor:?}"
+            );
         }
     }
 }

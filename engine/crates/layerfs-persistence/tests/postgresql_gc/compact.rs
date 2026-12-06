@@ -3005,3 +3005,59 @@ fn admission_peer_follows_incarnation_after_compaction() {
     handles.history.gc_register(&make_mount(2)).unwrap();
     handles.history.gc_release(&[2; 16]).unwrap();
 }
+
+#[test]
+fn abandoned_init_rows_discarded_and_live_init_refuses_working_rows() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(&url, "init_working_rows");
+    schema.drop_scratch();
+    let stale_owner = schema.create();
+    let genesis = filesystem_root(&stale_owner, 1);
+    initialize(&stale_owner, 1, genesis);
+    let _owner = begin_init(&stale_owner.acquisition, 4);
+    assert_eq!(schema.count("init_operation"), 1);
+    drop(stale_owner);
+
+    // Fresh handle has a new epoch and no live advisory holder: compaction clears abandoned init_* rows.
+    let live = schema.open();
+    let receipt = live.compact(&request(10)).unwrap();
+    assert_eq!(receipt.path, CompactPath::None, "{receipt:?}");
+    assert_eq!(schema.count("init_operation"), 0);
+    assert_eq!(schema.count("init_entry"), 0);
+    assert_eq!(schema.count("init_host_file"), 0);
+
+    // Active acquisition in `live` (`owner_epoch == active_epoch`) refuses with BusyWorkingRows.
+    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
+    live.acquisition
+        .begin(&Begin {
+            source_device: 1,
+            source_inode: 2,
+            stack: [0x44; 16],
+            scope: ObjectId::from_bytes(&[0x55; 32]).unwrap(),
+        })
+        .unwrap();
+    let err = live.compact(&request(11)).unwrap_err();
+    assert!(
+        matches!(err, layerfs_history::HistoryError::BusyWorkingRows(_)),
+        "expected BusyWorkingRows for active init, got {err:?}"
+    );
+    assert!(err.to_string().contains("working rows"), "{err}");
+    let mut out = Vec::new();
+    live.diagnose(
+        layerfs_persistence::diagnostic::Options::default(),
+        &mut |observation| out.push(observation),
+    )
+    .unwrap();
+    assert!(
+        !out.iter().any(|observation| {
+            matches!(
+                observation.outcome,
+                layerfs_persistence::diagnostic::Outcome::Fail
+            ) || (matches!(
+                observation.outcome,
+                layerfs_persistence::diagnostic::Outcome::Unknown
+            ) && !observation.id.starts_with("store.database.relations"))
+        }),
+        "{out:?}"
+    );
+}

@@ -60,7 +60,7 @@ home](#the-root-and-its-home) says where a call looks for its home.
    store/.<s>.steps.lock      per-Store step lock (outside store/<s>/)
    sandbox/<n>/  as in a home, for the Sandboxes its worker serves
    run/          a home's run root (machine/<host>/run/), at the top
-   incoming/init-<16 hex>/    a project.init's folder copy, while it runs
+   incoming/init-<16 hex>/    a project.init's folder copy (or `init_staged` leftover)
    log/          worker.log  worker.1.log (0600)
                  exec.jsonl  exec.1.jsonl  rotate.lock
  /layerfs/state/              0700, beside the data root: secret,

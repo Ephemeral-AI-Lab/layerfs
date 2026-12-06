@@ -181,8 +181,14 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
         ));
     }
     let home = discovery::home_of(Some(&request.home))?;
-    let entry = make_entry(&home, store, name)?;
-    let _guard = discovery::guard(&entry)?;
+    let worker_route = request.store_record.is_some();
+    let (entry, _local_guard) = if !worker_route {
+        let entry = make_entry(&home, store, name)?;
+        let guard = discovery::guard(&entry)?;
+        (Some(entry), Some(guard))
+    } else {
+        (None, None)
+    };
     let history = |text: &str| HistoryName::new(text).map_err(failed);
     let stack =
         LayerStackId::from_authority(crate::data::project::init::worker::sixteen(random()?));
@@ -207,7 +213,7 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
     });
     let added = match added {
         Ok(added) => added,
-        Err(failure) => return Err(add_failure(failure.error, Some(&entry), name, store)),
+        Err(failure) => return Err(add_failure(failure.error, entry.as_deref(), name, store)),
     };
     let root = added.initialized.root.to_bytes();
     let (manifest, installed) = manifest(
@@ -220,6 +226,14 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
     )?;
     let manifest_bytes = manifest.encode().map_err(failed)?;
     let installed_bytes = installed.encode().map_err(failed)?;
+    let (entry, _worker_guard) = match entry {
+        Some(entry) => (entry, None),
+        None => {
+            let entry = make_entry(&home, store, name)?;
+            let guard = discovery::guard(&entry)?;
+            (entry, Some(guard))
+        }
+    };
     save_entry(&entry, (manifest, installed))?;
     Ok(SdkValue::map([
         ("kind", SdkValue::text("Initialized")),

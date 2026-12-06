@@ -42,6 +42,10 @@ impl PostgresAcquisition {
         }
     }
 
+    pub(crate) fn active_epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
     fn unit<T>(
         &self,
         owner: Owner,

@@ -353,7 +353,23 @@ fn host_op(
     // others carried beside it ([`Host::select`] picks a Workspace's)
     let stores = record.stores();
     let target = match (&call, project.as_deref()) {
-        (Call::Mount { .. }, Some(project)) => Some(resolve::target(&home, project)?),
+        (Call::Mount { .. }, Some(project)) => {
+            let target = resolve::target(&home, project)?;
+            if matches!(
+                layerfs_store::data::project::record::settle::settle_project(
+                    &home,
+                    &target.store,
+                    &target.project,
+                )?,
+                layerfs_store::data::project::record::settle::SettleOutcome::RemovedEntry
+            ) {
+                return Err(refused(
+                    "NoSuchProject",
+                    format!("no project {}/{}", target.store, target.project),
+                ));
+            }
+            Some(target)
+        }
         (Call::Create { .. }, _) => None,
         _ => stores
             .first()

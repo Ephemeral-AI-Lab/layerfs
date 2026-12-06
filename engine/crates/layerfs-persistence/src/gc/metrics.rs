@@ -772,7 +772,9 @@ impl<'a> RunMetrics<'a> {
                         CompactOutcome::Failed
                     },
                     match error {
-                        HistoryError::Busy | HistoryError::BusyOp(_) => Some(CompactRefusal::Busy),
+                        HistoryError::Busy
+                        | HistoryError::BusyOp(_)
+                        | HistoryError::BusyWorkingRows(_) => Some(CompactRefusal::Busy),
                         HistoryError::Unresolved(_) => Some(CompactRefusal::Unresolved),
                         _ => None,
                     },

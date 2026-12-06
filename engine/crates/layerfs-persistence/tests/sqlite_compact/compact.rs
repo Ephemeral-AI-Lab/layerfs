@@ -2147,8 +2147,8 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
     );
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
-    // A live acquisition leaves unfinished working rows; §5 refuses the
-    // compaction rather than wipe rows it was not admitted to touch.
+    // Dead-owner init working rows without a live owner are discarded during
+    // compaction and do not block the none path.
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute(
@@ -2158,14 +2158,34 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
         )
         .unwrap();
     drop(connection);
+    let reopened_dead = reopen(&path);
+    let receipt = reopened_dead.compact(&request(27)).unwrap();
+    assert_eq!(receipt.path, CompactPath::None);
+    assert_eq!(acquisition_rows(&path), 0, "abandoned init rows cleared");
+
+    // Live working rows on an active session refuse compaction with a working-rows message.
+    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
+    handles
+        .acquisition
+        .begin(&Begin {
+            source_device: 1,
+            source_inode: 2,
+            stack: [0x22; 16],
+            scope: ObjectId::from_bytes(&[0x33; 32]).unwrap(),
+        })
+        .unwrap();
     let error = handles.compact(&request(28)).unwrap_err();
     assert!(
-        matches!(error, layerfs_history::HistoryError::Busy),
-        "an unfinished acquisition must refuse the compaction: {error:?}"
+        matches!(error, layerfs_history::HistoryError::BusyWorkingRows(_)),
+        "a live acquisition must refuse the compaction: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("working rows"),
+        "refusal should name working rows: {error}"
     );
 
-    // Drop the stale working row; the none path then leaves the acquisition
-    // tables and takes no rebuild.
+    // Clear the live acquisition row from outside; the none path then leaves the
+    // acquisition tables and takes no rebuild.
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute("DELETE FROM init_operation", [])
