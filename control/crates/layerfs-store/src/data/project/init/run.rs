@@ -146,7 +146,9 @@ fn project_add(
 /// known leaves it `broken` `unresolved`.
 pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outcome {
     if events.stopped() {
-        return Err(stopped(Some("check"), false, None));
+        let where_machine =
+            crate::admin::record::store::sqlite_machine(home, request.project.store.as_str());
+        return Err(stopped(Some("check"), false, where_machine.as_deref()));
     }
     let home = home.to_path_buf();
     let (store, name) = (&request.project.store, request.project.project.as_str());
@@ -269,10 +271,11 @@ fn route(
         };
         return init_on_worker(&home, events, worker, call);
     }
-    let _lease = lease::hold(&home, store)?;
+    let where_machine = record.sqlite_machine();
+    let (_lease, record) = lease::claim(&home, store)?;
     let add = project_add(&home, store, name, folder, timeout);
     if events.stopped() {
-        return Err(stopped(Some("check"), false, None));
+        return Err(stopped(Some("check"), false, where_machine));
     }
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
@@ -280,7 +283,7 @@ fn route(
     let added = events.run_alive("install", || {
         add_project_stoppable(&add, Some(stop)).map_err(|r| {
             if r.code == "Stopped" {
-                stopped(Some("install"), false, None)
+                stopped(Some("install"), false, where_machine)
             } else {
                 r
             }
@@ -298,7 +301,7 @@ fn route(
                 .write(&home)?;
         }
     }
-    created(&home, store, name, record, &added)
+    created(&home, store, name, &record, &added)
 }
 
 /// What one `project.init` into a worker's Store names.
@@ -334,7 +337,14 @@ fn init_on_worker(
         folder,
         timeout,
     } = call;
-    let total = send::measure_stoppable(Path::new(folder), name, Some(events.stop_flag()))?;
+    let total = send::measure_stoppable(Path::new(folder), name, Some(events.stop_flag()))
+        .map_err(|r| {
+            if r.code == "Stopped" {
+                stopped(Some("check"), false, Some(machine))
+            } else {
+                r
+            }
+        })?;
     let copy = send::Copy {
         home: &home,
         store,
@@ -345,7 +355,7 @@ fn init_on_worker(
         timeout_ms: timeout,
     };
     if events.stopped() {
-        return Err(stopped(Some("check"), false, None));
+        return Err(stopped(Some("check"), false, Some(machine)));
     }
     send::room(&mut worker, &copy, total)?;
     // the lease is taken under the Store's lock with the record read there
@@ -388,7 +398,7 @@ fn init_on_worker(
                 }
             }
         }
-        return Err(stopped(Some("send"), false, None));
+        return Err(stopped(Some("send"), false, Some(machine)));
     }
     let request = InitFrame {
         store: store.clone(),
@@ -489,18 +499,18 @@ fn init_postgresql(
     name: &str,
     folder: &str,
     timeout: i64,
-    record: &StoreRecord,
+    _record: &StoreRecord,
 ) -> Outcome {
     let home = home.to_path_buf();
+    // this process uses the Store meanwhile, as a sqlite Init does
+    let (_lease, record) = lease::claim(&home, store)?;
     let add = PgProjectAdd {
         add: ProjectAdd {
             store_record: Some(record.to_record().clone()),
             ..project_add(&home, store, name, folder, timeout)
         },
-        postgresql: crate::backend::postgresql::connect::selection(record)?,
+        postgresql: crate::backend::postgresql::connect::selection(&record)?,
     };
-    // this process uses the Store meanwhile, as a sqlite Init does
-    let _lease = lease::hold(&home, store)?;
     if events.stopped() {
         return Err(stopped(Some("check"), false, None));
     }
@@ -526,5 +536,5 @@ fn init_postgresql(
             .with("folder", SdkValue::text(folder))
             .write(&home)?;
     }
-    created(&home, store, name, record, &added)
+    created(&home, store, name, &record, &added)
 }

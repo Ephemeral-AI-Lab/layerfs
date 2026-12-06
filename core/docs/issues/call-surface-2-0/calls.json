@@ -8213,7 +8213,7 @@
       "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
      },
      "dropped": [],
-     "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where: null}.",
+     "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where} (where is the Store's machine for sqlite, null for PostgreSQL).",
      "refusals": [
       {
        "error": "InUse",
@@ -8253,7 +8253,7 @@
       },
       {
        "error": "Stopped",
-       "when": "stopped by the caller before COMMIT (detail {phase, committed: false, where: null})",
+       "when": "stopped by the caller before COMMIT (detail {phase, committed: false, where}; where is the Store's machine for sqlite, null for PostgreSQL)",
        "adds": []
       },
       {

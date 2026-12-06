@@ -156,17 +156,23 @@ fn dead_ops_do_not_block_reads_and_settle_into_last_op_on_write() {
         "sandbox.doctor",
         &[("sandbox", t("sr1")), ("detail", SdkValue::Bool(true))],
     );
-    let tree = doc.get("tree").expect("doctor tree");
-    let checks = list_of(tree, "checks");
-    let op_check = checks
-        .iter()
-        .find(|c| c.get_text("check") == Some("sandbox.operation"))
-        .expect("sandbox.operation check");
-    assert_eq!(op_check.get_text("outcome"), Some("notice"), "{op_check:?}");
-    assert!(op_check.get("fix").is_none(), "{op_check:?}");
+    assert_eq!(doc.get_text("sandbox"), Some("sr1"), "{doc:?}");
+    assert_eq!(doc.get_text("status"), Some("error"), "{doc:?}");
+    assert_eq!(doc.get_text("check"), Some("sandbox.runtime"), "{doc:?}");
+    assert_eq!(
+        doc.get("evidence").and_then(|e| e.get_text("runtime")),
+        Some("none_recorded"),
+        "{doc:?}"
+    );
+    assert!(
+        matches!(doc.get("fix"), None | Some(SdkValue::Null)),
+        "{doc:?}"
+    );
 
-    let hdoc = ok(&home, "home.doctor", &[]);
+    let hdoc = ok(&home, "home.doctor", &[("detail", SdkValue::Bool(true))]);
     assert_ne!(hdoc.get_text("state"), Some("broken"), "{hdoc:?}");
+    assert_eq!(hdoc.get_text("status"), Some("error"), "{hdoc:?}");
+    assert_eq!(hdoc.get_text("check"), Some("home.record"), "{hdoc:?}");
 
     let removed = ok(
         &home,
@@ -240,12 +246,22 @@ fn dead_ops_do_not_block_reads_and_settle_into_last_op_on_write() {
         "sandbox.doctor",
         &[("sandbox", t("sc1")), ("detail", SdkValue::Bool(true))],
     );
-    let sc1_op = list_of(sc1_doc.get("tree").unwrap(), "checks")
-        .iter()
-        .find(|c| c.get_text("check") == Some("sandbox.operation"))
-        .expect("sc1 operation check");
-    assert_eq!(sc1_op.get_text("outcome"), Some("notice"), "{sc1_op:?}");
-    assert!(sc1_op.get("fix").is_none(), "{sc1_op:?}");
+    assert_eq!(sc1_doc.get_text("sandbox"), Some("sc1"), "{sc1_doc:?}");
+    assert_eq!(sc1_doc.get_text("status"), Some("error"), "{sc1_doc:?}");
+    assert_eq!(
+        sc1_doc.get_text("check"),
+        Some("sandbox.runtime"),
+        "{sc1_doc:?}"
+    );
+    assert_eq!(
+        sc1_doc.get("evidence").and_then(|e| e.get_text("runtime")),
+        Some("none_recorded"),
+        "{sc1_doc:?}"
+    );
+    assert!(
+        matches!(sc1_doc.get("fix"), None | Some(SdkValue::Null)),
+        "{sc1_doc:?}"
+    );
 
     ok(
         &home,

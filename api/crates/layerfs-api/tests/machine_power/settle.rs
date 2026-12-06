@@ -164,7 +164,7 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
     let vm = layerfs_machine::vm_name(&f.id, "docker");
 
     // 1. Dead uncertain `machine.create` reads as `broken` `failed`, keeps `op` untouched,
-    // does not error in home/machine doctors, and fails `machine_of` with `Unavailable`.
+    // reports an unresolved `machine.provider` / `home.record` error in doctors, and fails `machine_of` with `Unavailable`.
     let claim_docker = [
         ("platform", t("docker")),
         ("vm_name", t(&vm)),
@@ -202,8 +202,8 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
     );
     assert!(f.docker_calls().is_empty());
 
-    // Both killed-certain (`uncertain: false`) and uncertain dead `create` are non-blocking notices
-    // in `machine.doctor` (which still probes `machine.provider`) and clean in `home.records`.
+    // Uncertain dead `create` reports `machine.provider` / `home.record` error without dropping `op`;
+    // killed-certain (`uncertain: false`) dead `create` is ignored by `home.record` and probes `machine.provider`.
     for uncertain in [true, false] {
         write_machine(
             &f.home,
@@ -222,39 +222,51 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
             &mut |_| {},
         )
         .unwrap();
-        let SdkValue::List(findings) = doc.get("findings").unwrap() else {
-            panic!("{doc:?}")
-        };
-        let op_finding = findings
-            .iter()
-            .find(|r| r.get_text("check") == Some("machine.operation"))
-            .unwrap();
-        assert_eq!(
-            op_finding.get_text("severity"),
-            Some("notice"),
-            "{op_finding:?}"
-        );
-        let SdkValue::List(rows) = doc.get("tree").unwrap().get("checks").unwrap() else {
-            panic!("{doc:?}")
-        };
-        assert!(
-            rows.iter()
-                .any(|r| r.get_text("check") == Some("machine.provider")),
-            "dead create blocked provider probe: {rows:?}"
-        );
+        assert_eq!(doc.get_text("check"), Some("machine.provider"), "{doc:?}");
+        let standing = doc.get("evidence").and_then(|e| e.get_text("standing"));
+        if uncertain {
+            assert_eq!(doc.get_text("status"), Some("error"), "{doc:?}");
+            assert_eq!(standing, Some("unresolved"), "{doc:?}");
+        } else {
+            assert_eq!(doc.get_text("status"), Some("notice"), "{doc:?}");
+            assert_ne!(standing, Some("unresolved"), "{doc:?}");
+            assert_eq!(
+                doc.get("evidence").and_then(|e| e.get_text("state")),
+                Some("stopped"),
+                "{doc:?}"
+            );
+        }
 
         let home_doc = call(&f.home, "home.doctor", &[], &mut |_| {}).unwrap();
-        let SdkValue::List(findings) = home_doc.get("findings").unwrap() else {
-            panic!("{home_doc:?}")
-        };
-        assert!(
-            !findings
-                .iter()
-                .any(|x| x.get_text("check") == Some("home.records")
-                    && x.get_text("severity") == Some("error")
-                    && x.get_text("machine") == Some("docker")),
-            "unexpected home.records error: {findings:?}"
-        );
+        let has_docker_op_err = home_doc
+            .get("evidence")
+            .and_then(|e| e.get("problems"))
+            .and_then(|p| match p {
+                SdkValue::List(items) => Some(items),
+                _ => None,
+            })
+            .is_some_and(|items| {
+                items.iter().any(|x| {
+                    x.get_text("kind") == Some("machine") && x.get_text("name") == Some("docker")
+                })
+            });
+        if uncertain {
+            assert_eq!(home_doc.get_text("status"), Some("error"), "{home_doc:?}");
+            assert_eq!(
+                home_doc.get_text("check"),
+                Some("home.record"),
+                "{home_doc:?}"
+            );
+            assert!(
+                has_docker_op_err,
+                "expected home.record error for docker: {home_doc:?}"
+            );
+        } else {
+            assert!(
+                !has_docker_op_err,
+                "unexpected home.record error: {home_doc:?}"
+            );
+        }
     }
 
     // 2. Dead `machine.remove` is ignored on cached read (keeps `stopped`), never
@@ -325,22 +337,16 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
         &mut |_| {},
     )
     .unwrap();
-    let SdkValue::List(vm_findings) = vm_doc.get("findings").unwrap() else {
-        panic!("{vm_doc:?}")
-    };
-    let vm_op = vm_findings
-        .iter()
-        .find(|r| r.get_text("check") == Some("machine.operation"))
-        .unwrap();
-    assert_eq!(vm_op.get_text("severity"), Some("notice"), "{vm_op:?}");
-    let SdkValue::List(vm_rows) = vm_doc.get("tree").unwrap().get("checks").unwrap() else {
-        panic!("{vm_doc:?}")
-    };
-    assert!(
-        vm_rows
-            .iter()
-            .any(|r| r.get_text("check") == Some("machine.provider")),
-        "dead remove blocked provider probe: {vm_rows:?}"
+    assert_eq!(vm_doc.get_text("status"), Some("error"), "{vm_doc:?}");
+    assert_eq!(
+        vm_doc.get_text("check"),
+        Some("machine.provider"),
+        "{vm_doc:?}"
+    );
+    assert_eq!(
+        vm_doc.get("evidence").and_then(|e| e.get_text("standing")),
+        Some("unresolved"),
+        "{vm_doc:?}"
     );
 
     // 3. When provider cannot answer (`Cannot connect` on docker), settlement refuses `Unavailable`
@@ -580,11 +586,7 @@ mod macos_lima_takeover {
                 ]),
             ),
         ]);
-        std::fs::write(
-            dir.join("bundle.json"),
-            layerfs_protocol::sdk::encode_json(&manifest).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(dir.join("bundle.json"), layerfs_api::json::print(&manifest)).unwrap();
     }
 
     #[test]

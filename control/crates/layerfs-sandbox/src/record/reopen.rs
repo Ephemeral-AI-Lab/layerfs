@@ -106,7 +106,7 @@ pub enum Recorded {
         labels: Vec<(String, String)>,
     },
     #[cfg(target_os = "linux")]
-    Namespaces(crate::Runtime, ContainerId, SandboxRecord),
+    Namespaces(crate::Runtime, ContainerId, Box<SandboxRecord>),
 }
 /// Reads Sandbox `id`'s record's runtime.
 /// The record alone decides (#529): a caller's deployment backend is not
@@ -197,6 +197,31 @@ pub fn unread(value: &DaemonRecord) -> Option<String> {
     };
     checked().err().map(|refusal| refusal.message)
 }
+/// Whether `name`, a record's own run-folder name, is one this home gives
+/// Sandbox `id`: `given` ([`crate::lifecycle::serve::sandbox_name`]), or
+/// the name a build before layerfs-project#752 (c2) gave it, with the home
+/// id's first 8 hex digits ([`layerfs_home::names::legacy_prefix`]), so a
+/// home made then still reopens its Sandboxes and their daemons (#980).
+/// Nothing is stripped from `name`.
+fn ours(host: &Host, id: &str, name: &str, given: &str) -> bool {
+    name == given
+        || layerfs_home::disk::opened(&host.home).is_ok_and(|file| {
+            name == format!("{}{}", layerfs_home::names::legacy_prefix(&file.id), id)
+        })
+}
+/// The run-folder name of Sandbox `id`'s running environment, as its
+/// record `environment` carries it when [`ours`]: the folder a daemon
+/// started there makes its `daemon/<store>` in, and the name that daemon's
+/// record keeps, so a home made before layerfs-project#752 (c2) starts new
+/// daemons in its 8-hex folder (#980). Any other name: the one this home
+/// gives ([`crate::lifecycle::serve::sandbox_name`]).
+pub fn environment_name(host: &Host, id: &str, environment: &DaemonRecord) -> Result<String> {
+    let given = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
+    Ok(match environment.name() {
+        Some(name) if ours(host, id, name, &given) => name.to_owned(),
+        _ => given,
+    })
+}
 /// A local record is used only where this deployment puts that Sandbox:
 /// its own `name` must be exactly the one this deployment gives Sandbox `id`
 /// (`<prefix><id>`, [`crate::lifecycle::serve::sandbox_name`]) and its
@@ -234,11 +259,7 @@ fn local_record_of(host: &Host, id: &str, value: &DaemonRecord) -> Result<(PathB
     // nothing is stripped from it
     let name = layerfs_home::reply::values::required(value.name(), "name")?;
     let given = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
-    let legacy = match layerfs_home::disk::opened(&host.home) {
-        Ok(file) => format!("{}{}", layerfs_home::names::legacy_prefix(&file.id), id),
-        Err(_) => String::new(),
-    };
-    let named = name == given || (!legacy.is_empty() && name == legacy);
+    let named = ours(host, id, name, &given);
     let expected = crate::lifecycle::boot::directory(host.deploy(), id, name, directory.parent())?;
     if !named || directory != expected {
         let refusal = refused(
@@ -368,7 +389,7 @@ fn namespaces(
     Ok(Recorded::Namespaces(
         crate::Runtime::Namespaces(provider),
         ContainerId::parse(container(value)?).map_err(failed)?,
-        SandboxRecord::Namespaces(record),
+        Box::new(SandboxRecord::Namespaces(record)),
     ))
 }
 
@@ -470,15 +491,20 @@ pub fn recorded_daemon(host: &Host, id: &str, value: &DaemonRecord) -> Result<Re
     let (directory, record) = local_parts(value)?;
     let name = layerfs_home::reply::values::required(value.name(), "name")?;
     let given = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
+    // the environment's folder is the recorded name's when that is one this
+    // home gives (a home made before layerfs-project#752 c2 keeps its 8-hex
+    // name, #980); any other name is checked against the given one
+    let named = ours(host, id, name, &given);
+    let folder = if named { name } else { given.as_str() };
     let environment = directory.parent().and_then(std::path::Path::parent);
-    let expected = crate::lifecycle::boot::directory(host.deploy(), id, &given, None)
+    let expected = crate::lifecycle::boot::directory(host.deploy(), id, folder, None)
         .or_else(|_| {
             let recorded = environment.and_then(std::path::Path::parent);
-            crate::lifecycle::boot::directory(host.deploy(), id, &given, recorded)
+            crate::lifecycle::boot::directory(host.deploy(), id, folder, recorded)
         })?
         .join("daemon")
         .join(store);
-    if name != given || directory != expected {
+    if !named || directory != expected {
         return Err(refused(
             "InvalidInput",
             format!(

@@ -192,7 +192,9 @@ fn record(home: &Path, name: &str) -> Result<MachineRecord, Verdict> {
 /// The operations a machine's record may hold, and their phases: a
 /// record's own words are shown only when they are this build's.
 const NAMES: [&str; 4] = [CREATE, REMOVE, "machine.start", "machine.stop"];
-const PHASES: [&str; 4] = ["create", "delete", "start", "stop"];
+const PHASES: [&str; 9] = [
+    "create", "delete", "start", "stop", "check", "bundle", "image", "boot", "worker",
+];
 
 /// A running operation holds the machine (`busy`); an unresolved one is
 /// an error. A certain one a gone owner left holds nothing.

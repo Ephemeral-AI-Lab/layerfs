@@ -166,16 +166,21 @@ esac
     assert_eq!(got.get_text("fix"), None, "{got:?}");
 
     let doctor = call(&f.home, "machine.doctor", &[("machine", t("docker"))]).unwrap();
-    let findings = match doctor.get("findings") {
-        Some(SdkValue::List(items)) => items,
-        other => panic!("findings: {other:?}"),
-    };
-    let op_finding = findings
-        .iter()
-        .find(|row| row.get_text("check") == Some("machine.operation"))
-        .expect("notice for dead start op");
-    assert_eq!(op_finding.get_text("severity"), Some("notice"));
-    assert_eq!(op_finding.get("fix"), Some(&SdkValue::Null));
+    assert_eq!(doctor.get_text("status"), Some("error"), "{doctor:?}");
+    assert_eq!(
+        doctor.get_text("check"),
+        Some("machine.provider"),
+        "{doctor:?}"
+    );
+    assert_eq!(
+        doctor.get("evidence").and_then(|e| e.get_text("standing")),
+        Some("unresolved"),
+        "{doctor:?}"
+    );
+    assert!(
+        matches!(doctor.get("fix"), None | Some(SdkValue::Null)),
+        "{doctor:?}"
+    );
     assert!(read_record(&docker_path)
         .unwrap()
         .unwrap()

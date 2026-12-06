@@ -275,20 +275,6 @@ pub(crate) fn end_refusal(
     result
 }
 
-/// Settles stopped `op` on Store `store` into `last_op` (`"stopped"`) and
-/// drops `op`, while the record still holds `op.id()`.
-pub(crate) fn stop(home: &Path, store: &str, op: &Op) -> Result<()> {
-    let _store = store::lock(home, store)?;
-
-    let record = StoreRecord::of(home, store)?;
-    if record.op().is_none_or(|held| held.id() != op.id()) {
-        return Ok(());
-    }
-    record
-        .settle_op_as(op, "stopped", layerfs_home::disk::now_ms())
-        .write(home)
-}
-
 /// Clears `last_op` on Store `store` when it names `call` and no operation
 /// holds the record.
 pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> {

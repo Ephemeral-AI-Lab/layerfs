@@ -350,39 +350,15 @@ fn exercise(arm: Arm) {
     assert_eq!(settled.get("op"), Some(&SdkValue::Null), "{settled:?}");
     assert_eq!(settled.get_text("state"), Some("ready"), "{settled:?}");
 
-    // The retained layer still reads, and the home passes the doctor: the
+    // The retained layer still reads, and the store passes the doctor: the
     // dead pack is collected while the live one is intact.
     let stats = call(&home, &["project", "stats", "s/p"]);
     assert!(stats.get_int("file_count").unwrap_or(0) >= 1, "{stats:?}");
     call(&home, &["file", "stat", "s/p", "main", "/a.txt"]);
     let doctor = call(&home, &["store", "doctor", "s", "--detail"]);
-    let Some(SdkValue::List(findings)) = doctor.get("findings") else {
-        panic!("{doctor:?}");
-    };
-    // The two calls above ran in the host worker (#819), which keeps its
-    // warm Store lease; the doctor names that lease as a notice
-    // (`store.operation`). That notice alone is allowed: one holder, the
-    // host worker, and no other process.
-    for finding in findings {
-        assert_eq!(
-            finding.get_text("check"),
-            Some("store.operation"),
-            "{doctor:?}"
-        );
-        assert_eq!(finding.get_text("severity"), Some("notice"), "{doctor:?}");
-        let message = finding.get_text("message").unwrap_or_default();
-        assert!(message.contains("including host worker"), "{doctor:?}");
-        let evidence = finding.get("evidence").expect("lease evidence");
-        let Some(SdkValue::List(holders)) = evidence.get("holders") else {
-            panic!("{doctor:?}");
-        };
-        assert_eq!(holders.len(), 1, "{doctor:?}");
-        assert_eq!(
-            holders[0].get_text("kind"),
-            Some("host_worker"),
-            "{doctor:?}"
-        );
-        assert_eq!(evidence.get_int("holder_count"), Some(1), "{doctor:?}");
+    assert_eq!(doctor.get_text("status"), Some("ok"), "{doctor:?}");
+    if let Some(rollup) = doctor.get("rollup").and_then(|r| r.get_text("status")) {
+        assert_eq!(rollup, "ok", "{doctor:?}");
     }
 
     assert_settled_invariants(

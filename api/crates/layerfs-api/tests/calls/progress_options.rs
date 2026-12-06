@@ -15,19 +15,21 @@ fn declaring(option: &str) -> Vec<String> {
 }
 
 #[test]
-fn twenty_calls_declare_on_progress_and_one_declares_the_exec_sinks() {
-    // five of them doctors: each finished thing is one event
+fn progress_and_exec_functions_are_declared_by_their_calls() {
+    // six of them doctors: each finished thing is one event
     assert_eq!(
         declaring("on_progress"),
         [
             "home.doctor",
             "project.init",
             "project.doctor",
+            "project.verify",
             "project.export",
             "sandbox.create",
             "sandbox.remove",
             "sandbox.doctor",
             "workspace.exec",
+            "workspace.doctor",
             "machine.load_image",
             "machine.start",
             "machine.stop",
@@ -38,6 +40,7 @@ fn twenty_calls_declare_on_progress_and_one_declares_the_exec_sinks() {
             "store.compact",
             "store.upgrade",
             "store.doctor",
+            "store.verify",
             "backup.create",
             "backup.restore"
         ]
@@ -54,7 +57,7 @@ fn twenty_calls_declare_on_progress_and_one_declares_the_exec_sinks() {
                 .count()
         })
         .sum();
-    assert_eq!(functions, 20 + 2);
+    assert_eq!(functions, 23 + 2);
 }
 
 #[test]
@@ -212,6 +215,35 @@ fn progress_calls_declare_phases_in_form_with_commit_and_bytes_flags() {
         vec![
             ("check".to_owned(), false, false),
             ("delete".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("machine.load_image"),
+        vec![
+            ("inspect".to_owned(), false, false),
+            ("lock".to_owned(), false, false),
+            ("export".to_owned(), false, false),
+            ("send".to_owned(), false, true),
+            ("unpack".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("sandbox.create"),
+        vec![
+            ("inspect".to_owned(), false, false),
+            ("lock".to_owned(), false, false),
+            ("export".to_owned(), false, false),
+            ("send".to_owned(), false, true),
+            ("unpack".to_owned(), false, false),
+            ("start".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("sandbox.remove"),
+        vec![
+            ("cancel".to_owned(), false, false),
+            ("stop".to_owned(), true, false),
+            ("delete".to_owned(), false, false),
         ]
     );
 }

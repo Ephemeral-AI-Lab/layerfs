@@ -376,15 +376,18 @@ fn init_staged_leftover_doctor_read_only_and_cleaned_by_delete_compact_move_and_
     move_store_file(&home, &root, "shop");
     place_store(&home, "shop", "box");
 
-    // 1) Doctor reports `init_staged` read-only without deleting, then `project.delete` cleans it.
+    // 1) Read-only `store.get` reports `init_staged` without deleting, then `project.delete` cleans it.
     let copy1 = seed_init_staged(&home, &root, "p1", "1111111111111111");
-    let doc = ok_pairs(&home, "store.doctor", &[("store", t("shop"))]);
-    let findings = format!("{doc:?}");
+    let got = ok_pairs(&home, "store.get", &[("store", t("shop"))]);
+    let leftovers_view = format!("{:?}", got.get("leftovers"));
     assert!(
-        findings.contains("init staging copy") || findings.contains("init_staged"),
-        "{findings}"
+        leftovers_view.contains("init_staged") && leftovers_view.contains("1111111111111111"),
+        "{got:?}"
     );
-    assert!(copy1.is_dir(), "doctor must never remove staged leftovers");
+    assert!(
+        copy1.is_dir(),
+        "read-only store.get must never remove staged leftovers"
+    );
     let del = ok_pairs(&home, "project.delete", &[("project", t("shop/p1"))]);
     assert!(
         !copy1.exists(),
