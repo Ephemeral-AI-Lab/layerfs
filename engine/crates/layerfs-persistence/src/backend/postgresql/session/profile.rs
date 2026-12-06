@@ -141,7 +141,7 @@ impl Settings {
 /// fixed class and a stable hash of the schema name. The two-key form is a
 /// separate key space from the one-key GC advisory keys; two schemas whose
 /// hashes collide only share a barrier, which can make one wait, never pass.
-fn barrier_key(schema: &str) -> (i32, i32) {
+pub(crate) fn barrier_key(schema: &str) -> (i32, i32) {
     // FNV-1a, 32 bits: stable across processes, builds and machines.
     let hash = schema.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)

@@ -78,6 +78,13 @@ pub fn decode_hint_block(
     crate::storage::blocks::hints::decode(group, body)
 }
 
+/// The two-key advisory lock `(class, key)` of the lane barrier of the Store
+/// in `schema` (`session::profile::barrier_key`), so a test can tell its own
+/// Store's barrier from other Stores' in a shared database.
+pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
+    crate::backend::postgresql::session::profile::barrier_key(schema)
+}
+
 /// One pipelined flight on the session of `handles`
 /// (`postgresql::session::pipeline`): every request sent before any reply is
 /// awaited, every reply returned in order. Stage 2 of #768 sends a Commit

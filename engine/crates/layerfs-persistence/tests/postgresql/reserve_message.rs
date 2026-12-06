@@ -67,12 +67,6 @@ fn set_row(schema: &Schema, tag: u8, highwater: i64, authority: &[u8]) {
         .unwrap();
 }
 
-/// Barrier keys (`objsubid` 2) any backend of this database holds.
-fn barrier_keys(schema: &Schema) -> i64 {
-    let sql = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2";
-    schema.admin().query_one(sql, &[]).unwrap().get(0)
-}
-
 #[test]
 fn reservation_answers_as_the_transaction_in_one_message() {
     let Some(url) = url() else { return };
@@ -118,7 +112,7 @@ fn reservation_answers_as_the_transaction_in_one_message() {
     let widest = (i64::MAX - 1) as u64;
     assert_eq!(reserve(&handles, 5, widest), Ok((1, widest)), "the widest");
 
-    assert_eq!(barrier_keys(&schema), 0);
+    assert_eq!(schema.barrier_keys(), 0);
     drop(handles);
     schema.drop_schema();
 }
@@ -195,7 +189,7 @@ fn sweep(tag: &str, fault: Fault) {
             Err(other) => assert_eq!(after, before, "a refusal writes nothing: {other:?}"),
         }
         assert_eq!(
-            barrier_keys(&schema),
+            schema.barrier_keys(),
             0,
             "message {at}: no barrier key left"
         );
@@ -251,7 +245,7 @@ fn prepare_sweep(tag: &str, fault: Fault) {
         next += 1;
         drop(handles);
     }
-    assert_eq!(barrier_keys(&schema), 0);
+    assert_eq!(schema.barrier_keys(), 0);
     schema.drop_schema();
 }
 
