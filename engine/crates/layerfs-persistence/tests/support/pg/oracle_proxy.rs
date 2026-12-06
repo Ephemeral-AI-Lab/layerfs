@@ -1,7 +1,8 @@
-//! Independent wire-byte oracle for malformed-payload extraction.
+//! Independent wire-byte oracle for malformed-payload extraction. It listens
+//! on 127.0.0.1 and forwards to the fixture server, wherever that runs.
 use std::{
     io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -16,7 +17,8 @@ pub struct Proxy {
     thread: Option<JoinHandle<()>>,
 }
 impl Proxy {
-    pub fn new(port: u16) -> Self {
+    /// Listens on 127.0.0.1 and forwards every connection to `upstream`.
+    pub fn new(upstream: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let own_port = listener.local_addr().unwrap().port();
@@ -34,7 +36,7 @@ impl Proxy {
                             accepted = true;
                             let ended = ended.clone();
                             let received = bytes.clone();
-                            scope.spawn(move || forward(client, port, ended, received));
+                            scope.spawn(move || forward(client, upstream, ended, received));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             if !accepted && Instant::now() >= first_deadline {
@@ -58,10 +60,14 @@ impl Proxy {
         self.received.load(Ordering::Relaxed)
     }
 }
-fn forward(client: TcpStream, port: u16, ended: Arc<AtomicBool>, bytes: Arc<AtomicUsize>) {
+fn forward(
+    client: TcpStream,
+    upstream: SocketAddr,
+    ended: Arc<AtomicBool>,
+    bytes: Arc<AtomicUsize>,
+) {
     client.set_nonblocking(false).unwrap();
-    let server =
-        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).unwrap();
+    let server = TcpStream::connect_timeout(&upstream, Duration::from_secs(2)).unwrap();
     for socket in [&client, &server] {
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
