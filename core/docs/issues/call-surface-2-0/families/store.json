@@ -210,7 +210,10 @@
           "blocked_by",
           "reason",
           "fix",
-          "observed_at"
+          "observed_at",
+          "last_op",
+          "leftovers",
+          "leftover_bytes"
         ]
       },
       "long": [
@@ -237,7 +240,10 @@
         "synchronous_commit",
         "sqlite_version",
         "created_at",
-        "last_transfer"
+        "last_transfer",
+        "last_op",
+        "leftovers",
+        "leftover_bytes"
       ],
       "item": null,
       "examples": {
@@ -247,7 +253,7 @@
           "moving: {\"engine\":\"sqlite\",\"state\":\"busy\",\"machine\":\"native\",\"projects\":[\"api\",\"web\"],\"op\":{\"name\":\"move\",\"phase\":\"send\",\"started_at\":\"2026-11-18T09:16:59Z\"}}",
           "PostgreSQL: {\"engine\":\"postgresql\",\"state\":\"ready\",\"url\":\"postgres://db.internal:5432/shop\",\"user\":\"app\",\"machines\":[{\"machine\":\"lab\",\"reached\":\"failed\"},{\"machine\":\"build\"}],\"projects\":[\"api\",\"web\"]}"
         ],
-        "long": "{\"engine\":\"sqlite\",\"state\":\"ready\",\"machine\":\"dev\",\"url\":null,\"user\":null,\"password_saved\":null,\"password_changed_at\":null,\"binding\":null,\"reach\":null,\"machines\":null,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"backups\":[{\"bucket\":\"r2-main\",\"file\":\"shop\",\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"last\":{\"call\":\"create\",\"ended_at\":\"2026-11-18T09:15:59Z\",\"size\":213263952},\"attempt\":null}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"store\":\"shop\",\"profile\":\"normal\",\"synchronous_commit\":null,\"sqlite_version\":\"3.53.2\",\"created_at\":\"2026-11-17T09:16:59Z\",\"last_transfer\":{\"call\":\"move\",\"from\":\"native\",\"to\":\"dev\",\"ended_at\":\"2026-11-17T09:16:59Z\",\"size\":213263952,\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"retired\":true}}"
+        "long": "{\"engine\":\"sqlite\",\"state\":\"ready\",\"machine\":\"dev\",\"url\":null,\"user\":null,\"password_saved\":null,\"password_changed_at\":null,\"binding\":null,\"reach\":null,\"machines\":null,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"backups\":[{\"bucket\":\"r2-main\",\"file\":\"shop\",\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"last\":{\"call\":\"create\",\"ended_at\":\"2026-11-18T09:15:59Z\",\"size\":213263952},\"attempt\":null}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"store\":\"shop\",\"profile\":\"normal\",\"synchronous_commit\":null,\"sqlite_version\":\"3.53.2\",\"created_at\":\"2026-11-17T09:16:59Z\",\"last_transfer\":{\"call\":\"move\",\"from\":\"native\",\"to\":\"dev\",\"ended_at\":\"2026-11-17T09:16:59Z\",\"size\":213263952,\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"retired\":true},\"last_op\":null,\"leftovers\":[],\"leftover_bytes\":null}"
       },
       "dropped": [
         {
@@ -870,7 +876,7 @@
         "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
       },
       "dropped": [],
-      "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI exits on OS signals without intercepting them); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where: null}.",
+      "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where: null}.",
       "refusals": [
         {
           "error": "InUse",

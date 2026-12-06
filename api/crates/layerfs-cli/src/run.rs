@@ -158,10 +158,23 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         && args
             .get_text(layerfs_api::WITH)
             .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
-    let patch = call.name() == "commit.diff"
-        && args
-            .get_text(layerfs_api::WITH)
-            .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
+    let stop = layerfs_api::Stop::new();
+    let signal_guard = if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test
+    {
+        match crate::signals::stop_on_signal(&stop) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
+                    code: "Failed".to_owned(),
+                    message: format!("the signal handler could not start: {error}"),
+                    detail: SdkValue::Null,
+                });
+                return output::refusal(&refusal, switches.detail, text);
+            }
+        }
+    } else {
+        None
+    };
     let (progress, stream) = (switches.progress, switches.stream);
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();
@@ -211,8 +224,15 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             }
         }
     };
-    let outcome =
-        layerfs_api::call_cli(scope.as_ref(), &call.name(), args, parsed.input, &mut send);
+    let outcome = layerfs_api::call_cli_with_stop(
+        scope.as_ref(),
+        &call.name(),
+        args,
+        parsed.input,
+        &mut send,
+        &stop,
+    );
+    drop(signal_guard);
     if is_term && last_progress_len > 0 {
         let mut err = std::io::stderr().lock();
         let _ = write!(err, "\r{}\r", " ".repeat(last_progress_len));

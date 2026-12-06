@@ -27,6 +27,10 @@ pub use run::call::{
     asks_detail, call, call_scoped, call_scoped_with_stop, call_with_stop, close, home, Client,
     DETAIL, WITH,
 };
-pub(crate) use run::call::{call_cli, cli_defers};
+pub(crate) use run::call::{
+    call_cli, call_cli_with_stop, cli_defers, is_cancellable, is_stoppable,
+};
 pub use run::call_json::{call_json, call_json_with_stop, not_run};
-pub use table::{find, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Redact, Run};
+pub use table::{
+    find, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Redact, Run,
+};

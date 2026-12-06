@@ -6,6 +6,7 @@ pub mod help;
 pub mod output;
 pub mod parse;
 pub mod run;
+mod signals;
 pub mod style;
 mod usage_words;
 pub mod view;

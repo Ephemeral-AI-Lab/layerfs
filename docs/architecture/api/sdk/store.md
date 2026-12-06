@@ -129,14 +129,16 @@ Node    await layerfs.store.get(store, { with })
 
 | Answer | Keys |
 | --- | --- |
-| short | `engine`, `state`; when set: `machine`, `url`, `user`, `machines`, `projects`, `projects_count`, `backups`, `op`, `blocked_by`, `reason`, `fix`, `observed_at` |
-| long | `engine, state, machine, url, user, password_saved, password_changed_at, binding, reach, machines, projects, projects_count, backups, op, blocked_by, reason, fix, observed_at, store, profile, synchronous_commit, sqlite_version, created_at, last_transfer` |
+| short | `engine`, `state`; when set: `machine`, `url`, `user`, `machines`, `projects`, `projects_count`, `backups`, `op`, `blocked_by`, `reason`, `fix`, `observed_at`, `last_op`, `leftovers`, `leftover_bytes` |
+| long | `engine, state, machine, url, user, password_saved, password_changed_at, binding, reach, machines, projects, projects_count, backups, op, blocked_by, reason, fix, observed_at, store, profile, synchronous_commit, sqlite_version, created_at, last_transfer, last_op, leftovers, leftover_bytes` |
 | `projects[]` short | each a `project` |
 | `reach` | `at, ok, latency_ms, server_version, error` |
 | `machines[]` short | `machine`; when set: `reached` |
 | `machines[]` long | `machine, reached, reach` |
 | `backups[]` short | `bucket` |
 | `backups[]` long | `bucket, file, sha256, heads_sha256, last, attempt` |
+| `leftovers[]` short | `kind`, `on`; when set: `by`, `at`, `size`, `project`, `copy` |
+| `leftovers[]` long | `kind, on, by, at, size, project, copy` |
 | `--with live` | adds `holders`, `phases`, `behind`, `server_version`, `latency_ms` |
 | `--with stats` | adds `size`, `logical_bytes`, `canonical_bytes`, `stored_bytes`, `metadata_bytes`, `file_bytes`, `reusable_bytes`, `dedupe`, `compression`, `init` |
 | `--with format` | adds `format`: `version`, `latest`, `status`, `fix` |
@@ -170,8 +172,7 @@ fix ([`login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresq
 most 20 names, `projects_count` only when there are more. A `backups` row's
 long form is `bucket, file, sha256, heads_sha256, last, attempt`: `last` the
 last transfer that worked (`{ call, ended_at, size }`), `attempt` the last
-one that did not (`{ call, ended_at, error }`). `last_transfer` is the last
-move.
+one that did not (`{ call, ended_at, error }`). `last_transfer` is the last move. `last_op` (`{ name, phase, at, outcome }`, `at` in ISO-8601 UTC) is the most recently settled Store operation from the record. `leftovers` lists the visible leftover residues (`{ kind, on, by, at, size, project, copy }`), and `leftover_bytes` sums their recorded sizes when any entry carries one (else `null`).
 
 **`--with live`** ([`live.rs`](../../../../control/crates/layerfs-store/src/admin/status/live.rs))
 reads the Store where it lives, starting nothing: a sqlite Store's file,
@@ -799,10 +800,13 @@ phases, sent as each starts with null counts: `check`, `convert`, `verify`,
 no return.
 
 **Stop.** `store.upgrade` takes a per-call stop request (`Events::stopped()`,
-triggered in Node by `{ signal }`) rather than intercepting OS signals:
-`layerfs` CLI exits normally on `SIGINT` or `SIGTERM` (no signal handler).
+triggered in Node by `{ signal }`, and in the `layerfs` CLI by the first
+`SIGINT` or `SIGTERM`; a second signal before answering exits at once with no
+answer).
 Before `commit`, a stop request ends the call with `Stopped` and
-`detail { phase, committed: false, where: null }`, leaving the Store unchanged.
+`detail { phase, committed: false, where }` (`where` is the Store's machine for
+sqlite, or `null` for PostgreSQL or before resolving the Store), leaving the
+Store unchanged (and CLI exits 130).
 Ctrl-D does nothing: the call reads no input. On a worker a stop or cancel is
 the request `store.cancel { op }` on a second connection; on PostgreSQL the
 connection's cancel handle ends the statement, and an `Ok` reply is `upgraded`

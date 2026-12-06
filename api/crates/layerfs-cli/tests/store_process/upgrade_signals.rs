@@ -1,7 +1,8 @@
 //! OS signals and crash recovery during `layerfs store upgrade`:
-//! `layerfs` sets no signal handler, so `SIGINT` and `SIGTERM` terminate
-//! any call cleanly at the OS level, and the next `store upgrade` adopts an
-//! unfinished op left by a killed command (#225 step 4, #804).
+//! stoppable calls block `SIGINT` and `SIGTERM` and translate the first into
+//! the call's per-call stop request (`Stopped` with `{ phase, committed, where }`,
+//! exit 130); a second signal before answering exits immediately without
+//! answering (`128 + signal`). Non-stoppable calls keep the OS default.
 //!
 //! The tests marked INTEGRATION need the store upgrade engine and control
 //! halves (#804 W1, W2) and the frozen fixture
@@ -9,6 +10,8 @@
 //! NOT_RUN and pass.
 use crate::common;
 use common::{layerfs, tempdir, text, LAYERFS};
+use layerfs_home::json;
+use layerfs_protocol::sdk::SdkValue;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use std::fs::{File, OpenOptions};
@@ -92,6 +95,16 @@ fn drain(mut reader: File, mut child: Child) -> (ExitStatus, Vec<u8>) {
             panic!("layerfs did not end within {DEADLINE:?}");
         }
     }
+}
+
+fn last_json(bytes: &[u8]) -> SdkValue {
+    let text = text(bytes);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON line in {text:?}"));
+    json::parse(line).unwrap()
 }
 
 fn signal(child: &Child, which: Signal) {
@@ -190,18 +203,31 @@ fn held(tag: &str, words: &[&str], min_threads: usize, signals: &[Signal]) -> (C
 }
 
 #[test]
-fn cli_calls_including_store_upgrade_terminate_on_os_signal() {
+fn another_call_keeps_the_default_a_signal_ends_it() {
     for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
-        for (kind, words) in [
-            ("get", &["store", "get", "shop", "--json"][..]),
-            ("upgrade", &["store", "upgrade", "shop", "--json"][..]),
-        ] {
-            let tag = format!("default-{kind}-{tag}");
-            let (child, reader) = held(&tag, words, 1, &[which]);
-            let (status, _) = drain(reader, child);
-            assert_eq!(status.signal(), Some(which as i32), "{kind}: {status:?}");
-        }
+        let tag = format!("default-get-{tag}");
+        let (child, reader) = held(&tag, &["store", "get", "shop", "--json"], 1, &[which]);
+        let (status, _) = drain(reader, child);
+        assert_eq!(status.signal(), Some(which as i32), "{status:?}");
     }
+}
+
+#[test]
+fn stoppable_call_blocks_both_signals_and_after_its_answer_they_change_nothing() {
+    let words = ["store", "upgrade", "shop", "--json"];
+    let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT, Signal::SIGTERM]);
+    std::thread::sleep(Duration::from_millis(200));
+    let early = child.try_wait().unwrap();
+    let (status, stderr) = drain(reader, child);
+    assert!(
+        early.is_none(),
+        "the signals ended it: {early:?} {}",
+        text(&stderr).trim()
+    );
+    assert_eq!(status.code(), Some(125), "{status:?} {}", text(&stderr));
+    let refusal = last_json(&stderr);
+    assert_ne!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
+    assert_ne!(refusal.get_text("error"), Some("Unknown"), "{refusal:?}");
 }
 
 // ---- INTEGRATION (#804 W1 + W2 and the fixture) ----
@@ -317,6 +343,92 @@ fn at_failpoint(home: &Path, tag: &str, n: u32) -> (Child, std::os::unix::net::U
         panic!("the failpoint gate {n} was not reached (or sent no readiness line) within {DEADLINE:?}")
     });
     (child, stream)
+}
+
+fn file_bytes(home: &Path) -> Vec<u8> {
+    std::fs::read(home.join("store/fx/store.sqlite")).unwrap()
+}
+
+fn held_at_check(home: &Path, stderr: Stdio) -> Child {
+    let _ = common::run(&mut layerfs(home, &["--version"]));
+    let mut child = layerfs(
+        home,
+        &["store", "upgrade", "fx", "--json", "--progress", "--detail"],
+    )
+    .env("LAYERFS_PROGRESS_JSON", "1")
+    .stdout(Stdio::null())
+    .stderr(stderr)
+    .spawn()
+    .unwrap();
+    wait_held(&mut child, 2, || true);
+    child
+}
+
+#[test]
+fn one_signal_at_check_stops_and_exits_130() {
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let Some(home) = fixture_home(&format!("stop-{tag}")) else {
+            return;
+        };
+        if !built(&home) {
+            return;
+        }
+        let before = file_bytes(&home);
+        let (stderr, reader) = full_pipe(&format!("stop-{tag}"));
+        let child = held_at_check(&home, stderr);
+        signal(&child, which);
+        std::thread::sleep(Duration::from_millis(200));
+        let (status, stderr) = drain(reader, child);
+        let said = text(&stderr);
+        assert_eq!(status.code(), Some(130), "{status:?} {said}");
+        assert!(said.contains(r#"{"phase":"check""#), "{said}");
+        let refusal = last_json(&stderr);
+        assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
+        let detail = refusal.get("detail").unwrap();
+        assert_eq!(detail.get_text("phase"), Some("check"), "{refusal:?}");
+        assert_eq!(
+            detail.get("committed"),
+            Some(&SdkValue::Bool(false)),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            detail.get_text("where"),
+            Some(layerfs_home::names::HOST_MACHINE),
+            "{refusal:?}"
+        );
+        assert!(file_bytes(&home) == before, "the file changed");
+        let out = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+        assert_eq!(text(&out.stdout).trim(), r#"{"outcome":"upgraded"}"#);
+    }
+}
+
+#[test]
+fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() {
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let Some(home) = fixture_home(&format!("second-{tag}")) else {
+            return;
+        };
+        if !built(&home) {
+            return;
+        }
+        let (mut child, _gate) = at_failpoint(&home, &format!("second-{tag}"), 1);
+        signal(&child, which);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "one signal ended it");
+        let sent = Instant::now();
+        signal(&child, which);
+        let out = common::finish(child);
+        assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
+        assert_eq!(out.status.code(), Some(128 + which as i32), "{out:?}");
+        assert!(text(&out.stderr).trim().is_empty(), "{out:?}");
+        let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+        assert_eq!(
+            text(&next.stdout).trim(),
+            r#"{"outcome":"upgraded"}"#,
+            "{}",
+            text(&next.stderr)
+        );
+    }
 }
 
 /// INTEGRATION. A killed command (SIGKILL at the failpoint) leaves the Store

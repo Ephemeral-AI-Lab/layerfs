@@ -30,13 +30,15 @@ layerfs-sandbox = { path = "../../../control/crates/layerfs-sandbox" }
 layerfs-store = { path = "../../../control/crates/layerfs-store" }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
+
 [dev-dependencies]
 # The host worker's PostgreSQL proof (#819 P-B) counts a test role's
 # backends and changes its password: the pinned client the persistence
 # crate already locks, no new version.
 postgres = "=0.19.14"
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
-nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 
 [[test]]
 name = "exec_cancel_forwarded"
