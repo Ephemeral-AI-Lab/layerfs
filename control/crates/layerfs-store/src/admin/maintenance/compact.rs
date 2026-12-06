@@ -290,7 +290,6 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     settle::touch_stoppable(&home, store, Caller::Compact, Some(&stop_flag))
         .map_err(map_stop)
         .inspect_err(note_refusal)?;
-        .inspect_err(note_refusal)?;
     // Dead Store `op`s settle into `last_op` rather than refusing `Unresolved`;
     // a live conflict refuses `Busy`, and `note_refusal` only records bounded
     // refusal metrics without altering what is returned.

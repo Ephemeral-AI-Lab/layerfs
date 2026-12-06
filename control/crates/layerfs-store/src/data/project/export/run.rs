@@ -90,6 +90,12 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
         .ok_or_else(|| refused("NoSuchProject", format!("no project {project}")))?;
     target.record.unblocked()?;
     let (lease, record) = lease::claim(&home, &target.store)?;
+    sweep_dead_staging(&home, &target.store, record.binding());
+    let owner = StagingOwner {
+        home: &home,
+        store: &target.store,
+        binding: record.binding(),
+    };
     let store_ref = record.store_ref()?.clone();
     let worker = match &store_ref {
         StoreRef::Postgres { .. } => None,

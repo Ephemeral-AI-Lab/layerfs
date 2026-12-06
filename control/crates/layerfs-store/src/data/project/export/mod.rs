@@ -6,5 +6,6 @@ mod destination;
 pub(crate) mod run;
 mod walk;
 mod writer;
+pub(crate) use destination::sweep_dead_staging;
 
 pub use run::{in_worker, run, ProjectExport};

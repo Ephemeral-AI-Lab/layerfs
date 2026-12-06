@@ -210,6 +210,9 @@ pub fn upgrade_with(
         }
     })();
     run.end(&outcome);
+    if outcome.is_ok() {
+        crate::data::project::export::sweep_dead_staging(home, store, None);
+    }
     outcome
 }
 

@@ -555,6 +555,7 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     // machine, which holds no lease in this home (#535 §7.4)
     (related.store_idle)(home_dir, name)?;
     crate::admin::open::close::close(&record.postgresql_key(home_dir, name))?;
+    crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
     std::fs::remove_dir_all(paths::store_dir(home_dir, name)).map_err(failed)?;
     login::forget(home_dir, name)?;
     layerfs_home::record::generation::moved(home_dir);
