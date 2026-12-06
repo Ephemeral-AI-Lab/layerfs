@@ -618,7 +618,62 @@ struct MemS3 {
     endpoint: String,
     addr: std::net::SocketAddr,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    head_after_put: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn thread_os_tid() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn wait_until_blocked(
+    tid: &std::sync::atomic::AtomicU64,
+    ready: impl Fn() -> bool,
+    expect_wchan: &[&str],
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let os_tid = tid.load(Ordering::Acquire);
+        if os_tid != 0 && ready() {
+            #[cfg(target_os = "linux")]
+            {
+                let stat_path = format!("/proc/self/task/{os_tid}/stat");
+                let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
+                let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .unwrap_or("");
+                let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
+                if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
+                    return;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = expect_wchan;
+                for _ in 0..1024 {
+                    std::thread::yield_now();
+                }
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "thread did not enter blocked state {expect_wchan:?}"
+        );
+        std::thread::yield_now();
+    }
 }
 
 impl MemS3 {
@@ -640,6 +695,9 @@ impl MemS3 {
         let endpoint = format!("http://{addr}");
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
+        let put_replied_flag = Arc::new(AtomicBool::new(false));
+        let head_after_put = Arc::new(AtomicBool::new(false));
+        let head_after_put_flag = Arc::clone(&head_after_put);
         let objects: Arc<Mutex<HashMap<String, (Vec<u8>, Vec<(String, String)>)>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -712,6 +770,8 @@ impl MemS3 {
                     }
                     let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"e\"\r\nconnection: close\r\n\r\n";
                     let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                    put_replied_flag.store(true, Ordering::Release);
                 } else if method == "HEAD" {
                     let stored = objects.lock().unwrap().get(key).cloned();
                     match stored {
@@ -731,6 +791,10 @@ impl MemS3 {
                                 b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                             );
                         }
+                    }
+                    let _ = stream.flush();
+                    if put_replied_flag.load(Ordering::Acquire) {
+                        head_after_put_flag.store(true, Ordering::Release);
                     }
                 } else if method == "GET" && query.contains("list-type=2") {
                     let xml =
@@ -789,6 +853,7 @@ impl MemS3 {
             endpoint,
             addr,
             done,
+            head_after_put,
             thread: Some(thread),
         }
     }
@@ -883,11 +948,18 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let stop_check = Stop::new();
         let stop_flag = stop_check.share();
+        let check_tid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let check_tid_waiter = std::sync::Arc::clone(&check_tid);
         let stopper = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            wait_until_blocked(
+                &check_tid_waiter,
+                || true,
+                &["nanosleep", "nsleep", "hrtimeout"],
+            );
             stop_flag.store(true, std::sync::atomic::Ordering::Release);
         });
         let started = Instant::now();
+        check_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
         let refused = layerfs_api::call_with_stop(
             Some(root_path),
             "backup.restore",
@@ -1021,7 +1093,13 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
         let stop_new = Stop::new();
         let stop_trigger = stop_new.share();
         let mut took_store = false;
+        let install_tid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let install_tid_ref = std::sync::Arc::clone(&install_tid);
+        let freshcopy_file = paths::store_file(&home, "freshcopy");
+        let freshcopy_rec = paths::store_record(&home, "freshcopy");
+        let mut install_stopper: Option<std::thread::JoinHandle<()>> = None;
         let started_new = Instant::now();
+        install_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
         let refused_new = layerfs_api::call_with_stop(
             Some(root_path),
             "backup.restore",
@@ -1036,12 +1114,19 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
                     took_store = true;
                     store_lock_tx.send(()).unwrap();
                     store_held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                } else if phase == Some("install") {
+                } else if phase == Some("install") && install_stopper.is_none() {
                     let flag = Arc::clone(&stop_trigger);
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(80));
+                    let tid = std::sync::Arc::clone(&install_tid_ref);
+                    let store_file = freshcopy_file.clone();
+                    let store_rec = freshcopy_rec.clone();
+                    install_stopper = Some(std::thread::spawn(move || {
+                        wait_until_blocked(
+                            &tid,
+                            || store_file.is_file() && store_rec.is_file(),
+                            &["nanosleep", "nsleep", "hrtimeout"],
+                        );
                         flag.store(true, std::sync::atomic::Ordering::Release);
-                    });
+                    }));
                 }
             },
             &stop_new,
@@ -1052,6 +1137,10 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
             "elapsed={:?}",
             started_new.elapsed()
         );
+        install_stopper
+            .expect("install phase must start")
+            .join()
+            .unwrap();
         let _ = store_rel_tx.send(());
         lock_holder.join().unwrap();
         assert_eq!(refused_new.code, "Stopped", "{refused_new:?}");
@@ -1145,18 +1234,26 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
     let stop_flag = stop.share();
     let home_for_lock = home.clone();
     let (done_hold_tx, done_hold_rx) = mpsc::channel();
+    let create_tid = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let create_tid_ref = Arc::clone(&create_tid);
+    let head_after_put = Arc::clone(&s3.head_after_put);
     let blocker = std::thread::spawn(move || {
         let key = put_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(key.contains("localshop"), "{key}");
         let _store_lock =
             layerfs_store::admin::record::store::lock(&home_for_lock, "localshop").unwrap();
         gate_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        wait_until_blocked(
+            &create_tid_ref,
+            || head_after_put.load(std::sync::atomic::Ordering::Acquire),
+            &["nanosleep", "nsleep", "hrtimeout"],
+        );
         stop_flag.store(true, std::sync::atomic::Ordering::Release);
         let _ = done_hold_rx.recv_timeout(Duration::from_secs(10));
     });
 
     let started = Instant::now();
+    create_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
     let refused = layerfs_api::call_with_stop(
         Some(root_path),
         "backup.create",
