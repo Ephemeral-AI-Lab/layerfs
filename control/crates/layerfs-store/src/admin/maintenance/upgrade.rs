@@ -547,7 +547,9 @@ pub fn in_worker(
             let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
         })
     });
-    report.map(|report| answer(store, &report)).map_err(refusal)
+    report
+        .map(|report| answer(store, &report))
+        .map_err(|error| refusal(error, "check"))
 }
 
 /// The worker's `store.cancel { op }`: sets the running upgrade's flag and

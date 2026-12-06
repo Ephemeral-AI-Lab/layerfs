@@ -210,9 +210,6 @@ fn run(
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
     crate::data::project::export::sweep_dead_staging(&home, name, record.binding());
-    at(
-        "check",
-    )?;
     let (mut source, mut target_side) = at("check", reach(&home, name, &from, &to))?;
     let args = SdkValue::map([("from", SdkValue::text(&from)), ("to", SdkValue::text(&to))]);
     let op = at("check", Op::begin(call, "check", args))?;

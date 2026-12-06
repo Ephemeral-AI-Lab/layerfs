@@ -22,7 +22,11 @@ fn unfixed(verdict: &Verdict, status: Status, check: &str) {
     assert!(verdict.message.is_some(), "{verdict:?}");
     assert!(verdict.remedy.is_none(), "{verdict:?}");
     if status == Status::Error {
-        assert!(verdict.no_fix_reason.is_some(), "{verdict:?}");
+        let reason = verdict.no_fix_reason.as_deref().expect("no_fix_reason");
+        assert!(
+            !reason.contains("no other call repairs"),
+            "stale no_fix_reason wording: {verdict:?}"
+        );
     }
 }
 
@@ -147,4 +151,75 @@ fn a_running_init_is_not_checked_busy() {
     assert_eq!(verdict.status, Status::NotChecked, "{verdict:?}");
     assert_eq!(verdict.check, Some("project.record"));
     assert_eq!(verdict.reason, Some(Reason::Busy));
+}
+
+#[test]
+fn an_unresolved_init_points_to_rerunning_init_and_not_only_delete() {
+    let home = Home::new("project-unresolved-init");
+    if !native_store(&home.root, "s") {
+        return;
+    }
+    let path = paths::project_record(&home.root, "s", "app");
+    let record = read_record(&path).unwrap().unwrap();
+    let dead_init = SdkValue::map([
+        ("id", t("op-init-dead")),
+        (
+            "name",
+            t(layerfs_store::data::project::record::intent::INIT),
+        ),
+        ("phase", t("install")),
+        ("args", SdkValue::Null),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("started", SdkValue::Int(1)),
+        ("updated", SdkValue::Int(1)),
+        ("uncertain", SdkValue::Bool(true)),
+    ]);
+    write_entity(&path, &with_field(record, "op", dead_init)).unwrap();
+    let verdict = project(&home.root, "s/app");
+    unfixed(&verdict, Status::Error, "project.record");
+    assert_eq!(
+        verdict.message.as_deref(),
+        Some("an operation on s/app stopped part-way")
+    );
+    assert_eq!(verdict.evidence.get_text("reason"), Some("unresolved"));
+    let reason = verdict.no_fix_reason.as_deref().unwrap();
+    assert!(
+        reason.contains("project init")
+            && reason.contains("store compact")
+            && reason.contains("read calls leave `op` untouched"),
+        "{verdict:?}"
+    );
+    assert!(!reason.contains("no other call repairs"), "{verdict:?}");
+}
+
+#[test]
+fn an_unresolved_delete_points_to_rerunning_delete() {
+    let home = Home::new("project-unresolved-delete");
+    if !native_store(&home.root, "s") {
+        return;
+    }
+    let path = paths::project_record(&home.root, "s", "app");
+    let record = read_record(&path).unwrap().unwrap();
+    let dead_delete = SdkValue::map([
+        ("id", t("op-delete-dead")),
+        (
+            "name",
+            t(layerfs_store::data::project::record::intent::DELETE),
+        ),
+        ("phase", t("mark")),
+        ("args", SdkValue::Null),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("started", SdkValue::Int(1)),
+        ("updated", SdkValue::Int(1)),
+        ("uncertain", SdkValue::Bool(true)),
+    ]);
+    write_entity(&path, &with_field(record, "op", dead_delete)).unwrap();
+    let verdict = project(&home.root, "s/app");
+    unfixed(&verdict, Status::Error, "project.record");
+    let reason = verdict.no_fix_reason.as_deref().unwrap();
+    assert!(
+        reason.contains("project delete") && reason.contains("read calls leave `op` untouched"),
+        "{verdict:?}"
+    );
+    assert!(!reason.contains("no other call repairs"), "{verdict:?}");
 }

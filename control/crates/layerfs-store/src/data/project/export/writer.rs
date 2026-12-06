@@ -9,7 +9,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::destination::StagingGuard;
+use super::destination::{StagingGuard, StagingOwner};
 use super::walk::Counts;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -32,8 +32,12 @@ pub(super) struct LocalWriter {
 }
 
 impl LocalWriter {
-    pub(super) fn start(context: &mut Events<'_>, dest: &Path) -> Result<Self> {
-        let guard = StagingGuard::create(dest)?;
+    pub(super) fn start(
+        context: &mut Events<'_>,
+        owner: StagingOwner<'_>,
+        dest: &Path,
+    ) -> Result<Self> {
+        let guard = StagingGuard::create(owner, dest)?;
         let mut writer = Self {
             guard,
             files: 0,

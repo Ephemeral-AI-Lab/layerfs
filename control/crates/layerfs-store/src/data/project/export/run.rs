@@ -22,7 +22,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::history::MAIN;
 use std::path::Path;
 
-use super::destination::check_destination;
+use super::destination::{check_destination, sweep_dead_staging, StagingOwner};
 use super::walk::{pin_snapshot, stream_snapshot, Counts};
 use super::writer::LocalWriter;
 
@@ -105,16 +105,23 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
         },
     };
     let summary = match worker {
-        Some(worker) => {
-            export_on_worker(context, worker, &target, &record, pin, &destination, lease)?
-        }
+        Some(worker) => export_on_worker(
+            context,
+            worker,
+            &target,
+            &record,
+            owner,
+            pin,
+            &destination,
+            lease,
+        )?,
         // a sqlite Store on `native` or a PostgreSQL Store, in this process
         // under the lease
         None => {
             let _lease = lease;
             let open = OpenArgs::of_record(&home, &target.store, &record)?;
             let open = open.with_project(&target.project);
-            export_in_process(context, &open, &target.project, pin, &destination)?
+            export_in_process(context, &open, owner, &target.project, pin, &destination)?
         }
     };
     Ok(build_result(summary))
@@ -144,6 +151,7 @@ fn validate_branch_arg(branch: &str) -> Result<()> {
 fn export_in_process(
     context: &mut Events<'_>,
     open_args: &OpenArgs,
+    owner: StagingOwner<'_>,
     project: &str,
     pin: Pin<'_>,
     dest: &Path,
@@ -156,7 +164,7 @@ fn export_in_process(
         if context.stopped() {
             return Err(stopped(Some("prepare"), false, None));
         }
-        let mut writer = LocalWriter::start(context, dest)?;
+        let mut writer = LocalWriter::start(context, owner, dest)?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             if context.stopped() {
                 return Err(stopped(Some("export"), false, None));
@@ -172,11 +180,13 @@ fn export_in_process(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_on_worker(
     context: &mut Events<'_>,
     mut worker: Worker,
     target: &Target,
     record: &StoreRecord,
+    owner: StagingOwner<'_>,
     pin: Pin<'_>,
     dest: &Path,
     _lease: lease::Lease,
@@ -212,7 +222,7 @@ fn export_on_worker(
         };
         let w = match writer.as_mut() {
             Some(w) => w,
-            None => writer.insert(LocalWriter::start(context, dest)?),
+            None => writer.insert(LocalWriter::start(context, owner, dest)?),
         };
         match part {
             Some(part) => w.write_part(context, part),
@@ -231,7 +241,7 @@ fn export_on_worker(
     let expected = worker_counts(&value)?;
     let w = match writer {
         Some(w) => w,
-        None => LocalWriter::start(context, dest)?,
+        None => LocalWriter::start(context, owner, dest)?,
     };
     let counts = w.finish(context, dest, expected)?;
     Ok(SnapshotSummary {

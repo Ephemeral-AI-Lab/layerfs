@@ -18,7 +18,7 @@ use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::{record::intent, status::live};
 use layerfs_home::names::{ProjectRef, StoreName};
 use layerfs_home::record::intent::FIELD;
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;

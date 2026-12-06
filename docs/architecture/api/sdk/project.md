@@ -261,8 +261,11 @@ size }` (`size` the bytes written); the long form adds `dir_count`,
 
 `destination` must be absent or an empty real folder, outside the home, with
 an existing parent. Everything is written into a private `0700` staging
-folder beside it, then renamed onto it once complete; any failure removes
-this call's staging folder only
+folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
+an exclusive `flock`, owner identity and `(dev, ino)`, then renamed onto it once
+complete; any cooperative failure removes this call's staging folder, and a
+killed export's verified staging folder is swept on the next `project.export`
+or Store maintenance call without touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
 Progress events are `{phase, done, total}`: `prepare`, `export` and
 `finalize`, `done` the bytes written so far and `total` null; `finalize`
