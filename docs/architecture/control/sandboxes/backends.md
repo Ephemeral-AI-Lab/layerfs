@@ -238,7 +238,17 @@ the command's root process exits, stdout and stderr are drained for at most
 `ExecExit.output_held` is `true` if a descendant still held either stream open
 (later output is not returned). Stdin is fed non-blockingly on both backends
 (or `/dev/null` when absent) and stops as soon as the root exits, so stdin over
-64 KiB never blocks the answer on a descendant that inherited it. There is no timeout while the root runs. The exit is the root process's;
+64 KiB never blocks the answer on a descendant that inherited it. There is no
+timeout while the root runs. The thread that waits for the command
+(`layerfs-exec-wait`) starts before the command or its helper does: one the OS
+refuses to start is the command's error with nothing launched (`attempted:
+false`); a failure while registering or preparing the launched process ends what
+it can identify (the command's process group on `process`; the helper, plus the
+command cgroup when running with a slot, on `namespaces`) and reports
+`attempted: true`, while a sink failure in `drive` waits for exit and still
+reports `attempted: true`; `Waiter`'s drop joins that thread so it does not
+outlive the call. The exit is the root
+process's;
 descendants are not signalled when the command answers and keep running in the
 Sandbox until they exit or are ended by `workspace.cancel`,
 `workspace.unmount --force` or `sandbox.remove` (on `process`, a descendant that

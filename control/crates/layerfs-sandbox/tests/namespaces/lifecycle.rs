@@ -2018,7 +2018,7 @@ fn a_commands_view_that_cannot_be_made_ends_the_sandbox_before_its_daemon() {
 
 /// Whether a command that only relies on `host_checks::require_user_namespaces_blocked`
 /// (`user.max_user_namespaces=0` or seccomp filter actions) can run here.
-fn namespaces_available() -> Option<String> {
+pub(crate) fn namespaces_available() -> Option<String> {
     if !nix::unistd::Uid::effective().is_root() {
         return Some("not root".into());
     }

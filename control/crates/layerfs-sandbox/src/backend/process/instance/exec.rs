@@ -18,7 +18,7 @@ use std::{
     io::{self, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 
 impl Sandbox {
@@ -45,7 +45,9 @@ impl Sandbox {
     /// command's stop handle, its process group and leader, before its
     /// output is read; a slot that fails ends the group at once. One that
     /// refuses it as interrupted (a cancel came first) lets the command run
-    /// on to that end, which its exit code then reports.
+    /// on to that end, which its exit code then reports. The thread that
+    /// waits for the command is admitted before the command starts: one the
+    /// OS refuses is the error, with nothing launched.
     pub fn run_in(
         &self,
         request: &ExecRequest,
@@ -77,12 +79,26 @@ impl Sandbox {
                 command.env(name, value);
             }
         }
+        // the waiter is admitted before the command starts: a thread the OS
+        // refuses launches nothing
+        let waiter = streams::Waiter::admit().map_err(|error| self.io(error))?;
         let mut child = command.spawn().map_err(|error| {
             let mut failure = self.io(error);
             failure.attempted = true;
             failure
         })?;
         let pid = child.id();
+        // launched: a failure from here ends the group it leads, once; one
+        // left unnamed would outlive the Sandbox
+        let ended = |mut child: Child, error: io::Error| {
+            if let Ok(group) = process::pid(pid) {
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            let _ = child.wait();
+            let mut failure = self.io(error);
+            failure.attempted = true;
+            failure
+        };
         // named before anything is waited for: the leader is not reaped
         // before the wait below, so it is observable even once it exited
         let named = LocalProcess::observe(pid)
@@ -104,32 +120,22 @@ impl Sandbox {
                 }
                 leader
             }
-            (Err(error), _) | (_, Err(error)) => {
-                // an unnamed group would outlive the Sandbox: it ends here, once
-                if let Ok(group) = process::pid(pid) {
-                    let _ = killpg(group, Signal::SIGKILL);
-                }
-                let _ = child.wait();
-                let mut failure = self.io(error);
-                failure.attempted = true;
-                return Err(failure);
-            }
+            (Err(error), _) | (_, Err(error)) => return Err(ended(child, error)),
         };
-        let out = child.stdout.take();
-        let err = child.stderr.take();
         let input = child.stdin.take().map(streams::Input::Pipe);
-        let driven = streams::drive(
-            child,
-            input,
-            request.stdin.as_deref(),
-            out,
-            stdout,
-            err,
-            stderr,
-        );
+        let driven = match waiter.prepare(&input, &mut child) {
+            Ok(()) => waiter
+                .drive(child, input, request.stdin.as_deref(), stdout, stderr)
+                .map_err(|error| {
+                    let mut failure = self.io(error);
+                    failure.attempted = true;
+                    failure
+                }),
+            Err(error) => Err(ended(child, error)),
+        };
         // a name left behind is harmless: its group is checked again when ended
         let _ = groups::forget_if_empty(self.directory(), leader);
-        let driven = driven.map_err(|error| self.io(error))?;
+        let driven = driven?;
         let status = driven.status;
         let code = status
             .code()

@@ -157,22 +157,47 @@ impl DiagnosticWorker {
                 "diagnostic request exceeds bounded frame",
             ));
         }
-        self.stream.write_all(&request).map_err(|_| {
+        let unsent = |_| {
             refused(
                 "Unknown",
                 "diagnostic send failed after attempt; nothing resent",
             )
-        })?;
-        if let Some((cancelled, socket)) = cancelled.zip(socket) {
-            return std::thread::scope(|scope| {
-                let (done, ended) = mpsc::channel();
-                scope.spawn(move || cancel_request(socket, cancelled, ended));
-                let result = self.read_answer(1024 * 1024, events);
-                drop(done);
-                result
-            });
-        }
-        self.read_answer(maximum, events)
+        };
+        let Some((cancelled, socket)) = cancelled.zip(socket) else {
+            self.stream.write_all(&request).map_err(unsent)?;
+            return self.read_answer(maximum, events);
+        };
+        std::thread::scope(|scope| {
+            let (done, ended) = mpsc::channel();
+            // admitted before the request goes out, and waiting until it
+            // did: a thread the OS refuses is the refusal, with nothing sent
+            let (sent, started) = mpsc::channel();
+            let watcher = std::thread::Builder::new()
+                .name("layerfs-diag-cancel".into())
+                .spawn_scoped(scope, move || {
+                    cancel_request(socket, cancelled, started, ended)
+                });
+            let watcher = match watcher {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    return Err(refused(
+                        "Unavailable",
+                        format!("the diagnostic's cancel watcher could not start ({error}); nothing was sent"),
+                    ))
+                }
+            };
+            let result = self
+                .stream
+                .write_all(&request)
+                .map_err(unsent)
+                .and_then(|()| {
+                    let _ = sent.send(());
+                    self.read_answer(1024 * 1024, events)
+                });
+            drop(done);
+            let _ = watcher.join();
+            result
+        })
     }
 
     fn read_answer(
@@ -231,7 +256,17 @@ impl DiagnosticWorker {
     }
 }
 
-fn cancel_request(mut socket: TcpStream, cancelled: &AtomicBool, ended: mpsc::Receiver<()>) {
+fn cancel_request(
+    mut socket: TcpStream,
+    cancelled: &AtomicBool,
+    started: mpsc::Receiver<()>,
+    ended: mpsc::Receiver<()>,
+) {
+    // the request goes out first: until it did, or the send is given up
+    // (`started` ends), nothing is written here
+    if started.recv().is_err() {
+        return;
+    }
     loop {
         if cancelled.load(Ordering::Relaxed) {
             let _ = socket.set_write_timeout(Some(Duration::from_millis(20)));
