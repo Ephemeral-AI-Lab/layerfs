@@ -12,6 +12,7 @@ from check_product_boundary import (
     RETIRED_PACKAGES,
     crate_directories,
     dependency_violations,
+    fault_feature_violations,
     fuser_source_violations,
     layer_violations,
     production_files,
@@ -123,6 +124,103 @@ class ProductBoundaryTests(unittest.TestCase):
             self.assertTrue(worker_fault_violations(f"{user}[{table}]\n{edge}"), table)
         self.assertTrue(worker_fault_violations(user + '[features]\nfault=["layerfs-api/worker-fault"]\n'))
         self.assertTrue(worker_fault_violations(user + "[features]\nworker-fault=[]\n"))
+
+    def test_daemon_and_store_fault_features_stay_owned_and_off(self):
+        # #214: daemon-fault belongs to layerfs-daemon workspace paths and
+        # layerfs-store-service reclaim; store-fault belongs to
+        # layerfs-persistence upgrade/session and layerfs-store admin/backup.
+        daemon_switch = '#[cfg(feature = "daemon-fault")]\npub mod fault;'
+        for path in (
+            Path("engine/crates/layerfs-daemon/src/workspace/mod.rs"),
+            Path("engine/crates/layerfs-daemon/src/workspace/fault.rs"),
+            Path("engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs"),
+            Path("engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs"),
+        ):
+            self.assertFalse(violations(path, daemon_switch), path)
+            self.assertFalse(violations(path, '#[cfg(not(feature = "daemon-fault"))]\nmod plain;'), path)
+        for path in (
+            Path("engine/crates/layerfs-daemon/src/application/connection/workers.rs"),
+            Path("engine/crates/layerfs-daemon/src/workspace/status/doctor.rs"),
+            Path("engine/crates/layerfs-store-service/src/families/store/mod.rs"),
+            Path("control/crates/layerfs-store/src/admin/fault.rs"),
+        ):
+            self.assertTrue(violations(path, daemon_switch), path)
+        self.assertTrue(
+            violations(
+                Path("engine/crates/layerfs-daemon/src/workspace/fault.rs"),
+                'fn f() -> bool { cfg!(feature = "daemon-fault") }',
+            )
+        )
+        self.assertTrue(
+            violations(
+                Path("engine/crates/layerfs-daemon/src/workspace/fault.rs"),
+                '#[cfg(all(feature = "daemon-fault", feature = "store-fault"))]\nmod mixed;',
+            )
+        )
+
+        store_switch = '#[cfg(feature = "store-fault")]\npub mod fault;'
+        for path in (
+            Path("engine/crates/layerfs-persistence/src/backend/mod.rs"),
+            Path("engine/crates/layerfs-persistence/src/backend/fault.rs"),
+            Path("engine/crates/layerfs-persistence/src/backend/sqlite/upgrade/run.rs"),
+            Path("engine/crates/layerfs-persistence/src/backend/sqlite/session/checkpointer.rs"),
+            Path("engine/crates/layerfs-persistence/src/backend/postgresql/upgrade/run.rs"),
+            Path("engine/crates/layerfs-persistence/src/internals.rs"),
+            Path("control/crates/layerfs-store/src/admin/mod.rs"),
+            Path("control/crates/layerfs-store/src/admin/fault.rs"),
+            Path("control/crates/layerfs-store/src/admin/maintenance/upgrade.rs"),
+            Path("control/crates/layerfs-store/src/admin/open/close.rs"),
+            Path("control/crates/layerfs-store/src/backup/jobs/progress.rs"),
+        ):
+            self.assertFalse(violations(path, store_switch), path)
+        for path in (
+            Path("engine/crates/layerfs-persistence/src/lib.rs"),
+            Path("engine/crates/layerfs-persistence/src/gc/compact.rs"),
+            Path("control/crates/layerfs-store/src/data/project/mod.rs"),
+            Path("api/crates/layerfs-api/src/worker/fault.rs"),
+        ):
+            self.assertTrue(violations(path, store_switch), path)
+
+        reclaim = '[package]\nname="layerfs-store-service"\n[features]\n'
+        self.assertFalse(fault_feature_violations(reclaim + "daemon-fault=[]\n"))
+        self.assertTrue(fault_feature_violations(reclaim + 'default=["daemon-fault"]\n'))
+        self.assertTrue(fault_feature_violations(reclaim + 'other=["daemon-fault"]\n'))
+
+        daemon = '[package]\nname="layerfs-daemon"\n[features]\n'
+        self.assertFalse(fault_feature_violations(daemon + 'daemon-fault=["layerfs-store-service/daemon-fault"]\n'))
+        self.assertTrue(fault_feature_violations(daemon + 'daemon-fault=["layerfs-persistence/store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(daemon + 'default=["daemon-fault"]\n'))
+
+        persistence = '[package]\nname="layerfs-persistence"\n[features]\n'
+        self.assertFalse(fault_feature_violations(persistence + "store-fault=[]\n"))
+        self.assertTrue(fault_feature_violations(persistence + 'default=["store-fault"]\n'))
+
+        store = '[package]\nname="layerfs-store"\n[features]\n'
+        self.assertFalse(fault_feature_violations(store + 'store-fault=["layerfs-persistence/store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(store + 'machine=["store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(store + 'default=["layerfs-persistence/store-fault"]\n'))
+
+        api = '[package]\nname="layerfs-api"\n'
+        self.assertTrue(fault_feature_violations(api + "[features]\nstore-fault=[]\n"))
+        self.assertTrue(fault_feature_violations(api + "[features]\ndaemon-fault=[]\n"))
+        self.assertTrue(
+            fault_feature_violations(api + '[dependencies]\nlayerfs-store={path="../s",features=["store-fault"]}\n')
+        )
+        self.assertTrue(
+            fault_feature_violations(
+                api + '[dev-dependencies]\nlayerfs-daemon={path="../d",features=["daemon-fault"]}\n'
+            )
+        )
+        self.assertTrue(
+            fault_feature_violations(
+                '[workspace]\n[workspace.dependencies]\nlayerfs-daemon={path="d",features=["daemon-fault"]}\n'
+            )
+        )
+        self.assertTrue(
+            fault_feature_violations(
+                '[workspace]\n[workspace.dependencies]\nlayerfs-store={path="s",features=["store-fault"]}\n'
+            )
+        )
 
     def test_overlay_terminology_distinguishes_records_from_temporary_buffers(self):
         path = Path("engine/crates/layerfs-overlay/src/contract/types.rs")

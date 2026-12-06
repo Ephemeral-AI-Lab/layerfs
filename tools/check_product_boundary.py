@@ -16,20 +16,61 @@ IMPL = re.compile(
     r"\b(?:struct|enum|trait|impl|union|static|const|let|if|else|match|loop|while|for)\b|\bmacro_rules\s*!"
 )
 DOC_CODE = re.compile(r"^\s*(?:///|//!)\s*```", re.MULTILINE)
-# The one test-only cargo feature product source may name (layerfs-project#177,
-# #179 E, owner 2026-11-15): the worker's fault switches, in the worker servers'
-# own files and nowhere else: the guest worker's in layerfs-api (`worker/`) and
-# the host worker's in layerfs-store (`admin/host_worker/`, #828). No shipped
-# build turns it on: `worker_fault_violations` refuses a default, or a feature
-# or dependency that turns it on, except layerfs-api's own feature forwarding
-# it to layerfs-store's.
-WORKER_FAULT = "worker-fault"
-WORKER_FAULT_CFG = re.compile(r'feature\s*=\s*"worker-fault"')
-WORKER_FAULT_FILES = {
-    "layerfs-api": ("src/worker/",),
-    "layerfs-store": ("src/admin/host_worker/",),
+# The test-only cargo features product source may name (worker-fault from
+# layerfs-project#177/#179 E/#828; daemon-fault and store-fault from #214). No
+# shipped build turns any of them on: `fault_feature_violations` refuses a
+# default, or a feature or dependency that turns one on, except the declared
+# forward edge from an upper owning crate to its lower owning crate.
+FAULT_FEATURES = {
+    "worker-fault": {
+        "files": {
+            "layerfs-api": ("src/worker/",),
+            "layerfs-store": ("src/admin/host_worker/",),
+        },
+        "forwards": {
+            "layerfs-api": ("layerfs-store/worker-fault",),
+        },
+    },
+    "daemon-fault": {
+        "files": {
+            "layerfs-daemon": (
+                "src/workspace/mod.rs",
+                "src/workspace/fault.rs",
+                "src/workspace/route/",
+                "src/workspace/fuse/",
+                "src/workspace/nfs/",
+                "src/workspace/teardown/",
+            ),
+            "layerfs-store-service": ("src/workspace/owner/reclaim/",),
+        },
+        "forwards": {
+            "layerfs-daemon": ("layerfs-store-service/daemon-fault",),
+        },
+    },
+    "store-fault": {
+        "files": {
+            "layerfs-persistence": (
+                "src/backend/mod.rs",
+                "src/backend/fault.rs",
+                "src/backend/sqlite/upgrade/",
+                "src/backend/sqlite/session/",
+                "src/backend/postgresql/upgrade/",
+                "src/internals.rs",
+            ),
+            "layerfs-store": (
+                "src/admin/mod.rs",
+                "src/admin/fault.rs",
+                "src/admin/maintenance/upgrade.rs",
+                "src/admin/open/close.rs",
+                "src/backup/jobs/",
+            ),
+        },
+        "forwards": {
+            "layerfs-store": ("layerfs-persistence/store-fault",),
+        },
+    },
 }
-WORKER_FAULT_FORWARD = ("layerfs-api", "layerfs-store/worker-fault")
+FAULT_FEATURE_CFGS = {name: re.compile(rf'feature\s*=\s*"{re.escape(name)}"') for name in FAULT_FEATURES}
 UNSAFE = re.compile(r"\bunsafe\b")
 # Names the owner removed for good (2026-12-02): the Commit producer-count
 # variable selected nothing (one producer holds by construction) and must not
@@ -561,44 +602,67 @@ def unsafe_violations(path, source):
     return found
 
 
-def worker_fault_cfg(path, body):
-    """True for a cfg that names only the worker-fault feature, in a worker server's files."""
+def _matches_owned_path(relative, owned):
+    return any(relative.startswith(prefix) if prefix.endswith("/") else relative == prefix for prefix in owned)
+
+
+def fault_feature_cfg(path, body):
+    """True for a cfg naming only one declared fault feature in an owning file."""
     parts = path.parts
-    owned = WORKER_FAULT_FILES.get(crate_name(path))
-    if owned is None or "src" not in parts:
+    if "src" not in parts:
         return False
+    crate = crate_name(path)
     relative = "/".join(parts[parts.index("src") :])
-    if not any(relative.startswith(prefix) for prefix in owned):
-        return False
-    rest, named = WORKER_FAULT_CFG.subn("", body)
-    return named > 0 and not TEST_CFG.search(rest)
+    for feature, spec in FAULT_FEATURES.items():
+        owned = spec["files"].get(crate)
+        if owned is None or not _matches_owned_path(relative, owned):
+            continue
+        rest, named = FAULT_FEATURE_CFGS[feature].subn("", body)
+        if named > 0 and not TEST_CFG.search(rest):
+            return True
+    return False
 
 
-def worker_fault_violations(source):
-    """No default feature and no dependency edge turns the worker-fault feature on."""
+def fault_feature_violations(source, features_to_check=None):
+    """No default feature and no dependency edge turns any fault feature on."""
     manifest = tomllib.loads(source)
-    name = manifest.get("package", {}).get("name")
+    name = manifest.get("package", {}).get("name") or "workspace"
     found = []
     features = manifest.get("features", {})
-    if name not in WORKER_FAULT_FILES and WORKER_FAULT in features:
-        owners = " and ".join(sorted(WORKER_FAULT_FILES))
-        found.append((1, f"{WORKER_FAULT} is the feature of {owners} alone: {name}"))
-    for feature, enabled in features.items():
-        forwarded = (name, *enabled) == WORKER_FAULT_FORWARD and feature == WORKER_FAULT
-        if not forwarded and feature != WORKER_FAULT and any(WORKER_FAULT in item for item in enabled):
-            found.append((1, f"feature {feature} of {name} turns {WORKER_FAULT} on; it is for tests only"))
-        if feature == WORKER_FAULT and enabled and not forwarded:
-            found.append((1, f"feature {feature} of {name} turns on {enabled}; only {WORKER_FAULT_FORWARD[1]}"))
+    checked = FAULT_FEATURES if features_to_check is None else {k: FAULT_FEATURES[k] for k in features_to_check}
+    for fault_name, spec in checked.items():
+        files = spec["files"]
+        forwards = spec["forwards"]
+        if name not in files and fault_name in features:
+            owners = " and ".join(sorted(files))
+            found.append((1, f"{fault_name} is the feature of {owners} alone: {name}"))
+        allowed = forwards.get(name, ())
+        for feature, enabled in features.items():
+            if feature == fault_name:
+                if enabled and tuple(enabled) != allowed:
+                    only = ", ".join(allowed) if allowed else "nothing"
+                    found.append((1, f"feature {feature} of {name} turns on {enabled}; only {only}"))
+            elif any(fault_name in item for item in enabled):
+                found.append((1, f"feature {feature} of {name} turns {fault_name} on; it is for tests only"))
     kinds = ("dependencies", "build-dependencies", "dev-dependencies")
     sections = [manifest.get(key, {}) for key in kinds]
+    workspace_deps = manifest.get("workspace", {}).get("dependencies", {})
+    if isinstance(workspace_deps, dict):
+        sections.append(workspace_deps)
     for target in manifest.get("target", {}).values():
         sections.extend(target.get(key, {}) for key in kinds)
     for section in sections:
         for alias, specification in section.items():
             wanted = specification.get("features", []) if isinstance(specification, dict) else []
-            if any(WORKER_FAULT in item for item in wanted):
-                found.append((1, f"dependency {alias} of {name} turns {WORKER_FAULT} on; it is for tests only"))
+            for fault_name in checked:
+                if any(fault_name in item for item in wanted):
+                    found.append((1, f"dependency {alias} of {name} turns {fault_name} on; it is for tests only"))
     return found
+
+
+def worker_fault_violations(source):
+    """Compatibility wrapper: enforces all declared test-only fault features."""
+    return fault_feature_violations(source)
 
 
 def violations(path, source):
@@ -616,7 +680,7 @@ def violations(path, source):
     for match in ATTR.finditer(source):
         body = match[1].strip()
         if TEST_ATTR.match(body) or (re.match(r"cfg(?:_attr)?\b", body) and TEST_CFG.search(body)):
-            if re.match(r"cfg\b", body) and worker_fault_cfg(path, body):
+            if re.match(r"cfg\b", body) and fault_feature_cfg(path, body):
                 continue
             found.append((source.count("\n", 0, match.start()) + 1, "test-only attribute in product source"))
     for match in CFG_MACRO.finditer(source):
@@ -744,8 +808,14 @@ def main():
     manifests = {root / "Cargo.toml" for root in crate_directories(root) if (root / "Cargo.toml").is_file()}
     packages = {manifest.parent: tomllib.loads(manifest.read_text())["package"]["name"] for manifest in manifests}
     for manifest in sorted(manifests):
-        for line, reason in dependency_violations(manifest.read_text()) + worker_fault_violations(manifest.read_text()):
+        manifest_text = manifest.read_text()
+        for line, reason in dependency_violations(manifest_text) + fault_feature_violations(manifest_text):
             print(f"{manifest.relative_to(root)}:{line}: {reason}")
+            failures += 1
+    root_manifest = root / "Cargo.toml"
+    if root_manifest.is_file():
+        for line, reason in fault_feature_violations(root_manifest.read_text()):
+            print(f"{root_manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     parsed = {
         str(path.relative_to(root)): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
