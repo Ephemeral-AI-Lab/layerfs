@@ -62,15 +62,6 @@ A PostgreSQL Store is not backed up here.
 | Library `push` and `pull` | The same sequences in one process (`push` adds a `statvfs` room check and a 16 MiB manifest bound). Only tests call them; the calls above use the stage step, `pieces::upload` and `load`. | [`object.rs`](../../../../control/crates/layerfs-store/src/backup/copy/object.rs), [`load.rs`](../../../../control/crates/layerfs-store/src/backup/copy/load.rs) |
 | Providers | `Provider` (MinIO, R2) builds every driver from the bucket's record; each Store's remote file is `<store>/store.sqlite` under the bucket's prefix (`store_object`). No 1.1.0 link file (`remotes`, `remote-state/<store>`) is read. | [`registry.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/registry.rs) |
 
-### `backup.test_write`
-
-The explicit write test checks versioning, creates one object conditionally,
-reads its owned version and attempts to delete only that version. Each
-request has a fresh deadline. Cancellation can stop before the PUT or skip
-the read after it. An uncertain PUT still gets one reconciliation read, and
-a known owned version still gets one cleanup attempt. The answer carries
-the key and version, when known, if cleanup remains unconfirmed.
-
 ### `backup.create`
 
 | # | Step | Source |
@@ -88,17 +79,24 @@ the key and version, when known, if cleanup remains unconfirmed.
 | # | Step | Source |
 | --- | --- | --- |
 | 1 | Existing `store/<name>` folder (if present): `store.create`'s kernel guard requires a real `0700` directory of this user (`Unsupported`, `chmod 700` before any staging). Existing Store: refuse PostgreSQL; under the home lock and the Store's lock check `replaceable`: on the machine whose calls run in this process (`macos-host` on macOS and `linux-host` on Linux; `Unsupported` on a host with none), no unfinished operation, this process's open copy closed, no other lease holder or running Sandbox (`store_idle`), heads equal to the link's, no `-wal` or `-shm`. Then hold its lease. A new Store gets a fresh cursor key. | [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs), [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) |
-| 2 | Make `store/.restore-<random>/` with a held `lock` file; first remove older restore folders whose lock can be taken (killed restores). | same, `Staging`, `sweep` |
+| 2 | Settle any dead `Stale` `backup.restore` intent (`settle::touch`), check `replaceable` for an existing Store and clean recorded `restore_staging` leftovers (`settle::clean_restore`). Make `store/.restore-<random>/` with a held `lock` file; first remove older restore folders whose lock can be taken, along with any orphan `store.sqlite` hard link left without a Store record before `record.write` (killed restores). | same, `Staging`, `sweep` |
 | 3 | `load` into it: `installer_user` (daemons' user), make the destination directory `0700` when absent (`install::make_private_directory`), `kernel_guard` on the Store file (a guard refusal removes only the still-empty directory this call's `mkdir` made; installer-user or `mkdir` failure removes nothing), no Store at the target, no sidecars; stat the object and take `layerfs-binding` and `layerfs-sqlite`; download to `<target>.pulling` (0600, create-new) through `pieces::download`. | [`restore.rs` (bucket)](../../../../control/crates/layerfs-store/src/backup/copy/load.rs) |
 | 4 | `verify`: bring the private download to the latest format with the chain `store upgrade` runs (`layerfs_persistence::upgrade::upgrade_sqlite`, #804; a current copy is left as it is; a format the chain does not take, such as schema version 1 or a newer build's, is refused in the engine's words, so a 1.x backup no longer restores), then open the bytes as a Normal Store with that binding and cursor key, close, read heads, require no `-wal`/`-shm` left; `install`: hard link into place. | same |
 | 5 | The binding must be the existing Store's. Read the Store's projects and each one's `main` Branch on a connection of the call's own. | [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs), `projects_in` |
-| 6 | Under the home lock: plan each project's record before the install (rebuilt as `project.init` writes it with `manifest` and `installed` from `main`, binding, cursor key, file length and `layerfs-sqlite` version; complete records kept, incomplete ones completed, no `main` keeps the listing record; an unencodable manifest refuses here). Then `backup::restore::install` re-checks the target's folder with the kernel guard, so a folder that appeared or lost its privacy during the download is refused `Unsupported` with nothing installed. A new Store is hard-linked (never over one that appeared) and recorded; replacing an existing Store takes the Store lock to re-check binding and `replaceable` and rename over, then drops it. `write_link` takes the Store lock on its own; `Records::write` writes the planned project records and removes records of absent projects under the home lock alone. The staging folder goes when the call ends. | [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs), [`restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs), [`connect.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/connect.rs) |
+| 6 | Under the home lock: plan each project's record before the install (rebuilt as `project.init` writes it with `manifest` and `installed` from `main`, binding, cursor key, file length and `layerfs-sqlite` version; complete records kept, incomplete ones completed, no `main` keeps the listing record; an unencodable manifest refuses here). Record `op` (`restore`, `install`, `uncertain: true`) with `op.args.staged` (`dev`, `ino`) and link metadata before `install`. Then `backup::restore::install` re-checks the target's folder with the kernel guard, so a folder that appeared or lost its privacy during the download is refused `Unsupported` with nothing installed. A new Store is hard-linked (never over one that appeared) and recorded with `op`; replacing an existing Store takes the Store lock to re-check binding and `replaceable` and rename over, then drops it. Next `Records::write` writes the planned project records and removes records of absent projects under the home lock, and `ended::finished` drops `op` and sets the bucket link in one Store record write. The staging folder goes when the call ends. | [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs), [`restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs), [`ended.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/ended.rs) |
 
 The download, its checks and reading the Store's projects run before the home
 lock; the home lock covers planning each project's record (without the Store
-lock), the install (taking the Store lock only to re-check and rename over an
-existing Store), `write_link` (which takes the Store lock separately) and
-writing the project records (without the Store lock). A restore opens the bytes
+lock), recording `install` `op`, the install (taking the Store lock only to re-check and rename over an
+existing Store), writing the project records (without the Store lock) and
+`ended::finished` (dropping `op` and writing the link under the Store lock).
+When a `backup.restore` is interrupted and settled later by `store get --with live`
+(`settle::touch` -> `restore::settle`), `store.sqlite`'s `(dev, ino)` is compared
+against `op.args.staged` (falling back to heads on legacy records): before
+install it drops `op` and writes `attempt`, while after install it rebuilds
+project records via `projects_in_diagnostic` + `Records::write`, writes the link
+from `op.args` (keeping any previous link on legacy records without transfer metadata) and drops `op`, recording `restore_staging` in `leftovers`.
+A restore opens the bytes
 with the Normal profile (WAL, `synchronous=NORMAL`), the only SQLite Store
 profile; Durable execution is `NOT_RUN — disabled by owner until explicit
 reauthorization`.
@@ -144,7 +142,7 @@ Bucket errors map to call refusals: `Uncertain` is `Unknown`, `Invalid` is
 | Restore: a Store appeared, vanished or was replaced during the download | `Exists`, `NotFound`, `Conflict` | same |
 | Stats per listing | 64 (`MAX_LIST_STATS`); further copies show no sha256 or heads (`unknown`) | [`list.rs`](../../../../control/crates/layerfs-store/src/backup/copy/list.rs) |
 | Local space | Create: the snapshot beside the Store, plus a second copy in the caller for a worker's Store. Restore: one copy in the staging folder | [`step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs), [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs) |
-| Left by a killed call | `<store>.backup` and `store/<s>/backup.staging`: recorded as `backup_staged` in `leftovers` by `ended::settle` / `ended::create_failed` when a backup fails or is killed past `check` without unstaging, and removed lazily by the next `backup.create`, `store.move` or `store.remove` (`settle::unstage_backup`, `settle::clean`). A create killed after its upload replaced the object: the link's `sending` names that copy, and the next create replaces it. `store/.restore-*/`: removed by the next restore. Incomplete multipart uploads: removed with the provider's tools | same, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs) |
+| Left by a killed call | `<store>.backup` and `store/<s>/backup.staging`: recorded as `backup_staged` in `leftovers` by `ended::settle` / `ended::create_failed` when a backup fails or is killed past `check` without unstaging, and removed lazily by the next `backup.create`, `store.move` or `store.remove` (`settle::unstage_backup`, `settle::clean`). A create killed after its upload replaced the object: the link's `sending` names that copy, and the next create replaces it. `store/.restore-*/` (and any orphan hard link left before `record.write`): recorded as `restore_staging` in `leftovers` on settle and removed by `sweep` on the next `backup.restore` or maintenance call (`store.move`, `store.remove`). Incomplete multipart uploads: removed with the provider's tools | same, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs) |
 | Object, request, part and manifest limits | per provider | [Buckets](buckets.md) |
 
 ## Demonstration

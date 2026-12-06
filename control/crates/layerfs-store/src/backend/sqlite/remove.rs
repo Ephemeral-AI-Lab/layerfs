@@ -141,6 +141,13 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     }
     let _lock = layerfs_home::lock::home::take(home)?;
     let _store = store::lock(home, name)?;
+    if store::StoreRecord::read(home, name)?.is_some_and(|r| {
+        crate::admin::record::settle::leftovers(&r)
+            .iter()
+            .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
+    }) {
+        crate::backup::jobs::restore::sweep(&home.join("store"));
+    }
     remove_store_dir(home, name)?;
     Ok(answer(name, Vec::new()))
 }
@@ -220,6 +227,12 @@ fn forget_on_nameless(
             .filter(|l| l.on != machine)
             .map(|l| l.on)
             .collect();
+    if crate::admin::record::settle::leftovers(&now)
+        .iter()
+        .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
+    {
+        crate::backup::jobs::restore::sweep(&home.join("store"));
+    }
     remove_store_dir(home, name)?;
     let on = layerfs_machine::record::machine::MachineRecord::read(home, machine)?;
     let mut left = vec![match on.is_some_and(|record| record.nameless()) {

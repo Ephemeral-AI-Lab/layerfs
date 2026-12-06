@@ -1,10 +1,13 @@
 //! Settle and lazy leftover cleanup for Store operations: decides dead intents
-//! without byte deletion and cleans non-compaction leftovers in maintenance calls.
+//! from record, compaction status, or local file truth (`backup.restore` reads
+//! the local Store catalog when installed), and cleans non-compaction leftovers
+//! in maintenance calls.
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord, LEFTOVERS};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{begin, ended, step_on};
 use crate::backend::sqlite::step_request::StoreStep;
+use crate::data::project::record::restored::Records;
 use crate::Related;
 use layerfs_home::disk::{self, paths, with_field};
 use layerfs_home::record::intent::{self as op, Op, Standing};
@@ -23,6 +26,8 @@ pub enum Kind {
     Partial,
     /// Staged backup snapshot (`store.sqlite.backup` or `backup.staging`).
     BackupStaged,
+    /// Interrupted `backup.restore` staging folder (`store/.restore-*`).
+    RestoreStaging,
     /// Interrupted compaction artifacts beside the Store (`<store>.compact*`).
     Compaction,
 }
@@ -33,6 +38,7 @@ impl Kind {
             Self::StoreCopy => "store_copy",
             Self::Partial => "partial",
             Self::BackupStaged => "backup_staged",
+            Self::RestoreStaging => "restore_staging",
             Self::Compaction => "compaction",
         }
     }
@@ -42,6 +48,7 @@ impl Kind {
             "store_copy" => Some(Self::StoreCopy),
             "partial" => Some(Self::Partial),
             "backup_staged" => Some(Self::BackupStaged),
+            "restore_staging" => Some(Self::RestoreStaging),
             "compaction" => Some(Self::Compaction),
             _ => None,
         }
@@ -81,10 +88,10 @@ impl Leftover {
     }
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct Settled {
     pub(crate) record: StoreRecord,
     pub(crate) left: Vec<Leftover>,
+    pub(crate) projects: Option<Records>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +101,7 @@ pub(crate) enum Caller {
     Compact,
     Upgrade,
     Backup,
+    Restore,
     LiveRead,
 }
 
@@ -239,24 +247,26 @@ pub(crate) fn remove_leftover(record: StoreRecord, by: &str) -> StoreRecord {
 }
 
 pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
-    let mut items = leftovers(&record);
+    let mut items = raw_leftovers(&record);
     let before = items.len();
-    items.retain(|item| item.kind != kind);
+    let kind_name = kind.as_str();
+    items.retain(|item| item.get_text("kind") != Some(kind_name));
     if items.len() == before {
         record
     } else {
-        with_leftovers(record, &items)
+        with_raw_leftovers(record, items)
     }
 }
 
 pub(crate) fn remove_backup_staged(home: &Path, store: &str, on: &str) -> Result<()> {
     let _store = store::lock(home, store)?;
     let now = StoreRecord::of(home, store)?;
-    let mut entries = leftovers(&now);
+    let mut entries = raw_leftovers(&now);
     let before = entries.len();
-    entries.retain(|item| !(item.kind == Kind::BackupStaged && item.on == on));
+    let kind_name = Kind::BackupStaged.as_str();
+    entries.retain(|item| !(item.get_text("kind") == Some(kind_name) && item.get_text("on") == Some(on)));
     if entries.len() != before {
-        with_leftovers(now, &entries).write(home)?;
+        with_raw_leftovers(now, entries).write(home)?;
     }
     Ok(())
 }
@@ -268,6 +278,7 @@ pub(crate) fn decide(home: &Path, record: &StoreRecord, op: &Op) -> Result<Optio
     match op.name() {
         name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
         intent::BACKUP => crate::backup::jobs::ended::settle(record, op),
+        intent::RESTORE => crate::backup::jobs::restore::settle(home, record, op),
         intent::COMPACT => crate::admin::maintenance::compact::settle(home, record, op),
         intent::UPGRADE => crate::admin::maintenance::upgrade::settle(record, op),
         _ => Ok(None),
@@ -305,18 +316,22 @@ fn apply_settled(
             None => (current, settled.left),
         }
     };
-    apply_locked_record(home, record, left)
+    apply_locked_record(home, record, left, None)
 }
 
 fn apply_locked(home: &Path, settled: Settled) -> Result<StoreRecord> {
-    apply_locked_record(home, settled.record, settled.left)
+    apply_locked_record(home, settled.record, settled.left, settled.projects)
 }
 
 fn apply_locked_record(
     home: &Path,
     record: StoreRecord,
     left: Vec<Leftover>,
+    projects: Option<Records>,
 ) -> Result<StoreRecord> {
+    if let Some(projects) = projects {
+        projects.write(home)?;
+    }
     let mut record = record.without(op::FIELD);
     for item in left {
         record = add_leftover(record, item);
@@ -325,8 +340,8 @@ fn apply_locked_record(
     Ok(record)
 }
 
-/// Settles only intents whose existing step-2 clearing caller owns them,
-/// leaving `Unresolved` blocking unchanged until step 3.
+/// Settles only dead intents whose caller clears them in step 2; `Unresolved`
+/// intents stay on the record until their own clearing call runs.
 fn settles_now(op: &Op, caller: Caller) -> bool {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE {
         return false;
@@ -349,6 +364,14 @@ fn settles_now(op: &Op, caller: Caller) -> bool {
             Standing::Unresolved => matches!(caller, Caller::Backup | Caller::LiveRead),
             Standing::Running => false,
         },
+        intent::RESTORE => match standing {
+            Standing::Running => false,
+            Standing::Stale => matches!(
+                caller,
+                Caller::Restore | Caller::Move | Caller::Remove | Caller::LiveRead
+            ),
+            Standing::Unresolved => caller == Caller::LiveRead,
+        },
         intent::COMPACT => caller == Caller::Compact,
         intent::UPGRADE => {
             standing == Standing::Stale
@@ -367,7 +390,9 @@ fn settles_now(op: &Op, caller: Caller) -> bool {
 
 /// Settles any dead intent that `caller` clears now, deciding outside the
 /// Store lock (because compaction status may query a worker) and applying under
-/// the Store lock only while `op.id()` still matches.
+/// the Store lock only while `op.id()` still matches; `backup.restore` takes
+/// the home lock before the Store lock because settling it may write project
+/// records.
 pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRecord> {
     let record = StoreRecord::of(home, store)?;
     let Some(op) = record.op() else {
@@ -375,6 +400,21 @@ pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRec
     };
     if !settles_now(&op, caller) {
         return Ok(record);
+    }
+    if op.name() == intent::RESTORE {
+        let _home = layerfs_home::lock::home::take(home)?;
+        let _store = store::lock(home, store)?;
+        let current = StoreRecord::of(home, store)?;
+        let Some(cur_op) = current
+            .op()
+            .filter(|cur| cur.id() == op.id() && settles_now(cur, caller))
+        else {
+            return Ok(current);
+        };
+        let Some(settled) = decide(home, &current, &cur_op)? else {
+            return Ok(current);
+        };
+        return apply_locked(home, settled);
     }
     let Some(settled) = decide(home, &record, &op)? else {
         return Ok(record);
@@ -396,6 +436,7 @@ fn same_residue_group(a: Kind, b: Kind) -> bool {
             Kind::StoreCopy | Kind::Partial,
             Kind::StoreCopy | Kind::Partial
         ) | (Kind::BackupStaged, Kind::BackupStaged)
+            | (Kind::RestoreStaging, Kind::RestoreStaging)
             | (Kind::Compaction, Kind::Compaction)
     )
 }
@@ -475,9 +516,7 @@ fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
         let Some(on) = entry.get_text("on") else {
             return true;
         };
-        !(on == item.on
-            && (kind == item.kind || (item.kind == Kind::StoreCopy && kind == Kind::Partial)))
-    });
+        !(on == item.on && (kind == item.kind || (item.kind == Kind::StoreCopy && kind == Kind::Partial)))
     });
     if entries.len() != before {
         with_raw_leftovers(record, entries)
@@ -595,6 +634,19 @@ fn clean_items(
             now.write(home)?;
             continue;
         }
+        if item.kind == Kind::RestoreStaging {
+            let _home = layerfs_home::lock::home::take(home)?;
+            crate::backup::jobs::restore::sweep(&home.join("store"));
+            let _store = store::lock(home, store)?;
+            let mut now = StoreRecord::of(home, store)?;
+            check_held(&now, store, held)?;
+            if last_item && held.is_some_and(|h| now.op().is_some_and(|cur| cur.id() == h.id())) {
+                now = now.without(op::FIELD);
+            }
+            now = remove_pending_entry(now, item);
+            now.write(home)?;
+            continue;
+        }
         let machine = current.machine()?;
         // Never delete the copy on the machine the Store record currently names.
         if machine == item.on {
@@ -677,6 +729,18 @@ pub(crate) fn clean(home: &Path, store: &str, related: Related) -> Result<()> {
     let initial = StoreRecord::of(home, store)?;
     initial.unheld()?;
     let items = pending_cleanups(&initial);
+    clean_items(home, store, related, None, &items)
+}
+
+/// Deletes recorded `RestoreStaging` leftovers on `store`, leaving remote move
+/// residues (`StoreCopy`, `Partial`) for `store.move` / `store.remove`.
+pub(crate) fn clean_restore(home: &Path, store: &str, related: Related) -> Result<()> {
+    let initial = StoreRecord::of(home, store)?;
+    initial.unheld()?;
+    let items: Vec<Pending> = pending_cleanups(&initial)
+        .into_iter()
+        .filter(|item| item.kind == Kind::RestoreStaging)
+        .collect();
     clean_items(home, store, related, None, &items)
 }
 

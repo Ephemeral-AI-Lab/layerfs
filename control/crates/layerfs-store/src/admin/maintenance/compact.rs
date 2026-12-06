@@ -185,6 +185,7 @@ pub(crate) fn settle(
         Ok(Some(Settled {
             record: record.clone().without(layerfs_home::record::intent::FIELD),
             left,
+            projects: None,
         }))
     };
     let Ok(store_ref) = record.store_ref() else {

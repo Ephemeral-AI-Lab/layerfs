@@ -75,6 +75,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
         return Ok(Some(Settled {
             record: cleared,
             left,
+            projects: None,
         }));
     }
     if machine == to {
@@ -94,6 +95,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
         return Ok(Some(Settled {
             record: cleared,
             left,
+            projects: None,
         }));
     }
     Ok(None)
@@ -202,12 +204,7 @@ fn collect_recorded(record: &StoreRecord, machine: &str, found: &mut Vec<Leftove
                 }
             }
             Kind::Partial => {}
-            Kind::BackupStaged | Kind::Compaction => {
-                continue;
-            }
-        }
-            }
-            Kind::Partial => {}
+            Kind::BackupStaged | Kind::RestoreStaging | Kind::Compaction => continue,
         }
         let from = if item.on != machine {
             machine.to_owned()

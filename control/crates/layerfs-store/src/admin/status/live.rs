@@ -14,9 +14,10 @@
 //! found wrong ([`state::SEEN`]) changed, which moves the home's
 //! generation; `observed_at` goes to the observation file, which does not.
 //! A backup or a restore whose owner is gone with its outcome unknown is
-//! settled here: a backup changes nothing in the Store and a restore
-//! installs by one rename, so the read drops the `op` and writes what was
-//! tried to the link's `attempt` ([`crate::admin::status::get::ATTEMPT`]).
+//! settled here: `backup.restore` settles via `settle::touch` (rebuilding
+//! project records and writing the link if installed via `rename` or
+//! `hard_link`, else writing [`crate::admin::status::get::ATTEMPT`]);
+//! `backup.create` drops `op` and writes `attempt`.
 use crate::admin::record::intent;
 use crate::admin::record::settle::{self as record_settle, Caller};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
@@ -136,8 +137,9 @@ fn compacting(record: &StoreRecord, compaction: &SdkValue) -> Option<State> {
     }
 }
 
-/// Settles a dead `backup.create` (via `settle::touch`) or an unresolved
-/// `backup.restore` on Store `store`, returning the current record.
+/// Settles a dead `backup.create` or `backup.restore` (via `settle::touch`),
+/// or falls back to dropping `op` and writing `attempt` for legacy
+/// `settled_by_read` operations on Store `store`, returning the current record.
 fn settle(home: &Path, store: &str, record: StoreRecord) -> Result<StoreRecord> {
     if record.op().is_none() {
         return Ok(record);
@@ -168,10 +170,7 @@ fn settle(home: &Path, store: &str, record: StoreRecord) -> Result<StoreRecord> 
             ("at", SdkValue::Int(now_ms())),
             (
                 "error",
-                SdkValue::text(format!(
-                    "its outcome is not known: its process ended in phase {}",
-                    op.phase()
-                )),
+                SdkValue::text(crate::backup::jobs::ended::attempt_message(&op)),
             ),
         ]);
         let fields = with_field(link.to_record().clone(), ATTEMPT, tried);

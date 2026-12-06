@@ -264,10 +264,19 @@ staged and again under the home lock before the install. Progress phases:
 records of projects it lacks are removed
 ([`record/restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs)).
 It writes only after a complete, checked download, and the install is one
-rename under the home lock. A restore whose reply is lost while it replaces
-a Store leaves it `broken` `unresolved` until `layerfs store get <store>
---with live` settles it; a killed restore's staging folder is removed by the
-next restore
+rename (for an existing Store) or hard link plus record write (for a new Store)
+under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
+holding `(dev, ino)` plus the link metadata) before `install` and writing
+project records before `ended::finished` drops `op` and writes the link. A
+restore stopped at `install` leaves `op` on the record (`broken` `unresolved`
+until `layerfs store get <store> --with live` settles it); `restore::settle`
+compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
+to heads comparison on older records): before install it drops `op` and writes
+`attempt`, and after install it rebuilds project records from the local Store's
+catalog (`projects_in_diagnostic`), writes the link from `op.args` and drops
+`op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
+or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
+also removes any orphan hard link left between `hard_link` and `record.write`
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
 
 | Refusal | When |

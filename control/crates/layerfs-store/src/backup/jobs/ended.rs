@@ -43,6 +43,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
         return Ok(Some(Settled {
             record: settled,
             left: Vec::new(),
+            projects: None,
         }));
     }
     let bucket = op.args().get_text("bucket").map(str::to_owned);
@@ -65,6 +66,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     Ok(Some(Settled {
         record: settled,
         left,
+        projects: None,
     }))
 }
 
@@ -171,4 +173,16 @@ pub(crate) fn create_failed(
         }
         found
     });
+}
+
+/// The attempt error recorded when a gone owner left `op` unsettled.
+pub(crate) fn attempt_message(op: &Op) -> String {
+    if op.uncertain() {
+        format!(
+            "its outcome is not known: its process ended in phase {}",
+            op.phase()
+        )
+    } else {
+        format!("its process ended in phase {}", op.phase())
+    }
 }

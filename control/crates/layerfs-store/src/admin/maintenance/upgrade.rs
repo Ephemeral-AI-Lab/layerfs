@@ -202,6 +202,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     Ok(Some(Settled {
         record: record.clone().without(layerfs_home::record::intent::FIELD),
         left: Vec::new(),
+        projects: None,
     }))
 }
 
