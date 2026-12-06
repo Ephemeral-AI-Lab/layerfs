@@ -36,8 +36,8 @@ never both.
 | `reason` | When |
 | --- | --- |
 | `timeout` | its budget or the worker request's deadline ran out |
-| `busy` | an operation holds it, or admission refused the read |
-| `lost` | the probe's or the worker's reply did not arrive or could not be read |
+| `busy` | an operation holds it, admission refused the read, or the OS refused the thread that would have checked it (a machine's walk, a daemon's subtree in a worker) |
+| `lost` | the probe's or the worker's reply did not arrive or could not be read; in a worker, a daemon's probe thread ended by a panic; a daemon probe whose own socket deadline thread the OS refused to start, with nothing sent to it |
 | `incomplete` | a bounded read stopped before the end (mount holders past 64 rows) |
 | `cancelled` | Ctrl-C or an SDK abort ended the walk first |
 

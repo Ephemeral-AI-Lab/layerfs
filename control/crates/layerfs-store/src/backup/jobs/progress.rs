@@ -10,6 +10,8 @@
 //! succeeded when it returns its result, never before.
 use crate::backup::bucket::progress::{observe, Progress, INTERVAL};
 use layerfs_home::reply::events::Events;
+use layerfs_home::reply::outcome::refused;
+use layerfs_protocol::sdk::SdkRefusal;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -127,21 +129,31 @@ impl Shown {
     /// Runs `work`, one transfer through the bucket library, on a thread
     /// of its own that reports to this call; this thread sends the
     /// reports every [`INTERVAL`] and once more when `work` ends, however
-    /// it ends. A panic in `work` is resumed here. Nothing is retried.
+    /// it ends. A panic in `work` is resumed here. The thread is admitted
+    /// before the transfer: one the OS refuses is `Unavailable`, and none
+    /// of `work` runs. Nothing is retried.
     pub fn transfer<T: Send>(
         &mut self,
         events: &mut Events<'_>,
         work: impl FnOnce() -> T + Send,
-    ) -> T {
+    ) -> Result<T, SdkRefusal> {
         let recorder = Arc::new(Recorder::default());
         let reporting: Arc<dyn Progress> = recorder.clone();
         std::thread::scope(|scope| {
             // dropped when `work` returns or unwinds
             let (running, ended) = mpsc::channel::<()>();
-            let worker = scope.spawn(move || {
-                let _running = running;
-                observe(reporting, work)
-            });
+            let worker = std::thread::Builder::new()
+                .name("layerfs-backup-xfer".into())
+                .spawn_scoped(scope, move || {
+                    let _running = running;
+                    observe(reporting, work)
+                })
+                .map_err(|error| {
+                    refused(
+                        "Unavailable",
+                        format!("the transfer did not start: its thread did not start ({error})"),
+                    )
+                })?;
             while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(INTERVAL) {
                 for update in recorder.take() {
                     self.send(events, update);
@@ -150,9 +162,9 @@ impl Shown {
             for update in recorder.take() {
                 self.send(events, update);
             }
-            worker
+            Ok(worker
                 .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         })
     }
 }

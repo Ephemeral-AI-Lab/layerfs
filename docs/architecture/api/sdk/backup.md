@@ -224,6 +224,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
+| `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
 | `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` settles it |
 
 ### backup.restore
@@ -281,6 +282,7 @@ never unhidden) and no Store that hides a path: back it up again first.
 | `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download |
 | `Exists` | a Store of that name was made during the download |
 | `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
+| `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
 
 ### backup.doctor
 

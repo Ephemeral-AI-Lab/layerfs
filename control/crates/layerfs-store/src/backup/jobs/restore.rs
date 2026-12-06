@@ -183,7 +183,7 @@ fn run(
     let loaded = shown
         .transfer(events, || remote::load(driver, file, &staged, cursor))
         // the cause alone: what the load left is in `staging`, removed below
-        .map_err(|failure| refused("Failed", failure.cause))?;
+        .and_then(|loaded| loaded.map_err(|failure| refused("Failed", failure.cause)))?;
     let record = match (existing, &identity) {
         (Some(record), Some(identity)) => {
             if loaded.binding != identity.binding {

@@ -111,8 +111,8 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 | Helper | Bound | Source |
 | --- | --- | --- |
 | `Guest::exec`, `script` | 60 s | [`setup/guest.rs`](../../../../control/crates/layerfs-machine/src/setup/guest.rs) |
-| `Guest::copy_in` / `copy_out` (one `tar` stream / one `cat`, never buffered whole) | 600 s | same |
-| `tool::run`: runs once, keeps 1 MiB per stream, a timeout is `Unknown` | per call | [`setup/tool.rs`](../../../../control/crates/layerfs-machine/src/setup/tool.rs) |
+| `Guest::copy_in` / `copy_out` (one `tar` stream / one `cat`, never buffered whole); the unpacker's stderr reader starts before either process, so a thread the OS refuses is `Failed` with nothing started | 600 s | same |
+| `tool::run`: runs once, keeps 1 MiB per stream, a timeout is `Unknown`; its stream threads start before the command, so a thread the OS refuses is `Failed` with nothing started | per call | [`setup/tool.rs`](../../../../control/crates/layerfs-machine/src/setup/tool.rs) |
 | `tool::within`: every command a probe starts ends by its deadline, killed with its process group | caller's | same |
 | `tool::detach`: a helper reparented to init, stderr to a log, pid returned | 10 s to start | same |
 | `vm::call`, `checked`: one provider CLI call | 30 s; 120 s create; 300 s boot | [`setup/vm.rs`](../../../../control/crates/layerfs-machine/src/setup/vm.rs) |
@@ -174,7 +174,7 @@ It serves until `machine.stop`: it never stops by itself
 | Byte values | travel raw in attached frames, never base64; a plain frame's `{"base64": ..}` still reads as bytes | [`guest/frame.rs`](../../../../control/crates/layerfs-machine/src/route/guest/frame.rs) |
 | Oversize frame | `TooLarge` from its length, before its body is read; a malformed attached frame `Failed` | same |
 | Concurrency | one thread per connection; one request per connection; no cap on connections ([below](#one-connection-never-stops-the-worker)) | [`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs) |
-| Diagnostic connection | an allowlisted hello and ping (`doctor.sandbox`, `store.diagnose`) under one absolute deadline; never starts a worker | [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
+| Diagnostic connection | an allowlisted hello and ping (`doctor.sandbox`, `store.diagnose`) under one absolute deadline; never starts a worker. The cancel watcher of a cut `store.diagnose` audit starts before its request goes out: a thread the OS refuses is `Unavailable`, nothing sent | [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
 
 | Outcome | Error | Request sent? |
 | --- | --- | --- |
@@ -255,6 +255,7 @@ Nothing here is a retry: no request is read twice and none is resent.
 | After the answer | the worker waits at most 30 s for the caller's close, once | `Wire::answer` |
 | Panic | `catch_unwind` around each connection. One line `<op> panicked: <message>` (300 characters at most; never arguments, a secret or a request), then the connection closes with no answer: `Unknown` (layerfs-project#179 D7) | `connection::serve` |
 | Panic, read-only | `worker.ping`, `network.inspect`, `machine.images`, `store.reach`, `store.format`, `doctor.sandbox`, `store.diagnose` and `inspect` answer `Failed` instead, only if no frame was started after the request | `ops::READ_ONLY` |
+| Verify cancel watcher | A cut `store.diagnose` audit starts its cancel watcher before the audit runs; a thread the OS refuses answers `Unavailable` and runs no audit | [`worker/connection.rs`](../../../../api/crates/layerfs-api/src/worker/connection.rs) `verify_until_cancelled` |
 
 **No connection cap, and no bound on frame memory** (decided in
 layerfs-project#177). A cap must make a connection wait, never refuse it
@@ -309,7 +310,7 @@ it in the worker server's files alone and refuses a manifest that enables it.
 | any other call | dials `worker.json` once; none recorded or no answer is `Unavailable` naming `layerfs machine start`; nothing is started; later steps of one operation reuse the endpoint | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
 | `machine.stop` | refused `InUse` while Sandboxes are recorded; stops worker and VM, removes `worker.json` | [`start.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/start.rs) |
 | idle | nothing: a worker has no idle stop | [`route/mod.rs`](../../../../control/crates/layerfs-machine/src/route/mod.rs) |
-| `machine.get --with live` (and `machine.list --with live`) | the provider is asked of the VM alone, then one hello to the recorded worker within 2 s: a running kernel whose worker does not answer (or with none recorded) is `broken` with `not_answering`, one of another build `outdated`; a bare connect is not enough, since a forward accepts with no worker. The platform's own `status` (`setup/calls.rs`, hello `{"ready":true}` within 2 s) says the same for its other callers: `Status::reason` is `not_answering` for a running kernel whose worker does not answer, never `stopped` | [`live.rs`](../../../../control/crates/layerfs-machine/src/status/live.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `hello_within`, [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) |
+| `machine.get --with live` (and `machine.list --with live`) | the provider is asked of the VM alone, then one hello to the recorded worker within 2 s: a running kernel whose worker does not answer (or with none recorded) is `broken` with `not_answering`, one of another build `outdated`; a bare connect is not enough, since a forward accepts with no worker. The platform's own `status` (`setup/calls.rs`, hello `{"ready":true}` within 2 s) says the same for its other callers: `Status::reason` is `not_answering` for a running kernel whose worker does not answer, never `stopped`; a probe thread the OS refuses to start leaves that machine `unknown`, its message saying so | [`live.rs`](../../../../control/crates/layerfs-machine/src/status/live.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `hello_within`, [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) |
 
 ## Reach (`reach.rs`)
 
@@ -746,8 +747,10 @@ worker). It hands the startup lock to the worker as its stdin
 and does not wait: the worker keeps the lock until all three endpoints are
 bound and private, then points stdin at `/dev/null`, so concurrent first
 calls start one worker and a worker that dies first frees the lock. The
-caller never waits for the child; a caller that lives on reaps it on a
-thread. The spawn costs the call about 0.3 ms on Linux and 0.7 ms on macOS
+caller never waits for the child; a caller that lives on reaps it on
+a thread, started before the worker is spawned: one the OS refuses records a
+failed start and starts no worker. The spawn costs the call about 0.3 ms on
+Linux and 0.7 ms on macOS
 (#833 attribution); the worker is ready about 1 ms (Linux) or 6 ms (macOS)
 after it, so the next call is routed.
 

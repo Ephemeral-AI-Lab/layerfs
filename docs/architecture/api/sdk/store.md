@@ -805,9 +805,9 @@ cancel request, and an `Ok` reply is `upgraded` whatever was asked.
 | `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open | the call that releases it, when known |
 | `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or old-build mount rows are live | |
 | `Unresolved` | an earlier upgrade's outcome is not known and its owner is gone | `fix: layerfs store upgrade <store>` (it adopts and settles it) |
-| `Unavailable` | the Store's machine is stopped, or its worker is of another build | as for `store.compact` |
+| `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
-| `Failed` | a check before COMMIT failed (named), or cancelled (`detail.code: "Cancelled"`) | |
+| `Failed` | a check before COMMIT failed (named), cancelled (`detail.code: "Cancelled"`), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |
 | `Unknown` | a lost reply, a killed process or a second signal; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
 
 ```console

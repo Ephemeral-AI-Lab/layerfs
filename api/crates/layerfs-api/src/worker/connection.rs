@@ -208,7 +208,9 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
     wire.answer(&frame, waits.close);
 }
 
-/// Monitors the request's read half while the operation sends progress.
+/// Monitors the request's read half while the operation sends progress. The
+/// watcher is admitted before `run`: one the OS refuses is the operation's
+/// refusal, and `run` is not started.
 fn verify_until_cancelled(
     mut socket: TcpStream,
     run: impl FnOnce() -> layerfs_home::reply::outcome::Outcome,
@@ -231,23 +233,33 @@ fn verify_until_cancelled(
         }
         let watched = cancelled.clone();
         let finished_ref = &finished;
-        scope.spawn(move || {
-            while !finished_ref.load(Ordering::Relaxed) {
-                match socket.read(&mut [0u8; 1]) {
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    _ => {
-                        watched.store(true, Ordering::Relaxed);
-                        break;
+        // admitted before `run`; a refused start is the refusal, and the
+        // cloned socket went with the watcher's closure
+        if let Err(error) = std::thread::Builder::new()
+            .name("layerfs-verify-cancel".into())
+            .spawn_scoped(scope, move || {
+                while !finished_ref.load(Ordering::Relaxed) {
+                    match socket.read(&mut [0u8; 1]) {
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        _ => {
+                            watched.store(true, Ordering::Relaxed);
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            })
+        {
+            return Err(refused(
+                "Unavailable",
+                format!("could not start the verify cancellation watcher ({error})"),
+            ));
+        }
         let _finished = Finish(&finished);
         layerfs_home::cancel::with_flag(cancelled, run)
     })

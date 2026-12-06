@@ -302,11 +302,20 @@ pub(super) fn observe(
                     address: endpoint.address,
                     secret: endpoint.secret,
                 });
-                std::thread::spawn(move || {
-                    drop(send.send((index, probe(&spec, endpoint.as_ref(), stop))));
-                });
-                found.push(Some(Err(late.clone())));
-                waiting += 1;
+                let started = std::thread::Builder::new()
+                    .name("layerfs-machine-live".into())
+                    .spawn(move || {
+                        drop(send.send((index, probe(&spec, endpoint.as_ref(), stop))));
+                    });
+                // a probe the OS refused is unknown, as one that did not answer
+                let why = match started {
+                    Ok(_started) => {
+                        waiting += 1;
+                        late.clone()
+                    }
+                    Err(error) => format!("its probe could not start: {error}"),
+                };
+                found.push(Some(Err(why)));
             }
             (Err(why), _) | (_, Err(why)) => found.push(Some(Err(why.message))),
         }

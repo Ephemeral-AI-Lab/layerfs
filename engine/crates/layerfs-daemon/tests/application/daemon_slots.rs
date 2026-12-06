@@ -772,3 +772,137 @@ fn reclaim_closes_the_named_worker_and_answers_invalid_on_mismatch() {
         other => panic!("mismatched reclaim was not refused: {other:?}"),
     }
 }
+
+/// Why this host cannot deny the daemon a thread: only Linux's `prlimit`
+/// sets another process's limit from here, and the kernel exempts root and
+/// holders of `CAP_SYS_ADMIN` or `CAP_SYS_RESOURCE` from `RLIMIT_NPROC`.
+fn nproc_unavailable() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return Some("only Linux counts a non-root process's threads".into());
+    }
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|line| line.starts_with(name))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .nth(if name == "Uid:" { 2 } else { 1 })
+            })
+            .map(str::to_owned)
+    };
+    if field("Uid:").as_deref() == Some("0") {
+        return Some("root is exempt from RLIMIT_NPROC".into());
+    }
+    let exempt = (1 << 21) | (1 << 24);
+    if field("CapEff:")
+        .and_then(|caps| u64::from_str_radix(&caps, 16).ok())
+        .is_some_and(|caps| caps & exempt != 0)
+    {
+        return Some("CAP_SYS_ADMIN or CAP_SYS_RESOURCE is exempt from RLIMIT_NPROC".into());
+    }
+    let named = Command::new("prlimit")
+        .args(["--pid", &std::process::id().to_string()])
+        .output();
+    if !named.is_ok_and(|named| named.status.success()) {
+        return Some("no prlimit to set the daemon's limit".into());
+    }
+    None
+}
+
+/// `pid`'s `RLIMIT_NPROC`, soft and hard, as `prlimit` names them.
+fn nproc(pid: u32) -> (String, String) {
+    let text = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("Max processes"))
+        .unwrap();
+    let mut words = line.split_whitespace().skip(2).map(str::to_owned);
+    (words.next().unwrap(), words.next().unwrap())
+}
+
+/// Sets `pid`'s `RLIMIT_NPROC` to `soft` and `hard`.
+fn set_nproc(pid: u32, soft: &str, hard: &str) {
+    let set = Command::new("prlimit")
+        .arg(format!("--pid={pid}"))
+        .arg(format!("--nproc={soft}:{hard}"))
+        .output()
+        .expect("prlimit runs");
+    assert!(
+        set.status.success(),
+        "prlimit --pid={pid} --nproc={soft}:{hard}: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+}
+
+/// A control worker the OS refused to start (layerfs-project#213): its
+/// connection closes before any byte of a hello, its slot is released and
+/// the refusal is recorded; the same daemon process serves on once threads
+/// are admitted.
+#[test]
+fn thread_limit_a_worker_the_os_refused_closes_its_connection_before_the_hello() {
+    if let Some(reason) = nproc_unavailable() {
+        eprintln!("NOT_RUN thread_limit: {reason}");
+        return;
+    }
+    let mut daemon = start("thread-limit", 10_000, 60_000, 60_000);
+    let before = capacity(daemon.address);
+    let pid = daemon.child.id();
+    let (soft, hard) = nproc(pid);
+    set_nproc(pid, "1", &hard);
+    let mut refused = TcpStream::connect_timeout(&daemon.address, Duration::from_secs(2)).unwrap();
+    refused
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 64];
+    let at = Instant::now();
+    let read = refused.read(&mut byte);
+    let took = at.elapsed();
+    // lifted before anything is asserted: a failure leaves no limited daemon
+    set_nproc(pid, &soft, &hard);
+    let stderr = fs::read_to_string(&daemon.stderr).unwrap();
+    eprintln!("refused connection: {read:?} after {took:?}; daemon said:\n{stderr}");
+    assert!(
+        matches!(read, Ok(0)),
+        "the daemon wrote to the connection or kept it: {read:?}"
+    );
+    assert!(took < Duration::from_secs(3), "the close waited: {took:?}");
+    assert!(
+        daemon.child.try_wait().unwrap().is_none(),
+        "the daemon ended over a refused thread"
+    );
+    assert!(!stderr.contains("panic"), "{stderr}");
+    assert!(stderr.contains("dropped before completion"), "{stderr}");
+
+    drop(hello(daemon.address));
+    let after = capacity(daemon.address);
+    eprintln!("capacity before the refusal: {before:?}\nafter it: {after:?}");
+    assert_eq!(
+        (after.admission.pool_vacant, after.admission.pool_running),
+        (before.admission.pool_vacant, before.admission.pool_running)
+    );
+    assert_eq!(
+        after.retained.recorded,
+        before.retained.recorded + 1,
+        "{after:?}"
+    );
+    let kept = &after.retained.failures[before.retained.failures.len()..];
+    assert_eq!(kept.len(), 1, "{after:?}");
+    let record = &kept[0];
+    eprintln!("retained by the refused worker: {record:?}");
+    assert_eq!(record.class, "pool", "{record:?}");
+    assert!(record.owner.contains("layerfs-control-"), "{record:?}");
+    assert_eq!(
+        (
+            record.received_bytes,
+            record.request.as_deref(),
+            record.reply_sent
+        ),
+        (None, None, false),
+        "{record:?}"
+    );
+    assert!(
+        record.cause.contains("dropped before completion"),
+        "{record:?}"
+    );
+}
