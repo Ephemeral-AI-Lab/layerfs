@@ -781,3 +781,106 @@ fn a_move_to_the_machine_already_holding_the_store_still_clears_an_intent_that_n
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn shop_file(home: &Path) -> PathBuf {
+    paths::store_file(home, "shop")
+}
+
+fn shop_incoming(home: &Path) -> PathBuf {
+    let mut path = shop_file(home).as_os_str().to_owned();
+    path.push(".incoming");
+    PathBuf::from(path)
+}
+
+/// A same-target recovery that cannot reach the machine keeps the
+/// `Unresolved` intent (#225 step 2): the Store stays broken, a read and the
+/// opposite move stay refused, and the target's copy is not deleted.
+#[test]
+fn a_same_target_recovery_that_cannot_reach_keeps_the_intent_unresolved() {
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let back = [
+        ("store", t("shop")),
+        ("machine", t(layerfs_home::names::HOST_MACHINE)),
+    ];
+    let op = stopped_at(&home, "store.move", &push, "record");
+    assert_eq!(op.get_text("phase"), Some("install"));
+    assert!(shop_file(&home).exists() && shop_file(&guest).exists());
+    // `box` stops answering: the host cannot read its record
+    let worker = paths::worker_record(&home, "box");
+    let saved = read_record(&worker).unwrap().unwrap();
+    std::fs::remove_file(&worker).unwrap();
+    let failed = call(&home, "store.move", &push);
+    let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
+    let blocked = read(&home);
+    // `box` answers again; the opposite move must not clear the intent either
+    write_record(&worker, &saved).unwrap();
+    let opposite = call(&home, "store.move", &back);
+    eprintln!(
+        "failed={failed:?}; state={:?}; reason={:?}; read={blocked:?}; opposite={opposite:?}",
+        status.get_text("state"),
+        status.get_text("reason")
+    );
+    let intent = record(&home).get("op").cloned();
+    let kept = shop_file(&guest).exists();
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::remove_dir_all(&guest).unwrap();
+    assert_eq!(failed.unwrap_err().0, "Unavailable");
+    assert_eq!(
+        (status.get_text("state"), status.get_text("reason")),
+        (Some("broken"), Some("unresolved"))
+    );
+    assert_eq!(intent, Some(op));
+    assert_eq!(blocked.unwrap_err().0, "Unresolved");
+    assert_eq!(opposite.unwrap_err().0, "Unresolved");
+    assert!(kept);
+}
+
+/// A pull that failed at install because the path already held an unrelated
+/// Store file keeps that file (#225 step 2): the next pull deletes only
+/// `store.sqlite.incoming` and refuses `Exists` again.
+#[test]
+fn a_pull_that_meets_an_unrelated_store_file_refuses_again_and_keeps_it() {
+    let (home, guest) = home_with_shop();
+    let pull = [
+        ("store", t("shop")),
+        ("machine", t(layerfs_home::names::HOST_MACHINE)),
+    ];
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    call_ok(&home, "store.create", &[("name", t("spare"))]);
+    let unrelated = paths::store_file(&home, "spare");
+    let target = shop_file(&home);
+    let first = layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "store.move",
+        map(&pull),
+        &mut |event| {
+            if event.get("progress").and_then(|p| p.get_text("phase")) == Some("install") {
+                assert!(!target.exists());
+                std::fs::copy(&unrelated, &target).unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(first.code, "Exists");
+    assert!(shop_incoming(&home).exists());
+    let kept = std::fs::read(&target).unwrap();
+    let again = call(&home, "store.move", &pull);
+    let unrelated_kept = std::fs::read(&target).ok().as_deref() == Some(kept.as_slice());
+    let incoming_left = shop_incoming(&home).exists();
+    let source_kept = shop_file(&guest).exists();
+    eprintln!(
+        "first={}; again={again:?}; unrelated_kept={unrelated_kept}; incoming_left={incoming_left}; source_kept={source_kept}",
+        first.code
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::remove_dir_all(&guest).unwrap();
+    assert_eq!(again.unwrap_err().0, "Exists");
+    assert!(unrelated_kept);
+    assert!(!incoming_left);
+    assert!(source_kept);
+}
