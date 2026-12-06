@@ -90,12 +90,17 @@ full per-call table is "Where each call runs" in [Control](../README.md).
 A live exclusive `op` refuses every lease, Store call and new operation (`Busy`),
 this process included. Every Store operation that writes `op` settles its end
 through [`intent.rs`](../../../../control/crates/layerfs-store/src/admin/record/intent.rs)
-(`finish` / `finish_with` on success, `end_refusal` on refusal): a cooperative
-`Stopped` settles `op` (at the reported `phase`) into
-`last_op { name, phase, at, outcome: "stopped" }`, an uncertain outcome
-(`Unknown` or `store.move`'s `record` failure) leaves `op` unowned and
-`uncertain: true`, and an ordinary refusal drops `op` (or restores `previous`)
-without writing `last_op`. A dead Store `op` (whether certain or `uncertain: true`)
+(`finish` / `finish_with` on success, `end_refusal` on refusal, with `store.move`
+and `store.remove` routing through
+[`sqlite::family::ended_with`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs)):
+a cooperative `Stopped` settles `op` (at the reported `phase`) into
+`last_op { name, phase, at, outcome: "stopped" }`, an ordinary refusal drops
+`op` (or restores `previous`) without writing `last_op`, and an uncertain
+outcome (`Unknown` or `store.move`'s non-`Stopped` `record` failure) marks `op`
+`uncertain: true` (`intent::leave` clears `owner` on paths that call it—directly
+or via `intent::end_refusal` for `store.upgrade`, `store.compact`, `backup.create`,
+and `backup.restore`—whereas `sqlite::family::ended_with` for `store.move` and
+`store.remove` saves `op.as_uncertain()` and preserves `owner`). A dead Store `op` (whether certain or `uncertain: true`)
 does not block calls or make the Store `broken` `unresolved`; instead, the next
 call that takes or uses the Store's record settles it under the Store's lock into
 `last_op { name, phase, at, outcome: "stopped" }` alongside any implied
