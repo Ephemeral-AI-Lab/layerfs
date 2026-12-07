@@ -86,6 +86,7 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
     let mut stopped = Vec::new();
     let mut skipped = Vec::new();
     let mut native_attempt = None;
+    let mut provider_attempted = false;
     let attempted = (|| -> Result<()> {
         // no provider holds the machine (`native`): no VM to stop, so each
         // Sandbox's runtime on the host's own OS is stopped from here
@@ -140,9 +141,10 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
                 return Err(refusal);
             }
         } else {
-            phases
-                .run_alive("stop", || layerfs_machine::platform::stop_force(&spec))
-                .map_err(refusal)?;
+            let outcome =
+                phases.run_alive("stop", || layerfs_machine::platform::stop_force(&spec))?;
+            provider_attempted = true;
+            outcome.map_err(refusal)?;
             for sandbox in &sandboxes {
                 mark(home, sandbox, true)?;
                 stopped.push(sandbox.name().to_owned());
@@ -161,7 +163,7 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
         // one being signalled is uncertain; a provider stop covers them all.
         let uncertain = match spec.kind.provided() {
             false => native_attempt.is_some(),
-            true => error.code != "Unsupported" || !stopped.is_empty(),
+            true => (provider_attempted && error.code != "Unsupported") || !stopped.is_empty(),
         };
         // Recording the outcome must not replace the stop's own refusal: a
         // failure here is reported beside it.

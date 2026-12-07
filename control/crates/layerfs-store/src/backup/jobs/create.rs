@@ -180,7 +180,7 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
             };
             events.run_alive("snapshot", || {
                 crate::backend::sqlite::family::step(&home, exec, &frame)
-            })?
+            })??
         };
         if events.stopped() {
             return Err(stopped(Some("snapshot"), false, Some(&machine)));

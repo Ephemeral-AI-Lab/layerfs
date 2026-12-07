@@ -94,22 +94,30 @@ fn take_down(
         return Err(stopped);
     }
     let op = super::boot::enter(&home, name.as_str(), op, "delete", &mut phases)?;
-    if let Err(error) = phases.run_alive("delete", || adapters::remove(&spec)) {
-        // an unknown outcome says so in the record; a refused one leaves it as it was
-        let _lock = home::take(&home)?;
-        if error.code == Code::Unknown {
-            let op = op.as_uncertain().unowned();
-            let message = SdkValue::text(&error.message);
-            record.with_op(&op).with("error", message).write(&home)?;
-            op.log_uncertain(&home, "machine", name, &error.message);
-            return Err(with_fix(
-                refusal(error),
-                format!("layerfs machine remove {}", shell_word(name.as_str())),
-            ));
-        } else {
-            record.write(&home)?;
+    match phases.run_alive("delete", || adapters::remove(&spec)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            // an unknown outcome says so in the record; a refused one leaves it as it was
+            let _lock = home::take(&home)?;
+            if error.code == Code::Unknown {
+                let op = op.as_uncertain().unowned();
+                let message = SdkValue::text(&error.message);
+                record.with_op(&op).with("error", message).write(&home)?;
+                op.log_uncertain(&home, "machine", name, &error.message);
+                return Err(with_fix(
+                    refusal(error),
+                    format!("layerfs machine remove {}", shell_word(name.as_str())),
+                ));
+            } else {
+                record.write(&home)?;
+            }
+            return Err(refusal(error));
         }
-        return Err(refusal(error));
+        Err(refusal) => {
+            let _lock = home::take(&home)?;
+            record.write(&home)?;
+            return Err(refusal);
+        }
     }
     let _lock = home::take(&home)?;
     std::fs::remove_dir_all(paths::machine_dir(&home, name)).map_err(failed)?;

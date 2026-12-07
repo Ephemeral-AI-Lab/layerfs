@@ -39,7 +39,11 @@ impl<'e, 'a> Phases<'e, 'a> {
     }
 
     /// Runs blocking `work` while emitting keepalive heartbeats in `phase`.
-    pub fn run_alive<T: Send>(&mut self, phase: &str, work: impl FnOnce() -> T + Send) -> T {
+    pub fn run_alive<T: Send>(
+        &mut self,
+        phase: &str,
+        work: impl FnOnce() -> T + Send,
+    ) -> Result<T, SdkRefusal> {
         self.events.run_alive(phase, work)
     }
 
