@@ -47,6 +47,30 @@ const LEFTOVER: Form = Form::of(
     &["kind", "on", "by", "at", "size", "project", "copy"],
 );
 
+/// The keys of the `live` section.
+const LIVE_KEYS: [&str; 6] = [
+    "holders",
+    "phases",
+    "behind",
+    "server_version",
+    "latency_ms",
+    "gc_audit",
+];
+
+/// The `gc_audit` page of the `live` section: its rows and whether more
+/// follow; the long form adds where the page starts and its size. An empty
+/// first page says nothing, so a `live` section with nothing else to say
+/// stays out of the short form (R4 F10).
+const GC_AUDIT: Form = Form::of(
+    &[],
+    &["items", "has_more"],
+    &["items", "page", "limit", "has_more"],
+);
+
+/// The `live` section: every key only when it is news.
+const LIVE: Form =
+    Form::of(&[], &LIVE_KEYS, &LIVE_KEYS).parts(&[("gc_audit", Part::Rows(&GC_AUDIT))]);
+
 /// The rows inside a Store's answer.
 const PARTS: &[(&str, Part)] = &[
     ("projects", Part::Scalars("project")),
@@ -128,17 +152,7 @@ pub(crate) const CALL: Call = call(
 )
 .form(&FORM)
 .with(&[
-    Section::own(
-        "live",
-        &[
-            "holders",
-            "phases",
-            "behind",
-            "server_version",
-            "latency_ms",
-            "gc_audit",
-        ],
-    ),
+    Section::own("live", &LIVE_KEYS).shaped(&LIVE),
     Section::own(
         "stats",
         &[

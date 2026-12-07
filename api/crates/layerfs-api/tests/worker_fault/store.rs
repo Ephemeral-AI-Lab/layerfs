@@ -142,6 +142,62 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     placed.remove();
 }
 
+/// C1: a worker compaction stopped once its first phase came back sends
+/// one `store.cancel`; a worker that never answers it holds nothing of the
+/// call. The run the cancel never reached finishes, and the call answers
+/// what the worker gave, long before the cancel would be answered, with no
+/// `op` left on the Store's record.
+#[test]
+fn a_stopped_compaction_answers_though_its_cancel_is_never_answered() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (placed, faults) = with("compact-cancel", Faults::default());
+    let folder = worker_store::folder(&placed.scratch, 4096);
+    worker_store::init(&placed.home, "web", &folder).0.unwrap();
+    until(Duration::from_secs(5), "the Init's connections", || {
+        faults.serving_now() == 0
+    });
+    // the cancel would run only after far longer than the call may take
+    faults.on("store.cancel", OpFault::Hang(Duration::from_secs(90)));
+    let (answer, answered) = std::sync::mpsc::channel();
+    let (home, seen) = (placed.home.clone(), faults.clone());
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        layerfs_home::disk::open(&home).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let raised = stop.clone();
+        let mut sink = |event: SdkValue| {
+            let phase = event.get("progress").and_then(|p| p.get_text("phase"));
+            if phase.is_some() && !raised.swap(true, Ordering::SeqCst) {
+                // the stop, then its cancel standing in the worker, before
+                // the run's answer is read
+                until(Duration::from_secs(5), "the cancel's connection", || {
+                    seen.serving_now() >= 2
+                });
+            }
+        };
+        let mut events = layerfs_home::reply::events::Events::with_stop(
+            &mut sink,
+            layerfs_home::reply::events::Stop::from_flag(stop),
+        );
+        let outcome =
+            layerfs_store::admin::maintenance::compact::compact(&home, &mut events, "shop");
+        let _ = answer.send(outcome);
+    });
+    let bound = Duration::from_secs(30);
+    let outcome = match answered.recv_timeout(bound) {
+        Ok(outcome) => outcome,
+        Err(why) => panic!("store.compact did not answer within {bound:?}: {why:?}"),
+    };
+    let report = outcome.expect("the run the cancel never reached");
+    assert!(report.get_text("outcome").is_some(), "{report:?}");
+    assert!(started.elapsed() < bound, "{:?}", started.elapsed());
+    let record = layerfs_home::disk::read_record(&paths::store_record(&placed.home, "shop"))
+        .unwrap()
+        .expect("Store shop's record");
+    assert!(record.get("op").is_none(), "{record:?}");
+    placed.remove();
+}
+
 #[test]
 fn a_lost_init_names_its_copy_and_its_delete_removes_it() {
     let (placed, faults) = with("lostinit", Faults::default());

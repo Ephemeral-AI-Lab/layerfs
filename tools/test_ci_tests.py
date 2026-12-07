@@ -41,6 +41,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
             self.assertNotIn((package, name), ci_tests.NIGHTLY)
         groups = list(ci_tests.featured_groups())
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
+        self.assertIn(("layerfs-cli", "store-fault", "--test stage_stop"), groups)
         self.assertIn(("layerfs-daemon", "daemon-fault", "--test daemon_fault --test daemon_fault_fuse"), groups)
         self.assertIn(("layerfs-persistence", "store-fault", "--test store_fault"), groups)
         self.assertIn(("layerfs-store", "store-fault", "--test store_fault"), groups)

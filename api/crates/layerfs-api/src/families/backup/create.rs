@@ -4,7 +4,7 @@ use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store::backup::bucket::connect::{create, BackupCreate};
+use layerfs_store::backup::bucket::connect::{create_with, BackupCreate};
 
 /// Its answer: the file and its size.
 const FORM: Form = Form::of(
@@ -51,5 +51,6 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         file: text("file"),
     };
     let (home, events) = context.parts();
-    create(home, events, &request)
+    let related = layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE);
+    create_with(home, events, &request, related)
 }

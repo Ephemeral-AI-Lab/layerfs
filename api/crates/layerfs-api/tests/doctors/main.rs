@@ -1,5 +1,6 @@
 mod home_machine;
 mod nodes;
+mod read_only;
 #[path = "../support/root.rs"]
 mod root;
 mod sandbox;

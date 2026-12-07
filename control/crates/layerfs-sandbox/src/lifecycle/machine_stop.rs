@@ -355,7 +355,12 @@ fn update(
 /// child machines) on the next write call that reaches `name`, aligned with
 /// `force_stop` settlement: provider `Stopped`/`Missing` (or ended native
 /// processes) marks each unchanged-runtime Sandbox `machine_stopped: true`,
-/// while a still-running machine leaves them as they are.
+/// while a still-running machine leaves them as they are. The provider is
+/// asked with no lock held, so the machine records are written only if
+/// they did not change since they were read (else `Conflict`, nothing
+/// written: a `machine start` that finished meanwhile stays `running`),
+/// and the Sandboxes are marked only then (B2). A mark that fails is the
+/// call's (S4).
 pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
     use std::time::{Duration, Instant};
     const CHECK: Duration = Duration::from_secs(10);
@@ -379,6 +384,13 @@ pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
     if machine.op().is_some_and(|op| op.owner_alive()) {
         return Ok(());
     }
+    let targets: Vec<&str> = std::iter::once(name)
+        .chain(hosted.iter().map(String::as_str))
+        .collect();
+    let mut probed = Vec::with_capacity(targets.len());
+    for target in &targets {
+        probed.push(MachineRecord::read(home, target)?.map(|record| record.to_record().clone()));
+    }
     let Ok(spec) = machine_spec(home, &machine) else {
         return Ok(());
     };
@@ -388,7 +400,7 @@ pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
                 native_runtime(home, sandbox),
                 Ok(Native::Stopped | Native::NeverStarted)
             ) {
-                let _ = mark(home, sandbox, true);
+                mark(home, sandbox, true)?;
             }
         }
         return Ok(());
@@ -403,11 +415,20 @@ pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
     ) {
         return Ok(());
     }
-    for sandbox in &unknown {
-        let _ = mark(home, sandbox, true);
-    }
     let _home = lock::take(home)?;
-    for target in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
+    for (target, probed) in targets.iter().zip(&probed) {
+        let current = MachineRecord::read(home, target)?;
+        if current.as_ref().map(|record| record.to_record()) != probed.as_ref() {
+            return Err(refused(
+                "Conflict",
+                format!(
+                    "machine {target} changed while its provider was asked; \
+                     its Sandboxes keep their unknown machine stop"
+                ),
+            ));
+        }
+    }
+    for target in &targets {
         if let Some(current) = MachineRecord::read(home, target)? {
             if current.op().is_some_and(|op| op.owner_alive()) {
                 continue;
@@ -419,6 +440,9 @@ pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
                     .write(home)?;
             }
         }
+    }
+    for sandbox in &unknown {
+        mark(home, sandbox, true)?;
     }
     Ok(())
 }

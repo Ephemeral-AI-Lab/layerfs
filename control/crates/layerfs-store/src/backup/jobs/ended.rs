@@ -14,6 +14,7 @@ use crate::admin::record::store::{self, StoreRecord};
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{now_ms, with_field};
 use layerfs_home::record::intent::Op;
+use layerfs_home::record::settle::Decision;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -22,17 +23,10 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Decides a dead owner's `backup.create` intent from record truth without
 /// byte I/O, recording `attempt` and `BackupStaged` when past `check`.
-pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<settle::Settled>> {
-    if op.owner_alive() || op.phase() == intent::WORKER_CLOSE || op.name() != intent::BACKUP {
-        return Ok(None);
-    }
+pub(crate) fn settle(record: &StoreRecord, op: &Op) -> settle::Decided {
     let mut settled = record.clone().without(layerfs_home::record::intent::FIELD);
     if op.phase() == "check" && !op.uncertain() {
-        return Ok(Some(settle::Settled {
-            record: settled,
-            left: Vec::new(),
-            projects: None,
-        }));
+        return Ok(Decision::Before(settle::Settled::kept(&settled)));
     }
     let bucket = op.args().get_text("bucket").map(str::to_owned);
     if let Some((bucket, link)) = bucket.and_then(|b| settled.link(&b).map(|link| (b, link))) {
@@ -52,7 +46,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<settle::Set
             });
         }
     }
-    Ok(Some(settle::Settled {
+    Ok(Decision::Before(settle::Settled {
         record: settled,
         left,
         projects: None,
@@ -62,7 +56,8 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<settle::Set
 /// The create `op` is about to send the copy of `file` (`bytes`, `sha256`)
 /// through `bucket`: the link names it as `sending`
 /// ([`crate::backup::copy::link::SENDING`]) before the first upload request,
-/// while the record still holds `op`.
+/// while the record still holds `op`, and the record's `op` becomes `op`
+/// (at `upload`) in the same write.
 pub fn sending(
     home: &Path,
     store: &str,
@@ -91,7 +86,10 @@ pub(crate) fn sending_stoppable(
         return Ok(());
     }
     let link = StoreLink::with_sending(found.link(bucket), file, bytes, sha256);
-    found.with_link(bucket, &link).write(home)
+    found
+        .with_link(bucket, &link)
+        .with(layerfs_home::record::intent::FIELD, op.to_record().clone())
+        .write(home)
 }
 
 /// The transfer `op` worked: `op` dropped, any prior `last_op` of the same

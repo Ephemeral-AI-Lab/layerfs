@@ -205,14 +205,18 @@ after `cargo +1.85.1 build -p layerfs-cli`.
   left out of most short forms.
 - **Refusals:** `{ error, message }`, `fix` when there is one, and the fields
   the next call needs, flat beside them (a `Conflict` names the head as
-  `commit`; a `Dirty` lists `changes`). `error` is one of thirteen codes:
-  `NotFound`, `Exists`, `InUse`, `Busy`, `Unresolved`, `Conflict`, `Dirty`,
-  `Capacity`, `InvalidInput`, `Unsupported`, `Unavailable`, `Failed`,
-  `Unknown`. With `detail: true` a refusal also has `fix` (null when none)
-  and `detail`, which holds the raised code as `detail.code` (seen:
-  `{"error":"NotFound","message":"no Store named nope","fix":null,"detail":{"code":"NoSuchStore"}}`).
+  `commit`; a `Dirty` lists `changes`). `error` is one of fourteen codes
+  (`ErrorCode` in `index.d.ts`): `NotFound`, `Exists`, `InUse`, `Busy`,
+  `Unresolved`, `Conflict`, `Dirty`, `Capacity`, `InvalidInput`,
+  `Unsupported`, `Unavailable`, `Stopped`, `Failed`, `Unknown`. `Stopped`
+  answers a call ended by its own stop request (an `AbortSignal`, or the
+  CLI's first `SIGINT`/`SIGTERM`). With `detail: true` a refusal also has
+  `fix` (null when none) and `detail`, which holds the raised code as
+  `detail.code` (seen:
+  `{"error":"NotFound","message":"no Store named nope","fix":null,"detail":{"code":"NoSuchStore"}}`),
+  except a `Stopped`, whose `detail` is `{ phase, committed, where }`.
 - **Exit codes:** 0 done; 2 the command line is wrong and nothing was
-  called; 125 refused or failed. `workspace exec` exits with the command's
+  called; 125 refused or failed; 130 `Stopped`. `workspace exec` exits with the command's
   own code and prints its answer on stdout (seen: `exit 3` →
   `{"exit_code":3}`, exit 3). A doctor exits 0 once its report is made.
 

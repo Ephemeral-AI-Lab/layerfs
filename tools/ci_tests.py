@@ -226,8 +226,12 @@ HEAVY = {
 # on, so no other binary is ever built with it. `worker-fault` is the worker's fault
 # switches (layerfs-project#177): run seconds on the macOS host, 2026-11-16, of the
 # three binaries (4.87, 3.26 and 19.16) #828 joined into layerfs-api's one.
+# `stage_stop` is the stop at every stage boundary (stopfix E1): 9.97 s as uid 0
+# in a Linux container with MinIO, all 98 cases run, 2026-12-07; without the
+# `LAYERFS_REMOTE_*` variables or uid 0 its backup cases say NOT_RUN.
 FEATURED = {
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
+    ("layerfs-cli", "stage_stop"): ("store-fault", 9.97),
     ("layerfs-daemon", "daemon_fault"): ("daemon-fault", 0.20),
     ("layerfs-daemon", "daemon_fault_fuse"): ("daemon-fault", 0.20),
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),

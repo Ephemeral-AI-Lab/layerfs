@@ -640,3 +640,93 @@ fn a_move_names_what_holds_the_store_and_needs_room_on_the_target() {
 fn call_ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
     call(home, name, args).unwrap_or_else(|(code, message)| panic!("{name}: {code}: {message}"))
 }
+
+/// C3: `store remove` waits for a step another call holds on its Store
+/// (`store/.<name>.steps.lock`) before it takes the home lock, so a call
+/// that takes the home lock (`store.create`) answers at once meanwhile, and
+/// the remove completes once the step ends.
+#[test]
+fn a_remove_waiting_for_a_step_holds_no_home_lock() {
+    let (home, root) = home_with_shop();
+    let steps = paths::store_steps_lock(&home, "shop");
+    let step = layerfs_home::lock::entity::take(&steps, Duration::from_secs(5), "the test's step")
+        .unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(step);
+    });
+    let remover = {
+        let home = home.clone();
+        std::thread::spawn(move || call(&home, "store.remove", &[("store", t("shop"))]))
+    };
+    // the remove reaches its wait for the step
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    let created = call(&home, "store.create", &[("name", t("other"))]);
+    let waited = started.elapsed();
+    holder.join().unwrap();
+    let removed = remover.join().unwrap();
+    assert!(
+        waited < Duration::from_secs(1),
+        "store.create waited {waited:?} for the home lock while the remove waited for the step"
+    );
+    created.unwrap();
+    removed.unwrap();
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(paths::store_dir(&home, "other").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// F6: a restore folder the sweep cannot remove keeps Store `shop`, its
+/// records and their `restore_staging` entry with them: `store remove`
+/// answers `Failed`, and once the folder can go the next remove completes
+/// and the folder is gone.
+#[test]
+fn a_remove_keeps_the_store_while_a_restore_folder_is_left() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        println!("NOT_RUN: a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    let entry = SdkValue::map([
+        ("kind", t("restore_staging")),
+        ("on", t(layerfs_home::names::HOST_MACHINE)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    let path = paths::store_record(&home, "shop");
+    let leftovers = SdkValue::List(vec![entry]);
+    write_record(
+        &path,
+        &home::with_field(record(&home), "leftovers", leftovers),
+    )
+    .unwrap();
+    let staging = home.join("store").join(".restore-left");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("lock"), b"").unwrap();
+    let stuck = staging.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        stuck.join("store.sqlite").exists(),
+        "the folder's bytes went"
+    );
+    let (code, message) = refused.expect_err("the remove dropped the records of a folder left");
+    assert_eq!(code, "Failed", "{message}");
+    let kept = record(&home);
+    let kinds: Vec<&str> = match kept.get("leftovers") {
+        Some(SdkValue::List(items)) => items.iter().filter_map(|l| l.get_text("kind")).collect(),
+        _ => Vec::new(),
+    };
+    assert!(kinds.contains(&"restore_staging"), "{kept:?}");
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(!staging.exists(), "the next remove left the restore folder");
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}

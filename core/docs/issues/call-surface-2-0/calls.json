@@ -206,6 +206,7 @@
    "store.format",
    "store.mount_holders",
    "store.backup",
+   "store.leftovers",
    "store_reach.connection",
    "project.record",
    "project.listed",

@@ -57,6 +57,7 @@ pub const CHECKS: &[Check] = &[
     check("store.format", Kind::Store, &[E], "the Store's format is not this build's"),
     check("store.mount_holders", Kind::Store, &[E, N, NC], "a mount holder this home owns is not live (error), another home's holders (notice), or more than 64 rows (not_checked, incomplete)"),
     check("store.backup", Kind::Store, &[N], "a linked bucket's backup is behind"),
+    check("store.leftovers", Kind::Store, &[W], "a dead owner's operation or a leftover of an ended one waits for a maintenance call"),
     check("store_reach.connection", Kind::StoreReach, &[E], "the machine cannot reach the PostgreSQL Store"),
     check("project.record", Kind::Project, &[E], "the project's record cannot be read"),
     check("project.listed", Kind::Project, &[N], "the Store lists a project the home does not record"),

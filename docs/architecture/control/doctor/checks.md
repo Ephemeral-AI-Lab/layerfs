@@ -48,6 +48,7 @@ this order; the next shows once that one is fixed.
 | `store.format` | store | error | the Store's format is not this build's |
 | `store.mount_holders` | store | error, notice, not_checked | a live mount holder this home owns whose `liveness` is not `live` (error); holders of another home on a shared Store (notice); more than 64 rows (`not_checked`, `reason: incomplete`) |
 | `store.backup` | store | notice | a linked bucket's backup heads are behind the Store's |
+| `store.leftovers` | store | warning | the Store's record holds a dead owner's `op` or a leftover of an ended operation: the maintenance call it names (`store compact`) settles and deletes them; the doctor does neither ([Store leftovers](#store-leftovers)) |
 | `store_reach.connection` | store_reach | error | the machine cannot reach the PostgreSQL Store (worker op `store.reach`, 5 s) |
 | `project.record` | project | error | the project's record cannot be read |
 | `project.listed` | project | notice | the Store lists a project the home does not record (a stray entry) |
@@ -73,7 +74,7 @@ to one verdict. None takes a lock, writes a record or scans data (D1).
 | sandbox | runtime match by pid, start time and boot; a namespaces Sandbox's network | 2 s | [`probe/sandbox.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/sandbox.rs) |
 | daemon | channel connect, auth, Hello with `store_session` | 5 s | [`probe/daemon.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/daemon.rs) |
 | workspace | the paged `sandbox.doctor_workspaces` list (32 rows a page) with the daemon's recorded kernel mount phase | 5 s | [`probe/workspace.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/workspace.rs) |
-| store | connect, login, id and format (a sqlite Store on a worker machine through the worker op `store.diagnose` cut `schema`); live mount holders with the `liveness` `store repair-mount-holders … preview` gives; linked buckets' backup heads | 5 s | [`probe/store/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store) |
+| store | connect, login, id and format (a sqlite Store on a worker machine through the worker op `store.diagnose` cut `schema`); live mount holders with the `liveness` `store repair-mount-holders … preview` gives; linked buckets' backup heads; last, from the record and this computer's files, a dead owner's `op` and the Store's `leftovers` with their sizes (`store.leftovers`) | 5 s | [`probe/store/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store) |
 | store_reach | the worker op `store.reach` on that machine | 5 s | [`probe/store_reach.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store_reach.rs) |
 | project | its record, the Store's project list, the manifest its Sandboxes read (the worker's copy for a sqlite Store on a worker machine) | 2 s | [`probe/project.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/project.rs) |
 | bucket | one signed request (`layerfs_store::backup::bucket::probe`) | 5 s | [`probe/bucket.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/bucket.rs) |
@@ -100,6 +101,7 @@ that reports a breach.
 | Every recorded Workspace is listed by its daemon, and every listed one is recorded | workspace | `workspace.listed` |
 | No Workspace holds an uncertain outcome | workspace | `workspace.activity` |
 | The Store's id and format match its record | store | `store.identity`, `store.format` |
+| No dead owner's `op` or leftover waits for a maintenance call | store | `store.leftovers` |
 | Every live mount holder this home owns has a Sandbox and Workspace | store | `store.mount_holders` |
 | Every attached machine reaches the PostgreSQL Store | store_reach | `store_reach.connection` |
 | Every project record is listed by its Store, with a complete manifest | project | `project.listed`, `project.manifest` |
@@ -114,6 +116,7 @@ that reports a breach.
 | A SQLite Store's retained operator-audit rows | `store get --with live`: `gc_audit` |
 | A machine's recorded state against the observed one | the machine probe reports what it observes; `machine get --with live` refreshes |
 | Exec records and orphan Workspace folders | swept by LayerFS ([Leftovers](#leftovers)) |
+| What an ended Store operation left on a machine (a Store's `leftovers`) | a check: `store.leftovers`, with the rows and sizes `store get` shows as `leftovers` and `leftover_bytes` ([Store leftovers](#store-leftovers)) |
 
 ## Leftovers
 
@@ -155,6 +158,50 @@ on another device. What an integration keeps in a home (`secret/`,
 | `export_container` | an image export container labelled `layerfs.role=image-export` with this home's id | the same copy, before the step | the copy lock of its image can be taken without waiting |
 | `backup_staging` | `store/<s>/backup.staging`, `store.sqlite.backup` | the next `backup create` of that Store, or a `backup restore` that replaces it ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)) | the Store's `backup.lock` is held by the sweeping call |
 | `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`) | nothing holds the copy's folder lock |
+
+### Store leftovers
+
+What an ended Store operation left on a machine and the Store's record
+names (`leftovers` entries `{ kind, on, by, at, size, project, copy }`:
+`store_copy`, `partial`, `backup_staged`, `restore_staging`, `compaction`,
+`init_staged`, and the legacy `incoming_on` and `last_transfer.retired:
+false`) has one name everywhere: `store get` answers `leftovers` (one row
+per visible entry; an entry of the operation still running is left out)
+and `leftover_bytes`, the sum of the sizes known (null when none is). A
+size comes from the entry, else for a `store_copy` from the move that left
+it (`last_transfer.bytes`), else, on a machine whose calls run here, from
+the file itself (`store.sqlite.incoming` for `partial`, `store.sqlite` for
+a `store_copy` on a machine the record does not place the Store on)
+([`get.rs`](../../../../control/crates/layerfs-store/src/admin/status/get.rs)
+`leftovers_shown`). `tree` shows none of it.
+
+`store doctor` reports them and changes nothing (doctors are read-only,
+owner decision I1, 2026-12-07): its last check, `store.leftovers`, is a
+`warning` when the record holds a dead owner's `op` or any leftover, with
+evidence `{ op: { name, phase, id, standing } | null, settled_by,
+leftovers, leftover_bytes, cleaned_by }` (`leftovers` and
+`leftover_bytes` as `store get` answers them) and a `no_fix_reason` that
+names `layerfs store compact <store>`, the maintenance call that settles
+the operation and deletes every kind; no remedy is proven (D6)
+([`leftovers.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store/leftovers.rs)).
+It reads the record and this computer's files only: no lock, worker,
+settle, delete, record write or `sweep.jsonl` line.
+
+One cleanup deletes them, `leftovers::clean`
+([`leftovers.rs`](../../../../control/crates/layerfs-store/src/admin/record/leftovers.rs)),
+run only by maintenance calls: one attempt an entry, the stop read before
+each delete and never after a delete on another machine was sent; an entry
+leaves the record only once its bytes are gone. Who runs it decides where a
+failure goes:
+
+| When | Callers | Settles a dead `op` first | A failure |
+| --- | --- | --- | --- |
+| `Before` | `store.move`, `store.compact`, `store.upgrade`, `backup.create` (not its own machine's staged copy, which it unstages itself under `backup.lock`), `backup.restore`, before each begins its `op` | yes; that settle, a live operation holding the Store and a stop are the call's answer | `sweep.jsonl` (`store_leftovers`), the entry kept and the next tried |
+| `After` | `store.upgrade` after its commit point | no | `sweep.jsonl`; never the call's answer |
+| `Strict` | `store.remove` and `project.delete` (the staged Init copies) | no | the first is the call's answer |
+
+A `compaction` entry is the engine's own: only the next `store compact`
+removes it.
 
 ## Related
 

@@ -28,11 +28,14 @@ use super::create::remove_folder;
 use crate::route::machine::send::{on_machine, Local};
 use crate::route::machine::Call;
 use layerfs_home::disk;
+use layerfs_home::lock::entity::EntityLock;
 use layerfs_home::record::intent::Op;
+use layerfs_home::record::settle::{self as core, Decision, Hold, Reach};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, shell_word, with_fix, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -138,35 +141,66 @@ pub fn settle_dead_any(home: &Path, name: &str) -> Result<Option<SandboxRecord>>
     })
 }
 
+/// Sandbox `name` as the settle core's entity, for the operations
+/// `matches_op` names: a dead one is `last_op` `stopped` from the record
+/// alone, written under the home's and the Sandbox's locks.
+struct Sandbox<'a> {
+    home: &'a Path,
+    name: &'a str,
+    matches_op: fn(&str) -> bool,
+}
+
+impl core::Entity for Sandbox<'_> {
+    type Record = SandboxRecord;
+    type Change = ();
+
+    fn home(&self) -> &Path {
+        self.home
+    }
+
+    fn read(&self) -> Result<Option<SandboxRecord>> {
+        SandboxRecord::read(self.home, self.name)
+    }
+
+    fn op(&self, record: &SandboxRecord) -> Option<Op> {
+        record.op().filter(|op| (self.matches_op)(op.name()))
+    }
+
+    fn same(&self, decided: &SandboxRecord, now: &SandboxRecord) -> bool {
+        decided.to_record() == now.to_record()
+    }
+
+    fn hold(&self, _op: &Op) -> Hold {
+        Hold::HomeThenEntity
+    }
+
+    fn lock(&self, _stop: Option<&AtomicBool>) -> Result<EntityLock> {
+        record::lock(self.home, self.name)
+    }
+
+    fn decide(&self, _record: &SandboxRecord, _op: &Op, _reach: Reach) -> Result<Decision<()>> {
+        Ok(Decision::Before(()))
+    }
+
+    fn apply(&self, now: SandboxRecord, op: &Op, _change: ()) -> Result<SandboxRecord> {
+        let settled = now.with_last_op(op, "stopped", disk::now_ms());
+        settled.write(self.home)?;
+        Ok(settled)
+    }
+}
+
 fn settle_dead_matching(
     home: &Path,
     name: &str,
     matches_op: fn(&str) -> bool,
 ) -> Result<Option<SandboxRecord>> {
     layerfs_home::names::SandboxName::parse(name)?;
-    let Some(record) = SandboxRecord::read(home, name)? else {
-        return Ok(None);
+    let sandbox = Sandbox {
+        home,
+        name,
+        matches_op,
     };
-    let Some(op) = record.op() else {
-        return Ok(Some(record));
-    };
-    if op.owner_alive() || !matches_op(op.name()) {
-        return Ok(Some(record));
-    }
-    let _lock = layerfs_home::lock::home::take(home)?;
-    let _sandbox = record::lock(home, name)?;
-    let Some(now) = SandboxRecord::read(home, name)? else {
-        return Ok(None);
-    };
-    let Some(now_op) = now.op() else {
-        return Ok(Some(now));
-    };
-    if !now_op.owner_alive() && matches_op(now_op.name()) {
-        let settled = now.with_last_op(&now_op, "stopped", disk::now_ms());
-        settled.write(home)?;
-        return Ok(Some(settled));
-    }
-    Ok(Some(now))
+    core::settle(&sandbox, Reach::Records, None)
 }
 
 /// [`remove`], as it is attempted once.
@@ -182,7 +216,7 @@ fn removed(
     let found = named(&home, name)?;
     #[cfg(feature = "machine")]
     let found = if found.machine_stop_unknown() {
-        let _ = crate::lifecycle::machine_stop::settle_unknown(&home, found.machine());
+        crate::lifecycle::machine_stop::settle_unknown(&home, found.machine())?;
         named(&home, name)?
     } else {
         found

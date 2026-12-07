@@ -153,11 +153,6 @@ pub fn lock_stoppable(
     take_lock(home, name, entity::WAIT, stop)
 }
 
-/// Bounded Store lock for `Stopped` settlement when the Store lock may be held long-term.
-pub(crate) fn lock_brief(home: &Path, name: &str) -> Result<EntityLock> {
-    take_lock(home, name, std::time::Duration::from_millis(50), None)
-}
-
 /// The machine Store `name` lives on when its record exists and names a sqlite Store.
 pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
     if layerfs_home::names::StoreName::parse(name).is_err() {

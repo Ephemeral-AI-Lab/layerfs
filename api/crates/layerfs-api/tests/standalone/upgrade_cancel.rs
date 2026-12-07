@@ -194,3 +194,68 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
     layerfs_api::close_idle(std::time::Duration::ZERO);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+/// B6: a stopped upgrade settles its `op` though another holder keeps the
+/// Store's lock for a second as the stop lands. Settling a stop waits the
+/// lock's normal bounded time, as any record write does, instead of giving
+/// up after 50 ms: the record every other process reads holds no `op` once
+/// the call has answered, and its `last_op` says stopped. (This process
+/// reads its own stopped `op` as ended either way.)
+#[test]
+fn a_stop_settles_its_op_while_another_holder_keeps_the_store_lock() {
+    use std::time::Duration;
+    let Some(home) = sqlite_fixture_home("stop-held") else {
+        return;
+    };
+    if !built(&home, "fx") {
+        return;
+    }
+    let stop = layerfs_api::Stop::new();
+    let lock = home.join("store/fx/lock");
+    let mut holder = None;
+    let args = layerfs_protocol::sdk::SdkValue::map([("store", t("fx")), DETAIL]);
+    let outcome = layerfs_api::call_with_stop(
+        Some(crate::root::root_of(&home)),
+        "store.upgrade",
+        args,
+        &mut |event| {
+            let started = event
+                .get("progress")
+                .and_then(|progress| progress.get_text("phase"));
+            if started == Some("convert") && holder.is_none() {
+                let held = layerfs_api::home::entity_lock::take(
+                    &lock,
+                    Duration::from_secs(5),
+                    "the test's holder",
+                )
+                .unwrap();
+                stop.request();
+                holder = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(1));
+                    drop(held);
+                }));
+            }
+        },
+        &stop,
+    );
+    let refused = outcome.expect_err("a stop in convert");
+    assert_eq!(refused.code, "Stopped", "{refused:?}");
+    holder.expect("the convert phase was seen").join().unwrap();
+    let record = layerfs_api::home::read_record(&home.join("store/fx/record.json"))
+        .unwrap()
+        .expect("Store fx's record");
+    assert_eq!(
+        record.get("op"),
+        None,
+        "the stopped upgrade kept its op: {record:?}"
+    );
+    assert_eq!(
+        record
+            .get("last_op")
+            .and_then(|last| last.get_text("outcome")),
+        Some("stopped"),
+        "{record:?}"
+    );
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

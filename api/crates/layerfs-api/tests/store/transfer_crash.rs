@@ -842,7 +842,10 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
     );
     // Under R8 (`intent::leave`), an `Unknown` ending writes `owner: null` (already gone).
     // If a live `owner` map is still present, mark its `pid_start` gone as a killed process would.
-    if let Some(owner) = remove_op.get("owner").filter(|v| !matches!(v, SdkValue::Null)) {
+    if let Some(owner) = remove_op
+        .get("owner")
+        .filter(|v| !matches!(v, SdkValue::Null))
+    {
         let start: u64 = owner.get_text("pid_start").unwrap().parse().unwrap();
         let gone = home::with_field(owner.clone(), "pid_start", t(&(start + 1).to_string()));
         let remove_op = home::with_field(remove_op, "owner", gone);
@@ -1204,6 +1207,118 @@ fn a_successful_move_clears_move_last_op_and_preserves_other_calls_last_op() {
         "successful move must clear store.move's last_op"
     );
 
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// B4 (S2): a stop raised once the worker's `Remove` of a pull's source has
+/// been sent, with an event arriving before its answer. The delete runs to
+/// its end on `box`, so neither that event nor the bookkeeping after it may
+/// answer `Stopped`: the move answers it moved, and the record says the
+/// source's copy was retired, with no leftover naming it.
+#[test]
+fn a_stop_after_the_workers_retire_delete_is_sent_reports_the_copy_retired() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    assert!(paths::store_file(&root, "shop").exists());
+
+    // a proxy in front of `box` passes every call on; for the retire's
+    // `remove` step it raises the stop once the request is sent, and puts
+    // one event of that step before its answer
+    let real_addr: std::net::SocketAddr = read_record(&paths::worker_record(&home, "box"))
+        .unwrap()
+        .unwrap()
+        .get_text("address")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let raise = Arc::clone(&stop);
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        use layerfs_api::worker::{read_frame, read_frame_within, write_frame, MAX_HELLO};
+        for client in proxy.incoming().flatten() {
+            let mut client = client;
+            let Ok(Some(hello)) = read_frame_within(&mut client, MAX_HELLO) else {
+                continue;
+            };
+            let mut upstream = std::net::TcpStream::connect(real_addr).unwrap();
+            write_frame(&mut upstream, &hello).unwrap();
+            let ready = read_frame(&mut upstream).unwrap().unwrap();
+            write_frame(&mut client, &ready).unwrap();
+            let Some(request) = read_frame(&mut client).unwrap() else {
+                continue;
+            };
+            let remove = request.get_text("op") == Some("store.file")
+                && request.get("args").and_then(|a| a.get_text("op")) == Some("remove");
+            write_frame(&mut upstream, &request).unwrap();
+            if remove {
+                raise.store(true, Ordering::SeqCst);
+            }
+            while let Ok(Some(frame)) = read_frame(&mut upstream) {
+                let answer = frame.get("event").is_none();
+                if answer && remove {
+                    let progress = SdkValue::map([("phase", t("remove"))]);
+                    let event = SdkValue::map([("progress", progress)]);
+                    let _ = write_frame(&mut client, &SdkValue::map([("event", event)]));
+                }
+                let _ = write_frame(&mut client, &frame);
+                if answer {
+                    break;
+                }
+            }
+        }
+    });
+    write_record(
+        &paths::worker_record(&home, "box"),
+        &SdkValue::map([("address", t(&proxy_addr)), ("secret", t("k"))]),
+    )
+    .unwrap();
+
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::with_stop(
+        &mut sink,
+        layerfs_home::reply::events::Stop::from_flag(Arc::clone(&stop)),
+    );
+    let answer = layerfs_store::admin::with_users::move_to(
+        &home,
+        &mut events,
+        "shop",
+        HOST_MACHINE,
+        &layerfs_sandbox::users::STORE,
+    );
+    assert!(
+        stop.load(Ordering::SeqCst),
+        "the retire's remove was not seen"
+    );
+    // the copy on `box` is gone, so nothing may say it was kept
+    assert!(!paths::store_dir(&root, "shop").exists());
+    let answer =
+        answer.unwrap_or_else(|refusal| panic!("a deleted copy reported kept: {refusal:?}"));
+    assert_eq!(answer.get_text("outcome"), Some("moved"), "{answer:?}");
+    let now = record(&home);
+    assert_eq!(now.get_text("machine"), Some(HOST_MACHINE));
+    assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
+    assert!(now.get("op").is_none(), "{now:?}");
+    let left = match now.get("leftovers") {
+        Some(SdkValue::List(items)) => items.len(),
+        Some(_) => 1,
+        None => 0,
+    };
+    assert_eq!(left, 0, "no leftover names a copy that is gone: {now:?}");
+
+    write_record(
+        &paths::worker_record(&home, "box"),
+        &SdkValue::map([("address", t(&real_addr.to_string())), ("secret", t("k"))]),
+    )
+    .unwrap();
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }

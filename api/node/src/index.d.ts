@@ -95,7 +95,12 @@ export interface CallArg {
   repeat?: boolean;
   required?: boolean;
 }
-/** One progress phase of a call (`form.phases`), in order. */
+/**
+ * One progress phase of a call (`form.phases`), in order. Where the engines
+ * run different phases (`store.compact`, `store.upgrade`) the list is a sqlite
+ * Store's run; a PostgreSQL `store.compact` sends `mark`, `build`, `swap`
+ * (its commit point), `cleanup`.
+ */
 export interface CallPhase {
   name: string;
   commit: boolean;

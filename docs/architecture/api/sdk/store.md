@@ -139,7 +139,9 @@ Node    await layerfs.store.get(store, { with })
 | `backups[]` long | `bucket, file, sha256, heads_sha256, last, attempt` |
 | `leftovers[]` short | `kind`, `on`; when set: `by`, `at`, `size`, `project`, `copy` |
 | `leftovers[]` long | `kind, on, by, at, size, project, copy` |
-| `--with live` | adds `holders`, `phases`, `behind`, `server_version`, `latency_ms` |
+| `--with live` | adds `live`: `holders`, `phases`, `behind`, `server_version`, `latency_ms`, `gc_audit`, each only when set (the whole section left out when none is) |
+| `live.gc_audit` short | when set: `items`, `has_more` |
+| `live.gc_audit` long | `items, page, limit, has_more` |
 | `--with stats` | adds `size`, `logical_bytes`, `canonical_bytes`, `stored_bytes`, `metadata_bytes`, `file_bytes`, `reusable_bytes`, `dedupe`, `compression`, `init` |
 | `--with format` | adds `format`: `version`, `latest`, `status`, `fix` |
 | call | writes one call-log line; MCP `admin` |
@@ -172,7 +174,7 @@ fix ([`login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresq
 most 20 names, `projects_count` only when there are more. A `backups` row's
 long form is `bucket, file, sha256, heads_sha256, last, attempt`: `last` the
 last transfer that worked (`{ call, ended_at, size }`), `attempt` the last
-one that did not (`{ call, ended_at, error }`). `last_transfer` is the last move. `last_op` (`{ name, phase, at, outcome }`, `at` in ISO-8601 UTC) is the most recently settled Store operation from the record (cleared once that same operation later succeeds). `leftovers` lists the visible leftover residues (`{ kind, on, by, at, size, project, copy }`), and `leftover_bytes` sums their recorded sizes when any entry carries one (else `null`).
+one that did not (`{ call, ended_at, error }`). `last_transfer` is the last move. `last_op` (`{ name, phase, at, outcome }`, `at` in ISO-8601 UTC) is the most recently settled Store operation from the record (cleared once that same operation later succeeds). `leftovers` lists the visible leftover residues (`{ kind, on, by, at, size, project, copy }`), and `leftover_bytes` sums their known sizes (`null` when none is known): an entry's own, else for a `store_copy` the bytes of the move that left it (`last_transfer`), else, on a machine whose calls run here, the file's.
 
 **`--with live`** ([`live.rs`](../../../../control/crates/layerfs-store/src/admin/status/live.rs))
 reads the Store where it lives, starting nothing: a sqlite Store's file,
@@ -195,7 +197,13 @@ section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup
 heads differ from the Store's; null for PostgreSQL or unread heads),
-`server_version` and `latency_ms` (PostgreSQL only).
+`server_version` and `latency_ms` (PostgreSQL only), and `gc_audit`, a sqlite
+Store's retained done operator-audit rows (layerfs-project#227 §5): the first
+page of 16, `{ items, page, limit, has_more }`, null for PostgreSQL or when it
+could not be read
+([`status.rs`](../../../../control/crates/layerfs-inspect/src/store/status.rs)).
+The short form leaves out what is not news, an empty first page of
+`gc_audit` included, and the whole section when nothing in it is.
 
 **`--with stats`** ([`stats.rs`](../../../../control/crates/layerfs-store/src/admin/status/stats.rs))
 opens the Store, as a Store call does (refused while a move or remove holds
@@ -554,10 +562,13 @@ carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 A dead move whose owner is gone settles on the next call that takes the
 Store's record for an operation (`settle::touch`), converting `op` into
-`last_op` and recording any leftover copies in `leftovers` before a later
-move (`settle::clean`, while
-still reading legacy `incoming_on` and `last_transfer.retired: false`) or
-`store remove` deletes them; a succeeding `store.move` (including `unchanged`)
+`last_op` and recording any leftover copies in `leftovers` before the one
+cleanup, `leftovers::clean`, deletes them (still reading legacy `incoming_on`
+and `last_transfer.retired: false`) at the start of the next `store move`,
+`store compact`, `store upgrade`, `backup create` or `backup restore`, or
+`store remove` deletes them (`store doctor` reports them, as
+`store.leftovers`, and deletes nothing)
+([Store leftovers](../../control/doctor/checks.md#store-leftovers)); a succeeding `store.move` (including `unchanged`)
 clears a prior `store.move` `last_op`. It replaces `store.push` and `store.pull`, removed with no alias.
 
 | Refusal | When |
@@ -741,8 +752,8 @@ which clears `compaction` from `leftovers` once confirmed clean
 Progress phases: `mark`, `build` (byte-counted on SQLite from retained pack
 bytes), `verify`, `install` (SQLite; an `unchanged` run sends `mark` only),
 and `mark`, `build`, `swap`, `cleanup` (PostgreSQL). Phases without byte
-counts emit `{ phase, done: null, total: null, alive_ms }` at most every 5 s
-while active.
+counts emit `{ phase, done: null, total: null, alive_ms }` every 3 s while
+active.
 
 | Refusal | When | Next |
 | --- | --- | --- |
@@ -801,14 +812,14 @@ machine's worker, a PostgreSQL Store from this process. `outcome` is
 not changed; `steps` lists the steps applied (`["2->3"]`, `[]` when
 current) and `warnings` what failed after COMMIT (a busy checkpoint, a
 sidecar left, the confirming open), which never fails the call. Progress
-phases, sent as each starts with null counts (and `alive_ms` heartbeats at most
-every 5 s while a phase stays active): `check`, `convert`, `verify`, `commit`
+phases, sent as each starts with null counts (and `alive_ms` heartbeats every 3 s
+while a phase stays active): `check`, `convert`, `verify`, `commit`
 (SQLite), `check`, `convert` (PostgreSQL); `commit` is the point of no return.
 
 **Stop.** `store.upgrade` takes a per-call stop request (`Events::stopped()`,
 triggered in Node by `{ signal }`, and in the `layerfs` CLI by the first
-`SIGINT` or `SIGTERM`; a second signal before answering exits at once with no
-answer).
+`SIGINT` or `SIGTERM`; a second signal exits at once with `128 + signal`, with
+no answer before answering and the answer cut short after it).
 Before `commit`, a stop request ends the call with `Stopped` and
 `detail { phase, committed: false, where }` (`where` is the Store's machine for
 sqlite, or `null` for PostgreSQL or before resolving the Store), leaving the
@@ -863,6 +874,12 @@ layerfs.store.doctor("store")
 
 Check the Store and its projects. `--machine M` adds a reach check for an attached PostgreSQL Store.
 The default checks one level of children. `--full` checks all descendants.
+
+The doctor is read-only: a dead owner's `op` and the Store's leftovers are a
+`store.leftovers` warning whose evidence holds the `op`, the `leftovers` and
+`leftover_bytes` that `store get` shows, and the call that settles and deletes
+them (`store compact`); it settles and deletes nothing
+([Store leftovers](../../control/doctor/checks.md#store-leftovers)).
 
 The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
 remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`

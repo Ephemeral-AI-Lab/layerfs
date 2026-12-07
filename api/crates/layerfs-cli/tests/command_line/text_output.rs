@@ -46,7 +46,7 @@ fn progress_counts_steps_and_bytes_apart() {
     assert_eq!(progress_line("lock", None, None, 0.0), "phase: lock");
     assert_eq!(
         progress_line("upload", Some(2048), Some(4096), 0.1),
-        "phase: upload  2 KiB/4 KiB"
+        "phase: upload  2 KiB/4 KiB  50%"
     );
     assert!(progress_line("send", Some(2048), None, 2.0).ends_with("/s)"));
     // project.export's bytes written, and a Store move's hashing verify
@@ -61,13 +61,98 @@ fn progress_counts_steps_and_bytes_apart() {
     );
     assert_eq!(
         progress_line("verify", Some(4096), Some(4096), 0.1),
-        "phase: verify  4 KiB/4 KiB"
+        "phase: verify  4 KiB/4 KiB  100%"
     );
     // a doctor's Full-check data phase counts objects, not bytes
     assert_eq!(
         progress_line("data", Some(3), Some(3), 0.1),
         "phase: data  3/3"
     );
+}
+
+/// H2: a byte phase with a known total shows the share done, and the time
+/// left once the rate is measured over at least 1 s; an unknown or zero
+/// total and a counted phase keep the plain line.
+#[test]
+fn progress_line_shows_share_and_time_left_for_known_byte_totals() {
+    use layerfs_cli::output::progress_line;
+    const MIB: i64 = 1 << 20;
+    // nothing done: the share, no rate yet
+    assert_eq!(
+        progress_line("send", Some(0), Some(512 * MIB), 2.0),
+        "phase: send  0 B/512 MiB  0%"
+    );
+    // part done, rate measured over 3 s: 392 MiB at 40 MiB/s is 9.8 s
+    assert_eq!(
+        progress_line("send", Some(120 * MIB), Some(512 * MIB), 3.0),
+        "phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)"
+    );
+    // a rate measured over less than 1 s shows no time left
+    assert_eq!(
+        progress_line("send", Some(120 * MIB), Some(512 * MIB), 0.75),
+        "phase: send  120 MiB/512 MiB  23%  (160 MiB/s)"
+    );
+    // all done
+    assert_eq!(
+        progress_line("upload", Some(512 * MIB), Some(512 * MIB), 4.0),
+        "phase: upload  512 MiB/512 MiB  100%  (128 MiB/s, ~0s left)"
+    );
+    // done beyond an estimated total (an export's hard link): capped
+    assert_eq!(
+        progress_line("export", Some(600), Some(500), 2.0),
+        "phase: export  600 B/500 B  100%  (300 B/s, ~0s left)"
+    );
+    // minutes, then hours and minutes, rounded down
+    assert_eq!(
+        progress_line("send", Some(MIB), Some(100 * MIB), 1.0),
+        "phase: send  1 MiB/100 MiB  1%  (1 MiB/s, ~1m left)"
+    );
+    assert_eq!(
+        progress_line("send", Some(MIB), Some(8000 * MIB), 1.0),
+        "phase: send  1 MiB/7.8 GiB  0%  (1 MiB/s, ~2h13m left)"
+    );
+    // an unknown or zero total keeps today's line
+    assert_eq!(
+        progress_line("send", Some(2048), None, 2.0),
+        "phase: send  2 KiB  (1 KiB/s)"
+    );
+    assert_eq!(
+        progress_line("send", Some(0), Some(0), 2.0),
+        "phase: send  0 B/0 B"
+    );
+    // a counted phase never shows a share or a time
+    assert_eq!(
+        progress_line("stores", Some(2), Some(4), 3.0),
+        "phase: stores  2/4"
+    );
+}
+
+/// The rate (and so the time left) is measured from the first event of
+/// the phase it is shown for: a call with several byte phases (`store.move`
+/// send then verify, `backup.create` snapshot, hash, upload) starts the
+/// clock again at each phase change, so time spent in an earlier phase does
+/// not slow the later one's rate (spec H2 follow-up).
+#[test]
+fn progress_rate_starts_again_at_each_phase() {
+    use layerfs_cli::output::{progress_line, PhaseClock};
+    use std::time::{Duration, Instant};
+    const MIB: i64 = 1 << 20;
+    let t0 = Instant::now();
+    let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+    let mut clock = PhaseClock::default();
+    assert_eq!(clock.elapsed("send", at(0)), 0.0);
+    assert_eq!(clock.elapsed("send", at(10)), 10.0);
+    // `verify` starts 10 s into the call: its own clock starts at 0
+    assert_eq!(clock.elapsed("verify", at(10)), 0.0);
+    let elapsed = clock.elapsed("verify", at(12));
+    assert_eq!(elapsed, 2.0);
+    assert_eq!(
+        progress_line("verify", Some(80 * MIB), Some(160 * MIB), elapsed),
+        "phase: verify  80 MiB/160 MiB  50%  (40 MiB/s, ~2s left)"
+    );
+    // the same phase again after another one is a new phase start
+    assert_eq!(clock.elapsed("send", at(20)), 0.0);
+    assert_eq!(clock.elapsed("send", at(21)), 1.0);
 }
 
 /// `--text` of a list (UI pass 2, LF4): the short form leaves `state: ready`

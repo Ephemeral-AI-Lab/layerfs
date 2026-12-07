@@ -1233,7 +1233,6 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
     let stop = Stop::new();
     let stop_flag = stop.share();
     let home_for_lock = home.clone();
-    let (done_hold_tx, done_hold_rx) = mpsc::channel();
     let create_tid = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let create_tid_ref = Arc::clone(&create_tid);
     let head_after_put = Arc::clone(&s3.head_after_put);
@@ -1249,7 +1248,13 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
             &["nanosleep", "nsleep", "hrtimeout"],
         );
         stop_flag.store(true, std::sync::atomic::Ordering::Release);
-        let _ = done_hold_rx.recv_timeout(Duration::from_secs(10));
+        // the stopped create settles its `op` under the Store lock with the
+        // lock's bounded wait (B6): the lock is held a moment longer, then
+        // released whatever the call does, as a holder that does not wait
+        // for this call would; holding it until the call answers is a
+        // circular wait only the 120 s bound would end
+        std::thread::sleep(Duration::from_millis(500));
+        drop(_store_lock);
     });
 
     let started = Instant::now();
@@ -1270,7 +1275,6 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
         "elapsed={:?}",
         started.elapsed()
     );
-    let _ = done_hold_tx.send(());
     blocker.join().unwrap();
 
     assert_eq!(refused.code, "Stopped", "{refused:?}");
@@ -1288,19 +1292,15 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
             .is_some(),
         "sending marker must be kept: {rec:?}"
     );
+    // the lock came free within the settle's bound, so the stop is settled,
+    // not left owned by this process (B6)
     assert!(
-        rec.get("op").is_none_or(|raw| {
-            layerfs_home::record::intent::Op::decode(raw).is_some_and(|op| !op.owner_alive())
-        }),
-        "stopped op must not stay live for this process: {rec:?}"
+        rec.get("op").is_none(),
+        "stopped op must be settled: {rec:?}"
     );
-    if rec.get("op").is_none() {
-        assert_eq!(
-            rec.get("last_op").and_then(|v| v.get_text("outcome")),
-            Some("stopped"),
-            "settled stopped backup must record last_op: {rec:?}"
-        );
-    }
+    let last = rec.get("last_op").cloned().unwrap_or_default();
+    assert_eq!(last.get_text("outcome"), Some("stopped"), "{rec:?}");
+    assert_eq!(last.get_text("phase"), Some("upload"), "{rec:?}");
     let next = layerfs_api::call(
         Some(root_path),
         "backup.create",

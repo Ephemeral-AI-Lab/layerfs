@@ -1,18 +1,23 @@
 //! Steps on a Store that start their thread before they touch it, each under
 //! a real kernel refusal (layerfs-project#213): the sqlite format upgrade's
 //! cancel watcher, the doctor's structural check, a snapshot's copy, the
-//! audit's watcher and the PostgreSQL upgrade's cancel watcher.
+//! audit's watcher, a SQLite compaction build's stop watcher and the
+//! PostgreSQL upgrade's cancel watcher.
 use crate::thread_limit;
 use crate::upgrade_support::*;
+use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectRole};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::diagnostic::Options;
-use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
+use layerfs_persistence::{
+    CompactRequest, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
+};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_storage::port::PersistenceError;
-use layerfs_storage::StoragePolicy;
+use layerfs_storage::{Storage, StoragePolicy};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// In the copy: the upgrade refused under the limit, then the same once the
@@ -148,6 +153,54 @@ fn structure(file: &Path) -> Result<(), PersistenceError> {
     layerfs_persistence::diagnostic::sqlite_structure(file, options, &mut |_| {})
 }
 
+/// In the copy: a SQLite compaction with a stop flag (which starts the
+/// build's stop watcher) of a Store holding a dead pack, refused under the
+/// limit, with the files left beside the Store, then the same compaction
+/// once the limit is gone.
+fn compact_copy(copy: &thread_limit::Copy) {
+    let token = copy.arg();
+    let file = token.join("store.sqlite");
+    let compact = |handles: SqliteHandles| {
+        let request = CompactRequest {
+            stop: Some(Arc::new(AtomicBool::new(false))),
+            ..CompactRequest::default()
+        };
+        handles
+            .compact(&request)
+            .map(|receipt| receipt.path.as_str())
+    };
+    let handles = created(&token);
+    dead_pack(&handles);
+    copy.ready();
+    copy.limited(format!("{:?} files={:?}", compact(handles), files(&token)));
+    let handles = SqliteHandles::open_writable(store(&file), BINDING, CURSOR).unwrap();
+    copy.restored(format!("{:?}", compact(handles)));
+}
+
+/// Saves one whole file no root reaches: a dead pack, which is what makes a
+/// compaction rebuild.
+fn dead_pack(handles: &SqliteHandles) {
+    let object = FinalizedObject::new(
+        ObjectRole::WholeFile,
+        encode_whole_file_payload(b"a pack no retained root reaches").unwrap(),
+    )
+    .unwrap();
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let save = storage.begin_save().unwrap();
+    save.accept(object).unwrap();
+    save.finish().unwrap();
+}
+
+/// The names in `folder`, sorted.
+fn files(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 /// In the copy: the PostgreSQL upgrade refused under the limit, then the
 /// same once it is gone.
 fn postgresql_copy(copy: &thread_limit::Copy, server: &Postgres) {
@@ -207,6 +260,8 @@ const STRUCTURE: &str =
 const SNAPSHOT: &str =
     "threads::thread_limit_a_snapshot_whose_copy_thread_did_not_start_is_refused";
 const AUDIT: &str = "threads::thread_limit_an_audit_whose_watcher_did_not_start_is_refused";
+const COMPACT: &str =
+    "threads::thread_limit_a_compaction_whose_stop_watcher_did_not_start_is_refused";
 const POSTGRESQL: &str =
     "threads::thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_nothing";
 const PG_DATABASE: &str = "layerfs_thread_limit_upgrade";
@@ -291,6 +346,27 @@ fn thread_limit_an_audit_whose_watcher_did_not_start_is_refused() {
     parent.deny();
     assert_eq!(parent.limited(), "Err(Refused { status: \"Capacity\" })");
     assert_eq!(parent.restored(), "Ok(())");
+    parent.finish();
+}
+
+/// The build's stop watcher (spec F1) starts before the bulk load: a
+/// thread the OS refuses answers the Store's own `Capacity`, the run ends
+/// before its install and leaves no artifact beside the Store, and the next
+/// compaction runs. A bare `spawn` panicked here instead.
+#[test]
+fn thread_limit_a_compaction_whose_stop_watcher_did_not_start_is_refused() {
+    if let Some(copy) = thread_limit::copy("compact-watch") {
+        return compact_copy(&copy);
+    }
+    let Some(mut parent) = denied("compact-watch", COMPACT) else {
+        return;
+    };
+    parent.deny();
+    assert_eq!(
+        parent.limited(),
+        "Err(Capacity(\"persistence\")) files=[\"store.sqlite\"]"
+    );
+    assert_eq!(parent.restored(), "Ok(\"rebuild\")");
     parent.finish();
 }
 

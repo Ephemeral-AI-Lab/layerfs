@@ -5,3 +5,4 @@ pub mod list;
 #[doc(hidden)]
 pub mod progress;
 pub mod restore;
+pub(crate) mod restore_settle;

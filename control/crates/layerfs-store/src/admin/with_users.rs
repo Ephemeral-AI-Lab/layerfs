@@ -34,7 +34,7 @@ pub fn compact(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let store = name.as_str();
-    crate::admin::maintenance::compact::compact(home, events, store)
+    crate::admin::maintenance::compact::compact_with(home, events, store, users.related())
         .map_err(|refusal| with_store_fix(home, store, refusal, "compact", users))
 }
 

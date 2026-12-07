@@ -178,8 +178,8 @@ fn another_running_operation_refuses_busy() {
     assert_eq!(file_state(&home), before);
 }
 
-/// Dead uncertain operation left by another call is settled to `last_op`
-/// and does not refuse `Unresolved`.
+/// A dead uncertain operation left by another call is settled to
+/// `last_op`, and the upgrade then runs (a new Store answers `current`).
 #[test]
 fn another_call_s_dead_operation_settles_to_last_op_without_refusal() {
     let Some(home) = home_with_shop("dead-other") else {
@@ -187,10 +187,10 @@ fn another_call_s_dead_operation_settles_to_last_op_without_refusal() {
     };
     let compact = intent::begin(&home, "shop", intent::COMPACT, "build", SdkValue::Null).unwrap();
     intent::leave(&home, "shop", &compact, "lost");
+    // the dead compaction is settled and the upgrade runs: the Store is new
     let (outcome, _) = upgrade(&home);
-    if let Err(refusal) = &outcome {
-        assert_ne!(refusal.code, "Unresolved", "{refusal:?}");
-    }
+    let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(op_of(&home).is_none());
     let rec = StoreRecord::of(&home, "shop").unwrap();
     let last = rec
@@ -225,18 +225,13 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     assert_eq!(last.get_text("name"), Some("store.upgrade"));
     assert_eq!(last.get_text("phase"), Some("convert"));
     assert_eq!(last.get_text("outcome"), Some("stopped"));
-    // Re-running upgrade also succeeds cleanly without Unresolved.
+    // A re-run after another dead upgrade settles it and answers `current`.
     let earlier2 =
         intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
     intent::leave(&home, "shop", &earlier2, "lost again");
     let (outcome, _) = upgrade(&home);
-    match &outcome {
-        Ok(answer) => assert!(op_of(&home).is_none(), "{answer:?}"),
-        Err(refusal) => {
-            assert_ne!(refusal.code, "Unresolved", "{refusal:?}");
-            assert_ne!(refusal.code, "Unknown", "{refusal:?}");
-        }
-    }
+    let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(op_of(&home).is_none(), "settled op stays cleared");
 }
 

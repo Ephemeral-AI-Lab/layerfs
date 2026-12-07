@@ -241,6 +241,15 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertTrue(fault_feature_violations(store + 'machine=["store-fault"]\n'))
         self.assertTrue(fault_feature_violations(store + 'default=["layerfs-persistence/store-fault"]\n'))
 
+        stage = Path("control/crates/layerfs-store/src/admin/stage.rs")
+        self.assertFalse(violations(stage, store_switch))
+        self.assertFalse(violations(stage, '#[cfg(not(feature = "store-fault"))]\nmacro_rules! stage { () => {}; }'))
+        cli = '[package]\nname="layerfs-cli"\n[features]\n'
+        self.assertFalse(fault_feature_violations(cli + 'store-fault=["layerfs-store/store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(cli + 'store-fault=["layerfs-persistence/store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(cli + 'default=["store-fault"]\n'))
+        self.assertTrue(violations(Path("api/crates/layerfs-cli/src/main.rs"), store_switch))
+
         api = '[package]\nname="layerfs-api"\n'
         self.assertTrue(fault_feature_violations(api + "[features]\nstore-fault=[]\n"))
         self.assertTrue(fault_feature_violations(api + "[features]\ndaemon-fault=[]\n"))

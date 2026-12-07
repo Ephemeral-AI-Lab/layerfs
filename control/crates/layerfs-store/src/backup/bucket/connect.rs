@@ -14,7 +14,7 @@ use crate::admin::record::store::StoreRecord;
 use crate::backup::bucket::RemoteError;
 use crate::backup::copy as remote;
 use crate::backup::copy::link::StoreLink;
-pub use crate::backup::jobs::create::{create, BackupCreate};
+pub use crate::backup::jobs::create::{create, create_with, BackupCreate};
 pub use crate::backup::jobs::restore::{restore, BackupRestore};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;

@@ -1,5 +1,7 @@
 //! Files under `root/objects/<name>`, metadata under `root/metadata/<name>`.
-//! An upload writes a `.uploading` sibling and renames it into place.
+//! An upload writes the data, then the metadata, each to a `.uploading`
+//! sibling renamed into place; a failed or stopped upload removes its own
+//! sibling, so the name takes the next upload (layerfs-project#224 A2).
 use crate::backup::bucket::driver::{
     check_metadata, check_name, open_span, Driver, Listed, Metadata, Span, Stat,
 };
@@ -79,7 +81,9 @@ impl Write for Counted<'_> {
     }
 }
 
-/// Writes `fill` to `path` through a `.uploading` sibling claimed once.
+/// Writes `fill` to `path` through a `.uploading` sibling claimed once. A
+/// fill or rename that fails removes the claim; a claim that cannot be
+/// removed is reported with the failure.
 fn replace(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
@@ -90,9 +94,19 @@ fn replace(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::R
         .write(true)
         .create_new(true)
         .open(&staging)?;
-    fill(&mut file)?;
+    let filled = fill(&mut file);
     drop(file);
-    fs::rename(&staging, path)
+    let error = match filled.and_then(|()| fs::rename(&staging, path)) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    match fs::remove_file(&staging) {
+        Ok(()) => Err(error),
+        Err(removal) => Err(io::Error::other(format!(
+            "{error}; its claim {} stays: {removal}",
+            staging.display()
+        ))),
+    }
 }
 
 impl crate::backup::bucket::driver::sealed::Sealed for LocalFolder {}
@@ -126,8 +140,6 @@ impl Driver for LocalFolder {
             text.push_str(&format!("{k}={v}\n"));
             text
         });
-        replace(&meta, |file| file.write_all(text.as_bytes()))
-            .map_err(|e| local("write metadata", e))?;
         replace(&data, |file| {
             let mut buffer = [0u8; 256 * 1024];
             let mut left = span.length;
@@ -157,7 +169,10 @@ impl Driver for LocalFolder {
             } else {
                 local("write file", e)
             }
-        })
+        })?;
+        // placed after its data, so metadata never names missing data
+        replace(&meta, |file| file.write_all(text.as_bytes()))
+            .map_err(|e| local("write metadata", e))
     }
 
     fn download_file(

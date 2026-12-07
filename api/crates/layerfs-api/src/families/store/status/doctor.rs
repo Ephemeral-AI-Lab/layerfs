@@ -2,7 +2,10 @@
 //! mount holders and its buckets' backups; never a data scan, which is
 //! `store verify`), then each of its projects; with `--full`, every level
 //! below (layerfs-project#227 D3). `--machine` adds the PostgreSQL Store's
-//! reach from that one attached machine.
+//! reach from that one attached machine. Read-only (stopfix J3, owner
+//! decision I1): a dead owner's `op` and the Store's leftovers are
+//! reported (`store.leftovers`) for the maintenance call that settles and
+//! deletes them; the doctor writes no record and deletes nothing.
 use crate::dispatch::table::Kind::{Bool, Name};
 use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
@@ -49,8 +52,6 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
             _ => {}
         }
     }
-    let stop = context.stop().share();
-    layerfs_store::admin::record::settle::doctor_clean(&context.home, store, Some(&stop));
     let options = Options {
         machine,
         ..doctor::options(args)

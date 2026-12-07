@@ -31,7 +31,7 @@ use crate::admin::open::lease;
 use crate::admin::record::identity;
 use crate::admin::record::identity::Kind;
 use crate::admin::record::intent;
-use crate::admin::record::settle::{self, Caller, Settled};
+use crate::admin::record::settle::{self, Settled};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::postgresql;
@@ -40,6 +40,7 @@ use crate::backend::sqlite::step_request::StoreStep;
 use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
+use layerfs_home::record::settle::{Decision, Reach};
 use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{failed, refused, stopped, with_fix, with_next, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
@@ -112,7 +113,8 @@ impl<'a> Marker<'a> {
         Marker { home, store, op }
     }
 
-    /// The run entered `phase`.
+    /// The run entered `phase` (`intent::advance` writes the record only
+    /// when the phase changes, however many progress events it sends: D3).
     fn at(&mut self, phase: &str) {
         if let Some(op) = &mut self.op {
             let _ = intent::advance(self.home, self.store, op, phase);
@@ -189,13 +191,13 @@ impl<'a> Marker<'a> {
     }
 }
 
-/// Decides an interrupted compaction `op` from `<store>.compact-op` or PG `gc_op`
-/// without holding the Store lock, recording `Compaction` when artifacts remain.
-pub(crate) fn settle(
-    home: &Path,
-    record: &StoreRecord,
-    op: &Op,
-) -> Result<Option<Settled>, SdkRefusal> {
+/// Decides an interrupted compaction `op` from `<store>.compact-op` or PG
+/// `gc_op` without holding the Store lock, recording `Compaction` when
+/// artifacts remain. A run the engine reports `busy` still runs (S3). On the
+/// lease and mount paths ([`Reach::Records`]) only a Store whose calls run in
+/// this process is read: a worker or a PostgreSQL server cannot tell there,
+/// and the next write call settles it (D2).
+pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> settle::Decided {
     let store = record.name();
     let settled = |has_residue: bool, on: String, phase: Option<&str>| {
         let left = if has_residue {
@@ -215,36 +217,48 @@ pub(crate) fn settle(
             ),
             None => record.clone().without(layerfs_home::record::intent::FIELD),
         };
-        Ok(Some(Settled {
+        Ok(Decision::Before(Settled {
             record,
             left,
             projects: None,
         }))
     };
-    let Ok(store_ref) = record.store_ref() else {
-        return Ok(None);
+    let cannot = |why: &str| Ok(Decision::CannotTell(settle::busy(store, op, why)));
+    let running = || {
+        Ok(Decision::Live(settle::busy(
+            store,
+            op,
+            "the compaction still runs",
+        )))
     };
+    let store_ref = record.store_ref()?;
     match store_ref {
         StoreRef::Sqlite { machine, .. } => {
-            let Ok(mut on) = executor::plan(home, store_ref) else {
-                return Ok(None);
+            let mut on = match executor::plan(home, store_ref) {
+                Ok(on) => on,
+                Err(refusal) => return Ok(Decision::CannotTell(refusal)),
             };
-            let Ok(status) = step_on(home, &mut on, store, StoreStep::CompactOp) else {
-                return Ok(None);
+            if reach == Reach::Records && matches!(on, Executor::Worker(_)) {
+                return cannot("its run is read on its machine's worker");
+            }
+            let status = match step_on(home, &mut on, store, StoreStep::CompactOp) {
+                Ok(status) => status,
+                Err(refusal) => return Ok(Decision::CannotTell(refusal)),
             };
             let phase = status
                 .get_text("phase")
                 .filter(|phase| layerfs_persistence::SQLITE_COMPACT_PHASES.contains(phase));
             match status.get_text("state") {
-                Some("busy") => Ok(None),
+                Some("busy") => running(),
                 Some("unresolved") => settled(true, machine.to_owned(), phase),
                 _ => settled(false, machine.to_owned(), phase),
             }
         }
         StoreRef::Postgres { .. } => {
-            let Ok(url) = crate::admin::record::store::url(record) else {
-                return Ok(None);
-            };
+            if reach == Reach::Records {
+                return cannot("its run is read on its PostgreSQL server");
+            }
+            let url = crate::admin::record::store::url(record)?;
             match layerfs_persistence::postgresql_compact_status(&url, postgresql::connect::SCHEMA)
             {
                 Ok(None) => settled(false, "postgresql".to_owned(), None),
@@ -254,12 +268,12 @@ pub(crate) fn settle(
                         .contains(&status.phase.as_str())
                         .then_some(status.phase.as_str());
                     match status.state {
-                        "busy" => Ok(None),
+                        "busy" => running(),
                         "unresolved" => settled(true, "postgresql".to_owned(), phase),
                         _ => settled(false, "postgresql".to_owned(), phase),
                     }
                 }
-                Err(_) => Ok(None),
+                Err(_) => cannot("its PostgreSQL server did not answer"),
             }
         }
     }
@@ -271,6 +285,18 @@ pub(crate) fn settle(
 /// while uncounted phases emit null counts — and written to the Store's `op`;
 /// the run's own record, which a live read shows, is written by the run, not from here.
 pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
+    compact_with(home, events, store, crate::users::LEASES)
+}
+
+/// [`compact`], its leftover cleanup checking `related` (C2): a delete on
+/// another machine does not start while a Sandbox of one of the Store's
+/// projects runs or another process holds it.
+pub fn compact_with(
+    home: &Path,
+    events: &mut Events<'_>,
+    store: &str,
+    related: crate::Related,
+) -> Outcome {
     if events.stopped() {
         let where_machine = crate::admin::record::store::sqlite_machine(home, store);
         return Err(stopped(Some("mark"), false, where_machine.as_deref()));
@@ -288,13 +314,8 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     handoff::recover_stoppable(&home, store, intent::COMPACT, None, Some(&stop_flag))
         .map_err(map_stop)
         .inspect_err(note_refusal)?;
-    settle::touch_stoppable(&home, store, Caller::Compact, Some(&stop_flag))
-        .map_err(map_stop)
-        .inspect_err(note_refusal)?;
-    settle::clean_best_effort(&home, store)
-        .map_err(map_stop)
-        .inspect_err(note_refusal)?;
-    settle::clean_init_staged_best_effort(&home, store)
+    let caller = crate::admin::record::leftovers::Caller::before(related);
+    crate::admin::record::leftovers::clean(&home, store, caller, Some(&stop_flag))
         .map_err(map_stop)
         .inspect_err(note_refusal)?;
     crate::data::project::export::sweep_dead_staging(&home, store, None);
@@ -358,43 +379,18 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
                 ("store_record", record.to_record().clone()),
                 ("op", SdkValue::text(&op_id)),
             ]);
+            // A stop once the worker's first phase came back sends one
+            // cancel from a detached thread bounded by `executor::READ`;
+            // the run's answer still decides (C1).
             let stop = events.stop().share();
-            let (begun, done) = (
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
+            let outcome = crate::admin::maintenance::upgrade::call_stoppable(
+                &mut worker,
+                (WORKER_OP, request),
+                (&op_id, "compaction"),
+                &stop,
+                &mut |phase| marker.at(phase),
+                &mut |event| events.event(event),
             );
-            let mut canceller = worker.clone();
-            let outcome = std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                        if begun.load(std::sync::atomic::Ordering::SeqCst)
-                            && stop.load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            let args = SdkValue::map([("op", SdkValue::text(&op_id))]);
-                            let _ = canceller.call(
-                                crate::admin::maintenance::upgrade::CANCEL_OP,
-                                args,
-                                &mut |_| {},
-                            );
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                });
-                let outcome = worker.call(WORKER_OP, request, &mut |event| {
-                    let p = event.get("progress");
-                    let alive = p.and_then(|p| p.get("alive_ms")).is_some();
-                    if !alive {
-                        if let Some(phase) = p.and_then(|p| p.get_text("phase")) {
-                            marker.at(phase);
-                            begun.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                    events.event(event)
-                });
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-                outcome
-            });
             // the worker's record is not readable here: a lost answer, or a
             // run that reports a residue, leaves the outcome unresolved
             let left = match &outcome {

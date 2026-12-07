@@ -46,6 +46,29 @@ pub struct Related {
     pub can_remove_project: Check,
 }
 
+/// The checks of a caller that reads no Sandbox records (`store.upgrade`,
+/// `store.compact` and `backup.create` called directly): other live
+/// processes' leases alone, the host worker's own lease excepted where it
+/// is authenticated. A caller with [`StoreUsers`] passes its own, which adds
+/// the Sandboxes of the Store's projects.
+pub const LEASES: Related = Related {
+    store_idle: |home, store| leases(home, store, None),
+    store_idle_except: Some(|home, store, owner| leases(home, store, Some(owner))),
+    can_remove_project: |_, _| Ok(()),
+};
+
+fn leases(home: &Path, store: &str, owner: Option<&Owner>) -> Result<(), SdkRefusal> {
+    let holders = crate::admin::open::lease::holders_except(home, store, owner)?;
+    if holders.is_empty() {
+        return Ok(());
+    }
+    let pids: Vec<String> = holders.iter().map(u32::to_string).collect();
+    Err(layerfs_home::reply::outcome::refused(
+        "InUse",
+        format!("Store {store} is open in process(es) {}", pids.join(", ")),
+    ))
+}
+
 impl Related {
     pub(crate) fn check_idle(
         self,

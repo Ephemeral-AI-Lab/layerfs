@@ -212,12 +212,10 @@ pub(crate) fn finish_stoppable(
         }
         record.with(op::FIELD, op.to_record().clone()).write(home)
     });
-    if let Err(refusal) = &settled {
-        let _ = if refusal.code == "Stopped" {
-            intent::replace_brief(home, name, op.id(), previous)
-        } else {
-            intent::replace(home, name, op.id(), previous)
-        };
+    // a stopped close restores the record as any other refusal does, with
+    // the Store lock's bounded wait (B6)
+    if settled.is_err() {
+        let _ = intent::replace(home, name, op.id(), previous);
     }
     settled
 }

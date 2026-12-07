@@ -625,49 +625,6 @@ pub(crate) fn prepare_working_rows(
     Ok(())
 }
 
-/// True while the Store holds an Init or merge working row. Admission
-/// already refuses a live Init/merge intent; this catches the leftover rows
-/// of an operation whose intent was lost, which a rebuild must not wipe
-/// without refusing (§5).
-#[allow(dead_code)]
-pub(crate) fn unfinished_work(
-    session: &crate::backend::sqlite::session::connection::Session,
-) -> HistoryResult<bool> {
-    if std::fs::symlink_metadata(&session.path).is_err() {
-        return Ok(false);
-    }
-    // The Store open rule (#776): the caller's Session holds the Store, so
-    // its `-shm` is there and no lane is taken; the connection must reach
-    // the file that Session opened.
-    let (connection, writer) = session.admitted_read_only()?;
-    if let Some(writer) = writer {
-        writer.release().map_err(|_| HistoryError::UnknownOutcome)?;
-    }
-    let _ = connection.execute_batch("PRAGMA query_only=ON");
-    let mut found = false;
-    for table in [
-        "merge_operation",
-        "merge_record",
-        "init_operation",
-        "init_entry",
-        "init_host_file",
-    ] {
-        if table_present(&connection, table)? {
-            let count: i64 = connection
-                .query_row(&format!("SELECT count(*) FROM {table}"), params![], |row| {
-                    row.get(0)
-                })
-                .map_err(db_error)?;
-            if count > 0 {
-                found = true;
-                break;
-            }
-        }
-    }
-    let _ = connection.close();
-    Ok(found)
-}
-
 /// A writer held across the seal, install and settle, released on every exit.
 pub(crate) struct WriterGuard(Option<Writer>);
 

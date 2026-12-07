@@ -20,7 +20,7 @@ chooses by `StoreKind`. Every sqlite Store opens with the Normal profile
 | Call | Does | Refusals |
 | --- | --- | --- |
 | `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named | `Exists`; `Unsupported` on a host with no such machine |
-| `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one) | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy` |
+| `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one) | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy`; a step lock another call holds past its wait `Busy`, naming the lock; a restore folder the sweep could not remove `Failed`, the records kept |
 
 ## Transfer (`sqlite/transfer/`)
 
@@ -49,7 +49,11 @@ its own operation; on a host with no such machine every move is
            best effort: each one left incomplete is a line of log/repair.jsonl;
            record names the new machine; last_transfer {.., retired:false};
            leftovers appends {kind: "store_copy", on: from, by: op.id, at}
- retire    delete the source's copy; retired: true; leftovers entry and op dropped
+ retire    stop read a last time -> delete the source's copy (Retire here,
+           Remove on a worker) -> retired: true; leftovers entry and op dropped.
+           Once the delete is sent no stop is read: neither the worker's events
+           nor the bookkeeping answer Stopped, which would report a deleted copy
+           as kept (S2, B4); a record write that fails then answers retired: true
 ```
 
 | Step (`StoreStep`) | On the side holding the file | Source |
@@ -67,14 +71,23 @@ Steps run in the caller's process for the host machine and in the machine's work
 Paths come from the root and the Store's name only. `Create`, `Snapshot`,
 `Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove`
 serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
-removed by `Remove` and `store.remove`. A step that reads,
+removed by `Remove` and `store.remove`; a local `Retire` (a source copy in
+this home retired after a move, or a leftover cleaned) keeps it, as it keeps
+the Store's folder and records. `store.remove` takes the step lock first,
+before the home or Store lock, and holds it until the Store's folder is gone,
+so no call waits for the home lock while a remove waits for a step; past the
+wait the remove answers `Busy` with nothing changed. When the record names a
+`restore_staging` leftover it sweeps the home's ended restore folders with no
+home or Store lock held, and removes the Store's folder only if none is left:
+a folder it could not remove (`log/sweep.jsonl` says why) answers `Failed`
+and keeps the records that name it, for the next `store remove`. A step that reads,
 replaces or deletes the file first closes this process's open copy; a call
 running on it is `InUse`
 ([`step_request.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_request.rs)).
 
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
-| a phase stops cooperatively (`Stopped`) | `last_op { name: "store.move", phase, at, outcome: "stopped" }` written under `intent::end_refusal` (plus `partial` on `to` at `send`/`verify`/`install`, `store_copy` on `to` at `record`, or `store_copy` on `from` + `last_transfer.retired: false` at `retire`) | a moving `store move` (deletes leftover copies via `move_leftover::resolve` and clears `last_op` on success) or `store remove`; an `unchanged` `store move` to the current machine clears `last_op` (when `store.move`) and keeps leftover copies |
+| a phase stops cooperatively (`Stopped`) | `last_op { name: "store.move", phase, at, outcome: "stopped" }` written under `intent::end_refusal` (plus `partial` on `to` at `send`/`verify`/`install`, `store_copy` on `to` at `record`, or `store_copy` on `from` + `last_transfer.retired: false` at `retire`, only when the stop came before the delete was sent; a stop after it does not end the move, which answers `moved`) | a moving `store move` (deletes leftover copies via `move_leftover::resolve`, which runs `leftovers::clean`, and clears `last_op` on success) or `store remove`; an `unchanged` `store move` to the current machine clears `last_op` (when `store.move`) and keeps leftover copies |
 | a phase fails certain | whatever exists; `op` dropped without writing `last_op`; the refusal names the phase | — |
 | `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain until the next call that takes the record for an operation; `log/uncertain.jsonl` | the next call that takes the Store's record for an operation settles `op` into `last_op` and appends `leftovers` (`store_copy` / `partial`); a moving `store move` or `store remove` deletes leftover copies (`unchanged` to the current machine settles any dead `op` + `leftovers`, clears `last_op` when it was `store.move`, and leaves the target intact) |
 | a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
@@ -323,3 +336,4 @@ The URL is never rewritten for a machine; which URLs a machine refuses is
 - [Backups](../backups/README.md): `Stage` and `Unstage` for `backup.create`.
 - [Store: SQLite](../../engine/store/sqlite.md), [Store: PostgreSQL](../../engine/store/postgresql.md): what the engine opens.
 - [API: store](../../api/sdk/store.md).
+

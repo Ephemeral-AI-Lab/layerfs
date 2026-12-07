@@ -1,8 +1,9 @@
 //! OS signals and crash recovery during `layerfs store upgrade`:
 //! stoppable calls block `SIGINT` and `SIGTERM` and translate the first into
 //! the call's per-call stop request (`Stopped` with `{ phase, committed, where }`,
-//! exit 130); a second signal before answering exits immediately without
-//! answering (`128 + signal`). Non-stoppable calls keep the OS default.
+//! exit 130); a second signal exits at once with `128 + signal`, without
+//! answering before the answer, and cutting its output short after it.
+//! Non-stoppable calls keep the OS default.
 //!
 //! The tests marked INTEGRATION need the store upgrade engine and control
 //! halves (#804 W1, W2) and the frozen fixture
@@ -256,9 +257,9 @@ fn another_call_keeps_the_default_a_signal_ends_it() {
 }
 
 #[test]
-fn stoppable_call_blocks_both_signals_and_after_its_answer_they_change_nothing() {
+fn stoppable_call_blocks_a_signal_and_after_its_answer_one_changes_nothing() {
     let words = ["store", "upgrade", "shop", "--json"];
-    let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT, Signal::SIGTERM]);
+    let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT]);
     wait_signals(&mut child);
     let early = child.try_wait().unwrap();
     let (status, stderr) = drain(reader, child);
@@ -273,6 +274,21 @@ fn stoppable_call_blocks_both_signals_and_after_its_answer_they_change_nothing()
     assert_ne!(refusal.get_text("error"), Some("Unknown"), "{refusal:?}");
 }
 
+/// F4: a process still writing its answer (here to a full standard error)
+/// ends at a second signal, with the usual `128 + signal` (owner decision I2
+/// on that code is open), instead of swallowing every signal.
+#[test]
+fn after_its_answer_a_second_signal_ends_it() {
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let words = ["store", "upgrade", "shop", "--json"];
+        let tag = format!("answered-twice-{tag}");
+        let (mut child, reader) = held(&tag, &words, 2, &[which, which]);
+        let status = common::ended(&mut child);
+        drop(reader);
+        assert_eq!(status.code(), Some(128 + which as i32), "{status:?}");
+    }
+}
+
 // ---- INTEGRATION (#804 W1 + W2 and the fixture) ----
 
 const FIXTURE: &str = concat!(
@@ -280,22 +296,21 @@ const FIXTURE: &str = concat!(
     "/../../../fixtures/store-formats/sqlite/v2/store.sqlite"
 );
 
+/// The fixture's `history_meta.binding_key`: the record must name it, or the
+/// Store's open refuses (read once with `sqlite3`; the fixture is frozen, and
+/// `stage_stop`'s upgrade cases name the same value).
+const BINDING: &str = "659e7a3f5fb25dc1ab26467abfd7af2ef85bd40db8e42a88cd80e5cd60361453";
+
 /// A home with the frozen schema-2 fixture installed as Store `fx` on
-/// `native`, through the `sqlite3` command (the record takes the fixture's
-/// binding; each project gets the minimal record a Store call needs).
-/// `None` when the fixture or `sqlite3` is missing.
+/// `native` (the record takes the fixture's binding; each project gets the
+/// minimal record a Store call needs). `None`, saying NOT_RUN, when the
+/// fixture is missing.
 fn fixture_home(tag: &str) -> Option<PathBuf> {
     if !Path::new(FIXTURE).exists() {
         eprintln!("NOT_RUN: {FIXTURE} is missing");
         return None;
     }
-    let binding = Command::new("sqlite3")
-        .arg(format!("file:{FIXTURE}?immutable=1"))
-        .arg("SELECT lower(hex(binding_key)) FROM history_meta")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())?;
-    let binding = text(&binding.stdout).trim().to_owned();
+    let binding = BINDING;
     let home = tempdir(tag).join("home");
     crate::root::made(&home);
     for words in [&["home", "init"][..], &["store", "create", "fx"]] {
@@ -512,18 +527,34 @@ fn one_signal_at_check_stops_and_exits_130() {
     }
 }
 
-fn settle_dead_op(home: &Path) {
-    let out = common::run(&mut layerfs(home, &["branch", "list", "fx/lib", "--json"]));
-    if !out.status.success() {
-        let raw = text(&out.stderr);
-        let raw = if raw.trim().is_empty() {
-            text(&out.stdout)
-        } else {
-            raw
-        };
-        let err = json::parse(raw.trim()).expect("v2 Store branch.list JSON error");
-        assert_ne!(err.get_text("error"), Some("Unresolved"), "{err:?}");
+/// Settles the dead upgrade `op` a kill left: `branch list` takes the
+/// Store's lease, which settles it into `last_op` first. A Store the kill
+/// left at schema 2 then refuses the open `Unsupported` (`OldStore`, whose
+/// fix is the upgrade); one it left upgraded lists its Branches.
+fn settle_dead_op(home: &Path, upgraded: bool) {
+    let out = common::run(&mut layerfs(
+        home,
+        &["branch", "list", "fx/lib", "--json", "--detail"],
+    ));
+    if upgraded {
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let listed = json::parse(text(&out.stdout).trim()).unwrap();
+        assert!(
+            matches!(listed.get("items"), Some(SdkValue::List(items)) if !items.is_empty()),
+            "{listed:?}"
+        );
+        return;
     }
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    let err = json::parse(text(&out.stderr).trim()).expect("v2 Store branch.list JSON error");
+    assert_eq!(err.get_text("error"), Some("Unsupported"), "{err:?}");
+    let detail = err.get("detail").cloned().unwrap_or_default();
+    assert_eq!(detail.get_text("code"), Some("OldStore"), "{err:?}");
+    assert_eq!(
+        err.get_text("fix"),
+        Some("layerfs store upgrade fx"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -545,7 +576,7 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
         assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
         assert_eq!(out.status.code(), Some(128 + which as i32), "{out:?}");
         assert!(text(&out.stderr).trim().is_empty(), "{out:?}");
-        settle_dead_op(&home);
+        settle_dead_op(&home, false);
         assert_settled_invariants(
             &home,
             "fx",
@@ -616,8 +647,8 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     }
     let (mut child, _gate) = at_failpoint(&home, "killed", 1);
     child.kill().unwrap();
-    child.wait().unwrap();
-    settle_dead_op(&home);
+    common::ended(&mut child);
+    settle_dead_op(&home, false);
     assert_settled_invariants(
         &home,
         "fx",
@@ -686,8 +717,8 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
     }
     let (mut child, _gate) = at_failpoint(&home, "convert", 5);
     child.kill().unwrap();
-    child.wait().unwrap();
-    settle_dead_op(&home);
+    common::ended(&mut child);
+    settle_dead_op(&home, false);
     assert_settled_invariants(
         &home,
         "fx",
@@ -748,8 +779,8 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
     };
     let (mut child, _gate) = at_failpoint(&home_commit, "commit", 13);
     child.kill().unwrap();
-    child.wait().unwrap();
-    settle_dead_op(&home_commit);
+    common::ended(&mut child);
+    settle_dead_op(&home_commit, true);
     assert_settled_invariants(
         &home_commit,
         "fx",

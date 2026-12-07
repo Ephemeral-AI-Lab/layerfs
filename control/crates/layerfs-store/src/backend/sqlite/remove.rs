@@ -6,25 +6,25 @@ use crate::backend::sqlite::family::{advance, begin_maintenance, ended, settle, 
 use crate::backend::sqlite::step_request::StoreStep;
 use crate::Related;
 use layerfs_home::disk::paths;
+use layerfs_home::lock::entity::{self, EntityLock};
 use layerfs_home::record::intent::{Op, Standing};
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `store.remove`: deletes a sqlite Store wherever it is, with every project
 /// in it. Its backups stay in their buckets. A stopped machine is started
-/// before the locks are taken, never under them. It is also the call that
-/// clears an unresolved operation on the Store: a gone process's intent
-/// does not refuse it; a live one's is `Busy`. A Store whose record this
+/// before the locks are taken, never under them. A gone process's `op` is
+/// settled first by the settle core (a dead remove's undeleted copies become
+/// `store_copy` leftovers, deleted here before the record goes); a live
+/// one's is `Busy`. A Store whose record this
 /// build does not read, or on a machine whose record has no 2.0 name, goes
-/// by its records alone, and `left` says what may remain.
+/// by its records alone, and `left` says what may remain. The Store's step
+/// lock is taken before its operation is recorded and before the home and
+/// Store locks, so a wait for another call's step holds neither (C3).
 pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     handoff::recover(home, name, intent::REMOVE, None)?;
-    let record = crate::admin::record::settle::touch(
-        home,
-        name,
-        crate::admin::record::settle::Caller::Remove,
-    )?;
+    let record = crate::admin::record::settle::touch(home, name, None)?;
     let Ok(store_ref) = record.store_ref() else {
         let left = store::forget_unread(home, name, related)?;
         return Ok(answer(name, left));
@@ -46,10 +46,10 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     }
     crate::admin::record::settle::clean_init_staged(home, name, None)?;
     crate::data::project::export::sweep_dead_staging(home, name, record.binding());
-    // the copies an ended move left on other machines, if the record names
-    // any: they go too, and `op.args.leftover` (and `leftovers` when
-    // multiple) records them so a second `store.remove` finishes an
-    // interrupted one
+    // the copies an ended move or remove left on other machines, if the
+    // record names any: they go too, and `op.args.leftover` (and `leftovers`
+    // when multiple) records them, so settling an interrupted remove makes
+    // them `store_copy` leftovers the next `store.remove` deletes
     let mut want_left = std::collections::BTreeSet::new();
     for left in crate::backend::sqlite::move_leftover::leftover(&record) {
         if left.on != machine {
@@ -73,6 +73,7 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         fields.push(("leftovers", SdkValue::List(list)));
     }
     let args = layerfs_home::reply::values::map_of(fields);
+    let steps = steps_lock(home, name)?;
     let mut op = Op::begin(intent::REMOVE, "check", args)?;
     let worker = handoff::observe(home, &record);
     let (previous, worker) = begin_maintenance(home, name, &op, related, worker, |record| {
@@ -98,6 +99,9 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         if previous.as_ref().map(Op::standing) == Some(Standing::Running) {
             record.unheld()?;
         }
+        // `settle::touch` above settled any dead `op`; one whose owner died
+        // since, uncertain, is replaced by this remove and put back by
+        // `ended` if the remove fails with a known outcome
         Ok(previous.filter(|held| held.standing() == Standing::Unresolved))
     })?;
     handoff::finish(
@@ -141,36 +145,102 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         );
         return Err(refusal);
     }
-    let _lock = layerfs_home::lock::home::take(home)?;
-    let _store = store::lock(home, name)?;
-    if store::StoreRecord::read(home, name)?.is_some_and(|r| {
-        crate::admin::record::settle::leftovers(&r)
-            .iter()
-            .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
-    }) {
-        crate::backup::jobs::restore::sweep(&home.join("store"));
+    // F6: the restore folders the record names are swept after the locks;
+    // the Store's folder, its records and their `restore_staging` entry with
+    // them, goes only once none is left, else the remove stays unfinished
+    // for the next `store remove`
+    let staging = store::StoreRecord::read(home, name)?.is_some_and(|r| restore_staging(&r));
+    let removed = sweep_restores(home, name, staging).and_then(|()| {
+        let _lock = layerfs_home::lock::home::take(home)?;
+        let _store = store::lock(home, name)?;
+        let now = store::StoreRecord::read(home, name)?;
+        if !staging && now.is_some_and(|r| restore_staging(&r)) {
+            return Err(recorded_meanwhile(name));
+        }
+        remove_store_dir(home, name, steps)
+    });
+    if let Err(refusal) = removed {
+        ended(home, name, &op, phase, &refusal, true, previous.as_ref());
+        return Err(refusal);
     }
-    remove_store_dir(home, name)?;
     Ok(answer(name, Vec::new()))
 }
 
-fn remove_store_dir(home: &Path, name: &str) -> Result<(), SdkRefusal> {
-    let steps_lock = paths::store_steps_lock(home, name);
-    let held_steps = match std::fs::symlink_metadata(&steps_lock) {
-        Ok(_) => {
-            let held = format!("another Store {name} step held its lock");
-            Some(layerfs_home::lock::entity::take_current(
-                &steps_lock,
-                layerfs_home::lock::entity::WAIT,
-                &held,
-            )?)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+/// Store `name`'s step lock (`store/.<name>.steps.lock`) when a step ever
+/// made it, taken before any other lock and held until the Store's folder
+/// is gone. A step another call holds is waited for, bounded; past the
+/// bound the remove is refused `Busy`, naming the lock, with nothing
+/// changed (C3, S3).
+fn steps_lock(home: &Path, name: &str) -> Result<Option<(PathBuf, EntityLock)>, SdkRefusal> {
+    let path = paths::store_steps_lock(home, name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(error)),
-    };
+    }
+    let held = format!(
+        "another step of Store {name} held its step lock ({})",
+        path.display()
+    );
+    match entity::take_current(&path, entity::WAIT, &held) {
+        Ok(lock) => Ok(Some((path, lock))),
+        Err(refusal) if refusal.code == "Unavailable" => Err(refused(
+            "Busy",
+            format!("Store {name} is busy: {}", refusal.message),
+        )),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// Whether a record names a `restore_staging` leftover.
+fn restore_staging(record: &store::StoreRecord) -> bool {
+    crate::admin::record::settle::leftovers(record)
+        .iter()
+        .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
+}
+
+/// Sweeps the home's ended restore folders when Store `name`'s record names
+/// one, with no home or Store lock held: the sweep takes each folder's own
+/// lock and never waits. A folder it could not remove (the home's
+/// `log/sweep.jsonl` says why) refuses `Failed`, so the records that name it
+/// stay (F6).
+fn sweep_restores(home: &Path, name: &str, staging: bool) -> Result<(), SdkRefusal> {
+    match staging {
+        false => Ok(()),
+        true => match crate::backup::jobs::restore::sweep(&home.join("store")) {
+            0 => Ok(()),
+            left => Err(refused(
+                "Failed",
+                format!(
+                    "Store {name} was not removed: {left} folder(s) an ended restore left \
+                     could not be removed (the home's log/sweep.jsonl says why); its records \
+                     stay, and the next `store remove` sweeps again"
+                ),
+            )),
+        },
+    }
+}
+
+/// A `restore_staging` entry recorded after the remove read the record: its
+/// folder was not swept, so the records stay (F6).
+fn recorded_meanwhile(name: &str) -> SdkRefusal {
+    refused(
+        "Failed",
+        format!(
+            "Store {name} was not removed: an ended restore recorded a folder meanwhile; its \
+             records stay, and the next `store remove` sweeps it"
+        ),
+    )
+}
+
+fn remove_store_dir(
+    home: &Path,
+    name: &str,
+    steps: Option<(PathBuf, EntityLock)>,
+) -> Result<(), SdkRefusal> {
     std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
-    if let Some(lock) = held_steps {
-        lock.remove(&steps_lock)?;
+    if let Some((path, lock)) = steps {
+        lock.remove(&path)?;
     }
     layerfs_home::record::generation::moved(home);
     Ok(())
@@ -204,12 +274,16 @@ fn nameless(home: &Path, machine: &str) -> Result<bool, layerfs_protocol::sdk::S
 /// it, its folder in the home goes (its record, its projects' records and
 /// leases). Nothing on the machine is reached or touched; the answer says
 /// what may remain there, and on the machine an ended move left a copy on.
+/// The step lock comes first, as in [`remove`].
 fn forget_on_nameless(
     home: &Path,
     name: &str,
     machine: &str,
     related: Related,
 ) -> Result<Vec<String>, layerfs_protocol::sdk::SdkRefusal> {
+    let steps = steps_lock(home, name)?;
+    let staging = store::StoreRecord::read(home, name)?.is_some_and(|r| restore_staging(&r));
+    sweep_restores(home, name, staging)?;
     let _lock = layerfs_home::lock::home::take(home)?;
     let _store = store::lock(home, name)?;
     let now = store::StoreRecord::of(home, name)?;
@@ -229,13 +303,10 @@ fn forget_on_nameless(
             .filter(|l| l.on != machine)
             .map(|l| l.on)
             .collect();
-    if crate::admin::record::settle::leftovers(&now)
-        .iter()
-        .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
-    {
-        crate::backup::jobs::restore::sweep(&home.join("store"));
+    if !staging && restore_staging(&now) {
+        return Err(recorded_meanwhile(name));
     }
-    remove_store_dir(home, name)?;
+    remove_store_dir(home, name, steps)?;
     let on = layerfs_machine::record::machine::MachineRecord::read(home, machine)?;
     let mut left = vec![match on.is_some_and(|record| record.nameless()) {
         true => format!(
