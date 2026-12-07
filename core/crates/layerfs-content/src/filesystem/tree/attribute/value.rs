@@ -93,3 +93,129 @@ pub fn read_value(
     }
     Ok(output)
 }
+
+/// Reads multiple attribute value roots in batched canonical waves, falling back
+/// to [`read_value`] for any multi-level or multi-extent value.
+pub fn read_values_batch(
+    reader: &dyn crate::object::AuthenticatedObjects,
+    requests: &[(ObjectId, usize)],
+) -> ContentResult<Vec<Vec<u8>>> {
+    use crate::file::mapping::{
+        decode_chunk_payload, decode_file_state, decode_node_with_context, ExtentNode,
+    };
+    use std::collections::BTreeMap;
+
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Wave 1: unique FileState roots.
+    let mut state_pos: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    let mut state_ids = Vec::new();
+    for &(root, _) in requests {
+        state_pos.entry(root).or_insert_with(|| {
+            let p = state_ids.len();
+            state_ids.push(root);
+            p
+        });
+    }
+    let state_bytes = reader.read_canonical_batch(&state_ids)?;
+    if state_bytes.len() != state_ids.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: state_ids.len(),
+            returned: state_bytes.len(),
+        });
+    }
+    let states: Vec<_> = state_bytes
+        .iter()
+        .map(|raw| decode_file_state(raw))
+        .collect::<ContentResult<Vec<_>>>()?;
+
+    let mut leaf_pos: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    let mut leaf_ids = Vec::new();
+    let mut fast_entries: Vec<Option<(usize, usize)>> = vec![None; requests.len()];
+    for (idx, &(root, max_bytes)) in requests.iter().enumerate() {
+        let state = states[state_pos[&root]];
+        let length =
+            usize::try_from(state.logical_len).map_err(|_| ContentError::LengthOverflow)?;
+        if length > max_bytes {
+            return Err(ContentError::ObjectLimitExceeded {
+                limit: max_bytes,
+                actual: length,
+            });
+        }
+        if state.tree_level == 0 && state.extent_count == 1 && length > 0 {
+            let pos = *leaf_pos.entry(state.mapping_root).or_insert_with(|| {
+                let p = leaf_ids.len();
+                leaf_ids.push(state.mapping_root);
+                p
+            });
+            fast_entries[idx] = Some((pos, length));
+        }
+    }
+
+    // Wave 2: unique ExtentLeaf objects for single-extent level-0 values.
+    let mut chunk_pos: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    let mut chunk_ids = Vec::new();
+    let mut leaf_slices: Vec<Option<(usize, usize, usize)>> = vec![None; leaf_ids.len()];
+    if !leaf_ids.is_empty() {
+        let leaf_bytes = reader.read_canonical_batch(&leaf_ids)?;
+        if leaf_bytes.len() != leaf_ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: leaf_ids.len(),
+                returned: leaf_bytes.len(),
+            });
+        }
+        for (lpos, raw) in leaf_bytes.iter().enumerate() {
+            if let ExtentNode::Leaf { extents, .. } = decode_node_with_context(raw, true)? {
+                if extents.len() == 1 {
+                    let ext = extents[0];
+                    let cpos = *chunk_pos.entry(ext.payload_object_id()).or_insert_with(|| {
+                        let p = chunk_ids.len();
+                        chunk_ids.push(ext.payload_object_id());
+                        p
+                    });
+                    leaf_slices[lpos] = Some((
+                        cpos,
+                        ext.source_offset() as usize,
+                        ext.logical_length() as usize,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Wave 3: unique Chunk payload objects.
+    let chunk_bytes = if chunk_ids.is_empty() {
+        Vec::new()
+    } else {
+        let bytes = reader.read_canonical_batch(&chunk_ids)?;
+        if bytes.len() != chunk_ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: chunk_ids.len(),
+                returned: bytes.len(),
+            });
+        }
+        bytes
+    };
+
+    let mut out = Vec::with_capacity(requests.len());
+    for (idx, &(root, max_bytes)) in requests.iter().enumerate() {
+        if let Some((lpos, length)) = fast_entries[idx] {
+            if let Some((cpos, offset, ext_len)) = leaf_slices[lpos] {
+                if ext_len == length {
+                    let raw_value = crate::object::codec::decode_bytes_object(&chunk_bytes[cpos])?;
+                    let payload = decode_chunk_payload(raw_value)?;
+                    let end = offset
+                        .checked_add(length)
+                        .ok_or(ContentError::LengthOverflow)?;
+                    if end <= payload.len() {
+                        out.push(payload[offset..end].to_vec());
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(read_value(reader, root, max_bytes)?);
+    }
+    Ok(out)
+}

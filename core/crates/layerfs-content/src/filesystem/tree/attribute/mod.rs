@@ -13,5 +13,7 @@ pub use codec::{decode_attribute_page, encode_attribute_page, AttributeEntry, At
 pub use keys::AttributeKey;
 pub use patch::{apply_patches, AttributePatch, AttributePatchWork};
 pub use portable::{portable_root, PortableMetadata};
-pub use read::{lookup, lookup_many, read_opaque, read_portable, AttributeReadWork};
-pub use value::{emit_value, read_value};
+pub use read::{
+    lookup, lookup_many, read_opaque, read_portable, read_portable_batch, AttributeReadWork,
+};
+pub use value::{emit_value, read_value, read_values_batch};

@@ -366,11 +366,12 @@ impl KernelDirectoryWindow {
 }
 /// Fills the facts a reply shows for the entries that still lack them: the
 /// window's inherited serials in one batch inode demand for each level of the
-/// inode tree the cache does not already answer, and the lengths of its
-/// regular files in one batch length demand, so listing more names costs no
-/// more of either while a deeper tree costs one more inode batch per level. A
-/// local serial's facts are its current row. What
-/// [`base_facts`] still reads once per entry is not batched here.
+/// inode tree the cache does not already answer, regular-file lengths in one
+/// batch length demand, non-inline portable metadata roots and symlink targets
+/// in batched canonical reads, and child-directory link counts within an
+/// independent bounded serial budget. A cold subdirectory whose link count
+/// exceeds that budget is left with `stat = None` so the caller emits its name
+/// and real inode without attributes and a later LOOKUP derives the exact count.
 fn facts(
     base: &BaseView,
     page: &KernelDirectoryPage,
@@ -384,14 +385,39 @@ fn facts(
         .filter(|serial| seen.insert(*serial))
         .collect();
     let found = inherited_values(base, page, entries, &inherited)?;
+    let mut portable_items = Vec::new();
+    let mut symlink_roots = Vec::new();
+    let mut dir_values = Vec::new();
+    for value in found.values() {
+        if value.metadata_root.root().is_some() {
+            portable_items.push((value.metadata_root, value.kind));
+        }
+        match value.kind {
+            InodeKind::Symlink => symlink_roots.push(value.content_root),
+            InodeKind::Directory => dir_values.push(*value),
+            InodeKind::RegularFile => {}
+        }
+    }
+    if !portable_items.is_empty() {
+        base.client().provide_portable(&portable_items)?;
+    }
+    if !symlink_roots.is_empty() {
+        base.client().provide_canonical(&symlink_roots)?;
+    }
+    if !dir_values.is_empty() {
+        base.provide_subdirs_bounded(
+            &dir_values,
+            crate::base::link_counts::READDIRPLUS_SUBDIR_SERIAL_BUDGET,
+        )?;
+    }
     for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
-        entry.stat = Some(match local_row(page, entry.serial) {
-            Some(row) => ViewStat::from(row.clone()),
+        entry.stat = match local_row(page, entry.serial) {
+            Some(row) => Some(ViewStat::from(row.clone())),
             None => {
                 let value = *found.get(&entry.serial).ok_or(ContentError::PathNotFound)?;
-                base_facts(base, entry.serial, value)?
+                base_facts_bounded(base, entry.serial, value)?
             }
-        });
+        };
     }
     Ok(())
 }
@@ -455,11 +481,27 @@ fn inherited_values(
     }
     Ok(values)
 }
-/// The facts of one inherited name: its base inode, the metadata every
-/// attribute carries, its content length and, for a directory, the count its
-/// POSIX link count is derived from. The metadata root, a directory's child
-/// directory count and a symlink's target are read here one entry at a time:
-/// the base has no batch port for them, and this route adds none.
+/// The facts of one inherited name for a batched READDIRPLUS window.
+/// Returns `Ok(None)` when a listed subdirectory's child-directory count was
+/// not remembered within the window's bounded subdir-count budget so the caller
+/// can emit its name and real inode without attributes.
+fn base_facts_bounded(
+    base: &BaseView,
+    serial: u64,
+    value: InodeValue,
+) -> WorkspaceResult<Option<ViewStat>> {
+    let subdirs = match value.kind {
+        InodeKind::Directory => match base.remembered_subdirs(value)? {
+            Some(count) => count,
+            None => return Ok(None),
+        },
+        _ => 0,
+    };
+    let stat =
+        base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;
+    Ok(Some(ViewStat::of_base(stat, subdirs)))
+}
+/// The facts of one inherited name from resident memory alone.
 fn base_facts(base: &BaseView, serial: u64, value: InodeValue) -> WorkspaceResult<ViewStat> {
     let stat =
         base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;

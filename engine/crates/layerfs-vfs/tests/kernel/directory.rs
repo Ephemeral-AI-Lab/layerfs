@@ -581,3 +581,234 @@ fn a_local_window_shows_its_rows_without_a_store_reader() {
         .unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
+
+/// Fixture with non-inline portable metadata roots, symlinks, small subdirs,
+/// and optionally one oversized cold subdirectory exceeding the READDIRPLUS
+/// child-directory serial budget (1,024).
+fn batched_facts_fixture(count: u64, huge_subdir_children: u64) -> common::Fixture {
+    use layerfs_content::filesystem::tree::attribute::portable_root;
+    use layerfs_content::filesystem::SymlinkTarget;
+    use layerfs_content::object::{FinalizedObject, ObjectRole};
+
+    let scope = scope_for_seed([0x62; 32]);
+    let store = common::Store::default();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let mut next_serial = 2_u64;
+    let inline_dir = InodeMetadata::Inline(PortableMetadata {
+        mode: 0o755,
+        mtime_seconds: 10,
+        mtime_nanoseconds: 0,
+    });
+    let inline_reg = InodeMetadata::Inline(PortableMetadata {
+        mode: 0o644,
+        mtime_seconds: 20,
+        mtime_nanoseconds: 0,
+    });
+    let mut inodes = vec![InodeUpdate {
+        serial: 1,
+        value: InodeValue {
+            kind: InodeKind::Directory,
+            content_root: ObjectId::for_bytes(&[1; 8]),
+            metadata_root: inline_dir,
+            namespace_ref_count: 0,
+        },
+    }];
+    let mut root_entries = Vec::new();
+    let mut directories = Vec::new();
+
+    for i in 0..count {
+        let sym_serial = next_serial;
+        next_serial += 1;
+        let target = SymlinkTarget::new(format!("target-{i}").into_bytes()).unwrap();
+        let sym_root = objects
+            .emit(FinalizedObject::new(ObjectRole::Symlink, target.encode().unwrap()).unwrap())
+            .unwrap();
+        let sym_meta = portable_root(
+            &store,
+            &mut objects,
+            InodeKind::Symlink,
+            PortableMetadata {
+                mode: 0o777,
+                mtime_seconds: 100 + i as i64,
+                mtime_nanoseconds: 0,
+            },
+            None,
+        )
+        .unwrap();
+        inodes.push(InodeUpdate {
+            serial: sym_serial,
+            value: InodeValue {
+                kind: InodeKind::Symlink,
+                namespace_ref_count: 0,
+                metadata_root: InodeMetadata::Root(sym_meta),
+                content_root: sym_root,
+            },
+        });
+        root_entries.push((common::name(&format!("l{i:04}")), Some(sym_serial)));
+
+        let dir_serial = next_serial;
+        next_serial += 1;
+        let child_serial = next_serial;
+        next_serial += 1;
+        let child_root = common::file(&store, format!("c{i}").as_bytes());
+        inodes.push(InodeUpdate {
+            serial: child_serial,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                namespace_ref_count: 0,
+                metadata_root: inline_reg,
+                content_root: child_root,
+            },
+        });
+        let dir_meta = portable_root(
+            &store,
+            &mut objects,
+            InodeKind::Directory,
+            PortableMetadata {
+                mode: 0o755,
+                mtime_seconds: 200 + i as i64,
+                mtime_nanoseconds: 0,
+            },
+            None,
+        )
+        .unwrap();
+        inodes.push(InodeUpdate {
+            serial: dir_serial,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                namespace_ref_count: 0,
+                metadata_root: InodeMetadata::Root(dir_meta),
+                content_root: ObjectId::for_bytes(&dir_serial.to_le_bytes()),
+            },
+        });
+        directories.push(DirectoryUpdate {
+            parent: dir_serial,
+            changes: vec![(common::name("one"), Some(child_serial))],
+        });
+        root_entries.push((common::name(&format!("d{i:04}")), Some(dir_serial)));
+    }
+
+    if huge_subdir_children > 0 {
+        let huge_dir = next_serial;
+        next_serial += 1;
+        let shared_file = next_serial;
+        next_serial += 1;
+        let content_root = common::file(&store, b"x");
+        inodes.push(InodeUpdate {
+            serial: shared_file,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                namespace_ref_count: 0,
+                metadata_root: inline_reg,
+                content_root,
+            },
+        });
+        inodes.push(InodeUpdate {
+            serial: huge_dir,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                namespace_ref_count: 0,
+                metadata_root: inline_dir,
+                content_root: ObjectId::for_bytes(&huge_dir.to_le_bytes()),
+            },
+        });
+        let huge_entries: Vec<_> = (0..huge_subdir_children)
+            .map(|k| (common::name(&format!("k{k:05}")), Some(shared_file)))
+            .collect();
+        directories.push(DirectoryUpdate {
+            parent: huge_dir,
+            changes: huge_entries,
+        });
+        root_entries.push((common::name("zz_huge"), Some(huge_dir)));
+    }
+
+    inodes.sort_by_key(|u| u.serial);
+    root_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    directories.insert(
+        0,
+        DirectoryUpdate {
+            parent: 1,
+            changes: root_entries,
+        },
+    );
+    let new_inodes: Vec<u64> = (1..next_serial).collect();
+    let input = FilesystemInput {
+        base: None,
+        scope,
+        root_serial: 1,
+        directories: &directories,
+        inodes: &inodes,
+        new_inodes: &new_inodes,
+        resources: FilesystemResources::default(),
+    };
+    let root = build_filesystem(&mut objects, &input, None).unwrap().root;
+    common::Fixture {
+        store,
+        root,
+        scope,
+        bytes: Vec::new(),
+    }
+}
+
+#[test]
+fn batched_portable_metadata_symlinks_and_bounded_subdirs() {
+    use std::sync::atomic::Ordering;
+
+    let measure = |count: u64| {
+        let b = Bench::over(
+            &format!("kernel-dir-batched-facts-{count}"),
+            batched_facts_fixture(count, 0),
+            8 << 20,
+        );
+        let mount = b.overlay.create_kernel_mount(1).unwrap();
+        let directory = open(&b, mount, 1, 1);
+        let window = visit_with(&b, directory, 2, None, true).unwrap();
+        let before = b.fixture.store.batches.load(Ordering::Relaxed);
+        let base = b.workspace.base().unwrap();
+        let listed = window.finish_with(Some(&base), true).unwrap();
+        let batches = b.fixture.store.batches.load(Ordering::Relaxed) - before;
+        assert_eq!(listed.entries.len() as u64, count * 2);
+        for entry in &listed.entries {
+            let stat = entry.stat.as_ref().expect("every small entry has stat");
+            if entry.kind == InodeKind::Directory {
+                assert_eq!(stat.subdirs, 0);
+            } else if entry.kind == InodeKind::Symlink {
+                assert!(stat.logical_len > 0);
+            }
+        }
+        batches
+    };
+
+    let small_batches = measure(4);
+    let large_batches = measure(32);
+    assert!(
+        large_batches <= small_batches + 2,
+        "batched base facts must stay O(1) waves: 4 pairs={small_batches}, 32 pairs={large_batches}"
+    );
+
+    let b = Bench::over(
+        "kernel-dir-huge-subdir-bounded",
+        batched_facts_fixture(2, 1_200),
+        8 << 20,
+    );
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let directory = open(&b, mount, 1, 1);
+    let window = visit_with(&b, directory, 2, None, true).unwrap();
+    let base = b.workspace.base().unwrap();
+    let listed = window.finish_with(Some(&base), true).unwrap();
+    let huge = listed
+        .entries
+        .iter()
+        .find(|e| e.name == b"zz_huge")
+        .expect("huge subdir listed");
+    assert!(
+        huge.stat.is_none(),
+        "over-budget cold child directory must omit attributes instead of scanning"
+    );
+    for entry in listed.entries.iter().filter(|e| e.name != b"zz_huge") {
+        assert!(entry.stat.is_some(), "small sibling keeps attributes");
+    }
+    let resolved = base.inode(huge.serial).unwrap();
+    assert_eq!(base.subdirs(resolved.value).unwrap(), 0);
+}
