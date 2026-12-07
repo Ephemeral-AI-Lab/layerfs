@@ -89,6 +89,7 @@ pub(super) fn enter_host(
 ) -> Result<(OpenArgs, Running), SdkRefusal> {
     let path = paths::store_file(home, store);
     crate::admin::record::identity::store_dir(home, store)?;
+    crate::admin::record::settle::settle_dead(home, store)?;
     loop {
         let record_lock = store::lock(home, store)?;
         let record = StoreRecord::of(home, store)?;

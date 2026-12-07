@@ -373,6 +373,7 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
     refuse_url(name, &request.url, false)?;
     target(&request.url)?;
     record.unblocked()?;
+    let record = crate::admin::record::settle::settle_dead(home_dir, name)?.unwrap_or(record);
     let user = given(request.user.as_deref(), "user")?.or(record.text("user"));
     let user = user.map(str::to_owned).ok_or_else(|| {
         refused(

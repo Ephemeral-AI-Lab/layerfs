@@ -105,6 +105,15 @@ impl Worker {
 /// Store, even if the process has no accepting endpoint. A record this
 /// build does not read names no machine a worker could hold: the call
 /// itself refuses it, or `store remove` forgets it by its records.
+/// Whether the host worker named in a `WORKER_CLOSE` fence has already
+/// released its lease (or exited).
+pub(crate) fn worker_released(home: &Path, name: &str, held: &Op) -> Result<bool> {
+    match held.args().get(WORKER).and_then(Owner::decode) {
+        Some(owner) => owner.released(home, name),
+        None => Ok(true),
+    }
+}
+
 pub(crate) fn recover(home: &Path, name: &str, call: &str, to: Option<&str>) -> Result<()> {
     let initial = StoreRecord::of(home, name)?;
     if initial.store_ref().is_err() {
@@ -120,19 +129,20 @@ pub(crate) fn recover(home: &Path, name: &str, call: &str, to: Option<&str>) -> 
     let Some(held) = record.op().filter(|op| op.phase() == WORKER_CLOSE) else {
         return Ok(());
     };
-    if held.name() != call
-        || held.args().get_text("to") != to
-        || held.standing() == Standing::Running
-    {
+    if held.standing() == Standing::Running {
         return record.unheld();
     }
-    let owner = held.args().get(WORKER).and_then(Owner::decode);
-    if let Some(owner) = owner {
-        if owner.released(home, name)? {
-            return record.without(op::FIELD).write(home);
+    if let Some(owner) = held.args().get(WORKER).and_then(Owner::decode) {
+        if !owner.released(home, name)? {
+            // Keep the fence without replaying `store.close` while the worker still holds the Store.
+            let error = refused("InUse", format!("Store {name} is still open"));
+            return Err(worker_in_use(error, &owner));
         }
     }
-    record.unheld()
+    let _ = (call, to);
+    record
+        .settle_op_as(&held, "stopped", layerfs_home::disk::now_ms())
+        .write(home)
 }
 
 /// Send one close after the record has been fenced and the locks released.

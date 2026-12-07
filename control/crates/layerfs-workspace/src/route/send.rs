@@ -246,6 +246,9 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // refused while a create or close holds the Sandbox, or left it
     // unresolved (#536 §7.1)
     record.free()?;
+    if let Ok(project_ref) = layerfs_home::names::ProjectRef::parse(project) {
+        layerfs_store::admin::record::settle::settle_dead(&home, project_ref.store.as_str())?;
+    }
     let (store, k, added) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         let target = layerfs_store::admin::route::resolve::target(&home, project)?;

@@ -20,7 +20,7 @@ use crate::backend::sqlite::step_run::CHUNK;
 use crate::Related;
 use layerfs_home::disk;
 use layerfs_home::disk::with_field;
-use layerfs_home::record::intent::{self as op, Op, Standing};
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
@@ -128,16 +128,17 @@ fn run(
     progress(events, "check", None);
     let record = at("check", StoreRecord::of(&home, name))?;
     if matches!(sides(&home, &record, target), Ok(None)) {
-        let same_recovery = record.op().is_some_and(|op| {
-            op.standing() == Standing::Unresolved
-                && intent::is_move(op.name())
-                && op.args().get_text("to") == Some(target)
-        });
-        if !same_recovery {
-            at("check", record.admit_machine(&home))?;
-            at("check", record.unheld())?;
-            return Ok(unchanged(name, target));
-        }
+        let record = match at(
+            "check",
+            crate::admin::record::settle::settle_dead(&home, name),
+        )? {
+            Some(settled) => settled,
+            None => record,
+        };
+        at("check", record.admit_machine(&home))?;
+        at("check", record.unheld())?;
+        at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
+        return Ok(unchanged(name, target));
     }
     at("check", handoff::recover(&home, name, call, Some(target)))?;
     // first the copy an ended move left, which this call clears
@@ -148,6 +149,7 @@ fn run(
     let record = at("check", StoreRecord::of(&home, name))?;
     at("check", record.unheld())?;
     let Some((from, to)) = at("check", sides(&home, &record, target))? else {
+        at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
         return Ok(unchanged(name, target));
     };
     // what holds the Store is refused before any machine is reached

@@ -425,6 +425,7 @@ pub fn attach(
 ) -> Outcome {
     let machine = machine.as_str();
     let record = attachable(home, name, machine)?;
+    let record = crate::admin::record::settle::settle_dead(home, name)?.unwrap_or(record);
     runs_postgresql_sandboxes(home, name, machine)?;
     let attached = record.is_attached(machine);
     let checked = check_from(home, events, &record, machine, users).1;
@@ -467,6 +468,7 @@ pub fn detach(
 ) -> Outcome {
     let machine = machine.as_str();
     attachable(home, name, machine)?;
+    crate::admin::record::settle::settle_dead(home, name)?;
     let idle = |home: &Path| users.store_idle_on(home, name, machine);
     check::detach(home, name, machine, &idle)?;
     Ok(SdkValue::map([

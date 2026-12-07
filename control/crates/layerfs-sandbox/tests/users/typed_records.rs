@@ -254,7 +254,7 @@ mod machines {
 }
 
 #[test]
-fn a_store_state_from_its_records_is_busy_unresolved_blocked_broken_or_ready() {
+fn a_store_state_from_its_records_is_busy_blocked_broken_or_ready() {
     use layerfs_home::record::intent::Op;
     use layerfs_home::reply::state::{Reason, State};
     use layerfs_store::admin::status::state::{held, recorded};
@@ -313,9 +313,22 @@ fn a_store_state_from_its_records_is_busy_unresolved_blocked_broken_or_ready() {
         .unwrap(),
         State::broken(Reason::Unreachable, None)
     );
+    // legacy `broken: "unresolved"` on disk is ignored on Store records
+    assert_eq!(
+        recorded(
+            &home,
+            &on(
+                layerfs_home::names::HOST_MACHINE,
+                r#","broken":"unresolved""#
+            ),
+            machines
+        )
+        .unwrap(),
+        State::Ready
+    );
     // a live operation (this process) wins over everything, named by its
-    // call word; a gone one's uncertain outcome is unresolved with the call
-    // that clears it, its certain one is ignored
+    // call word; a dead one is ignored by read-only state derivation
+    // regardless of `uncertain`
     let live = Op::begin("store.move", "send", SdkValue::Null).unwrap();
     let with = |op: SdkValue| StoreRecord::from_record("s", SdkValue::map([("op", op)]));
     let busy = held(&with(live.to_record().clone())).unwrap();
@@ -325,26 +338,14 @@ fn a_store_state_from_its_records_is_busy_unresolved_blocked_broken_or_ready() {
             r#"{{"id":"op-2","name":"store.remove","phase":"remove","owner":{{"pid":0}},"uncertain":{uncertain}}}"#
         ))
     };
-    assert_eq!(
-        held(&with(gone(true))),
-        Some(State::broken(
-            Reason::Unresolved,
-            Some("layerfs store remove s")
-        ))
-    );
+    assert_eq!(held(&with(gone(true))), None);
     assert_eq!(held(&with(gone(false))), None);
-    // a name this build has no call for (a build before 2.0's `store.push`)
-    // is cleared by the live read, which is the fix it shows
+    // a dead op from an unknown call word (`store.push`) is also ignored
+    // on read rather than producing `broken` `unresolved`
     let old = value(
         r#"{"id":"op-3","name":"store.push","phase":"send","args":{"to":"box"},"owner":{"pid":0},"uncertain":true}"#,
     );
-    assert_eq!(
-        held(&with(old)),
-        Some(State::broken(
-            Reason::Unresolved,
-            Some("layerfs store get s --with live")
-        ))
-    );
+    assert_eq!(held(&with(old)), None);
     std::fs::remove_dir_all(&home).unwrap();
 }
 

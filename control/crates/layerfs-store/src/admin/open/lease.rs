@@ -61,11 +61,11 @@ impl Drop for Lease {
     }
 }
 
-/// Holds Store `store`'s lease for this process. Under the Store's lock it
-/// re-reads the Store's record: no record is `NoSuchStore`; an operation
-/// running on it (by any live process, this one included) is `Busy`, one a
-/// gone process left unresolved `Unresolved`. Stale leases of the Store are
-/// removed there first ([`holders`]).
+/// Holds Store `store`'s lease for this process. Before taking the Store's
+/// lock it settles any dead Store `op` into `last_op`, then under the lock
+/// re-reads the Store's record: no record is `NoSuchStore`, and an operation
+/// running on it (by any live process, this one included) is `Busy`. Stale
+/// leases of the Store are removed there first ([`holders`]).
 pub fn hold(home: &Path, store: &str) -> Result<Lease, SdkRefusal> {
     claim(home, store).map(|(lease, _)| lease)
 }
@@ -76,6 +76,7 @@ pub fn claim(home: &Path, store: &str) -> Result<(Lease, StoreRecord), SdkRefusa
     if !paths::store_record(home, store).is_file() {
         return Err(none());
     }
+    crate::admin::record::settle::settle_dead(home, store)?;
     let _store = crate::admin::record::store::lock(home, store)?;
     let record = StoreRecord::read(home, store)?.ok_or_else(none)?;
     record.unblocked()?;

@@ -107,7 +107,7 @@ pub(crate) enum Caller {
     Upgrade,
     Backup,
     Restore,
-    LiveRead,
+    Use,
 }
 
 /// One read-only leftover residue visible on `record`: from `leftovers`
@@ -148,10 +148,7 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
         });
     }
     if let Some(op) = op.as_ref().filter(|op| {
-        op.standing() == Standing::Stale
-            && !op.owner_alive()
-            && op.phase() != intent::WORKER_CLOSE
-            && intent::is_move(op.name())
+        !op.owner_alive() && op.phase() != intent::WORKER_CLOSE && intent::is_move(op.name())
     }) {
         if let Ok(Some(settled)) = crate::backend::sqlite::move_leftover::settle(record, op) {
             for left in settled.left {
@@ -169,7 +166,7 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
             }
         }
     }
-    if standing != Some(Standing::Running) && standing != Some(Standing::Unresolved) {
+    if standing != Some(Standing::Running) {
         if let Some(on) = record.text("incoming_on") {
             let kind = Kind::Partial.as_str();
             if !items.iter().any(|e| e.kind == kind && e.on == on) {
@@ -269,7 +266,9 @@ pub(crate) fn remove_backup_staged(home: &Path, store: &str, on: &str) -> Result
     let mut entries = raw_leftovers(&now);
     let before = entries.len();
     let kind_name = Kind::BackupStaged.as_str();
-    entries.retain(|item| !(item.get_text("kind") == Some(kind_name) && item.get_text("on") == Some(on)));
+    entries.retain(|item| {
+        !(item.get_text("kind") == Some(kind_name) && item.get_text("on") == Some(on))
+    });
     if entries.len() != before {
         with_raw_leftovers(now, entries).write(home)?;
     }
@@ -277,8 +276,17 @@ pub(crate) fn remove_backup_staged(home: &Path, store: &str, on: &str) -> Result
 }
 
 pub(crate) fn decide(home: &Path, record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
-    if op.owner_alive() || op.phase() == intent::WORKER_CLOSE {
+    if op.owner_alive() {
         return Ok(None);
+    }
+    if op.phase() == intent::WORKER_CLOSE {
+        let released =
+            crate::admin::host_worker::handoff::worker_released(home, record.name(), op)?;
+        return Ok(released.then(|| Settled {
+            record: record.clone(),
+            left: Vec::new(),
+            projects: None,
+        }));
     }
     match op.name() {
         name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
@@ -286,7 +294,11 @@ pub(crate) fn decide(home: &Path, record: &StoreRecord, op: &Op) -> Result<Optio
         intent::RESTORE => crate::backup::jobs::restore::settle(home, record, op),
         intent::COMPACT => crate::admin::maintenance::compact::settle(home, record, op),
         intent::UPGRADE => crate::admin::maintenance::upgrade::settle(record, op),
-        _ => Ok(None),
+        _ => Ok(Some(Settled {
+            record: record.clone(),
+            left: Vec::new(),
+            projects: None,
+        })),
     }
 }
 
@@ -305,34 +317,45 @@ pub fn apply_settled(
     let Some(cur_op) = current.op().filter(|cur| cur.id() == id) else {
         return Ok(current);
     };
-    if cur_op.owner_alive() || cur_op.phase() == intent::WORKER_CLOSE {
+    if cur_op.owner_alive() {
+        return Ok(current);
+    }
+    if cur_op.phase() == intent::WORKER_CLOSE
+        && !crate::admin::host_worker::handoff::worker_released(home, store, &cur_op)?
+    {
         return Ok(current);
     }
     let (record, left) = if current.to_record() == before.to_record() {
         (settled.record, settled.left)
     } else {
         let fresh = match cur_op.name() {
+            intent::COMPACT | intent::RESTORE => None,
             intent::BACKUP => crate::backup::jobs::ended::settle(&current, &cur_op)?,
             name if intent::is_move(name) => {
                 crate::backend::sqlite::move_leftover::settle(&current, &cur_op)?
             }
             intent::UPGRADE => crate::admin::maintenance::upgrade::settle(&current, &cur_op)?,
-            _ => None,
+            _ => Some(Settled {
+                record: current.clone(),
+                left: Vec::new(),
+                projects: None,
+            }),
         };
         let Some(s) = fresh else {
             return Ok(current);
         };
         (s.record, s.left)
     };
-    apply_locked_record(home, record, left, None)
+    apply_locked_record(home, &cur_op, record, left, None)
 }
 
-fn apply_locked(home: &Path, settled: Settled) -> Result<StoreRecord> {
-    apply_locked_record(home, settled.record, settled.left, settled.projects)
+fn apply_locked(home: &Path, op: &Op, settled: Settled) -> Result<StoreRecord> {
+    apply_locked_record(home, op, settled.record, settled.left, settled.projects)
 }
 
 fn apply_locked_record(
     home: &Path,
+    settled_op: &Op,
     record: StoreRecord,
     left: Vec<Leftover>,
     projects: Option<Records>,
@@ -340,7 +363,7 @@ fn apply_locked_record(
     if let Some(projects) = projects {
         projects.write(home)?;
     }
-    let mut record = record.without(op::FIELD);
+    let mut record = record.settle_op_as(settled_op, "stopped", layerfs_home::disk::now_ms());
     for item in left {
         record = add_leftover(record, item);
     }
@@ -348,52 +371,23 @@ fn apply_locked_record(
     Ok(record)
 }
 
-/// Settles only dead intents whose caller clears them in step 2; `Unresolved`
-/// intents stay on the record until their own clearing call runs.
-fn settles_now(op: &Op, caller: Caller) -> bool {
-    if op.owner_alive() || op.phase() == intent::WORKER_CLOSE {
-        return false;
+/// Settles any dead Store `op` (whether `Stale` or `uncertain: true`) into
+/// `last_op { name, phase, at, outcome: "stopped" }` plus any implied leftovers.
+/// A `WORKER_CLOSE` fence settles only once `worker_released` is proven.
+fn settles_now(op: &Op, _caller: Caller) -> bool {
+    !op.owner_alive()
+}
+
+/// Settles any dead Store `op` on `store` under the Store's lock when an
+/// operation takes or uses the Store's record.
+pub fn settle_dead(home: &Path, store: &str) -> Result<Option<StoreRecord>> {
+    let Some(record) = StoreRecord::read(home, store)? else {
+        return Ok(None);
+    };
+    if record.op().is_none_or(|op| op.owner_alive()) {
+        return Ok(Some(record));
     }
-    let standing = op.standing();
-    match op.name() {
-        name if intent::is_move(name) => {
-            standing == Standing::Stale
-                && matches!(
-                    caller,
-                    Caller::Move
-                        | Caller::Remove
-                        | Caller::Compact
-                        | Caller::Upgrade
-                        | Caller::Backup
-                )
-        }
-        intent::BACKUP => match standing {
-            Standing::Stale => true,
-            Standing::Unresolved => matches!(caller, Caller::Backup | Caller::LiveRead),
-            Standing::Running => false,
-        },
-        intent::RESTORE => match standing {
-            Standing::Running => false,
-            Standing::Stale => matches!(
-                caller,
-                Caller::Restore | Caller::Move | Caller::Remove | Caller::LiveRead
-            ),
-            Standing::Unresolved => caller == Caller::LiveRead,
-        },
-        intent::COMPACT => caller == Caller::Compact,
-        intent::UPGRADE => {
-            standing == Standing::Stale
-                && matches!(
-                    caller,
-                    Caller::Move
-                        | Caller::Remove
-                        | Caller::Compact
-                        | Caller::Upgrade
-                        | Caller::Backup
-                )
-        }
-        _ => false,
-    }
+    touch(home, store, Caller::Use).map(Some)
 }
 
 /// Settles any dead intent that `caller` clears now, deciding outside the
@@ -422,7 +416,7 @@ pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRec
         let Some(settled) = decide(home, &current, &cur_op)? else {
             return Ok(current);
         };
-        return apply_locked(home, settled);
+        return apply_locked(home, &cur_op, settled);
     }
     let Some(settled) = decide(home, &record, &op)? else {
         return Ok(record);
@@ -529,7 +523,8 @@ fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
         let Some(on) = entry.get_text("on") else {
             return true;
         };
-        !(on == item.on && (kind == item.kind || (item.kind == Kind::StoreCopy && kind == Kind::Partial)))
+        !(on == item.on
+            && (kind == item.kind || (item.kind == Kind::StoreCopy && kind == Kind::Partial)))
     });
     if entries.len() != before {
         with_raw_leftovers(record, entries)
@@ -757,38 +752,4 @@ pub(crate) fn clean_restore(home: &Path, store: &str, related: Related) -> Resul
         .filter(|item| item.kind == Kind::RestoreStaging)
         .collect();
     clean_items(home, store, related, None, &items)
-}
-
-/// Cleans leftovers implied by an `Unresolved` move `held` before dropping `op`,
-/// so any failure leaves `held` intact on the record.
-pub(crate) fn clean_unresolved(
-    home: &Path,
-    store: &str,
-    held: &Op,
-    settled: Settled,
-    related: Related,
-) -> Result<()> {
-    let initial = StoreRecord::of(home, store)?;
-    check_held(&initial, store, Some(held))?;
-    let mut items = pending_cleanups(&initial);
-    for item in &settled.left {
-        push_pending(
-            &mut items,
-            Pending {
-                kind: item.kind,
-                on: item.on.clone(),
-                by: Some(item.by.clone()),
-            },
-        );
-    }
-    if items.is_empty() {
-        let _store = store::lock(home, store)?;
-        let current = StoreRecord::of(home, store)?;
-        if current.op().is_none_or(|cur| cur.id() != held.id()) {
-            return Ok(());
-        }
-        apply_locked(home, settled)?;
-        return Ok(());
-    }
-    clean_items(home, store, related, Some(held), &items)
 }

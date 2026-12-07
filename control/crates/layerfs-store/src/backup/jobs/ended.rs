@@ -4,12 +4,13 @@
 //! the copy it is about to send in the link); a certain failure
 //! drops `op` and writes what was tried to the link's `attempt`
 //! ([`crate::admin::status::get::ATTEMPT`]), which `store.get`'s `backups` section reads;
-//! an `Unknown` one leaves `op` unresolved for `store get --with live` to
-//! settle.
+//! an `Unknown` one leaves `op` uncertain for `settle` to turn into `last_op`
+//! (recording `attempt` and any `backup_staged` leftover) on the next call
+//! that takes the Store's record for an operation, such as the next
+//! `backup create`; a live read observes only (R4).
 use crate::admin::record::intent;
 use crate::admin::record::settle::{self, Settled};
 use crate::admin::record::store::{self, StoreRecord};
-use crate::admin::status::get::ATTEMPT;
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{now_ms, with_field};
 use layerfs_home::record::intent::{self as op, Op};
@@ -17,20 +18,6 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
-
-fn tried_attempt(op: &Op) -> SdkValue {
-    SdkValue::map([
-        ("call", SdkValue::text(intent::word(op.name()))),
-        ("at", SdkValue::Int(now_ms())),
-        (
-            "error",
-            SdkValue::text(format!(
-                "its outcome is not known: its process ended in phase {}",
-                op.phase()
-            )),
-        ),
-    ])
-}
 
 /// Decides a dead owner's `backup.create` intent from record truth without
 /// byte I/O, recording `attempt` and `BackupStaged` when past `check`.
@@ -48,8 +35,9 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
     }
     let bucket = op.args().get_text("bucket").map(str::to_owned);
     if let Some((bucket, link)) = bucket.and_then(|b| settled.link(&b).map(|link| (b, link))) {
-        let fields = with_field(link.to_record().clone(), ATTEMPT, tried_attempt(op));
-        let link = StoreLink::from_record(fields);
+        let file = op.args().get_text("file").unwrap_or_else(|| record.name());
+        let message = attempt_message(op);
+        let link = StoreLink::with_attempt(Some(link), file, intent::word(op.name()), &message);
         settled = settled.with_link(&bucket, &link);
     }
     let mut left = Vec::new();
@@ -107,10 +95,12 @@ pub fn sending(
     found.with_link(bucket, &link).write(home)
 }
 
-/// The transfer `op` worked: `op` dropped and the link to `bucket` set to
-/// `link`, in one record write.
+/// The transfer `op` worked: `op` dropped, any prior `last_op` of the same
+/// call cleared, and the link to `bucket` set to `link`, in one record write.
 pub fn finished(home: &Path, store: &str, op: &Op, bucket: &str, link: &StoreLink) -> Result<()> {
-    without_op(home, store, op, |found| found.with_link(bucket, link))
+    without_op(home, store, op, |found| {
+        found.clear_last_op_for(op.name()).with_link(bucket, link)
+    })
 }
 
 /// The transfer `op` (`call` of `file` through `bucket`) failed with
@@ -177,12 +167,16 @@ pub(crate) fn create_failed(
 
 /// The attempt error recorded when a gone owner left `op` unsettled.
 pub(crate) fn attempt_message(op: &Op) -> String {
-    if op.uncertain() {
+    attempt_message_known(op, !op.uncertain())
+}
+
+pub(crate) fn attempt_message_known(op: &Op, stopped: bool) -> String {
+    if stopped {
+        format!("stopped in phase {}", op.phase())
+    } else {
         format!(
             "its outcome is not known: its process ended in phase {}",
             op.phase()
         )
-    } else {
-        format!("its process ended in phase {}", op.phase())
     }
 }

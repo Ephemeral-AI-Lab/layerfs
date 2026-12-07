@@ -6,9 +6,10 @@
 //! marker beside the run's own record, written once the Store is this
 //! call's to compact, moved as each phase starts and dropped when the run
 //! settled. A run that left its own record (its reply was lost, or a
-//! residue stayed) leaves the marker with its outcome unknown, so the
-//! Store reads `broken`, `unresolved` until the next `store compact`
-//! adopts and settles it; a crash leaves the same. The marker refuses
+//! residue stayed) keeps the marker with no owner (`uncertain: true`), and
+//! a crash leaves the same; read-only calls read `ready` (compaction
+//! residue only warns in `store.doctor`), while the next call that takes the
+//! record for an operation (or `store.compact`) settles it into `last_op`. The marker refuses
 //! nothing: the Store's own admission decides what runs beside a
 //! compaction, as before.
 //!
@@ -118,8 +119,9 @@ impl<'a> Marker<'a> {
     }
 
     /// The run ended: the marker goes when the run settled (`left` false),
-    /// and stays, unresolved, when the run's own record is still there;
-    /// `clear_leftover` removes any `compaction` residue once confirmed absent.
+    /// and stays, uncertain (`intent::leave`), when the run's own record may
+    /// still carry residue; `clear_leftover` removes any `compaction` residue
+    /// once confirmed absent.
     fn end(self, left: bool, clear_leftover: bool, outcome: &Outcome) {
         let refused_busy = matches!(outcome, Err(refusal) if refusal.code == "Busy");
         if left && !refused_busy {
@@ -133,7 +135,8 @@ impl<'a> Marker<'a> {
             return;
         }
         let op_id = self.op.as_ref().map(|op| op.id());
-        if op_id.is_none() && !clear_leftover {
+        let succeeded = outcome.is_ok() && !left;
+        if op_id.is_none() && !clear_leftover && !succeeded {
             return;
         }
         let Ok(_store) = store::lock(self.home, self.store) else {
@@ -147,6 +150,13 @@ impl<'a> Marker<'a> {
         if let Some(id) = op_id {
             if next.op().is_some_and(|cur| cur.id() == id) {
                 next = next.without(layerfs_home::record::intent::FIELD);
+                changed = true;
+            }
+        }
+        if succeeded {
+            let cleared = next.clone().clear_last_op_for(intent::COMPACT);
+            if cleared.to_record() != next.to_record() {
+                next = cleared;
                 changed = true;
             }
         }
@@ -232,8 +242,9 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
     let home = home.to_path_buf();
     handoff::recover(&home, store, intent::COMPACT, None).inspect_err(note_refusal)?;
     settle::touch(&home, store, Caller::Compact).inspect_err(note_refusal)?;
-    // A live operation is `Busy`, a dead owner's record `Unresolved`; the
-    // refusal is a bounded metric label and never changes what is returned.
+    // Dead Store `op`s settle into `last_op` rather than refusing `Unresolved`;
+    // a live conflict refuses `Busy`, and `note_refusal` only records bounded
+    // refusal metrics without altering what is returned.
     let (_lease, record, fenced) = prepare_compaction(&home, store).inspect_err(note_refusal)?;
     let planned = match record.store_ref()? {
         StoreRef::Postgres { .. } => return compact_postgresql(&record, &home, events, store),
@@ -695,7 +706,8 @@ fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
     refusal
 }
 
-/// Counts a Busy/Unresolved refusal of a call that never reached a run; the
+/// Counts bounded refusal metrics for calls that never reached a run; dead
+/// Store `op`s settle into `last_op` instead of refusing `Unresolved`, and the
 /// measured SQLite run records the refusals it produces itself.
 fn note_refusal(refusal: &SdkRefusal) {
     match refusal.code.as_str() {

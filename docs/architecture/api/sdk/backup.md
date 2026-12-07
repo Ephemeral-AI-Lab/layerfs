@@ -228,7 +228,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
-| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` or the next `backup create` settles it |
+| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call that takes its record for an operation, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
 
 ### backup.restore
 
@@ -269,12 +269,16 @@ It writes only after a complete, checked download, and the install is one
 rename (for an existing Store) or hard link plus record write (for a new Store)
 under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
 holding `(dev, ino)` plus the link metadata) before `install` and writing
-project records before `ended::finished` drops `op` and writes the link. A
-restore stopped at `install` leaves `op` on the record (`broken` `unresolved`
-until `layerfs store get <store> --with live` settles it); `restore::settle`
+project records before `ended::finished` drops `op`, clears any prior `last_op` for `backup.restore`, and sets the link. A
+restore stopped at `install` leaves `op` on the record (reading `ready`
+until the next call that takes the Store's record for an operation settles it via `settle::touch`
+into `last_op`); `restore::settle`
 compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
 to heads comparison on older records): before install it drops `op` and writes
-`attempt`, and after install it rebuilds project records from the local Store's
+`attempt` (`"stopped in phase <phase>"` when stopped or resolved not installed
+via `op.args.staged` / absent target file, or `"its outcome is not known: its process ended in phase <phase>"`
+when `Unknown` before `install` or when a legacy record lacking `op.args.staged`
+cannot prove an `uncertain` `install` did not happen), and after install it rebuilds project records from the local Store's
 catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
 previous link on legacy records without transfer metadata) and drops
 `op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
@@ -334,8 +338,7 @@ Source: [`backup.test_write`](../../../../api/crates/layerfs-api/src/families/ba
 ## Family errors
 
 `InvalidInput` (a bad name, URL or `file`; a folder scope), `NotFound` (no
-bucket or Store of that name), `Busy` or `Unresolved` (an operation on the
-Store), `Unavailable` (a bucket that does not answer or refuses the key; the
+bucket or Store of that name), `Busy` (a live operation on the Store; dead Store ops settle into `last_op`), `Unavailable` (a bucket that does not answer or refuses the key; the
 Store's machine is stopped or its worker gone,
 [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs)),
 `Failed` (a bucket or step failure that ran once), `Unknown` (an uncertain

@@ -19,6 +19,8 @@ use std::path::Path;
 
 /// The record field that holds the intent.
 pub const FIELD: &str = "op";
+/// Record field holding the most recently settled operation summary (`{ name, phase, at, outcome }`).
+pub const LAST_OP: &str = "last_op";
 
 /// One recorded intent, as its entity's record holds it.
 #[derive(Clone, Debug, PartialEq)]

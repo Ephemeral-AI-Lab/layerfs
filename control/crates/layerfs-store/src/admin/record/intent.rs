@@ -1,8 +1,8 @@
 //! The one operation a Store's record holds (`op`, #536 §7.1; call surface
 //! 2.0): a move, a remove, a compaction, an upgrade, a backup or a restore,
-//! recorded so
-//! every client reads the Store as `busy` while it runs and as `broken`,
-//! `unresolved` once a gone owner left its outcome unknown.
+//! recorded so every client reads the Store as `busy` while it runs; once
+//! its owner is gone, read-only calls read the Store as `ready` and the next
+//! call taking the record settles it into `last_op`.
 //!
 //! A move, a remove and an upgrade hold the Store to themselves and are
 //! written by their own calls (`sqlite::family::begin`, and
@@ -51,9 +51,11 @@ pub fn exclusive(name: &str) -> bool {
     !matches!(name, COMPACT | BACKUP)
 }
 
-/// A compaction is exclusive only while its native worker close is pending.
+/// Only a running operation blocks Store leases or Store calls; a dead
+/// Store `op` settles to `last_op` on the next call that takes the record
+/// for an operation.
 pub fn blocks(op: &Op) -> bool {
-    exclusive(op.name()) || op.phase() == WORKER_CLOSE
+    op.standing() == Standing::Running && (exclusive(op.name()) || op.phase() == WORKER_CLOSE)
 }
 
 /// The word a state's `op.name` shows for operation `name`: `move`,
@@ -89,48 +91,25 @@ pub fn shown_as(name: &str, phase: &str, started: Option<i64>) -> SdkValue {
     ])
 }
 
-/// The call that clears Store `store`'s operation `op` once its owner is
-/// gone and its outcome unknown, with its arguments and without `layerfs`:
-/// the same `store move <store> <machine>` for a move, `store remove` for a
-/// remove or a create, `store compact` for a compaction and `store upgrade`
-/// for an upgrade (the next run adopts and settles what the earlier one
-/// left, #804), and for anything else
-/// the live read that settles it, `store get <store> --with live`.
-pub fn clearing(op: &Op, store: &str) -> String {
-    match (op.name(), op.args().get_text("to")) {
-        (name, Some(to)) if is_move(name) => format!("store move {store} {to}"),
-        (REMOVE | CREATE, _) => format!("store remove {store}"),
-        (COMPACT, _) => format!("store compact {store}"),
-        (UPGRADE, _) => format!("store upgrade {store}"),
-        _ => format!("store get {store} --with live"),
-    }
-}
-
-/// Whether a live read settles Store operation `name` once its owner is
-/// gone: every operation but those a call of their own clears (a move, a
-/// remove, a create, a compaction and an upgrade, whose Store a read cannot
-/// tell wholly old from wholly new by its record).
-pub fn settled_by_read(name: &str) -> bool {
-    !is_move(name) && !matches!(name, REMOVE | CREATE | COMPACT | UPGRADE)
-}
-
 /// Records operation `name` of this process on Store `store`, at `phase`,
 /// with `args` (what a state and the doctor need; `Null` for none), under
 /// the Store's lock. Refused `Busy` while a live process runs an operation
-/// on the Store and `Unresolved` while a gone one left another call's
-/// outcome unknown; an unresolved operation of the same `name` is replaced
-/// (the new run is the call that settles it). Answers the operation, for
-/// [`advance`], [`clear`] and [`leave`].
+/// on the Store; any dead non-fence `op` that raced in is settled to
+/// `last_op`. Answers the operation, for [`advance`], [`clear`] and
+/// [`leave`].
 pub fn begin(home: &Path, store: &str, name: &str, phase: &str, args: SdkValue) -> Result<Op> {
     let op = Op::begin(name, phase, args)?;
     let _store = store::lock(home, store)?;
-    let record = StoreRecord::of(home, store)?;
-    let same = |held: &Op| held.name() == name && held.standing() == Standing::Unresolved;
-    if !record
-        .op()
-        .is_some_and(|held| held.phase() != WORKER_CLOSE && same(&held))
-    {
-        record.unheld()?;
+    let mut record = StoreRecord::of(home, store)?;
+    record.unheld()?;
+    if let Some(held) = record.op() {
+        if held.phase() == WORKER_CLOSE {
+            return Err(layerfs_home::reply::outcome::refused(
+                "InUse",
+                format!("Store {store} has a pending host worker close fence"),
+            ));
+        }
+        record = record.settle_op_as(&held, "stopped", layerfs_home::disk::now_ms());
     }
     record
         .with(intent::FIELD, op.to_record().clone())
@@ -139,9 +118,9 @@ pub fn begin(home: &Path, store: &str, name: &str, phase: &str, args: SdkValue) 
 }
 
 /// [`begin`] that never refuses: the operation is recorded unless a live
-/// process's operation is on the Store (none is answered then, and the
-/// Store's own admission refuses what cannot run beside it). An operation
-/// a gone process left is replaced.
+/// process's operation or `WORKER_CLOSE` fence is on the Store (none is
+/// answered then). A dead operation a gone process left is recorded as
+/// `last_op` and replaced.
 pub fn mark(
     home: &Path,
     store: &str,
@@ -151,12 +130,15 @@ pub fn mark(
 ) -> Result<Option<Op>> {
     let op = Op::begin(name, phase, args)?;
     let _store = store::lock(home, store)?;
-    let record = StoreRecord::of(home, store)?;
+    let mut record = StoreRecord::of(home, store)?;
     if record
         .op()
         .is_some_and(|held| held.standing() == Standing::Running || held.phase() == WORKER_CLOSE)
     {
         return Ok(None);
+    }
+    if let Some(held) = record.op() {
+        record = record.settle_op_as(&held, "stopped", layerfs_home::disk::now_ms());
     }
     record
         .with(intent::FIELD, op.to_record().clone())
@@ -177,11 +159,47 @@ pub fn clear(home: &Path, store: &str, op: &Op) -> Result<()> {
     replace(home, store, op.id(), None)
 }
 
+/// Completes `op` on Store `store`: drops `op` while its id still matches
+/// and clears any prior `last_op` for the same operation name.
+pub fn finish(home: &Path, store: &str, op: &Op) -> Result<()> {
+    let _store = store::lock(home, store)?;
+    let record = StoreRecord::of(home, store)?;
+    if record.op().is_none_or(|held| held.id() != op.id()) {
+        return Ok(());
+    }
+    record.finish_op(op.name()).write(home)
+}
+
+/// Clears `last_op` on Store `store` when it names `call` and no operation
+/// holds the record.
+pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> {
+    let initial = StoreRecord::of(home, store)?;
+    if initial
+        .field(store::LAST_OP)
+        .and_then(|v| v.get_text("name"))
+        != Some(call)
+    {
+        return Ok(());
+    }
+    let _store = store::lock(home, store)?;
+    let record = StoreRecord::of(home, store)?;
+    if record.op().is_some() {
+        return Ok(());
+    }
+    let cleared = record.clone().clear_last_op_for(call);
+    if cleared.to_record() != record.to_record() {
+        cleared.write(home)?;
+    }
+    Ok(())
+}
+
 /// Keeps `op` in Store `store`'s record with its outcome unknown and no
-/// owner, so the Store reads `broken`, `unresolved` at once, in this
-/// process too (the call returned; nothing runs), and logs it to
-/// `log/uncertain.jsonl` with `message`. A record that cannot be written
-/// changes no outcome.
+/// owner (`uncertain: true`), logs it to `log/uncertain.jsonl` with
+/// `message`, and leaves settlement into `last_op` (and any leftover
+/// sidecar) to the next call that takes the record for an operation;
+/// read-only calls read
+/// `ready` (nothing runs). A record that cannot be written changes no
+/// outcome.
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) {
     let left = unowned(op.clone().as_uncertain());
     let _ = replace(home, store, op.id(), Some(&left));

@@ -8,7 +8,7 @@ use crate::admin::record::intent;
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
-use layerfs_home::record::intent::{self as op, Op};
+use layerfs_home::record::intent::{self as op, Op, Standing};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -170,6 +170,8 @@ pub const ATTACHED: &str = "attached";
 
 /// The record field listing unretired leftover residue entries (`leftovers`).
 pub const LEFTOVERS: &str = "leftovers";
+/// The record field holding the most recently settled Store operation (`last_op`).
+pub const LAST_OP: &str = layerfs_home::record::intent::LAST_OP;
 
 /// One recorded leftover entry in [`LEFTOVERS`], preserving unknown `kind` values.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,15 +368,35 @@ impl StoreRecord {
         Op::of(&self.fields)
     }
 
-    /// Refuses a lease or a Store call while the record's `op` holds the
-    /// Store to itself (a move or a remove, and any operation this build
-    /// does not name): `Busy` while its process lives (this process
-    /// included: a move's own steps take no lease and make no Store call,
-    /// so nothing else in its process may either), `Unresolved` once a gone
-    /// process left its outcome unknown. A gone process's certain failure
-    /// holds nothing, and neither does a compaction or a backup: each is
-    /// recorded so every client sees `busy`, and the Store's own admission
-    /// decides what may run beside it.
+    /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
+    /// and the active `op` field removed.
+    pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
+        let last = SdkValue::map([
+            ("name", SdkValue::text(op.name())),
+            ("phase", SdkValue::text(op.phase())),
+            ("at", SdkValue::Int(at_ms)),
+            ("outcome", SdkValue::text(outcome)),
+        ]);
+        self.without(op::FIELD).with(LAST_OP, last)
+    }
+
+    /// Clears `last_op` when it names `call`, preserving any `last_op` from a
+    /// different operation.
+    pub(crate) fn clear_last_op_for(self, call: &str) -> Self {
+        match self.field(LAST_OP).and_then(|v| v.get_text("name")) {
+            Some(name) if name == call => self.without(LAST_OP),
+            _ => self,
+        }
+    }
+
+    /// Drops `op` and clears `last_op` when it names `call`, preserving any
+    /// `last_op` from a different operation.
+    pub(crate) fn finish_op(self, call: &str) -> Self {
+        self.without(op::FIELD).clear_last_op_for(call)
+    }
+
+    /// Refuses a lease or a Store call while a live process holds an exclusive
+    /// `op` on the Store (`Busy`). Dead Store `op`s do not block calls.
     pub fn unblocked(&self) -> Result<()> {
         match self.op() {
             Some(op) if intent::blocks(&op) => self.refuse(&op),
@@ -382,29 +404,23 @@ impl StoreRecord {
         }
     }
 
-    /// Refuses a new operation while the record's `op` holds the Store,
-    /// whatever the operation: [`Self::unblocked`], and a compaction or a
-    /// backup too.
+    /// Refuses a new operation while a live process's `op` holds the Store
+    /// (`Busy`), whatever the operation. Dead Store `op`s do not refuse.
     pub fn unheld(&self) -> Result<()> {
-        self.op().map_or(Ok(()), |op| self.refuse(&op))
+        match self.op() {
+            Some(op) if op.standing() == Standing::Running => self.refuse(&op),
+            _ => Ok(()),
+        }
     }
 
-    /// The refusal `op` makes of a new operation: `Busy` or `Unresolved`,
-    /// naming the call that clears an unresolved one as its `fix`, with the
-    /// operation as the caller's next step reads it.
+    /// The refusal a running `op` makes of a new operation (`Busy`), with
+    /// `next.op` set for the caller.
     fn refuse(&self, op: &Op) -> Result<()> {
-        let clear = intent::clearing(op, &self.name);
+        if op.standing() != Standing::Running {
+            return Ok(());
+        }
         op.blocks("store", &self.name, "store get", "store remove")
-            .map_err(|mut refusal| {
-                let named = format!("`layerfs store remove {}`", self.name);
-                refusal.message = refusal
-                    .message
-                    .replace(&named, &format!("`layerfs {clear}`"));
-                if refusal.code == "Unresolved" {
-                    refusal = with_fix(refusal, format!("layerfs {clear}"));
-                }
-                with_next(refusal, op::FIELD, intent::shown(op))
-            })
+            .map_err(|refusal| with_next(refusal, op::FIELD, intent::shown(op)))
     }
 
     /// The machines attached to a PostgreSQL Store (its record's

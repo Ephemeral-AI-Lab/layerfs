@@ -343,13 +343,14 @@ fn postgresql_store_status_projects_busy_leftover_and_idle() {
     );
     assert_eq!(texts(phases(&busy)), PHASES);
 
-    // A gone owner leaves the same row: uncertain, and now unresolved.
+    // A gone owner leaves the same row: status reads `ready` without `broken` `unresolved`,
+    // while still reporting live compaction phases and telemetry.
     owner.close().unwrap();
     wait_gone(&mut admin, pid, &start);
     let leftover = status(&home);
-    assert_eq!(leftover.get_text("state"), Some("broken"));
-    assert_eq!(leftover.get_text("reason"), Some("unresolved"));
-    assert_eq!(leftover.get_text("fix"), Some("layerfs store compact pgs"));
+    assert_eq!(leftover.get_text("state"), Some("ready"));
+    assert_eq!(leftover.get_text("reason"), None);
+    assert_eq!(leftover.get_text("fix"), None);
     assert_eq!(texts(phases(&leftover)), PHASES);
 
     // The two observed states emit the bounded `compact.status{state}` sample
@@ -366,7 +367,7 @@ fn postgresql_store_status_projects_busy_leftover_and_idle() {
     assert_eq!(sample("unresolved"), 1);
     assert_eq!(sample("idle"), 0, "an idle status is not a compaction op");
 
-    // A dead owner is an unresolved leftover in every recorded phase.
+    // A dead owner reads `ready` in every recorded phase.
     for (index, phase) in PHASES.iter().enumerate() {
         clear(&mut admin);
         let byte = u8::try_from(index).unwrap();
@@ -382,8 +383,8 @@ fn postgresql_store_status_projects_busy_leftover_and_idle() {
             },
         );
         let projected = status(&home);
-        assert_eq!(projected.get_text("state"), Some("broken"), "{phase}");
-        assert_eq!(projected.get_text("reason"), Some("unresolved"), "{phase}");
+        assert_eq!(projected.get_text("state"), Some("ready"), "{phase}");
+        assert_eq!(projected.get_text("reason"), None, "{phase}");
         assert_eq!(texts(phases(&projected)), PHASES);
     }
 

@@ -345,7 +345,7 @@ $ layerfs branch remove shop/api merged
 | --- | --- | --- |
 | `InvalidInput` | a bad argument, a cursor of other filters or another call, an ambiguous Commit prefix (`matches`); out of scope | [`guard/arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs), [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 | `NotFound` | the project's Store, the project, a Branch or a Commit is missing (raised `NoSuchStore`, `NoSuchProject`, `NoSuchBranch`, `NoSuchCommit`) | [`resolve.rs`](../../../../control/crates/layerfs-store/src/admin/route/resolve.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
-| `Busy`, `Unresolved` | a move or remove holds the Store, or left its outcome unknown | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
+| `Busy` | a live move, remove or upgrade holds the Store (dead Store ops settle into `last_op` under the Store lock) | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
 | `Unavailable` | the Store's worker is not recorded or does not answer; a PostgreSQL server is unreachable. Nothing starts a stopped machine: `fix: layerfs machine start <machine>` | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
 | `Unsupported` | a sqlite Store reached from another kernel, or on a removed platform's machine | [`guard/platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | `Unknown` | a worker's answer was lost, or the Store reported an unknown outcome; after a fork, merge or publish, read `branch get` first | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
