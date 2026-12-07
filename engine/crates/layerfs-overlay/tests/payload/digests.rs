@@ -1,6 +1,7 @@
 //! #364 item 2 (b): a captured file's whole-content digest exists only when
 //! every byte it holds was appended by the Workspace and no later change
-//! touched its row. Public engine API only: compound jobs, opens and capture.
+//! touched its row; #344 follows a file emptied by a truncate the same way.
+//! Public engine API only: compound jobs, opens and capture.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
 use payload_support::Temp;
@@ -133,8 +134,10 @@ fn a_cell_change_has_no_digest() {
     assert_eq!(captured(&db), None);
 }
 
+/// #344: a truncate empties the file, so the digest starts over from empty
+/// and the rewrite's appends extend it.
 #[test]
-fn truncate_then_write_has_no_digest() {
+fn a_file_truncated_and_rewritten_carries_its_digest() {
     let (_temp, db) = created();
     write(&db, None, 0, b"hello", 5);
     apply(
@@ -145,7 +148,61 @@ fn truncate_then_write_has_no_digest() {
         },
     );
     write(&db, None, 0, b"hello", 5);
+    assert_eq!(captured(&db), Some(*blake3::hash(b"hello").as_bytes()));
+}
+
+/// A write after a truncate that is not an append at the empty end is not
+/// followed: the bytes before it could differ.
+#[test]
+fn a_truncate_then_write_at_another_offset_has_no_digest() {
+    let (_temp, db) = created();
+    write(&db, None, 0, b"hello", 5);
+    apply(
+        &db,
+        &Changes {
+            inodes: vec![node(FILE, InodeKind::File, 0)],
+            ..Changes::default()
+        },
+    );
+    write(&db, None, 2, b"llo", 5);
     assert_eq!(captured(&db), None);
+}
+
+/// A second truncate starts the digest over again: the bytes between the two
+/// truncates are gone, so the digest must not describe them.
+#[test]
+fn a_file_truncated_twice_starts_its_digest_over() {
+    let (_temp, db) = created();
+    write(&db, None, 0, b"hello", 5);
+    let truncate = || {
+        apply(
+            &db,
+            &Changes {
+                inodes: vec![node(FILE, InodeKind::File, 0)],
+                ..Changes::default()
+            },
+        );
+    };
+    truncate();
+    write(&db, None, 0, b"abc", 3);
+    truncate();
+    write(&db, None, 0, b"world", 5);
+    assert_eq!(captured(&db), Some(*blake3::hash(b"world").as_bytes()));
+}
+
+/// A file emptied by a truncate and left empty carries the empty digest.
+#[test]
+fn a_file_truncated_and_left_empty_carries_the_empty_digest() {
+    let (_temp, db) = created();
+    write(&db, None, 0, b"hello", 5);
+    apply(
+        &db,
+        &Changes {
+            inodes: vec![node(FILE, InodeKind::File, 0)],
+            ..Changes::default()
+        },
+    );
+    assert_eq!(captured(&db), Some(*blake3::hash(b"").as_bytes()));
 }
 
 #[test]
