@@ -85,16 +85,25 @@ its folder and the folder's lock file under it), before anything is deleted
 or sent: a folder it could not remove (`log/sweep.jsonl` says why) answers
 `Failed` with nothing changed and keeps the records that name it, for the
 next `store remove`. Only this Store's folders count: a restore folder names
-its Store in its `store-name` file, and a folder naming another Store is
-swept and logged but does not hold this remove (one naming none, from an
-older build or cut short, still counts). Under its final home and Store
+its Store in its `store-name` file, and a folder naming another Store, or
+none, is swept and logged but does not hold this remove. A restore writes
+the name under the home lock before any download, and a sweep empties a
+folder before its name and lock go, so a folder this build leaves without
+one holds no Store's bytes (#373 review item 6; one an earlier build
+half-removed may, and is swept and logged like any other). Under its final home and Store
 locks it sweeps again when the record names one, so a folder recorded
-meanwhile goes too, then deletes the Store's folder. Every refusal there,
+meanwhile goes too, then deletes the Store's folder, its Store file first
+(a Store on a machine no call reaches goes the same way, by its records
+alone).
+Every refusal there,
 after the worker's `Remove` and the leftover copies' deletes ran (a folder
 left, a home or Store lock's 120 s wait, the folder's own deletion), leaves
 the `op` uncertain and answers `Failed` naming what was already deleted
-(`detail.deleted`, the machines whose copy or file went, the host's too when
-its file went with part of the folder), the cause (`detail.cause {code,
+(`detail.deleted`, the machines whose copy or file went; once this step
+deleted the Store file in the home, the machine whose calls run in this
+process too,
+whether the Store was on it or an earlier move left a copy there, #373
+review item 5), the cause (`detail.cause {code,
 message}`, with the cause's own `detail` when it has one) and what stays,
 never "nothing was changed" or "not removed" for bytes that are gone (S2);
 a lock's "; nothing was changed", true of its own wait, is dropped from the

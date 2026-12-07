@@ -509,3 +509,69 @@ fn a_machine_whose_vm_is_gone_lets_its_holders_go_by_their_records() {
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(empty);
 }
+
+/// #373 review item 5 for a Store on a nameless machine, which goes by its
+/// records alone: the copy an earlier move left on the host is the Store
+/// file in the home and goes with the Store's folder (S2). A refusal of
+/// that folder's deletion after the copy went names the host in
+/// `detail.deleted`; the next remove finishes and its `left` never says
+/// that copy was not touched.
+#[test]
+fn a_nameless_machines_store_names_the_hosts_copy_it_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env = crate::env_lock();
+    if layerfs_home::lock::flock::euid() == 0 {
+        println!("NOT_RUN: a read-only folder does not stop uid 0");
+        return;
+    }
+    let host = layerfs_home::names::HOST_MACHINE;
+    let home = tempdir("host-copy");
+    call(&home, "machine.list", &[]).unwrap();
+    write_entity(
+        &paths::machine_record(&home, "old"),
+        &SdkValue::map([
+            ("name", t("old")),
+            ("platform", t("lima")),
+            ("state", t("running")),
+        ]),
+    )
+    .unwrap();
+    let entry = SdkValue::map([
+        ("kind", t("store_copy")),
+        ("on", t(host)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    write_record(
+        &paths::store_record(&home, "shop"),
+        &SdkValue::map([
+            ("name", t("shop")),
+            ("kind", t("sqlite")),
+            ("machine", t("old")),
+            ("leftovers", SdkValue::List(vec![entry])),
+        ]),
+    )
+    .unwrap();
+    let copy = paths::store_file(&home, "shop");
+    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    let stuck = paths::store_dir(&home, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let refused = refused.expect_err("the remove went on with its folder left");
+    assert!(!copy.exists(), "the host's copy was not deleted");
+    assert_eq!(texts(refused.detail.get("deleted")), [host], "{refused:?}");
+    let removed = call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
+    assert_eq!(removed.get_text("outcome"), Some("removed"), "{removed:?}");
+    let left = texts(removed.get("left"));
+    assert!(
+        !left
+            .iter()
+            .any(|line| line.contains(&format!("machine {host}"))),
+        "{left:?}"
+    );
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+}

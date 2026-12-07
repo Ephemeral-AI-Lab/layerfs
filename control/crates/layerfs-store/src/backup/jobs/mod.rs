@@ -6,3 +6,4 @@ pub mod list;
 pub mod progress;
 pub mod restore;
 pub(crate) mod restore_settle;
+pub mod staging;

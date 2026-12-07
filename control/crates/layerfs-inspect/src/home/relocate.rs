@@ -300,7 +300,7 @@ fn nothing_runs(home: &Path) -> Result<()> {
             ));
         }
     }
-    if let Some(dir) = layerfs_store::backup::jobs::restore::downloading(home)? {
+    if let Some(dir) = layerfs_store::backup::jobs::staging::downloading(home)? {
         return Err(refused(
             "InUse",
             format!(

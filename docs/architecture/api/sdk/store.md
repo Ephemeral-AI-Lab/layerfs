@@ -621,7 +621,10 @@ the Store's records alone and answer `left`, each sentence about what may
 remain: a record this build does not read (its kept Store file, with the
 `rm -f` line that removes it), and a Store on a machine whose record has
 no 2.0 name (its file stays on that machine, which no call reaches; RV3
-FAIL 1).
+FAIL 1, and so does a copy an ended move left on another such machine; a
+copy left on the machine whose calls run in this process is the Store file
+in the home and goes with `store/<name>/`, layerfs-project#373 review
+item 5).
 
 | Refusal | When |
 | --- | --- |
@@ -630,7 +633,7 @@ FAIL 1).
 | `Busy` | another live process's operation runs on the Store |
 | `InUse` | a live process, or this one, holds it; a Sandbox of one of its projects is recorded: the next field `sandboxes` names them, and when no process holds it the `fix` removes them ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`) |
 | `Conflict` | the Store moved to another machine meanwhile; nothing removed |
-| `Failed` | before anything is deleted, an ended restore folder of this Store (or naming none) could not be removed: nothing changed, the next `store remove` sweeps again. After the deletes, the last step refused (a restore folder left, a lock's 120 s wait, the Store's folder could not be deleted), or a delete was refused after a leftover copy on another machine went: `detail.deleted` names the machines whose file or copy went, `detail.cause {code, message, detail}` why the rest did not (`detail` only when the cause has one), and the `op` stays uncertain after the last step; never "nothing was changed" |
+| `Failed` | before anything is deleted, an ended restore folder of this Store could not be removed (one naming another Store, or none, holds no remove): nothing changed, the next `store remove` sweeps again. After the deletes, the last step refused (a restore folder left, a lock's 120 s wait, the Store's folder could not be deleted), or a delete was refused after a leftover copy on another machine went: `detail.deleted` names the machines whose file or copy went (the machine whose calls run in this process too once the Store file in the home went, the Store's own or a copy an earlier move left), `detail.cause {code, message, detail}` why the rest did not (`detail` only when the cause has one), and the `op` stays uncertain after the last step; never "nothing was changed" |
 | `Unknown` | the worker's answer was lost; the `op` stays uncertain; remove again. After a leftover copy went, it names it too (`detail.deleted`, `detail.cause`) |
 
 ```console

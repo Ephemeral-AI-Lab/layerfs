@@ -555,9 +555,9 @@ fn still_pending(record: &StoreRecord, item: &Pending) -> bool {
 
 /// The ended restores' folders, under the home lock (a restore makes its
 /// folder and its lock under it): the sweep walks every `.restore-*` of
-/// the home, and the entry goes only when none of this Store's (or naming
-/// none) it could take was left: another Store's folder left does not keep
-/// it (`sweep_of`, N3; #373 review F6).
+/// the home, and the entry goes only when none of this Store's it could
+/// take was left: another Store's folder left, or one naming none, does
+/// not keep it (`sweep_of`, N3; #373 review F6 and item 6).
 fn restore_staging(
     home: &Path,
     store: &str,
@@ -571,7 +571,7 @@ fn restore_staging(
     if !still_pending(&now, item) {
         return Err(changed(store));
     }
-    let left = crate::backup::jobs::restore::sweep_of(&home.join("store"), store);
+    let left = crate::backup::jobs::staging::sweep_of(&home.join("store"), store);
     if left > 0 {
         return Err(failed(format!(
             "{left} ended restore folder(s) under {} could not be removed (sweep.jsonl names them); the entry stays",

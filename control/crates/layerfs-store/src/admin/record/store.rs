@@ -686,7 +686,7 @@ pub(crate) fn unrecorded(home: &Path, name: &str, then: &str) -> Result<()> {
     if !folder.exists() {
         return Ok(());
     }
-    crate::backup::jobs::restore::sweep(&home.join("store"));
+    crate::backup::jobs::staging::sweep(&home.join("store"));
     let projects = folder.join("project");
     if !projects.exists() {
         return Ok(());

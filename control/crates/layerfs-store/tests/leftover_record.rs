@@ -917,6 +917,7 @@ mod clean_entry {
         store(&home, HOST_MACHINE, "restore_staging", HOST_MACHINE);
         let staging = home.join("store").join(".restore-left");
         disk::private_dir(&staging).unwrap();
+        std::fs::write(staging.join("store-name"), b"shop").unwrap();
         std::fs::write(staging.join("lock"), b"").unwrap();
         let stuck = staging.join("stuck");
         std::fs::create_dir(&stuck).unwrap();

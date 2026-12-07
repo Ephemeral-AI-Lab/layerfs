@@ -174,8 +174,9 @@ clean(caller.when):
       (no stop read after it) -> op and entry dropped
     backup_staged: Unstage under the Store's backup.lock -> entry dropped
     restore_staging: under the home and Store locks, every ended .restore-*
-      of the home swept -> entry dropped only if none of this Store's (or
-      naming none) was left (F6; another Store's does not keep it, N3)
+      of the home swept -> entry dropped only if none of this Store's was
+      left (F6; another Store's, or one naming none, does not keep it, N3,
+      #373 review item 6)
     init_staged: worker discard -> entry dropped
   failure: Strict (remove, project.delete) -> the answer
            Before, Stopped -> the answer
