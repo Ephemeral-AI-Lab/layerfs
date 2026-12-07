@@ -100,6 +100,85 @@ pub fn ended(child: &mut Child) -> ExitStatus {
     }
 }
 
+/// Sends `signal` to `child`, a `layerfs` call, and returns once the call
+/// has taken it: the signal is no longer pending, and the call's
+/// `layerfs-signals` thread (`signals.rs`), asleep in its signal wait
+/// before, has gone to sleep again since the signal woke it. That thread
+/// asks the call's stop between the two waits, so a test that frees what
+/// the call waits for only after this cannot race the stop
+/// (layerfs-project#373 N6). Linux only: it reads `/proc`. A call that ends
+/// first, or a deadline, fails the test.
+#[cfg(target_os = "linux")]
+pub fn signal_taken(child: &mut Child, signal: nix::sys::signal::Signal) {
+    let pid = child.id();
+    let until = Instant::now() + DEADLINE;
+    let waited = |child: &mut Child, what: &str| {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("layerfs ended before {what}: {status:?}");
+        }
+        assert!(
+            Instant::now() < until,
+            "layerfs: no {what} within {DEADLINE:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let (task, before) = loop {
+        if let Some(asleep) = signal_thread(pid) {
+            break asleep;
+        }
+        waited(child, "signal thread asleep in its wait");
+    };
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal).unwrap();
+    loop {
+        let again = task_asleep(pid, &task).is_some_and(|switches| switches > before);
+        if again && !pending(pid, signal) {
+            return;
+        }
+        waited(child, "signal taken");
+    }
+}
+
+/// The `layerfs-signals` task of `pid` while it sleeps: its id and its
+/// voluntary context switches so far.
+#[cfg(target_os = "linux")]
+fn signal_thread(pid: u32) -> Option<(String, u64)> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    tasks.flatten().find_map(|task| {
+        let id = task.file_name().to_string_lossy().into_owned();
+        let comm = std::fs::read_to_string(task.path().join("comm")).ok()?;
+        (comm.trim_end() == "layerfs-signals")
+            .then(|| task_asleep(pid, &id).map(|switches| (id, switches)))
+            .flatten()
+    })
+}
+
+/// Task `task` of `pid`'s voluntary context switches, while it sleeps (`S`).
+#[cfg(target_os = "linux")]
+fn task_asleep(pid: u32, task: &str) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/task/{task}/status")).ok()?;
+    let field =
+        |name: &str| (status.lines()).find_map(|line| line.strip_prefix(name).map(str::trim));
+    if !field("State:")?.starts_with('S') {
+        return None;
+    }
+    field("voluntary_ctxt_switches:")?.parse().ok()
+}
+
+/// Whether `signal` is still pending for process `pid`.
+#[cfg(target_os = "linux")]
+fn pending(pid: u32, signal: nix::sys::signal::Signal) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return true;
+    };
+    let bit = 1u64 << (signal as u32 - 1);
+    (status.lines())
+        .filter_map(|line| {
+            line.strip_prefix("SigPnd:")
+                .or(line.strip_prefix("ShdPnd:"))
+        })
+        .any(|mask| u64::from_str_radix(mask.trim(), 16).map_or(true, |mask| mask & bit != 0))
+}
+
 /// Reads `pipe` to its end on its own thread, so a large output never
 /// fills the pipe and stops the child.
 fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<Vec<u8>> {

@@ -197,6 +197,13 @@ pub fn remove_unrecorded_entry(home: &Path, store: &str, name: &str) -> Result<b
 /// settle). Answers the Init's own `outcome`: a settle that fails never
 /// replaces it, so an `Unknown` stays `Unknown`; the failure is answered
 /// beside it (S4), in the message and as `detail.settle { code, message }`.
+/// A `Stopped` that already carries `detail.settle` (a worker Init stopped
+/// before its request, whose copy could not be discarded or recorded or
+/// whose entry could not be removed, `init/run.rs` `stopped_with`) is
+/// answered as it is and its entry left as that failure left it: settling
+/// it again could remove the entry of a copy nothing records. Its `op` is
+/// then uncertain and no longer this process's, or, when even that could
+/// not be written, this process's until it ends; the next call settles it.
 pub fn settle_init<T>(
     home: &Path,
     store: &str,
@@ -207,25 +214,17 @@ pub fn settle_init<T>(
     let Err(refusal) = outcome else {
         return outcome;
     };
+    if refusal.code == "Stopped" && refusal.detail.get("settle").is_some() {
+        return Err(refusal);
+    }
     match settle_refused(home, store, name, &refusal, local) {
         Ok(()) => Err(refusal),
-        Err(failure) => Err(unsettled(refusal, &failure)),
+        Err(failure) => Err(crate::admin::record::intent::beside(
+            refusal,
+            crate::admin::record::intent::Beside::Settle,
+            &failure,
+        )),
     }
-}
-
-/// The Init's refusal `refusal` with `failure`, the settle of its claim
-/// that failed, beside it.
-fn unsettled(mut refusal: SdkRefusal, failure: &SdkRefusal) -> SdkRefusal {
-    refusal.message = format!(
-        "{}; settling its entry failed too: {}",
-        refusal.message, failure.message
-    );
-    let settle = SdkValue::map([
-        ("code", SdkValue::text(&failure.code)),
-        ("message", SdkValue::text(&failure.message)),
-    ]);
-    refusal.detail = layerfs_home::disk::with_field(refusal.detail, "settle", settle);
-    refusal
 }
 
 /// [`settle_init`] for a refused Init: settles its claim by `refusal`.

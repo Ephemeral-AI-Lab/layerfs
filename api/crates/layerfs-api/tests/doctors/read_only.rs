@@ -3,13 +3,18 @@
 //! anything"): on a home whose records hold dead owners' operations (a
 //! machine's, a Sandbox's, a Store's with leftovers on this machine, a
 //! project's), no doctor, short or long, one level or `--full`, adds,
-//! removes or rewrites a file under the home, whatever it answers.
+//! removes or rewrites a file under the home, whatever it answers. A
+//! doctor that answers without probing (a refusal, or a root that is
+//! `not_checked`) holds that trivially: the test says so in a `NOT_RUN`
+//! line past the harness, one per such doctor, so a run shows how many of
+//! them were really read-only checks (layerfs-project#373 N5).
 use crate::nodes::{call, short, t, FULL};
 use layerfs_api::home::{paths, private_dir, write_record};
 use layerfs_home::record::intent::Op;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::admin::record::store::StoreRecord;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -146,6 +151,18 @@ fn no_doctor_writes_or_deletes_anything_under_the_home() {
             changed.is_empty(),
             "{name} {args:?} changed {changed:?} (answer {answer:?})"
         );
+        let unprobed = match &answer {
+            Err(why) => Some(why.clone()),
+            Ok(report) => (report.get_text("status") == Some("not_checked"))
+                .then(|| format!("its root is not_checked: {report:?}")),
+        };
+        if let Some(why) = unprobed {
+            let case = std::thread::current().name().unwrap_or("?").to_owned();
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOT_RUN {case}: {name} {args:?} answered without probing ({why})"
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&home);
 }

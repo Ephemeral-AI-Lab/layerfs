@@ -555,8 +555,9 @@ fn still_pending(record: &StoreRecord, item: &Pending) -> bool {
 
 /// The ended restores' folders, under the home lock (a restore makes its
 /// folder and its lock under it): the sweep walks every `.restore-*` of
-/// the home (a folder does not name its Store), and the entry goes only
-/// when none it could take was left.
+/// the home, and the entry goes only when none of this Store's (or naming
+/// none) it could take was left: another Store's folder left does not keep
+/// it (`sweep_of`, N3; #373 review F6).
 fn restore_staging(
     home: &Path,
     store: &str,
@@ -570,7 +571,7 @@ fn restore_staging(
     if !still_pending(&now, item) {
         return Err(changed(store));
     }
-    let left = crate::backup::jobs::restore::sweep(&home.join("store"));
+    let left = crate::backup::jobs::restore::sweep_of(&home.join("store"), store);
     if left > 0 {
         return Err(failed(format!(
             "{left} ended restore folder(s) under {} could not be removed (sweep.jsonl names them); the entry stays",
@@ -644,25 +645,35 @@ fn copy(
         }
     };
     if let Err(refusal) = step_result {
-        ended(home, store, &op, "retire", &refusal, false, None);
-        return Err(refusal);
+        // the end that could not be written goes beside the step's own
+        // refusal, its op ended in this process (S4, B3)
+        let ended = ended(home, store, &op, "retire", &refusal, false, None);
+        return Err(intent::with_settle(refusal, ended));
     }
-    let _store = store::lock(home, store)?;
-    let mut now = StoreRecord::of(home, store)?;
-    if now.op().is_some_and(|cur| cur.id() == op.id()) {
-        now = now.without(op::FIELD);
-    }
-    now = remove_pending_entry(now, item);
-    if now.text("incoming_on") == Some(item.on.as_str()) {
-        now = now.without("incoming_on");
-    }
-    if is_unretired_source(&now, &item.on) {
-        if let Some(last) = now.field("last_transfer").cloned() {
-            let last = with_field(last, "retired", SdkValue::Bool(true));
-            now = now.with("last_transfer", last);
+    // the copy is gone: a record that cannot say so leaves the op ended in
+    // this process and the failure saying the record still names it (B6)
+    let written = (|| {
+        let _store = store::lock(home, store)?;
+        let mut now = StoreRecord::of(home, store)?;
+        if now.op().is_some_and(|cur| cur.id() == op.id()) {
+            now = now.without(op::FIELD);
         }
-    }
-    now.write(home)
+        now = remove_pending_entry(now, item);
+        if now.text("incoming_on") == Some(item.on.as_str()) {
+            now = now.without("incoming_on");
+        }
+        if is_unretired_source(&now, &item.on) {
+            if let Some(last) = now.field("last_transfer").cloned() {
+                let last = with_field(last, "retired", SdkValue::Bool(true));
+                now = now.with("last_transfer", last);
+            }
+        }
+        now.write(home)
+    })();
+    written.map_err(|cause| {
+        op.end_in_process();
+        intent::unended(store, &op, &cause)
+    })
 }
 
 /// On the host machine, a `Partial` residue only ever owns `store.sqlite.incoming`;

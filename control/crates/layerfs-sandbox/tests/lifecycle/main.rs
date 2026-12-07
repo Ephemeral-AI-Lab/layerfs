@@ -5,6 +5,7 @@ mod half_created;
 mod handed_intents;
 mod installed_repair;
 mod place_evidence;
+mod settle_beside;
 mod stopped_machine;
 mod uncertain_failure;
 mod unreachable_store;

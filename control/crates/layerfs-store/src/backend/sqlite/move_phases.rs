@@ -71,6 +71,7 @@ fn transfer(
     let call = intent::MOVE;
     let mut written = None;
     let result = run(&home, events, name, target, call, &mut written, related);
+    let mut settled = Ok(());
     if let (Err((phase, refusal)), Some(op)) = (&result, &written) {
         let stopped = refusal.code == "Stopped";
         // past install both copies exist: a record phase that failed (its
@@ -90,7 +91,7 @@ fn transfer(
         } else {
             None
         };
-        ended_with(
+        settled = ended_with(
             &home,
             name,
             op,
@@ -118,36 +119,38 @@ fn transfer(
         );
     }
     let verb = "store move";
-    result.map_err(|(phase, mut refusal)| {
-        // past record the Store is on `to`: a retire that did not finish
-        // says which machine now holds it and which copy stayed
-        if phase == "retire" {
-            if let Some(op) = &written {
-                let from = op.args().get_text("from").unwrap_or("");
-                let to = op.args().get_text("to").unwrap_or("");
-                // a copy already deleted is never reported as kept (S2)
-                let gone = refusal.detail.get("retired") == Some(&SdkValue::Bool(true));
-                let source = if gone {
-                    format!("source copy on {from} was retired, its record not updated")
-                } else {
-                    format!("source copy on {from} was not retired")
-                };
-                refusal.message = format!(
+    result
+        .map_err(|(phase, mut refusal)| {
+            // past record the Store is on `to`: a retire that did not finish
+            // says which machine now holds it and which copy stayed
+            if phase == "retire" {
+                if let Some(op) = &written {
+                    let from = op.args().get_text("from").unwrap_or("");
+                    let to = op.args().get_text("to").unwrap_or("");
+                    // a copy already deleted is never reported as kept (S2)
+                    let gone = refusal.detail.get("retired") == Some(&SdkValue::Bool(true));
+                    let source = if gone {
+                        format!("source copy on {from} was retired, its record not updated")
+                    } else {
+                        format!("source copy on {from} was not retired")
+                    };
+                    refusal.message = format!(
                     "{verb}, {phase}: Store {name} is now on {to} (authority switched to {to}; \
                      {source}: {})",
                     refusal.message
                 );
-                refusal.detail = with_field(refusal.detail, "authority", SdkValue::text(to));
-                refusal.detail = with_field(refusal.detail, "source", SdkValue::text(from));
-                refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(gone));
-                refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
-                return refusal;
+                    refusal.detail = with_field(refusal.detail, "authority", SdkValue::text(to));
+                    refusal.detail = with_field(refusal.detail, "source", SdkValue::text(from));
+                    refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(gone));
+                    refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
+                    return refusal;
+                }
             }
-        }
-        refusal.message = format!("{verb}, {phase}: {}", refusal.message);
-        refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
-        refusal
-    })
+            refusal.message = format!("{verb}, {phase}: {}", refusal.message);
+            refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
+            refusal
+        })
+        .map_err(|refusal| intent::with_settle(refusal, settled))
 }
 
 /// The check phase, then the rest once `op` is written into `written`.

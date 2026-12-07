@@ -1,5 +1,6 @@
 //! A call prints its readable answer on stdout, or one JSON line with
-//! `--json`. A refusal goes to stderr in the same form, with exit 125 (130 when `Stopped`).
+//! `--json`. A refusal goes to stderr in the same form, with exit 125 (130 when `Stopped`;
+//! 3 when a second signal ends the process before the answer is written in full).
 use crate::run::{REFUSED, STOPPED};
 use layerfs_api::{json, Form, NodeKind, Part, Status};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

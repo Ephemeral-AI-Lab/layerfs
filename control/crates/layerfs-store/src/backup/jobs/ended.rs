@@ -114,7 +114,8 @@ pub(crate) fn finished_stoppable(
 /// Settles a `backup.restore` `op` interrupted while acquiring the Store lock
 /// after `install` and project records already committed: writes
 /// `last_op { outcome: "stopped" }` and the restored `link`, or retires `op`
-/// in-process if the Store lock stays held.
+/// in-process if the Store lock stays held, answering that failure
+/// ([`intent::unended`]) for the caller to carry beside its refusal (S4).
 pub(crate) fn restore_committed_stopped(
     home: &Path,
     store: &str,
@@ -122,10 +123,10 @@ pub(crate) fn restore_committed_stopped(
     bucket: &str,
     link: &StoreLink,
     refusal: &SdkRefusal,
-) {
-    let _ = intent::end_refusal(home, store, op, refusal, false, None, |found, _| {
+) -> Result<()> {
+    intent::end_refusal(home, store, op, refusal, false, None, |found, _| {
         found.with_link(bucket, link)
-    });
+    })
 }
 
 fn attempt_for(settled: &Op, refusal: &SdkRefusal) -> String {
@@ -137,16 +138,18 @@ fn attempt_for(settled: &Op, refusal: &SdkRefusal) -> String {
 }
 
 /// The transfer `op` (`call` of `file` through `bucket`) failed or stopped with
-/// `refusal`. A record that cannot be written changes no outcome.
+/// `refusal`. A record that cannot be written changes no outcome: the
+/// failure is answered for the caller to carry beside `refusal`
+/// ([`intent::with_settle`], S4, B6).
 pub fn failed(
     home: &Path,
     store: &str,
     op: &Op,
     (bucket, file, call): (&str, &str, &str),
     refusal: &SdkRefusal,
-) {
+) -> Result<()> {
     let uncertain = refusal.code == "Unknown";
-    let _ = intent::end_refusal(
+    intent::end_refusal(
         home,
         store,
         op,
@@ -158,12 +161,13 @@ pub fn failed(
             let link = StoreLink::with_attempt(found.link(bucket), file, call, &message);
             found.with_link(bucket, &link)
         },
-    );
+    )
 }
 
 /// Like [`failed`] for `backup.create`, also recording `Kind::BackupStaged` in
 /// `leftovers` when unstaging failed (or marking `unstaged: true` on an
-/// `Unknown` `op` once staged snapshots are already gone).
+/// `Unknown` `op` once staged snapshots are already gone). Answers as
+/// [`failed`] does.
 pub(crate) fn create_failed(
     home: &Path,
     store: &str,
@@ -172,7 +176,7 @@ pub(crate) fn create_failed(
     machine: &str,
     staged_left: bool,
     refusal: &SdkRefusal,
-) {
+) -> Result<()> {
     let uncertain = refusal.code == "Unknown";
     let recorded = if uncertain && !staged_left && op.phase() != "check" {
         Some(op.clone().with_args(with_field(
@@ -184,7 +188,7 @@ pub(crate) fn create_failed(
         None
     };
     let op = recorded.as_ref().unwrap_or(op);
-    let _ = intent::end_refusal(
+    intent::end_refusal(
         home,
         store,
         op,
@@ -208,7 +212,7 @@ pub(crate) fn create_failed(
             }
             found
         },
-    );
+    )
 }
 
 /// The attempt error recorded when a gone owner left `op` unsettled.

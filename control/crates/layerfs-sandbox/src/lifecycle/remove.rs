@@ -166,8 +166,12 @@ impl core::Entity for Sandbox<'_> {
         record.op().filter(|op| (self.matches_op)(op.name()))
     }
 
+    /// [`Self::decide`] reads nothing but the `op`, so only a change to the
+    /// `op` makes the decision stale; a change beside it (another mount's
+    /// daemon entry, say) is kept, since the write goes over the record as
+    /// it is then (layerfs-project#373 N16).
     fn same(&self, decided: &SandboxRecord, now: &SandboxRecord) -> bool {
-        decided.to_record() == now.to_record()
+        decided.op() == now.op()
     }
 
     fn hold(&self, _op: &Op) -> Hold {

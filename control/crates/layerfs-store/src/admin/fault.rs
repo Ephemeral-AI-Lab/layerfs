@@ -27,6 +27,7 @@ static ARMED: [AtomicBool; 4] = [
 static REAPER_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 static REAPER_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 static REAPER_IDLE: Mutex<Option<Duration>> = Mutex::new(None);
+static STORE_LOCK_WAIT: Mutex<Option<Duration>> = Mutex::new(None);
 
 /// Where an export's tracking setup can meet a concurrent export or sweep
 /// of the same Store (stopfix A5).
@@ -155,4 +156,34 @@ pub fn set_reaper_idle(idle: Duration) -> IdleGuard {
 
 pub(crate) fn reaper_idle_override() -> Option<Duration> {
     *REAPER_IDLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Restores the Store lock's bounded wait when dropped.
+pub struct LockWaitGuard(Option<Duration>);
+
+impl Drop for LockWaitGuard {
+    fn drop(&mut self) {
+        STORE_LOCK_WAIT.clear_poison();
+        *STORE_LOCK_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = self.0;
+    }
+}
+
+/// Bounds every wait for a Store's lock that would wait the full
+/// `entity::WAIT` to `wait` until dropped, so a test of a lock held past
+/// the bound does not wait two minutes. A shorter wait (a zero-wait try)
+/// is kept as it is.
+pub fn set_store_lock_wait(wait: Duration) -> LockWaitGuard {
+    STORE_LOCK_WAIT.clear_poison();
+    let mut guard = STORE_LOCK_WAIT.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = guard.replace(wait);
+    LockWaitGuard(previous)
+}
+
+/// The wait a Store's lock takes for `wait`: the test's bound in place of
+/// the full `entity::WAIT`.
+pub(crate) fn store_lock_wait(wait: Duration) -> Duration {
+    match *STORE_LOCK_WAIT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(bound) if wait == layerfs_home::lock::entity::WAIT => bound,
+        _ => wait,
+    }
 }

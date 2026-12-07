@@ -784,12 +784,15 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
     child.kill().unwrap();
     common::ended(&mut child);
     settle_dead_op(&home_commit, true);
+    // An upgrade killed after its commit settles as done, never `stopped`
+    // (s373 B4): the settle reads the Store's format at the commit point, so
+    // no `last_op` is left, as after an upgrade that answered.
     assert_settled_invariants(
         &home_commit,
         "fx",
         &SettledExpect {
             call: "store.upgrade",
-            phase: Some("commit"),
+            phase: None,
             committed: true,
             machine: Some(HOST_MACHINE),
             retired: None,

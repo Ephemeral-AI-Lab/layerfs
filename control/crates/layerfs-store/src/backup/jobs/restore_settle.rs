@@ -5,9 +5,11 @@ use crate::admin::record::intent;
 use crate::admin::record::settle;
 use crate::admin::record::store::StoreRecord;
 use crate::admin::route::executor::{self, Executor};
+use crate::admin::stage::stage;
 use crate::backup::copy as remote;
 use crate::backup::copy::link::StoreLink;
-use crate::data::project::record::restored::{self, records, Restored};
+use crate::data::project::record::project::ProjectRecord;
+use crate::data::project::record::restored::{self, records, Found, Restored};
 use layerfs_home::disk::{self, paths};
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::Decision;
@@ -120,10 +122,68 @@ fn settled_link(record: &StoreRecord, bucket: &str, file: &str, op: &Op) -> Opti
     Some(StoreLink::from_record(fields))
 }
 
+/// What a dead restore decided `After` writes into the home's project
+/// entries: the restored Store's projects, read outside every lock. The
+/// entries themselves are read only under the home lock the settle holds
+/// ([`Rebuild::write`]), so nothing read from them before it is written
+/// back (#373 B5).
+pub(crate) struct Rebuild {
+    store: String,
+    restored: Restored,
+    found: Vec<Found>,
+}
+
+impl Rebuild {
+    /// Under the home lock, once [`Rebuild::refuse_live`] found no live
+    /// operation in the way: writes the record of each restored project
+    /// whose entry is not complete and removes the entries of projects the
+    /// restored Store does not hold, as the restore itself does.
+    pub(crate) fn write(&self, home: &Path) -> Result<()> {
+        records(home, &self.store, &self.restored, &self.found)?
+            .write(home)
+            .map(drop)
+    }
+
+    /// Under the home lock, before [`Rebuild::write`]: when the write would
+    /// rewrite or remove an entry a live operation holds, refuses `Busy`
+    /// naming that operation, so `ended`, the restore's `op`, stays for a
+    /// call after it ends (S3); a lease or mount then goes on
+    /// (`settle::settle_dead`, #373 review F7).
+    pub(crate) fn refuse_live(&self, home: &Path, ended: &Op) -> Result<()> {
+        let entries = paths::store_dir(home, &self.store).join("project");
+        for name in paths::names(&entries).map_err(failed)? {
+            // an entry that does not read is rewritten or removed as before
+            let Ok(Some(entry)) = ProjectRecord::read(home, &self.store, &name) else {
+                continue;
+            };
+            let Some(held) = entry.op().filter(Op::owner_alive) else {
+                continue;
+            };
+            // a restored project's complete entry is left as it is
+            if self.found.iter().any(|found| found.name == name) && restored::complete(&entry) {
+                continue;
+            }
+            let why = format!(
+                "the ended {} ({}) of Store {} would rewrite or remove its entry; it settles once \
+                 that operation ends",
+                ended.name(),
+                ended.id(),
+                self.store
+            );
+            let project = format!("{}/{name}", self.store);
+            return Err(layerfs_home::record::settle::busy(
+                "project", &project, &held, &why,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Decides a dead owner's `backup.restore` intent by comparing `store.sqlite`'s
 /// `(dev, ino)` against `op.args.staged` (#225 step 2). It reads only this
 /// machine's own files (the installed file's identity, and once installed
-/// its catalog for the project records), outside every lock (D1); a
+/// its catalog for the project records), outside every lock (D1); the
+/// project entries are read when the decision is written ([`Rebuild`]). A
 /// restore whose Store is not on this machine cannot tell here.
 pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Decided {
     let store_ref = record.store_ref()?;
@@ -159,12 +219,16 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Deci
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or(found_sqlite);
-            let restored = Restored {
-                identity,
-                file: destination.clone(),
-                sqlite,
+            let projects = Rebuild {
+                store: record.name().to_owned(),
+                restored: Restored {
+                    identity,
+                    file: destination.clone(),
+                    sqlite,
+                },
+                found: found_projects,
             };
-            let projects = records(home, record.name(), &restored, &found_projects)?;
+            stage!("backup.restore", "SettleDecided", false);
             let record = match settled_link(record, bucket, file, op) {
                 Some(link) => record.clone().with_link(bucket, &link),
                 None => record.clone(),

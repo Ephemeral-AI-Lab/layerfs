@@ -71,13 +71,15 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Progress | `{phase, done, total}`: `check`, `send` (bytes, worker route only), `install`, `record` | same |
 | Lease | this process holds the Store's lease for the whole Init, on every route | same |
 | Lost answer | `Unknown`; the home gains no record (`project list` does not show it; the Store may hold it) | same |
-| Stop on the worker route | read before the Init request is sent: `Stopped { phase: install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
+| Stop on the worker route | read after the send and again before the Init request is sent: `Stopped { phase: send \| install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. A copy neither discarded nor recorded (or an entry that cannot be removed) still answers `Stopped`, with that failure beside it (`; settling its entry failed too: …`, `detail.settle { code, message }`), and keeps the entry, its `op` uncertain, for the next call to settle (`stopped_with`; layerfs-project#373 B7). An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
 | PostgreSQL | the schema's URL is the call's and never stored | [`postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
 
 A dead Init `op` is settled by the next write or maintenance call through
 the settle core ([`record/settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)
 `settle_project`): the Store's list is read once with no lock held (forking
-`main` if it is missing), and the entry is completed or removed under the
+`main` if it is missing, and discarding the Init's staged copy once the
+Store holds the project: forward work the decision does before any lock,
+safe to repeat; it writes no record), and the entry is completed or removed under the
 home's lock only if it did not change meanwhile, else `Conflict`. A worker
 Init whose host caller died but which still reads its copy holds it: the
 worker's `project.settle` answers `held`, and the settle refuses `Busy` and

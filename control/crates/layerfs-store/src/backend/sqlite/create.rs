@@ -125,29 +125,15 @@ fn here(home: &Path, name: &str, machine: &str) -> Outcome {
     Ok(created(&record))
 }
 
-/// What a Store folder with no record holds: under the home lock, the
-/// leftover of a new-Store restore killed between its project records and
-/// its Store record (B10 writes the project records first). The restore
-/// sweep removes such a folder when it proves it that restore's (its file
-/// a link to the ended restore's download); project records still there
-/// refuse `Exists`, so a new Store never takes them over.
+/// A Store folder with no record, under the home lock
+/// ([`store::unrecorded`]): what a killed new-Store restore left is swept,
+/// and project records still there refuse `Exists`.
 fn unrecorded(home: &Path, name: &str) -> Result<()> {
-    if !paths::store_dir(home, name).exists() {
-        return Ok(());
-    }
-    crate::backup::jobs::restore::sweep(&home.join("store"));
-    let projects = paths::store_dir(home, name).join("project");
-    match projects.exists() {
-        false => Ok(()),
-        true => Err(refused(
-            "Exists",
-            format!(
-                "{} holds project records that no Store record names (an interrupted restore \
-                 left them); nothing was made: remove that folder, then create the Store",
-                projects.display()
-            ),
-        )),
-    }
+    store::unrecorded(
+        home,
+        name,
+        "nothing was made: remove that folder, then create the Store",
+    )
 }
 
 /// The Store made by `machine`'s worker: the record first, with the
@@ -193,8 +179,8 @@ fn on_machine(home: &Path, name: &str, machine: &str, executor: &mut Executor) -
         }
         Err(refusal) if refusal.code == "Unknown" => {
             // the file's fate is not known: leave the operation unowned for the next call to settle
-            intent::leave(home, name, &op, &refusal.message);
-            Err(refusal)
+            let left = intent::leave(home, name, &op, &refusal.message);
+            Err(intent::with_settle(refusal, left))
         }
         Err(refusal) => {
             // the worker made nothing: the name is free again

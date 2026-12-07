@@ -24,6 +24,7 @@ use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -174,18 +175,26 @@ pub fn restore(
             Ok(lease) => lease,
             Err(refusal) => {
                 let refusal = stop_as(Some(&where_machine), "check", false, refusal);
-                if refusal.code == "Stopped" {
-                    super::ended::failed(
+                let ended = match refusal.code == "Stopped" {
+                    true => super::ended::failed(
                         &home,
                         store,
                         &initial_op,
                         (bucket, &file, "restore"),
                         &refusal,
-                    );
-                } else {
-                    let _ = intent::clear(&home, store, &initial_op);
-                }
-                return Err(refusal);
+                    ),
+                    // any other refusal drops the op, as a clear would
+                    false => intent::end_refusal(
+                        &home,
+                        store,
+                        &initial_op,
+                        &refusal,
+                        false,
+                        None,
+                        |record, _| record,
+                    ),
+                };
+                return Err(intent::with_settle(refusal, ended));
             }
         });
         // what a killed `backup create` of it left goes (spec v20)
@@ -211,10 +220,13 @@ pub fn restore(
     let (loaded, projects) = match ran {
         Ok(done) => done,
         Err(refusal) => {
-            if let Some(op) = &op {
-                super::ended::failed(&home, store, op, (bucket, &file, "restore"), &refusal);
-            }
-            return Err(refusal);
+            let ended = match &op {
+                Some(op) => {
+                    super::ended::failed(&home, store, op, (bucket, &file, "restore"), &refusal)
+                }
+                None => Ok(()),
+            };
+            return Err(intent::with_settle(refusal, ended));
         }
     };
     // the first 20; `projects_count` only when there were more
@@ -287,7 +299,7 @@ fn run(
     if events.stopped() {
         return Err(stopped(Some("check"), false, where_machine));
     }
-    let staging = Staging::make(home, Some(&stop_flag))
+    let staging = Staging::make(home, store, Some(&stop_flag))
         .map_err(|r| stop_as(where_machine, "check", false, r))?;
     let staged = staging.0.join(remote::STORE_FILE);
     stage!("backup.restore", "AfterCheck", events.stopped());
@@ -440,10 +452,11 @@ fn run(
     let projects = match projects.write(home) {
         Ok(written) => written,
         Err(refusal) => {
-            if let Some(committed) = op.take() {
-                intent::leave(home, store, &committed, &refusal.message);
-            }
-            return Err(refusal);
+            let left = match op.take() {
+                Some(committed) => intent::leave(home, store, &committed, &refusal.message),
+                None => Ok(()),
+            };
+            return Err(intent::with_settle(refusal, left));
         }
     };
     stage!("backup.restore", "AfterRecords", events.stopped());
@@ -459,7 +472,7 @@ fn run(
             ) {
                 if refusal.code == "Stopped" {
                     let stop_refusal = stopped(Some("install"), true, where_machine);
-                    super::ended::restore_committed_stopped(
+                    let ended = super::ended::restore_committed_stopped(
                         home,
                         store,
                         &committed,
@@ -467,10 +480,10 @@ fn run(
                         &link,
                         &stop_refusal,
                     );
-                    return Err(stop_refusal);
+                    return Err(intent::with_settle(stop_refusal, ended));
                 }
-                intent::leave(home, store, &committed, &refusal.message);
-                return Err(refusal);
+                let left = intent::leave(home, store, &committed, &refusal.message);
+                return Err(intent::with_settle(refusal, left));
             }
         }
         None => write_link_stoppable(home, store, bucket, link, Some(&stop_flag))
@@ -556,9 +569,10 @@ fn install_stoppable(
                 stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
             );
             if let Err(refusal) = written.and_then(|()| record.write(home)) {
-                let _ = std::fs::remove_dir_all(paths::store_dir(home, store).join("project"));
-                let _ = std::fs::remove_file(&destination);
-                return Err(refusal);
+                return Err(match unmake(home, store, &destination) {
+                    Ok(()) => refusal,
+                    Err(failure) => intent::beside(refusal, intent::Beside::Cleanup, &failure),
+                });
             }
         }
         (None, _) => {
@@ -588,17 +602,53 @@ fn install_stoppable(
     Ok(())
 }
 
+/// Removes what a new Store's install made before its record failed (N4):
+/// its projects' records and the link to its file, one attempt each; a
+/// path already gone is no failure. Answers every removal that failed, for
+/// the caller to carry beside its refusal (S4).
+fn unmake(home: &Path, store: &str, destination: &Path) -> Result<()> {
+    let gone = |what: &str, removed: std::io::Result<()>| match removed {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Some(format!("{what}: {error}"))
+        }
+        _ => None,
+    };
+    let projects = paths::store_dir(home, store).join("project");
+    let left: Vec<String> = [
+        gone(
+            &projects.display().to_string(),
+            std::fs::remove_dir_all(&projects),
+        ),
+        gone(
+            &destination.display().to_string(),
+            std::fs::remove_file(destination),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match left.is_empty() {
+        true => Ok(()),
+        false => Err(failed(format!("left {}", left.join("; ")))),
+    }
+}
+
 /// A restore's own download folder, `store/.restore-<random>/` (hidden from
 /// the Store names, and on the home's filesystem so the install is one
 /// rename); removed with whatever it still holds when the restore ends.
 /// The restore holds an `flock` on the folder's `lock` file throughout, so
 /// the lock says whether a restore runs ([`downloading`]), and a folder
 /// whose lock can be taken belongs to a restore that ended without removing
-/// it (killed): the next restore removes it.
+/// it (killed): the next restore removes it. Its [`STORE_NAME`] file,
+/// written once the lock is held, names the Store it restores.
 struct Staging(std::path::PathBuf, File);
 
+/// The file of a restore folder that names the Store it restores, so
+/// `store.remove` counts only its own Store's folders ([`sweep_of`]).
+const STORE_NAME: &str = "store-name";
+
 impl Staging {
-    fn make(home: &Path, stop: Option<&AtomicBool>) -> Result<Self> {
+    fn make(home: &Path, store: &str, stop: Option<&AtomicBool>) -> Result<Self> {
         let random = layerfs_home::record::token::random()?;
         let parent = home.join("store");
         let dir = parent.join(format!(".restore-{}", hex(&random[..12])));
@@ -630,6 +680,14 @@ impl Staging {
         if !try_lock(&lock, true).map_err(failed)? {
             return Err(failed("a new restore folder's lock is held"));
         }
+        // a failure drops the lock: the next sweep removes the folder
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(STORE_NAME))
+            .and_then(|mut file| file.write_all(store.as_bytes()))
+            .map_err(failed)?;
         Ok(Self(dir, lock))
     }
 }
@@ -668,12 +726,40 @@ pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
 /// Each folder removed or not is a line of the home's `sweep.jsonl` (S4);
 /// answers how many ended folders are still there (F6).
 pub(crate) fn sweep(parent: &Path) -> usize {
+    sweep_counting(parent, |_| true)
+}
+
+/// Like [`sweep`], but answers how many ended folders of Store `store` are
+/// still there: those whose [`STORE_NAME`] names it, and those that name
+/// no Store (made by an older build, or cut short before the name), which
+/// may be its. Other Stores' folders are swept and logged alike but not
+/// counted (N3).
+pub(crate) fn sweep_of(parent: &Path, store: &str) -> usize {
+    sweep_counting(parent, |dir| named(dir).is_none_or(|name| name == store))
+}
+
+/// The Store restore folder `dir` names, when its [`STORE_NAME`] reads.
+fn named(dir: &Path) -> Option<String> {
+    let mut name = String::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(STORE_NAME))
+        .and_then(|mut file| file.read_to_string(&mut name))
+        .ok()?;
+    Some(name)
+}
+
+/// [`sweep`], answering how many ended folders `counts` (read before the
+/// folder goes) are still there.
+fn sweep_counting(parent: &Path, counts: impl Fn(&Path) -> bool) -> usize {
     let home = parent.parent().unwrap_or(parent);
     let mut left = 0;
     for dir in folders(parent) {
         let Some(lock) = lock_of(&dir) else {
             continue;
         };
+        let counted = counts(&dir);
         let removed = match try_lock(&lock, true) {
             Ok(false) => continue,
             Ok(true) => {
@@ -684,7 +770,7 @@ pub(crate) fn sweep(parent: &Path) -> usize {
             }
             Err(error) => Err(error.to_string()),
         };
-        left += usize::from(removed.is_err());
+        left += usize::from(removed.is_err() && counted);
         disk::log_swept(home, "restore_staging", &dir, &removed.map(|()| None));
     }
     left
