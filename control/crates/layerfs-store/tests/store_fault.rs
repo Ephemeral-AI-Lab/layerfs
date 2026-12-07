@@ -5,7 +5,7 @@
 
 use layerfs_home::disk::{self, paths, read_record, write_entity, write_record};
 use layerfs_home::record::intent::Standing;
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, Stop};
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_machine::route::{read_frame, write_frame, Hello};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -15,6 +15,7 @@ use layerfs_store::admin::fault::{
 use layerfs_store::admin::maintenance::upgrade::upgrade;
 use layerfs_store::admin::open::{args::OpenArgs, cache, lease};
 use layerfs_store::admin::record::store::StoreRecord;
+use layerfs_store::admin::status::get::With;
 use layerfs_store::backend::sqlite::create::create as create_store;
 use layerfs_store::backup::jobs::create::{create as backup_create, BackupCreate};
 use layerfs_store::backup::jobs::restore::restore as backup_restore;
@@ -26,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[path = "../../layerfs-machine/tests/support/thread_limit.rs"]
+mod thread_limit;
 
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -240,25 +244,37 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     )
     .unwrap();
 
-    // Case 1: panic inside scope before worker RPC finishes.
-    let cancel = AtomicBool::new(false);
+    // Case 1: the fault point fires before `dispatched`, so the panic unwinds
+    // the run without leaving this upgrade's `op` in the record.
+    let started_ms = layerfs_home::disk::now_ms();
+    let before = StoreRecord::of(home, "shop").unwrap();
     let outcome = {
         let _guard = arm(FaultPoint::WorkerUpgrade);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sink = |_| {};
             let mut events = Events::new(&mut sink);
-            upgrade(home, &mut events, "shop", &cancel)
+            upgrade(home, &mut events, "shop")
         }))
     };
     assert!(
         outcome.is_err(),
         "expected injected panic in worker upgrade scope"
     );
+    let after_first = StoreRecord::of(home, "shop").unwrap();
+    assert!(
+        after_first.op().is_none(),
+        "a panic before dispatch leaves no op: {:?}",
+        after_first.op()
+    );
+    assert_eq!(
+        after_first.field(layerfs_store::admin::record::store::LAST_OP),
+        before.field(layerfs_store::admin::record::store::LAST_OP),
+        "a panic before dispatch writes no last_op"
+    );
 
-    // Case 2: adopt unresolved op, set cancel once the first progress event arrives,
-    // wait until the watcher dispatches a stalled CANCEL_OP RPC, then panic inside
-    // events.event so the scope must unwind without blocking on the cancel socket.
-    let cancel_stalled = AtomicBool::new(false);
+    // Case 2: a second upgrade's op is left unresolved by the sink panic, and the
+    // watcher's stalled CANCEL_OP must not hold the run's scope on the way out.
+    let cancel_stalled = std::sync::Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let stalled_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut sink = |event: SdkValue| {
@@ -275,8 +291,11 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                 panic!("simulated events sink panic while cancel RPC is stalled");
             }
         };
-        let mut events = Events::new(&mut sink);
-        upgrade(home, &mut events, "shop", &cancel_stalled)
+        let mut events = Events::with_stop(
+            &mut sink,
+            Stop::from_flag(std::sync::Arc::clone(&cancel_stalled)),
+        );
+        upgrade(home, &mut events, "shop")
     }));
     assert!(
         stalled_outcome.is_err(),
@@ -291,7 +310,7 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     // Case 3: set cancel after first progress and panic immediately without waiting for
     // the watcher; the watcher must still dispatch store.cancel instead of exiting early
     // on `done` while leaving the operation unresolved.
-    let cancel_race = AtomicBool::new(false);
+    let cancel_race = std::sync::Arc::new(AtomicBool::new(false));
     let race_started = Instant::now();
     let race_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut sink = |event: SdkValue| {
@@ -300,8 +319,11 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                 panic!("simulated immediate panic right after setting cancel");
             }
         };
-        let mut events = Events::new(&mut sink);
-        upgrade(home, &mut events, "shop", &cancel_race)
+        let mut events = Events::with_stop(
+            &mut sink,
+            Stop::from_flag(std::sync::Arc::clone(&cancel_race)),
+        );
+        upgrade(home, &mut events, "shop")
     }));
     assert!(
         race_outcome.is_err(),
@@ -323,12 +345,192 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     stop.store(true, Ordering::Release);
     let _ = server.join();
 
+    // Case 2's op is the one left: the sink panic came after the worker's first
+    // phase, so it is unowned and `Unresolved`. A dead op refuses nothing, and a
+    // read of the record never makes it `busy`.
     let after = StoreRecord::of(home, "shop").unwrap();
     let held = after
         .op()
-        .expect("interrupted upgrade leaves unresolved op");
+        .expect("the sink panic after the worker began leaves the upgrade's op");
+    assert_eq!(held.name(), "store.upgrade");
+    assert_eq!(held.phase(), "check");
     assert_eq!(held.standing(), Standing::Unresolved);
-    assert!(after.unblocked().is_err());
+    assert!(held.uncertain(), "{held:?}");
+    assert!(after.unblocked().is_ok(), "a dead op refuses no lease");
+    assert!(after.unheld().is_ok(), "a dead op refuses no operation");
+    assert!(
+        layerfs_store::admin::status::state::held(&after).is_none(),
+        "a dead upgrade reads ready, not busy"
+    );
+    let id = held.id().to_owned();
+    assert!(!id.is_empty(), "the unresolved op has an id");
+
+    // The next call that takes the record for an operation is not refused and
+    // settles that op into `last_op`, naming its call and the phase it died in.
+    let lease = lease::hold(home, "shop").expect("a dead op refuses no lease");
+    drop(lease);
+    let settled = StoreRecord::of(home, "shop").unwrap();
+    assert!(settled.op().is_none(), "{:?}", settled.op());
+    let last = settled
+        .field(layerfs_store::admin::record::store::LAST_OP)
+        .expect("the dead upgrade settles into last_op");
+    assert_eq!(last.get_text("name"), Some("store.upgrade"));
+    assert_eq!(last.get_text("phase"), Some("check"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    let at = last.get_int("at").expect("last_op records when it settled");
+    assert!(
+        at >= started_ms && at <= layerfs_home::disk::now_ms(),
+        "last_op is this run's, not an older one: {at} not in {started_ms}.."
+    );
+}
+
+/// A worker upgrade whose cancel sender the OS refuses to start
+/// (layerfs-project#213): the call answers `Unavailable` before any
+/// `store.upgrade` request goes out, and the record holds no op for it
+/// (#225 step 4 admits the sender before the request).
+///
+/// `upgrade` starts no thread before that sender, so under
+/// `thread_limit`'s kernel refusal the sender's start is the one refused.
+#[test]
+fn worker_upgrade_whose_cancel_sender_did_not_start_sends_no_request() {
+    const ENTRY: &str = "worker_upgrade_whose_cancel_sender_did_not_start_sends_no_request";
+    if let Some(copy) = thread_limit::copy("upgrade-cancel") {
+        return upgrade_copy(copy);
+    }
+    let token = std::env::temp_dir().join(format!(
+        "layerfs-store-fault-threads-{}",
+        std::process::id()
+    ));
+    let Some(mut parent) = thread_limit::Parent::start("upgrade-cancel", ENTRY, &token) else {
+        eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
+        return;
+    };
+    parent.deny();
+    let line = parent.limited();
+    assert_eq!(
+        line,
+        "code=Unavailable sent=0 op=none last=false \
+         message=the upgrade's cancel sender did not start (Resource temporarily unavailable \
+         (os error 11)); no upgrade request was sent",
+        "{line}"
+    );
+    assert_eq!(parent.restored(), "outcome=upgraded sent=1 op=none");
+    parent.finish();
+    let _ = std::fs::remove_dir_all(&token);
+}
+
+/// In the copy: the upgrade refused under the limit, then the same once the
+/// limit is gone, each as the test's one line.
+fn upgrade_copy(copy: thread_limit::Copy) {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("thread-limit") else {
+        return;
+    };
+    let home = temp.path();
+    if !create_local_store(home, "shop") {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(AtomicU64::new(0));
+    let served = requests.clone();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut held = Vec::new();
+        loop {
+            if stopped.try_recv().is_ok() {
+                return;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = read_frame(&mut stream);
+                    let _ = write_frame(&mut stream, &Hello::own().to_frame());
+                    if let Ok(Some(req)) = read_frame(&mut stream) {
+                        if req.get_text("op") == Some("store.upgrade") {
+                            served.fetch_add(1, Ordering::AcqRel);
+                            let progress = SdkValue::map([(
+                                "event",
+                                SdkValue::map([(
+                                    "progress",
+                                    SdkValue::map([("phase", SdkValue::text("check"))]),
+                                )]),
+                            )]);
+                            let _ = write_frame(&mut stream, &progress);
+                            let done = SdkValue::map([(
+                                "value",
+                                SdkValue::map([("outcome", SdkValue::text("upgraded"))]),
+                            )]);
+                            let _ = write_frame(&mut stream, &done);
+                        }
+                    }
+                    held.push(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    write_record(
+        &paths::machine_record(home, "box"),
+        &SdkValue::map([
+            ("name", SdkValue::text("box")),
+            ("platform", SdkValue::text("lima")),
+            ("vm_name", SdkValue::text("layerfs-00000000-box")),
+        ]),
+    )
+    .unwrap();
+    write_record(
+        &paths::worker_record(home, "box"),
+        &SdkValue::map([
+            ("address", SdkValue::text(address.to_string())),
+            ("secret", SdkValue::text("k")),
+        ]),
+    )
+    .unwrap();
+    let record_path = paths::store_record(home, "shop");
+    let record = read_record(&record_path).unwrap().unwrap();
+    write_record(
+        &record_path,
+        &disk::with_field(record, "machine", SdkValue::text("box")),
+    )
+    .unwrap();
+    let said = |outcome: Result<SdkValue, SdkRefusal>| {
+        let sent = requests.load(Ordering::Acquire);
+        let op = StoreRecord::of(home, "shop").unwrap().op();
+        let op = op.map_or_else(
+            || "none".to_owned(),
+            |op| format!("{}/{}", op.name(), op.phase()),
+        );
+        match outcome {
+            Ok(answer) => format!(
+                "outcome={} sent={sent} op={op}",
+                answer.get_text("outcome").unwrap_or("?")
+            ),
+            Err(refusal) => {
+                let last = StoreRecord::of(home, "shop")
+                    .unwrap()
+                    .field(layerfs_store::admin::record::store::LAST_OP)
+                    .is_some();
+                format!(
+                    "code={} sent={sent} op={op} last={last} message={}",
+                    refusal.code, refusal.message
+                )
+            }
+        }
+    };
+    let mut sink = |_| {};
+    let mut events = Events::new(&mut sink);
+    copy.ready();
+    copy.limited(said(upgrade(home, &mut events, "shop")));
+    let mut events = Events::new(&mut sink);
+    copy.restored(said(upgrade(home, &mut events, "shop")));
+    let _ = stop.send(());
+    let _ = server.join();
 }
 
 fn spawn_mock_bucket() -> (
@@ -430,7 +632,10 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     );
     assert!(after_create.unblocked().is_ok());
 
-    // 2. backup.create panicking AFTER ended::sending preserves Unknown custody.
+    // 2. backup.create panicking AFTER ended::sending preserves Unknown custody:
+    //    the op stays unowned (`Unresolved`) and refuses nothing. The next call
+    //    that takes the record for an operation settles it into `last_op` with
+    //    the attempt it never learned the outcome of.
     let uncertain_result = {
         let _guard = arm(FaultPoint::BackupTransferAfterSending);
         let mut sink = |_| {};
@@ -444,9 +649,66 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     let unresolved = after_uncertain
         .op()
         .expect("post-sending panic leaves op unresolved");
+    assert_eq!(unresolved.name(), "backup.create");
+    assert_eq!(unresolved.phase(), "upload");
     assert_eq!(unresolved.standing(), Standing::Unresolved);
-    assert!(after_uncertain.unheld().is_err());
-    layerfs_store::admin::record::intent::clear(home, "shop", &unresolved).unwrap();
+    assert!(unresolved.uncertain(), "{unresolved:?}");
+    assert!(after_uncertain.unblocked().is_ok(), "a dead op refuses no lease");
+    assert!(after_uncertain.unheld().is_ok(), "a dead op refuses no operation");
+    let id = unresolved.id().to_owned();
+    // A read that does not take the record for an operation leaves the op in
+    // place: neither `store.get` nor its live read settles it (R4).
+    let machines = |_: &Path, _: &str| Ok(State::Ready);
+    let mut sink = |_| {};
+    let mut events = Events::new(&mut sink);
+    let mut get = |with| {
+        layerfs_store::admin::status::get::get(home, &mut events, "shop", with, &machines)
+            .unwrap()
+    };
+    get(With::default());
+    get(With {
+        live: true,
+        ..With::default()
+    });
+    let unread = StoreRecord::of(home, "shop").unwrap();
+    assert_eq!(
+        unread.op().map(|op| (op.id().to_owned(), op.phase().to_owned())),
+        Some((id.clone(), "upload".to_owned())),
+        "a read does not settle the dead op"
+    );
+    // Taking a lease is the next call that takes the record for an operation.
+    let lease = lease::hold(home, "shop").expect("a dead op refuses no lease");
+    drop(lease);
+    let settled = StoreRecord::of(home, "shop").unwrap();
+    assert!(settled.op().is_none(), "{:?}", settled.op());
+    let last = settled
+        .field(layerfs_store::admin::record::store::LAST_OP)
+        .expect("the dead backup.create settles into last_op");
+    assert_eq!(last.get_text("name"), Some("backup.create"));
+    assert_eq!(last.get_text("phase"), Some("upload"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    let attempt = settled
+        .link("archive")
+        .and_then(|link| link.to_record().get("attempt").cloned())
+        .expect("the settled create records what it tried");
+    assert_eq!(attempt.get_text("call"), Some("backup"));
+    assert_eq!(
+        attempt.get_text("error"),
+        Some("its outcome is not known: its process ended in phase upload")
+    );
+    // The staged snapshot is gone, so the record keeps no leftover for this op.
+    assert!(
+        settled.leftovers().iter().all(|left| left.by != id),
+        "no leftover for an op that unstaged: {:?}",
+        settled.leftovers()
+    );
+    let mut staged = paths::store_file(home, "shop").into_os_string();
+    staged.push(".backup");
+    assert!(
+        !Path::new(&staged).exists(),
+        "the staged snapshot is gone: {}",
+        Path::new(&staged).display()
+    );
 
     // 3. Complete one real backup.create so the Store carries a valid backup link,
     //    then panic during backup.restore's transfer and verify `op` ends cleanly.
