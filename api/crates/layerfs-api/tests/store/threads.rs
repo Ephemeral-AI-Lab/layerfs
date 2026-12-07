@@ -305,9 +305,12 @@ fn thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_no
     let Some(mut parent) = denied("pg-watch", POSTGRESQL) else {
         return;
     };
-    // one task more than the user holds: the upgrade's cancel thread takes
-    // it, and its watcher is refused before the conversion is sent
-    parent.deny_all_but(1);
+    // two tasks more than the user holds: `events.run_phased_with`'s
+    // `layerfs-phase` thread takes one, and `connect_raw`'s dial thread (which
+    // exits before `layerfs-upgrade-cancel` spawns) then `layerfs-upgrade-cancel`
+    // take the second, so `layerfs-pg-upgrade-watch` is refused before the
+    // conversion is sent
+    parent.deny_all_but(2);
     assert_eq!(
         parent.limited(),
         "Failed the upgrade's cancel watcher did not start (Resource temporarily \
