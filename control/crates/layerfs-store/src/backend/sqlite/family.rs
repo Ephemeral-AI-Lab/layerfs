@@ -81,7 +81,7 @@ pub fn step_observed(
                         Some(stop_flag.as_ref()),
                         &mut |_, _| {},
                     )
-                })
+                })?
             }
         }
         Executor::Worker(worker) => {
@@ -103,7 +103,7 @@ pub fn step_observed(
                 };
                 let result = worker.call_until("store.file", frame.encode(), &mut on_event);
                 (saw_final, result)
-            });
+            })?;
             let result = result?;
             if matches!(frame.step.name(), "snapshot" | "verify") && !saw_final {
                 if let Some(bytes) = result.get_int("bytes").filter(|&b| b >= 0) {

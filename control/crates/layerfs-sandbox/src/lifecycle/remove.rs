@@ -332,16 +332,20 @@ fn removed(
         let home_dir = home.clone();
         let sandbox_name = name.to_owned();
         let held_paths = held.clone();
-        events.run_alive("stop", move || {
-            crate::lifecycle::force_remove::machine_free(&home_dir, &machine_name)
-                .and_then(|()| crate::lifecycle::force_remove::local_host(&home_dir, &sandbox_name))
-                .and_then(|host| {
-                    crate::lifecycle::force_remove::close(
-                        &host,
-                        held_paths.as_deref().unwrap_or(&[]),
-                    )
-                })
-        })
+        events
+            .run_alive("stop", move || {
+                crate::lifecycle::force_remove::machine_free(&home_dir, &machine_name)
+                    .and_then(|()| {
+                        crate::lifecycle::force_remove::local_host(&home_dir, &sandbox_name)
+                    })
+                    .and_then(|host| {
+                        crate::lifecycle::force_remove::close(
+                            &host,
+                            held_paths.as_deref().unwrap_or(&[]),
+                        )
+                    })
+            })
+            .unwrap_or_else(Err)
     } else {
         on_machine(&home, events, &record, Call::Close { force, held }, local)
     };

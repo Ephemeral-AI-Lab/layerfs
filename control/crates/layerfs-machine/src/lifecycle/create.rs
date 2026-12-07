@@ -365,7 +365,7 @@ pub fn create(
                 (related.can_remove)(&home, name)?;
                 let old_spec = record::provider_spec(&home, &existing)?;
                 phases
-                    .run_alive("bundle", || adapters::remove(&old_spec))
+                    .run_alive("bundle", || adapters::remove(&old_spec))?
                     .map_err(refusal)?;
                 true
             }
@@ -411,7 +411,15 @@ pub fn create(
         return Err(stopped);
     }
     let op = enter(&home, name, op, "boot", &mut phases)?;
-    let outcome = phases.run_alive("boot", || adapters::create(&spec, &bundle));
+    let outcome = match phases.run_alive("boot", || adapters::create(&spec, &bundle)) {
+        Ok(outcome) => outcome,
+        Err(refusal) => {
+            let _lock = lock::take(&home)?;
+            let _ = std::fs::remove_dir_all(paths::machine_dir(&home, name));
+            layerfs_home::record::generation::moved(&home);
+            return Err(refusal);
+        }
+    };
     let op = match &outcome {
         Ok(running) => match checked(&home, name, op, running, &bundle.dir, &mut phases) {
             Ok(op) => op,

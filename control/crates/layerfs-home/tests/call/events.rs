@@ -1,5 +1,5 @@
-use layerfs_home::reply::events::{Events, PhaseUpdate};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_home::reply::events::{refuse_next_phase_thread, Events, PhaseUpdate};
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -36,31 +36,33 @@ fn uncounted_phases_emit_periodic_alive_ms_while_byte_phases_do_not() {
             }
         };
         let mut events = Events::new(&mut sink);
-        events.run_phased_with_tick(
-            None,
-            Duration::from_millis(1),
-            move |tx| {
-                let _ = tx.send(PhaseUpdate::Phase("mark".to_owned()));
-                mark_hb_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("mark phase did not emit periodic alive_ms heartbeats");
-                let _ = tx.send(PhaseUpdate::Bytes {
-                    phase: "build".to_owned(),
-                    done: 0,
-                    total: Some(100),
-                });
-                build_tick_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("heartbeat wait did not tick during byte-counted build phase");
-                let _ = tx.send(PhaseUpdate::Bytes {
-                    phase: "build".to_owned(),
-                    done: 100,
-                    total: Some(100),
-                });
-            },
-            &mut |phase| entered.push(phase.to_owned()),
-            &mut on_tick,
-        );
+        events
+            .run_phased_with_tick(
+                None,
+                Duration::from_millis(1),
+                move |tx| {
+                    let _ = tx.send(PhaseUpdate::Phase("mark".to_owned()));
+                    mark_hb_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("mark phase did not emit periodic alive_ms heartbeats");
+                    let _ = tx.send(PhaseUpdate::Bytes {
+                        phase: "build".to_owned(),
+                        done: 0,
+                        total: Some(100),
+                    });
+                    build_tick_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("heartbeat wait did not tick during byte-counted build phase");
+                    let _ = tx.send(PhaseUpdate::Bytes {
+                        phase: "build".to_owned(),
+                        done: 100,
+                        total: Some(100),
+                    });
+                },
+                &mut |phase| entered.push(phase.to_owned()),
+                &mut on_tick,
+            )
+            .unwrap();
     }
     assert_eq!(entered, ["mark", "build"]);
     let mark_events: Vec<&SdkValue> = seen
@@ -108,12 +110,14 @@ fn run_alive_emits_heartbeats_until_work_returns() {
         };
         let mut events = Events::new(&mut sink);
         events.phase("convert", None, None, Vec::new());
-        let value = events.run_alive_every("convert", Duration::from_millis(1), move || {
-            hb_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("run_alive did not emit periodic alive_ms heartbeats");
-            42
-        });
+        let value = events
+            .run_alive_every("convert", Duration::from_millis(1), move || {
+                hb_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("run_alive did not emit periodic alive_ms heartbeats");
+                42
+            })
+            .unwrap();
         assert_eq!(value, 42);
     }
     assert!(seen.len() >= 2, "expected initial + heartbeat(s): {seen:?}");
@@ -138,12 +142,97 @@ fn phase_update_waits_for_sink_delivery_before_work_proceeds() {
         }
     };
     let mut events = Events::new(&mut sink);
-    events.run_phased(None, |tx| {
-        let _ = tx.send(PhaseUpdate::Phase("verify".to_owned()));
-        saw_delivered_on_worker.store(delivered.load(Ordering::SeqCst), Ordering::SeqCst);
-    });
+    events
+        .run_phased(None, |tx| {
+            let _ = tx.send(PhaseUpdate::Phase("verify".to_owned()));
+            saw_delivered_on_worker.store(delivered.load(Ordering::SeqCst), Ordering::SeqCst);
+        })
+        .unwrap();
     assert!(
         saw_delivered_on_worker.load(Ordering::SeqCst),
         "worker resumed before PhaseUpdate::Phase reached sink"
+    );
+}
+
+trait PhaseResult {
+    fn into_err_message(self) -> Result<(), String>;
+}
+
+impl<E: std::fmt::Debug> PhaseResult for Result<(), E> {
+    fn into_err_message(self) -> Result<(), String> {
+        self.map_err(|err| format!("{err:?}"))
+    }
+}
+
+impl<E1: std::fmt::Debug, E2: std::fmt::Debug> PhaseResult for Result<Result<(), E1>, E2> {
+    fn into_err_message(self) -> Result<(), String> {
+        match self {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(format!("{err:?}")),
+            Err(err) => Err(format!("{err:?}")),
+        }
+    }
+}
+
+#[test]
+fn phase_thread_spawn_failure_refuses_without_running_work() {
+    let _guard = refuse_next_phase_thread();
+    assert_eq!(
+        std::thread::spawn(|| 7).join().unwrap(),
+        7,
+        "non-phase threads must remain unaffected while phase refusal is armed"
+    );
+
+    let ran = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut entered = Vec::new();
+    let outcome = {
+        let mut sink = |event: SdkValue| seen.push(event);
+        let mut events = Events::new(&mut sink);
+        events.run_phased_with(
+            Some("check"),
+            |_tx| {
+                ran.store(true, Ordering::SeqCst);
+                Ok::<(), SdkRefusal>(())
+            },
+            &mut |phase| entered.push(phase.to_owned()),
+        )
+    }
+    .into_err_message();
+
+    let work_ran = ran.load(Ordering::SeqCst);
+    assert!(
+        outcome.is_err() && !work_ran,
+        "expected phase thread spawn failure to return Err without running work, got outcome={outcome:?} work_ran={work_ran}"
+    );
+    assert!(
+        entered.is_empty(),
+        "expected no phase callback on spawn failure, got {entered:?}"
+    );
+    assert!(
+        seen.is_empty(),
+        "expected no progress event on spawn failure, got {seen:?}"
+    );
+
+    // One-shot refusal was consumed; a subsequent run_phased call starts normally.
+    let ran_after = AtomicBool::new(false);
+    let mut seen_after = Vec::new();
+    let after = {
+        let mut sink = |event: SdkValue| seen_after.push(event);
+        let mut events = Events::new(&mut sink);
+        events.run_phased(None, |tx| {
+            ran_after.store(true, Ordering::SeqCst);
+            let _ = tx.send(PhaseUpdate::Phase("verify".to_owned()));
+            Ok::<(), SdkRefusal>(())
+        })
+    }
+    .into_err_message();
+    assert!(after.is_ok(), "subsequent run_phased failed: {after:?}");
+    assert!(ran_after.load(Ordering::SeqCst));
+    assert!(
+        seen_after
+            .iter()
+            .any(|e| e.get("progress").and_then(|p| p.get_text("phase")) == Some("verify")),
+        "expected verify progress event on subsequent call, got {seen_after:?}"
     );
 }

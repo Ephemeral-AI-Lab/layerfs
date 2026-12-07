@@ -150,7 +150,7 @@ fn not_running(
         record::provider_spec(home, record).map_err(|r| related.nameless_fix(home, name, r))?;
     let said = match events.run_alive("bundle", || {
         adapters::provider_within(&spec, Instant::now() + CHECK)
-    }) {
+    })? {
         Ok(status) if status.state != adapters::State::Running => return Ok(()),
         Ok(_) => format!("it runs and its worker does not answer: {}", silent.message),
         Err(error) => {
@@ -302,6 +302,7 @@ fn start(
         op = enter(home, name, op.clone(), "boot", &mut phases).map_err(Ended::Before)?;
         let Some(running) = phases
             .run_alive("boot", || adapters::start(&spec, &bundle))
+            .map_err(Ended::Before)?
             .map_err(Ended::Provider)?
         else {
             return Ok(None);

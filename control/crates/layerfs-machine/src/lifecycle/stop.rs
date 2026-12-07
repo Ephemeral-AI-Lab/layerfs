@@ -16,9 +16,11 @@ use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{failed, shell_word, with_fix, Outcome};
 use layerfs_home::reply::state::State;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// How long a stop waits for the provider to say whether a machine its
 /// record calls stopped is.
@@ -30,24 +32,24 @@ pub const STOP_PHASES: [&str; 2] = ["check", "stop"];
 /// Whether machine `record` describes is stopped already: its record says
 /// so, no worker is recorded for it, and its provider agrees. A provider
 /// that cannot be asked answers no: the stop then runs and says why.
-fn stopped(home: &Path, machine: &MachineRecord, events: &mut Events<'_>) -> bool {
+fn stopped(home: &Path, machine: &MachineRecord, events: &mut Events<'_>) -> Result<bool> {
     let name = machine.name();
     if machine.recorded(0) != State::Stopped || paths::worker_record(home, name).exists() {
-        return false;
+        return Ok(false);
     }
     let Ok(spec) = record::provider_spec(home, machine) else {
-        return false;
+        return Ok(false);
     };
     let seen = events.run_alive("check", || {
         adapters::provider_within(&spec, Instant::now() + CHECK)
-    });
-    matches!(
+    })?;
+    Ok(matches!(
         seen,
         Ok(adapters::Status {
             state: adapters::State::Stopped | adapters::State::Missing,
             ..
         })
-    )
+    ))
 }
 
 /// `machine.stop(machine)`: refused `InUse` while Sandboxes are on it,
@@ -61,7 +63,7 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
     let home = home.to_path_buf();
     super::settle::touch_with(&home, name.as_str(), Some((events, "check")))?;
     let machine = machine_of(&home, name)?;
-    if machine.platform()? == Platform::Host || stopped(&home, &machine, events) {
+    if machine.platform()? == Platform::Host || stopped(&home, &machine, events)? {
         return Ok(done(name, None));
     }
     let mut phases = Phases::new(events, &STOP_PHASES);
@@ -89,7 +91,7 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
     let stopped = phases.run_alive("stop", || adapters::stop(&spec));
     let _lock = home::take(&home)?;
     match stopped {
-        Ok(()) => {
+        Ok(Ok(())) => {
             match std::fs::remove_file(paths::worker_record(&home, name)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -108,7 +110,7 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
             ))
         }
         // a lost reply: whether it stopped is not known
-        Err(error) if error.code == Code::Unknown => {
+        Ok(Err(error)) if error.code == Code::Unknown => {
             let op = op.as_uncertain().unowned();
             record::update(&home, name, |record| {
                 (record.with_op(&op)).with("error", SdkValue::text(&error.message))
@@ -120,9 +122,13 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
             ))
         }
         // refused: the machine is as it was
-        Err(error) => {
+        Ok(Err(error)) => {
             record::update(&home, name, MachineRecord::without_op)?;
             Err(refusal(error))
+        }
+        Err(refusal) => {
+            record::update(&home, name, MachineRecord::without_op)?;
+            Err(refusal)
         }
     }
 }

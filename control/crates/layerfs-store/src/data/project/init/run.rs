@@ -288,7 +288,7 @@ fn route(
                 r
             }
         })
-    })?;
+    })??;
     // the project's record keeps when it was made, and the Init's `op` ends
     progress(events, "record", None);
     {
@@ -418,7 +418,7 @@ fn init_on_worker(
         })
     });
     drop(lease);
-    let added = added.map_err(|refusal| {
+    let added = added?.map_err(|refusal| {
         // A lost answer is `Unknown`; name the project it may have
         // initialized (spec §10 A6), whether the transport lost the reply or
         // the worker reported a bare `UnknownOutcome` (F43R4-2).
@@ -527,7 +527,7 @@ fn init_postgresql(
                 }
             },
         )
-    })?;
+    })??;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);
     {

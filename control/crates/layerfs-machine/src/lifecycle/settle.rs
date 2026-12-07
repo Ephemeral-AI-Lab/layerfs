@@ -73,36 +73,36 @@ pub(crate) fn decide(
     record: &MachineRecord,
     op: &Op,
     progress: Option<(&mut Events<'_>, &str)>,
-) -> Decision {
+) -> Result<Decision> {
     match op.name() {
-        START | STOP => Decision::Settled(Settled {
+        START | STOP => Ok(Decision::Settled(Settled {
             record: record.clone().with_last_op(op, "stopped", disk::now_ms()),
-        }),
+        })),
         CREATE | REMOVE => {
             if record.removed().is_some() || record.nameless() {
-                return Decision::Settled(Settled {
+                return Ok(Decision::Settled(Settled {
                     record: record.clone().with_last_op(op, "stopped", disk::now_ms()),
-                });
+                }));
             }
             let spec = match crate::record::adapter_spec::provider_spec(home, record) {
                 Ok(spec) => spec,
-                Err(why) => return Decision::Unavailable(why.message),
+                Err(why) => return Ok(Decision::Unavailable(why.message)),
             };
             let deadline = Instant::now() + super::stop::CHECK;
             let status = match progress {
                 Some((events, phase)) => {
-                    events.run_alive(phase, || adapters::provider_within(&spec, deadline))
+                    events.run_alive(phase, || adapters::provider_within(&spec, deadline))?
                 }
                 None => adapters::provider_within(&spec, deadline),
             };
             match status {
-                Ok(status) => Decision::Settled(Settled {
+                Ok(status) => Ok(Decision::Settled(Settled {
                     record: settle_from_provider(record, op, status.state),
-                }),
-                Err(why) => Decision::Unavailable(why.message),
+                })),
+                Err(why) => Ok(Decision::Unavailable(why.message)),
             }
         }
-        _ => Decision::Ignore,
+        _ => Ok(Decision::Ignore),
     }
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn apply(
         let next = progress
             .as_mut()
             .map(|(events, phase)| (&mut **events, *phase));
-        settled = match decide(home, &current, &op, next) {
+        settled = match decide(home, &current, &op, next)? {
             Decision::Settled(next) => next,
             Decision::Unavailable(detail) => return Err(provider_unavailable(name, &op, &detail)),
             Decision::Ignore => return Ok(Some(current)),
@@ -177,7 +177,7 @@ pub(crate) fn touch_with(
     let first = progress
         .as_mut()
         .map(|(events, phase)| (&mut **events, *phase));
-    match decide(home, &record, &op, first) {
+    match decide(home, &record, &op, first)? {
         Decision::Settled(settled) => apply(home, name, record, op, settled, progress),
         Decision::Unavailable(detail) => Err(provider_unavailable(name, &op, &detail)),
         Decision::Ignore => Ok(Some(record)),

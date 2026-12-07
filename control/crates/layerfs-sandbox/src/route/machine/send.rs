@@ -564,8 +564,8 @@ fn host_op(
                 return local(host, call);
             }
             let out = match op {
-                Op::SandboxCreate => events.run_alive("start", || local(host, call))?,
-                Op::SandboxClose => events.run_alive("stop", || local(host, call))?,
+                Op::SandboxCreate => events.run_alive("start", || local(host, call))??,
+                Op::SandboxClose => events.run_alive("stop", || local(host, call))??,
                 _ => local(host, call)?,
             };
             let out = drain(out, &mut |event| events.event(event));
@@ -618,12 +618,14 @@ fn host_op(
                     } else {
                         "stop"
                     };
-                    events.run_phased(Some(phase), |sender| {
-                        worker.attempt("sandbox.host", request, &mut |event| {
-                            let _ =
-                                sender.send(layerfs_home::reply::events::PhaseUpdate::Event(event));
+                    events
+                        .run_phased(Some(phase), |sender| {
+                            worker.attempt("sandbox.host", request, &mut |event| {
+                                let _ = sender
+                                    .send(layerfs_home::reply::events::PhaseUpdate::Event(event));
+                            })
                         })
-                    })
+                        .unwrap_or_else(|refusal| Err(Unreached(refusal)))
                 }
                 _ => worker.attempt("sandbox.host", request, &mut |event| events.event(event)),
             };
