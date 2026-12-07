@@ -151,6 +151,7 @@ impl ReadState {
             if paged == 0 {
                 let located: Vec<i64> = cohort.iter().map(|row| row.pack_id).collect();
                 source.whole_packs(&located, &mut self.packs)?;
+                source.dense_whole_packs(cohort, &mut self.packs)?;
             }
             let mut walk =
                 || prefetch::chains(source, cohort, &mut self.packs, workspace, &mut self.groups);
@@ -161,6 +162,74 @@ impl ReadState {
             };
             self.prefetch_pool.accumulate(prefetch);
             let mut from = start;
+            let mut parallel_done = vec![false; end - start];
+            let cohort_bytes: usize = cohort
+                .iter()
+                .map(|row| row.canonical_length)
+                .fold(0usize, usize::saturating_add);
+            if end - start >= 8 && cohort_bytes >= crate::policy::PACK_LIMIT {
+                // Parallelize independent FULL/STORED Chunk & WholeFile decoding
+                // + BLAKE3 verification across CPU cores when packs are already cached.
+                let mut tasks: Vec<(
+                    usize,
+                    usize,
+                    crate::location::ObjectLocation,
+                    crate::encoding::GroupSlice<'_>,
+                )> = Vec::new();
+                for (offset, &position) in order[start..end].iter().enumerate() {
+                    let root = roots[position];
+                    if matches!(
+                        root.role,
+                        layerfs_content::ObjectRole::Chunk | layerfs_content::ObjectRole::WholeFile
+                    ) {
+                        if let Ok(Some(selected)) =
+                            self.packs.group(source, root.pack_id, root.group_number)
+                        {
+                            tasks.push((offset, position, root, selected));
+                        }
+                    }
+                }
+                if tasks.len() >= 8 {
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .clamp(2, 6)
+                        .min(tasks.len() / 4)
+                        .max(1);
+                    let mut decoded: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
+                    let chunk_size = tasks.len().div_ceil(workers);
+                    std::thread::scope(|scope| {
+                        let mut task_slices = tasks.chunks(chunk_size);
+                        let mut out_slices = decoded.chunks_mut(chunk_size);
+                        while let (Some(t_slice), Some(o_slice)) =
+                            (task_slices.next(), out_slices.next())
+                        {
+                            scope.spawn(move || {
+                                let mut ws = None;
+                                for ((_, _, root, selected), slot) in
+                                    t_slice.iter().zip(o_slice.iter_mut())
+                                {
+                                    if let Ok(Some(canonical)) =
+                                        crate::encoding::decode_independent_record(
+                                            *selected, root, capacities, &mut ws,
+                                        )
+                                    {
+                                        *slot = Some(canonical);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    for ((offset, position, _, _), canonical) in
+                        tasks.into_iter().zip(decoded.into_iter())
+                    {
+                        if let Some(canonical) = canonical {
+                            out[position] = canonical;
+                            parallel_done[offset] = true;
+                        }
+                    }
+                }
+            }
             while from < end {
                 let id = roots[order[from]].pack_id;
                 let next = from
@@ -168,14 +237,21 @@ impl ReadState {
                         .iter()
                         .take_while(|position| roots[**position].pack_id == id)
                         .count();
-                let needed: Vec<_> = order[from..next]
-                    .iter()
-                    .map(|position| roots[*position].group_number)
+                if (from..next).all(|idx| parallel_done[idx - start]) {
+                    from = next;
+                    continue;
+                }
+                let needed: Vec<_> = (from..next)
+                    .filter(|idx| !parallel_done[*idx - start])
+                    .map(|idx| roots[order[idx]].group_number)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
                 self.packs.acquire_groups(source, id, &needed)?;
                 for (at, &position) in order[from..next].iter().enumerate() {
+                    if parallel_done[from + at - start] {
+                        continue;
+                    }
                     let root = roots[position];
                     // The pooled leaves from here on are rebuilt ahead and their
                     // stored values looked up together, a bounded window at a

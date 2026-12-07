@@ -89,6 +89,10 @@ impl Records {
             valid: 0,
         }
     }
+    /// Whether at least one fragment header is already buffered from the last read.
+    pub fn has_buffered(&self) -> bool {
+        self.valid >= 4
+    }
     /// Reads one whole record (all fragments), bounded by [`RECORD_LIMIT`].
     /// `Ok(None)` is an orderly end of stream before a record started.
     pub fn read(&mut self, stream: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
@@ -238,6 +242,23 @@ pub fn write_record(stream: &mut impl Write, reply: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads `(program, version, procedure)` from a valid ONC RPC v2 CALL record
+/// without decoding credentials, for dispatch classification before parsing.
+pub fn peek_call_key(record: &[u8]) -> Option<(u32, u32, u32)> {
+    if record.len() < 24 {
+        return None;
+    }
+    let kind = u32::from_be_bytes(record[4..8].try_into().ok()?);
+    let rpcvers = u32::from_be_bytes(record[8..12].try_into().ok()?);
+    if kind != CALL || rpcvers != 2 {
+        return None;
+    }
+    let program = u32::from_be_bytes(record[12..16].try_into().ok()?);
+    let version = u32::from_be_bytes(record[16..20].try_into().ok()?);
+    let procedure = u32::from_be_bytes(record[20..24].try_into().ok()?);
+    Some((program, version, procedure))
 }
 
 /// Decodes the call header; the returned reader is positioned at the arguments.

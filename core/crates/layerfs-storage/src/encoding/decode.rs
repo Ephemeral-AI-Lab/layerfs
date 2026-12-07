@@ -126,6 +126,70 @@ impl GroupCache {
     }
 }
 
+/// Decodes and authenticates a self-contained FULL or STORED record in a
+/// Chunk or WholeFile pack without touching shared mutable caches. Returns
+/// `Ok(None)` for delta-chained (`PREFIX_TAG`) or unsupported lanes so the
+/// caller falls back to the sequential `Resolver`.
+pub(crate) fn decode_independent_record(
+    selected: crate::encoding::GroupSlice<'_>,
+    location: &ObjectLocation,
+    capacities: &StorageCapacities,
+    workspace: &mut Option<DecompressionWorkspace>,
+) -> StorageResult<Option<Vec<u8>>> {
+    let canonical_length = location.canonical_length;
+    if canonical_length == 0 || canonical_length > CANONICAL_LIMIT {
+        return Ok(None);
+    }
+    let crate::encoding::GroupSlice {
+        header,
+        view,
+        bytes: selected,
+    } = selected;
+    if view.codec != GroupCodec::Raw || selected.len() != view.end - view.start {
+        return Ok(None);
+    }
+    let bytes = framed_record(selected, location.record_number)?;
+    let (lane, parsed) = match header.lane {
+        PackLane::Chunk => (PackLane::Chunk, record::parse_chunk(bytes)?),
+        PackLane::WholeFile => (
+            PackLane::WholeFile,
+            record::parse(PackLane::WholeFile, bytes, canonical_length)?,
+        ),
+        _ => return Ok(None),
+    };
+    if parsed.tag == record::PREFIX_TAG {
+        return Ok(None);
+    }
+    let raw = if record::is_stored(parsed.tag) {
+        if parsed.frame.len() != parsed.raw_length || parsed.raw_length == 0 {
+            return Err(StorageError::Integrity("stored record length"));
+        }
+        parsed.frame.to_vec()
+    } else {
+        let ws = match workspace {
+            Some(ws) => ws,
+            None => workspace.insert(DecompressionWorkspace::new()?),
+        };
+        let profile = match lane {
+            PackLane::Chunk => CodecProfile::chunk(),
+            _ => CodecProfile::whole_file(capacities),
+        };
+        ws.decompress(profile, parsed.frame, parsed.raw_length)?
+    };
+    let canonical = match lane {
+        PackLane::Chunk => encode_chunk_object(&raw)?,
+        PackLane::WholeFile => encode_whole_file_payload(&raw)?,
+        _ => unreachable!(),
+    };
+    if canonical.len() != canonical_length {
+        return Err(StorageError::Integrity("independent record length"));
+    }
+    if layerfs_content::ObjectId::for_bytes(&canonical) != location.object_id {
+        return Err(StorageError::Integrity("dependency identity"));
+    }
+    Ok(Some(canonical))
+}
+
 pub(crate) fn decode_selected_group(
     selected: crate::encoding::GroupSlice<'_>,
     location: &ObjectLocation,

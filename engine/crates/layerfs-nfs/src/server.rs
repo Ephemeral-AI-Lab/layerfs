@@ -1,11 +1,14 @@
 //! One export on one loopback TCP listener: MOUNT and NFS on the same port.
 //!
-//! Each accepted connection is served by its own thread, one call at a time,
-//! in arrival order. A call's reply is written first; only after that single
-//! send attempt returned are the publication tickets of the mutations it
-//! decided released (see [`crate::kernel::mutation::Tickets`]). Stop closes the listener and every connection, joins
-//! their threads and only then gives back the synthetic kernel's holdings,
-//! so no call is running when references are released.
+//! Each accepted connection reads ONC RPC records on its own thread. Read-only
+//! NFSv3 procedures can execute concurrently on a bounded export worker pool
+//! while mutating procedures drain in-flight reads on that connection and run
+//! in strict arrival order. A call's reply is written first; only after that
+//! single send attempt returned are the publication tickets of the mutations it
+//! decided released (see [`crate::kernel::mutation::Tickets`]). Stop closes the
+//! listener and every connection, joins connection and worker threads and only
+//! then gives back the synthetic kernel's holdings, so no call is running when
+//! references are released.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
@@ -17,11 +20,12 @@ use crate::{
 use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::MountServices;
 use std::{
+    collections::VecDeque,
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -147,6 +151,153 @@ impl Refresher {
     }
 }
 
+struct Job {
+    shared: Arc<Shared>,
+    record: Vec<u8>,
+    writer: Arc<Mutex<TcpStream>>,
+    write_err: Arc<AtomicBool>,
+    inflight: Arc<(Mutex<usize>, Condvar)>,
+}
+
+struct JobQueue {
+    state: Mutex<(VecDeque<Job>, bool)>,
+    cv: Condvar,
+}
+impl JobQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+        }
+    }
+    fn push(&self, job: Job) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.0.push_back(job);
+        self.cv.notify_one();
+    }
+    fn pop(&self) -> Option<Job> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            if let Some(job) = guard.0.pop_front() {
+                return Some(job);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+struct WorkerPool {
+    queue: Arc<JobQueue>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+impl WorkerPool {
+    fn new() -> Self {
+        Self {
+            queue: Arc::new(JobQueue::new()),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+    fn ensure_started(&self, profile_phases: Option<Arc<layerfs_vfs::requests::phase::Phases>>) {
+        let mut threads = self
+            .threads
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !threads.is_empty() {
+            return;
+        }
+        let count = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8);
+        for index in 0..count {
+            let queue = self.queue.clone();
+            let phases = profile_phases.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("layerfs-nfs-worker-{index}"))
+                .spawn(move || worker_loop(queue, phases))
+            {
+                threads.push(handle);
+            }
+        }
+    }
+    fn submit(&self, job: Job) {
+        let phases = crate::profile::enabled().then(|| job.shared.profile.phases.clone());
+        self.ensure_started(phases);
+        self.queue.push(job);
+    }
+    fn shutdown(&self) {
+        self.queue.close();
+        let threads = std::mem::take(
+            &mut *self
+                .threads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for handle in threads {
+            drop(handle.join());
+        }
+    }
+}
+
+fn worker_loop(queue: Arc<JobQueue>, phases: Option<Arc<layerfs_vfs::requests::phase::Phases>>) {
+    let prev = phases.map(layerfs_vfs::requests::phase::enter);
+    while let Some(job) = queue.pop() {
+        let mut tickets = Tickets::default();
+        if !job.shared.stopping.load(Ordering::Acquire) && !job.write_err.load(Ordering::Acquire) {
+            if let Some(reply) = answer(&job.shared, &job.record, &mut tickets) {
+                let sent = {
+                    let mut stream = job
+                        .writer
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let write_start = Instant::now();
+                    let sent = rpc::write_record(&mut *stream, &reply);
+                    job.shared.profile.add_write(write_start, reply.len());
+                    sent
+                };
+                if sent.is_err() {
+                    job.write_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        let t_start = Instant::now();
+        let t_len = tickets.len();
+        tickets.replied(&job.shared.kernel);
+        job.shared.profile.add_tickets(t_start, t_len);
+        let (lock, cv) = &*job.inflight;
+        let mut count = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 || *count == MAX_INFLIGHT - 1 {
+            cv.notify_all();
+        }
+    }
+    if let Some(prev) = prev {
+        layerfs_vfs::requests::phase::restore(prev);
+    }
+}
+
+const MAX_INFLIGHT: usize = 32;
+
 struct Shared {
     kernel: Kernel,
     /// The WRITE/COMMIT verifier: fresh for every export.
@@ -154,6 +305,7 @@ struct Shared {
     config: ExportConfig,
     counters: Counters,
     profile: crate::profile::Profile,
+    workers: WorkerPool,
     stopping: AtomicBool,
     exited: AtomicBool,
     joined: AtomicBool,
@@ -188,6 +340,7 @@ impl Server {
             config,
             counters: Counters::default(),
             profile: crate::profile::Profile::default(),
+            workers: WorkerPool::new(),
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
@@ -293,6 +446,7 @@ impl Server {
         for (_, thread) in connections {
             drop(thread.join());
         }
+        self.shared.workers.shutdown();
         self.shared.joined.store(true, Ordering::Release);
         self.shared.kernel.release()
     }
@@ -316,7 +470,7 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         let serving = shared.clone();
         let spawned = thread::Builder::new()
             .name("layerfs-nfs-connection".into())
-            .spawn(move || connection(stream, &serving));
+            .spawn(move || connection(stream, serving));
         if let Ok(thread) = spawned {
             let mut connections = shared
                 .connections
@@ -328,12 +482,43 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         }
     }
 }
-fn connection(mut stream: TcpStream, shared: &Shared) {
+fn is_read_only_nfs(record: &[u8]) -> Option<u32> {
+    match rpc::peek_call_key(record) {
+        Some((
+            program::PROGRAM,
+            program::VERSION,
+            proc @ (0 | 1 | 3 | 4 | 5 | 6 | 16 | 17 | 18 | 19 | 20),
+        )) => Some(proc),
+        _ => None,
+    }
+}
+
+fn drain_inflight(inflight: &(Mutex<usize>, Condvar)) {
+    let mut count = inflight
+        .0
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    while *count > 0 {
+        count = inflight
+            .1
+            .wait(count)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
+fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
     shared.profile.connection_open();
     let prev_phases = crate::profile::enabled()
         .then(|| layerfs_vfs::requests::phase::enter(shared.profile.phases.clone()));
+    let writer = stream.try_clone().ok().map(|s| Arc::new(Mutex::new(s)));
+    let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let write_err = Arc::new(AtomicBool::new(false));
+    let mut parallel_window: u8 = 0;
     let mut records = rpc::Records::new();
     loop {
+        if write_err.load(Ordering::Acquire) {
+            break;
+        }
         let read_start = Instant::now();
         let record = match records.read(&mut stream) {
             Ok(Some(record)) => {
@@ -342,11 +527,56 @@ fn connection(mut stream: TcpStream, shared: &Shared) {
             }
             _ => break,
         };
-        if shared.stopping.load(Ordering::Acquire) {
+        if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
             break;
         }
+        if let (Some(proc), Some(writer)) = (is_read_only_nfs(&record), writer.as_ref()) {
+            let buffered = records.has_buffered();
+            let active = {
+                *inflight
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+            };
+            let dispatch =
+                matches!(proc, 6 | 16 | 17) || buffered || active > 0 || parallel_window > 0;
+            if buffered || active > 0 {
+                parallel_window = 16;
+            } else if parallel_window > 0 {
+                parallel_window -= 1;
+            }
+            if dispatch {
+                {
+                    let mut count = inflight
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    while *count >= MAX_INFLIGHT {
+                        count = inflight
+                            .1
+                            .wait(count)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    *count += 1;
+                }
+                shared.workers.submit(Job {
+                    shared: shared.clone(),
+                    record,
+                    writer: writer.clone(),
+                    write_err: write_err.clone(),
+                    inflight: inflight.clone(),
+                });
+                continue;
+            }
+        } else {
+            drain_inflight(&inflight);
+            parallel_window = 0;
+            if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
+                break;
+            }
+        }
         let mut tickets = Tickets::default();
-        let Some(reply) = answer(shared, &record, &mut tickets) else {
+        let Some(reply) = answer(&shared, &record, &mut tickets) else {
             let t_start = Instant::now();
             let t_len = tickets.len();
             tickets.replied(&shared.kernel);
@@ -366,6 +596,7 @@ fn connection(mut stream: TcpStream, shared: &Shared) {
             break;
         }
     }
+    drain_inflight(&inflight);
     if let Some(prev) = prev_phases {
         layerfs_vfs::requests::phase::restore(prev);
     }

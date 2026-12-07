@@ -3,6 +3,7 @@ use crate::{policy, StorageError, StorageResult};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
 };
 
 #[derive(Debug)]
@@ -13,7 +14,26 @@ struct Entry {
         crate::pack::layout::PackHeader,
         crate::pack::layout::GroupView,
     )>,
+    parsed: OnceLock<(
+        crate::pack::layout::PackHeader,
+        Vec<crate::pack::layout::GroupView>,
+    )>,
     touched: Cell<u64>,
+}
+impl Entry {
+    fn parsed_directory(
+        &self,
+    ) -> StorageResult<&(
+        crate::pack::layout::PackHeader,
+        Vec<crate::pack::layout::GroupView>,
+    )> {
+        if let Some(parsed) = self.parsed.get() {
+            return Ok(parsed);
+        }
+        let header = crate::pack::layout::parse_header(&self.body)?;
+        let views = crate::pack::layout::directory_group_views(&self.body, header)?;
+        Ok(self.parsed.get_or_init(|| (header, views)))
+    }
 }
 /// Actual body-cache work over one owning reader/save lifetime.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -50,6 +70,13 @@ impl PackCache {
     /// Presence only; a body consult through `get` updates recency.
     pub fn contains_key(&self, id: &i64) -> bool {
         self.entries.contains_key(&(*id, None))
+    }
+    /// Whether any whole body or group unit of `id` is currently retained.
+    pub(crate) fn has_any_entry(&self, id: i64) -> bool {
+        self.entries
+            .range((id, None)..=(id, Some(usize::MAX)))
+            .next()
+            .is_some()
     }
     /// Pack IDs with any retained body or group.
     pub(crate) fn resident_ids(&self) -> impl Iterator<Item = i64> + '_ {
@@ -162,6 +189,7 @@ impl PackCache {
                 body,
                 info: None,
                 unit: None,
+                parsed: OnceLock::new(),
                 touched: Cell::new(next),
             },
         );
@@ -200,15 +228,17 @@ impl PackCache {
                 bytes: &entry.body,
             }))
         } else {
-            let header = crate::pack::layout::parse_header(&entry.body)?;
+            let (header, views) = entry.parsed_directory()?;
             source.note_pack_directory_validation(1, header.group_count);
-            let view = crate::pack::layout::group_view(&entry.body, header, number)?;
+            let view = *views
+                .get(number)
+                .ok_or(StorageError::Integrity("group ordinal"))?;
             let bytes = entry
                 .body
                 .get(view.start..view.end)
                 .ok_or(StorageError::Integrity("group body range"))?;
             Ok(Some(crate::encoding::GroupSlice {
-                header,
+                header: *header,
                 view,
                 bytes,
             }))
@@ -234,10 +264,10 @@ impl PackCache {
                 bytes: &entry.body,
             });
         }
-        let header = crate::pack::layout::parse_header(&entry.body).ok()?;
-        let view = crate::pack::layout::group_view(&entry.body, header, number).ok()?;
+        let (header, views) = entry.parsed_directory().ok()?;
+        let view = *views.get(number)?;
         Some(crate::encoding::GroupSlice {
-            header,
+            header: *header,
             view,
             bytes: entry.body.get(view.start..view.end)?,
         })
@@ -260,7 +290,7 @@ impl PackCache {
         let Some(entry) = self.entries.get(&(id, None)) else {
             return Ok(false);
         };
-        let header = crate::pack::layout::parse_header(&entry.body)?;
+        let (header, _) = entry.parsed_directory()?;
         for &group in wanted {
             if let Some(info) = entry.info {
                 source.validate_cached_pack(info)?;
@@ -273,7 +303,6 @@ impl PackCache {
             }
         }
         source.note_pack_directory_validation(wanted.len(), header.group_count);
-        crate::pack::layout::validate_group_demand(&entry.body, header, wanted)?;
         Ok(true)
     }
     /// Acquires one deduplicated physical pack's missing groups into the same
@@ -489,6 +518,7 @@ impl PackCache {
                 body,
                 info: Some(info),
                 unit: Some((header, view)),
+                parsed: OnceLock::new(),
                 touched: Cell::new(next),
             },
         );

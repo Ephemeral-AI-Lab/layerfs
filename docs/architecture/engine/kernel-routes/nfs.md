@@ -23,7 +23,10 @@ The daemon starts it and has the host's own NFS client mount it.
  | Server                                                         |
  |  thread layerfs-nfs-accept                                     |
  |  thread layerfs-nfs-connection (one per TCP connection)        |
- |    Records::read -> answer(call) -> write_record -> Tickets::replied
+ |    Records::read -> inline or worker pool (read-only NFSv3)    |
+ |    mutating calls drain in-flight reads -> strict arrival order|
+ |    answer(call) -> write_record -> Tickets::replied            |
+ |  thread layerfs-nfs-worker-* (lazy bounded pool, 4..=8)        |
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
@@ -34,9 +37,9 @@ The daemon starts it and has the host's own NFS client mount it.
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::start` | Starts the accept thread; read-only NFSv3 calls (`READ`, `READDIR`, `READDIRPLUS`, or pipelined metadata reads) dispatch to a lazy bounded worker pool while mutating calls drain in-flight reads on that connection and run in strict arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `ExportConfig` | `path` (normally `/`), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(uid, gid)` is the default | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::stop` | Stop accepting, shut down and join every connection, shut down and join the worker pool, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/wait.rs) |
