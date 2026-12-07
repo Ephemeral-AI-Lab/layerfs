@@ -653,8 +653,14 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     assert_eq!(unresolved.phase(), "upload");
     assert_eq!(unresolved.standing(), Standing::Unresolved);
     assert!(unresolved.uncertain(), "{unresolved:?}");
-    assert!(after_uncertain.unblocked().is_ok(), "a dead op refuses no lease");
-    assert!(after_uncertain.unheld().is_ok(), "a dead op refuses no operation");
+    assert!(
+        after_uncertain.unblocked().is_ok(),
+        "a dead op refuses no lease"
+    );
+    assert!(
+        after_uncertain.unheld().is_ok(),
+        "a dead op refuses no operation"
+    );
     let id = unresolved.id().to_owned();
     // A read that does not take the record for an operation leaves the op in
     // place: neither `store.get` nor its live read settles it (R4).
@@ -662,8 +668,7 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     let mut sink = |_| {};
     let mut events = Events::new(&mut sink);
     let mut get = |with| {
-        layerfs_store::admin::status::get::get(home, &mut events, "shop", with, &machines)
-            .unwrap()
+        layerfs_store::admin::status::get::get(home, &mut events, "shop", with, &machines).unwrap()
     };
     get(With::default());
     get(With {
@@ -672,7 +677,9 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     });
     let unread = StoreRecord::of(home, "shop").unwrap();
     assert_eq!(
-        unread.op().map(|op| (op.id().to_owned(), op.phase().to_owned())),
+        unread
+            .op()
+            .map(|op| (op.id().to_owned(), op.phase().to_owned())),
         Some((id.clone(), "upload".to_owned())),
         "a read does not settle the dead op"
     );

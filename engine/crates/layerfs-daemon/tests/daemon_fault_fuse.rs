@@ -3,15 +3,15 @@
 #![cfg(feature = "daemon-fault")]
 #![cfg(target_os = "linux")]
 
+#[path = "support/kernel/fusectl.rs"]
+#[allow(dead_code)]
+mod fusectl;
 #[path = "../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
 mod installed;
 #[path = "support/mounted.rs"]
 #[allow(dead_code)]
 mod mounted;
-#[path = "support/kernel/fusectl.rs"]
-#[allow(dead_code)]
-mod fusectl;
 
 use layerfs_daemon::workspace::fault::{arm, FaultPoint};
 use layerfs_daemon::workspace::Failure;

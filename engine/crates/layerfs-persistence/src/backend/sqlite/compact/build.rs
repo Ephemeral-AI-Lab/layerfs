@@ -476,6 +476,7 @@ WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY rowid",
 
 /// Copies the retained rows of every table the sealed Store has, in
 /// [`COPY_ORDER`], then recomputes the totals and advances the generation.
+#[allow(clippy::too_many_arguments)]
 fn copy_rows(
     connection: &Connection,
     op: &RunOp,
