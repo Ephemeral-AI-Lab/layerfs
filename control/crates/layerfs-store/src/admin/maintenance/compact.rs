@@ -8,8 +8,8 @@
 //! settled. A run that left its own record (its reply was lost, or a
 //! residue stayed) keeps the marker with no owner (`uncertain: true`), and
 //! a crash leaves the same; read-only calls read `ready` (compaction
-//! residue only warns in `store.doctor`), while the next call taking the
-//! record (or `store.compact`) settles it into `last_op`. The marker refuses
+//! residue only warns in `store.doctor`), while the next call that takes the
+//! record for an operation (or `store.compact`) settles it into `last_op`. The marker refuses
 //! nothing: the Store's own admission decides what runs beside a
 //! compaction, as before.
 //!
