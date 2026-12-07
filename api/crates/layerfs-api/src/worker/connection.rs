@@ -185,8 +185,8 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
         && args.get_text("cut") == Some(layerfs_store::admin::verify::CUT)
     {
         match wire.stream.try_clone() {
-            Ok(socket) => verify_until_cancelled(socket, || {
-                ops::run(op, args, server, &mut |event| wire.event(event))
+            Ok(socket) => verify_until_cancelled(socket, |cancelled| {
+                ops::run_cancellable(op, args, server, cancelled, &mut |event| wire.event(event))
             }),
             Err(_) => Err(refused(
                 "Unavailable",
@@ -213,7 +213,7 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
 /// refusal, and `run` is not started.
 fn verify_until_cancelled(
     mut socket: TcpStream,
-    run: impl FnOnce() -> layerfs_home::reply::outcome::Outcome,
+    run: impl FnOnce(&std::sync::atomic::AtomicBool) -> layerfs_home::reply::outcome::Outcome,
 ) -> layerfs_home::reply::outcome::Outcome {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -261,7 +261,7 @@ fn verify_until_cancelled(
             ));
         }
         let _finished = Finish(&finished);
-        layerfs_home::cancel::with_flag(cancelled, run)
+        run(&cancelled)
     })
 }
 

@@ -111,6 +111,10 @@ pub(crate) fn upgrade(
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<UpgradeReport, UpgradeError> {
+    if request.cancel.load(Ordering::Acquire) {
+        phase("check");
+        return Err(UpgradeError::Stopped);
+    }
     // The exclusive connection keeps its WAL index in heap memory and never
     // opens a `-shm`; one already here (a read-only session cannot remove
     // its sidecars when it closes) is not left by this run.

@@ -165,6 +165,10 @@ pub(crate) fn upgrade(
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<UpgradeReport, UpgradeError> {
+    if request.cancel.load(Ordering::Acquire) {
+        phase("check");
+        return Err(UpgradeError::Stopped);
+    }
     let (connector, mut client) = connect(url, schema)?;
     let mut work = UpgradeWork {
         connects: 1,
@@ -301,7 +305,7 @@ fn prepare(
     let steps = step::steps();
     let names = run_chain(&mut context, &steps, FLOOR, POSTGRESQL_LATEST)?;
     if cancel.load(Ordering::SeqCst) {
-        return Err(UpgradeError::Cancelled);
+        return Err(UpgradeError::Stopped);
     }
     Ok(Some((message(schema, key, &context)?, names)))
 }
@@ -383,7 +387,7 @@ fn outcome(e: &postgres::Error) -> UpgradeError {
     match e.code().map(|c| c.code()) {
         Some("55P03" | "40P01") => UpgradeError::Busy(words),
         Some(CHANGED) => UpgradeError::Busy(words),
-        Some("57014") => UpgradeError::Cancelled,
+        Some("57014") => UpgradeError::Stopped,
         Some(VERIFY) => UpgradeError::Failed(words),
         Some(code) if code.starts_with("08") || code.starts_with("57P") => {
             UpgradeError::Unknown(words)

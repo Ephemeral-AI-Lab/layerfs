@@ -149,7 +149,7 @@ These are not calls and are not in the matrix.
 | a client with a LayerFS root and folder scope | `client({ root, scope })`, frozen | `--scope`, `--scope-project`, `--scope-branch`; the root is `LAYERFS_ROOT` only |
 | the module-level default client | `layerfs.<family>` | — |
 | `close` | `close()` | none: the command closes its idle Stores after every call |
-| the error | `LayerFSError { code, message, fix, detail }` and the next-call fields | JSON `{ error, message, fix, … }` on stderr (`detail` with `--detail`), exit 125 |
+| the error | `LayerFSError { code, message, fix, detail }` and the next-call fields | JSON `{ error, message, fix, … }` on stderr (`detail` with `--detail`), exit 125 (`130` for `Stopped`) |
 | `--text`, `--from`, `--NAME-from`, `-m`, `--password-stdin`, `--key-stdin` | — | readable output; content, JSON and text options from a file; `-m` is `--message`; a secret from stdin |
 | `layerfs worker` | — | serve a machine's worker |
 
@@ -158,7 +158,7 @@ These are not calls and are not in the matrix.
 | Difference | Why |
 | --- | --- |
 | The CLI reads a content or JSON positional (`file.write` content, `file.apply` changes) from stdin or `--from`, and an optional text option `--x` also from `--x-from <file>`; UTF-8 stdin is text, anything else bytes | a shell word cannot carry binary data or a document |
-| A wrong command line is exit 2 with plain text on stderr (unknown option, wrong positional count, a word not of its kind, unreadable JSON, a whole number beyond signed 64 bits); the packages refuse the same input `InvalidInput`. A library refusal is exit 125 with the packages' `{ error, message, fix, … }` | the command line is parsed against the table before the library is called |
+| A wrong command line is exit 2 with plain text on stderr (unknown option, wrong positional count, a word not of its kind, unreadable JSON, a whole number beyond signed 64 bits); the packages refuse the same input `InvalidInput`. A library refusal is exit 125 (`130` when `Stopped`) with the packages' `{ error, message, fix, … }` | the command line is parsed against the table before the library is called |
 | The CLI has no `null` and no typed values: an omitted argument is omitted, a word is read by its kind, and a positional cannot be left out before one that is given | words are text |
 | Whole numbers: Node takes a safe-integer `number` or a `bigint`; the CLI a signed 64-bit decimal. The library reads signed 64 bits; the engine accepts line numbers, limits and modes only as safe integers | JavaScript numbers are doubles |
 | Function options exist in Node only, never cross into the library, and are `--progress` and `--stream` on the command line | a callback cannot cross a process |

@@ -40,7 +40,7 @@ impl<'c> Context<'c> {
     }
 
     /// Runs one writing statement, counted for the failpoint; refused
-    /// `Cancelled` before it starts once a cancel is asked. Returns the
+    /// `Stopped` before it starts once a stop is asked. Returns the
     /// rows it changed.
     pub(crate) fn exec(&mut self, sql: &str) -> Result<u64, UpgradeError> {
         self.cancelled()?;
@@ -60,10 +60,10 @@ impl<'c> Context<'c> {
         Ok(self.connection.changes())
     }
 
-    /// `Cancelled` once a cancel is asked.
+    /// `Stopped` once a stop is asked.
     pub(crate) fn cancelled(&self) -> Result<(), UpgradeError> {
         match self.cancel.load(Ordering::SeqCst) {
-            true => Err(UpgradeError::Cancelled),
+            true => Err(UpgradeError::Stopped),
             false => Ok(()),
         }
     }
@@ -73,10 +73,10 @@ impl<'c> Context<'c> {
     }
 }
 
-/// A rusqlite failure in words; an interrupted statement is the cancel.
+/// A rusqlite failure in words; an interrupted statement is a stop.
 pub(crate) fn error(e: rusqlite::Error, what: &str) -> UpgradeError {
     match e.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::OperationInterrupted) => UpgradeError::Cancelled,
+        Some(rusqlite::ErrorCode::OperationInterrupted) => UpgradeError::Stopped,
         _ => UpgradeError::Failed(format!("{what}: {e}")),
     }
 }

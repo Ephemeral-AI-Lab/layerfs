@@ -73,7 +73,7 @@ a directory if `/tmp` is not one.
 
 ## Errors and uncertain outcomes
 
-- A refused call throws `LayerFSError` with a stable `code` (one of thirteen
+- A refused call throws `LayerFSError` with a stable `code` (one of fourteen
   public codes), a `message`, a `fix` (one shell line, or null) and the fields
   the next call needs as properties; check `code`, not the text. The
   library's structured `detail` is there only when the call passed

@@ -140,7 +140,7 @@ fn upgrade_error(error: &layerfs_persistence::upgrade::UpgradeError) -> String {
         | UpgradeError::Unsupported(why)
         | UpgradeError::Failed(why)
         | UpgradeError::Unknown(why) => why.clone(),
-        UpgradeError::Cancelled => crate::upgrade::CANCELLED.to_owned(),
+        UpgradeError::Stopped => crate::upgrade::STOPPED.to_owned(),
     }
 }
 

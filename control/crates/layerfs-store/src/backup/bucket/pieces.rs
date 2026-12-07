@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Metadata key of the whole file's sha256 (lowercase hex).
 pub const SHA256: &str = "layerfs-sha256";
@@ -163,6 +164,7 @@ pub fn upload_announced(
     metadata: &Metadata,
     announce: &mut Announce<'_>,
 ) -> Result<Moved, RemoteError> {
+    progress::check_stop()?;
     let limits = driver.limits();
     limits.validate()?;
     if [SHA256, LAYOUT, BYTES]
@@ -176,12 +178,14 @@ pub fn upload_announced(
         .len();
     progress::begin("hash", Some(size));
     let (bytes, sha256) = hash_file(path, None, true)?;
+    progress::check_stop()?;
     announce(bytes, &sha256)?;
     let mut tagged = metadata.clone();
     tagged.insert(SHA256.to_owned(), hex(&sha256));
     tagged.insert(BYTES.to_owned(), bytes.to_string());
     let count = limits.pieces(bytes);
     progress::begin("upload", Some(bytes));
+    progress::check_stop()?;
     if count == 0 {
         tagged.insert(LAYOUT.to_owned(), WHOLE.to_owned());
         driver.upload_file(name, path, None, &tagged)?;
@@ -194,12 +198,14 @@ pub fn upload_announced(
         };
         progress::pieces(0, count);
         for index in 0..count {
+            progress::check_stop()?;
             let offset = index * limits.piece_size;
             let span = Span {
                 offset,
                 length: limits.piece_size.min(bytes - offset),
             };
             let (length, digest) = hash_file(path, Some(span), false)?;
+            progress::check_stop()?;
             let mut piece = Metadata::new();
             piece.insert(SHA256.to_owned(), hex(&digest));
             driver.upload_file(&piece_name(name, index), path, Some(span), &piece)?;
@@ -209,6 +215,7 @@ pub fn upload_announced(
             });
             progress::pieces(index + 1, count);
         }
+        progress::check_stop()?;
         tagged.insert(LAYOUT.to_owned(), PIECES.to_owned());
         let staged = Staged::write(path, manifest.encode().as_bytes())?;
         // the manifest is not the file's bytes
@@ -225,6 +232,7 @@ pub fn upload_announced(
 /// Downloads `name` into `out` (written from its current position) and
 /// verifies every piece and the whole file against their sha256.
 pub fn download(driver: &dyn Driver, name: &str, out: &mut File) -> Result<Moved, RemoteError> {
+    progress::check_stop()?;
     let stat = driver.stat(name)?.ok_or(RemoteError::Missing)?;
     let sha256 = stat
         .metadata
@@ -236,6 +244,7 @@ pub fn download(driver: &dyn Driver, name: &str, out: &mut File) -> Result<Moved
     let pieces = match stat.metadata.get(LAYOUT).map(String::as_str) {
         Some(WHOLE) => {
             progress::begin("download", Some(stat.bytes));
+            progress::check_stop()?;
             let n = driver.download_file(name, None, &mut whole)?;
             if n != stat.bytes || whole.count != stat.bytes {
                 return Err(RemoteError::Integrity(format!(
@@ -260,8 +269,10 @@ pub fn download(driver: &dyn Driver, name: &str, out: &mut File) -> Result<Moved
             }
             let count = manifest.pieces.len() as u64;
             progress::begin("download", Some(manifest.bytes));
+            progress::check_stop()?;
             progress::pieces(0, count);
             for (index, piece) in manifest.pieces.iter().enumerate() {
+                progress::check_stop()?;
                 let piece_remote = piece_name(name, index as u64);
                 let mut one = Hashing::new(&mut whole);
                 let n = driver.download_file(&piece_remote, None, &mut one)?;
@@ -300,7 +311,16 @@ fn remove_pieces_from(driver: &dyn Driver, name: &str, from: u64) -> Result<(), 
 
 /// The byte count and sha256 of `path` (or `span` of it).
 pub fn sha256_file(path: &Path, span: Option<Span>) -> Result<(u64, [u8; 32]), RemoteError> {
-    hash_file(path, span, false)
+    hash_file_with(path, span, false, None)
+}
+
+/// [`sha256_file`], checking `stop` between 8 MiB hashing chunks.
+pub fn sha256_file_stoppable(
+    path: &Path,
+    span: Option<Span>,
+    stop: Option<&AtomicBool>,
+) -> Result<(u64, [u8; 32]), RemoteError> {
+    hash_file_with(path, span, false, stop)
 }
 
 /// [`sha256_file`] over the whole file, calling `on_bytes(done, total)` at
@@ -311,6 +331,19 @@ pub fn sha256_file_observed(
     path: &Path,
     on_bytes: &mut dyn FnMut(u64, u64),
 ) -> Result<(u64, [u8; 32]), RemoteError> {
+    sha256_file_observed_stoppable(path, None, on_bytes)
+}
+
+/// [`sha256_file_observed`], checking `stop` between 8 MiB hashing chunks.
+pub fn sha256_file_observed_stoppable(
+    path: &Path,
+    stop: Option<&AtomicBool>,
+    on_bytes: &mut dyn FnMut(u64, u64),
+) -> Result<(u64, [u8; 32]), RemoteError> {
+    let stopped = |stop: Option<&AtomicBool>| stop.is_some_and(|s| s.load(Ordering::Acquire));
+    if stopped(stop) || progress::stopped() {
+        return Err(RemoteError::Stopped);
+    }
     let (mut file, span) = open_span(path, None)?;
     file.seek(SeekFrom::Start(span.offset))
         .map_err(|e| local("seek", e))?;
@@ -319,6 +352,7 @@ pub fn sha256_file_observed(
     on_bytes(0, total);
     let mut digest = Sha256::new();
     let mut done = 0u64;
+    let mut since_check = 0u64;
     let mut shown = Some(0u64);
     let mut buf = [0u8; 64 * 1024];
     let mut limited = file.take(total);
@@ -329,11 +363,21 @@ pub fn sha256_file_observed(
         }
         digest.update(&buf[..n]);
         done += n as u64;
+        since_check += n as u64;
+        if since_check >= progress::StopMeter::CHUNK {
+            since_check %= progress::StopMeter::CHUNK;
+            if stopped(stop) || progress::stopped() {
+                return Err(RemoteError::Stopped);
+            }
+        }
         if (done == total || last.elapsed() >= progress::INTERVAL) && shown != Some(done) {
             shown = Some(done);
             last = std::time::Instant::now();
             on_bytes(done, total);
         }
+    }
+    if stopped(stop) || progress::stopped() {
+        return Err(RemoteError::Stopped);
     }
     if done != total {
         return Err(RemoteError::Local(format!(
@@ -359,12 +403,50 @@ fn hash_file(
     span: Option<Span>,
     report: bool,
 ) -> Result<(u64, [u8; 32]), RemoteError> {
+    hash_file_with(path, span, report, None)
+}
+
+fn hash_file_with(
+    path: &Path,
+    span: Option<Span>,
+    report: bool,
+    stop: Option<&AtomicBool>,
+) -> Result<(u64, [u8; 32]), RemoteError> {
+    let stopped = |stop: Option<&AtomicBool>| stop.is_some_and(|s| s.load(Ordering::Acquire));
+    if stopped(stop) || progress::stopped() {
+        return Err(RemoteError::Stopped);
+    }
     let (mut file, span) = open_span(path, span)?;
     file.seek(SeekFrom::Start(span.offset))
         .map_err(|e| local("seek", e))?;
     let mut digest = Hashing::new(io::sink());
     digest.report = report;
-    let n = io::copy(&mut file.take(span.length), &mut digest).map_err(|e| local("read", e))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut left = span.length;
+    let mut n = 0u64;
+    let mut since_check = 0u64;
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        let read = file.read(&mut buf[..want]).map_err(|e| local("read", e))?;
+        if read == 0 {
+            break;
+        }
+        digest
+            .write_all(&buf[..read])
+            .map_err(|e| local("read", e))?;
+        n += read as u64;
+        left -= read as u64;
+        since_check += read as u64;
+        if since_check >= progress::StopMeter::CHUNK {
+            since_check %= progress::StopMeter::CHUNK;
+            if stopped(stop) || progress::stopped() {
+                return Err(RemoteError::Stopped);
+            }
+        }
+    }
+    if stopped(stop) || progress::stopped() {
+        return Err(RemoteError::Stopped);
+    }
     if n != span.length {
         return Err(RemoteError::Local(format!(
             "{} shrank while read",

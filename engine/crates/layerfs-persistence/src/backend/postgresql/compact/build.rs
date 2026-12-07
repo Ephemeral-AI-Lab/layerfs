@@ -21,6 +21,7 @@ use crate::backend::postgresql::diagnostic::contract::check_table_objects;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::postgresql::session::transaction::Transaction;
 use crate::backend::seam::Param;
+use crate::gc::compact::CompactRequest;
 use crate::history::GcTuple;
 use crate::MarkResult;
 use layerfs_history::error::HistoryError;
@@ -260,7 +261,11 @@ pub(crate) fn build(
     scratch: &str,
     mark: &MarkResult,
     tuple: &GcTuple,
+    request: &CompactRequest,
 ) -> HistoryResult<Built> {
+    if request.stopped() {
+        return Err(HistoryError::Stopped);
+    }
     create_scratch(session, schema, scratch)?;
     // The byte batches of the live packs, cut by the server: their counts
     // must add up to the packs the mark retained.
@@ -286,6 +291,9 @@ pub(crate) fn build(
     let mut peak_temp = 0u64;
     let mut copied_rows = 0i64;
     for (lo, hi, expected_packs) in batches {
+        if request.stopped() {
+            return Err(HistoryError::Stopped);
+        }
         let (pack_rows, objects) = stage(session, |tx| {
             // §8 step 3: a batch first deletes its own range. The scratch
             // `object_location` has no `pack_id` index (the Store's has none,

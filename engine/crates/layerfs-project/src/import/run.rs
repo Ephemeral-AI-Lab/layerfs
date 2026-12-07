@@ -27,7 +27,15 @@ use layerfs_storage::port::acquisition::Begin;
 use layerfs_storage::Save;
 use layerfs_storage::{read::Diagnostics, Storage};
 use layerfs_telemetry::timer::{Active, TimingScope};
-use std::{fmt::Write as _, path::Path, sync::Arc, time::Instant};
+use std::{
+    fmt::Write as _,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 /// Explicit host authority and inputs for one namespace Init.
 pub struct InitRequest<'a> {
     /// Host-visible regular directory, checked before construction.
@@ -99,7 +107,28 @@ pub fn init_observed(
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> ProjectResult<Initialized> {
+    init_observed_stoppable(store, catalog, request, None, timer, counters)
+}
+
+/// [`init_observed`], checking `stop` between phases and per 8 MiB file chunk.
+#[cfg(unix)]
+pub fn init_observed_stoppable(
+    store: &Storage,
+    catalog: &dyn HistoryCatalog,
+    request: InitRequest<'_>,
+    stop: Option<Arc<AtomicBool>>,
+    timer: &TimingScope<'_, Active>,
+    counters: Arc<InitCounters>,
+) -> ProjectResult<Initialized> {
     use std::os::unix::fs::MetadataExt;
+    if stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err(ProjectError::History(
+            layerfs_history::HistoryError::Stopped,
+        ));
+    }
     // Admission: an Init shares the project scope with removals and is
     // visible as a holder until it finishes or fails.
     let op = admission_op_id(request.stack);
@@ -132,7 +161,7 @@ pub fn init_observed(
         released: false,
     };
     counters.step(InitStep::Scan);
-    let mut progress = ImportProgress::observed(request.deadline, counters);
+    let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
     progress.tick()?;
     let source = scan::check_root(request.source)?;
     if let Some(placement) = request.acquisition.placement() {

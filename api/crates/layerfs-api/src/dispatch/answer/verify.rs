@@ -51,15 +51,7 @@ pub(crate) const PROJECT: Form = Form::of(
 .made();
 
 pub(crate) fn run(context: &mut Context<'_>, store: &str, project: Option<&str>) -> Outcome {
-    let cancel = context.cancel.clone();
     let (home, events) = context.parts();
-    layerfs_home::cancel::with_current(|flag| {
-        layerfs_store::admin::verify::verify(
-            home,
-            store,
-            project,
-            cancel.as_deref().unwrap_or(flag),
-            events,
-        )
-    })
+    let cancelled = events.stop().share();
+    layerfs_store::admin::verify::verify(home, store, project, &cancelled, events)
 }

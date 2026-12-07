@@ -124,6 +124,12 @@ pub struct VisibleLeftover {
     pub by: Option<String>,
     /// Recorded timestamp in milliseconds since 1970, if known.
     pub at: Option<i64>,
+    /// Project name for `init_staged` leftovers.
+    pub project: Option<String>,
+    /// Staging copy id (`incoming/init-<copy>`) for `init_staged` leftovers.
+    pub copy: Option<String>,
+    /// Recorded byte size of the leftover residue, when known.
+    pub bytes: Option<i64>,
 }
 
 /// Read-only view of leftover residues implied by `record` without byte I/O
@@ -145,6 +151,9 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
             on: entry.on,
             by: (!entry.by.is_empty()).then_some(entry.by),
             at: Some(entry.at),
+            project: None,
+            copy: None,
+            bytes: entry.bytes,
         });
     }
     if let Some(op) = op.as_ref().filter(|op| {
@@ -161,6 +170,9 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
                         on: left.on,
                         by: Some(left.by),
                         at: Some(left.at),
+                        project: None,
+                        copy: None,
+                        bytes: None,
                     });
                 }
             }
@@ -175,6 +187,9 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
                     on: on.to_owned(),
                     by: None,
                     at: None,
+                    project: None,
+                    copy: None,
+                    bytes: None,
                 });
             }
         }
@@ -190,6 +205,9 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
                             on: from.to_owned(),
                             by: None,
                             at: None,
+                            project: None,
+                            copy: None,
+                            bytes: None,
                         });
                     }
                 }

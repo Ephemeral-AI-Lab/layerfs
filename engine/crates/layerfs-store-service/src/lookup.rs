@@ -61,6 +61,7 @@ pub fn history(error: HistoryError) -> SdkRefusal {
         HistoryError::Exists(_) => "Exists",
         HistoryError::StaleStore => "StaleStore",
         HistoryError::Unsupported(_) => "Unsupported",
+        HistoryError::Stopped => "Stopped",
         HistoryError::UnknownOutcome | HistoryError::UnknownOutcomeOp(_) => "Unknown",
         _ => "Failed",
     };

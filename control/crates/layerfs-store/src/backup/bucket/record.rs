@@ -10,7 +10,7 @@ use crate::backup::bucket::{Credentials, Driver, RemoteError};
 use crate::backup::copy::Provider;
 use layerfs_home::disk::{self, paths, read_record, write_entity};
 use layerfs_home::names::BucketName;
-use layerfs_home::reply::outcome::{refused, View};
+use layerfs_home::reply::outcome::{refused, stopped, View};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -29,6 +29,7 @@ pub fn remote_error(error: RemoteError) -> SdkRefusal {
     match error {
         RemoteError::Uncertain(why) => refused("Unknown", why),
         RemoteError::Invalid(why) => refused("InvalidInput", why),
+        RemoteError::Stopped => stopped(None, false, None),
         other => refused("Failed", other.to_string()),
     }
 }

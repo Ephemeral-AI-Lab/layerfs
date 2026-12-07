@@ -171,3 +171,94 @@ fn a_repeated_option_is_a_usage_error_except_with() {
     }
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(feature = "machine")]
+#[test]
+fn a_stopped_call_exits_130() {
+    use layerfs_api::home::{paths, write_record};
+    use layerfs_api::worker::{read_frame, write_frame, PROTOCOL};
+    use layerfs_protocol::sdk::SdkValue;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let home = tempdir("stopped-130");
+    assert_eq!(code(&home, &["home", "init"]).0, Some(0));
+    assert_eq!(code(&home, &["store", "create", "shop"]).0, Some(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let t = SdkValue::text;
+    write_record(
+        &paths::machine_record(&home, "box"),
+        &SdkValue::map([
+            ("name", t("box")),
+            ("platform", t("lima")),
+            ("vm_name", t("layerfs-00000000-box")),
+        ]),
+    )
+    .unwrap();
+    write_record(
+        &paths::worker_record(&home, "box"),
+        &SdkValue::map([
+            ("address", SdkValue::Text(address.to_string())),
+            ("secret", t("k")),
+        ]),
+    )
+    .unwrap();
+    let store_path = paths::store_record(&home, "shop");
+    let record = layerfs_api::home::read_record(&store_path)
+        .unwrap()
+        .unwrap();
+    write_record(
+        &store_path,
+        &layerfs_api::home::with_field(record, "machine", t("box")),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(read_frame(&mut stream).unwrap().is_some());
+        write_frame(
+            &mut stream,
+            &SdkValue::map([
+                ("ready", SdkValue::Bool(true)),
+                ("protocol", SdkValue::Int(PROTOCOL)),
+                ("bundle", SdkValue::Null),
+            ]),
+        )
+        .unwrap();
+        assert!(read_frame(&mut stream).unwrap().is_some());
+        write_frame(
+            &mut stream,
+            &SdkValue::map([(
+                "refused",
+                SdkValue::map([
+                    ("code", t("Stopped")),
+                    ("message", t("stopped in mark")),
+                    (
+                        "detail",
+                        SdkValue::map([
+                            ("phase", t("mark")),
+                            ("committed", SdkValue::Bool(false)),
+                            ("where", SdkValue::Null),
+                        ]),
+                    ),
+                ]),
+            )]),
+        )
+        .unwrap();
+    });
+
+    let (c, out, err) = code(&home, &["store", "compact", "shop", "--detail"]);
+    server.join().unwrap();
+    assert_eq!(c, Some(130), "out={out} err={err}");
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(
+        err.trim(),
+        r#"{"error":"Stopped","message":"stopped in mark","fix":null,"detail":{"phase":"mark","committed":false,"where":null}}"#
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}

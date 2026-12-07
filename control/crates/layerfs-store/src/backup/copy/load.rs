@@ -56,6 +56,7 @@ pub struct Loaded {
 pub struct PullFailure {
     pub cause: String,
     pub left: Option<PathBuf>,
+    pub stopped: bool,
 }
 
 impl std::fmt::Display for PullFailure {
@@ -115,10 +116,11 @@ pub fn load(
 
 /// Runs the format chain on the private download at `path`, which no one
 /// else has open: a current copy is left as it is; a refusal is the
-/// engine's text. Nothing cancels it: a restore has no cancel.
+/// engine's text.
 fn upgrade_download(path: &Path) -> Result<layerfs_persistence::upgrade::UpgradeReport, String> {
     use layerfs_persistence::upgrade::{upgrade_sqlite, UpgradeError, UpgradeRequest};
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = progress::stop_flag()
+        .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let request = UpgradeRequest {
         cancel: &cancel,
         failpoint: None,
@@ -131,7 +133,7 @@ fn upgrade_download(path: &Path) -> Result<layerfs_persistence::upgrade::Upgrade
         | UpgradeError::Unknown(why) => {
             format!("the pulled Store could not be brought to the latest format: {why}")
         }
-        UpgradeError::Cancelled => "the pulled Store's upgrade was cancelled".to_owned(),
+        UpgradeError::Stopped => "the pulled Store's upgrade was stopped".to_owned(),
     })
 }
 
@@ -204,14 +206,23 @@ fn fetch(
         let moved = pieces::download(driver, &object, &mut file).map_err(|e| e.to_string())?;
         file.flush().map_err(text)?;
         drop(file);
+        if progress::stopped() {
+            return Err("stopped".to_owned());
+        }
         // The verified bytes must open as this Store before they are
         // installed; closing it removes the sidecars it created.
         progress::begin("verify", None);
+        if progress::stopped() {
+            return Err("stopped".to_owned());
+        }
         // a copy of an older format is brought to the latest on this
         // private download first, by the chain `store upgrade` runs (#804);
         // one the chain does not take (schema version 1, a newer build's)
         // is refused in the engine's words
         let upgrade = upgrade_download(&temporary)?;
+        if progress::stopped() {
+            return Err("stopped".to_owned());
+        }
         let opened = open_store_observed(
             PersistenceConfig::sqlite(&temporary)
                 .with_sqlite_profile(SqlitePersistenceProfile::Normal),
@@ -230,6 +241,9 @@ fn fetch(
             }
         }
         progress::begin("install", None);
+        if progress::stopped() {
+            return Err("stopped".to_owned());
+        }
         // a link fails if anything appeared at the target: never replaced
         fs::hard_link(&temporary, &target).map_err(|error| {
             format!(
@@ -256,6 +270,7 @@ fn fetch(
         })
     })();
     result.map_err(|cause: String| PullFailure {
+        stopped: progress::stopped(),
         cause,
         left: left.clone(),
     })

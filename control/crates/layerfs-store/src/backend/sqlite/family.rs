@@ -28,7 +28,7 @@ use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -59,15 +59,26 @@ pub fn step_observed(
     executor: &mut Executor,
     frame: &StepFrame,
 ) -> Outcome {
+    if events.stopped() {
+        return Err(stopped(Some(phase), false, None));
+    }
     match executor {
         Executor::Local => {
-            crate::backend::sqlite::step_run::run_observed(home, frame, &mut |done, total| {
-                progress(events, phase, Some((done, total)))
-            })
+            let stop_flag = events.stop().share();
+            crate::backend::sqlite::step_run::run_observed_stoppable(
+                home,
+                frame,
+                Some(stop_flag.as_ref()),
+                &mut |done, total| progress(events, phase, Some((done, total))),
+            )
         }
         Executor::Worker(worker) => {
             let mut saw_final = false;
-            let result = worker.call("store.file", frame.encode(), &mut |event| {
+            let stop = events.stop().clone();
+            let mut on_event = |event: SdkValue| -> Result<()> {
+                if stop.requested() {
+                    return Err(stopped(Some(phase), false, None));
+                }
                 if let Some(p) = event.get("progress") {
                     let (done, total) = (p.get_int("done"), p.get_int("total"));
                     if done.is_some() && done == total {
@@ -75,7 +86,9 @@ pub fn step_observed(
                     }
                 }
                 events.event(event);
-            })?;
+                Ok(())
+            };
+            let result = worker.call_until("store.file", frame.encode(), &mut on_event)?;
             if matches!(frame.step.name(), "snapshot" | "verify") && !saw_final {
                 if let Some(bytes) = result.get_int("bytes").filter(|&b| b >= 0) {
                     let total = bytes as u64;

@@ -40,12 +40,20 @@ const REACH: Form = Form::of(
 const MACHINE: Form = Form::of(&["machine"], &["reached"], &["machine", "reached", "reach"])
     .parts(&[("reach", Part::Rows(&REACH))]);
 
+/// One `leftovers` row: `{ kind, on }`, and in the long form `{ kind, on, by, at, size, project, copy }`.
+const LEFTOVER: Form = Form::of(
+    &["kind", "on"],
+    &["by", "at", "size", "project", "copy"],
+    &["kind", "on", "by", "at", "size", "project", "copy"],
+);
+
 /// The rows inside a Store's answer.
 const PARTS: &[(&str, Part)] = &[
     ("projects", Part::Scalars("project")),
     ("reach", Part::Rows(&REACH)),
     ("machines", Part::Rows(&MACHINE)),
     ("backups", Part::Rows(&BACKUP)),
+    ("leftovers", Part::Rows(&LEFTOVER)),
 ];
 
 /// The rows inside a `store.list` item: its `machines` are names.
@@ -72,6 +80,9 @@ const FORM: Form = Form::of(
         "reason",
         "fix",
         "observed_at",
+        "last_op",
+        "leftovers",
+        "leftover_bytes",
     ],
     &[
         "engine",
@@ -98,6 +109,9 @@ const FORM: Form = Form::of(
         "sqlite_version",
         "created_at",
         "last_transfer",
+        "last_op",
+        "leftovers",
+        "leftover_bytes",
     ],
 )
 .parts(PARTS)

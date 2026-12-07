@@ -51,6 +51,9 @@ async function main(): Promise<void> {
     branch: "main", on_progress: (p) => progress.push(p),
   });
   await lfs.project.export("shop/api", "/exports/api-default");
+  const stopController = new AbortController();
+  await lfs.store.move("shop", "box", { signal: stopController.signal, detail: true });
+  await lfs.store.list({ signal: AbortSignal.abort() });
   const cancelled: Result = await lfs.workspace.cancel("shop:dev", { exec: "exec-0123456789abcdef" });
   const closed: number = close();
   const first = table[0];
@@ -92,3 +95,5 @@ void lfs.workspace.cancel("shop:dev", { exec: 1 });
 void lfs.store.get("shop", { with: ["patch"] });
 // @ts-expect-error the 1.x call is gone (commit.list)
 void lfs.branch.commits("shop/api", "agent");
+// @ts-expect-error signal takes an AbortSignal
+void lfs.store.list({ signal: "nope" });

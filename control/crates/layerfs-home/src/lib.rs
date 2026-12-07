@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod cancel;
 pub mod disk;
 pub mod json;
 pub mod lock;

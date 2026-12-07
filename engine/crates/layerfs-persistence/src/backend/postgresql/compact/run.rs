@@ -105,8 +105,11 @@ pub(crate) fn round(
             ))?;
             Ok(())
         })?;
+        if request.stopped() {
+            return Err(HistoryError::Stopped);
+        }
         metrics.begin_phase(CompactPhase::PostgresBuild);
-        let mut built = build(session, schema, &scratch, &mark, &tuple)?;
+        let mut built = build(session, schema, &scratch, &mark, &tuple, request)?;
         metrics.end_phase();
         built.dead.logical = mark_dead.logical;
         stop(
@@ -116,6 +119,9 @@ pub(crate) fn round(
             schema,
             "build",
         )?;
+        if request.stopped() {
+            return Err(HistoryError::Stopped);
+        }
         metrics.begin_phase(CompactPhase::PostgresSwap);
         swap(
             session,
@@ -274,6 +280,11 @@ impl PostgresHandles {
         request: &CompactRequest,
         metrics: &mut RunMetrics,
     ) -> Result<CompactReceipt, PostgresCompactError> {
+        if request.stopped() {
+            metrics.begin_phase(CompactPhase::PostgresMark);
+            metrics.end_phase();
+            return Err(HistoryError::Stopped.into());
+        }
         let session = self.storage.session.clone();
         let schema = session.settings.schema.clone();
         // AC-44: a restricted role is refused before the intent, the mark and

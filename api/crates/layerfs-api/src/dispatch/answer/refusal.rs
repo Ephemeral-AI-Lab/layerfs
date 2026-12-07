@@ -1,4 +1,4 @@
-//! A refusal at the call boundary (call surface 2.0): one of the thirteen
+//! A refusal at the call boundary (call surface 2.0): one of the fourteen
 //! public codes, a message, a `fix` when there is one, and the fields the
 //! caller's next call needs, flat beside them. The control and engine
 //! crates keep their own codes; the dispatcher folds each into its public
@@ -8,7 +8,7 @@ use layerfs_home::reply::outcome::{public_code, FIX, NEXT};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 /// `refusal` as the dispatcher answers it: its code one of the public
-/// thirteen. A code that was folded stays readable as the long form's
+/// fourteen. A code that was folded stays readable as the long form's
 /// `detail.code`.
 pub fn public(mut refusal: SdkRefusal) -> SdkRefusal {
     let code = public_code(&refusal.code);

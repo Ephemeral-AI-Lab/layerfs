@@ -440,7 +440,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
             cancel.store(true, Ordering::SeqCst);
         }
     });
-    assert_eq!(answer.unwrap_err(), UpgradeError::Cancelled);
+    assert_eq!(answer.unwrap_err(), UpgradeError::Stopped);
     assert_eq!(db.digest(), digest);
     drop(db);
 
@@ -474,7 +474,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
     // the 2 s lock timeout may fire first. Either way nothing changed.
     let error = answer.unwrap_err();
     assert!(
-        matches!(error, UpgradeError::Cancelled | UpgradeError::Busy(_)),
+        matches!(error, UpgradeError::Stopped | UpgradeError::Busy(_)),
         "{error:?}"
     );
     assert!(
@@ -522,7 +522,7 @@ fn a_cancel_racing_commit_follows_the_server() {
                 assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 4));
                 seen.0 += 1;
             }
-            Err(UpgradeError::Cancelled) => {
+            Err(UpgradeError::Stopped) => {
                 assert_eq!(db.digest(), digest);
                 seen.1 += 1;
             }

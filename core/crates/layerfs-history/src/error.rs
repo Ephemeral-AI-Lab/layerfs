@@ -192,6 +192,8 @@ pub enum HistoryError {
     },
     /// Writable authority was not established by this process.
     ContinuityUnavailable,
+    /// Stopped at the caller's request before any mutation committed.
+    Stopped,
     /// Persistence did not answer; the outcome of the attempted statement set
     /// is unknown and nothing may be replayed, discarded or rolled back on a guess.
     UnknownOutcome,
@@ -306,6 +308,7 @@ impl std::fmt::Display for HistoryError {
                 write!(formatter, "stack moved: {expected} -> {actual}")
             }
             Self::ContinuityUnavailable => formatter.write_str("continuity unavailable"),
+            Self::Stopped => formatter.write_str("stopped"),
             Self::UnknownOutcome | Self::UnknownOutcomeOp(_) => {
                 formatter.write_str("unknown outcome")
             }

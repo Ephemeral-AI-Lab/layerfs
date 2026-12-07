@@ -14,8 +14,10 @@ into positionals and options, checked lightly (too many positionals, unknown
 option, a function option that is not a function → `InvalidInput` before any
 native call) and checked again by the library; `null` leaves a value
 out; bytes cross as `{ "base64": "…" }` and come back as `Buffer`;
-every event reaches its function before the call settles; a refusal becomes
-`LayerFSError` (`code`, `message`, `fix`, the next-call fields as properties,
+every event reaches its function before the call settles; `signal` passes
+a per-call `AbortSignal` (`StopHandle`) that asks that call alone to
+stop at its next checkpoint (`Stopped` with `detail { phase, committed, where }`);
+a refusal becomes `LayerFSError` (`code`, `message`, `fix`, the next-call fields as properties,
 `detail` only when the call asked for the long form); `log_tag` names the call-log line, with
 client `node`. A client names a LayerFS root, never a home: the
 root defaults to `LAYERFS_ROOT`, else `~/.layerfs`, and its home is

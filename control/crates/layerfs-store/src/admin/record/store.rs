@@ -185,6 +185,8 @@ pub struct RecordedLeftover {
     pub by: String,
     /// Recorded timestamp in milliseconds since 1970.
     pub at: i64,
+    /// Recorded byte size of the leftover residue, when known.
+    pub bytes: Option<i64>,
 }
 
 impl RecordedLeftover {
@@ -195,6 +197,7 @@ impl RecordedLeftover {
             on: value.get_text("on")?.to_owned(),
             by: value.get_text("by").unwrap_or_default().to_owned(),
             at: value.get_int("at").unwrap_or(0),
+            bytes: value.get_int("bytes").or_else(|| value.get_int("size")),
         })
     }
 }

@@ -109,6 +109,11 @@ impl SqliteHandles {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            if request.stopped() {
+                metrics.begin_phase(CompactPhase::Mark);
+                metrics.end_phase();
+                return Err(HistoryError::Stopped);
+            }
             let SqliteHandles {
                 storage,
                 history,
@@ -225,6 +230,9 @@ impl SqliteHandles {
                     let lengths = lengths.insert(PackLengths::new(mark.sort_space()));
                     let mut after = i64::MIN;
                     loop {
+                        if request.stopped() {
+                            return Err(HistoryError::Stopped);
+                        }
                         let rows = tx.query(
                             PACK_LENGTHS,
                             vec![Param::I64(after), Param::I64(PACK_LENGTH_ROWS)],
@@ -332,6 +340,10 @@ impl SqliteHandles {
             }
             metrics.end_phase();
             stop_at(request, CompactFailpoint::BeforeSeal, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
 
             // §7 step 2 onward: seal and rebuild. Only the session remains.
             // §5.1/§9: the admission intent is *not* released here. It is
@@ -401,6 +413,10 @@ impl SqliteHandles {
                 ));
             }
             stop_at(request, CompactFailpoint::AfterSeal, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
 
             metrics.begin_phase(CompactPhase::Build);
             op.phase = "build".to_owned();
@@ -479,6 +495,10 @@ impl SqliteHandles {
             });
             stop_at(request, CompactFailpoint::AfterBuild, &op, &store)?;
             stop_at(request, CompactFailpoint::AfterWalSwitch, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
             metrics.end_phase();
 
             metrics.begin_phase(CompactPhase::Verify);
@@ -530,6 +550,10 @@ impl SqliteHandles {
                 return Err(HistoryError::Conflict("Store sidecar at install"));
             }
             stop_at(request, CompactFailpoint::BeforeInstall, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
 
             if std::fs::rename(&built.target, &facts.path).is_err() {
                 // Installed-but-uncertain: never delete the new Store as if

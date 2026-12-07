@@ -282,4 +282,15 @@ impl ProjectApi {
     ) -> Result<super::live::AddedProject, Box<super::live::AddFailure>> {
         super::live::add(request, timer, counters)
     }
+
+    /// [`ProjectApi::add_project`] with an optional cooperative stop flag.
+    pub fn add_project_with_stop(
+        &self,
+        request: super::live::AddRequest,
+        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+        timer: &TimingScope<'_, Active>,
+        counters: Arc<InitCounters>,
+    ) -> Result<super::live::AddedProject, Box<super::live::AddFailure>> {
+        super::live::add_with_stop(request, stop, timer, counters)
+    }
 }

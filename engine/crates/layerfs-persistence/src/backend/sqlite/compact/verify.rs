@@ -227,6 +227,7 @@ fn scan_packs(
     built: &Built,
     lengths: &mut PackLengths,
     mark: &MarkResult,
+    request: &CompactRequest,
 ) -> HistoryResult<Staged> {
     let retained = mark.objects().retained_packs();
     let mut locators = StagedLocators::read(connection, mark.sort_space())?;
@@ -255,6 +256,9 @@ fn scan_packs(
         let slack = built.target_bytes.saturating_sub(built.stored);
         let mut ahead = ReadAhead::open(&built.target)?;
         staged_windows(lengths.packs()?, retained, slack, &mut |window| {
+            if request.stopped() {
+                return Err(HistoryError::Stopped);
+            }
             if window.bytes.saturating_sub(slack) < window.packs.saturating_mul(DENSE_PACK_BYTES) {
                 ahead.ask(&window);
             }
@@ -345,7 +349,17 @@ pub(crate) fn verify(
     // The objects, the packs and the packs written again: the row counts the
     // mark fixes, the sums the totals row must equal and every locator's
     // pack, in two forward scans.
-    let staged = scan_packs(&connection, &visited_path(store), built, lengths, mark)?;
+    let staged = scan_packs(
+        &connection,
+        &visited_path(store),
+        built,
+        lengths,
+        mark,
+        request,
+    )?;
+    if request.stopped() {
+        return Err(HistoryError::Stopped);
+    }
     let packs = staged.packs;
     let scanned = connection
         .query_row(SCAN_SQL, params![], |row| {

@@ -16,7 +16,7 @@ use crate::data::project::record::project::ProjectRecord;
 use layerfs_history::HistoryName;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::unhex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::history::MAIN;
@@ -60,6 +60,9 @@ struct SnapshotSummary {
 
 /// Runs `project.export(project, destination, { branch, at, on_progress })`.
 pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Outcome {
+    if context.stopped() {
+        return Err(stopped(Some("prepare"), false, None));
+    }
     let home = home.to_path_buf();
     let project = request.project.to_string();
     let project = project.as_str();
@@ -139,10 +142,21 @@ fn export_in_process(
     pin: Pin<'_>,
     dest: &Path,
 ) -> Result<SnapshotSummary> {
+    if context.stopped() {
+        return Err(stopped(Some("prepare"), false, None));
+    }
     crate::admin::open::service::with_service(open_args, |service| {
         let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.build)?;
+        if context.stopped() {
+            return Err(stopped(Some("prepare"), false, None));
+        }
         let mut writer = LocalWriter::start(context, dest)?;
-        let counts = stream_snapshot(&pinned, &mut |part| writer.write_part(context, part))?;
+        let counts = stream_snapshot(&pinned, &mut |part| {
+            if context.stopped() {
+                return Err(stopped(Some("export"), false, None));
+            }
+            writer.write_part(context, part)
+        })?;
         let counts = writer.finish(context, dest, counts)?;
         Ok(SnapshotSummary {
             node: pinned.node,
@@ -161,6 +175,9 @@ fn export_on_worker(
     dest: &Path,
     _lease: lease::Lease,
 ) -> Result<SnapshotSummary> {
+    if context.stopped() {
+        return Err(stopped(Some("prepare"), false, None));
+    }
     let request = ExportFrame {
         store: layerfs_home::names::StoreName::parse(&target.store)?,
         project: target.project.clone(),
@@ -174,6 +191,14 @@ fn export_on_worker(
     // a local failure refuses the event: the connection closes and the
     // worker stops streaming at its next part
     let value = worker.call_until("project.export", request, &mut |event| {
+        if context.stopped() {
+            let phase = if writer.is_some() {
+                "export"
+            } else {
+                "prepare"
+            };
+            return Err(stopped(Some(phase), false, None));
+        }
         let part = match event.get("part") {
             Some(SdkValue::Bytes(part)) => Some(part),
             _ if event.get_text("phase") == Some("prepare") => None,
@@ -188,6 +213,9 @@ fn export_on_worker(
             None => Ok(()),
         }
     })?;
+    if context.stopped() {
+        return Err(stopped(Some("export"), false, None));
+    }
     if pin.build.is_some() && !value.get_bool("build_times") {
         return Err(refused(
             "Unsupported",

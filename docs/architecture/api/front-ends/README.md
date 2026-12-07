@@ -42,7 +42,7 @@ call's events.
 
 | Front end | Turns its input into | Library entry | Answer | Source |
 | --- | --- | --- | --- | --- |
-| `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_scoped` | one JSON line on stdout; a refusal as JSON on stderr, exit 125 | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
+| `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_scoped` | one JSON line on stdout; a refusal as JSON on stderr, exit 125 (`130` for `Stopped`) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
 | Node | positionals, then an options object | `call_json` | a resolved value, or a thrown `LayerFSError` | [bindings](bindings.md#layerfs-node) |
 | MCP | one tool per call in a launch profile | the Node binding | a JSON text block, or `isError` | [MCP](mcp.md) |
 
@@ -142,7 +142,7 @@ nine `quiet` calls write none.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED` |
+| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold or `backup test-write` answered `ok: false`; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`); 130 stopped (`Stopped` on the first `SIGINT`/`SIGTERM` for a stoppable call); a second `SIGINT`/`SIGTERM` before the call answers exits immediately with `128 + signal` and no output | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED`, `STOPPED`, [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs), [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stdout cannot be written after the call | 125; the call was made and its effects stay; nothing is repeated | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stderr cannot be written | the line is lost; the exit stays the outcome's | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) `diagnostic` |
 | `workspace exec`: a command exiting 2 or 125 | same exit as a usage error or refusal; stderr tells them apart | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
@@ -173,7 +173,7 @@ Build first (`--no-run`), then each under a 120 s wall limit.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
-| [`exit_codes.rs`](../../../../api/crates/layerfs-cli/tests/command_line/exit_codes.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line exit_codes` | Unix | 0, 2 and 125 as above |
+| [`exit_codes.rs`](../../../../api/crates/layerfs-cli/tests/command_line/exit_codes.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line exit_codes` | Unix | 0, 1, 2, 125 and 130 (`Stopped`) as above |
 | [`stream_flag.rs`](../../../../api/crates/layerfs-cli/tests/command_line/stream_flag.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line stream_flag` | any | `--stream`, `--stream=true` and `--stream=false`; another value is a wrong command line |
 | [`stream.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream.rs), [`stream_exit.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream_exit.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec stream --test exec stream_exit` | Unix; `stream.rs`'s live half needs `LAYERFS_DAEMON`, else `NOT_RUN`; `stream_exit.rs` uses a stand-in worker | `--stream` and `--stream=true` pass output through and `--stream=false` prints the result; `workspace exec` exits with the command's code with or without it |
 | [`report.rs`](../../../../api/crates/layerfs-cli/tests/doctor_output/report.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test doctor_output report` | Unix | `layerfs home doctor` prints one report and changes nothing; `home leftovers` and `home prune` exit 2 |

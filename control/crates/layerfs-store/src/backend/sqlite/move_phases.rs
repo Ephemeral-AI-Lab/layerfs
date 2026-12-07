@@ -23,7 +23,7 @@ use layerfs_home::disk::with_field;
 use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{refused, stopped, with_fix, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -315,6 +315,21 @@ fn phases(
     (from, source): (&str, &mut Executor),
     (to, target): (&str, &mut Executor),
 ) -> Phased<SdkValue> {
+    let stop_here = |phase: &'static str, committed: bool, machine: &str| {
+        (phase, stopped(Some(phase), committed, Some(machine)))
+    };
+    let map_step = |phase: &'static str, committed: bool, machine: &str, res: Result<SdkValue>| {
+        res.map_err(|r| {
+            if r.code == "Stopped" {
+                stop_here(phase, committed, machine)
+            } else {
+                (phase, r)
+            }
+        })
+    };
+    if events.stopped() {
+        return Err(stop_here("check", false, from));
+    }
     let home = home.to_path_buf();
     // the Store's record travels with the snapshot: a crashed opener's
     // leftover write-ahead log is checkpointed through its binding
@@ -322,8 +337,13 @@ fn phases(
         .to_record()
         .clone();
     enter(&home, events, op, name, "snapshot", None)?;
-    let snapshot = at(
+    if events.stopped() {
+        return Err(stop_here("snapshot", false, from));
+    }
+    let snapshot = map_step(
         "snapshot",
+        false,
+        from,
         step_observed(
             &home,
             events,
@@ -341,6 +361,9 @@ fn phases(
     let mut offset = 0u64;
     enter(&home, events, op, name, "send", Some((0, total)))?;
     loop {
+        if events.stopped() {
+            return Err(stop_here("send", false, from));
+        }
         let piece = at(
             "send",
             step_on(
@@ -354,6 +377,9 @@ fn phases(
                 },
             ),
         )?;
+        if events.stopped() {
+            return Err(stop_here("send", false, from));
+        }
         let bytes = match piece.get("bytes") {
             Some(SdkValue::Bytes(bytes)) => bytes.clone(),
             _ => Vec::new(),
@@ -368,20 +394,28 @@ fn phases(
         )?;
         offset += len;
         progress(events, "send", Some((offset, total)));
+        if events.stopped() {
+            return Err(stop_here("send", false, from));
+        }
         if len < CHUNK {
             break;
         }
     }
     // verify, install
     enter(&home, events, op, name, "verify", None)?;
+    if events.stopped() {
+        return Err(stop_here("verify", false, from));
+    }
     let text = |field| snapshot.get_text(field).map(str::to_owned);
     let digest = StoreStep::Verify {
         bytes: snapshot.get_int("bytes"),
         sha256: text("sha256"),
         heads: text("heads"),
     };
-    at(
+    map_step(
         "verify",
+        false,
+        from,
         step_observed(
             &home,
             events,
@@ -390,14 +424,19 @@ fn phases(
             &StepFrame::on(name, digest),
         ),
     )?;
+    if events.stopped() {
+        return Err(stop_here("install", false, from));
+    }
     // install puts the target's copy in place, which no step undoes with
     // certainty: from here until the record names the target a crash leaves
     // both copies, so the intent is written uncertain before it (H4–H6); the
     // next move deletes the copy the record does not name
     *op = op.clone().as_uncertain();
     enter(&home, events, op, name, "install", None)?;
-    at(
+    map_step(
         "install",
+        false,
+        from,
         step_observed(
             &home,
             events,
@@ -433,6 +472,9 @@ fn phases(
         "record",
         (|| {
             let _store = store::lock(&home, name)?;
+            if events.stopped() {
+                return Err(stopped(Some("record"), false, Some(from)));
+            }
             let record = StoreRecord::of(&home, name)?.with("machine", SdkValue::text(to));
             let record = record.with("last_transfer", last.clone());
             let record = settle::add_leftover(
@@ -451,12 +493,17 @@ fn phases(
     // machine whose calls run here (its folder holds the home's records), or the Store's whole folder under a worker's root,
     // with the project entries a worker keeps there
     progress(events, "retire", None);
+    if events.stopped() {
+        return Err(stop_here("retire", true, to));
+    }
     let retire = match source {
         Executor::Local => StoreStep::Retire,
         Executor::Worker(_) => StoreStep::Remove,
     };
-    at(
+    map_step(
         "retire",
+        true,
+        to,
         step_observed(
             &home,
             events,

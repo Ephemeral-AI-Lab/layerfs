@@ -17,7 +17,7 @@ use layerfs_home::disk::paths;
 use layerfs_home::lock::flock::{try_lock, unlock};
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs::{File, OpenOptions};
@@ -48,6 +48,9 @@ pub fn restore(
     request: &BackupRestore,
     users: &dyn crate::StoreUsers,
 ) -> Outcome {
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     let related = users.related();
     let home = home.to_path_buf();
     let store = request.store.as_str();
@@ -182,6 +185,9 @@ fn run(
     };
     let mut shown = Shown::new();
     shown.phase(events, "check");
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
     let staging = Staging::make(home)?;
     let staged = staging.0.join(remote::STORE_FILE);
     if let Some(op) = op.as_mut() {
@@ -192,7 +198,20 @@ fn run(
         .transfer(events, || remote::load(driver, file, &staged, cursor))?
         .map_err(|panic| refused("Failed", panic.0))?
         // the cause alone: what the load left is in `staging`, removed below
-        .map_err(|failure| refused("Failed", failure.cause))?;
+        .map_err(|failure| {
+            if failure.stopped {
+                stopped(
+                    Some(shown.current_phase().unwrap_or("download")),
+                    false,
+                    None,
+                )
+            } else {
+                refused("Failed", failure.cause)
+            }
+        })?;
+    if events.stopped() {
+        return Err(stopped(Some("verify"), false, None));
+    }
     let record = match (existing, &identity) {
         (Some(record), Some(identity)) => {
             if loaded.binding != identity.binding {
@@ -231,6 +250,9 @@ fn run(
     // rebuilt refuses the restore with the Store not yet installed, rather
     // than installing one and leaving a record short
     shown.phase(events, "install");
+    if events.stopped() {
+        return Err(stopped(Some("install"), false, None));
+    }
     let _lock = layerfs_home::lock::home::take(home)?;
     let projects = records(home, store, &restored, &found.projects)?;
     let link = StoreLink::new(

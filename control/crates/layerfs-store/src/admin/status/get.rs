@@ -130,6 +130,49 @@ fn last_transfer(record: &StoreRecord) -> SdkValue {
     ])
 }
 
+/// The record's `last_op` as `store.get` shows it: `{ name, phase, at, outcome }`.
+fn last_op(record: &StoreRecord) -> SdkValue {
+    let Some(last) = record.field(crate::admin::record::store::LAST_OP) else {
+        return SdkValue::Null;
+    };
+    let at_value = match last.get("at") {
+        Some(SdkValue::Text(text)) => SdkValue::text(text),
+        _ => at(last.get_int("at")),
+    };
+    SdkValue::map([
+        ("name", last.get("name").cloned().unwrap_or_default()),
+        ("phase", last.get("phase").cloned().unwrap_or_default()),
+        ("at", at_value),
+        ("outcome", last.get("outcome").cloned().unwrap_or_default()),
+    ])
+}
+
+/// The record's visible `leftovers` rows and summed `leftover_bytes` (null when no entry records bytes).
+fn leftovers_fields(record: &StoreRecord) -> (SdkValue, SdkValue) {
+    let mut total_bytes: Option<i64> = None;
+    let rows = crate::admin::record::settle::visible(record)
+        .into_iter()
+        .map(|item| {
+            if let Some(bytes) = item.bytes {
+                total_bytes = Some(total_bytes.unwrap_or(0).saturating_add(bytes));
+            }
+            SdkValue::map([
+                ("kind", SdkValue::text(&item.kind)),
+                ("on", SdkValue::text(&item.on)),
+                ("by", SdkValue::opt_text(item.by.as_deref())),
+                ("at", at(item.at)),
+                ("size", item.bytes.map_or(SdkValue::Null, SdkValue::Int)),
+                ("project", SdkValue::opt_text(item.project.as_deref())),
+                ("copy", SdkValue::opt_text(item.copy.as_deref())),
+            ])
+        })
+        .collect();
+    (
+        SdkValue::List(rows),
+        total_bytes.map_or(SdkValue::Null, SdkValue::Int),
+    )
+}
+
 /// The names of Store `store`'s projects, sorted.
 pub fn project_names(home: &Path, store: &str) -> Result<Vec<String>> {
     paths::names(&paths::store_dir(home, store).join("project")).map_err(failed)
@@ -260,6 +303,10 @@ pub fn get(
     };
     let mut answer = summary(home, &record, &state, observed, true)?;
     if let SdkValue::Map(fields) = &mut answer {
+        let (leftovers, leftover_bytes) = leftovers_fields(&record);
+        fields.push(("last_op".to_owned(), last_op(&record)));
+        fields.push(("leftovers".to_owned(), leftovers));
+        fields.push(("leftover_bytes".to_owned(), leftover_bytes));
         if let Some(live) = live {
             fields.push(("live".to_owned(), live));
         }
