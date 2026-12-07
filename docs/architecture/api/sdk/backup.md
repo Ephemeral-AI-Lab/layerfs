@@ -286,7 +286,8 @@ catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
 previous link on legacy records without transfer metadata) and drops
 `op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
 or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
-also removes any orphan hard link left between `hard_link` and `record.write`
+also removes what a new-Store restore killed between `hard_link` and
+`record.write` left: its project records, then the link and the folder
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
 A restore holds the lock of its staging folder until it ends, and
 `home.move` refuses `InUse` while it is held.

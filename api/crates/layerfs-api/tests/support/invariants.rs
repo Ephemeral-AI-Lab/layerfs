@@ -2,6 +2,7 @@
 use layerfs_api::home::{paths, read_record};
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -366,13 +367,16 @@ fn assert_leftovers(
                 .get("blocked_by")
                 .and_then(|b| b.get("machine"))
                 .is_some()
-            && doctor
-                .get("blocked_by")
-                .and_then(|b| b.get_text("status"))
-                == Some("error");
+            && doctor.get("blocked_by").and_then(|b| b.get_text("status")) == Some("error");
         if blocked_without_machine {
-            eprintln!(
-                "NOT_RUN: store.doctor skipped for {store} (built without feature \"machine\")"
+            // the harness keeps `eprintln!` output from a passing case; this
+            // line goes to the process's own standard error, beside the
+            // case's result, so a run shows each case whose doctor check did
+            // not run (E4)
+            let case = std::thread::current().name().unwrap_or("?").to_owned();
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOT_RUN {case}: store.doctor for {store} (built without feature \"machine\")"
             );
         } else {
             assert_eq!(
@@ -484,9 +488,7 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
     };
     #[cfg(unix)]
     if layerfs_home::lock::flock::euid() == 0 {
-        eprintln!(
-            "NOT_RUN: workspace mount --host skipped for {store} (refused as root; uid 0)"
-        );
+        eprintln!("NOT_RUN: workspace mount --host skipped for {store} (refused as root; uid 0)");
         return;
     }
     let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {

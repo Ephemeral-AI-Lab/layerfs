@@ -168,262 +168,7 @@ fn visible_leftovers_surfaces_recorded_stale_pull_and_legacy_entries_without_dup
     );
 }
 
-mod lp224_fix1_stale_settle {
-    use layerfs_home::disk::{self, paths, write_entity};
-    use layerfs_home::record::intent as op;
-    use layerfs_protocol::sdk::SdkValue;
-    use layerfs_store::admin::record::intent;
-    use layerfs_store::admin::record::settle::{apply_settled, leftovers, Kind, Leftover, Settled};
-    use layerfs_store::admin::record::store::StoreRecord;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    fn new_home(tag: &str) -> std::path::PathBuf {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("layerfs-settle-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        disk::open(&root).unwrap();
-        root
-    }
-
-    fn dead_compact_op(id: &str) -> SdkValue {
-        SdkValue::map([
-            ("id", SdkValue::text(id)),
-            ("name", SdkValue::text(intent::COMPACT)),
-            ("phase", SdkValue::text("build")),
-            ("args", SdkValue::map([])),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
-            ("started", SdkValue::Int(1)),
-            ("updated", SdkValue::Int(1)),
-            ("uncertain", SdkValue::Bool(false)),
-        ])
-    }
-
-    fn compaction_leftovers(record: &StoreRecord) -> usize {
-        leftovers(record)
-            .into_iter()
-            .filter(|item| item.kind == Kind::Compaction)
-            .count()
-    }
-
-    #[test]
-    fn stale_settled_leftover_is_not_applied_to_a_changed_record() {
-        let home = new_home("changed-record");
-        let store = "shop";
-        let raw = SdkValue::map([
-            ("name", SdkValue::text(store)),
-            ("kind", SdkValue::text("sqlite")),
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-            ("op", dead_compact_op("op-compact")),
-        ]);
-        write_entity(&paths::store_record(&home, store), &raw).unwrap();
-
-        let decided_on = StoreRecord::of(&home, store).unwrap();
-        let changed = decided_on
-            .clone()
-            .with("note", SdkValue::text("other writer"));
-        changed.write(&home).unwrap();
-
-        let settled = Settled {
-            record: decided_on.clone().without(op::FIELD),
-            left: vec![Leftover {
-                kind: Kind::Compaction,
-                on: "box".to_owned(),
-                by: "op-compact".to_owned(),
-                at: 7,
-            }],
-            projects: None,
-        };
-        let applied = apply_settled(&home, store, "op-compact", &decided_on, settled).unwrap();
-
-        assert_eq!(
-            compaction_leftovers(&applied),
-            0,
-            "the out-of-lock decision's compaction leftover was written to the changed record: {:?}",
-            applied.to_record()
-        );
-        let on_disk = StoreRecord::of(&home, store).unwrap();
-        assert_eq!(
-            compaction_leftovers(&on_disk),
-            0,
-            "the out-of-lock decision's compaction leftover reached the Store's record file: {:?}",
-            on_disk.to_record()
-        );
-        assert_eq!(
-            on_disk.op().map(|held| held.id().to_owned()),
-            Some("op-compact".to_owned()),
-            "the undecided operation was dropped without an in-lock decision: {:?}",
-            on_disk.to_record()
-        );
-        assert_eq!(
-            on_disk.text("note"),
-            Some("other writer"),
-            "the other writer's change was overwritten: {:?}",
-            on_disk.to_record()
-        );
-        let _ = std::fs::remove_dir_all(&home);
-    }
-}
-
 #[cfg(unix)]
-mod lp224_fix1_restore_refusal {
-    use layerfs_home::disk::{self, paths, write_entity};
-    use layerfs_home::record::intent::Op;
-    use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-    use layerfs_store::admin::record::settle::{clean_items, Kind, Pending};
-    use layerfs_store::Related;
-    use std::fs::{File, OpenOptions};
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    fn new_home(tag: &str) -> PathBuf {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("layerfs-settle-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        disk::open(&root).unwrap();
-        root
-    }
-
-    fn unused(_home: &Path, _name: &str) -> std::result::Result<(), SdkRefusal> {
-        Ok(())
-    }
-
-    fn related() -> Related {
-        Related {
-            store_idle: unused,
-            store_idle_except: None,
-            can_remove_project: unused,
-        }
-    }
-
-    fn dead_move_op() -> SdkValue {
-        SdkValue::map([
-            ("id", SdkValue::text("op-move-1")),
-            ("name", SdkValue::text("store.move")),
-            ("phase", SdkValue::text("retire")),
-            (
-                "args",
-                SdkValue::map([
-                    ("from", SdkValue::text("box")),
-                    ("to", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-                ]),
-            ),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
-            ("started", SdkValue::Int(1)),
-            ("updated", SdkValue::Int(1)),
-            ("uncertain", SdkValue::Bool(false)),
-        ])
-    }
-
-    fn record_bytes(home: &Path, value: &SdkValue) -> String {
-        let scratch = home.join("scratch-record.json");
-        write_entity(&scratch, value).unwrap();
-        std::fs::read_to_string(&scratch).unwrap()
-    }
-
-    /// Writes `text` to the FIFO at `path` and keeps the write descriptor open
-    /// so the caller can replace `path` before releasing EOF to the reader.
-    fn serve(path: &Path, text: &str) -> File {
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut writer = loop {
-            match OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(path)
-            {
-                Ok(file) => break file,
-                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                    assert!(
-                        Instant::now() < until,
-                        "no read of {} arrived",
-                        path.display()
-                    );
-                    std::thread::yield_now();
-                }
-                Err(error) => panic!("open {} for writing: {error}", path.display()),
-            }
-        };
-        writer.write_all(text.as_bytes()).unwrap();
-        writer
-    }
-
-    #[test]
-    fn restore_staging_refusal_deletes_nothing() {
-        let home = new_home("restore-refusal");
-        let store = "shop";
-        disk::private_dir(&paths::store_dir(&home, store)).unwrap();
-        let record = paths::store_record(&home, store);
-        nix::unistd::mkfifo(
-            &record,
-            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-        )
-        .unwrap();
-
-        let staging = home.join("store").join(".restore-fixture");
-        disk::private_dir(&staging).unwrap();
-        std::fs::write(staging.join("lock"), b"").unwrap();
-        std::fs::write(staging.join("store.sqlite"), b"staged").unwrap();
-
-        let held = dead_move_op();
-        let record_with_op = SdkValue::map([
-            ("v", SdkValue::Int(1)),
-            ("name", SdkValue::text(store)),
-            ("kind", SdkValue::text("sqlite")),
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-            ("op", held.clone()),
-        ]);
-        let record_without_op = SdkValue::map([
-            ("v", SdkValue::Int(1)),
-            ("name", SdkValue::text(store)),
-            ("kind", SdkValue::text("sqlite")),
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-        ]);
-        let first = record_bytes(&home, &record_with_op);
-        let replacement = paths::store_dir(&home, store).join("record.next.json");
-        write_entity(&replacement, &record_without_op).unwrap();
-
-        let caller_home = home.clone();
-        let caller_op = Op::decode(&held).unwrap();
-        let items = [Pending {
-            kind: Kind::RestoreStaging,
-            on: "box".to_owned(),
-            by: Some("op-move-1".to_owned()),
-            project: None,
-            copy: None,
-        }];
-        let worker = std::thread::spawn(move || {
-            clean_items(&caller_home, "shop", related(), Some(&caller_op), &items)
-        });
-
-        let writer = serve(&record, &first);
-        std::fs::rename(&replacement, &record).unwrap();
-        drop(writer);
-        let out = worker.join().unwrap();
-
-        let refusal = out.expect_err("a record changed meanwhile must be refused");
-        assert_eq!(refusal.code, "Conflict", "{}", refusal.message);
-        assert!(
-            refusal.message.contains("nothing was deleted"),
-            "{}",
-            refusal.message
-        );
-        assert!(
-            staging.is_dir(),
-            "the refusal said nothing was deleted, but the staging folder was swept"
-        );
-        let _ = std::fs::remove_file(&record);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-}
-
 mod q78_settle_attempt_and_last_op {
     use layerfs_home::disk::{self, paths, write_entity};
     use layerfs_protocol::sdk::SdkValue;
@@ -679,6 +424,380 @@ mod q78_settle_attempt_and_last_op {
             "completing the same call must clear its last_op: {:?}",
             after_same.to_record()
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// The settle core on Store records (stopfix J1): A3, B3, D2, and the
+/// `project.init` A4 path.
+mod settle_core {
+    use layerfs_home::disk::{self, paths, write_entity};
+    use layerfs_home::names::HOST_MACHINE;
+    use layerfs_home::record::intent::Op;
+    use layerfs_home::reply::outcome::refused;
+    use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+    use layerfs_store::admin::record::intent;
+    use layerfs_store::admin::record::settle::{leftovers, settle_dead, Kind};
+    use layerfs_store::admin::record::store::{StoreRecord, LAST_OP};
+    use layerfs_store::data::project::record::intent as project_intent;
+    use layerfs_store::data::project::record::project::ProjectRecord;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn new_home(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layerfs-core-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        disk::open(&root).unwrap();
+        root
+    }
+
+    /// An `op` of `name` at `phase` whose owner is gone.
+    fn dead(name: &str, phase: &str, args: SdkValue) -> SdkValue {
+        SdkValue::map([
+            ("id", SdkValue::text("op-dead")),
+            ("name", SdkValue::text(name)),
+            ("phase", SdkValue::text(phase)),
+            ("args", args),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(1)),
+            ("uncertain", SdkValue::Bool(false)),
+        ])
+    }
+
+    fn store(home: &Path, machine: &str, op: Option<SdkValue>) {
+        let mut fields = vec![
+            ("name", SdkValue::text("shop")),
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text(machine)),
+        ];
+        if let Some(op) = op {
+            fields.push(("op", op));
+        }
+        let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        write_entity(&paths::store_record(home, "shop"), &SdkValue::Map(fields)).unwrap();
+    }
+
+    /// A3: a remove that died after deleting some copies keeps the others
+    /// as `store_copy` leftovers when any lease settles it.
+    #[test]
+    fn a_dead_remove_keeps_its_undeleted_copies_as_leftovers() {
+        let home = new_home("a3");
+        let args = SdkValue::map([
+            ("leftover", SdkValue::text("box")),
+            (
+                "leftovers",
+                SdkValue::List(vec![SdkValue::text("box"), SdkValue::text("tower")]),
+            ),
+        ]);
+        store(
+            &home,
+            HOST_MACHINE,
+            Some(dead(intent::REMOVE, "remove", args)),
+        );
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(settled.op().is_none(), "{:?}", settled.to_record());
+        let mut copies: Vec<String> = leftovers(&settled)
+            .into_iter()
+            .filter(|left| left.kind == Kind::StoreCopy)
+            .map(|left| left.on)
+            .collect();
+        copies.sort();
+        assert_eq!(copies, ["box", "tower"], "{:?}", settled.to_record());
+        let on_disk = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(leftovers(&on_disk).len(), 2, "{:?}", on_disk.to_record());
+        assert_eq!(
+            on_disk
+                .field(LAST_OP)
+                .and_then(|last| last.get_text("name")),
+            Some(intent::REMOVE)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// B3: `begin` and `mark` never turn a dead `op` into `last_op`
+    /// themselves: `begin` refuses `Busy`, `mark` records nothing, and the
+    /// `op` stays for the settle core.
+    #[test]
+    fn begin_and_mark_keep_an_op_they_did_not_settle() {
+        let home = new_home("b3");
+        store(
+            &home,
+            "box",
+            Some(dead(intent::COMPACT, "build", SdkValue::Null)),
+        );
+        let refusal = intent::begin(&home, "shop", intent::COMPACT, "mark", SdkValue::Null)
+            .map(|op| op.id().to_owned())
+            .unwrap_err();
+        assert_eq!(refusal.code, "Busy", "{refusal:?}");
+        let marked = intent::mark(&home, "shop", intent::BACKUP, "check", SdkValue::Null).unwrap();
+        assert!(marked.is_none());
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(
+            record.op().map(|op| op.id().to_owned()).as_deref(),
+            Some("op-dead")
+        );
+        assert!(record.field(LAST_OP).is_none(), "{:?}", record.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// D3: a worker relays a progress event per byte batch; the record is
+    /// written once per phase, however many events report it.
+    #[test]
+    fn a_phase_is_written_once_however_many_events_report_it() {
+        let home = new_home("d3");
+        store(&home, HOST_MACHINE, None);
+        let mut op = intent::begin(&home, "shop", intent::COMPACT, "mark", SdkValue::Null).unwrap();
+        let record = paths::store_record(&home, "shop");
+        let inode = || std::fs::metadata(&record).unwrap().ino();
+        intent::advance(&home, "shop", &mut op, "build").unwrap();
+        let written = inode();
+        for _ in 0..5 {
+            intent::advance(&home, "shop", &mut op, "build").unwrap();
+        }
+        assert_eq!(inode(), written, "a repeated phase rewrote the record");
+        intent::advance(&home, "shop", &mut op, "verify").unwrap();
+        assert_ne!(inode(), written, "a new phase is written");
+        let now = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(
+            now.op().map(|op| op.phase().to_owned()).as_deref(),
+            Some("verify")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A4: a worker Init that lost its answer at `send` must record its
+    /// copy `init_staged` before its entry goes. When that record cannot be
+    /// written, the entry stays (its `op` uncertain, for the next call) and
+    /// the failure is answered beside the Init's own `Unknown`, which it
+    /// never replaces (stopfix v1 item 1).
+    #[test]
+    fn a_staged_copy_that_cannot_be_recorded_keeps_the_init_entry() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            println!("NOT_RUN: a read-only folder does not stop uid 0");
+            return;
+        }
+        let home = new_home("a4");
+        store(&home, HOST_MACHINE, None);
+        let args = SdkValue::map([("folder", SdkValue::text("/src"))]);
+        project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
+        let args = SdkValue::map([
+            ("folder", SdkValue::text("/src")),
+            ("machine", SdkValue::text("box")),
+            ("copy", SdkValue::text("c1")),
+        ]);
+        project_intent::phase_with(&home, "shop", "p", "send", args).unwrap();
+        let dir = paths::store_dir(&home, "shop");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let lost: Result<(), SdkRefusal> = Err(refused("Unknown", "the answer was lost"));
+        let settled = project_intent::settle_init(&home, "shop", "p", lost, false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let refusal = settled.expect_err("the Init's refusal");
+        assert_eq!(refusal.code, "Unknown", "{refusal:?}");
+        let settle = refusal
+            .detail
+            .get("settle")
+            .unwrap_or_else(|| panic!("the failed record was dropped: {refusal:?}"));
+        assert!(settle.get_text("message").is_some(), "{refusal:?}");
+        let entry = ProjectRecord::read(&home, "shop", "p")
+            .unwrap()
+            .expect("the entry stays");
+        let op: Op = entry.op().expect("the Init's op stays");
+        assert!(op.uncertain() && !op.mine(), "{:?}", entry.to_record());
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert!(leftovers(&record).is_empty(), "{:?}", record.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// The one cleanup entry point (stopfix J2) with its idle check (C2) and
+/// its rule that an entry leaves the record only once its bytes are gone (F6).
+mod clean_entry {
+    use layerfs_home::disk::{self, paths, write_entity};
+    use layerfs_home::names::HOST_MACHINE;
+    use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+    use layerfs_store::admin::record::intent;
+    use layerfs_store::admin::record::leftovers::{self, Caller};
+    use layerfs_store::admin::record::settle::{leftovers as entries, Kind};
+    use layerfs_store::admin::record::store::StoreRecord;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn new_home(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layerfs-clean-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        disk::open(&root).unwrap();
+        root
+    }
+
+    /// Store `shop` on machine `machine`, its `leftovers` one `kind` entry on `on`.
+    fn store(home: &Path, machine: &str, kind: &str, on: &str) {
+        let left = SdkValue::map([
+            ("kind", SdkValue::text(kind)),
+            ("on", SdkValue::text(on)),
+            ("by", SdkValue::text("op-gone")),
+            ("at", SdkValue::Int(1)),
+        ]);
+        let fields = [
+            ("name", SdkValue::text("shop")),
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text(machine)),
+            ("leftovers", SdkValue::List(vec![left])),
+        ];
+        let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        write_entity(&paths::store_record(home, "shop"), &SdkValue::Map(fields)).unwrap();
+    }
+
+    /// The cleanup a maintenance call runs before its own work, its users
+    /// the Store's leases.
+    fn clean(home: &Path) {
+        cleaned(home, None).expect("a failed delete is not the call's answer");
+    }
+
+    fn cleaned(home: &Path, stop: Option<&AtomicBool>) -> Result<(), SdkRefusal> {
+        let caller = Caller::before(layerfs_store::LEASES);
+        leftovers::clean(home, "shop", caller, stop)
+    }
+
+    /// The `failed` lines of the home's `log/sweep.jsonl`.
+    fn failed_lines(home: &Path) -> Vec<String> {
+        let text =
+            std::fs::read_to_string(paths::log_dir(home).join("sweep.jsonl")).unwrap_or_default();
+        text.lines()
+            .filter(|line| line.contains("\"failed\""))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// C2: a delete writes a `store.move` `op`, which refuses every new
+    /// lease until it ends; while another live process holds the Store the
+    /// delete never starts, the entry stays for a later call, and the
+    /// holder's next lease is admitted.
+    #[test]
+    fn a_second_live_lease_keeps_the_delete_from_starting() {
+        let home = new_home("c2");
+        let incoming = partial(&home);
+        let mut holder = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let leases = paths::lease_dir(&home, "shop");
+        disk::private_dir(&leases).unwrap();
+        let lease = leases.join(holder.id().to_string());
+        std::fs::write(&lease, format!("{}\n", disk::now_ms())).unwrap();
+        clean(&home);
+        let admitted = layerfs_store::admin::open::lease::hold(&home, "shop").map(drop);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert!(
+            incoming.exists(),
+            "the delete ran while process {} held the Store",
+            holder.id()
+        );
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert!(record.op().is_none(), "{:?}", record.to_record());
+        let left: Vec<Kind> = entries(&record).into_iter().map(|l| l.kind).collect();
+        assert_eq!(left, [Kind::Partial], "{:?}", record.to_record());
+        admitted.expect("a lease is admitted after the cleanup");
+        assert!(
+            failed_lines(&home)
+                .iter()
+                .any(|line| line.contains("partial")),
+            "no sweep.jsonl line says the delete did not run: {:?}",
+            failed_lines(&home)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// F6: a restore folder the sweep could not remove keeps the Store's
+    /// `restore_staging` entry, and `sweep.jsonl` says why.
+    #[test]
+    fn a_restore_folder_left_on_disk_keeps_its_entry() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            println!("NOT_RUN: a read-only folder does not stop uid 0");
+            return;
+        }
+        let home = new_home("f6");
+        store(&home, HOST_MACHINE, "restore_staging", HOST_MACHINE);
+        let staging = home.join("store").join(".restore-left");
+        disk::private_dir(&staging).unwrap();
+        std::fs::write(staging.join("lock"), b"").unwrap();
+        let stuck = staging.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        clean(&home);
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            stuck.join("store.sqlite").exists(),
+            "the folder's bytes went"
+        );
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        let left: Vec<Kind> = entries(&record).into_iter().map(|l| l.kind).collect();
+        assert_eq!(left, [Kind::RestoreStaging], "{:?}", record.to_record());
+        assert!(
+            failed_lines(&home)
+                .iter()
+                .any(|line| line.contains(".restore-left")),
+            "no sweep.jsonl line names the folder left: {:?}",
+            failed_lines(&home)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The partial copy a move to `HOST_MACHINE` left, for a Store on `box`.
+    fn partial(home: &Path) -> PathBuf {
+        store(home, "box", "partial", HOST_MACHINE);
+        let mut incoming = paths::store_file(home, "shop").into_os_string();
+        incoming.push(".incoming");
+        let incoming = PathBuf::from(incoming);
+        std::fs::write(&incoming, b"partial copy").unwrap();
+        incoming
+    }
+
+    /// S2: a stop raised before a delete is the answer, and nothing is
+    /// deleted or written.
+    #[test]
+    fn a_raised_stop_deletes_nothing() {
+        let home = new_home("s2");
+        let incoming = partial(&home);
+        let stop = AtomicBool::new(true);
+        let refusal = cleaned(&home, Some(&stop)).unwrap_err();
+        assert_eq!(refusal.code, "Stopped", "{refusal:?}");
+        assert!(incoming.exists(), "a stopped cleanup deleted the copy");
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert!(record.op().is_none(), "{:?}", record.to_record());
+        assert_eq!(entries(&record).len(), 1, "{:?}", record.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An operation that holds the Store (here this process's own) is the
+    /// cleanup's answer, `Busy`, and no restore folder is swept.
+    #[test]
+    fn a_held_store_is_refused_and_nothing_is_swept() {
+        let home = new_home("held");
+        store(&home, HOST_MACHINE, "restore_staging", HOST_MACHINE);
+        let staging = home.join("store").join(".restore-ended");
+        disk::private_dir(&staging).unwrap();
+        std::fs::write(staging.join("lock"), b"").unwrap();
+        intent::begin(&home, "shop", intent::COMPACT, "mark", SdkValue::Null).unwrap();
+        let refusal = cleaned(&home, None).unwrap_err();
+        assert_eq!(refusal.code, "Busy", "{refusal:?}");
+        assert!(staging.is_dir(), "a held Store's cleanup swept a folder");
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(entries(&record).len(), 1, "{:?}", record.to_record());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

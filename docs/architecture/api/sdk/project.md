@@ -274,13 +274,21 @@ size }` (`size` the bytes written); the long form adds `dir_count`,
 `destination` must be absent or an empty real folder, outside the home, with
 an existing parent. Everything is written into a private `0700` staging
 folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
-an exclusive `flock`, owner identity and `(dev, ino)`, then renamed onto it once
+an exclusive `flock`, owner identity and `(dev, ino)` (created and locked under
+the `export-staging` folder's own lock, which a sweep takes first; that folder
+is never removed, so concurrent exports never lose it), then renamed onto it once
 complete; any cooperative failure removes this call's staging folder, and a
 killed export's verified staging folder is swept on the next `project.export`
 or Store maintenance call without touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
 Progress events are `{phase, done, total}`: `prepare`, `export` and
-`finalize`, `done` the bytes written so far and `total` null; `finalize`
+`finalize`, `done` the bytes written so far and `total` the pinned node's
+recorded logical bytes (one record read, no prescan; a worker sends it in
+its `prepare` event). `total` is an estimate until `finalize`: a hard
+link's bytes are written once per path, so the export can exceed it and
+`total` follows `done` up (never below it); hidden paths are skipped, so
+the export can end below it; `finalize` sends `done == total`, the bytes
+written. `finalize`
 comes only once the folder is in place, and `export` events come at most
 every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs)).
 
@@ -320,10 +328,10 @@ Export only reads history: a lost reply changes nothing in the Store.
 
 ```console
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":14}
+{"phase":"export","done":0,"total":14}
+{"phase":"export","done":14,"total":14}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 ```
 

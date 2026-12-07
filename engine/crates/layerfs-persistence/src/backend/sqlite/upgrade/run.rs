@@ -322,6 +322,10 @@ fn transaction(
             r.get(0)
         })
         .map_err(|e| error(e, "reading the binding"))?;
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterCheck", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
     context.cancelled()?;
 
     phase("convert");
@@ -330,11 +334,19 @@ fn transaction(
         .ok_or_else(|| {
             UpgradeError::Failed("verify: no frozen target for the live schema".to_owned())
         })?;
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterConvert", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
 
     phase("verify");
     context.cancelled()?;
     verify::verify(connection, &before, &expected, context.user_version)?;
     context.cancelled()?;
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterVerify", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
 
     // The point of no return: the watcher stops before COMMIT and cancel is
     // not read again.
@@ -355,6 +367,10 @@ fn transaction(
             other => UpgradeError::Unknown(format!("COMMIT: {other:?}")),
         });
     }
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterCommit", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
     Ok(Done::Committed {
         before: format_before,
         after: SQLITE_LATEST,

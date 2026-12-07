@@ -5,7 +5,11 @@
 //! in a trickle fails the request instead of holding it; MinIO's largest
 //! object is what one multipart upload carries, and a part may not exceed
 //! the provider's request limit; a 403 sent before the server stops
-//! reading the body is that refusal, not an uncertain outcome.
+//! reading the body is that refusal, not an uncertain outcome. A stop
+//! (layerfs-project#224 A1) between parts still sends the abort and answers
+//! `Stopped`; a stop after a request's last body byte does not hide it.
+use layerfs_home::reply::events::Stop;
+use layerfs_store::backup::bucket::progress::{self, Progress};
 use layerfs_store::backup::s3_api::{part_size, S3Client, S3Config, MAX_PART, MAX_PARTS};
 use layerfs_store::backup::{
     bucket::{Credentials, Driver, Metadata, RemoteError},
@@ -14,7 +18,9 @@ use layerfs_store::backup::{
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,19 +47,30 @@ struct Script {
     put: Act,
 }
 
+/// The request lines a server read, in order.
+type Log = Arc<Mutex<Vec<String>>>;
+
 fn server(script: Script) -> String {
+    server_logged(script).0
+}
+
+/// A server that also records each request line it reads.
+fn server_logged(script: Script) -> (String, Log) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let log = Log::default();
+    let served = Arc::clone(&log);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
-            thread::spawn(move || serve(stream, script));
+            let log = Arc::clone(&served);
+            thread::spawn(move || serve(stream, script, &log));
         }
     });
-    endpoint
+    (endpoint, log)
 }
 
-fn serve(stream: TcpStream, script: Script) {
+fn serve(stream: TcpStream, script: Script, log: &Log) {
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
@@ -73,6 +90,7 @@ fn serve(stream: TcpStream, script: Script) {
             }
         }
         let line = head.lines().next().unwrap().to_owned();
+        log.lock().unwrap().push(line.clone());
         let length: u64 = head
             .lines()
             .find_map(|l| {
@@ -162,6 +180,51 @@ fn upload(client: S3Client, path: PathBuf) -> Result<(), RemoteError> {
     let (done, result) = channel();
     thread::spawn(move || {
         let _ = done.send(client.upload_file("obj", &path, None, &Metadata::new()));
+        let _ = std::fs::remove_file(&path);
+    });
+    result
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the upload did not end within 30 s")
+}
+
+/// Raises its stop once `after` request-body bytes were written: the stop
+/// lands right after a write, at a byte count the test chooses.
+pub(crate) struct StopAfter {
+    sent: AtomicU64,
+    after: u64,
+    stop: Stop,
+}
+
+impl Progress for StopAfter {
+    fn begin(&self, _: &'static str, _: Option<u64>) {}
+    fn add(&self, bytes: u64) {
+        if self.sent.fetch_add(bytes, Ordering::SeqCst) + bytes >= self.after {
+            self.stop.request();
+        }
+    }
+    fn pieces(&self, _: u64, _: u64) {}
+}
+
+/// Runs `work` on this thread with a stop raised once `after` body bytes
+/// were written.
+pub(crate) fn stopping_after<T>(after: u64, work: impl FnOnce() -> T) -> T {
+    let stop = Stop::new();
+    let reports = Arc::new(StopAfter {
+        sent: AtomicU64::new(0),
+        after,
+        stop: stop.clone(),
+    });
+    progress::observe_stoppable(reports, stop, work)
+}
+
+/// [`upload`] with a stop raised once `after` body bytes were written.
+fn upload_stopped_after(client: S3Client, path: PathBuf, after: u64) -> Result<(), RemoteError> {
+    let (done, result) = channel();
+    thread::spawn(move || {
+        let outcome = stopping_after(after, || {
+            client.upload_file("obj", &path, None, &Metadata::new())
+        });
+        let _ = done.send(outcome);
         let _ = std::fs::remove_file(&path);
     });
     result
@@ -282,5 +345,54 @@ fn a_refusal_sent_before_the_body_is_read_is_definite() {
     assert!(
         matches!(&error, RemoteError::Refused { status: 403, code } if code == "AccessDenied"),
         "{error:?}"
+    );
+}
+
+#[test]
+fn a_stop_after_a_part_sends_the_abort_and_answers_stopped() {
+    let (endpoint, log) = server_logged(OK);
+    // 16 MiB in 5 MiB parts; the stop lands as part 1's last byte is written
+    let error = upload_stopped_after(
+        client(&endpoint, Duration::from_secs(5), 5 * MIB),
+        file("stop-part", 16 * MIB),
+        5 * MIB,
+    )
+    .unwrap_err();
+    assert!(matches!(error, RemoteError::Stopped), "{error:?}");
+    let lines = log.lock().unwrap().clone();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("DELETE ") && line.contains("uploadId=u1")),
+        "no abort was sent: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("partNumber=2")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("POST ") && line.contains("uploadId=")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_stop_after_the_last_body_byte_does_not_hide_the_upload() {
+    let (endpoint, log) = server_logged(OK);
+    // one PUT of exactly 8 MiB; the stop lands after its last write, when
+    // the server holds the whole body and stores the object
+    let outcome = upload_stopped_after(
+        client(&endpoint, Duration::from_secs(5), 64 * MIB),
+        file("stop-last", 8 * MIB),
+        8 * MIB,
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let lines = log.lock().unwrap().clone();
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with("PUT ")).count(),
+        1,
+        "{lines:?}"
     );
 }

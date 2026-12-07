@@ -149,7 +149,7 @@ These are not calls and are not in the matrix.
 | a client with a LayerFS root and folder scope | `client({ root, scope })`, frozen | `--scope`, `--scope-project`, `--scope-branch`; the root is `LAYERFS_ROOT` only |
 | the module-level default client | `layerfs.<family>` | — |
 | `close` | `close()` | none: the command closes its idle Stores after every call |
-| the error | `LayerFSError { code, message, fix, detail }` and the next-call fields | JSON `{ error, message, fix, … }` on stderr (`detail` with `--detail`), exit 125 (`130` for `Stopped`) |
+| the error | `LayerFSError { code, message, fix, detail }` and the next-call fields | JSON `{ error, message, fix, … }` on stderr (`detail` with `--detail`), exit 125 (`130` for `Stopped`; `3` when a second signal ends the process before its answer is written in full) |
 | `--text`, `--from`, `--NAME-from`, `-m`, `--password-stdin`, `--key-stdin` | — | readable output; content, JSON and text options from a file; `-m` is `--message`; a secret from stdin |
 | `layerfs worker` | — | serve a machine's worker |
 

@@ -86,10 +86,14 @@ pub fn step_observed(
         }
         Executor::Worker(worker) => {
             let stop = events.stop().clone();
+            // a delete, once sent, runs to its end on the worker: no event
+            // of it answers `Stopped`, which would report a deleted copy as
+            // kept (S2, B4)
+            let stoppable = !matches!(frame.step, StoreStep::Retire | StoreStep::Remove);
             let (saw_final, result) = events.run_phased(Some(phase), |tx| {
                 let mut saw_final = false;
                 let mut on_event = |event: SdkValue| -> Result<()> {
-                    if stop.requested() {
+                    if stoppable && stop.requested() {
                         return Err(stopped(Some(phase), false, None));
                     }
                     if let Some(p) = event.get("progress") {

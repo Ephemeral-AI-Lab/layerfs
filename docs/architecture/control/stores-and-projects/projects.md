@@ -71,7 +71,21 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Progress | `{phase, done, total}`: `check`, `send` (bytes, worker route only), `install`, `record` | same |
 | Lease | this process holds the Store's lease for the whole Init, on every route | same |
 | Lost answer | `Unknown`; the home gains no record (`project list` does not show it; the Store may hold it) | same |
+| Stop on the worker route | read before the Init request is sent: `Stopped { phase: install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
 | PostgreSQL | the schema's URL is the call's and never stored | [`postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
+
+A dead Init `op` is settled by the next write or maintenance call through
+the settle core ([`record/settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)
+`settle_project`): the Store's list is read once with no lock held (forking
+`main` if it is missing), and the entry is completed or removed under the
+home's lock only if it did not change meanwhile, else `Conflict`. A worker
+Init whose host caller died but which still reads its copy holds it: the
+worker's `project.settle` answers `held`, and the settle refuses `Busy` and
+keeps the `op` and the copy. The copy of an Init that did not reach the Store
+is recorded `init_staged` before its entry goes; when that record cannot be
+written the entry stays (its `op` uncertain) and the call answers the
+failure. `project delete` answers `entry_removed` only when it removed an
+entry; a staged copy it cleaned alone leaves its refusal.
 
 ## Folder copy to a worker (`send.rs`, `parts.rs`, `tree.rs`, `staged.rs`)
 
@@ -126,7 +140,7 @@ process, SQLite behind a worker
 | --- | --- | --- |
 | Destination | absolute; no `.` or `..` components; absent with a real parent directory, or an existing empty real directory | [`export/destination.rs`](../../../../control/crates/layerfs-store/src/data/project/export/destination.rs) |
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
-| Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json`; removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when killed | same |
+| Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json` (its file created and locked under the folder's own lock, which a sweep takes before touching a `.tmp-<id>`; the folder is never removed while exports may use it); removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when killed | same |
 | Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `write_exported` |
 | Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |

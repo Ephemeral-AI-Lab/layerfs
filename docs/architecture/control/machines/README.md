@@ -163,7 +163,7 @@ through `with_worker`, where running with no worker hello is `broken`
 | Host machine's daemon not there (recorded, or the default) | `Unavailable` before any launch, naming `layerfs machine update <host> --daemon <path>`; `fix` that line with the first of `own_daemons` that is a file, else none | [`deploy.rs`](../../../../control/crates/layerfs-sandbox/src/deploy.rs) `daemon` |
 | Bundle lacks `layerfs`, `layerfs-daemon` or `layerfs-sandbox-helper`, or hash not hex | `InvalidInput`, `missing: bundle:<name>` | [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs) `check_bundle` |
 | Errors | one `Code`: `Exists`, `InUse`, `Unsupported`, `Unavailable`, `Denied`, `Failed`, `Unknown`, `InvalidInput`, `NotFound`; with `missing` and `vm_exists` | [`error.rs`](../../../../control/crates/layerfs-machine/src/platform/error.rs) |
-| Live `op` / dead uncertain `create` or `remove` `op` / dead `start` or `stop` `op` | `Busy` / `Unresolved` / settled into `last_op` on next write (`Op::last_op`) | [`machine.rs`](../../../../control/crates/layerfs-machine/src/record/machine.rs), [`settle.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/settle.rs) |
+| Live `op` / dead uncertain `create` or `remove` `op` / dead `start` or `stop` `op` | `Busy` / `Unresolved` / settled into `last_op` on next write (`Op::last_op`) through the settle core: decided once (`create`/`remove` by one provider probe outside the home lock) and written once under it only if the record did not change, else `Conflict` | [`machine.rs`](../../../../control/crates/layerfs-machine/src/record/machine.rs), [`settle.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/settle.rs) |
 
 ## Demonstration
 

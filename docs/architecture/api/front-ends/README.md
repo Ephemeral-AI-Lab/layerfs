@@ -42,7 +42,7 @@ call's events.
 
 | Front end | Turns its input into | Library entry | Answer | Source |
 | --- | --- | --- | --- | --- |
-| `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_scoped` | one JSON line on stdout; a refusal as JSON on stderr, exit 125 (`130` for `Stopped`) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
+| `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_scoped` | one JSON line on stdout; a refusal as JSON on stderr, exit 125 (`130` for `Stopped`; `3` when a second signal ends it before its answer is written) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
 | Node | positionals, then an options object | `call_json` | a resolved value, or a thrown `LayerFSError` | [bindings](bindings.md#layerfs-node) |
 | MCP | one tool per call in a launch profile | the Node binding | a JSON text block, or `isError` | [MCP](mcp.md) |
 
@@ -95,7 +95,7 @@ unknown call suggests the closest one in its family
 | --- | --- | --- |
 | default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
-| `--progress` | the 19 with `on_progress` | a status line on a terminal stderr, else one JSON line per event on stderr; `LAYERFS_PROGRESS_JSON` forces JSON lines |
+| `--progress` | the 19 with `on_progress` | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
 | `--stream`, `--stream=true`, `--stream=false` | `workspace exec` | Bare `--stream` and `--stream=true` pass through output events and suppress the result. Omitting the flag or passing `--stream=false` prints the buffered result in the selected format. Invalid values exit 2. The command’s exit code applies in both output modes (1 outside 0–255, 0 when absent). |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |
 
@@ -142,7 +142,7 @@ nine `quiet` calls write none.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold or `backup test-write` answered `ok: false`; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`); 130 stopped (`Stopped` on the first `SIGINT`/`SIGTERM` for a stoppable call); a second `SIGINT`/`SIGTERM` before the call answers exits immediately with `128 + signal` and no output | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED`, `STOPPED`, [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs), [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
+| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold or `backup test-write` answered `ok: false`; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`); 130 stopped (`Stopped` on the first `SIGINT`/`SIGTERM` for a stoppable call); 3 outcome unknown: a second `SIGINT`/`SIGTERM` before the answer is written in full (the call running, `layerfs_api::close`, or the answer's write blocked or partial) exits at once with 3, never 130; once the answer is written a second signal changes neither the code nor the output (owner decision I2) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED`, `STOPPED`, `UNKNOWN`, [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs), [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stdout cannot be written after the call | 125; the call was made and its effects stay; nothing is repeated | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stderr cannot be written | the line is lost; the exit stays the outcome's | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) `diagnostic` |
 | `workspace exec`: a command exiting 2 or 125 | same exit as a usage error or refusal; stderr tells them apart | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |

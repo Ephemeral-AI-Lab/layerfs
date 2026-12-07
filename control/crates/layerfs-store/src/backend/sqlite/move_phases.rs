@@ -11,11 +11,12 @@ use crate::admin::record::intent;
 use crate::admin::record::settle::{self, Kind, Leftover};
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
+use crate::admin::stage::stage;
 use crate::backend::sqlite::family::{
     advance_stop, begin_maintenance_stoppable, ended_with, progress, settle_stoppable,
     step_observed, step_on,
 };
-use crate::backend::sqlite::move_leftover::retired_stoppable;
+use crate::backend::sqlite::move_leftover::retired;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::Related;
@@ -124,14 +125,21 @@ fn transfer(
             if let Some(op) = &written {
                 let from = op.args().get_text("from").unwrap_or("");
                 let to = op.args().get_text("to").unwrap_or("");
+                // a copy already deleted is never reported as kept (S2)
+                let gone = refusal.detail.get("retired") == Some(&SdkValue::Bool(true));
+                let source = if gone {
+                    format!("source copy on {from} was retired, its record not updated")
+                } else {
+                    format!("source copy on {from} was not retired")
+                };
                 refusal.message = format!(
                     "{verb}, {phase}: Store {name} is now on {to} (authority switched to {to}; \
-                     source copy on {from} was not retired: {})",
+                     {source}: {})",
                     refusal.message
                 );
                 refusal.detail = with_field(refusal.detail, "authority", SdkValue::text(to));
                 refusal.detail = with_field(refusal.detail, "source", SdkValue::text(from));
-                refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(false));
+                refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(gone));
                 refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
                 return refusal;
             }
@@ -200,7 +208,8 @@ fn run(
     // first the copy an ended move left, which this call clears
     at(
         "check",
-        super::move_leftover::resolve(&home, name, target, related),
+        super::move_leftover::resolve(&home, name, related, Some(&stop_flag))
+            .map_err(|r| stop_check(r, record.sqlite_machine())),
     )?;
     let record = at("check", StoreRecord::of(&home, name))?;
     at("check", record.unheld())?;
@@ -215,7 +224,6 @@ fn run(
         held_now(&home, name, related, worker.as_ref(), Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
-    at("check", settle::clean_init_staged_best_effort(&home, name))?;
     crate::data::project::export::sweep_dead_staging(&home, name, record.binding());
     at(
         "check",
@@ -263,6 +271,7 @@ fn run(
         settle_stoppable(&home, name, related, op, Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
+    stage!("store.move", "AfterCheck", events.stopped());
     phases(
         &home,
         events,
@@ -459,6 +468,7 @@ fn phases(
         ),
     )?;
     let total = snapshot.get_int("bytes").unwrap_or(0) as u64;
+    stage!("store.move", "AfterSnapshot", events.stopped());
     // send, in pieces through this process
     let mut offset = 0u64;
     enter(&home, events, op, name, "send", from, Some((0, total)))?;
@@ -496,6 +506,7 @@ fn phases(
         )?;
         offset += len;
         progress(events, "send", Some((offset, total)));
+        stage!("store.move", "DuringSend", events.stopped());
         if events.stopped() {
             return Err(stop_here("send", false, from));
         }
@@ -503,6 +514,7 @@ fn phases(
             break;
         }
     }
+    stage!("store.move", "AfterSend", events.stopped());
     // verify, install
     enter(&home, events, op, name, "verify", from, None)?;
     if events.stopped() {
@@ -526,6 +538,7 @@ fn phases(
             &StepFrame::on(name, digest),
         ),
     )?;
+    stage!("store.move", "AfterVerify", events.stopped());
     if events.stopped() {
         return Err(stop_here("install", false, from));
     }
@@ -547,6 +560,7 @@ fn phases(
             &StepFrame::on(name, StoreStep::Install),
         ),
     )?;
+    stage!("store.move", "AfterInstall", events.stopped());
     // record: the Store is on `to` from here on. The same write records
     // that the source's copy is not yet retired and keeps `op`, certain, at
     // retire while it is: a retire that does not finish leaves a Store in
@@ -568,6 +582,7 @@ fn phases(
         ("heads", snapshot.get("heads").cloned().unwrap_or_default()),
         ("retired", SdkValue::Bool(false)),
     ]);
+    stage!("store.move", "BeforeRecord", events.stopped());
     *op = op.clone().at("retire");
     let retiring = with_field(op.to_record().clone(), "uncertain", SdkValue::Bool(false));
     at(
@@ -598,6 +613,7 @@ fn phases(
             record.with(op::FIELD, retiring.clone()).write(&home)
         })(),
     )?;
+    stage!("store.move", "AfterRecord", events.stopped());
     // retire the source's copy: the file in this process's home, on a
     // machine whose calls run here (its folder holds the home's records), or the Store's whole folder under a worker's root,
     // with the project entries a worker keeps there
@@ -621,12 +637,14 @@ fn phases(
             &StepFrame::on(name, retire),
         ),
     )?;
-    map_step(
-        "retire",
-        true,
-        to,
-        retired_stoppable(&home, name, op.id(), Some(events.stop_flag())).map(|()| SdkValue::Null),
-    )?;
+    stage!("store.move", "AfterRetire", events.stopped());
+    // the source's copy is gone: no stop is read from here on, and the
+    // bookkeeping that says so runs to its end (S2, B4); a record that
+    // cannot be written still answers that the copy was retired
+    retired(&home, name, op.id()).map_err(|mut refusal| {
+        refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(true));
+        ("retire", refusal)
+    })?;
     Ok(SdkValue::map([
         ("moved_bytes", SdkValue::Int(total as i64)),
         ("outcome", SdkValue::text("moved")),

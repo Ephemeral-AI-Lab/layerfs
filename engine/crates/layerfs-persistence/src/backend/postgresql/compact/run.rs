@@ -460,48 +460,6 @@ pub(crate) fn prepare_working_rows(
     Ok(())
 }
 
-/// True while the schema holds an Init or merge working row. Admission
-/// already refuses a live Init/merge intent; this catches leftover rows of
-/// an operation whose intent was lost, which Phase C must not wipe silently.
-#[allow(dead_code)]
-pub(crate) fn unfinished_work(session: &Arc<Session>, schema: &str) -> HistoryResult<bool> {
-    stage(session, |tx| {
-        for table in [
-            "merge_operation",
-            "merge_record",
-            "init_operation",
-            "init_entry",
-            "init_host_file",
-        ] {
-            let name = format!("{schema}.{table}");
-            let rows = tx.query(
-                "SELECT (to_regclass($1) IS NOT NULL)::int",
-                vec![Param::Text(name.clone())],
-            )?;
-            if rows
-                .first()
-                .map(|row| row.get::<i64>(0))
-                .transpose()?
-                .unwrap_or(0)
-                == 0
-            {
-                continue;
-            }
-            let rows = tx.query(&format!("SELECT count(*) FROM {name}"), Vec::new())?;
-            if rows
-                .first()
-                .map(|row| row.get::<i64>(0))
-                .transpose()?
-                .unwrap_or(0)
-                > 0
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
-}
-
 /// Runs one §8 PostgreSQL Store compaction on this Store's session.
 impl PostgresHandles {
     /// Runs one §8 PostgreSQL Store compaction on this Store's session.

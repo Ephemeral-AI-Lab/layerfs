@@ -257,7 +257,8 @@ fn export_fidelity_progress_and_empty_destination_on_local_sqlite() {
         .iter()
         .map(|e| {
             let p = e.get("progress").expect("progress event");
-            assert_eq!(p.get("total"), Some(&SdkValue::Null));
+            // H1: a tree with no hard link or hidden path: exact throughout
+            assert_eq!(p.get_int("total"), res.get_int("size"), "{e:?}");
             p.get_text("phase").unwrap().to_owned()
         })
         .collect();

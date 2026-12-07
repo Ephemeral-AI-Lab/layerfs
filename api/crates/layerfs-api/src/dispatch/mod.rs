@@ -8,7 +8,8 @@
 //! `layerfs-control` by layerfs-project#107, laid out by #828.
 //! The 83 entries in ten families live beside it (`families/`), one folder
 //! per family and one file per call; each function here that needs them
-//! takes that list.
+//! takes that list, except the public entry points (`run/entry.rs`), which
+//! bind it for the front ends.
 pub mod answer;
 mod context;
 pub mod guard;

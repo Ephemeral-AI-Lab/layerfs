@@ -280,7 +280,9 @@ impl Call {
         }
     }
 
-    /// This call's ordered progress phases.
+    /// This call's ordered progress phases. Where the engines run different
+    /// phases (`store.compact`, `store.upgrade`) they are a sqlite Store's; the
+    /// PostgreSQL lists are in `errors-and-events.md`.
     pub const fn phases(self, phases: &'static [Phase]) -> Self {
         Call { phases, ..self }
     }

@@ -2221,8 +2221,14 @@ layerfs machine tree <machine> [--full]            # list, no probes; also sandb
   (planned, Ephemeral-AI-Lab/layerfs#897); leftover network links and
   Docker volume labels are in `machine get --with live` (`network`,
   `volumes`); a SQLite Store's operator-audit rows in `store get --with
-  live` (`gc_audit`). Leftovers of interrupted operations are in no
-  doctor's answer: LayerFS removes them itself (see [`home`](#home-6)).
+  live` (`gc_audit`).
+- **Leftovers of interrupted operations.** LayerFS removes them itself at
+  fixed points of later calls (see [`home`](#home-6)); `store doctor`
+  reports what is still there as the warning `store.leftovers` (an ended
+  operation whose process is gone, with its phase, and each leftover with
+  its kind, machine and size) and deletes nothing: `layerfs store compact
+  <store>` cleans them, as a move, upgrade, backup or restore of the Store
+  does first. No other doctor reports them.
 - `--text` prints one line per node that is not `ok`, with its fix, then
   the counts.
 - **Exit.** 0 once the report is made, whatever it finds; with `--fail-on

@@ -1,5 +1,6 @@
 //! The folder driver and the pieces layout: whole files, ranged reads,
-//! pieces with a manifest, verification and stale-piece cleanup.
+//! pieces with a manifest, verification and stale-piece cleanup; a stopped
+//! upload frees its name (layerfs-project#224 A2).
 use layerfs_store::backup::bucket::pieces::{self, piece_name, Manifest, Piece};
 use layerfs_store::backup::bucket::{Driver, Limits, Metadata, RemoteError, Span};
 use layerfs_store::backup::providers::local_folder::LocalFolder;
@@ -108,6 +109,38 @@ fn folder_driver_whole_ranged_stat_delete() {
             max: 100
         })
     ));
+}
+
+#[test]
+fn a_stopped_upload_frees_its_name_and_leaves_no_metadata() {
+    let root = scratch("stopped");
+    let remote = folder(&root, 1 << 30, 1 << 30);
+    let size = 9 << 20;
+    fs::write(root.join("file"), bytes(size, 5)).unwrap();
+    let metadata = Metadata::from([("purpose".to_owned(), "test".to_owned())]);
+    // the stop lands after the first buffer; the driver sees it mid-data
+    let stopped = crate::outcomes::stopping_after(256 << 10, || {
+        remote.upload_file("a/b.bin", &root.join("file"), None, &metadata)
+    });
+    assert!(matches!(stopped, Err(RemoteError::Stopped)), "{stopped:?}");
+    // the stopped upload leaves no claim, and no metadata naming missing data
+    let held = root.join("remote");
+    for left in [
+        "objects/a/b.bin.uploading",
+        "metadata/a/b.bin.uploading",
+        "metadata/a/b.bin",
+    ] {
+        assert!(!held.join(left).exists(), "{left} remains");
+    }
+    assert_eq!(remote.stat("a/b.bin").unwrap(), None);
+    // the same name takes the next upload
+    remote
+        .upload_file("a/b.bin", &root.join("file"), None, &metadata)
+        .unwrap();
+    let stat = remote.stat("a/b.bin").unwrap().unwrap();
+    assert_eq!(stat.bytes, size as u64);
+    assert_eq!(stat.metadata, metadata);
+    assert!(!held.join("objects/a/b.bin.uploading").exists());
 }
 
 #[test]

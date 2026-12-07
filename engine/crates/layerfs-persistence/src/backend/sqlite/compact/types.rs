@@ -55,7 +55,13 @@ pub fn io_error(error: std::io::Error) -> HistoryError {
     }
 }
 
+/// A rusqlite failure as the compaction answers it. A statement the build's
+/// stop watcher interrupted is the stop's own refusal, `Stopped`; every other
+/// failure keeps the class the session gives it, stop or no stop (D4).
 pub(crate) fn db_error(error: rusqlite::Error) -> HistoryError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        return HistoryError::Stopped;
+    }
     rows::error(error).into()
 }
 

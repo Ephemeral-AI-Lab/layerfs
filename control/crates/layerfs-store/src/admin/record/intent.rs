@@ -13,7 +13,6 @@
 //! outcome is known or [`leave`] when it is not. A marker refuses no lease
 //! and no Store call (`StoreRecord::unblocked`).
 use crate::admin::record::store::{self, StoreRecord};
-use layerfs_home::disk::with_field;
 use layerfs_home::record::intent::{self, Op, Standing};
 use layerfs_home::reply::time;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -94,10 +93,10 @@ pub fn shown_as(name: &str, phase: &str, started: Option<i64>) -> SdkValue {
 
 /// Records operation `name` of this process on Store `store`, at `phase`,
 /// with `args` (what a state and the doctor need; `Null` for none), under
-/// the Store's lock. Refused `Busy` while a live process runs an operation
-/// on the Store; any dead non-fence `op` that raced in is settled to
-/// `last_op`. Answers the operation, for [`advance`], [`clear`] and
-/// [`leave`].
+/// the Store's lock. The caller settles first (`settle::touch`); any `op`
+/// still on the record refuses: `Busy` while its owner lives or the settle
+/// core could not prove it ended (S3, B3), `InUse` for a host worker's close
+/// fence. Answers the operation, for [`advance`], [`clear`] and [`leave`].
 pub fn begin(home: &Path, store: &str, name: &str, phase: &str, args: SdkValue) -> Result<Op> {
     begin_stop(home, store, name, phase, args, None)
 }
@@ -114,7 +113,7 @@ pub fn begin_stop(
 ) -> Result<Op> {
     let op = Op::begin(name, phase, args)?;
     let _store = store::lock_stoppable(home, store, stop)?;
-    let mut record = StoreRecord::of(home, store)?;
+    let record = StoreRecord::of(home, store)?;
     record.unheld()?;
     if let Some(held) = record.op() {
         if held.phase() == WORKER_CLOSE {
@@ -123,7 +122,11 @@ pub fn begin_stop(
                 format!("Store {store} has a pending host worker close fence"),
             ));
         }
-        record = record.settle_op_as(&held, "stopped", layerfs_home::disk::now_ms());
+        return Err(crate::admin::record::settle::busy(
+            store,
+            &held,
+            "its process ended and it is not settled yet",
+        ));
     }
     record
         .with(intent::FIELD, op.to_record().clone())
@@ -131,10 +134,10 @@ pub fn begin_stop(
     Ok(op)
 }
 
-/// [`begin`] that never refuses: the operation is recorded unless a live
-/// process's operation or `WORKER_CLOSE` fence is on the Store (none is
-/// answered then). A dead operation a gone process left is recorded as
-/// `last_op` and replaced.
+/// [`begin`] that never refuses: the operation is recorded unless the Store
+/// holds an `op` (a live process's, a `WORKER_CLOSE` fence, or a dead one
+/// the settle core kept: none is answered then). It never settles an `op`
+/// itself (B3).
 pub fn mark(
     home: &Path,
     store: &str,
@@ -144,15 +147,9 @@ pub fn mark(
 ) -> Result<Option<Op>> {
     let op = Op::begin(name, phase, args)?;
     let _store = store::lock(home, store)?;
-    let mut record = StoreRecord::of(home, store)?;
-    if record
-        .op()
-        .is_some_and(|held| held.standing() == Standing::Running || held.phase() == WORKER_CLOSE)
-    {
+    let record = StoreRecord::of(home, store)?;
+    if record.op().is_some() {
         return Ok(None);
-    }
-    if let Some(held) = record.op() {
-        record = record.settle_op_as(&held, "stopped", layerfs_home::disk::now_ms());
     }
     record
         .with(intent::FIELD, op.to_record().clone())
@@ -175,6 +172,11 @@ pub fn advance_stop(
     phase: &str,
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
+    // a phase already recorded is not written again, however many progress
+    // events report it (D3)
+    if op.phase() == phase {
+        return Ok(());
+    }
     let next = op.clone().at(phase);
     replace_stop(home, store, op.id(), Some(&next), stop)?;
     *op = next;
@@ -226,7 +228,12 @@ pub(crate) fn finish_with_stop(
 /// unowned and uncertain; `"Stopped"` settles `op` (at `refusal`'s phase when
 /// present) into `last_op` (`"stopped"`); any other refusal drops `op` or
 /// restores `previous`. Applies `extra` under the Store's lock on definite
-/// outcomes while `op.id()` still holds the record.
+/// outcomes while `op.id()` still holds the record. A stop's settlement waits
+/// for the Store's lock as any record write does, bounded and never stopped
+/// (B6): a holder that keeps it for a moment no longer leaves the `op` owned
+/// by this live process, which every other process would read `Running`.
+/// Only a lock still held past the bound leaves the `op` on the record,
+/// ended for this process's own reads ([`Op::end_in_process`]).
 pub(crate) fn end_refusal(
     home: &Path,
     store: &str,
@@ -248,11 +255,7 @@ pub(crate) fn end_refusal(
         op.clone().at(phase)
     });
     let result = (|| {
-        let _store = if stopped.is_some() {
-            store::lock_brief(home, store)?
-        } else {
-            store::lock(home, store)?
-        };
+        let _store = store::lock(home, store)?;
         let record = StoreRecord::of(home, store)?;
         if record.op().is_none_or(|held| held.id() != op.id()) {
             return Ok(());
@@ -307,15 +310,9 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
 /// `ready` (nothing runs). A record that cannot be written changes no
 /// outcome.
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) {
-    let left = unowned(op.clone().as_uncertain());
+    let left = op.clone().as_uncertain().unowned();
     let _ = replace(home, store, op.id(), Some(&left));
     left.log_uncertain(home, "store", store, message);
-}
-
-/// `op` with no owner: no process answers for it any more.
-fn unowned(op: Op) -> Op {
-    let fields = with_field(op.to_record().clone(), "owner", SdkValue::Null);
-    Op::decode(&fields).unwrap_or(op)
 }
 
 /// Under the Store's lock, replaces the record's `op` with `op` (`None`
@@ -341,12 +338,6 @@ pub fn replace_stop(
         op,
         store::lock_stoppable(home, store, stop)?,
     )
-}
-
-/// [`replace`] using a brief lock wait for shutdown cleanup under lock
-/// contention.
-pub(crate) fn replace_brief(home: &Path, store: &str, id: &str, op: Option<&Op>) -> Result<()> {
-    replace_locked(home, store, id, op, store::lock_brief(home, store)?)
 }
 
 fn replace_locked(

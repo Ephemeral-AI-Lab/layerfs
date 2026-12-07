@@ -1,6 +1,6 @@
 //! Runs the store node's checks in probe order.
 use super::super::Probe;
-use super::{postgresql, sqlite};
+use super::{leftovers, postgresql, sqlite};
 use crate::doctor::verdict::{Status, Verdict};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::admin::record::identity::{self, Identity};
@@ -17,6 +17,8 @@ pub const FORMAT: &str = "store.format";
 pub const MOUNT_HOLDERS: &str = "store.mount_holders";
 /// A linked bucket's backup is behind.
 pub const BACKUP: &str = "store.backup";
+/// A dead owner's `op` or a leftover waits for a maintenance call.
+pub const LEFTOVERS: &str = "store.leftovers";
 
 /// Probes Store `probe.node`.
 pub fn probe(probe: &Probe<'_>) -> Verdict {
@@ -25,7 +27,7 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
         Ok(found) => found,
         Err(verdict) => return *verdict,
     };
-    match record.store_ref() {
+    let reached = match record.store_ref() {
         Ok(StoreRef::Postgres { .. }) => postgresql::probe(probe, &record, &identity),
         Ok(StoreRef::Sqlite { .. }) => sqlite::probe(probe, &record, &identity),
         Err(refusal) => Verdict::found(
@@ -35,6 +37,14 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
         )
         .evidence(SdkValue::map([("code", SdkValue::text(&refusal.code))]))
         .no_fix("this build reads no address or machine in its record"),
+    };
+    // the last check, from the record: a warning outranks a notice
+    if !matches!(reached.status, Status::Ok | Status::Notice) {
+        return reached;
+    }
+    match leftovers::check(probe.home, &record) {
+        left if left.status == Status::Ok => reached,
+        left => left,
     }
 }
 

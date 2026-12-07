@@ -159,6 +159,9 @@ pub(super) struct StagingOwner<'a> {
 /// cleans itself up (including `0o555` subdirectories) unless committed, and
 /// tracks ownership under `store/<store>/export-staging/<id>.json` so a killed
 /// export can be swept safely without touching concurrent or unrelated folders.
+/// The tracking file is created and locked under the exports folder's lock,
+/// which a sweep takes before it touches a `.tmp-<id>`; the folder is never
+/// removed, so a concurrent export never loses it (A5).
 pub(super) struct StagingGuard {
     staging: PathBuf,
     record_path: Option<PathBuf>,
@@ -177,18 +180,31 @@ impl StagingGuard {
 
         let exports_dir = paths::store_dir(owner.home, owner.store).join(EXPORT_STAGING_DIR);
         disk::private_dir(&exports_dir)?;
+        #[cfg(feature = "store-fault")]
+        crate::admin::fault::export_race(crate::admin::fault::ExportRace::FolderReady);
+        // the folder's lock keeps a sweep off the new tracking file from its
+        // creation until it is locked: no window where a sweep can take it
+        let folder = open_folder(&exports_dir).map_err(failed)?;
+        flock::lock(&folder).map_err(failed)?;
         let tmp_path = exports_dir.join(format!(".tmp-{id}"));
         let record_path = exports_dir.join(format!("{id}.json"));
 
-        let lock_file = OpenOptions::new()
+        let created = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)
-            .map_err(failed)?;
-        let locked = match flock::try_lock(&lock_file, true) {
+            .open(&tmp_path);
+        #[cfg(feature = "store-fault")]
+        crate::admin::fault::export_race(crate::admin::fault::ExportRace::TmpCreated);
+        let locked = match &created {
+            Ok(file) => flock::try_lock(file, true),
+            Err(_) => Ok(false),
+        };
+        flock::unlock(&folder);
+        let lock_file = created.map_err(failed)?;
+        let locked = match locked {
             Ok(locked) => locked,
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
@@ -220,7 +236,6 @@ impl StagingGuard {
 
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&staging) {
             let _ = fs::remove_file(&record_path);
-            let _ = fs::remove_dir(&exports_dir);
             flock::unlock(&lock_file);
             let code = if e.raw_os_error() == Some(libc::ENOSPC) {
                 "Capacity"
@@ -275,9 +290,6 @@ impl StagingGuard {
     fn release_tracking(&mut self) {
         if let Some(path) = self.record_path.take() {
             let _ = fs::remove_file(&path);
-            if let Some(dir) = path.parent() {
-                let _ = fs::remove_dir(dir);
-            }
         }
         if let Some(lock) = self.lock_file.take() {
             flock::unlock(&lock);
@@ -297,12 +309,14 @@ impl Drop for StagingGuard {
 /// Removes dead export staging directories owned by `store` whose lock is
 /// free, owner process is gone, and `(dev, ino)` still matches the directory on disk.
 /// Unremovable directories keep their tracking record for a later attempt and
-/// never fail the current call.
+/// never fail the current call. The exports folder itself stays: another
+/// export may be about to create its tracking file in it.
 pub(crate) fn sweep_dead_staging(home: &Path, store: &str, binding: Option<&[u8]>) {
     let exports_dir = paths::store_dir(home, store).join(EXPORT_STAGING_DIR);
     let Ok(entries) = fs::read_dir(&exports_dir) else {
         return;
     };
+    let folder = open_folder(&exports_dir).ok();
     let expected_binding = match binding {
         Some(b) => Some(b.to_vec()),
         None => StoreRecord::read(home, store)
@@ -311,22 +325,37 @@ pub(crate) fn sweep_dead_staging(home: &Path, store: &str, binding: Option<&[u8]
             .and_then(|r| r.binding().map(|b| b.to_vec())),
     };
     for entry in entries.flatten() {
-        sweep_entry(&entry.path(), store, expected_binding.as_deref());
+        sweep_entry(
+            &entry.path(),
+            folder.as_ref(),
+            store,
+            expected_binding.as_deref(),
+        );
     }
-    let _ = fs::remove_dir(&exports_dir);
 }
 
-fn sweep_entry(path: &Path, store: &str, expected_binding: Option<&[u8]>) {
+fn sweep_entry(
+    path: &Path,
+    folder: Option<&fs::File>,
+    store: &str,
+    expected_binding: Option<&[u8]>,
+) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
     if name.starts_with(".tmp-") {
+        // only while no export is between creating and locking its own
+        let Some(folder) = folder else { return };
+        if !matches!(flock::try_lock(folder, true), Ok(true)) {
+            return;
+        }
         if let Ok(file) = open_for_sweep(path) {
             if matches!(flock::try_lock(&file, true), Ok(true)) {
                 let _ = fs::remove_file(path);
                 flock::unlock(&file);
             }
         }
+        flock::unlock(folder);
         return;
     }
     let Some(id) = name.strip_suffix(".json") else {
@@ -345,6 +374,14 @@ fn sweep_entry(path: &Path, store: &str, expected_binding: Option<&[u8]>) {
         let _ = fs::remove_file(path);
     }
     flock::unlock(&file);
+}
+
+/// The shared exports folder, opened for its lock.
+fn open_folder(dir: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
 }
 
 fn open_for_sweep(path: &Path) -> std::io::Result<fs::File> {

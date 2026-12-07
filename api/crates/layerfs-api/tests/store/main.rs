@@ -1,4 +1,5 @@
 mod doctor_busy;
+mod doctor_read_only;
 mod family;
 #[path = "../support/invariants.rs"]
 mod invariants;

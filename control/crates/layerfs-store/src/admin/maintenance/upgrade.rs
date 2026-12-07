@@ -5,27 +5,30 @@
 //!
 //! The call is the Store's exclusive operation (`intent::UPGRADE`):
 //! written under the home lock and the Store's lock once the Store is idle
-//! (`sqlite::family::begin`, `postgresql::family::begin`), adopting an
-//! unresolved upgrade a gone process left. Past the locks it closes this
+//! (`sqlite::family::begin`, `postgresql::family::begin`), once the settle
+//! core has turned a gone process's upgrade into `last_op`. Past the locks it closes this
 //! process's own open copy and takes the Store's lease, held for the whole
 //! run, so a move, a remove or a disconnect is refused `InUse` even if a
 //! read drops the operation. Each phase goes out as `{ progress: { phase,
 //! done: null, total: null } }` as it starts and is written to the
-//! operation. A known outcome (upgraded, current, a refusal, a cancel)
-//! drops the operation, or puts back the unresolved one it adopted when the
-//! run did not settle it; an unknown one (a lost reply) leaves it
-//! unresolved, so the Store reads `broken` `unresolved` with
-//! `layerfs store upgrade <store>` as its fix, the call that adopts it.
+//! operation ([`Follow`]): that write is not stoppable (S2, B5), so the
+//! phase the record names follows the run past a stop, which only the
+//! engine's own checks read. A known outcome (upgraded, current, a refusal) drops the
+//! operation, a cooperative stop settles it into `last_op`; an unknown one
+//! (a lost reply) leaves it uncertain with no owner, and the next call that
+//! takes the Store's record settles it into `last_op`.
 //!
 //! Where it runs follows the Store's record, as compaction's: a sqlite
 //! Store whose calls run here in this process; one on another machine in
 //! that machine's worker ([`WORKER_OP`], [`in_worker`]), the worker being
 //! of this build, with a cancel sent on a second connection
-//! ([`CANCEL_OP`]); a PostgreSQL Store from this process.
+//! ([`CANCEL_OP`], [`call_stoppable`], which a worker compaction uses
+//! too); a PostgreSQL Store from this process.
 use crate::admin::host_worker::handoff;
 use crate::admin::open::lease;
 use crate::admin::record::intent;
-use crate::admin::record::settle::{self, Caller, Settled};
+use crate::admin::record::leftovers::{self, Caller, Kinds, When};
+use crate::admin::record::settle::Kind;
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family;
@@ -77,40 +80,15 @@ fn crash_failpoint() -> Option<u32> {
     std::env::var(CRASH_FAILPOINT_ENV).ok()?.parse().ok()
 }
 
-/// How often a worker upgrade's watcher looks at the cancel flag.
+/// How often a worker run's watcher looks at the stop ([`call_stoppable`]).
 const WATCH: Duration = Duration::from_millis(25);
-
-/// The use check of a caller that reads no Sandbox records: other live
-/// processes' leases alone. A caller with [`crate::StoreUsers`] passes its own
-/// ([`upgrade_with`]), which adds the Sandboxes of the Store's projects.
-fn leases_only(home: &Path, store: &str) -> Result<()> {
-    check_leases(home, store, None)
-}
-
-fn check_leases(home: &Path, store: &str, owner: Option<&lease::Owner>) -> Result<()> {
-    let holders = lease::holders_except(home, store, owner)?;
-    if holders.is_empty() {
-        return Ok(());
-    }
-    let pids: Vec<String> = holders.iter().map(u32::to_string).collect();
-    Err(refused(
-        "InUse",
-        format!("Store {store} is open in process(es) {}", pids.join(", ")),
-    ))
-}
-
-const LEASES_ONLY: Related = Related {
-    store_idle: leases_only,
-    store_idle_except: Some(|home, store, owner| check_leases(home, store, Some(owner))),
-    can_remove_project: |_, _| Ok(()),
-};
 
 /// `store.upgrade(store)`: answers `{ outcome, store, engine, format_before,
 /// format_after, steps, warnings }`; the call's stop request is read until `commit`.
 /// The Store's users are its leases ([`upgrade_with`] for a caller that knows
 /// its Sandboxes).
 pub fn upgrade(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
-    upgrade_with(home, events, store, LEASES_ONLY)
+    upgrade_with(home, events, store, crate::users::LEASES)
 }
 
 /// [`upgrade`], refused `InUse` by `related.store_idle` (a lease of another
@@ -137,16 +115,20 @@ pub fn upgrade_with(
     if let Executor::Worker(mut worker) = executor::plan(home, seen.store_ref()?)? {
         worker.ready()?;
     }
-    let seen = settle::touch_stoppable(home, store, Caller::Upgrade, Some(&stop_flag))
+    // a staged Init copy goes after the run, on the upgraded Store
+    let caller = Caller {
+        kinds: Kinds::Except(Kind::InitStaged),
+        ..Caller::before(related)
+    };
+    leftovers::clean(home, store, caller, Some(&stop_flag))
         .map_err(|r| stop_as(seen.sqlite_machine(), r))?;
-    settle::clean_best_effort(home, store).map_err(|r| stop_as(seen.sqlite_machine(), r))?;
     let seen = StoreRecord::of(home, store)?;
     let where_machine = seen.sqlite_machine().map(str::to_owned);
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
     // where the run goes, the URL and schema, the session closed
-    let check = |record: &StoreRecord| adopt(record).map(|previous| (previous, record.clone()));
-    let ((previous, record), worker) = if postgres {
+    let check = |record: &StoreRecord| record.unheld().map(|()| record.clone());
+    let (record, worker) = if postgres {
         (
             crate::backend::postgresql::family::begin(home, store, &op, related, check)?,
             None,
@@ -170,7 +152,7 @@ pub fn upgrade_with(
         &op,
         worker.as_ref(),
         Some(related),
-        previous.as_ref(),
+        None,
         Some(&stop_flag),
     )
     .map_err(|r| stop_as(where_machine.as_deref(), r))?;
@@ -178,7 +160,6 @@ pub fn upgrade_with(
         home,
         store,
         op,
-        previous,
         dispatched: false,
         settled: false,
     };
@@ -216,30 +197,16 @@ pub fn upgrade_with(
     })();
     run.end(&outcome);
     if outcome.is_ok() {
-        settle::clean_init_staged_best_effort(home, store)?;
+        let caller = Caller {
+            when: When::After,
+            kinds: Kinds::InitStaged(None),
+            ..Caller::before(related)
+        };
+        leftovers::clean(home, store, caller, None)?;
         crate::data::project::export::sweep_dead_staging(home, store, None);
         crate::data::project::record::settle::settle_store_projects(home, store)?;
     }
     outcome
-}
-
-/// Settles any dead `store.upgrade` op whose owner is gone (`Stale` or
-/// `uncertain: true`), dropping `op` with no leftover bytes.
-pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
-    if op.owner_alive() {
-        return Ok(None);
-    }
-    Ok(Some(Settled {
-        record: record.clone().without(layerfs_home::record::intent::FIELD),
-        left: Vec::new(),
-        projects: None,
-    }))
-}
-
-/// The check `begin` makes of the record: any dead Store `op` is already
-/// settled into `last_op` by `settle::touch`; a live operation refuses `Busy`.
-fn adopt(record: &StoreRecord) -> Result<Option<Op>> {
-    record.unheld().map(|()| None)
 }
 
 fn stop_as(where_machine: Option<&str>, refusal: SdkRefusal) -> SdkRefusal {
@@ -255,8 +222,6 @@ struct Run<'a> {
     home: &'a Path,
     store: &'a str,
     op: Op,
-    /// The unresolved upgrade this run adopted, if any.
-    previous: Option<Op>,
     dispatched: bool,
     settled: bool,
 }
@@ -274,16 +239,17 @@ impl Drop for Run<'_> {
                 "store.upgrade panicked before the worker reply was read",
             );
         } else {
-            let _ = family::replace_op(self.home, self.store, self.op.id(), self.previous.as_ref());
+            let _ = family::replace_op(self.home, self.store, self.op.id(), None);
         }
     }
 }
 
 impl Run<'_> {
     /// The run ended with `outcome`: an answer drops the operation; a
-    /// refusal puts back the upgrade it adopted (or drops it), or settles a
-    /// cooperative stop into `last_op`; an unknown outcome leaves it
-    /// unresolved, with no owner.
+    /// refusal drops it, or settles a cooperative stop into `last_op`; an
+    /// unknown outcome leaves it uncertain, with no owner, for the next call
+    /// that takes the Store's record to settle into `last_op` before its
+    /// own work.
     fn end(&mut self, outcome: &Outcome) {
         self.settled = true;
         match outcome {
@@ -297,7 +263,7 @@ impl Run<'_> {
                     &self.op,
                     refusal,
                     refusal.code == "Unknown",
-                    self.previous.as_ref(),
+                    None,
                     |record, _| record,
                 );
             }
@@ -316,6 +282,7 @@ impl Run<'_> {
             cancel,
             failpoint: crash_failpoint(),
         };
+        let mut follow = Follow::from(&self.op);
         let (home, store, op) = (self.home, self.store, &mut self.op);
         let report = events.run_phased_with(
             None,
@@ -324,14 +291,11 @@ impl Run<'_> {
                     let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
                 })
             },
-            &mut |phase| {
-                let _ = intent::advance_stop(home, store, op, phase, Some(cancel));
-            },
+            &mut |phase| follow.at(home, store, op, phase),
         )?;
-        let phase = self.op.phase().to_owned();
         report
-            .map(|report| answer(self.store, &report))
-            .map_err(|error| refusal(error, &phase, where_machine))
+            .map(|report| follow.noted(answer(self.store, &report)))
+            .map_err(|error| refusal(error, &follow.reached, where_machine))
     }
 
     /// A PostgreSQL Store, from this process: its URL with its login and
@@ -348,6 +312,7 @@ impl Run<'_> {
             cancel,
             failpoint: None,
         };
+        let mut follow = Follow::from(&self.op);
         let (home, store, op) = (self.home, self.store, &mut self.op);
         let report = events.run_phased_with(
             None,
@@ -356,25 +321,15 @@ impl Run<'_> {
                     let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
                 })
             },
-            &mut |phase| {
-                let _ = intent::advance_stop(home, store, op, phase, Some(cancel));
-            },
+            &mut |phase| follow.at(home, store, op, phase),
         )?;
-        let phase = self.op.phase().to_owned();
         report
-            .map(|report| answer(self.store, &report))
-            .map_err(|error| refusal(error, &phase, None))
+            .map(|report| follow.noted(answer(self.store, &report)))
+            .map_err(|error| refusal(error, &follow.reached, None))
     }
 
     /// A sqlite Store on another machine: one worker request, its events
-    /// passed on. While it runs a watcher looks at `cancel`; once it is set
-    /// and the worker has begun (its first phase came back, so the worker
-    /// holds the run's flag), it wakes the cancel sender once. That thread,
-    /// admitted before the request and never joined, sends [`CANCEL_OP`] on
-    /// a second connection, bounded by [`executor::READ`]. The first
-    /// connection keeps reading the answer, which decides the outcome.
-    /// Either thread the OS refuses answers `Unavailable` before the request
-    /// is sent.
+    /// passed on, stopped through [`call_stoppable`].
     fn worker(
         &mut self,
         mut worker: Worker,
@@ -395,87 +350,149 @@ impl Run<'_> {
             ("store_record", record.to_record().clone()),
             ("op", SdkValue::text(&op)),
         ]);
-        let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
-        // One cancel request for the run, on a thread nobody joins: its dial
-        // has no time limit of ours, and a stalled socket never holds the
-        // run's scope. Admitted before the request, woken once by the
-        // watcher; a refused start sends no upgrade request.
-        let (signal, signalled) = mpsc::channel::<()>();
-        let mut canceller = worker.clone();
-        let cancel_op = op.clone();
-        let _cancel = std::thread::Builder::new()
-            .name("layerfs-store-upgrade-cancel".into())
-            .spawn(move || {
-                if signalled.recv().is_ok() {
-                    let args = SdkValue::map([("op", SdkValue::text(&cancel_op))]);
-                    let _ = canceller.read(CANCEL_OP, args, executor::READ);
-                }
-            })
-            .map_err(|error| {
-                refused(
-                    "Unavailable",
-                    format!(
-                        "the upgrade's cancel sender did not start ({error}); \
-                         no upgrade request was sent"
-                    ),
-                )
-            })?;
-        struct Stop<'a>(&'a AtomicBool);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        std::thread::scope(|scope| {
-            // admitted before the request: without the watcher no cancel
-            // could reach the sender, so one the OS refuses sends none
-            std::thread::Builder::new()
-                .name("layerfs-upgrade-watch".into())
-                .spawn_scoped(scope, || loop {
-                    // `done` is read first: a cancel set before an unwinding
-                    // run stopped the watcher is still sent
-                    let finished = done.load(Ordering::SeqCst);
-                    if begun.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst) {
-                        let _ = signal.send(());
-                        return;
-                    }
-                    if finished {
-                        return;
-                    }
-                    std::thread::sleep(WATCH);
-                })
-                .map_err(|error| {
-                    refused(
-                        "Unavailable",
-                        format!(
-                            "the upgrade's cancel watcher did not start ({error}); \
-                             no upgrade request was sent"
-                        ),
-                    )
-                })?;
-            let _stop = Stop(&done);
-            #[cfg(feature = "store-fault")]
-            crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
-            self.dispatched = true;
-            worker.call(WORKER_OP, request, &mut |event| {
-                let p = event.get("progress");
-                let alive = p.and_then(|p| p.get("alive_ms")).is_some();
-                if !alive {
-                    if let Some(phase) = p.and_then(|p| p.get_text("phase")) {
-                        let _ = intent::advance_stop(
-                            self.home,
-                            self.store,
-                            &mut self.op,
-                            phase,
-                            Some(cancel),
-                        );
-                        begun.store(true, Ordering::SeqCst);
-                    }
-                }
-                events.event(event);
-            })
-        })
+        #[cfg(feature = "store-fault")]
+        crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
+        self.dispatched = true;
+        let mut follow = Follow::from(&self.op);
+        let (home, store, run) = (self.home, self.store, &mut self.op);
+        call_stoppable(
+            &mut worker,
+            (WORKER_OP, request),
+            (&op, "upgrade"),
+            cancel,
+            &mut |phase| follow.at(home, store, run, phase),
+            &mut |event| events.event(event),
+        )
+        .map(|answer| follow.noted(answer))
     }
+}
+
+/// The phase an upgrade's run reached and the record following it (S2,
+/// B5). Each phase is written to the run's `op` as it starts, waiting for
+/// the Store's lock as any record write does (bounded, never stopped): a
+/// stop requested meanwhile cannot freeze the phase the record names while
+/// the engine goes on to its COMMIT, so a stop answers, and a kill settles,
+/// from the phase the run reached. A write that still fails leaves the
+/// record behind the run; a success says so among its warnings.
+struct Follow {
+    reached: String,
+    behind: Option<String>,
+}
+
+impl Follow {
+    fn from(op: &Op) -> Self {
+        Follow {
+            reached: op.phase().to_owned(),
+            behind: None,
+        }
+    }
+
+    /// The run entered `phase`: recorded in `op` on Store `store`.
+    fn at(&mut self, home: &Path, store: &str, op: &mut Op, phase: &str) {
+        self.reached = phase.to_owned();
+        self.behind = intent::advance(home, store, op, phase).err().map(|why| {
+            format!(
+                "the Store's record named phase {} while the upgrade ran {phase}: {}",
+                op.phase(),
+                why.message
+            )
+        });
+    }
+
+    /// `answer` with a record left behind the run among its warnings.
+    fn noted(&self, answer: SdkValue) -> SdkValue {
+        let Some(behind) = &self.behind else {
+            return answer;
+        };
+        let mut warnings = match answer.get("warnings") {
+            Some(SdkValue::List(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        warnings.push(SdkValue::text(behind));
+        layerfs_home::disk::with_field(answer, "warnings", SdkValue::List(warnings))
+    }
+}
+
+/// Runs worker operation `op` once with `request` on `worker`: a worker
+/// upgrade or compaction (`what`), whose cancel flag the worker registers
+/// under `id` ([`Running`]). `on_phase` hears each phase the worker sends
+/// (not its keepalives) before `events` gets the event. While it runs a
+/// watcher looks at `stop`; once it is set and a phase came back (so the
+/// worker holds the run's flag), it wakes the cancel sender once. That
+/// thread, admitted before the request and never joined, sends one
+/// [`CANCEL_OP`] on a second connection, bounded by [`executor::READ`]: a
+/// worker that never answers the cancel holds nothing of the call, and the
+/// cancel is never resent (C1). The first connection keeps reading the
+/// answer, which decides the outcome (`Unknown` when it is lost). The
+/// watcher ends with the call, an unwinding one included. Either thread
+/// the OS refuses answers `Unavailable` before the request is sent.
+pub(crate) fn call_stoppable(
+    worker: &mut Worker,
+    (op, request): (&str, SdkValue),
+    (id, what): (&str, &str),
+    stop: &AtomicBool,
+    on_phase: &mut dyn FnMut(&str),
+    events: &mut dyn FnMut(SdkValue),
+) -> Outcome {
+    let not_started = |part: &str, error: std::io::Error| {
+        refused(
+            "Unavailable",
+            format!(
+                "the {what}'s cancel {part} did not start ({error}); no {what} request was sent"
+            ),
+        )
+    };
+    let (signal, signalled) = mpsc::channel::<()>();
+    let mut canceller = worker.clone();
+    let args = SdkValue::map([("op", SdkValue::text(id))]);
+    std::thread::Builder::new()
+        .name("layerfs-worker-cancel".into())
+        .spawn(move || {
+            if signalled.recv().is_ok() {
+                // the run's answer on the first connection decides; a cancel
+                // that fails or goes unanswered changes nothing of it
+                let _ = canceller.read(CANCEL_OP, args, executor::READ);
+            }
+        })
+        .map_err(|error| not_started("sender", error))?;
+    let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
+    struct Ended<'a>(&'a AtomicBool);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    std::thread::scope(|scope| {
+        // admitted before the request: without the watcher no cancel could
+        // reach the sender, so one the OS refuses sends none
+        std::thread::Builder::new()
+            .name("layerfs-worker-cancel-watch".into())
+            .spawn_scoped(scope, || loop {
+                // `done` is read first: a stop raised before an unwinding
+                // call ended the watcher is still sent
+                let finished = done.load(Ordering::SeqCst);
+                if begun.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) {
+                    let _ = signal.send(());
+                    return;
+                }
+                if finished {
+                    return;
+                }
+                std::thread::sleep(WATCH);
+            })
+            .map_err(|error| not_started("watcher", error))?;
+        let _ended = Ended(&done);
+        worker.call(op, request, &mut |event| {
+            let progress = event.get("progress");
+            if progress.and_then(|p| p.get("alive_ms")).is_none() {
+                if let Some(phase) = progress.and_then(|p| p.get_text("phase")) {
+                    on_phase(phase);
+                    begun.store(true, Ordering::SeqCst);
+                }
+            }
+            events(event);
+        })
+    })
 }
 
 /// PostgreSQL Store `record`'s schema, from its record.

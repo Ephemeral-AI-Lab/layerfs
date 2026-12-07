@@ -353,8 +353,10 @@ impl SqliteHandles {
             }
             metrics.end_phase();
             stop_at(request, CompactFailpoint::BeforeSeal, &op, &store)?;
+            // the session still holds the intent here: a stop releases it
+            // through the session, as the checkpoint failure above does (D5)
             if request.stopped() {
-                abort_before_install(&store, &op_id, true);
+                abort_run(&history, &store, &op_id);
                 return Err(HistoryError::Stopped);
             }
 

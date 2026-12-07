@@ -317,9 +317,11 @@ worker's root:
   and no doctor lists or reports them.
 - **Leftovers.** What an interrupted call left in these folders (a run
   folder with no record, a staged snapshot, a folder copy, an image
-  temporary) is in no [doctor](calls.md#the-doctors)'s answer: LayerFS
-  removes it itself at fixed points in later calls, only where it can prove
-  nothing owns it ([`home`](calls.md#home-6)).
+  temporary): LayerFS removes it itself at fixed points in later calls,
+  only where it can prove nothing owns it ([`home`](calls.md#home-6)). A
+  Store's own leftovers that are still there are reported, never deleted,
+  by `store doctor` as the warning `store.leftovers`
+  ([doctors](calls.md#the-doctors)).
 
 ### Where each record lives
 

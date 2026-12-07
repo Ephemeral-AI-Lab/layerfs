@@ -98,6 +98,7 @@ bytes; a previous manifest whose pieces were overwritten fails the same way.
 | A transfer runs on one thread; reports go to that thread's installed `Progress`, else nowhere. No thread is added and nothing is retried. | [`progress.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/progress.rs) |
 | `Cell` publishes byte counts at most once per `INTERVAL` (250 ms); a new phase or piece count at once. | same |
 | Phases: `hash` and `upload` from an upload (bytes sent by the driver's request body), `download` from a download; `quiet` runs the manifest upload unreported. | same; [`pieces.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/pieces.rs) |
+| A stop (`observe_stoppable`) is checked at step boundaries and while bytes move; an S3 request body checks it before each buffer it writes, never after the last one. `unstoppable` runs a request that releases remote state (the multipart abort) whatever the stop says. | same; [`http.rs`](../../../../control/crates/layerfs-store/src/backup/s3_api/http.rs), [`multipart.rs`](../../../../control/crates/layerfs-store/src/backup/s3_api/multipart.rs) |
 
 The `backup` calls install their own `Progress` that keeps each phase's exact
 last count ([Backups](README.md)).
@@ -124,8 +125,13 @@ last count ([Backups](README.md)).
 ```text
  <root>/objects/<name>      the file's bytes
  <root>/metadata/<name>     its metadata
- upload: write <name>.uploading (create-new), then rename into place
+ upload: the data, then its metadata, each written to <name>.uploading
+         (create-new) and renamed into place; a failed or stopped upload
+         removes its own .uploading, so the name takes the next upload
 ```
+
+A metadata file never names data that is not in place. A `.uploading` left
+by a killed process still blocks its name until it is removed by hand.
 
 `LocalFolder::new(root, limits)` takes an existing directory and any valid
 `Limits`, so tests force pieces with a small `max_file`; its listing carries
@@ -156,7 +162,8 @@ metadata. As a `Provider::LocalFolder` its limits are `u64::MAX`. Feature
    span > limits.max_file ...........................  TooLarge
    span > part_size or > max_request -> multipart       multipart.rs
      create -> parts 1..n (equal, last smaller) -> complete
-     any failure -> abort (a new request) -> the cause, or
+     any failure or stop -> abort (a new request, sent even after a
+       stop) -> the cause (Stopped after a stop), or
        PartsLeft (a part failed), or Uncertain (completion unknown)
    else one PUT, SHA-256 payload hash, x-amz-meta-* headers
 
@@ -165,6 +172,8 @@ metadata. As a `Provider::LocalFolder` its limits are `u64::MAX`. Feature
    failure before the first byte written ...........  Unavailable
    failure after it ................................  Uncertain
    4xx sent before the server stopped reading body ..  Refused
+   stop before the head or a body buffer is written .  Stopped
+     (never after the last body byte: the reply decides)
    reply read to its exact end -> connection kept (at most 4)
 ```
 

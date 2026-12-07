@@ -96,6 +96,7 @@ fn here(home: &Path, name: &str, machine: &str) -> Outcome {
     if paths::store_record(home, name).exists() {
         return Err(refused("Exists", format!("a Store named {name} exists")));
     }
+    unrecorded(home, name)?;
     let directory = paths::store_dir(home, name);
     if let Some(parent) = directory.parent() {
         disk::private_dir(parent)?;
@@ -124,6 +125,31 @@ fn here(home: &Path, name: &str, machine: &str) -> Outcome {
     Ok(created(&record))
 }
 
+/// What a Store folder with no record holds: under the home lock, the
+/// leftover of a new-Store restore killed between its project records and
+/// its Store record (B10 writes the project records first). The restore
+/// sweep removes such a folder when it proves it that restore's (its file
+/// a link to the ended restore's download); project records still there
+/// refuse `Exists`, so a new Store never takes them over.
+fn unrecorded(home: &Path, name: &str) -> Result<()> {
+    if !paths::store_dir(home, name).exists() {
+        return Ok(());
+    }
+    crate::backup::jobs::restore::sweep(&home.join("store"));
+    let projects = paths::store_dir(home, name).join("project");
+    match projects.exists() {
+        false => Ok(()),
+        true => Err(refused(
+            "Exists",
+            format!(
+                "{} holds project records that no Store record names (an interrupted restore \
+                 left them); nothing was made: remove that folder, then create the Store",
+                projects.display()
+            ),
+        )),
+    }
+}
+
 /// The Store made by `machine`'s worker: the record first, with the
 /// operation, then the file, then the record without it.
 fn on_machine(home: &Path, name: &str, machine: &str, executor: &mut Executor) -> Outcome {
@@ -136,6 +162,7 @@ fn on_machine(home: &Path, name: &str, machine: &str, executor: &mut Executor) -
         if paths::store_record(home, name).exists() {
             return Err(refused("Exists", format!("a Store named {name} exists")));
         }
+        unrecorded(home, name)?;
         let made = !directory.exists();
         let fields = SdkValue::map([
             ("name", SdkValue::text(name)),

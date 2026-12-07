@@ -60,13 +60,20 @@ FAULT_FEATURES = {
             "layerfs-store": (
                 "src/admin/mod.rs",
                 "src/admin/fault.rs",
+                "src/admin/stage.rs",
                 "src/admin/maintenance/upgrade.rs",
                 "src/admin/open/close.rs",
                 "src/backup/jobs/",
+                "src/data/project/export/destination.rs",
             ),
+            # The stage stop tests (stopfix E1) build the `layerfs` command
+            # with the Store's stage boundaries; `signals.rs` alone names it,
+            # for the command's own point after its answer (stopfix v1).
+            "layerfs-cli": ("src/signals.rs",),
         },
         "forwards": {
             "layerfs-store": ("layerfs-persistence/store-fault",),
+            "layerfs-cli": ("layerfs-store/store-fault",),
         },
     },
 }

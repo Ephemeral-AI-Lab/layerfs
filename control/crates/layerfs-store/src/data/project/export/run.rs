@@ -4,7 +4,9 @@
 //! Its answer is the exported tree's counts (`file_count`, `size`,
 //! `dir_count`, `symlink_count`) and the exported `commit` and `root`; its
 //! progress events are `{ phase, done, total }` (`prepare`, `export`,
-//! `finalize`, `done` the bytes written so far).
+//! `finalize`, `done` the bytes written so far, `total` the pinned node's
+//! recorded logical bytes, never below `done` and exact at `finalize`). A
+//! worker sends that estimate in its `prepare` event, before any part.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease;
 use crate::admin::record::store::{StoreRecord, StoreRef};
@@ -164,7 +166,7 @@ fn export_in_process(
         if context.stopped() {
             return Err(stopped(Some("prepare"), false, None));
         }
-        let mut writer = LocalWriter::start(context, owner, dest)?;
+        let mut writer = LocalWriter::start(context, owner, dest, Some(pinned.logical))?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             if context.stopped() {
                 return Err(stopped(Some("export"), false, None));
@@ -204,6 +206,8 @@ fn export_on_worker(
     }
     .encode();
     let mut writer: Option<LocalWriter> = None;
+    // the worker's `prepare` event names the estimate before any part
+    let mut total = None;
     // a local failure refuses the event: the connection closes and the
     // worker stops streaming at its next part
     let value = worker.call_until("project.export", request, &mut |event| {
@@ -217,12 +221,15 @@ fn export_on_worker(
         }
         let part = match event.get("part") {
             Some(SdkValue::Bytes(part)) => Some(part),
-            _ if event.get_text("phase") == Some("prepare") => None,
+            _ if event.get_text("phase") == Some("prepare") => {
+                total = event.get_int("total").and_then(|n| u64::try_from(n).ok());
+                None
+            }
             _ => return Ok(()),
         };
         let w = match writer.as_mut() {
             Some(w) => w,
-            None => writer.insert(LocalWriter::start(context, owner, dest)?),
+            None => writer.insert(LocalWriter::start(context, owner, dest, total)?),
         };
         match part {
             Some(part) => w.write_part(context, part),
@@ -241,7 +248,7 @@ fn export_on_worker(
     let expected = worker_counts(&value)?;
     let w = match writer {
         Some(w) => w,
-        None => LocalWriter::start(context, owner, dest)?,
+        None => LocalWriter::start(context, owner, dest, total)?,
     };
     let counts = w.finish(context, dest, expected)?;
     Ok(SnapshotSummary {
@@ -272,7 +279,11 @@ pub fn in_worker(
             .as_ref()
             .map(|(against, time)| (against.as_str(), *time));
         let pinned = pin_snapshot(service, project, branch, request.at.as_deref(), build)?;
-        events(SdkValue::map([("phase", SdkValue::text("prepare"))]))?;
+        let total = i64::try_from(pinned.logical).unwrap_or(i64::MAX);
+        events(SdkValue::map([
+            ("phase", SdkValue::text("prepare")),
+            ("total", SdkValue::Int(total)),
+        ]))?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;

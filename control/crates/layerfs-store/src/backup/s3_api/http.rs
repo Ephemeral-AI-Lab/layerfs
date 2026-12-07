@@ -11,6 +11,11 @@
 //! closing on the body is that refusal. A reply read to its exact end leaves its
 //! connection to the client's next request. A file body's bytes are
 //! reported to the thread's transfer progress as they are written.
+//!
+//! A stop is checked before the head and before each body buffer is
+//! written, never between the last body byte and the reply: a request it
+//! ends was not complete, so the server stored nothing, and a request whose
+//! body was all sent is answered by its reply (layerfs-project#224 A1).
 use crate::backup::bucket::driver::Span;
 use crate::backup::bucket::error::{local, RemoteError};
 use crate::backup::s3_api::config::S3Config;
@@ -188,8 +193,10 @@ pub(crate) fn exchange(
         Body::File { file, span } => {
             let mut buffer = vec![0; BUFFER];
             let mut left = span.length;
-            let mut meter = crate::backup::bucket::progress::StopMeter::new();
             while left > 0 {
+                // bytes remain unsent, so a stop here leaves the request
+                // incomplete and nothing stored
+                crate::backup::bucket::progress::check_stop()?;
                 let want = left.min(BUFFER as u64) as usize;
                 let n = file
                     .read(&mut buffer[..want])
@@ -235,7 +242,6 @@ pub(crate) fn exchange(
                         )));
                     }
                 }
-                meter.advance(n as u64)?;
                 left -= n as u64;
             }
         }

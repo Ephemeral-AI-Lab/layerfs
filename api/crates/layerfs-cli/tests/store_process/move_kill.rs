@@ -281,13 +281,14 @@ fn wait_rx_phase(
 }
 
 /// Parks `store move s <target>` right before `record.write` by stepping
-/// hand-over-hand across `store/s/lock` and the source/target `.s.steps.lock`
-/// files so `Install` has finished on `target_root` while `record` has not
-/// committed `machine = target`.
+/// hand-over-hand across `store/s/lock` and the target's `.s.steps.lock`
+/// so `Install` has finished on `target_root` while `record` has not
+/// committed `machine = target`. Each phase's record write takes the Store
+/// lock and each target step its step lock, so holding one of them stops
+/// the move at a known point whatever the timing.
 fn spawn_move_parked_at_record_write(
     home: &Path,
     target: &str,
-    source_root: &Path,
     target_root: &Path,
     label: &str,
 ) -> (
@@ -297,18 +298,20 @@ fn spawn_move_parked_at_record_write(
     layerfs_home::lock::entity::EntityLock,
 ) {
     let store_lock = paths::store_dir(home, "s").join("lock");
-    let source_step_lock = paths::store_steps_lock(source_root, "s");
     let target_step_lock = paths::store_steps_lock(target_root, "s");
     let (mut child, rx, mut seen) = spawn_move_until_phase(home, target, "send");
     let mut held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
 
-    if read_record_op_phase(home, "s").as_deref() == Some("check") {
-        let held_src_step =
-            layerfs_home::lock::entity::take(&source_step_lock, WAIT, "park send read").unwrap();
+    // the `send` event comes before its record write: the move may still
+    // wait here for the Store lock to write `send`. The target's step lock
+    // stops the first piece's write once it has.
+    if read_record_op_phase(home, "s").as_deref() == Some("snapshot") {
+        let held_dst_step =
+            layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park send write").unwrap();
         drop(held_store);
         wait_record_op_phase(home, "s", "send", &mut child);
         held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
-        drop(held_src_step);
+        drop(held_dst_step);
     }
 
     if read_record_op_phase(home, "s").as_deref() == Some("send") {
@@ -348,6 +351,75 @@ fn spawn_move_parked_at_record_write(
     (child, rx, seen, held_store)
 }
 
+/// Whether a process other than this test has `path` open: the move (a
+/// source on this machine) or the worker (a worker's source) waiting for
+/// the step lock the test holds.
+fn opened_elsewhere(path: &Path) -> bool {
+    let me = std::process::id().to_string();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    procs.flatten().any(|process| {
+        let pid = process.file_name();
+        let pid = pid.to_string_lossy();
+        if pid == me || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+            return false;
+        };
+        fds.flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == path))
+    })
+}
+
+/// Parks `store move s <target>` in its retire step, after the record names
+/// the target (E2): the test holds the source's `.s.steps.lock`, which the
+/// retire's delete (`Retire` here, `Remove` on a worker) takes first, and
+/// returns once the process that runs that step has the lock file open and
+/// waits for it. The move's stop check before the step has passed by then,
+/// so the delete runs to its end once the lock goes (B4).
+fn spawn_move_parked_at_retire(
+    home: &Path,
+    target: &str,
+    source_root: &Path,
+) -> (
+    Reaped,
+    mpsc::Receiver<String>,
+    Vec<String>,
+    layerfs_home::lock::entity::EntityLock,
+) {
+    let source_step_lock = paths::store_steps_lock(source_root, "s");
+    // the snapshot, the only earlier source step that takes this lock, has
+    // ended once `send` is shown
+    let (mut child, rx, mut seen) = spawn_move_until_phase(home, target, "send");
+    let held = layerfs_home::lock::entity::take(&source_step_lock, WAIT, "park retire").unwrap();
+    wait_rx_phase(&rx, "retire", &mut seen, &mut child);
+    let lock = std::fs::canonicalize(&source_step_lock).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !opened_elsewhere(&lock) {
+        if let Some(st) = child.0.try_wait().unwrap() {
+            panic!("move ended before its retire waited for the step lock: {st}; seen={seen:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retire never waited for {}",
+            lock.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        read_record_op_phase(home, "s").as_deref(),
+        Some("retire"),
+        "{seen:?}"
+    );
+    assert!(
+        paths::store_file(source_root, "s").is_file(),
+        "the source's copy went before the park"
+    );
+    (child, rx, seen, held)
+}
+
 #[test]
 fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     let (home, scratch, worker, heads) = setup_move_home("sigkill");
@@ -357,7 +429,7 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     let (mut child, _rx, _seen) = spawn_move_until_phase(&home, "docker", "send");
     wait_record_op_phase(&home, "s", "send", &mut child);
     child.0.kill().unwrap();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     assert_eq!(st.signal(), Some(9));
     assert_settled_invariants(
         &home,
@@ -391,7 +463,7 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     let (mut child, _rx, _seen) = spawn_move_until_phase(&home, HOST_MACHINE, "send");
     wait_record_op_phase(&home, "s", "send", &mut child);
     child.0.kill().unwrap();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     assert_eq!(st.signal(), Some(9));
     assert_settled_invariants(
         &home,
@@ -418,15 +490,10 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
 
     // 3. Push at commit (`record` write held by Store lock): SIGKILL
     let _ = &store_lock;
-    let (mut child, _rx, _seen, held) = spawn_move_parked_at_record_write(
-        &home,
-        "docker",
-        &home,
-        &worker.root,
-        "move push commit",
-    );
+    let (mut child, _rx, _seen, held) =
+        spawn_move_parked_at_record_write(&home, "docker", &worker.root, "move push commit");
     child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    assert_eq!(common::ended(&mut child.0).signal(), Some(9));
     drop(held);
     assert_settled_invariants(
         &home,
@@ -481,15 +548,10 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     );
 
     // 4. Pull at commit (`record` write held by Store lock): SIGKILL
-    let (mut child, _rx, _seen, held) = spawn_move_parked_at_record_write(
-        &home,
-        HOST_MACHINE,
-        &worker.root,
-        &home,
-        "move pull commit",
-    );
+    let (mut child, _rx, _seen, held) =
+        spawn_move_parked_at_record_write(&home, HOST_MACHINE, &home, "move pull commit");
     child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    assert_eq!(common::ended(&mut child.0).signal(), Some(9));
     drop(held);
     assert_settled_invariants(
         &home,
@@ -543,10 +605,14 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
         },
     );
 
-    // 5. Push after commit (`retire`): SIGKILL -> unchanged rerun + compact cleans leftover
-    let (mut child, _rx, _seen) = spawn_move_until_phase(&home, "docker", "retire");
+    // 5. Push after commit (`retire`, parked before the source's delete):
+    // SIGKILL -> the copy stays, unchanged rerun + compact cleans the leftover
+    let (mut child, _rx, _seen, held) = spawn_move_parked_at_retire(&home, "docker", &home);
     child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    assert_eq!(common::ended(&mut child.0).signal(), Some(9));
+    drop(held);
+    // the delete would have run in the killed process itself
+    assert!(paths::store_file(&home, "s").is_file());
     assert_settled_invariants(
         &home,
         "s",
@@ -596,10 +662,24 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
         },
     );
 
-    // 6. Pull after commit (`retire`): SIGKILL -> unchanged rerun + compact cleans leftover
-    let (mut child, _rx, _seen) = spawn_move_until_phase(&home, HOST_MACHINE, "retire");
+    // 6. Pull after commit (`retire`, the worker's `Remove` sent and parked
+    // on the step lock): SIGKILL -> the worker deletes its copy once the lock
+    // goes, but the killed move never recorded it, so the record keeps the
+    // copy unretired; unchanged rerun + compact clean the leftover entry
+    let (mut child, _rx, _seen, held) =
+        spawn_move_parked_at_retire(&home, HOST_MACHINE, &worker.root);
     child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    assert_eq!(common::ended(&mut child.0).signal(), Some(9));
+    drop(held);
+    let gone = paths::store_dir(&worker.root, "s");
+    let deadline = Instant::now() + WAIT;
+    while gone.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the worker's sent Remove never ran"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_settled_invariants(
         &home,
         "s",
@@ -672,7 +752,7 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
     // 1. SIGINT during `send` (before commit)
     let (mut child, rx, seen) = spawn_move_until_phase(&home, "docker", "send");
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGINT).unwrap();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     assert_eq!(st.code(), Some(130), "{st:?}");
     let refusal = last_stderr_json(&rx, seen);
     assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
@@ -709,16 +789,13 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
 
     // 2. SIGTERM while held at `record` write (at commit)
     let _ = &store_lock;
-    let (mut child, rx, seen, held) = spawn_move_parked_at_record_write(
-        &home,
-        "docker",
-        &home,
-        &worker.root,
-        "move sigterm commit",
-    );
+    let (mut child, rx, seen, held) =
+        spawn_move_parked_at_record_write(&home, "docker", &worker.root, "move sigterm commit");
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
-    let st = child.0.wait().unwrap();
+    // the stopped move settles its `op` under the Store lock with the lock's
+    // bounded wait (B6), so the lock goes before the move is waited for
     drop(held);
+    let st = common::ended(&mut child.0);
     assert_eq!(st.code(), Some(130), "{st:?}");
     let refusal = last_stderr_json(&rx, seen);
     assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
@@ -726,12 +803,19 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
         refusal.get("detail").and_then(|d| d.get("committed")),
         Some(&SdkValue::Bool(false))
     );
+    assert_eq!(
+        refusal.get("detail").and_then(|d| d.get_text("phase")),
+        Some("record"),
+        "{refusal:?}"
+    );
+    // the stopped move settled its own `op` once the lock was free (B6), so
+    // `last_op` names the phase its answer named
     assert_settled_invariants(
         &home,
         "s",
         &SettledExpect {
             call: "store.move",
-            phase: Some("install"),
+            phase: Some("record"),
             committed: false,
             machine: Some(HOST_MACHINE),
             retired: None,
@@ -753,30 +837,33 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
         },
     );
 
-    // 3. SIGTERM at `retire` (after commit)
-    let (mut child, rx, seen) = spawn_move_until_phase(&home, "docker", "retire");
+    // 3. SIGTERM at `retire` (after commit), with the move parked in the
+    // retire's delete (E2): the stop check before the delete has passed, so
+    // the delete and the bookkeeping that records it run to their end and
+    // the move answers it moved (B4, S2). A stop before the delete is sent
+    // is stage_stop's `AfterRecord` case.
+    let (mut child, _rx, _seen, held) = spawn_move_parked_at_retire(&home, "docker", &home);
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
-    let st = child.0.wait().unwrap();
-    assert_eq!(st.code(), Some(130), "{st:?}");
-    let refusal = last_stderr_json(&rx, seen);
-    assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
-    assert_eq!(
-        refusal.get("detail").and_then(|d| d.get("committed")),
-        Some(&SdkValue::Bool(true))
-    );
-    assert_eq!(
-        refusal.get("detail").and_then(|d| d.get_text("where")),
-        Some("docker")
+    drop(held);
+    let st = common::ended(&mut child.0);
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut child.0.stdout.take().unwrap(), &mut answer).unwrap();
+    assert_eq!(st.code(), Some(0), "{st:?} {answer}");
+    let answer = json::parse(answer.trim()).unwrap();
+    assert_eq!(answer.get_text("outcome"), Some("moved"), "{answer:?}");
+    assert!(
+        !paths::store_file(&home, "s").exists(),
+        "the move finished, so the source's copy is gone"
     );
     assert_settled_invariants(
         &home,
         "s",
         &SettledExpect {
             call: "store.move",
-            phase: Some("retire"),
+            phase: None,
             committed: true,
             machine: Some("docker"),
-            retired: Some(false),
+            retired: Some(true),
             format_status: None,
             branch_heads: Some(("s/p", &heads)),
             file: Some(FileCheck::Read {
@@ -790,12 +877,13 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
         },
     );
     call(&home, &["store", "compact", "s"]);
+    assert!(!paths::store_file(&home, "s").exists());
     assert_settled_invariants(
         &home,
         "s",
         &SettledExpect {
             call: "store.move",
-            phase: Some("retire"),
+            phase: None,
             committed: true,
             machine: Some("docker"),
             retired: Some(true),

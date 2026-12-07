@@ -800,22 +800,34 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
     let stopped_flag = std::sync::Mutex::new(false);
     let interrupt = connection.get_interrupt_handle();
     let result = std::thread::scope(|scope| {
-        let watcher = request.stop.as_ref().map(|flag| {
-            let flag = Arc::clone(flag);
-            let stopped_flag = &stopped_flag;
-            scope.spawn(move || loop {
-                {
-                    let done = stopped_flag.lock().unwrap_or_else(|e| e.into_inner());
-                    if *done {
-                        return;
-                    }
-                    if flag.load(std::sync::atomic::Ordering::Acquire) {
-                        interrupt.interrupt();
-                    }
+        // admitted before the load: without the watcher no stop could cut a
+        // statement of the copy, so one the OS refuses loads nothing and the
+        // run ends with the Store's own `Capacity` (layerfs-project#213)
+        let watcher = match request.stop.as_ref() {
+            Some(flag) => {
+                let flag = Arc::clone(flag);
+                let stopped_flag = &stopped_flag;
+                let started = std::thread::Builder::new()
+                    .name("layerfs-compact-stop-watch".into())
+                    .spawn_scoped(scope, move || loop {
+                        {
+                            let done = stopped_flag.lock().unwrap_or_else(|e| e.into_inner());
+                            if *done {
+                                return;
+                            }
+                            if flag.load(std::sync::atomic::Ordering::Acquire) {
+                                interrupt.interrupt();
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    });
+                match started {
+                    Ok(watcher) => Some(watcher),
+                    Err(_) => return Err(HistoryError::from(BackendError::Capacity)),
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            })
-        });
+            }
+            None => None,
+        };
         let run_build = || -> HistoryResult<Built> {
             let mut progress = ByteProgress {
                 copied: 0,
@@ -969,8 +981,8 @@ WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY type,name",
         }
         built
     });
-    match result {
-        Err(_) if request.stopped() => Err(HistoryError::Stopped),
-        other => other,
-    }
+    // only the stop's own refusal reads `Stopped`: a stop check, or a
+    // statement the watcher interrupted (`db_error`); an integrity, `Busy`
+    // or capacity failure keeps its code when a stop came meanwhile (D4)
+    result
 }

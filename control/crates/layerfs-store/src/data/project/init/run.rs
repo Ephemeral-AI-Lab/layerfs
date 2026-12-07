@@ -10,6 +10,7 @@ use crate::admin::open::lease;
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::route::resolve;
+use crate::admin::stage::stage;
 use crate::backend::sqlite::family::progress;
 use crate::data::project::frame::{InitFrame, StageFrame, StageStep};
 use crate::data::project::init::postgresql::PgProjectAdd;
@@ -241,8 +242,7 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
             Ok(Executor::Local)
         );
     let outcome = route(&home, events, (store, name), folder, timeout, &record);
-    intent::settle_init(&home, store.as_str(), name, &outcome, local);
-    outcome
+    intent::settle_init(&home, store.as_str(), name, outcome, local)
 }
 
 /// Init's add of `folder` as project `name` of Store `store`, where the
@@ -274,11 +274,13 @@ fn route(
     let where_machine = record.sqlite_machine();
     let (_lease, record) = lease::claim(&home, store)?;
     let add = project_add(&home, store, name, folder, timeout);
+    stage!("project.init", "AfterCheck", events.stopped());
     if events.stopped() {
         return Err(stopped(Some("check"), false, where_machine));
     }
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
+    stage!("project.init", "BeforeInstall", events.stopped());
     let stop = events.stop().share();
     let added = events.run_alive("install", || {
         add_project_stoppable(&add, Some(stop)).map_err(|r| {
@@ -289,6 +291,7 @@ fn route(
             }
         })
     })??;
+    stage!("project.init", "AfterInstall", events.stopped());
     // the project's record keeps when it was made, and the Init's `op` ends
     progress(events, "record", None);
     {
@@ -301,6 +304,7 @@ fn route(
                 .write(&home)?;
         }
     }
+    stage!("project.init", "AfterRecord", events.stopped());
     created(&home, store, name, &record, &added)
 }
 
@@ -322,6 +326,35 @@ struct InitCall<'a> {
 /// attempt per request: a lost answer is `Unknown`, and the claimed entry
 /// stays with its `op` uncertain (`project list` shows the project `broken`
 /// `unresolved`; the Store may hold it).
+/// Asks the worker to discard the copy an Init stopped before its install
+/// sent; a copy the worker does not say it discarded is recorded as an
+/// `init_staged` leftover for the next maintenance call.
+fn discard_sent(
+    worker: &mut crate::admin::route::executor::Worker,
+    copy: &crate::data::project::init::send::Copy<'_>,
+) -> Result<(), layerfs_protocol::sdk::SdkRefusal> {
+    let (home, store, name, machine) = (copy.home, copy.store, copy.name, copy.machine);
+    let discard = StageFrame {
+        store: store.to_owned(),
+        name: name.to_owned(),
+        id: copy.id.clone(),
+        step: StageStep::Discard,
+    }
+    .encode();
+    let discarded = worker
+        .call("project.stage", discard, &mut |_| {})
+        .is_ok_and(|reply| {
+            !matches!(reply.get("held"), Some(SdkValue::Bool(true)))
+                || matches!(reply.get("discarded"), Some(SdkValue::Bool(true)))
+        });
+    if !discarded {
+        if let Some(op) = ProjectRecord::read(home, store, name)?.and_then(|r| r.op()) {
+            intent::record_staged(home, (store, name), &op, machine, &copy.id)?;
+        }
+    }
+    Ok(())
+}
+
 fn init_on_worker(
     home: &Path,
     events: &mut Events<'_>,
@@ -354,6 +387,7 @@ fn init_on_worker(
         id: send::new_id()?,
         timeout_ms: timeout,
     };
+    stage!("project.init", "AfterCheck", events.stopped());
     if events.stopped() {
         return Err(stopped(Some("check"), false, Some(machine)));
     }
@@ -369,35 +403,9 @@ fn init_on_worker(
     ]);
     intent::phase_with(&home, store.as_str(), name, "send", left)?;
     let sent = send::send(events, &worker, &copy, total)?;
+    stage!("project.init", "AfterSend", events.stopped());
     if events.stopped() {
-        let discard = StageFrame {
-            store: store.as_str().to_owned(),
-            name: copy.name.to_owned(),
-            id: copy.id.clone(),
-            step: StageStep::Discard,
-        }
-        .encode();
-        let discarded = worker
-            .call("project.stage", discard, &mut |_| {})
-            .is_ok_and(|reply| {
-                !matches!(reply.get("held"), Some(SdkValue::Bool(true)))
-                    || matches!(reply.get("discarded"), Some(SdkValue::Bool(true)))
-            });
-        if !discarded {
-            if let Ok(Some(rec)) = ProjectRecord::read(&home, store.as_str(), name) {
-                if let Some(op) = rec.op() {
-                    let _ = crate::admin::record::settle::record_init_staged(
-                        &home,
-                        store.as_str(),
-                        machine,
-                        op.id(),
-                        layerfs_home::disk::now_ms(),
-                        name,
-                        &copy.id,
-                    );
-                }
-            }
-        }
+        discard_sent(&mut worker, &copy)?;
         return Err(stopped(Some("send"), false, Some(machine)));
     }
     let request = InitFrame {
@@ -411,6 +419,16 @@ fn init_on_worker(
     .encode();
     progress(events, "install", None);
     intent::phase(&home, store.as_str(), name, "install")?;
+    stage!("project.init", "BeforeInstall", events.stopped());
+    // the last stop point: a stop asked before the worker's Init is sent ends
+    // the Init here, its copy discarded and its entry gone, as certain as a
+    // stop after the send; once sent, the Init is never cancelled (S2, B11)
+    if events.stopped() {
+        drop(lease);
+        discard_sent(&mut worker, &copy)?;
+        intent::abandon(&home, store.as_str(), name)?;
+        return Err(stopped(Some("install"), false, Some(machine)));
+    }
     let sent_ms = layerfs_home::disk::now_ms();
     let added = events.run_phased(Some("install"), |tx| {
         worker.call("project.init", request, &mut |event| {
@@ -444,6 +462,7 @@ fn init_on_worker(
         }
         refusal
     })?;
+    stage!("project.init", "AfterInstall", events.stopped());
     let stack = added.get("stack").cloned().unwrap_or_default();
     // the worker's `manifest` and `installed` complete the record (#749);
     // a worker that sends none (an older build) or sends ones that are not
@@ -486,6 +505,7 @@ fn init_on_worker(
         let _lock = layerfs_home::lock::home::take(&home)?;
         project.write(&home)?;
     }
+    stage!("project.init", "AfterRecord", events.stopped());
     created(&home, store, name, &record, &added)
 }
 

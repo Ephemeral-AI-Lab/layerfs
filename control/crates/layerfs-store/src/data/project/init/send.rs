@@ -19,6 +19,7 @@
 use super::parts::Parts;
 use super::tree::{header, Record};
 use crate::admin::route::executor::Worker;
+use crate::admin::stage::stage;
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::data::project::frame::CopyCounts;
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
@@ -489,6 +490,8 @@ pub fn send(
         buffer: Vec::new(),
     };
     let walked = walk(copy.folder, copy.name, &mut |rel, path, visit| {
+        // after the first entry past the folder itself
+        stage!(when sent.entries == 2, "project.init", "DuringSend", sender.events.stopped());
         if sender.events.stopped() {
             return Err(stopped(Some("send"), false, Some(sender.machine)));
         }

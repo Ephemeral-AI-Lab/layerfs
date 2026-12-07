@@ -199,7 +199,7 @@ fn project_init_worker_sigkill_and_sigint_before_and_after_commit() {
         "send",
     );
     child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    assert_eq!(common::ended(&mut child.0).signal(), Some(9));
     assert_eq!(
         call(&home, &["store", "get", "s"]).get_text("state"),
         Some("ready")
@@ -225,7 +225,7 @@ fn project_init_worker_sigkill_and_sigint_before_and_after_commit() {
         "send",
     );
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGINT).unwrap();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     assert_eq!(st.code(), Some(130), "{st:?}");
     let refusal = last_stderr_json(&rx, seen);
     assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
@@ -243,7 +243,7 @@ fn project_init_worker_sigkill_and_sigint_before_and_after_commit() {
         "record",
     );
     let _ = child.0.kill();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     if st.signal() == Some(9) {
         let got = call(&home, &["project", "get", "s/p3"]);
         assert!(
@@ -289,7 +289,7 @@ fn project_init_local_sigkill_after_commit_and_project_export_stops() {
         "record",
     );
     let _ = child.0.kill();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     if st.signal() == Some(9) {
         let got = call(&home, &["project", "get", "s/p"]);
         assert!(
@@ -315,7 +315,7 @@ fn project_init_local_sigkill_after_commit_and_project_export_stops() {
         "export",
     );
     child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    assert_eq!(common::ended(&mut child.0).signal(), Some(9));
     assert!(
         !dest1.exists(),
         "killed export must not publish destination"
@@ -333,7 +333,7 @@ fn project_init_local_sigkill_after_commit_and_project_export_stops() {
         "export",
     );
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
-    let st = child.0.wait().unwrap();
+    let st = common::ended(&mut child.0);
     assert_eq!(st.code(), Some(130), "{st:?}");
     let refusal = last_stderr_json(&rx, seen);
     assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
