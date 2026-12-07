@@ -63,7 +63,8 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | identity | `sqlite-wal-normal-v2` | [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/profile.rs) |
 | `journal_mode`, `synchronous`, `fullfsync` | `wal`, 1 (NORMAL), 0 | same |
 | `wal_autocheckpoint` | 0: the session's checkpoint thread copies the log | same |
-| shared | `foreign_keys=1`, `checkpoint_fullfsync=1`, `journal_size_limit=4194304`, `cache_size=-2048`, `mmap_size=0`, `temp_store=2`, `page_size=4096`, `busy_timeout=0` | same |
+| shared (open / validation) | `foreign_keys=1`, `checkpoint_fullfsync=1`, `journal_size_limit=4194304`, `cache_size=-2048`, `mmap_size=0`, `temp_store=2`, `page_size=4096`, `busy_timeout=0` | same |
+| Workspace readers (`index != 0`) | After open validation, read-only Workspace reader sessions call `enable_read_mmap(2_147_418_112)` to set `mmap_size=2147418112` and `cache_size=-16384`; control (`index == 0`) and writable sessions keep `mmap_size=0`, `cache_size=-2048` | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs), [`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
 
 | Call | Transaction | Writer lock | Source |
 | --- | --- | --- | --- |

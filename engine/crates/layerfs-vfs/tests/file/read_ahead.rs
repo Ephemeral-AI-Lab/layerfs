@@ -325,6 +325,46 @@ fn a_failed_read_ahead_fails_its_read_and_is_not_replayed() {
 }
 
 #[test]
+fn a_forward_skip_read_does_not_fail_from_read_ahead() {
+    let f = fixture_built(noise(16 * MIB), fragmented);
+    let (base, recording, _) = open(&f, 64 * MIB);
+    assert_eq!(read(&base, 8, 0, READ), f.bytes[..READ as usize]);
+    *recording.most_ids.lock().unwrap() = 32;
+    let offset = MIB as u64;
+    let mut out = Vec::new();
+    base.plan_read(8, offset, READ)
+        .unwrap()
+        .emit(&mut out)
+        .expect("forward skip read must not fail when read-ahead fails");
+    assert_eq!(out, f.bytes[offset as usize..][..READ as usize]);
+}
+
+#[test]
+fn reordered_reads_within_an_active_window_keep_reading_ahead() {
+    let f = fixture_with(noise(16 * MIB));
+    let (base, recording, _) = open(&f, 64 * MIB);
+    let w = READ as usize;
+    // Two adjacent reads start the first 4 MiB read-ahead window.
+    assert_eq!(read(&base, 8, 0, READ), f.bytes[..w]);
+    assert_eq!(read(&base, 8, READ.into(), READ), f.bytes[w..2 * w]);
+    recording.demands.lock().unwrap().clear();
+    // Subsequent pairs arrive out of order (simulating concurrent NFS workers)
+    // across multiple 4 MiB windows; the active stream must stay matched and
+    // keep prefetching whole windows rather than falling back to per-read demands.
+    let mut ranges = Vec::new();
+    for pair in (2..96).step_by(2) {
+        ranges.push((pair + 1) * w..(pair + 2) * w);
+        ranges.push(pair * w..(pair + 1) * w);
+    }
+    reads(&base, &f.bytes, ranges);
+    let demands = recording.demands.lock().unwrap().clone();
+    assert!(
+        demands.len() <= 8,
+        "reordered sequential reads fell back to on-demand fetches: {demands:?}"
+    );
+}
+
+#[test]
 fn a_stream_moved_while_its_read_ahead_waits_still_reads_ahead_again() {
     // Under FUSE the next read of a file runs while a read-ahead waits on the
     // Store: it continues the stream, so the stream no longer starts where

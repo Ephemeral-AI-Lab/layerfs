@@ -388,10 +388,10 @@ impl CanonicalClient {
                 .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
         if end > until {
             let through = end.saturating_add(READ_AHEAD).min(length).max(end);
-            state.streams.fetched(through);
             // At most one window of the read itself: a larger read fetches the
             // rest of its own range on demand.
             let range = until.max(start).max(end.saturating_sub(READ_AHEAD))..through;
+            state.streams.fetched(range.start, through);
             let guard = self.cache.prefetcher.register_sync(root, range.clone());
             return Some(ReadAheadPlan::Sync(range, guard));
         }
@@ -421,6 +421,7 @@ impl CanonicalClient {
         range: Range<u64>,
     ) {
         let Ok(mut state) = self.state() else { return };
+        let from = range.start.saturating_sub(READ_AHEAD);
         let through = range.end;
         if self
             .cache
@@ -433,7 +434,7 @@ impl CanonicalClient {
                 range,
             })
         {
-            state.streams.fetched(through);
+            state.streams.fetched(from, through);
         }
     }
     pub(crate) fn wait_read_ahead(&self, root: ObjectId, start: u64, end: u64) {

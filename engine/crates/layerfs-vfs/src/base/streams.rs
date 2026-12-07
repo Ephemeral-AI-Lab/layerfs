@@ -18,15 +18,12 @@ pub(crate) const SIBLING_PREFETCH_BYTES: u64 = 1024 * 1024;
 pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
 /// One followed stream: a read of content `root` that starts at `next`
-/// continues it. `until` is how far it has fetched: the planned end of its
-/// last read-ahead, lowered to where that read-ahead stopped once it
-/// succeeded.
-/// Maximum forward jump (from concurrent NFS/FUSE reads) that still continues a stream.
-const STREAM_REORDER_WINDOW: u64 = 4 * 1024 * 1024;
-
+/// continues it, and once a read-ahead window `from..until` is active,
+/// in-window concurrent reads also match it.
 #[derive(Clone, Copy)]
 struct Ahead {
     root: ObjectId,
+    from: u64,
     next: u64,
     until: u64,
     failed: bool,
@@ -104,23 +101,33 @@ impl Streams {
         end: u64,
         most: usize,
     ) -> Option<(u64, bool)> {
-        let found = self.ahead.iter().position(|last| {
-            last.root == root
-                && ((start >= last.next
-                    && start <= last.next.saturating_add(STREAM_REORDER_WINDOW))
-                    || (last.until > last.next && start < last.next && end <= last.until))
-        });
+        let found = self
+            .ahead
+            .iter()
+            .position(|last| {
+                last.root == root
+                    && last.from < last.until
+                    && start >= last.from
+                    && end <= last.until
+            })
+            .or_else(|| {
+                self.ahead
+                    .iter()
+                    .position(|last| last.root == root && start == last.next)
+            });
         let prior = found.map(|index| self.ahead.remove(index));
-        let (next, until, failed) = match prior {
+        let (from, next, until, failed) = match prior {
             Some(prev) => (
+                prev.from,
                 prev.next.max(end),
                 prev.until.max(end),
                 prev.failed && end <= prev.until,
             ),
-            None => (end, end, false),
+            None => (end, end, end, false),
         };
         self.ahead.push(Ahead {
             root,
+            from,
             next,
             until,
             failed,
@@ -129,10 +136,16 @@ impl Streams {
         self.ahead.drain(..excess);
         prior.map(|prev| (prev.until, prev.failed))
     }
-    /// The latest read's stream has fetched (or planned) up to `until`.
-    pub(crate) fn fetched(&mut self, until: u64) {
+    /// The latest read's stream has fetched (or planned) `from..until`.
+    pub(crate) fn fetched(&mut self, from: u64, until: u64) {
         if let Some(last) = self.ahead.last_mut() {
+            if last.from == last.until {
+                last.from = from;
+            } else {
+                last.from = last.from.max(from);
+            }
             last.until = last.until.max(until);
+            last.from = last.from.min(last.until);
         }
     }
     /// Marks the latest read's stream as having failed its read-ahead so no
@@ -155,6 +168,7 @@ impl Streams {
             .find(|ahead| ahead.root == root && ahead.until == planned)
         {
             ahead.until = ahead.until.min(rollback);
+            ahead.from = ahead.from.min(ahead.until);
             ahead.failed = true;
         }
     }
@@ -167,6 +181,7 @@ impl Streams {
             .find(|ahead| ahead.root == root && ahead.until == planned && ahead.next >= read)
         {
             ahead.until = ahead.until.min(stop);
+            ahead.from = ahead.from.min(ahead.until);
         }
     }
     fn touch_dir(&mut self, dir: Binding) {

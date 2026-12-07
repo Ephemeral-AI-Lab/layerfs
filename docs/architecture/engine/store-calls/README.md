@@ -98,7 +98,7 @@ StoreService::open_direct(store, binding, cursor_key, template)
        writer opens on the first mutation or explicit writer maintenance
        overlay owner starts at the first file-changing call
 StoreService::bind / bind_named (the first file-changing call only)
-  Owner::start(template, pager 4096 KiB, namespaces 64)
+  Owner::start(template, pager 65536 KiB, namespaces 64)
                                             -> that call fails "overlay template: .."
 StoreService::open_postgres(selection, binding, cursor_key, template)
   1 open_store_observed(PostgreSQL)         writer, shared readers
@@ -131,7 +131,7 @@ See [SQLite open](../store/sqlite.md) and
 | --- | --- | --- |
 | `CALLS` = 64 | Private Workspaces one open Store binds at once (per `StoreService`, not per process): the admission of the SDK binding's concurrent Workspace binds (the Node front end runs a thread per call); `bind` refuses `Failed` with `Capacity: …` at the limit. | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
 | `CACHE_BYTES` = 16 MiB | The Store's shared immutable-object cache, as large as the VFS needs for sequential read-ahead (`READ_AHEAD_CACHE`); speculative small-file sibling prefetches are capped in its probation segment (`<= 4 MiB`, `1/4` of the allowance) and sibling-group metadata at `<= 1 MiB` (`1/16`); it fills only as calls read. | same |
-| `PAGER_KIB` = 4096 | Each private overlay's page cache, so one write window's transaction does not spill. | same |
+| `PAGER_KIB` = 65536 | Each private overlay's page cache (64 MiB), keeping B-tree internal pages and working cells resident across sequential write commits. | same |
 | `retained` | Private Workspaces whose Commit outcome is uncertain, kept with their failure until `close`. | same |
 | `opened` | The Store plus writer and reader SQL observations (`SqlSessions::totals`, `diagnostics`). | [`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
 
