@@ -32,5 +32,5 @@ pub(crate) use run::call::{
 };
 pub use run::call_json::{call_json, call_json_with_stop, not_run};
 pub use table::{
-    find, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Redact, Run,
+    find, phase, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Phase, Redact, Run,
 };

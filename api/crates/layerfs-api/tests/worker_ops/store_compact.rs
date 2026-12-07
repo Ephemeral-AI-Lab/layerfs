@@ -101,14 +101,16 @@ fn compact(home: &Path) -> (Result<SdkValue, SdkRefusal>, Vec<SdkValue>) {
     (outcome, seen)
 }
 
-/// The phases of `events`' progress frames, in order.
+/// The distinct phases of `events`' progress frames, in order.
 fn phases(events: &[SdkValue]) -> Vec<String> {
-    events
+    let mut out: Vec<String> = events
         .iter()
         .filter_map(|event| event.get("progress"))
         .filter_map(|progress| progress.get_text("phase"))
         .map(str::to_owned)
-        .collect()
+        .collect();
+    out.dedup();
+    out
 }
 
 #[test]
@@ -202,6 +204,31 @@ fn a_store_on_another_machine_is_compacted_by_its_worker() {
         ["mark", "build", "verify", "install"],
         "the worker's phases come back in order"
     );
+    let mut builds = Vec::new();
+    for progress in events
+        .iter()
+        .filter_map(|event| event.get("progress"))
+        .filter(|progress| progress.get_text("phase") == Some("build"))
+    {
+        if let Some(done) = progress.get_int("done") {
+            let total = progress.get_int("total").expect("build total");
+            builds.push((done, total));
+        } else {
+            assert_eq!(progress.get("done"), Some(&SdkValue::Null), "{progress:?}");
+            assert_eq!(progress.get("total"), Some(&SdkValue::Null), "{progress:?}");
+        }
+    }
+    assert!(
+        !builds.is_empty(),
+        "build emitted byte progress: {events:?}"
+    );
+    assert!(
+        builds
+            .iter()
+            .all(|(done, total)| *total > 0 && *done >= 0 && done <= total),
+        "build byte counts valid: {builds:?}"
+    );
+    assert_eq!(builds.last().map(|(d, t)| d == t), Some(true), "{builds:?}");
 
     // the file under the worker's root shrank and nothing is left beside it;
     // nothing was opened or rebuilt under the caller's home

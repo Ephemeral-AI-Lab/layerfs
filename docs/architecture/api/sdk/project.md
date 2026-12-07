@@ -107,6 +107,7 @@ known (a lost reply) keeps it `broken` `unresolved`
 | `Capacity` | worker route: the machine's free disk is below the copy plus headroom | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | `Failed` | the deadline passed, a read error, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
+| `Stopped` | stopped by the caller before `install` commits (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL) | |
 | `Unknown` | worker route: a stage or the answer was lost; the entry stays `broken` `unresolved` until `project delete` | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
 Run on macOS (`macos-host`) with a debug build:
@@ -261,8 +262,11 @@ size }` (`size` the bytes written); the long form adds `dir_count`,
 
 `destination` must be absent or an empty real folder, outside the home, with
 an existing parent. Everything is written into a private `0700` staging
-folder beside it, then renamed onto it once complete; any failure removes
-this call's staging folder only
+folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
+an exclusive `flock`, owner identity and `(dev, ino)`, then renamed onto it once
+complete; any cooperative failure removes this call's staging folder, and a
+killed export's verified staging folder is swept on the next `project.export`
+or Store maintenance call without touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
 Progress events are `{phase, done, total}`: `prepare`, `export` and
 `finalize`, `done` the bytes written so far and `total` null; `finalize`
@@ -298,6 +302,7 @@ Both snapshots and their metadata stay immutable
 | `Exists` | the destination is a file or symlink (not followed) |
 | `Conflict` | host names collide (a case-insensitive filesystem); nothing is overwritten |
 | `Unavailable` | a required worker is stopped or not reached; nothing starts it |
+| `Stopped` | stopped by the caller before `finalize` (`detail { phase, committed: false, where: null }`) |
 | `Capacity`, `Failed` | a local write or metadata failure; a Store format this build does not open |
 
 Export only reads history: a lost reply changes nothing in the Store.

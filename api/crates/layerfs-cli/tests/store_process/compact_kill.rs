@@ -25,9 +25,14 @@
 //! hook is inert there by construction.
 #![cfg(target_os = "linux")]
 use crate::common;
+use crate::invariants::{
+    assert_settled_invariants, branch_heads, DoctorCheck, FileCheck, LeftoverScope, MountCheck,
+    SettledExpect,
+};
 
 use common::{layerfs, run, run_with_stdin, tempdir, text, LAYERFS};
 use layerfs_home::json;
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
@@ -170,12 +175,13 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) {
 
 /// The fixture: a Store, one project, a Branch whose commit writes a large
 /// blob, and then a `§3 none` baseline that names `G` without moving it.
-fn fixture(tag: &str) -> (PathBuf, PathBuf, u64) {
+fn fixture(tag: &str) -> (PathBuf, PathBuf, u64, Vec<(String, String)>) {
     let home = tempdir(&format!("g65-home-{tag}"));
     let source = tempdir(&format!("g65-src-{tag}"));
     std::fs::write(source.join("a.txt"), b"the retained bytes\n").unwrap();
     call(&home, &["store", "create", "s"]);
     call(&home, &["project", "init", "s/p", source.to_str().unwrap()]);
+    call(&home, &["branch", "fork", "s/p", "check-mount", "main"]);
     call(&home, &["branch", "fork", "s/p", "dev", "main"]);
     // A large blob so its pack is wholly dead once `dev` is soft-removed, and
     // large enough that the rebuild threshold (`dead >= 10% of total`) holds.
@@ -200,11 +206,12 @@ fn fixture(tag: &str) -> (PathBuf, PathBuf, u64) {
     // One wholly dead pack: the Branch that wrote `/big` is soft-removed and
     // its objects become unreachable; the next run must reclaim them.
     call(&home, &["branch", "remove", "s/p", "dev"]);
-    (home, source, before)
+    let heads = branch_heads(&home, "s/p");
+    (home, source, before, heads)
 }
 
 fn exercise(arm: Arm) {
-    let (home, source, generation) = fixture(&arm.failpoint.to_lowercase());
+    let (home, source, generation, heads) = fixture(&arm.failpoint.to_lowercase());
     let store = home.join("store/s/store.sqlite");
     assert!(store.is_file(), "{}", store.display());
 
@@ -260,11 +267,36 @@ fn exercise(arm: Arm) {
     // `store get --with live` (§11) reads the recorded run: a dead compaction
     // sidecar no longer marks the Store `broken` `unresolved`, so it reads `ready`
     // without touching the sidecar; the next compaction adopts and cleans it.
-    let _ = arm.phase;
     let observed = call(&home, &["store", "get", "s", "--with", "live", "--detail"]);
     assert_eq!(observed.get_text("state"), Some("ready"), "{observed:?}");
     assert_eq!(observed.get_text("reason"), None, "{observed:?}");
     assert_eq!(observed.get_text("fix"), None, "{observed:?}");
+    assert_settled_invariants(
+        &home,
+        "s",
+        &SettledExpect {
+            call: "store.compact",
+            phase: Some(arm.phase),
+            committed: arm.installed,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: Some(("s/p", &heads)),
+            file: Some(FileCheck::Read {
+                project: "s/p",
+                branch: "main",
+                path: "/a.txt",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::HostExisting {
+                project: "s/p",
+                branch: "check-mount",
+                verify_path: Some("/a.txt"),
+                verify_text: Some("the retained bytes\n"),
+            },
+            leftovers: None,
+        },
+    );
 
     // The next run judges the leftover: a rebuild from `G` before install, and
     // the recorded `Rebuild` G -> G + 1 report after it (F41-1: an installed
@@ -318,40 +350,46 @@ fn exercise(arm: Arm) {
     assert_eq!(settled.get("op"), Some(&SdkValue::Null), "{settled:?}");
     assert_eq!(settled.get_text("state"), Some("ready"), "{settled:?}");
 
-    // The retained layer still reads, and the home passes the doctor: the
+    // The retained layer still reads, and the store passes the doctor: the
     // dead pack is collected while the live one is intact.
     let stats = call(&home, &["project", "stats", "s/p"]);
     assert!(stats.get_int("file_count").unwrap_or(0) >= 1, "{stats:?}");
     call(&home, &["file", "stat", "s/p", "main", "/a.txt"]);
     let doctor = call(&home, &["store", "doctor", "s", "--detail"]);
-    let Some(SdkValue::List(findings)) = doctor.get("findings") else {
-        panic!("{doctor:?}");
-    };
-    // The two calls above ran in the host worker (#819), which keeps its
-    // warm Store lease; the doctor names that lease as a notice
-    // (`store.operation`). That notice alone is allowed: one holder, the
-    // host worker, and no other process.
-    for finding in findings {
-        assert_eq!(
-            finding.get_text("check"),
-            Some("store.operation"),
-            "{doctor:?}"
-        );
-        assert_eq!(finding.get_text("severity"), Some("notice"), "{doctor:?}");
-        let message = finding.get_text("message").unwrap_or_default();
-        assert!(message.contains("including host worker"), "{doctor:?}");
-        let evidence = finding.get("evidence").expect("lease evidence");
-        let Some(SdkValue::List(holders)) = evidence.get("holders") else {
-            panic!("{doctor:?}");
-        };
-        assert_eq!(holders.len(), 1, "{doctor:?}");
-        assert_eq!(
-            holders[0].get_text("kind"),
-            Some("host_worker"),
-            "{doctor:?}"
-        );
-        assert_eq!(evidence.get_int("holder_count"), Some(1), "{doctor:?}");
+    assert_eq!(doctor.get_text("status"), Some("ok"), "{doctor:?}");
+    if let Some(rollup) = doctor.get("rollup").and_then(|r| r.get_text("status")) {
+        assert_eq!(rollup, "ok", "{doctor:?}");
     }
+
+    assert_settled_invariants(
+        &home,
+        "s",
+        &SettledExpect {
+            call: "store.compact",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: Some(("s/p", &heads)),
+            file: Some(FileCheck::Read {
+                project: "s/p",
+                branch: "main",
+                path: "/a.txt",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::Host {
+                project: "s/p",
+                from_branch: "main",
+                verify_path: Some("/a.txt"),
+                verify_text: Some("the retained bytes\n"),
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::All,
+            }),
+        },
+    );
 
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::remove_dir_all(&source).unwrap();

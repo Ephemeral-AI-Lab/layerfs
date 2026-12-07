@@ -27,10 +27,11 @@ use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::{self as op, Op};
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -65,30 +66,45 @@ pub fn step_observed(
     match executor {
         Executor::Local => {
             let stop_flag = events.stop().share();
-            crate::backend::sqlite::step_run::run_observed_stoppable(
-                home,
-                frame,
-                Some(stop_flag.as_ref()),
-                &mut |done, total| progress(events, phase, Some((done, total))),
-            )
+            if matches!(frame.step.name(), "snapshot" | "verify") {
+                crate::backend::sqlite::step_run::run_observed_stoppable(
+                    home,
+                    frame,
+                    Some(stop_flag.as_ref()),
+                    &mut |done, total| progress(events, phase, Some((done, total))),
+                )
+            } else {
+                events.run_alive(phase, || {
+                    crate::backend::sqlite::step_run::run_observed_stoppable(
+                        home,
+                        frame,
+                        Some(stop_flag.as_ref()),
+                        &mut |_, _| {},
+                    )
+                })?
+            }
         }
         Executor::Worker(worker) => {
-            let mut saw_final = false;
             let stop = events.stop().clone();
-            let mut on_event = |event: SdkValue| -> Result<()> {
-                if stop.requested() {
-                    return Err(stopped(Some(phase), false, None));
-                }
-                if let Some(p) = event.get("progress") {
-                    let (done, total) = (p.get_int("done"), p.get_int("total"));
-                    if done.is_some() && done == total {
-                        saw_final = true;
+            let (saw_final, result) = events.run_phased(Some(phase), |tx| {
+                let mut saw_final = false;
+                let mut on_event = |event: SdkValue| -> Result<()> {
+                    if stop.requested() {
+                        return Err(stopped(Some(phase), false, None));
                     }
-                }
-                events.event(event);
-                Ok(())
-            };
-            let result = worker.call_until("store.file", frame.encode(), &mut on_event)?;
+                    if let Some(p) = event.get("progress") {
+                        let (done, total) = (p.get_int("done"), p.get_int("total"));
+                        if done.is_some() && done == total {
+                            saw_final = true;
+                        }
+                    }
+                    let _ = tx.send(PhaseUpdate::Event(event));
+                    Ok(())
+                };
+                let result = worker.call_until("store.file", frame.encode(), &mut on_event);
+                (saw_final, result)
+            })?;
+            let result = result?;
             if matches!(frame.step.name(), "snapshot" | "verify") && !saw_final {
                 if let Some(bytes) = result.get_int("bytes").filter(|&b| b >= 0) {
                     let total = bytes as u64;
@@ -122,8 +138,20 @@ pub(crate) fn begin_maintenance<T>(
     worker: Option<Worker>,
     check: impl FnOnce(&StoreRecord) -> Result<T>,
 ) -> Result<(T, Option<Worker>)> {
-    let _lock = layerfs_home::lock::home::take(home)?;
-    let _store = store::lock(home, name)?;
+    begin_maintenance_stoppable(home, name, op, related, worker, None, check)
+}
+
+pub(crate) fn begin_maintenance_stoppable<T>(
+    home: &Path,
+    name: &str,
+    op: &Op,
+    related: Related,
+    worker: Option<Worker>,
+    stop: Option<&AtomicBool>,
+    check: impl FnOnce(&StoreRecord) -> Result<T>,
+) -> Result<(T, Option<Worker>)> {
+    let _lock = layerfs_home::lock::home::take_stoppable(home, stop)?;
+    let _store = store::lock_stoppable(home, name, stop)?;
     let record = StoreRecord::of(home, name)?;
     if record
         .op()
@@ -152,9 +180,19 @@ pub(crate) fn begin_maintenance<T>(
 /// holder, no lease of this process, no Sandbox. Answers this process's
 /// lease, taken there.
 pub fn settle(home: &Path, name: &str, related: Related, op: &Op) -> Result<lease::Lease> {
+    settle_stoppable(home, name, related, op, None)
+}
+
+pub(crate) fn settle_stoppable(
+    home: &Path,
+    name: &str,
+    related: Related,
+    op: &Op,
+    stop: Option<&AtomicBool>,
+) -> Result<lease::Lease> {
     crate::admin::open::close::close(&paths::store_file(home, name))?;
-    let _lock = layerfs_home::lock::home::take(home)?;
-    let _store = store::lock(home, name)?;
+    let _lock = layerfs_home::lock::home::take_stoppable(home, stop)?;
+    let _store = store::lock_stoppable(home, name, stop)?;
     let current = StoreRecord::of(home, name)?;
     if !current
         .op()
@@ -183,14 +221,23 @@ pub fn replace_op(home: &Path, name: &str, id: &str, op: Option<&Op>) -> Result<
 
 /// `op` moved to `phase`, in the record too.
 pub fn advance(home: &Path, name: &str, op: &mut Op, phase: &str) -> Result<()> {
-    *op = op.clone().at(phase);
-    replace_op(home, name, op.id(), Some(op))
+    advance_stop(home, name, op, phase, None)
 }
 
-/// Ends a move, a remove or a create that failed at `phase` after writing `op`: a
-/// certain failure drops it (or puts back `previous`, the unresolved intent
-/// a remove would have cleared); an uncertain one keeps it, marked
-/// uncertain, and is logged to `log/uncertain.jsonl`.
+pub(crate) fn advance_stop(
+    home: &Path,
+    name: &str,
+    op: &mut Op,
+    phase: &str,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    intent::advance_stop(home, name, op, phase, stop)
+}
+
+/// Ends a move, a remove or a create that failed or stopped at `phase` after
+/// writing `op`: a certain failure drops it (or puts back `previous`); a
+/// cooperative stop settles it into `last_op`; an uncertain one keeps it,
+/// marked uncertain, and is logged to `log/uncertain.jsonl`.
 pub fn ended(
     home: &Path,
     name: &str,
@@ -200,13 +247,38 @@ pub fn ended(
     uncertain: bool,
     previous: Option<&Op>,
 ) {
+    ended_with(
+        home,
+        name,
+        op,
+        phase,
+        refusal,
+        uncertain,
+        previous,
+        |r, _| r,
+    );
+}
+
+/// [`ended`], applying `extra` under the Store's lock on definite outcomes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ended_with(
+    home: &Path,
+    name: &str,
+    op: &Op,
+    phase: &str,
+    refusal: &SdkRefusal,
+    uncertain: bool,
+    previous: Option<&Op>,
+    extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
+) {
+    let op = op.clone().at(phase);
     if uncertain {
-        let unknown = op.clone().at(phase).as_uncertain();
-        let _ = replace_op(home, name, op.id(), Some(&unknown));
+        let unknown = op.as_uncertain();
+        let _ = replace_op(home, name, unknown.id(), Some(&unknown));
         unknown.log_uncertain(home, "store", name, &refusal.message);
-    } else {
-        let _ = replace_op(home, name, op.id(), previous);
+        return;
     }
+    let _ = intent::end_refusal(home, name, &op, refusal, false, previous, extra);
 }
 
 /// `{ phase, done, total }` (#536 §10b): `done` and `total` are bytes

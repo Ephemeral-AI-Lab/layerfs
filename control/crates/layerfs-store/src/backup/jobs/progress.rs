@@ -9,11 +9,12 @@
 //! reaches its total says only that its bytes moved; the call has
 //! succeeded when it returns its result, never before.
 use crate::backup::bucket::progress::{observe_stoppable, Progress, INTERVAL};
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, HEARTBEAT_INTERVAL};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// One progress update.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -115,6 +116,8 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 #[derive(Default)]
 pub struct Shown {
     last: Option<Update>,
+    phase_started: Option<Instant>,
+    last_alive: Option<Instant>,
 }
 
 impl Shown {
@@ -124,8 +127,12 @@ impl Shown {
 
     fn send(&mut self, events: &mut Events<'_>, update: Update) {
         if self.last != Some(update) {
+            if self.last.map(|u| u.phase) != Some(update.phase) {
+                self.phase_started = Some(Instant::now());
+            }
             update.send(events);
             self.last = Some(update);
+            self.last_alive = Some(Instant::now());
         }
     }
 
@@ -163,6 +170,21 @@ impl Shown {
         self.last.map(|u| u.phase)
     }
 
+    fn flush_updates(
+        &mut self,
+        events: &mut Events<'_>,
+        updates: Vec<Update>,
+        on_phase: &mut dyn FnMut(&'static str) -> Result<(), SdkRefusal>,
+    ) -> Result<(), SdkRefusal> {
+        for update in updates {
+            if self.last.map(|u| u.phase) != Some(update.phase) {
+                on_phase(update.phase)?;
+            }
+            self.send(events, update);
+        }
+        Ok(())
+    }
+
     /// Runs `work`, one transfer through the bucket library, on a thread
     /// of its own that reports to this call; this thread sends the
     /// reports every [`INTERVAL`] and once more when `work` ends, however
@@ -174,6 +196,17 @@ impl Shown {
         &mut self,
         events: &mut Events<'_>,
         work: impl FnOnce() -> T + Send,
+    ) -> Result<Result<T, TransferPanic>, SdkRefusal> {
+        self.transfer_with(events, work, |_| Ok(()))
+    }
+
+    /// Runs `work` like [`Self::transfer`], invoking `on_phase` when a new
+    /// phase enters before emitting it and waking `work`.
+    pub fn transfer_with<T: Send>(
+        &mut self,
+        events: &mut Events<'_>,
+        work: impl FnOnce() -> T + Send,
+        mut on_phase: impl FnMut(&'static str) -> Result<(), SdkRefusal>,
     ) -> Result<Result<T, TransferPanic>, SdkRefusal> {
         struct Done(mpsc::Sender<Option<mpsc::SyncSender<()>>>);
         impl Drop for Done {
@@ -208,22 +241,31 @@ impl Shown {
             loop {
                 match wake_rx.recv_timeout(INTERVAL) {
                     Ok(Some(ack)) => {
-                        for update in recorder.take() {
-                            self.send(events, update);
-                        }
+                        self.flush_updates(events, recorder.take(), &mut on_phase)?;
                         let _ = ack.send(());
                     }
                     Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        for update in recorder.take() {
-                            self.send(events, update);
-                        }
+                        self.flush_updates(events, recorder.take(), &mut on_phase)?;
+                    }
+                }
+                if let Some(Update {
+                    phase,
+                    done: None,
+                    total: None,
+                }) = self.last
+                {
+                    let since_alive = self.last_alive.map_or(Duration::ZERO, |t| t.elapsed());
+                    if since_alive >= HEARTBEAT_INTERVAL {
+                        let alive_ms = self.phase_started.map_or(1, |t| {
+                            i64::try_from(t.elapsed().as_millis().max(1)).unwrap_or(i64::MAX)
+                        });
+                        events.alive(phase, alive_ms);
+                        self.last_alive = Some(Instant::now());
                     }
                 }
             }
-            for update in recorder.take() {
-                self.send(events, update);
-            }
+            self.flush_updates(events, recorder.take(), &mut on_phase)?;
             Ok(worker
                 .join()
                 .map_err(|panic| TransferPanic(panic_message(&*panic))))

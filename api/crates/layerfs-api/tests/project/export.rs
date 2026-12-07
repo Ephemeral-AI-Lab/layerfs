@@ -1817,3 +1817,145 @@ fn export_omits_a_path_hidden_by_hide_path() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[test]
+fn killed_export_staging_is_swept_without_touching_unrelated_or_live_dirs() {
+    let home = private_home("sweep-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    ok(&home, "store.create", &[("name", t("other"))]);
+    let source = tempdir("sweep-src");
+    std::fs::write(source.join("a.txt"), b"hello\n").unwrap();
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    let shop_binding = match read_record(&paths::store_record(&home, "shop"))
+        .unwrap()
+        .unwrap()
+        .get("binding")
+    {
+        Some(SdkValue::Bytes(b)) => layerfs_protocol::sdk::hex(b),
+        other => panic!("missing shop binding: {other:?}"),
+    };
+    let other_binding = match read_record(&paths::store_record(&home, "other"))
+        .unwrap()
+        .unwrap()
+        .get("binding")
+    {
+        Some(SdkValue::Bytes(b)) => layerfs_protocol::sdk::hex(b),
+        other => panic!("missing other binding: {other:?}"),
+    };
+
+    let parent = tempdir("sweep-out");
+    let plant_record = |store: &str, binding: &str, id: &str, dir: &Path, pid: i64| {
+        let meta = std::fs::symlink_metadata(dir).unwrap();
+        let tracking_dir = paths::store_dir(&home, store).join("export-staging");
+        home::private_dir(&tracking_dir).unwrap();
+        let rec_path = tracking_dir.join(format!("{id}.json"));
+        let val = SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("store", t(store)),
+            ("staging", t(&dir.display().to_string())),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(pid))])),
+            ("binding", t(binding)),
+            ("dev", t(&meta.dev().to_string())),
+            ("ino", t(&meta.ino().to_string())),
+        ]);
+        std::fs::write(&rec_path, format!("{}\n", layerfs_home::json::print(&val))).unwrap();
+        rec_path
+    };
+
+    // 1. Killed export owned by `shop` (including 0o555 subdir): must be swept.
+    let dead_id = "0123456789abcdef";
+    let dead_dir = parent.join(format!(".layerfs-export-{dead_id}"));
+    std::fs::create_dir_all(dead_dir.join("locked")).unwrap();
+    std::fs::set_permissions(
+        dead_dir.join("locked"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let dead_rec = plant_record("shop", &shop_binding, dead_id, &dead_dir, 0);
+
+    // 2. Unrelated `.layerfs-export-*` folder with no tracking record: must stay.
+    let unrelated = parent.join(".layerfs-export-unrelated");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::write(unrelated.join("keep.txt"), b"keep").unwrap();
+
+    // 3. Another Store's staging folder in the same parent: must stay.
+    let other_id = "fedcba9876543210";
+    let other_dir = parent.join(format!(".layerfs-export-{other_id}"));
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_rec = plant_record("other", &other_binding, other_id, &other_dir, 0);
+
+    // 4. Live concurrent export of `shop` holding its flock: must stay.
+    let live_id = "1111222233334444";
+    let live_dir = parent.join(format!(".layerfs-export-{live_id}"));
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let live_rec = plant_record(
+        "shop",
+        &shop_binding,
+        live_id,
+        &live_dir,
+        i64::from(std::process::id()),
+    );
+    let live_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&live_rec)
+        .unwrap();
+    assert!(home::flock::try_lock(&live_file, true).unwrap());
+
+    // 5. Replaced directory whose (dev, ino) no longer matches `shop`'s tracking record: must stay.
+    let stale_id = "aaaabbbbccccdddd";
+    let stale_dir = parent.join(format!(".layerfs-export-{stale_id}"));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let stale_rec = plant_record("shop", &shop_binding, stale_id, &stale_dir, 0);
+    // Keep the original inode allocated while creating the replacement so the filesystem cannot reuse it.
+    let held_inode = parent.join("held-inode");
+    std::fs::rename(&stale_dir, &held_inode).unwrap();
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::remove_dir_all(&held_inode).unwrap();
+    std::fs::write(stale_dir.join("new.txt"), b"new").unwrap();
+
+    // Read-only calls leave the dead staging folder untouched.
+    ok(&home, "project.list", &[("store", t("shop"))]);
+    assert!(dead_dir.exists(), "read-only call must not sweep staging");
+
+    // Run `project.export` on `shop/app`.
+    let dest = parent.join("exported");
+    ok(
+        &home,
+        "project.export",
+        &[
+            ("project", t("shop/app")),
+            ("destination", t(&dest.display().to_string())),
+        ],
+    );
+
+    assert!(!dead_dir.exists(), "killed export staging was not swept");
+    assert!(!dead_rec.exists(), "killed tracking record remained");
+    assert!(
+        unrelated.join("keep.txt").is_file(),
+        "unrelated dir removed"
+    );
+    assert!(other_dir.is_dir(), "other store staging removed");
+    assert!(other_rec.is_file(), "other store tracking removed");
+    assert!(live_dir.is_dir(), "live locked staging removed");
+    assert!(live_rec.is_file(), "live tracking removed");
+    assert!(
+        stale_dir.join("new.txt").is_file(),
+        "mismatched inode dir removed"
+    );
+    assert!(!stale_rec.exists(), "stale tracking record remained");
+
+    home::flock::unlock(&live_file);
+    drop(live_file);
+    let _ = std::fs::remove_dir_all(dead_dir);
+    for d in [home, source, parent] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

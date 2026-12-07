@@ -12,9 +12,10 @@ use crate::admin::record::settle::{self, Kind, Leftover};
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{
-    advance, begin_maintenance, ended, progress, settle, step_observed, step_on,
+    advance_stop, begin_maintenance_stoppable, ended_with, progress, settle_stoppable,
+    step_observed, step_on,
 };
-use crate::backend::sqlite::move_leftover::{note_incoming, retired};
+use crate::backend::sqlite::move_leftover::retired;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::Related;
@@ -26,6 +27,7 @@ use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, stopped, with_fix, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -69,21 +71,50 @@ fn transfer(
     let mut written = None;
     let result = run(&home, events, name, target, call, &mut written, related);
     if let (Err((phase, refusal)), Some(op)) = (&result, &written) {
+        let stopped = refusal.code == "Stopped";
         // past install both copies exist: a record phase that failed (its
         // lock wait expired, say) leaves the outcome open; a certain install
         // failure put nothing in place; past record the Store is on `to`,
         // and a retire that did not finish leaves `last_transfer` saying so
-        let uncertain = *phase != "retire" && (refusal.code == "Unknown" || *phase == "record");
+        let uncertain =
+            !stopped && *phase != "retire" && (refusal.code == "Unknown" || *phase == "record");
         // a move that failed certain at `send`, `verify` or `install` keeps
         // its target's partial copy in `leftovers` and drops the intent that
         // named that machine, so the doctor reports it and the next move or
         // remove deletes it there (§7.3 P6; #225 §5.9)
-        if !uncertain && matches!(*phase, "send" | "verify" | "install") {
-            if let Some(to) = op.args().get_text("to") {
-                let _ = note_incoming(&home, name, to, op.id());
-            }
-        }
-        ended(&home, name, op, phase, refusal, uncertain, None);
+        let leftover_kind = if !uncertain && matches!(*phase, "send" | "verify" | "install") {
+            Some(Kind::Partial)
+        } else if stopped && *phase == "record" {
+            Some(Kind::StoreCopy)
+        } else {
+            None
+        };
+        ended_with(
+            &home,
+            name,
+            op,
+            phase,
+            refusal,
+            uncertain,
+            None,
+            |record, settled| {
+                let Some(kind) = leftover_kind else {
+                    return record;
+                };
+                let Some(to) = settled.args().get_text("to").map(str::to_owned) else {
+                    return record;
+                };
+                settle::add_leftover(
+                    record,
+                    Leftover {
+                        kind,
+                        on: to,
+                        by: settled.id().to_owned(),
+                        at: disk::now_ms(),
+                    },
+                )
+            },
+        );
     }
     let verb = "store move";
     result.map_err(|(phase, mut refusal)| {
@@ -122,6 +153,21 @@ fn run(
     related: Related,
 ) -> Phased<SdkValue> {
     let home = home.to_path_buf();
+    let stop_flag = events.stop().share();
+    let stop_check = |r: SdkRefusal, where_machine: Option<&str>| {
+        if r.code == "Stopped" {
+            stopped(Some("check"), false, where_machine)
+        } else {
+            r
+        }
+    };
+    if events.stopped() {
+        let where_machine = store::sqlite_machine(&home, name);
+        return Err((
+            "check",
+            stopped(Some("check"), false, where_machine.as_deref()),
+        ));
+    }
     // check, before `op` and outside the locks: the Store's side, both
     // machines, the target's file and its free disk; the side again under
     // the locks, where `op` is written
@@ -140,7 +186,11 @@ fn run(
         at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
         return Ok(unchanged(name, target));
     }
-    at("check", handoff::recover(&home, name, call, Some(target)))?;
+    at(
+        "check",
+        handoff::recover_stoppable(&home, name, call, Some(target), Some(&stop_flag))
+            .map_err(|r| stop_check(r, record.sqlite_machine())),
+    )?;
     // first the copy an ended move left, which this call clears
     at(
         "check",
@@ -154,27 +204,54 @@ fn run(
     };
     // what holds the Store is refused before any machine is reached
     let worker = handoff::observe(&home, &record);
-    at("check", held_now(&home, name, related, worker.as_ref()))?;
+    at(
+        "check",
+        held_now(&home, name, related, worker.as_ref(), Some(&stop_flag))
+            .map_err(|r| stop_check(r, Some(&from))),
+    )?;
+    crate::data::project::export::sweep_dead_staging(&home, name, record.binding());
     let (mut source, mut target_side) = at("check", reach(&home, name, &from, &to))?;
     let args = SdkValue::map([("from", SdkValue::text(&from)), ("to", SdkValue::text(&to))]);
     let op = at("check", Op::begin(call, "check", args))?;
-    let begun = begin_maintenance(&home, name, &op, related, worker, |record| {
-        record.unheld()?;
-        if sides(&home, record, target)? != Some((from.clone(), to.clone())) {
-            return Err(refused(
-                "Conflict",
-                format!("Store {name} moved meanwhile; nothing was sent"),
-            ));
-        }
-        Ok(())
-    });
+    let begun = begin_maintenance_stoppable(
+        &home,
+        name,
+        &op,
+        related,
+        worker,
+        Some(&stop_flag),
+        |record| {
+            record.unheld()?;
+            if sides(&home, record, target)? != Some((from.clone(), to.clone())) {
+                return Err(refused(
+                    "Conflict",
+                    format!("Store {name} moved meanwhile; nothing was sent"),
+                ));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|r| stop_check(r, Some(&from)));
     let ((), worker) = at("check", begun)?;
     at(
         intent::WORKER_CLOSE,
-        handoff::finish(&home, name, &op, worker.as_ref(), Some(related), None),
+        handoff::finish_stoppable(
+            &home,
+            name,
+            &op,
+            worker.as_ref(),
+            Some(related),
+            None,
+            Some(&stop_flag),
+        )
+        .map_err(|r| stop_check(r, Some(&from))),
     )?;
     let op = written.insert(op);
-    let _lease = at("check", settle(&home, name, related, op))?;
+    let _lease = at(
+        "check",
+        settle_stoppable(&home, name, related, op, Some(&stop_flag))
+            .map_err(|r| stop_check(r, Some(&from))),
+    )?;
     phases(
         &home,
         events,
@@ -188,9 +265,15 @@ fn run(
 /// Refuses `InUse` while leases or Sandbox records hold Store `name`,
 /// read under the Store's lock (stale leases are dropped there). The
 /// check is repeated where `op` is written.
-fn held_now(home: &Path, name: &str, related: Related, worker: Option<&Worker>) -> Result<()> {
-    let _home = layerfs_home::lock::home::take(home)?;
-    let _store = crate::admin::record::store::lock(home, name)?;
+fn held_now(
+    home: &Path,
+    name: &str,
+    related: Related,
+    worker: Option<&Worker>,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let _home = layerfs_home::lock::home::take_stoppable(home, stop)?;
+    let _store = crate::admin::record::store::lock_stoppable(home, name, stop)?;
     let record = StoreRecord::of(home, name)?;
     related.check_idle(home, name, Worker::holder(worker, home, name, &record)?)
 }
@@ -262,11 +345,19 @@ fn enter(
     op: &mut Op,
     name: &str,
     phase: &'static str,
+    where_machine: &str,
     bytes: Option<(u64, u64)>,
 ) -> Phased<()> {
+    let stop_flag = events.stop().share();
     progress(events, phase, bytes);
     let home = home.to_path_buf();
-    at(phase, advance(&home, name, op, phase))
+    advance_stop(&home, name, op, phase, Some(&stop_flag)).map_err(|r| {
+        if r.code == "Stopped" {
+            (phase, stopped(Some(phase), false, Some(where_machine)))
+        } else {
+            (phase, r)
+        }
+    })
 }
 
 /// Completes the incomplete project records of Store `name` from the Store
@@ -336,7 +427,7 @@ fn phases(
     let store_record = at("snapshot", StoreRecord::of(&home, name))?
         .to_record()
         .clone();
-    enter(&home, events, op, name, "snapshot", None)?;
+    enter(&home, events, op, name, "snapshot", from, None)?;
     if events.stopped() {
         return Err(stop_here("snapshot", false, from));
     }
@@ -359,7 +450,7 @@ fn phases(
     let total = snapshot.get_int("bytes").unwrap_or(0) as u64;
     // send, in pieces through this process
     let mut offset = 0u64;
-    enter(&home, events, op, name, "send", Some((0, total)))?;
+    enter(&home, events, op, name, "send", from, Some((0, total)))?;
     loop {
         if events.stopped() {
             return Err(stop_here("send", false, from));
@@ -402,7 +493,7 @@ fn phases(
         }
     }
     // verify, install
-    enter(&home, events, op, name, "verify", None)?;
+    enter(&home, events, op, name, "verify", from, None)?;
     if events.stopped() {
         return Err(stop_here("verify", false, from));
     }
@@ -432,7 +523,7 @@ fn phases(
     // both copies, so the intent is written uncertain before it (H4–H6); the
     // next move deletes the copy the record does not name
     *op = op.clone().as_uncertain();
-    enter(&home, events, op, name, "install", None)?;
+    enter(&home, events, op, name, "install", from, None)?;
     map_step(
         "install",
         false,
@@ -449,7 +540,7 @@ fn phases(
     // that the source's copy is not yet retired and keeps `op`, certain, at
     // retire while it is: a retire that does not finish leaves a Store in
     // use on `to` and a copy the next move deletes first
-    enter(&home, events, op, name, "record", None)?;
+    enter(&home, events, op, name, "record", from, None)?;
     if matches!(source, Executor::Local) || matches!(target, Executor::Local) {
         complete_records(&home, name, op.name());
     }
@@ -471,7 +562,14 @@ fn phases(
     at(
         "record",
         (|| {
-            let _store = store::lock(&home, name)?;
+            let _store =
+                store::lock_stoppable(&home, name, Some(events.stop_flag())).map_err(|r| {
+                    if r.code == "Stopped" {
+                        stopped(Some("record"), false, Some(from))
+                    } else {
+                        r
+                    }
+                })?;
             if events.stopped() {
                 return Err(stopped(Some("record"), false, Some(from)));
             }

@@ -126,7 +126,7 @@ process, SQLite behind a worker
 | --- | --- | --- |
 | Destination | absolute; no `.` or `..` components; absent with a real parent directory, or an existing empty real directory | [`export/destination.rs`](../../../../control/crates/layerfs-store/src/data/project/export/destination.rs) |
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
-| Staging | hidden sibling `.layerfs-export-<id>`, removed (including 0555 folders) unless committed by the one rename | same |
+| Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json`; removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when killed | same |
 | Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `write_exported` |
 | Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |

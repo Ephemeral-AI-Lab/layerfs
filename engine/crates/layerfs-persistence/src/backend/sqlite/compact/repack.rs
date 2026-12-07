@@ -450,7 +450,14 @@ WHERE object_id=?3 AND pack_id=?4",
 
 /// Writes every planned pack again into the fresh file. The caller has copied
 /// the other tables, so each kept object's locator row is there to move.
-pub(crate) fn apply(connection: &Connection, plan: &Plan, units: bool) -> HistoryResult<Repacked> {
+pub(crate) fn apply(
+    connection: &Connection,
+    plan: &Plan,
+    units: bool,
+    copied: &mut u64,
+    payload_bytes: u64,
+    on_bytes: &mut dyn FnMut(u64, u64),
+) -> HistoryResult<Repacked> {
     let mut done = Repacked::default();
     if !plan.planned {
         return Ok(done);
@@ -466,8 +473,13 @@ pub(crate) fn apply(connection: &Connection, plan: &Plan, units: bool) -> Histor
         .prepare("SELECT pack_id,marked FROM scratch.repack ORDER BY pack_id")
         .map_err(db_error)?;
     let mut planned = planned.query(params![]).map_err(db_error)?;
+    let mut src_len = connection
+        .prepare("SELECT length FROM src.pack WHERE pack_id=?1")
+        .map_err(db_error)?;
     let mut current: Option<i64> = None;
     let mut kept: Vec<Kept> = Vec::new();
+    let mut last_emit = std::time::Instant::now();
+    let mut last_bytes = *copied;
     let mut finish =
         |pack_id: i64, kept: &mut Vec<Kept>, done: &mut Repacked| -> HistoryResult<()> {
             // Both lists ascend by pack, and every planned pack holds a kept
@@ -481,12 +493,25 @@ pub(crate) fn apply(connection: &Connection, plan: &Plan, units: bool) -> Histor
             if planned_id != pack_id {
                 return Err(HistoryError::Integrity("repack plan order"));
             }
+            let pack_bytes = src_len
+                .query_row(params![pack_id], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(0);
             let before = done.rewritten;
             rewrite(connection, pack_id, kept, units, &mut codecs, done)?;
             if done.rewritten > before {
                 done.marked_dead = done
                     .marked_dead
                     .saturating_add(u64::try_from(marked).unwrap_or(0));
+            }
+            *copied = copied.saturating_add(pack_bytes).min(payload_bytes);
+            if last_emit.elapsed() >= std::time::Duration::from_millis(200)
+                || copied.saturating_sub(last_bytes) >= 8 * 1024 * 1024
+            {
+                on_bytes(*copied, payload_bytes);
+                last_emit = std::time::Instant::now();
+                last_bytes = *copied;
             }
             kept.clear();
             Ok(())
@@ -526,6 +551,9 @@ pub(crate) fn apply(connection: &Connection, plan: &Plan, units: bool) -> Histor
     }
     if planned.next().map_err(db_error)?.is_some() {
         return Err(HistoryError::Integrity("repack plan incomplete"));
+    }
+    if *copied > last_bytes {
+        on_bytes(*copied, payload_bytes);
     }
     Ok(done)
 }

@@ -97,7 +97,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_init.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_init.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_init.detail.get_text("where"), Some("box"));
 
     layerfs_api::call(
         Some(root_path),
@@ -173,7 +173,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_compact.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_compact.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_compact.detail.get_text("where"), Some("box"));
     layerfs_api::call(
         Some(root_path),
         "store.compact",
@@ -219,7 +219,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_local.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_local.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_local.detail.get_text("where"), Some(HOST_MACHINE));
 
     // 5. store.move stopped during `send` (`where: "box"`, `committed: false`),
     //    then stopped during `retire` (`where: HOST_MACHINE`, `committed: true`).
@@ -367,7 +367,7 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_bcreate.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_bcreate.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(refused_bcreate.detail.get_text("where"), Some(HOST_MACHINE));
 
     let stop_brestore = layerfs_api::Stop::new();
     let refused_brestore = layerfs_api::call_with_stop(
@@ -392,7 +392,10 @@ fn non_stoppable_and_stoppable_calls_honor_per_call_stop_and_isolate() {
         refused_brestore.detail.get("committed"),
         Some(&SdkValue::Bool(false))
     );
-    assert_eq!(refused_brestore.detail.get("where"), Some(&SdkValue::Null));
+    assert_eq!(
+        refused_brestore.detail.get_text("where"),
+        Some(HOST_MACHINE)
+    );
     s3_done.store(true, std::sync::atomic::Ordering::Release);
     let _ = std::net::TcpStream::connect_timeout(&s3_addr, std::time::Duration::from_secs(1));
     let _ = s3_thread.join();
@@ -606,6 +609,709 @@ fn successful_calls_clear_only_same_call_last_op() {
     s3_done.store(true, std::sync::atomic::Ordering::Release);
     let _ = std::net::TcpStream::connect_timeout(&s3_addr, std::time::Duration::from_secs(1));
     let _ = s3_thread.join();
+
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+struct MemS3 {
+    endpoint: String,
+    addr: std::net::SocketAddr,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    head_after_put: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn thread_os_tid() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn wait_until_blocked(
+    tid: &std::sync::atomic::AtomicU64,
+    ready: impl Fn() -> bool,
+    expect_wchan: &[&str],
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let os_tid = tid.load(Ordering::Acquire);
+        if os_tid != 0 && ready() {
+            #[cfg(target_os = "linux")]
+            {
+                let stat_path = format!("/proc/self/task/{os_tid}/stat");
+                let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
+                let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .unwrap_or("");
+                let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
+                if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
+                    return;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = expect_wchan;
+                for _ in 0..1024 {
+                    std::thread::yield_now();
+                }
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "thread did not enter blocked state {expect_wchan:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+impl MemS3 {
+    fn start(
+        put_gate: Option<(
+            std::sync::mpsc::Sender<String>,
+            std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+        )>,
+    ) -> Self {
+        use std::collections::HashMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let put_replied_flag = Arc::new(AtomicBool::new(false));
+        let head_after_put = Arc::new(AtomicBool::new(false));
+        let head_after_put_flag = Arc::clone(&head_after_put);
+        let objects: Arc<Mutex<HashMap<String, (Vec<u8>, Vec<(String, String)>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let req = head.lines().next().unwrap_or("");
+                let mut parts = req.split_ascii_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("/");
+                let (key, query) = target.split_once('?').unwrap_or((target, ""));
+                let mut len: u64 = 0;
+                let mut expect_continue = false;
+                let mut range: Option<(usize, usize)> = None;
+                let mut meta = Vec::new();
+                for line in head.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':') {
+                        let lower = name.trim().to_ascii_lowercase();
+                        let val = val.trim();
+                        if lower == "content-length" {
+                            len = val.parse().unwrap_or(0);
+                        } else if lower == "expect" && val.eq_ignore_ascii_case("100-continue") {
+                            expect_continue = true;
+                        } else if lower == "range" {
+                            if let Some(spec) = val.strip_prefix("bytes=") {
+                                if let Some((s, e)) = spec.split_once('-') {
+                                    if let (Ok(s), Ok(e)) = (s.parse::<usize>(), e.parse::<usize>())
+                                    {
+                                        range = Some((s, e));
+                                    }
+                                }
+                            }
+                        } else if lower.starts_with("x-amz-meta-") {
+                            meta.push((lower, val.to_owned()));
+                        }
+                    }
+                }
+                if expect_continue {
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                let mut body_buf = Vec::new();
+                let _ = std::io::copy(&mut reader.take(len), &mut body_buf);
+
+                if method == "PUT" {
+                    objects
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_owned(), (body_buf, meta));
+                    if let Some((tx, rx)) = &put_gate {
+                        let _ = tx.send(key.to_owned());
+                        let _ = rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"e\"\r\nconnection: close\r\n\r\n";
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                    put_replied_flag.store(true, Ordering::Release);
+                } else if method == "HEAD" {
+                    let stored = objects.lock().unwrap().get(key).cloned();
+                    match stored {
+                        Some((bytes, saved_meta)) => {
+                            let mut headers = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"e\"\r\naccept-ranges: bytes\r\n",
+                                bytes.len()
+                            );
+                            for (k, v) in saved_meta {
+                                headers.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            headers.push_str("connection: close\r\n\r\n");
+                            let _ = stream.write_all(headers.as_bytes());
+                        }
+                        None => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    let _ = stream.flush();
+                    if put_replied_flag.load(Ordering::Acquire) {
+                        head_after_put_flag.store(true, Ordering::Release);
+                    }
+                } else if method == "GET" && query.contains("list-type=2") {
+                    let xml =
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else if method == "GET" {
+                    let stored = objects.lock().unwrap().get(key).cloned();
+                    match stored {
+                        Some((bytes, saved_meta)) => {
+                            let (status, slice, range_header) = match range {
+                                Some((start, end)) if start < bytes.len() => {
+                                    let end = end.min(bytes.len() - 1);
+                                    (
+                                        "206 Partial Content",
+                                        &bytes[start..=end],
+                                        Some(format!(
+                                            "content-range: bytes {start}-{end}/{}\r\n",
+                                            bytes.len()
+                                        )),
+                                    )
+                                }
+                                _ => ("200 OK", bytes.as_slice(), None),
+                            };
+                            let mut headers = format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\netag: \"e\"\r\naccept-ranges: bytes\r\n",
+                                slice.len()
+                            );
+                            if let Some(rh) = range_header {
+                                headers.push_str(&rh);
+                            }
+                            for (k, v) in saved_meta {
+                                headers.push_str(&format!("{k}: {v}\r\n"));
+                            }
+                            headers.push_str("connection: close\r\n\r\n");
+                            let _ = stream.write_all(headers.as_bytes());
+                            let _ = stream.write_all(slice);
+                        }
+                        None => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        Self {
+            endpoint,
+            addr,
+            done,
+            head_after_put,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for MemS3 {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(1));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
+    use layerfs_home::disk::{paths, read_record, write_record};
+    use layerfs_home::names::HOST_MACHINE;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let scratch = worker_store::scratch("restore-install-stop");
+    let home = scratch.join("home");
+    let root_path = crate::root::made(&home);
+    let src = worker_store::folder(&scratch, 512);
+    let src_dir = src.display().to_string();
+
+    layerfs_api::call(
+        Some(root_path),
+        "store.create",
+        SdkValue::map([("name", SdkValue::text("localshop"))]),
+        &mut |_| {},
+    )
+    .unwrap();
+    layerfs_api::call(
+        Some(root_path),
+        "project.init",
+        SdkValue::map([
+            ("project", SdkValue::text("localshop/api")),
+            ("folder", SdkValue::text(&src_dir)),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let s3 = MemS3::start(None);
+    write_record(
+        &paths::bucket_record(&home, "b1"),
+        &SdkValue::map([
+            ("name", SdkValue::text("b1")),
+            ("provider", SdkValue::text("minio")),
+            ("endpoint", SdkValue::text(&s3.endpoint)),
+            ("bucket", SdkValue::text("bucket")),
+            ("prefix", SdkValue::text("prefix")),
+            ("region", SdkValue::text("us-east-1")),
+            ("access_key", SdkValue::text("k")),
+        ]),
+    )
+    .unwrap();
+    layerfs_api::home::secrets::save_secret(
+        &home,
+        "bucket",
+        "b1",
+        &SdkValue::map([("secret", SdkValue::text("s3cret"))]),
+    )
+    .unwrap();
+
+    layerfs_api::call(
+        Some(root_path),
+        "backup.create",
+        SdkValue::map([
+            ("store", SdkValue::text("localshop")),
+            ("bucket", SdkValue::text("b1")),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    // 1. Overwrite backup.restore: while Store lock is held at `check`, stopping
+    //    wakes immediately (`Stopped { phase: check, committed: false, where: HOST_MACHINE }`).
+    {
+        let (tx, rx) = mpsc::channel();
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let home_for_lock = home.clone();
+        let check_holder = std::thread::spawn(move || {
+            let _guard =
+                layerfs_store::admin::record::store::lock(&home_for_lock, "localshop").unwrap();
+            tx.send(()).unwrap();
+            let _ = rel_rx.recv_timeout(Duration::from_secs(10));
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stop_check = Stop::new();
+        let stop_flag = stop_check.share();
+        let check_tid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let check_tid_waiter = std::sync::Arc::clone(&check_tid);
+        let stopper = std::thread::spawn(move || {
+            wait_until_blocked(
+                &check_tid_waiter,
+                || true,
+                &["nanosleep", "nsleep", "hrtimeout"],
+            );
+            stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Instant::now();
+        check_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
+        let refused = layerfs_api::call_with_stop(
+            Some(root_path),
+            "backup.restore",
+            SdkValue::map([
+                ("bucket", SdkValue::text("b1")),
+                ("file", SdkValue::text("localshop")),
+                ("store", SdkValue::text("localshop")),
+            ]),
+            &mut |_| {},
+            &stop_check,
+        )
+        .expect_err("expected Stopped during overwrite check store lock wait");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "woke slowly: {:?}",
+            started.elapsed()
+        );
+        stopper.join().unwrap();
+        let _ = rel_tx.send(());
+        check_holder.join().unwrap();
+        assert_eq!(refused.code, "Stopped", "{refused:?}");
+        assert_eq!(refused.detail.get_text("phase"), Some("check"));
+        assert_eq!(
+            refused.detail.get("committed"),
+            Some(&SdkValue::Bool(false))
+        );
+        assert_eq!(refused.detail.get_text("where"), Some(HOST_MACHINE));
+    }
+
+    let can_install = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    };
+
+    if can_install {
+        // 2. Overwrite backup.restore: when `install` emits, `op.phase` on disk
+        //    must already be `install`, and stopping while waiting on `home::take`
+        //    wakes immediately with `Stopped { phase: install, committed: false, where: HOST_MACHINE }`.
+        let (lock_tx, lock_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (held_tx, held_rx) = mpsc::channel();
+        let home_for_lock = home.clone();
+        let holder = std::thread::spawn(move || {
+            lock_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let _guard = layerfs_home::lock::home::take(&home_for_lock).unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let stop_ov = Stop::new();
+        let mut lock_requested = false;
+        let rec_path = paths::store_record(&home, "localshop");
+        let mut op_phase_at_install: Option<String> = None;
+        let started = Instant::now();
+        let refused_ov = layerfs_api::call_with_stop(
+            Some(root_path),
+            "backup.restore",
+            SdkValue::map([
+                ("bucket", SdkValue::text("b1")),
+                ("file", SdkValue::text("localshop")),
+                ("store", SdkValue::text("localshop")),
+            ]),
+            &mut |ev| {
+                let phase = ev.get("progress").and_then(|p| p.get_text("phase"));
+                if phase == Some("download") && !lock_requested {
+                    lock_requested = true;
+                    lock_tx.send(()).unwrap();
+                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                } else if phase == Some("install") {
+                    op_phase_at_install = read_record(&rec_path).unwrap().and_then(|r| {
+                        r.get("op")
+                            .and_then(|o| o.get_text("phase"))
+                            .map(str::to_owned)
+                    });
+                    stop_ov.request();
+                }
+            },
+            &stop_ov,
+        )
+        .expect_err("expected Stopped during overwrite install home lock wait");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "woke slowly: {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert_eq!(
+            op_phase_at_install.as_deref(),
+            Some("install"),
+            "store record op phase must be `install` when install progress emits"
+        );
+        assert_eq!(refused_ov.code, "Stopped", "{refused_ov:?}");
+        assert_eq!(refused_ov.detail.get_text("phase"), Some("install"));
+        assert_eq!(
+            refused_ov.detail.get("committed"),
+            Some(&SdkValue::Bool(false))
+        );
+        assert_eq!(refused_ov.detail.get_text("where"), Some(HOST_MACHINE));
+        let rec_after = read_record(&rec_path).unwrap().unwrap();
+        assert_eq!(
+            rec_after.get("last_op").and_then(|v| v.get_text("phase")),
+            Some("install"),
+            "{rec_after:?}"
+        );
+        assert_eq!(
+            rec_after.get("last_op").and_then(|v| v.get_text("outcome")),
+            Some("stopped")
+        );
+
+        // 3. Post-install Store lock wait on a new Store wakes with committed: true.
+        let (store_lock_tx, store_lock_rx) = mpsc::channel();
+        let (store_rel_tx, store_rel_rx) = mpsc::channel();
+        let (store_held_tx, store_held_rx) = mpsc::channel();
+        let home_for_store = home.clone();
+        layerfs_home::disk::private_dir(&paths::store_dir(&home, "freshcopy")).unwrap();
+        let lock_holder = std::thread::spawn(move || {
+            store_lock_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let _guard =
+                layerfs_store::admin::record::store::lock(&home_for_store, "freshcopy").unwrap();
+            store_held_tx.send(()).unwrap();
+            let _ = store_rel_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let stop_new = Stop::new();
+        let stop_trigger = stop_new.share();
+        let mut took_store = false;
+        let install_tid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let install_tid_ref = std::sync::Arc::clone(&install_tid);
+        let freshcopy_file = paths::store_file(&home, "freshcopy");
+        let freshcopy_rec = paths::store_record(&home, "freshcopy");
+        let mut install_stopper: Option<std::thread::JoinHandle<()>> = None;
+        let started_new = Instant::now();
+        install_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
+        let refused_new = layerfs_api::call_with_stop(
+            Some(root_path),
+            "backup.restore",
+            SdkValue::map([
+                ("bucket", SdkValue::text("b1")),
+                ("file", SdkValue::text("localshop")),
+                ("store", SdkValue::text("freshcopy")),
+            ]),
+            &mut |ev| {
+                let phase = ev.get("progress").and_then(|p| p.get_text("phase"));
+                if phase == Some("download") && !took_store {
+                    took_store = true;
+                    store_lock_tx.send(()).unwrap();
+                    store_held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                } else if phase == Some("install") && install_stopper.is_none() {
+                    let flag = Arc::clone(&stop_trigger);
+                    let tid = std::sync::Arc::clone(&install_tid_ref);
+                    let store_file = freshcopy_file.clone();
+                    let store_rec = freshcopy_rec.clone();
+                    install_stopper = Some(std::thread::spawn(move || {
+                        wait_until_blocked(
+                            &tid,
+                            || store_file.is_file() && store_rec.is_file(),
+                            &["nanosleep", "nsleep", "hrtimeout"],
+                        );
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }));
+                }
+            },
+            &stop_new,
+        )
+        .expect_err("expected Stopped on post-install store lock wait");
+        assert!(
+            started_new.elapsed() < Duration::from_secs(5),
+            "elapsed={:?}",
+            started_new.elapsed()
+        );
+        install_stopper
+            .expect("install phase must start")
+            .join()
+            .unwrap();
+        let _ = store_rel_tx.send(());
+        lock_holder.join().unwrap();
+        assert_eq!(refused_new.code, "Stopped", "{refused_new:?}");
+        assert_eq!(refused_new.detail.get_text("phase"), Some("install"));
+        assert_eq!(
+            refused_new.detail.get("committed"),
+            Some(&SdkValue::Bool(true))
+        );
+        assert_eq!(refused_new.detail.get_text("where"), Some(HOST_MACHINE));
+        assert!(paths::store_file(&home, "freshcopy").is_file());
+    }
+
+    // 4. Pre-stopped new-Store backup.restore reports `where: HOST_MACHINE`.
+    let pre_stop = Stop::new();
+    pre_stop.request();
+    let refused_pre = layerfs_api::call_with_stop(
+        Some(root_path),
+        "backup.restore",
+        SdkValue::map([
+            ("bucket", SdkValue::text("b1")),
+            ("file", SdkValue::text("localshop")),
+            ("store", SdkValue::text("nevermade")),
+        ]),
+        &mut |_| {},
+        &pre_stop,
+    )
+    .unwrap_err();
+    assert_eq!(refused_pre.code, "Stopped");
+    assert_eq!(refused_pre.detail.get_text("where"), Some(HOST_MACHINE));
+
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sending() {
+    use layerfs_home::disk::{paths, read_record, write_record};
+    use layerfs_home::names::HOST_MACHINE;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let scratch = worker_store::scratch("create-commit-stop");
+    let home = scratch.join("home");
+    let root_path = crate::root::made(&home);
+    let src = worker_store::folder(&scratch, 512);
+    let src_dir = src.display().to_string();
+
+    layerfs_api::call(
+        Some(root_path),
+        "store.create",
+        SdkValue::map([("name", SdkValue::text("localshop"))]),
+        &mut |_| {},
+    )
+    .unwrap();
+    layerfs_api::call(
+        Some(root_path),
+        "project.init",
+        SdkValue::map([
+            ("project", SdkValue::text("localshop/api")),
+            ("folder", SdkValue::text(&src_dir)),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let (put_tx, put_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let s3 = MemS3::start(Some((put_tx, Arc::new(Mutex::new(gate_rx)))));
+    write_record(
+        &paths::bucket_record(&home, "b1"),
+        &SdkValue::map([
+            ("name", SdkValue::text("b1")),
+            ("provider", SdkValue::text("minio")),
+            ("endpoint", SdkValue::text(&s3.endpoint)),
+            ("bucket", SdkValue::text("bucket")),
+            ("prefix", SdkValue::text("prefix")),
+            ("region", SdkValue::text("us-east-1")),
+            ("access_key", SdkValue::text("k")),
+        ]),
+    )
+    .unwrap();
+    layerfs_api::home::secrets::save_secret(
+        &home,
+        "bucket",
+        "b1",
+        &SdkValue::map([("secret", SdkValue::text("s3cret"))]),
+    )
+    .unwrap();
+
+    let stop = Stop::new();
+    let stop_flag = stop.share();
+    let home_for_lock = home.clone();
+    let (done_hold_tx, done_hold_rx) = mpsc::channel();
+    let create_tid = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let create_tid_ref = Arc::clone(&create_tid);
+    let head_after_put = Arc::clone(&s3.head_after_put);
+    let blocker = std::thread::spawn(move || {
+        let key = put_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(key.contains("localshop"), "{key}");
+        let _store_lock =
+            layerfs_store::admin::record::store::lock(&home_for_lock, "localshop").unwrap();
+        gate_tx.send(()).unwrap();
+        wait_until_blocked(
+            &create_tid_ref,
+            || head_after_put.load(std::sync::atomic::Ordering::Acquire),
+            &["nanosleep", "nsleep", "hrtimeout"],
+        );
+        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+        let _ = done_hold_rx.recv_timeout(Duration::from_secs(10));
+    });
+
+    let started = Instant::now();
+    create_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
+    let refused = layerfs_api::call_with_stop(
+        Some(root_path),
+        "backup.create",
+        SdkValue::map([
+            ("store", SdkValue::text("localshop")),
+            ("bucket", SdkValue::text("b1")),
+        ]),
+        &mut |_| {},
+        &stop,
+    )
+    .expect_err("expected Stopped on post-upload store lock wait");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "elapsed={:?}",
+        started.elapsed()
+    );
+    let _ = done_hold_tx.send(());
+    blocker.join().unwrap();
+
+    assert_eq!(refused.code, "Stopped", "{refused:?}");
+    assert_eq!(refused.detail.get_text("phase"), Some("upload"));
+    assert_eq!(refused.detail.get("committed"), Some(&SdkValue::Bool(true)));
+    assert_eq!(refused.detail.get_text("where"), Some(HOST_MACHINE));
+
+    let rec = read_record(&paths::store_record(&home, "localshop"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        rec.get("backups")
+            .and_then(|b| b.get("b1"))
+            .and_then(|b1| b1.get("sending"))
+            .is_some(),
+        "sending marker must be kept: {rec:?}"
+    );
+    assert!(
+        rec.get("op").is_none_or(|raw| {
+            layerfs_home::record::intent::Op::decode(raw).is_some_and(|op| !op.owner_alive())
+        }),
+        "stopped op must not stay live for this process: {rec:?}"
+    );
+    if rec.get("op").is_none() {
+        assert_eq!(
+            rec.get("last_op").and_then(|v| v.get_text("outcome")),
+            Some("stopped"),
+            "settled stopped backup must record last_op: {rec:?}"
+        );
+    }
+    let next = layerfs_api::call(
+        Some(root_path),
+        "backup.create",
+        SdkValue::map([
+            ("store", SdkValue::text("localshop")),
+            ("bucket", SdkValue::text("b1")),
+        ]),
+        &mut |_| {},
+    )
+    .expect("subsequent backup.create after post-upload stop must succeed");
+    assert_eq!(next.get_text("file"), Some("localshop"));
 
     layerfs_api::close_idle(std::time::Duration::ZERO);
     let _ = std::fs::remove_dir_all(&scratch);

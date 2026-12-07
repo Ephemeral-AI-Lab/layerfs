@@ -172,7 +172,7 @@ fix ([`login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresq
 most 20 names, `projects_count` only when there are more. A `backups` row's
 long form is `bucket, file, sha256, heads_sha256, last, attempt`: `last` the
 last transfer that worked (`{ call, ended_at, size }`), `attempt` the last
-one that did not (`{ call, ended_at, error }`). `last_transfer` is the last move. `last_op` (`{ name, phase, at, outcome }`, `at` in ISO-8601 UTC) is the most recently settled Store operation from the record. `leftovers` lists the visible leftover residues (`{ kind, on, by, at, size, project, copy }`), and `leftover_bytes` sums their recorded sizes when any entry carries one (else `null`).
+one that did not (`{ call, ended_at, error }`). `last_transfer` is the last move. `last_op` (`{ name, phase, at, outcome }`, `at` in ISO-8601 UTC) is the most recently settled Store operation from the record (cleared once that same operation later succeeds). `leftovers` lists the visible leftover residues (`{ kind, on, by, at, size, project, copy }`), and `leftover_bytes` sums their recorded sizes when any entry carries one (else `null`).
 
 **`--with live`** ([`live.rs`](../../../../control/crates/layerfs-store/src/admin/status/live.rs))
 reads the Store where it lives, starting nothing: a sqlite Store's file,
@@ -570,6 +570,7 @@ clears a prior `store.move` `last_op`. It replaces `store.push` and `store.pull`
 | `Unavailable` | the machine is stopped or its worker gone; `fix: layerfs machine start <machine>` |
 | `Busy` | a compaction runs on the Store's machine |
 | `Failed` | a `-wal` no open-and-close could checkpoint; a digest mismatch at `verify`; I/O |
+| `Stopped` | stopped by the caller (`detail { phase, committed, where }`; `committed` is `false` and `where` is `from` before `record`, then `committed: true` and `where: to` during `retire`) |
 | `Unknown` | a worker's answer was lost, or a failure of `record` (both copies exist): both copies are kept and the `op` stays uncertain; move again, which first deletes the copy the record does not name |
 
 ```bash
@@ -737,9 +738,11 @@ PostgreSQL `gc_op` outside the Store lock and recording `compaction` in
 adopted and settled under the engine's writer lane by the next `store compact`,
 which clears `compaction` from `leftovers` once confirmed clean
 ([`compact_report.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact_report.rs)).
-Progress phases, sent as each starts with null counts: `mark`, `build`,
-`verify`, `install` (SQLite; an `unchanged` run sends `mark` only), `mark`,
-`build`, `swap`, `cleanup` (PostgreSQL).
+Progress phases: `mark`, `build` (byte-counted on SQLite from retained pack
+bytes), `verify`, `install` (SQLite; an `unchanged` run sends `mark` only),
+and `mark`, `build`, `swap`, `cleanup` (PostgreSQL). Phases without byte
+counts emit `{ phase, done: null, total: null, alive_ms }` at most every 5 s
+while active.
 
 | Refusal | When | Next |
 | --- | --- | --- |
@@ -748,6 +751,7 @@ Progress phases, sent as each starts with null counts: `mark`, `build`,
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
+| `Stopped` | stopped by the caller before install (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite and `null` for PostgreSQL) | |
 | `Unresolved` | the engine's admission met a Store-scope GC intent (compaction) marked uncertain, with no `gc_op` row to settle it (PostgreSQL); it carries the intent's `{entity, phase, op}`. The flag alone decides, not the owner's liveness | no call clears this one: `store compact` meets the same intent again, and `store repair-mount-holders` reaches only project scope. An operator clears it at the engine: `gc_mark_uncertain` on the intent, then `gc_release` (or `gc_release_done`, which keeps a `done` audit row). The `fix` the refusal carries automatically (`layerfs store compact <store>`, from `with_store_fix`) does not apply to this case |
 | `Unknown` | the reply was lost after the request went out; the dead `op` settles to `last_op` on the next call that takes the record for an operation (and the next `store compact` adopts leftovers) | `fix: layerfs store compact <store>` |
 | `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
@@ -797,9 +801,9 @@ machine's worker, a PostgreSQL Store from this process. `outcome` is
 not changed; `steps` lists the steps applied (`["2->3"]`, `[]` when
 current) and `warnings` what failed after COMMIT (a busy checkpoint, a
 sidecar left, the confirming open), which never fails the call. Progress
-phases, sent as each starts with null counts: `check`, `convert`, `verify`,
-`commit` (SQLite), `check`, `convert` (PostgreSQL); `commit` is the point of
-no return.
+phases, sent as each starts with null counts (and `alive_ms` heartbeats at most
+every 5 s while a phase stays active): `check`, `convert`, `verify`, `commit`
+(SQLite), `check`, `convert` (PostgreSQL); `commit` is the point of no return.
 
 **Stop.** `store.upgrade` takes a per-call stop request (`Events::stopped()`,
 triggered in Node by `{ signal }`, and in the `layerfs` CLI by the first
@@ -822,7 +826,7 @@ whatever was asked. A lost reply or killed process leaves `Unknown` with
 | `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
 | `Failed` | a check before COMMIT failed (named), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |
-| `Stopped` | stopped by the caller before `commit` (`detail { phase, committed: false, where: null }`), by a per-call stop request, a worker's `store.cancel`, or a PostgreSQL cancel request | |
+| `Stopped` | stopped by the caller before `commit` (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL), by a per-call stop request, a worker's `store.cancel`, or a PostgreSQL cancel request | |
 | `Unknown` | a lost reply or a killed process; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
 
 ```console

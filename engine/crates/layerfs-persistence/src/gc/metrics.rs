@@ -674,9 +674,10 @@ impl Drop for CompactMetricsCapture {
 /// on either backend. The SQLite §7 phases and the PostgreSQL `pg_` phases are
 /// distinct [`CompactPhase`] values, so one clock serves both.
 pub(crate) struct RunMetrics<'a> {
-    /// Told each phase as it starts, once per change of phase. It observes
-    /// only: it runs on the calling thread, in memory, and writes no record.
-    on_phase: &'a mut dyn FnMut(&'static str),
+    /// Told each phase as it starts, once per change of phase, and byte
+    /// progress inside `build`. It observes only: it runs on the calling
+    /// thread, in memory, and writes no record.
+    on_progress: &'a mut dyn FnMut(&'static str, Option<(u64, u64)>),
     pub(crate) started: Instant,
     pub(crate) phase: Option<(CompactPhase, Instant)>,
     pub(crate) phase_nanos: Vec<(CompactPhase, u64)>,
@@ -696,10 +697,10 @@ pub(crate) struct RunMetrics<'a> {
 impl<'a> RunMetrics<'a> {
     pub(crate) fn start(
         mark_bytes: Option<u64>,
-        on_phase: &'a mut dyn FnMut(&'static str),
+        on_progress: &'a mut dyn FnMut(&'static str, Option<(u64, u64)>),
     ) -> Self {
         Self {
-            on_phase,
+            on_progress,
             started: Instant::now(),
             phase: None,
             phase_nanos: Vec::new(),
@@ -719,9 +720,14 @@ impl<'a> RunMetrics<'a> {
     pub(crate) fn begin_phase(&mut self, phase: CompactPhase) {
         self.end_phase();
         if self.phase_nanos.last().map(|(last, _)| *last) != Some(phase) {
-            (self.on_phase)(phase.step());
+            (self.on_progress)(phase.step(), None);
         }
         self.phase = Some((phase, Instant::now()));
+    }
+
+    /// Reports byte progress within `phase`.
+    pub(crate) fn report_bytes(&mut self, phase: &'static str, done: u64, total: u64) {
+        (self.on_progress)(phase, Some((done, total)));
     }
 
     pub(crate) fn end_phase(&mut self) {

@@ -1,6 +1,6 @@
 //! `machine.stop`: stop a machine's worker and VM; its disks stay.
 use crate::dispatch::table::Kind::{Bool, Name};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 #[cfg(feature = "machine")]
 use crate::dispatch::Context;
 use crate::dispatch::Form;
@@ -55,7 +55,8 @@ pub(crate) const CALL: Call = call(
     "stop a machine's worker and VM; its disks stay",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[phase("check"), phase("stop")]);
 
 /// Runs `machine.stop`: `{ phase, done, total }` events, phases `check` and
 /// `stop`.

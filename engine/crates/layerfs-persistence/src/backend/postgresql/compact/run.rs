@@ -261,7 +261,12 @@ impl PostgresHandles {
         request: &CompactRequest,
         on_phase: &mut dyn FnMut(&'static str),
     ) -> Result<CompactReceipt, PostgresCompactError> {
-        let mut metrics = RunMetrics::start(Some(0), on_phase);
+        let mut on_progress = |phase: &'static str, bytes: Option<(u64, u64)>| {
+            if bytes.is_none() {
+                on_phase(phase);
+            }
+        };
+        let mut metrics = RunMetrics::start(Some(0), &mut on_progress);
         let result = self.compact_measured(request, &mut metrics);
         let installed = match &result {
             Err(PostgresCompactError::Release { generation, .. }) => Some(*generation),

@@ -315,40 +315,65 @@ fn project_init_after_delete_is_nametaken_deleted() {
 }
 
 /// `store.compact` sends each phase as a progress event before it answers:
-/// `{ progress: { phase, done, total } }` with null counts.
+/// `{ progress: { phase, done, total } }` with null counts outside `build`,
+/// and byte counts (`0 <= done <= total`) during `build`.
 #[test]
 fn store_compact_sends_each_phase_as_a_progress_event() {
     let (home, folder) = project();
     let compact = || {
         let mut phases = Vec::new();
+        let mut build_counts = Vec::new();
         let report = layerfs_api::call(
             Some(crate::root::root_of(&home)),
             "store.compact",
             map(&[("store", t("shop")), ("detail", SdkValue::Bool(true))]),
             &mut |event| {
                 let progress = event.get("progress").expect("a progress event").clone();
-                assert_eq!(progress.get("done"), Some(&SdkValue::Null), "{progress:?}");
-                assert_eq!(progress.get("total"), Some(&SdkValue::Null), "{progress:?}");
-                phases.push(progress.get_text("phase").expect("phase").to_owned());
+                let phase = progress.get_text("phase").expect("phase").to_owned();
+                if phase == "build" {
+                    if let Some(done) = progress.get_int("done") {
+                        let total = progress.get_int("total").expect("build total");
+                        assert!(0 <= done && done <= total, "{progress:?}");
+                        build_counts.push((done, total));
+                    } else {
+                        assert_eq!(progress.get("done"), Some(&SdkValue::Null), "{progress:?}");
+                        assert_eq!(progress.get("total"), Some(&SdkValue::Null), "{progress:?}");
+                    }
+                } else {
+                    assert_eq!(progress.get("done"), Some(&SdkValue::Null), "{progress:?}");
+                    assert_eq!(progress.get("total"), Some(&SdkValue::Null), "{progress:?}");
+                }
+                if phases.last() != Some(&phase) {
+                    phases.push(phase);
+                }
             },
         )
         .unwrap_or_else(|refusal| panic!("store.compact: {refusal:?}"));
         (
             report.get_text("outcome").expect("outcome").to_owned(),
             phases,
+            build_counts,
         )
     };
     // nothing is dead yet: the run stops after its mark
-    let (outcome, phases) = compact();
+    let (outcome, phases, build_counts) = compact();
     assert_eq!(
         (outcome.as_str(), phases.as_slice()),
         ("unchanged", ["mark".to_owned()].as_slice())
     );
+    assert!(build_counts.is_empty());
     // a deleted project makes the next run a rebuild, through all four phases
     ok(&home, "project.delete", &[p()]);
-    let (outcome, phases) = compact();
+    let (outcome, phases, build_counts) = compact();
     assert_eq!(outcome, "compacted");
     assert_eq!(phases, ["mark", "build", "verify", "install"]);
+    assert!(!build_counts.is_empty(), "build must report byte counts");
+    assert_eq!(build_counts[0].0, 0, "{build_counts:?}");
+    assert_eq!(
+        build_counts.last().map(|(d, t)| (*d, *t)),
+        Some((build_counts[0].1, build_counts[0].1)),
+        "{build_counts:?}"
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(folder);
 }

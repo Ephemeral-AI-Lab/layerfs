@@ -4,7 +4,7 @@
 //! What depends on a machine or worker that is `error` or `not_checked` is
 //! not tried: it is `not_checked` with `blocked_by`.
 use crate::dispatch::table::Kind::{Bool, Name};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, MACHINE};
 use layerfs_home::reply::outcome::Outcome;
@@ -21,7 +21,13 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&MACHINE);
+.form(&MACHINE)
+.phases(&[
+    phase("self"),
+    phase("workers"),
+    phase("sandboxes"),
+    phase("store_reaches"),
+]);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let machine = args.get_text("machine").unwrap_or("");

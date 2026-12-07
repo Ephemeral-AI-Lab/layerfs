@@ -9,8 +9,12 @@
 //! `fixtures/store-formats/sqlite/v2`; on a build without them they say
 //! NOT_RUN and pass.
 use crate::common;
+use crate::invariants::{
+    assert_settled_invariants, DoctorCheck, FileCheck, LeftoverScope, MountCheck, SettledExpect,
+};
 use common::{layerfs, tempdir, text, LAYERFS};
 use layerfs_home::json;
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -303,12 +307,32 @@ fn fixture_home(tag: &str) -> Option<PathBuf> {
     let start = record.find(r#""binding":{"hex":""#).unwrap() + r#""binding":{"hex":""#.len();
     let end = start + record[start..].find('"').unwrap();
     let record = format!("{}{binding}{}", &record[..start], &record[end..]);
+    use std::os::unix::fs::PermissionsExt;
     std::fs::write(store.join("record.json"), record).unwrap();
+    std::fs::set_permissions(
+        store.join("record.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     std::fs::copy(FIXTURE, store.join("store.sqlite")).unwrap();
+    std::fs::set_permissions(
+        store.join("store.sqlite"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let projects_dir = store.join("project");
+    std::fs::create_dir_all(&projects_dir).unwrap();
+    std::fs::set_permissions(&projects_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     for project in ["lib", "web"] {
-        let dir = store.join("project").join(project);
+        let dir = projects_dir.join(project);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("record.json"), "{\"v\":1}\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("record.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
     Some(home)
 }
@@ -432,13 +456,66 @@ fn one_signal_at_check_stops_and_exits_130() {
         );
         assert_eq!(
             detail.get_text("where"),
-            None,
+            Some(layerfs_home::names::HOST_MACHINE),
             "{refusal:?}"
         );
         assert!(file_bytes(&home) == before, "the file changed");
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: Some("check"),
+                committed: false,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("outdated"),
+                branch_heads: None,
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
+                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                leftovers: None,
+            },
+        );
         let out = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
         assert_eq!(text(&out.stdout).trim(), r#"{"outcome":"upgraded"}"#);
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: None,
+                committed: true,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("current"),
+                branch_heads: None,
+                file: Some(FileCheck::Read {
+                    project: "fx/lib",
+                    branch: "main",
+                    path: "/include/lib.h",
+                    expected_text: None,
+                }),
+                mount: MountCheck::Host {
+                    project: "fx/lib",
+                    from_branch: "main",
+                    verify_path: Some("/include/lib.h"),
+                    verify_text: None,
+                },
+                leftovers: Some(LeftoverScope {
+                    other_root: None,
+                    doctor: DoctorCheck::StoreOnly,
+                }),
+            },
+        );
     }
+}
+
+fn settle_dead_op(home: &Path) {
+    let out = common::run(&mut layerfs(home, &["branch", "list", "fx/lib", "--json"]));
+    let err = json::parse(text(&out.stderr).trim()).expect("v2 Store branch.list JSON error");
+    assert_ne!(err.get_text("error"), Some("Unresolved"), "{err:?}");
 }
 
 #[test]
@@ -460,12 +537,60 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
         assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
         assert_eq!(out.status.code(), Some(128 + which as i32), "{out:?}");
         assert!(text(&out.stderr).trim().is_empty(), "{out:?}");
+        settle_dead_op(&home);
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: Some("check"),
+                committed: false,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("outdated"),
+                branch_heads: None,
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
+                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                leftovers: None,
+            },
+        );
         let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
         assert_eq!(
             text(&next.stdout).trim(),
             r#"{"outcome":"upgraded"}"#,
             "{}",
             text(&next.stderr)
+        );
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: None,
+                committed: true,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("current"),
+                branch_heads: None,
+                file: Some(FileCheck::Read {
+                    project: "fx/lib",
+                    branch: "main",
+                    path: "/include/lib.h",
+                    expected_text: None,
+                }),
+                mount: MountCheck::Host {
+                    project: "fx/lib",
+                    from_branch: "main",
+                    verify_path: Some("/include/lib.h"),
+                    verify_text: None,
+                },
+                leftovers: Some(LeftoverScope {
+                    other_root: None,
+                    doctor: DoctorCheck::StoreOnly,
+                }),
+            },
         );
     }
 }
@@ -484,6 +609,25 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     let (mut child, _gate) = at_failpoint(&home, "killed", 1);
     child.kill().unwrap();
     child.wait().unwrap();
+    settle_dead_op(&home);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: Some("check"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("outdated"),
+            branch_heads: None,
+            file: Some(FileCheck::NotApplicable(
+                "outdated schema v2 Store before upgrade",
+            )),
+            mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            leftovers: None,
+        },
+    );
     let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
     assert_eq!(
         text(&next.stdout).trim(),
@@ -493,4 +637,33 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     );
     let again = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
     assert_eq!(text(&again.stdout).trim(), r#"{"outcome":"current"}"#);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
 }

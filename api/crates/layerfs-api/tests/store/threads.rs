@@ -10,7 +10,9 @@ use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistencePro
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::StoragePolicy;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// In the copy: the upgrade refused under the limit, then the same once the
@@ -158,9 +160,33 @@ fn postgresql_copy(copy: &thread_limit::Copy, server: &Postgres) {
     server.drop_database(PG_DATABASE);
 }
 
+/// One `RLIMIT_NPROC` test turn at a time within this file, so concurrent
+/// `Parent::start` / `finish` calls do not shift `held()` under
+/// `deny_all_but`.
+struct Denied {
+    parent: thread_limit::Parent,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Deref for Denied {
+    type Target = thread_limit::Parent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.parent
+    }
+}
+
+impl DerefMut for Denied {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.parent
+    }
+}
+
 /// The parent's side: a copy at `entry` in `role`, `None` where no limit
 /// can be set.
-fn denied(role: &str, entry: &str) -> Option<thread_limit::Parent> {
+fn denied(role: &str, entry: &str) -> Option<Denied> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let token = std::env::temp_dir().join(format!("layerfs-{role}-{}", std::process::id()));
     std::fs::create_dir_all(&token).unwrap();
     let parent = thread_limit::Parent::start(role, entry, &token);
@@ -168,7 +194,10 @@ fn denied(role: &str, entry: &str) -> Option<thread_limit::Parent> {
         eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
     }
     let _ = std::fs::remove_dir_all(&token);
-    parent
+    parent.map(|parent| Denied {
+        parent,
+        _turn: turn,
+    })
 }
 
 const UPGRADE: &str =
@@ -192,7 +221,10 @@ fn thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing() 
     let Some(mut parent) = denied("upgrade-watch", UPGRADE) else {
         return;
     };
-    parent.deny();
+    // one task more than the user holds: `events.run_phased_with`'s
+    // `layerfs-phase` thread takes it, and the upgrade's cancel watcher is
+    // refused before the transaction starts
+    parent.deny_all_but(1);
     let line = parent.limited();
     let (refused, left) = line.split_once(" | ").unwrap_or_else(|| panic!("{line}"));
     assert_eq!(
@@ -273,9 +305,12 @@ fn thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_no
     let Some(mut parent) = denied("pg-watch", POSTGRESQL) else {
         return;
     };
-    // one task more than the user holds: the upgrade's cancel thread takes
-    // it, and its watcher is refused before the conversion is sent
-    parent.deny_all_but(1);
+    // two tasks more than the user holds: `events.run_phased_with`'s
+    // `layerfs-phase` thread takes one, and `connect_raw`'s dial thread (which
+    // exits before `layerfs-upgrade-cancel` spawns) then `layerfs-upgrade-cancel`
+    // take the second, so `layerfs-pg-upgrade-watch` is refused before the
+    // conversion is sent
+    parent.deny_all_but(2);
     assert_eq!(
         parent.limited(),
         "Failed the upgrade's cancel watcher did not start (Resource temporarily \

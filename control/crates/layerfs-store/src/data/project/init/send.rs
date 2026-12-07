@@ -313,6 +313,7 @@ struct Sender<'s, 'c> {
     events: &'s mut Events<'c>,
     parts: Parts,
     project: &'s str,
+    machine: &'s str,
     /// The data part being filled (`D`, `W` and `L` records).
     data: Vec<u8>,
     /// File bytes in `data`.
@@ -326,7 +327,7 @@ impl Sender<'_, '_> {
     /// Sends the data part being filled, if it holds anything.
     fn flush(&mut self) -> Result<()> {
         if self.events.stopped() {
-            return Err(stopped(Some("send"), false, None));
+            return Err(stopped(Some("send"), false, Some(self.machine)));
         }
         if self.data.is_empty() {
             return Ok(());
@@ -343,7 +344,7 @@ impl Sender<'_, '_> {
         self.parts.settle(self.events);
         self.parts.check()?;
         if self.events.stopped() {
-            return Err(stopped(Some("send"), false, None));
+            return Err(stopped(Some("send"), false, Some(self.machine)));
         }
         if self.meta.is_empty() {
             return Ok(());
@@ -411,7 +412,7 @@ impl Sender<'_, '_> {
         let mut offset = 0u64;
         loop {
             if self.events.stopped() {
-                return Err(stopped(Some("send"), false, None));
+                return Err(stopped(Some("send"), false, Some(self.machine)));
             }
             let mut room = (CHUNK as usize).saturating_sub(self.data.len() + fixed);
             let left = len - offset;
@@ -481,6 +482,7 @@ pub fn send(
         events,
         parts: Parts::new(worker, copy, total),
         project: copy.name,
+        machine: copy.machine,
         data: Vec::new(),
         pending: 0,
         meta: Vec::new(),
@@ -488,7 +490,7 @@ pub fn send(
     };
     let walked = walk(copy.folder, copy.name, &mut |rel, path, visit| {
         if sender.events.stopped() {
-            return Err(stopped(Some("send"), false, None));
+            return Err(stopped(Some("send"), false, Some(sender.machine)));
         }
         tally(&mut sent, &visit);
         sender.visit(rel, path, visit)

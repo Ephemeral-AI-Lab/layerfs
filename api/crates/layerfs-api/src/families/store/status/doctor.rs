@@ -4,7 +4,7 @@
 //! below (layerfs-project#227 D3). `--machine` adds the PostgreSQL Store's
 //! reach from that one attached machine.
 use crate::dispatch::table::Kind::{Bool, Name};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, STORE};
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -23,7 +23,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&STORE);
+.form(&STORE)
+.phases(&[phase("self"), phase("store_reaches"), phase("projects")]);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let store = args.get_text("store").unwrap_or("");

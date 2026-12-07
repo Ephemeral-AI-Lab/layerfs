@@ -1,6 +1,6 @@
 //! `backup.create`: back up a sqlite Store to a bucket.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
@@ -32,7 +32,14 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .policy(Policy::Store("store"))
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("check"),
+    phase("snapshot"),
+    phase("send").bytes(),
+    phase("hash").bytes(),
+    phase("upload").commit().bytes(),
+]);
 
 /// Runs `backup.create`: `{ phase, done, total }` events, phases `check`,
 /// `snapshot`, `send`, `hash` and `upload`.

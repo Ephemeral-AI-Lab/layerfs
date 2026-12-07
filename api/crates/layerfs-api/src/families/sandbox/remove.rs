@@ -1,7 +1,7 @@
 //! `sandbox.remove`: stop a Sandbox and remove it (`sandbox.close` before
 //! the call surface 2.0).
 use crate::dispatch::table::Kind::{Bool, Name};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::dispatch::Form;
 use layerfs_home::reply::outcome::Outcome;
@@ -25,7 +25,8 @@ pub(crate) const CALL: Call = call(
     "stop a Sandbox and remove it",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[phase("cancel"), phase("stop"), phase("delete")]);
 
 /// Runs `sandbox.remove`: `outcome` `removed` or `already_gone` (its runtime
 /// was gone, it never recorded one, or it was a Sandbox of the retired

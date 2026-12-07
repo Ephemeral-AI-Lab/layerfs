@@ -2,7 +2,7 @@
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::guard::scope::IN_PROJECT;
 use crate::dispatch::table::Kind::{Bool, Content, Function, Json, Text};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -45,6 +45,7 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .form(&FORM)
+.phases(&[phase("start")])
 .agent()
 .scoped(Rule::WorkspaceExec)
 .policy(Policy::Workspace("workspace"));

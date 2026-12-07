@@ -272,22 +272,25 @@ pub fn load_held(
     let home_id = home_id(target.home())?;
     phase(events, "export", None);
     lock.at("export");
-    let container = ExportContainer::create(docker, &home_id, &machine, id)?;
-    let unpacked = match docker.read(
-        &[
-            "container",
-            "inspect",
-            "--size",
-            "--format",
-            "{{.SizeRootFs}}",
-            container.name(),
-        ],
-        docker::READ,
-    ) {
-        Ok(out) => out.trim().parse::<u64>().ok().filter(|n| *n > 0),
-        Err(failure @ Failure::ThreadStart(_)) => return Err(failure.refusal(id)),
-        Err(_) => None,
-    };
+    let (container, unpacked) = events.run_alive("export", || -> Result<_> {
+        let container = ExportContainer::create(docker, &home_id, &machine, id)?;
+        let unpacked = match docker.read(
+            &[
+                "container",
+                "inspect",
+                "--size",
+                "--format",
+                "{{.SizeRootFs}}",
+                container.name(),
+            ],
+            docker::READ,
+        ) {
+            Ok(out) => out.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            Err(failure @ Failure::ThreadStart(_)) => return Err(failure.refusal(id)),
+            Err(_) => None,
+        };
+        Ok((container, unpacked))
+    })??;
     // the container's root refines the progress estimate only: the capacity
     // decision above is taken before anything is created
     let estimate = Some(unpacked.unwrap_or(0).max(inspected.size)).filter(|n| *n > 0);
@@ -317,7 +320,7 @@ pub fn load_held(
     };
     phase(events, "unpack", None);
     lock.at("unpack");
-    target.step(SdkValue::map([
+    let publish = SdkValue::map([
         ("step", SdkValue::text("publish")),
         ("id", SdkValue::text(id)),
         ("size", SdkValue::Int(sent as i64)),
@@ -328,7 +331,8 @@ pub fn load_held(
         ),
         ("architecture", SdkValue::text(&inspected.architecture)),
         ("config", inspected.config.clone()),
-    ]))?;
+    ]);
+    events.run_alive("unpack", || target.step(publish))??;
     container.remove();
     let loaded = Loaded {
         id: id.clone(),

@@ -141,12 +141,37 @@ pub struct StoreRecord {
 /// never before it, and never held across a worker call or a byte
 /// transfer. A Store with no folder is `NotFound`.
 pub fn lock(home: &Path, name: &str) -> Result<EntityLock> {
-    take_lock(home, name, entity::WAIT)
+    lock_stoppable(home, name, None)
+}
+
+/// Like [`lock`], stopping at once with `Stopped` if `stop` is requested while waiting.
+pub fn lock_stoppable(
+    home: &Path,
+    name: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<EntityLock> {
+    take_lock(home, name, entity::WAIT, stop)
+}
+
+/// Bounded Store lock for `Stopped` settlement when the Store lock may be held long-term.
+pub(crate) fn lock_brief(home: &Path, name: &str) -> Result<EntityLock> {
+    take_lock(home, name, std::time::Duration::from_millis(50), None)
+}
+
+/// The machine Store `name` lives on when its record exists and names a sqlite Store.
+pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
+    if layerfs_home::names::StoreName::parse(name).is_err() {
+        return None;
+    }
+    StoreRecord::read(home, name)
+        .ok()
+        .flatten()
+        .and_then(|record| record.sqlite_machine().map(str::to_owned))
 }
 
 /// A management slot must be available for other work while a record is held.
 pub(crate) fn lock_for_host_close(home: &Path, name: &str) -> Result<EntityLock> {
-    take_lock(home, name, std::time::Duration::ZERO).map_err(|error| {
+    take_lock(home, name, std::time::Duration::ZERO, None).map_err(|error| {
         if error.code != "Unavailable" {
             return error;
         }
@@ -156,13 +181,18 @@ pub(crate) fn lock_for_host_close(home: &Path, name: &str) -> Result<EntityLock>
     })
 }
 
-fn take_lock(home: &Path, name: &str, wait: std::time::Duration) -> Result<EntityLock> {
+fn take_lock(
+    home: &Path,
+    name: &str,
+    wait: std::time::Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<EntityLock> {
     let dir = paths::store_dir(home, name);
     if !dir.is_dir() {
         return Err(refused("NotFound", format!("no Store named {name}")));
     }
     let held = format!("Store {name}'s lock was held");
-    entity::take(&dir.join("lock"), wait, &held)
+    entity::take_stoppable(&dir.join("lock"), wait, &held, stop)
 }
 
 /// The record field listing the machines attached to a PostgreSQL Store.
@@ -177,7 +207,7 @@ pub const LAST_OP: &str = layerfs_home::record::intent::LAST_OP;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedLeftover {
     /// Residue kind (`store_copy`, `partial`, `backup_staged`,
-    /// `restore_staging`, `compaction`, or a newer build's kind).
+    /// `restore_staging`, `compaction`, `init_staged`, or a newer build's kind).
     pub kind: String,
     /// Machine holding the residue (or `bucket` for staged backup blobs).
     pub on: String,
@@ -185,6 +215,10 @@ pub struct RecordedLeftover {
     pub by: String,
     /// Recorded timestamp in milliseconds since 1970.
     pub at: i64,
+    /// Project name for `init_staged` leftovers.
+    pub project: Option<String>,
+    /// Staging copy id (`incoming/init-<copy>`) for `init_staged` leftovers.
+    pub copy: Option<String>,
     /// Recorded byte size of the leftover residue, when known.
     pub bytes: Option<i64>,
 }
@@ -197,6 +231,8 @@ impl RecordedLeftover {
             on: value.get_text("on")?.to_owned(),
             by: value.get_text("by").unwrap_or_default().to_owned(),
             at: value.get_int("at").unwrap_or(0),
+            project: value.get_text("project").map(str::to_owned),
+            copy: value.get_text("copy").map(str::to_owned),
             bytes: value.get_int("bytes").or_else(|| value.get_int("size")),
         })
     }
@@ -279,6 +315,13 @@ impl StoreRecord {
     /// The machine a sqlite Store is on (see [`StoreRef::machine`]).
     pub fn machine(&self) -> Result<String> {
         self.store_ref()?.machine().map(str::to_owned)
+    }
+
+    /// The machine a sqlite Store is on, or `None` for PostgreSQL or unreadable records.
+    pub fn sqlite_machine(&self) -> Option<&str> {
+        self.store_ref()
+            .ok()
+            .and_then(|store_ref| store_ref.machine().ok())
     }
 
     /// The record as written, for writing it or sending it to a worker.
@@ -374,13 +417,8 @@ impl StoreRecord {
     /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
     /// and the active `op` field removed.
     pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
-        let last = SdkValue::map([
-            ("name", SdkValue::text(op.name())),
-            ("phase", SdkValue::text(op.phase())),
-            ("at", SdkValue::Int(at_ms)),
-            ("outcome", SdkValue::text(outcome)),
-        ]);
-        self.without(op::FIELD).with(LAST_OP, last)
+        self.without(op::FIELD)
+            .with(LAST_OP, op.last_op(outcome, at_ms))
     }
 
     /// Clears `last_op` when it names `call`, preserving any `last_op` from a

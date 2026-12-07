@@ -14,6 +14,7 @@ use layerfs_home::record::intent::{self as op, Op, Standing};
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -330,7 +331,18 @@ pub fn apply_settled(
     before: &StoreRecord,
     settled: Settled,
 ) -> Result<StoreRecord> {
-    let _store = store::lock(home, store)?;
+    apply_settled_stoppable(home, store, id, before, settled, None)
+}
+
+pub(crate) fn apply_settled_stoppable(
+    home: &Path,
+    store: &str,
+    id: &str,
+    before: &StoreRecord,
+    settled: Settled,
+    stop: Option<&AtomicBool>,
+) -> Result<StoreRecord> {
+    let _store = store::lock_stoppable(home, store, stop)?;
     let current = StoreRecord::of(home, store)?;
     let Some(cur_op) = current.op().filter(|cur| cur.id() == id) else {
         return Ok(current);
@@ -381,11 +393,16 @@ fn apply_locked_record(
     if let Some(projects) = projects {
         projects.write(home)?;
     }
-    let mut record = record.settle_op_as(settled_op, "stopped", layerfs_home::disk::now_ms());
+    let settled_op = record
+        .op()
+        .filter(|op| op.id() == settled_op.id())
+        .unwrap_or_else(|| settled_op.clone());
+    let mut record = record.settle_op_as(&settled_op, "stopped", layerfs_home::disk::now_ms());
     for item in left {
         record = add_leftover(record, item);
     }
     record.write(home)?;
+    Op::clear_ended_in_process(settled_op.id());
     Ok(record)
 }
 
@@ -414,6 +431,15 @@ pub fn settle_dead(home: &Path, store: &str) -> Result<Option<StoreRecord>> {
 /// the home lock before the Store lock because settling it may write project
 /// records.
 pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRecord> {
+    touch_stoppable(home, store, caller, None)
+}
+
+pub(crate) fn touch_stoppable(
+    home: &Path,
+    store: &str,
+    caller: Caller,
+    stop: Option<&AtomicBool>,
+) -> Result<StoreRecord> {
     let record = StoreRecord::of(home, store)?;
     let Some(op) = record.op() else {
         return Ok(record);
@@ -422,8 +448,8 @@ pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRec
         return Ok(record);
     }
     if op.name() == intent::RESTORE {
-        let _home = layerfs_home::lock::home::take(home)?;
-        let _store = store::lock(home, store)?;
+        let _home = layerfs_home::lock::home::take_stoppable(home, stop)?;
+        let _store = store::lock_stoppable(home, store, stop)?;
         let current = StoreRecord::of(home, store)?;
         let Some(cur_op) = current
             .op()
@@ -439,7 +465,7 @@ pub(crate) fn touch(home: &Path, store: &str, caller: Caller) -> Result<StoreRec
     let Some(settled) = decide(home, &record, &op)? else {
         return Ok(record);
     };
-    apply_settled(home, store, op.id(), &record, settled)
+    apply_settled_stoppable(home, store, op.id(), &record, settled, stop)
 }
 
 /// One pending leftover cleanup item derived from a Store record.
@@ -757,17 +783,5 @@ pub(crate) fn clean(home: &Path, store: &str, related: Related) -> Result<()> {
     let initial = StoreRecord::of(home, store)?;
     initial.unheld()?;
     let items = pending_cleanups(&initial);
-    clean_items(home, store, related, None, &items)
-}
-
-/// Deletes recorded `RestoreStaging` leftovers on `store`, leaving remote move
-/// residues (`StoreCopy`, `Partial`) for `store.move` / `store.remove`.
-pub(crate) fn clean_restore(home: &Path, store: &str, related: Related) -> Result<()> {
-    let initial = StoreRecord::of(home, store)?;
-    initial.unheld()?;
-    let items: Vec<Pending> = pending_cleanups(&initial)
-        .into_iter()
-        .filter(|item| item.kind == Kind::RestoreStaging)
-        .collect();
     clean_items(home, store, related, None, &items)
 }

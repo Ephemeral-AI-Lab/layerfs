@@ -18,6 +18,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::identity;
 use layerfs_store::admin::record::store::{StoreRecord, StoreRef};
 use layerfs_store::admin::route::executor::{self, Executor};
+use layerfs_store::data::project::record::intent::{DELETE, INIT};
 use layerfs_store::data::project::record::project::ProjectRecord;
 use layerfs_store::data::project::status::live;
 use layerfs_store::data::project::status::state as project_state;
@@ -83,10 +84,24 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
             }
         }
         Some(_) => {
-            return record_error(
+            let no_fix = match project.op().as_ref().map(|op| op.name()) {
+                Some(INIT) => {
+                    "no proven remedy (D6): rerun `project init` with the same folder (or run a Store maintenance call such as `store compact`) to settle it against the Store (read calls leave `op` untouched), and no proof test covers that yet"
+                }
+                Some(DELETE) => {
+                    "no proven remedy (D6): rerun `project delete` to settle it (read calls leave `op` untouched), and no proof test covers that yet"
+                }
+                _ => {
+                    "no proven remedy (D6): rerun `project init` or `project delete` to settle it (read calls leave `op` untouched), and no proof test covers that yet"
+                }
+            };
+            return Verdict::found(
+                Status::Error,
+                RECORD,
                 format!("an operation on {handle} stopped part-way"),
-                SdkValue::map([("reason", SdkValue::text("unresolved"))]),
             )
+            .evidence(SdkValue::map([("reason", SdkValue::text("unresolved"))]))
+            .no_fix(no_fix);
         }
         None => {}
     }
@@ -180,7 +195,7 @@ fn incomplete(why: String, on: &str) -> Verdict {
 fn record_error(message: String, evidence: SdkValue) -> Verdict {
     Verdict::found(Status::Error, RECORD, message)
         .evidence(evidence)
-        .no_fix("`project delete` would remove the project and its data may be intact; no other call repairs its record")
+        .no_fix("`project delete` would remove the project and its data may be intact; no automatic call repairs an unreadable or missing record")
 }
 
 fn listing(recorded: bool, listed: bool) -> SdkValue {

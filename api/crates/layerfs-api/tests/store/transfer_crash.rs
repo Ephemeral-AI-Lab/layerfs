@@ -5,7 +5,11 @@
 //! leave, and its owner is then made gone. The calls that clear what is left
 //! are the ones the refusals and the doctor name. A worker served in this
 //! process stands in for the machine.
+use crate::invariants::{
+    assert_settled_invariants, DoctorCheck, FileCheck, LeftoverScope, MountCheck, SettledExpect,
+};
 use layerfs_api::home::{self, paths, read_record, write_record};
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::net::TcpListener;
 use std::panic::AssertUnwindSafe;
@@ -54,14 +58,20 @@ fn call_ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
 /// root is a directory of its own) and Store `shop` on native with project
 /// `api` recorded.
 fn home_with_shop() -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
     let home = tempdir("home");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     home::open(&home).unwrap();
+    let home_id = layerfs_home::disk::opened(&home).unwrap().id;
+    let box_vm = layerfs_machine::record::machine::vm_name(&home_id, "box");
+    let rec_v = SdkValue::Int(layerfs_home::disk::RECORD_VERSION);
     // `box` records its provider name, as every 2.0 create does
     for (name, platform, vm_name) in [
         (layerfs_home::names::HOST_MACHINE, "host", None),
-        ("box", "lima", Some("layerfs-test-box")),
+        ("box", "lima", Some(box_vm.as_str())),
     ] {
         let mut record = SdkValue::map([
+            ("v", rec_v.clone()),
             ("name", t(name)),
             ("platform", t(platform)),
             ("state", t("running")),
@@ -82,11 +92,18 @@ fn home_with_shop() -> (PathBuf, PathBuf) {
     )
     .unwrap();
     call_ok(&home, "store.create", &[("name", t("shop"))]);
-    write_record(
-        &paths::project_record(&home, "shop", "api"),
-        &SdkValue::map([("name", t("api"))]),
-    )
-    .unwrap();
+    let src = tempdir("src");
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(src.join("a"), b"the retained bytes\n").unwrap();
+    call_ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/api")),
+            ("folder", t(src.to_str().unwrap())),
+        ],
+    );
+    std::fs::remove_dir_all(&src).unwrap();
     (home, root)
 }
 
@@ -144,19 +161,28 @@ fn read(home: &Path) -> Result<SdkValue, (String, String)> {
     )
 }
 
-/// The home doctor's records findings on Store `shop` as `(severity,
+/// The home doctor's `home.record` findings on Store `shop` as `(status,
 /// message, fix)`.
 fn doctor_on_shop(home: &Path) -> Vec<(String, String, String)> {
     let report = call_ok(home, "home.doctor", &[("detail", SdkValue::Bool(true))]);
-    let Some(SdkValue::List(items)) = report.get("findings") else {
-        panic!("{report:?}")
+    if report.get_text("check") != Some("home.record") {
+        return Vec::new();
+    }
+    let status = report.get_text("status").unwrap_or("").to_owned();
+    let fix = report.get_text("fix").unwrap_or("").to_owned();
+    let Some(SdkValue::List(items)) = report.get("evidence").and_then(|e| e.get("problems")) else {
+        return Vec::new();
     };
-    let text = |v: &SdkValue, k: &str| v.get_text(k).unwrap_or("").to_owned();
     items
         .iter()
-        .filter(|f| f.get_text("store") == Some("shop"))
-        .filter(|f| f.get_text("check") == Some("home.records"))
-        .map(|f| (text(f, "severity"), text(f, "message"), text(f, "fix")))
+        .filter(|p| p.get_text("kind") == Some("store") && p.get_text("name") == Some("shop"))
+        .map(|p| {
+            (
+                status.clone(),
+                p.get_text("message").unwrap_or("").to_owned(),
+                fix.clone(),
+            )
+        })
         .collect()
 }
 
@@ -171,9 +197,56 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     assert_eq!(op.get_text("phase"), Some("verify"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
     assert!(!paths::store_file(&root, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("verify"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
+            leftovers: None,
+        },
+    );
     // a gone process's certain intent holds nothing: the next push goes
     call_ok(&home, "store.move", &push);
     assert_eq!(record(&home).get_text("machine"), Some("box"));
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some("box"),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::None,
+            }),
+        },
+    );
     call_ok(
         &home,
         "store.move",
@@ -198,36 +271,55 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         Some(layerfs_home::names::HOST_MACHINE)
     );
 
-    // dead op does not mark broken unresolved: read-only status/doctor stay clean,
-    // and taking the record settles the dead op into `last_op` without `Unresolved`.
+    // dead op does not mark `store.get` broken unresolved: `home.doctor` reports
+    // an unresolved `home.record` error while leaving `op` intact, and taking
+    // the record settles the dead op into `last_op` without `Unresolved`.
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
     assert_eq!(status.get_text("fix"), None);
     assert!(record(&home).get("op").is_some());
-    // #900's `home.doctor` reports a dead `op` as its D6 note ("no proven
-    // remedy: the call that settles an unresolved operation is not yet
-    // proven"), and this build has no machine adapters, so the finding list
-    // is not empty; what the step guarantees is that the Store stays `ready`
-    // rather than `broken` `unresolved`.
-    let report = call_ok(&home, "home.doctor", &[("detail", SdkValue::Bool(true))]);
-    let store_row = match report.get("stores") {
-        Some(SdkValue::List(rows)) => rows
+    let found = doctor_on_shop(&home);
+    assert!(
+        found
             .iter()
-            .find(|row| row.get_text("store") == Some("shop"))
-            .cloned()
-            .unwrap_or_else(|| panic!("{report:?}")),
-        _ => panic!("{report:?}"),
-    };
-    assert_eq!(store_row.get_text("state"), Some("ready"), "{store_row:?}");
+            .any(|(status, message, _)| status == "error" && message.contains("unresolved")),
+        "{found:?}"
+    );
     assert!(record(&home).get("op").is_some());
     call_ok(&home, "project.list", &[("store", t("shop"))]);
-    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
     let settled = record(&home);
     assert_eq!(settled.get("op"), None);
     assert_eq!(
         settled.get("last_op").and_then(|v| v.get_text("outcome")),
         Some("stopped")
+    );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("install"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
+            leftovers: None,
+        },
     );
 
     // the next move deletes the leftover copy on `box`, then moves cleanly
@@ -252,6 +344,30 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         bytes
     );
     assert!(!paths::store_file(&home, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some("box"),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::None,
+            }),
+        },
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -278,6 +394,27 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("install"),
+            committed: false,
+            machine: Some("box"),
+            retired: None,
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: None,
+        },
+    );
 
     let mut long = pull.to_vec();
     long.push(("detail", SdkValue::Bool(true)));
@@ -294,6 +431,32 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
         bytes
     );
     assert!(!paths::store_file(&root, "shop").exists());
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -326,22 +489,47 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
     assert!(paths::store_file(&home, "shop").exists());
     assert!(paths::store_file(&root, "shop").exists());
     // the Store is in use on `box` as usual: the intent holds nothing
-    let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
+    let status = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
     assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
-    let found = doctor_on_shop(&home);
     assert!(
-        found
-            .iter()
-            .any(|(severity, message, fix)| severity == "warning"
-                && message.contains(&format!(
-                    "did not retire the copy on {}",
-                    layerfs_home::names::HOST_MACHINE
-                ))
-                && message.contains(
-                    "the next `layerfs store move shop <machine>` that moves the Store deletes it first",
-                )
-                && fix.is_empty()),
-        "{found:?}"
+        doctor_on_shop(&home).is_empty(),
+        "{:?}",
+        doctor_on_shop(&home)
+    );
+    let Some(SdkValue::List(leftovers)) = status.get("leftovers") else {
+        panic!("expected store.get leftovers: {status:?}");
+    };
+    assert!(
+        leftovers.iter().any(|entry| {
+            entry.get_text("kind") == Some("store_copy")
+                && entry.get_text("on") == Some(layerfs_home::names::HOST_MACHINE)
+        }),
+        "{status:?}"
+    );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("retire"),
+            committed: true,
+            machine: Some("box"),
+            retired: Some(false),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: None,
+        },
     );
     // the next move here deletes native's old copy first, then moves
     call_ok(&home, "store.move", &pull);
@@ -362,6 +550,41 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         "{:?}",
         doctor_on_shop(&home)
     );
+    let cleared = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert!(
+        matches!(cleared.get("leftovers"), Some(SdkValue::List(items)) if items.is_empty()),
+        "{cleared:?}"
+    );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
 
     // a move here stopped at retire: `box` keeps its copy; the next move
     // there deletes it
@@ -372,16 +595,48 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         Some(layerfs_home::names::HOST_MACHINE)
     );
     assert!(paths::store_file(&root, "shop").exists());
-    let found = doctor_on_shop(&home);
+    let status = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
     assert!(
-        found
-            .iter()
-            .any(|(_, message, fix)| message.contains("the copy on box")
-                && message.contains(
-                    "the next `layerfs store move shop <machine>` that moves the Store deletes it first",
-                )
-                && fix.is_empty()),
-        "{found:?}"
+        doctor_on_shop(&home).is_empty(),
+        "{:?}",
+        doctor_on_shop(&home)
+    );
+    let Some(SdkValue::List(leftovers)) = status.get("leftovers") else {
+        panic!("expected store.get leftovers: {status:?}");
+    };
+    assert!(
+        leftovers.iter().any(|entry| {
+            entry.get_text("kind") == Some("store_copy") && entry.get_text("on") == Some("box")
+        }),
+        "{status:?}"
+    );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: Some("retire"),
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: Some(false),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable(
+                "transfer_crash compares exact store.sqlite bytes across moves",
+            ),
+            leftovers: None,
+        },
     );
     call_ok(&home, "store.move", &push);
     assert_eq!(record(&home).get_text("machine"), Some("box"));
@@ -391,6 +646,39 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         bytes
     );
     assert!(!paths::store_file(&home, "shop").exists());
+    let cleared = call_ok(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+    );
+    assert!(
+        matches!(cleared.get("leftovers"), Some(SdkValue::List(items)) if items.is_empty()),
+        "{cleared:?}"
+    );
+    assert_settled_invariants(
+        &home,
+        "shop",
+        &SettledExpect {
+            call: "store.move",
+            phase: None,
+            committed: true,
+            machine: Some("box"),
+            retired: Some(true),
+            format_status: None,
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "shop/api",
+                branch: "main",
+                path: "/a",
+                expected_text: Some("the retained bytes\n"),
+            }),
+            mount: MountCheck::NotApplicable("Store is on fake in-process lima worker box"),
+            leftovers: Some(LeftoverScope {
+                other_root: Some(&root),
+                doctor: DoctorCheck::None,
+            }),
+        },
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -831,7 +1119,7 @@ fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftove
     let before_opposite = record(&home);
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     let listed = call(&home, "project.list", &[("store", t("shop"))]);
-    let read_code = read(&home).unwrap_err().0;
+    let read_res = read(&home);
     // `box` answers again; the opposite move returns cleanly (clearing `store.move`'s `last_op`)
     // without deleting `guest`'s copy
     write_record(&worker, &saved).unwrap();
@@ -856,7 +1144,10 @@ fn a_same_target_move_that_cannot_reach_settles_to_last_op_and_keeps_the_leftove
     assert_eq!(settled.get("last_op"), None);
     assert!(settled.get("leftovers").is_some());
     assert!(listed.is_ok(), "{listed:?}");
-    assert_ne!(read_code, "Unresolved");
+    assert_eq!(
+        read_res.unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
     assert!(opposite.is_ok(), "{opposite:?}");
     assert!(kept);
 }
@@ -894,7 +1185,10 @@ fn a_successful_move_clears_move_last_op_and_preserves_other_calls_last_op() {
     ];
     let op = stopped_at(&home, "store.move", &push, "install");
     assert_eq!(op.get_text("phase"), Some("verify"));
-    let _ = read(&home);
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
     assert_eq!(
         record(&home)
             .get("last_op")

@@ -3,7 +3,7 @@
 //! second while another copy of the image holds its lock), `export`, `send`
 //! (bytes), `unpack`.
 use crate::dispatch::table::Kind::{Image, Name};
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 #[cfg(feature = "machine")]
 use crate::dispatch::Context;
 use crate::dispatch::{Form, Part};
@@ -45,7 +45,14 @@ pub(crate) const CALL: Call = call(
     "copy an image from the host's Docker to a machine without creating a Sandbox",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("inspect"),
+    phase("lock"),
+    phase("export"),
+    phase("send").bytes(),
+    phase("unpack"),
+]);
 
 /// Runs `machine.load_image`.
 #[cfg(feature = "machine")]

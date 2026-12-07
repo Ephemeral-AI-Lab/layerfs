@@ -9,25 +9,26 @@
 //! that takes the Store's record for an operation, such as the next
 //! `backup create`; a live read observes only (R4).
 use crate::admin::record::intent;
-use crate::admin::record::settle::{self, Settled};
+use crate::admin::record::settle;
 use crate::admin::record::store::{self, StoreRecord};
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{now_ms, with_field};
-use layerfs_home::record::intent::{self as op, Op};
+use layerfs_home::record::intent::Op;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Decides a dead owner's `backup.create` intent from record truth without
 /// byte I/O, recording `attempt` and `BackupStaged` when past `check`.
-pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
+pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<settle::Settled>> {
     if op.owner_alive() || op.phase() == intent::WORKER_CLOSE || op.name() != intent::BACKUP {
         return Ok(None);
     }
-    let mut settled = record.clone().without(op::FIELD);
+    let mut settled = record.clone().without(layerfs_home::record::intent::FIELD);
     if op.phase() == "check" && !op.uncertain() {
-        return Ok(Some(Settled {
+        return Ok(Some(settle::Settled {
             record: settled,
             left: Vec::new(),
             projects: None,
@@ -51,27 +52,11 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
             });
         }
     }
-    Ok(Some(Settled {
+    Ok(Some(settle::Settled {
         record: settled,
         left,
         projects: None,
     }))
-}
-
-/// Under Store `store`'s lock, applies `change` with `op` dropped, while
-/// the record still holds `op`.
-fn without_op(
-    home: &Path,
-    store: &str,
-    op: &Op,
-    change: impl FnOnce(StoreRecord) -> StoreRecord,
-) -> Result<()> {
-    let _store = store::lock(home, store)?;
-    let found = StoreRecord::of(home, store)?;
-    if found.op().is_none_or(|held| held.id() != op.id()) {
-        return Ok(());
-    }
-    change(found.without(op::FIELD)).write(home)
 }
 
 /// The create `op` is about to send the copy of `file` (`bytes`, `sha256`)
@@ -86,7 +71,21 @@ pub fn sending(
     bytes: u64,
     sha256: &[u8; 32],
 ) -> Result<()> {
-    let _store = store::lock(home, store)?;
+    sending_stoppable(home, store, op, (bucket, file), bytes, sha256, None)
+}
+
+/// [`sending`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock.
+pub(crate) fn sending_stoppable(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    (bucket, file): (&str, &str),
+    bytes: u64,
+    sha256: &[u8; 32],
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let _store = store::lock_stoppable(home, store, stop)?;
     let found = StoreRecord::of(home, store)?;
     if found.op().is_none_or(|held| held.id() != op.id()) {
         return Ok(());
@@ -98,12 +97,48 @@ pub fn sending(
 /// The transfer `op` worked: `op` dropped, any prior `last_op` of the same
 /// call cleared, and the link to `bucket` set to `link`, in one record write.
 pub fn finished(home: &Path, store: &str, op: &Op, bucket: &str, link: &StoreLink) -> Result<()> {
-    without_op(home, store, op, |found| {
-        found.clear_last_op_for(op.name()).with_link(bucket, link)
-    })
+    finished_stoppable(home, store, op, bucket, link, None)
 }
 
-/// The transfer `op` (`call` of `file` through `bucket`) failed with
+/// [`finished`], waking and returning `Stopped` when `stop` is raised while
+/// waiting on the Store's lock.
+pub(crate) fn finished_stoppable(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    bucket: &str,
+    link: &StoreLink,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    intent::finish_with_stop(home, store, op, stop, |found| found.with_link(bucket, link))
+}
+
+/// Settles a `backup.restore` `op` interrupted while acquiring the Store lock
+/// after `install` and project records already committed: writes
+/// `last_op { outcome: "stopped" }` and the restored `link`, or retires `op`
+/// in-process if the Store lock stays held.
+pub(crate) fn restore_committed_stopped(
+    home: &Path,
+    store: &str,
+    op: &Op,
+    bucket: &str,
+    link: &StoreLink,
+    refusal: &SdkRefusal,
+) {
+    let _ = intent::end_refusal(home, store, op, refusal, false, None, |found, _| {
+        found.with_link(bucket, link)
+    });
+}
+
+fn attempt_for(settled: &Op, refusal: &SdkRefusal) -> String {
+    if refusal.code == "Stopped" {
+        attempt_message_known(settled, true)
+    } else {
+        refusal.message.clone()
+    }
+}
+
+/// The transfer `op` (`call` of `file` through `bucket`) failed or stopped with
 /// `refusal`. A record that cannot be written changes no outcome.
 pub fn failed(
     home: &Path,
@@ -112,14 +147,20 @@ pub fn failed(
     (bucket, file, call): (&str, &str, &str),
     refusal: &SdkRefusal,
 ) {
-    if refusal.code == "Unknown" {
-        intent::leave(home, store, op, &refusal.message);
-        return;
-    }
-    let _ = without_op(home, store, op, |found| {
-        let link = StoreLink::with_attempt(found.link(bucket), file, call, &refusal.message);
-        found.with_link(bucket, &link)
-    });
+    let uncertain = refusal.code == "Unknown";
+    let _ = intent::end_refusal(
+        home,
+        store,
+        op,
+        refusal,
+        uncertain,
+        None,
+        |found, settled| {
+            let message = attempt_for(settled, refusal);
+            let link = StoreLink::with_attempt(found.link(bucket), file, call, &message);
+            found.with_link(bucket, &link)
+        },
+    );
 }
 
 /// Like [`failed`] for `backup.create`, also recording `Kind::BackupStaged` in
@@ -134,35 +175,42 @@ pub(crate) fn create_failed(
     staged_left: bool,
     refusal: &SdkRefusal,
 ) {
-    if refusal.code == "Unknown" {
-        let recorded = if staged_left || op.phase() == "check" {
-            op.clone()
-        } else {
-            op.clone().with_args(with_field(
-                op.args().clone(),
-                "unstaged",
-                SdkValue::Bool(true),
-            ))
-        };
-        intent::leave(home, store, &recorded, &refusal.message);
-        return;
-    }
-    let _ = without_op(home, store, op, |mut found| {
-        let link = StoreLink::with_attempt(found.link(bucket), file, "create", &refusal.message);
-        found = found.with_link(bucket, &link);
-        if staged_left {
-            found = settle::add_leftover(
-                found,
-                settle::Leftover {
-                    kind: settle::Kind::BackupStaged,
-                    on: machine.to_owned(),
-                    by: op.id().to_owned(),
-                    at: now_ms(),
-                },
-            );
-        }
-        found
-    });
+    let uncertain = refusal.code == "Unknown";
+    let recorded = if uncertain && !staged_left && op.phase() != "check" {
+        Some(op.clone().with_args(with_field(
+            op.args().clone(),
+            "unstaged",
+            SdkValue::Bool(true),
+        )))
+    } else {
+        None
+    };
+    let op = recorded.as_ref().unwrap_or(op);
+    let _ = intent::end_refusal(
+        home,
+        store,
+        op,
+        refusal,
+        uncertain,
+        None,
+        |mut found, settled| {
+            let message = attempt_for(settled, refusal);
+            let link = StoreLink::with_attempt(found.link(bucket), file, "create", &message);
+            found = found.with_link(bucket, &link);
+            if staged_left {
+                found = settle::add_leftover(
+                    found,
+                    settle::Leftover {
+                        kind: settle::Kind::BackupStaged,
+                        on: machine.to_owned(),
+                        by: settled.id().to_owned(),
+                        at: now_ms(),
+                    },
+                );
+            }
+            found
+        },
+    );
 }
 
 /// The attempt error recorded when a gone owner left `op` unsettled.

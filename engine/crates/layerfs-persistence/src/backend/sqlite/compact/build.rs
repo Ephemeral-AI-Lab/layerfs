@@ -323,19 +323,43 @@ fn add_pack_sums(
 /// connection's cache. One pass over `pack` after the whole load would read
 /// every row's page back from the file: one read per pack, spread over the
 /// whole file.
+struct ByteProgress<'a> {
+    copied: u64,
+    last_emitted: u64,
+    total: u64,
+    on_bytes: &'a mut dyn FnMut(u64, u64),
+}
+
+impl ByteProgress<'_> {
+    fn emit(&mut self) {
+        self.last_emitted = self.copied;
+        (self.on_bytes)(self.copied, self.total);
+    }
+
+    fn advance(&mut self, delta: u64) {
+        self.copied = self.copied.saturating_add(delta).min(self.total);
+        self.emit();
+    }
+
+    fn finish(&mut self) {
+        if self.copied < self.total || self.last_emitted < self.total {
+            self.copied = self.total;
+            self.emit();
+        }
+    }
+}
+
 fn copy_packs(
     connection: &Connection,
     table: &str,
     marked: &mut Marked<'_>,
     sealed: &mut ReadAhead,
     totals: &mut (i64, i64),
+    progress: &mut ByteProgress<'_>,
     request: &CompactRequest,
 ) -> HistoryResult<()> {
     let name = identifier(table);
-    let mut sums = match table {
-        "pack" => Some(connection.prepare(PACK_SUMS).map_err(db_error)?),
-        _ => None,
-    };
+    let mut sums = connection.prepare(PACK_SUMS).map_err(db_error)?;
     let mut statement = connection
         .prepare(&format!(
             // The range goes inside the subquery: SQLite drives this loop
@@ -359,9 +383,14 @@ fn copy_packs(
             statement
                 .execute(params![window.first, window.last])
                 .map_err(db_error)?;
-            if let Some(sums) = sums.as_mut() {
-                add_pack_sums(sums, (window.first, window.last), totals)?;
+            let mut window_totals = (0i64, 0i64);
+            add_pack_sums(&mut sums, (window.first, window.last), &mut window_totals)?;
+            if table == "pack" {
+                totals.0 = totals.0.saturating_add(window_totals.0);
+                totals.1 = totals.1.saturating_add(window_totals.1);
             }
+            let delta = u64::try_from(window_totals.0).unwrap_or(0);
+            progress.advance(delta);
             Ok(())
         },
     )
@@ -454,6 +483,7 @@ fn copy_rows(
     target_tables: &BTreeSet<String>,
     sealed: &mut ReadAhead,
     marked: &mut Marked<'_>,
+    progress: &mut ByteProgress<'_>,
     request: &CompactRequest,
 ) -> HistoryResult<Repacked> {
     // The pack payload is `pack.body` in a Monolithic Store and the
@@ -493,6 +523,7 @@ fn copy_rows(
                 "Store totals disagree with the history rows",
             ));
         }
+        progress.emit();
         for table in COPY_ORDER {
             if request.stopped() {
                 return Err(HistoryError::Stopped);
@@ -501,7 +532,15 @@ fn copy_rows(
                 continue;
             }
             if table == payload {
-                copy_packs(connection, table, marked, sealed, &mut pack_totals, request)?;
+                copy_packs(
+                    connection,
+                    table,
+                    marked,
+                    sealed,
+                    &mut pack_totals,
+                    progress,
+                    request,
+                )?;
                 continue;
             }
             let name = identifier(table);
@@ -558,8 +597,20 @@ WHERE name NOT IN (SELECT name FROM main.sqlite_sequence)",
                     .map_err(db_error)?;
             }
         }
-        let repacked =
-            super::repack::apply(connection, &repack, target_tables.contains("pack_unit"))?;
+        let mut last_repack_emit = progress.last_emitted;
+        let repacked = super::repack::apply(
+            connection,
+            &repack,
+            target_tables.contains("pack_unit"),
+            &mut progress.copied,
+            progress.total,
+            &mut |done, total| {
+                last_repack_emit = done;
+                (progress.on_bytes)(done, total);
+            },
+        )?;
+        progress.last_emitted = last_repack_emit;
+        progress.finish();
         // The packs the repack step took out of the whole-pack copy were
         // written just now, after every window was summed: add them.
         if marked.kept.partly_dead_count() > 0 {
@@ -637,6 +688,7 @@ pub(crate) fn build(
     capacity: bool,
     request: &CompactRequest,
     op: &RunOp,
+    on_bytes: &mut dyn FnMut(u64, u64),
 ) -> HistoryResult<Built> {
     let BuildInput {
         facts,
@@ -765,6 +817,12 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
             })
         });
         let run_build = || -> HistoryResult<Built> {
+            let mut progress = ByteProgress {
+                copied: 0,
+                last_emitted: 0,
+                total: payload_bytes,
+                on_bytes,
+            };
             let repacked = copy_rows(
                 &connection,
                 op,
@@ -776,6 +834,7 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
                     lengths,
                     kept,
                 },
+                &mut progress,
                 request,
             )?;
             drop(sealed);

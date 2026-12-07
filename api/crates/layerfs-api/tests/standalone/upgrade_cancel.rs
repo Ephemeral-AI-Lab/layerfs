@@ -2,16 +2,22 @@
 //! a per-call stop request (`layerfs_api::Stop`) asked as a phase starts,
 //! from the progress event of that phase. In `check`, `convert` or `verify`
 //! the call answers `Stopped` with `detail: { phase, committed: false,
-//! where: null }` and the Store file is unchanged byte for byte (and still
+//! where: HOST_MACHINE }` and the Store file is unchanged byte for byte (and still
 //! upgrades afterwards); asked at `commit` it is no longer read and the call
 //! answers `upgraded`.
 //!
 //! INTEGRATION: needs the engine and control halves (#804 W1, W2); on a
 //! build without them it says NOT_RUN and passes.
+#[path = "../support/invariants.rs"]
+mod invariants;
 #[path = "../support/root.rs"]
 mod root;
 #[path = "../support/upgrade.rs"]
 mod upgrade_support;
+use invariants::{
+    assert_settled_invariants, DoctorCheck, FileCheck, LeftoverScope, MountCheck, SettledExpect,
+};
+use layerfs_home::names::HOST_MACHINE;
 use std::path::Path;
 use upgrade_support::*;
 
@@ -71,8 +77,8 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
             "{phase}"
         );
         assert_eq!(
-            refused.detail.get("where"),
-            Some(&layerfs_protocol::sdk::SdkValue::Null),
+            refused.detail.get_text("where"),
+            Some(layerfs_home::names::HOST_MACHINE),
             "{phase}"
         );
         assert!(!seen.iter().any(|p| p == "commit"), "{phase}: {seen:?}");
@@ -90,8 +96,55 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
             got.get("format").and_then(|f| f.get_text("status")),
             Some("outdated")
         );
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: Some(phase),
+                committed: false,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("outdated"),
+                branch_heads: None,
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
+                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                leftovers: None,
+            },
+        );
         let (outcome, _) = upgrade_stopped_at(&home, "no such phase");
         assert_eq!(outcome.unwrap().get_text("outcome"), Some("upgraded"));
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: None,
+                committed: true,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("current"),
+                branch_heads: None,
+                file: Some(FileCheck::Read {
+                    project: "fx/lib",
+                    branch: "main",
+                    path: "/include/lib.h",
+                    expected_text: None,
+                }),
+                mount: MountCheck::Host {
+                    project: "fx/lib",
+                    from_branch: "main",
+                    verify_path: Some("/include/lib.h"),
+                    verify_text: None,
+                },
+                leftovers: Some(LeftoverScope {
+                    other_root: None,
+                    doctor: DoctorCheck::StoreOnly,
+                }),
+            },
+        );
         layerfs_api::close_idle(std::time::Duration::ZERO);
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
@@ -109,6 +162,35 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
         Some("current")
     );
     matches_manifest(&home, &manifest("sqlite/v2"), false);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
     layerfs_api::close_idle(std::time::Duration::ZERO);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }

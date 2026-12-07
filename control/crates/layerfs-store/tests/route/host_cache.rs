@@ -331,3 +331,43 @@ fn a_slow_open_holds_only_its_own_slot_and_refuses_close_as_in_use() {
     cold.unwrap();
     assert!(!close::close(&key).unwrap());
 }
+
+#[test]
+fn close_at_allows_backup_restore_fence_and_releases_worker_lease() {
+    let home = Home::new("restore-close-at");
+    home.create("shop");
+    stats(&home.0, "shop").unwrap();
+    assert!(layerfs_store::admin::open::lease::held_here(
+        &home.0, "shop"
+    ));
+
+    let mut owner_fields = layerfs_home::record::process::identity();
+    owner_fields.push(("generation", SdkValue::text("gen-restore")));
+    let owner_fields: Vec<(String, SdkValue)> = owner_fields
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    let fence = Op::begin(
+        layerfs_store::admin::record::intent::RESTORE,
+        layerfs_store::admin::record::intent::WORKER_CLOSE,
+        SdkValue::map([("close_worker", SdkValue::Map(owner_fields))]),
+    )
+    .unwrap();
+    let fence_id = fence.id().to_owned();
+    home.update("shop", |r| r.with(FIELD, fence.to_record().clone()));
+
+    let report = layerfs_store::admin::host_worker::handoff::close_at(
+        &home.0,
+        "gen-restore",
+        &SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("op", SdkValue::text(&fence_id)),
+        ]),
+    )
+    .unwrap();
+    assert!(report.closed);
+    assert!(!layerfs_store::admin::open::lease::held_here(
+        &home.0, "shop"
+    ));
+    assert_eq!(host::host_store_count(&home.0), 0);
+}

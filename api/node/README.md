@@ -77,7 +77,10 @@ a directory if `/tmp` is not one.
   public codes), a `message`, a `fix` (one shell line, or null) and the fields
   the next call needs as properties; check `code`, not the text. The
   library's structured `detail` is there only when the call passed
-  `{ detail: true }`.
+  `{ detail: true }`. Passing `{ signal }` (`AbortSignal`) asks a call to stop
+  at its next checkpoint and throws `Stopped` with `detail: { phase, committed,
+  where }` under `{ detail: true }` (`where` is the machine a sqlite Store
+  lives on after stopping, or `null` when none applies).
 - Every call is one attempt. There is no automatic retry, busy handler or
   replay, and a lost reply does not undo a mutation that was already
   published: read the state again. `Unknown`, and an error whose
