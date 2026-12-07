@@ -5,7 +5,7 @@
 
 use layerfs_home::disk::{self, paths, read_record, write_entity, write_record};
 use layerfs_home::record::intent::Standing;
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, Stop};
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_machine::route::{read_frame, write_frame, Hello};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[path = "../../layerfs-machine/tests/support/thread_limit.rs"]
+mod thread_limit;
 
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -245,13 +248,12 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     // the run without leaving this upgrade's `op` in the record.
     let started_ms = layerfs_home::disk::now_ms();
     let before = StoreRecord::of(home, "shop").unwrap();
-    let cancel = AtomicBool::new(false);
     let outcome = {
         let _guard = arm(FaultPoint::WorkerUpgrade);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut sink = |_| {};
             let mut events = Events::new(&mut sink);
-            upgrade(home, &mut events, "shop", &cancel)
+            upgrade(home, &mut events, "shop")
         }))
     };
     assert!(
@@ -272,7 +274,7 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
 
     // Case 2: a second upgrade's op is left unresolved by the sink panic, and the
     // watcher's stalled CANCEL_OP must not hold the run's scope on the way out.
-    let cancel_stalled = AtomicBool::new(false);
+    let cancel_stalled = std::sync::Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let stalled_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut sink = |event: SdkValue| {
@@ -289,8 +291,11 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                 panic!("simulated events sink panic while cancel RPC is stalled");
             }
         };
-        let mut events = Events::new(&mut sink);
-        upgrade(home, &mut events, "shop", &cancel_stalled)
+        let mut events = Events::with_stop(
+            &mut sink,
+            Stop::from_flag(std::sync::Arc::clone(&cancel_stalled)),
+        );
+        upgrade(home, &mut events, "shop")
     }));
     assert!(
         stalled_outcome.is_err(),
@@ -305,7 +310,7 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     // Case 3: set cancel after first progress and panic immediately without waiting for
     // the watcher; the watcher must still dispatch store.cancel instead of exiting early
     // on `done` while leaving the operation unresolved.
-    let cancel_race = AtomicBool::new(false);
+    let cancel_race = std::sync::Arc::new(AtomicBool::new(false));
     let race_started = Instant::now();
     let race_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut sink = |event: SdkValue| {
@@ -314,8 +319,11 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                 panic!("simulated immediate panic right after setting cancel");
             }
         };
-        let mut events = Events::new(&mut sink);
-        upgrade(home, &mut events, "shop", &cancel_race)
+        let mut events = Events::with_stop(
+            &mut sink,
+            Stop::from_flag(std::sync::Arc::clone(&cancel_race)),
+        );
+        upgrade(home, &mut events, "shop")
     }));
     assert!(
         race_outcome.is_err(),
@@ -374,6 +382,155 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
         at >= started_ms && at <= layerfs_home::disk::now_ms(),
         "last_op is this run's, not an older one: {at} not in {started_ms}.."
     );
+}
+
+/// A worker upgrade whose cancel sender the OS refuses to start
+/// (layerfs-project#213): the call answers `Unavailable` before any
+/// `store.upgrade` request goes out, and the record holds no op for it
+/// (#225 step 4 admits the sender before the request).
+///
+/// `upgrade` starts no thread before that sender, so under
+/// `thread_limit`'s kernel refusal the sender's start is the one refused.
+#[test]
+fn worker_upgrade_whose_cancel_sender_did_not_start_sends_no_request() {
+    const ENTRY: &str = "worker_upgrade_whose_cancel_sender_did_not_start_sends_no_request";
+    if let Some(copy) = thread_limit::copy("upgrade-cancel") {
+        return upgrade_copy(copy);
+    }
+    let token = std::env::temp_dir().join(format!(
+        "layerfs-store-fault-threads-{}",
+        std::process::id()
+    ));
+    let Some(mut parent) = thread_limit::Parent::start("upgrade-cancel", ENTRY, &token) else {
+        eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
+        return;
+    };
+    parent.deny();
+    let line = parent.limited();
+    assert_eq!(
+        line,
+        "code=Unavailable sent=0 op=none last=false \
+         message=the upgrade's cancel sender did not start (Resource temporarily unavailable \
+         (os error 11)); no upgrade request was sent",
+        "{line}"
+    );
+    assert_eq!(parent.restored(), "outcome=upgraded sent=1 op=none");
+    parent.finish();
+    let _ = std::fs::remove_dir_all(&token);
+}
+
+/// In the copy: the upgrade refused under the limit, then the same once the
+/// limit is gone, each as the test's one line.
+fn upgrade_copy(copy: thread_limit::Copy) {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("thread-limit") else {
+        return;
+    };
+    let home = temp.path();
+    if !create_local_store(home, "shop") {
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(AtomicU64::new(0));
+    let served = requests.clone();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut held = Vec::new();
+        loop {
+            if stopped.try_recv().is_ok() {
+                return;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = read_frame(&mut stream);
+                    let _ = write_frame(&mut stream, &Hello::own().to_frame());
+                    if let Ok(Some(req)) = read_frame(&mut stream) {
+                        if req.get_text("op") == Some("store.upgrade") {
+                            served.fetch_add(1, Ordering::AcqRel);
+                            let progress = SdkValue::map([(
+                                "event",
+                                SdkValue::map([(
+                                    "progress",
+                                    SdkValue::map([("phase", SdkValue::text("check"))]),
+                                )]),
+                            )]);
+                            let _ = write_frame(&mut stream, &progress);
+                            let done = SdkValue::map([(
+                                "value",
+                                SdkValue::map([("outcome", SdkValue::text("upgraded"))]),
+                            )]);
+                            let _ = write_frame(&mut stream, &done);
+                        }
+                    }
+                    held.push(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    write_record(
+        &paths::machine_record(home, "box"),
+        &SdkValue::map([
+            ("name", SdkValue::text("box")),
+            ("platform", SdkValue::text("lima")),
+            ("vm_name", SdkValue::text("layerfs-00000000-box")),
+        ]),
+    )
+    .unwrap();
+    write_record(
+        &paths::worker_record(home, "box"),
+        &SdkValue::map([
+            ("address", SdkValue::text(address.to_string())),
+            ("secret", SdkValue::text("k")),
+        ]),
+    )
+    .unwrap();
+    let record_path = paths::store_record(home, "shop");
+    let record = read_record(&record_path).unwrap().unwrap();
+    write_record(
+        &record_path,
+        &disk::with_field(record, "machine", SdkValue::text("box")),
+    )
+    .unwrap();
+    let said = |outcome: Result<SdkValue, SdkRefusal>| {
+        let sent = requests.load(Ordering::Acquire);
+        let op = StoreRecord::of(home, "shop").unwrap().op();
+        let op = op.map_or_else(
+            || "none".to_owned(),
+            |op| format!("{}/{}", op.name(), op.phase()),
+        );
+        match outcome {
+            Ok(answer) => format!(
+                "outcome={} sent={sent} op={op}",
+                answer.get_text("outcome").unwrap_or("?")
+            ),
+            Err(refusal) => {
+                let last = StoreRecord::of(home, "shop")
+                    .unwrap()
+                    .field(layerfs_store::admin::record::store::LAST_OP)
+                    .is_some();
+                format!(
+                    "code={} sent={sent} op={op} last={last} message={}",
+                    refusal.code, refusal.message
+                )
+            }
+        }
+    };
+    let mut sink = |_| {};
+    let mut events = Events::new(&mut sink);
+    copy.ready();
+    copy.limited(said(upgrade(home, &mut events, "shop")));
+    let mut events = Events::new(&mut sink);
+    copy.restored(said(upgrade(home, &mut events, "shop")));
+    let _ = stop.send(());
+    let _ = server.join();
 }
 
 fn spawn_mock_bucket() -> (
