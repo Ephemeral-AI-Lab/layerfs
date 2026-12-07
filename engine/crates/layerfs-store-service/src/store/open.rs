@@ -328,6 +328,10 @@ fn sqlite_readers(
 ) -> crate::store::ReaderFactory {
     Arc::new(move |index| {
         let opened = SqliteHandles::open_read_only(config.clone(), &binding, cursor_key)?;
+        if index != 0 {
+            // Map up to SQLite's default 2 GiB ceiling on read-only Workspace sessions.
+            opened.enable_read_mmap(2_147_418_112)?;
+        }
         sqlite_reader(opened, &observations, index)
     })
 }

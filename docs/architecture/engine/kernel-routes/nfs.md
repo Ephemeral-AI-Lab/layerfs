@@ -388,7 +388,7 @@ or container, where the environment is passed differently.
 | 2 `DUMP`; 3 `UMNT`; 5 `EXPORT` | Empty list; success; one export with no groups |
 
 Client options are the daemon's `Mounter::host`. macOS:
-`vers=3,tcp,port={port},mountport={port},locallocks,nfc,noatime,actimeo=60,rsize=262144,wsize=262144,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse`
+`vers=3,tcp,port={port},mountport={port},locallocks,nfc,noatime,actimeo=60,rsize=262144,wsize=262144,dsize=131072,readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse`
 (`rsize`/`wsize` are `TRANSFER_WINDOW`); elsewhere
 `vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60`
 ([`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs)).

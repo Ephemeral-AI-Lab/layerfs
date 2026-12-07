@@ -533,9 +533,19 @@ impl CanonicalClient {
                 returned: fetched.len(),
             });
         }
+        let trusted = self.source.authenticates_upstream();
         let mut bytes = 0_usize;
         for (id, value) in wanted.iter().zip(&fetched) {
-            authenticate(*id, value)?;
+            if trusted {
+                if value.len() > CANONICAL_BYTES {
+                    return Err(ContentError::ObjectLimitExceeded {
+                        limit: CANONICAL_BYTES,
+                        actual: value.len(),
+                    });
+                }
+            } else {
+                authenticate(*id, value)?;
+            }
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(ContentError::LengthOverflow)?;
@@ -788,8 +798,18 @@ impl CanonicalClient {
                     returned: fetched.len(),
                 });
             }
+            let trusted = self.source.authenticates_upstream();
             for ((index, id), value) in misses.iter().zip(fetched) {
-                authenticate(*id, &value)?;
+                if trusted {
+                    if value.len() > CANONICAL_BYTES {
+                        return Err(ContentError::ObjectLimitExceeded {
+                            limit: CANONICAL_BYTES,
+                            actual: value.len(),
+                        });
+                    }
+                } else {
+                    authenticate(*id, &value)?;
+                }
                 values[*index] = Some(value);
             }
         }

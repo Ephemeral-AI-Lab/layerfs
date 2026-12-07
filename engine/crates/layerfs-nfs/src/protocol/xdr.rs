@@ -105,6 +105,21 @@ impl Writer {
         self.u32(value.len() as u32);
         self.fixed(value)
     }
+    pub fn reserve(&mut self, additional: usize) {
+        self.data.reserve(additional);
+    }
+    pub fn patch_u32(&mut self, at: usize, value: u32) {
+        self.data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    pub fn raw_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.data
+    }
+    pub fn finish_pad(&mut self, payload_len: usize) {
+        self.data.extend_from_slice(&[0; 3][..pad(payload_len)]);
+    }
+    pub fn truncate(&mut self, len: usize) {
+        self.data.truncate(len);
+    }
     pub fn len(&self) -> usize {
         self.data.len()
     }

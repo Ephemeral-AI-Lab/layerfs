@@ -325,6 +325,9 @@ impl StorePorts {
     }
 }
 impl AuthenticatedObjects for StorePorts {
+    fn authenticates_upstream(&self) -> bool {
+        true
+    }
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.objects(ids, usize::MAX)
     }
