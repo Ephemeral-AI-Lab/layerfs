@@ -15,6 +15,7 @@ use layerfs_store::admin::fault::{
 use layerfs_store::admin::maintenance::upgrade::upgrade;
 use layerfs_store::admin::open::{args::OpenArgs, cache, lease};
 use layerfs_store::admin::record::store::StoreRecord;
+use layerfs_store::admin::status::get::With;
 use layerfs_store::backend::sqlite::create::create as create_store;
 use layerfs_store::backup::jobs::create::{create as backup_create, BackupCreate};
 use layerfs_store::backup::jobs::restore::restore as backup_restore;
@@ -240,7 +241,10 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     )
     .unwrap();
 
-    // Case 1: panic inside scope before worker RPC finishes.
+    // Case 1: the fault point fires before `dispatched`, so the panic unwinds
+    // the run without leaving this upgrade's `op` in the record.
+    let started_ms = layerfs_home::disk::now_ms();
+    let before = StoreRecord::of(home, "shop").unwrap();
     let cancel = AtomicBool::new(false);
     let outcome = {
         let _guard = arm(FaultPoint::WorkerUpgrade);
@@ -254,10 +258,20 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
         outcome.is_err(),
         "expected injected panic in worker upgrade scope"
     );
+    let after_first = StoreRecord::of(home, "shop").unwrap();
+    assert!(
+        after_first.op().is_none(),
+        "a panic before dispatch leaves no op: {:?}",
+        after_first.op()
+    );
+    assert_eq!(
+        after_first.field(layerfs_store::admin::record::store::LAST_OP),
+        before.field(layerfs_store::admin::record::store::LAST_OP),
+        "a panic before dispatch writes no last_op"
+    );
 
-    // Case 2: adopt unresolved op, set cancel once the first progress event arrives,
-    // wait until the watcher dispatches a stalled CANCEL_OP RPC, then panic inside
-    // events.event so the scope must unwind without blocking on the cancel socket.
+    // Case 2: a second upgrade's op is left unresolved by the sink panic, and the
+    // watcher's stalled CANCEL_OP must not hold the run's scope on the way out.
     let cancel_stalled = AtomicBool::new(false);
     let started = Instant::now();
     let stalled_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -323,12 +337,43 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     stop.store(true, Ordering::Release);
     let _ = server.join();
 
+    // Case 2's op is the one left: the sink panic came after the worker's first
+    // phase, so it is unowned and `Unresolved`. A dead op refuses nothing, and a
+    // read of the record never makes it `busy`.
     let after = StoreRecord::of(home, "shop").unwrap();
     let held = after
         .op()
-        .expect("interrupted upgrade leaves unresolved op");
+        .expect("the sink panic after the worker began leaves the upgrade's op");
+    assert_eq!(held.name(), "store.upgrade");
+    assert_eq!(held.phase(), "check");
     assert_eq!(held.standing(), Standing::Unresolved);
-    assert!(after.unblocked().is_err());
+    assert!(held.uncertain(), "{held:?}");
+    assert!(after.unblocked().is_ok(), "a dead op refuses no lease");
+    assert!(after.unheld().is_ok(), "a dead op refuses no operation");
+    assert!(
+        layerfs_store::admin::status::state::held(&after).is_none(),
+        "a dead upgrade reads ready, not busy"
+    );
+    let id = held.id().to_owned();
+    assert!(!id.is_empty(), "the unresolved op has an id");
+
+    // The next call that takes the record for an operation is not refused and
+    // settles that op into `last_op`, naming its call and the phase it died in.
+    let lease = lease::hold(home, "shop").expect("a dead op refuses no lease");
+    drop(lease);
+    let settled = StoreRecord::of(home, "shop").unwrap();
+    assert!(settled.op().is_none(), "{:?}", settled.op());
+    let last = settled
+        .field(layerfs_store::admin::record::store::LAST_OP)
+        .expect("the dead upgrade settles into last_op");
+    assert_eq!(last.get_text("name"), Some("store.upgrade"));
+    assert_eq!(last.get_text("phase"), Some("check"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    let at = last.get_int("at").expect("last_op records when it settled");
+    assert!(
+        at >= started_ms && at <= layerfs_home::disk::now_ms(),
+        "last_op is this run's, not an older one: {at} not in {started_ms}.."
+    );
 }
 
 fn spawn_mock_bucket() -> (
@@ -430,7 +475,10 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     );
     assert!(after_create.unblocked().is_ok());
 
-    // 2. backup.create panicking AFTER ended::sending preserves Unknown custody.
+    // 2. backup.create panicking AFTER ended::sending preserves Unknown custody:
+    //    the op stays unowned (`Unresolved`) and refuses nothing. The next call
+    //    that takes the record for an operation settles it into `last_op` with
+    //    the attempt it never learned the outcome of.
     let uncertain_result = {
         let _guard = arm(FaultPoint::BackupTransferAfterSending);
         let mut sink = |_| {};
@@ -444,9 +492,66 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     let unresolved = after_uncertain
         .op()
         .expect("post-sending panic leaves op unresolved");
+    assert_eq!(unresolved.name(), "backup.create");
+    assert_eq!(unresolved.phase(), "upload");
     assert_eq!(unresolved.standing(), Standing::Unresolved);
-    assert!(after_uncertain.unheld().is_err());
-    layerfs_store::admin::record::intent::clear(home, "shop", &unresolved).unwrap();
+    assert!(unresolved.uncertain(), "{unresolved:?}");
+    assert!(after_uncertain.unblocked().is_ok(), "a dead op refuses no lease");
+    assert!(after_uncertain.unheld().is_ok(), "a dead op refuses no operation");
+    let id = unresolved.id().to_owned();
+    // A read that does not take the record for an operation leaves the op in
+    // place: neither `store.get` nor its live read settles it (R4).
+    let machines = |_: &Path, _: &str| Ok(State::Ready);
+    let mut sink = |_| {};
+    let mut events = Events::new(&mut sink);
+    let mut get = |with| {
+        layerfs_store::admin::status::get::get(home, &mut events, "shop", with, &machines)
+            .unwrap()
+    };
+    get(With::default());
+    get(With {
+        live: true,
+        ..With::default()
+    });
+    let unread = StoreRecord::of(home, "shop").unwrap();
+    assert_eq!(
+        unread.op().map(|op| (op.id().to_owned(), op.phase().to_owned())),
+        Some((id.clone(), "upload".to_owned())),
+        "a read does not settle the dead op"
+    );
+    // Taking a lease is the next call that takes the record for an operation.
+    let lease = lease::hold(home, "shop").expect("a dead op refuses no lease");
+    drop(lease);
+    let settled = StoreRecord::of(home, "shop").unwrap();
+    assert!(settled.op().is_none(), "{:?}", settled.op());
+    let last = settled
+        .field(layerfs_store::admin::record::store::LAST_OP)
+        .expect("the dead backup.create settles into last_op");
+    assert_eq!(last.get_text("name"), Some("backup.create"));
+    assert_eq!(last.get_text("phase"), Some("upload"));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    let attempt = settled
+        .link("archive")
+        .and_then(|link| link.to_record().get("attempt").cloned())
+        .expect("the settled create records what it tried");
+    assert_eq!(attempt.get_text("call"), Some("backup"));
+    assert_eq!(
+        attempt.get_text("error"),
+        Some("its outcome is not known: its process ended in phase upload")
+    );
+    // The staged snapshot is gone, so the record keeps no leftover for this op.
+    assert!(
+        settled.leftovers().iter().all(|left| left.by != id),
+        "no leftover for an op that unstaged: {:?}",
+        settled.leftovers()
+    );
+    let mut staged = paths::store_file(home, "shop").into_os_string();
+    staged.push(".backup");
+    assert!(
+        !Path::new(&staged).exists(),
+        "the staged snapshot is gone: {}",
+        Path::new(&staged).display()
+    );
 
     // 3. Complete one real backup.create so the Store carries a valid backup link,
     //    then panic during backup.restore's transfer and verify `op` ends cleanly.
