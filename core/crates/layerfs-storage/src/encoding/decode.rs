@@ -126,10 +126,8 @@ impl GroupCache {
     }
 }
 
-/// Decodes and authenticates a self-contained FULL or STORED record in a
-/// Chunk or WholeFile pack without touching shared mutable caches. Returns
-/// `Ok(None)` for delta-chained (`PREFIX_TAG`) or unsupported lanes so the
-/// caller falls back to the sequential `Resolver`.
+/// Decodes a self-contained FULL or STORED record; returns `Ok(None)` when
+/// delta resolution is required.
 pub(crate) fn decode_independent_record(
     selected: crate::encoding::GroupSlice<'_>,
     location: &ObjectLocation,

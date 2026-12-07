@@ -87,18 +87,21 @@ pub(crate) fn read(
         .clamp(2, 6)
         .min(raw.len());
     let chunk_size = raw.len().div_ceil(workers);
-    std::thread::scope(|scope| {
+    std::thread::scope(|scope| -> Result<(), PersistenceError> {
         let mut raw_iter = raw.into_iter();
-        let mut out_chunks = verified.chunks_mut(chunk_size);
-        while let Some(out_slice) = out_chunks.next() {
+        for (idx, out_slice) in verified.chunks_mut(chunk_size).enumerate() {
             let batch: Vec<_> = raw_iter.by_ref().take(out_slice.len()).collect();
-            scope.spawn(move || {
-                for ((info, body), slot) in batch.into_iter().zip(out_slice.iter_mut()) {
-                    *slot = Some(PersistedPack::authenticate(info, body));
-                }
-            });
+            std::thread::Builder::new()
+                .name(format!("layerfs-pack-auth-{idx}"))
+                .spawn_scoped(scope, move || {
+                    for ((info, body), slot) in batch.into_iter().zip(out_slice.iter_mut()) {
+                        *slot = Some(PersistedPack::authenticate(info, body));
+                    }
+                })
+                .map_err(|_| PersistenceError::from(BackendError::Capacity))?;
         }
-    });
+        Ok(())
+    })?;
     for slot in verified {
         out.push(slot.ok_or(PersistenceError::Malformed)??);
     }

@@ -1,14 +1,7 @@
 //! One export on one loopback TCP listener: MOUNT and NFS on the same port.
 //!
-//! Each accepted connection reads ONC RPC records on its own thread. Read-only
-//! NFSv3 procedures can execute concurrently on a bounded export worker pool
-//! while mutating procedures drain in-flight reads on that connection and run
-//! in strict arrival order. A call's reply is written first; only after that
-//! single send attempt returned are the publication tickets of the mutations it
-//! decided released (see [`crate::kernel::mutation::Tickets`]). Stop closes the
-//! listener and every connection, joins connection and worker threads and only
-//! then gives back the synthetic kernel's holdings, so no call is running when
-//! references are released.
+//! Read-only calls may run concurrently on a bounded worker pool; mutating calls
+//! drain in-flight reads and release publication tickets only after the reply is sent.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
@@ -543,8 +536,8 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
                 matches!(proc, 6 | 16 | 17) || buffered || active > 0 || parallel_window > 0;
             if buffered || active > 0 {
                 parallel_window = 16;
-            } else if parallel_window > 0 {
-                parallel_window -= 1;
+            } else {
+                parallel_window = parallel_window.saturating_sub(1);
             }
             if dispatch {
                 {

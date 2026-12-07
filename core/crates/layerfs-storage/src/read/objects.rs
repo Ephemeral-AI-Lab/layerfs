@@ -198,28 +198,32 @@ impl ReadState {
                         .max(1);
                     let mut decoded: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
                     let chunk_size = tasks.len().div_ceil(workers);
-                    std::thread::scope(|scope| {
-                        let mut task_slices = tasks.chunks(chunk_size);
-                        let mut out_slices = decoded.chunks_mut(chunk_size);
-                        while let (Some(t_slice), Some(o_slice)) =
-                            (task_slices.next(), out_slices.next())
+                    std::thread::scope(|scope| -> StorageResult<()> {
+                        for (idx, (t_slice, o_slice)) in tasks
+                            .chunks(chunk_size)
+                            .zip(decoded.chunks_mut(chunk_size))
+                            .enumerate()
                         {
-                            scope.spawn(move || {
-                                let mut ws = None;
-                                for ((_, _, root, selected), slot) in
-                                    t_slice.iter().zip(o_slice.iter_mut())
-                                {
-                                    if let Ok(Some(canonical)) =
-                                        crate::encoding::decode_independent_record(
-                                            *selected, root, capacities, &mut ws,
-                                        )
+                            std::thread::Builder::new()
+                                .name(format!("layerfs-read-decode-{idx}"))
+                                .spawn_scoped(scope, move || {
+                                    let mut ws = None;
+                                    for ((_, _, root, selected), slot) in
+                                        t_slice.iter().zip(o_slice.iter_mut())
                                     {
-                                        *slot = Some(canonical);
+                                        if let Ok(Some(canonical)) =
+                                            crate::encoding::decode_independent_record(
+                                                *selected, root, capacities, &mut ws,
+                                            )
+                                        {
+                                            *slot = Some(canonical);
+                                        }
                                     }
-                                }
-                            });
+                                })
+                                .map_err(StorageError::Io)?;
                         }
-                    });
+                        Ok(())
+                    })?;
                     for ((offset, position, _, _), canonical) in
                         tasks.into_iter().zip(decoded.into_iter())
                     {

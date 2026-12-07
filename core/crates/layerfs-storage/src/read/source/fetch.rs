@@ -666,10 +666,7 @@ impl Fetch {
         packs.reserve(&cohort)?;
         self.metadata_packs(&wanted, packs)
     }
-    /// Batches uncached packs of a cohort into one `read_packs` call when
-    /// `whole_packs` did not run and at least two packs are densely demanded
-    /// (`sum(canonical_length) >= pack.length / 2`), allowing parallel pack
-    /// authentication while keeping sparse single-pack range reads intact.
+    /// Batches >=2 densely demanded uncached packs into one `read_packs` call.
     pub(crate) fn dense_whole_packs(
         &self,
         cohort: &[ObjectLocation],

@@ -136,10 +136,7 @@ impl AuthenticatedObjects for NoUpstream {
 const NOT_RESIDENT: ContentError = ContentError::ProviderFailure {
     what: "base object not resident",
 };
-/// What a sequential read should fetch ahead: either synchronously before
-/// reading (when the foreground read has passed what was already fetched) or
-/// asynchronously in the background (double-buffering the next window while
-/// serving the current one from cache).
+/// Next sequential read-ahead step: synchronous before reading, or background.
 pub(crate) enum ReadAheadPlan {
     Sync(Range<u64>, crate::base::cache::SyncGuard),
     Async(Range<u64>),
@@ -398,9 +395,7 @@ impl CanonicalClient {
             let guard = self.cache.prefetcher.register_sync(root, range.clone());
             return Some(ReadAheadPlan::Sync(range, guard));
         }
-        // Double-buffer: when cache holds at least 3 windows (active + next + margin)
-        // and foreground enters the second half of the prefetched window, schedule
-        // the next window on the background prefetcher so foreground reads never stall.
+        // Double-buffer the next window once foreground enters the second half.
         if !failed
             && capacity >= 3 * READ_AHEAD as usize
             && start >= READ_AHEAD
