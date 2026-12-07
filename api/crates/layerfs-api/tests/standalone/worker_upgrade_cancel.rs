@@ -676,13 +676,14 @@ fn wait_until_blocked(
     }
 }
 
+/// Reports each PUT's key, then waits for a release before replying.
+type PutGate = (
+    std::sync::mpsc::Sender<String>,
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+);
+
 impl MemS3 {
-    fn start(
-        put_gate: Option<(
-            std::sync::mpsc::Sender<String>,
-            std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
-        )>,
-    ) -> Self {
+    fn start(put_gate: Option<PutGate>) -> Self {
         use std::collections::HashMap;
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::{
@@ -698,8 +699,9 @@ impl MemS3 {
         let put_replied_flag = Arc::new(AtomicBool::new(false));
         let head_after_put = Arc::new(AtomicBool::new(false));
         let head_after_put_flag = Arc::clone(&head_after_put);
-        let objects: Arc<Mutex<HashMap<String, (Vec<u8>, Vec<(String, String)>)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        // Object key -> (body, headers).
+        type Objects = HashMap<String, (Vec<u8>, Vec<(String, String)>)>;
+        let objects: Arc<Mutex<Objects>> = Arc::new(Mutex::new(HashMap::new()));
 
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Acquire) {

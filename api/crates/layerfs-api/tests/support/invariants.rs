@@ -525,17 +525,15 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
         source_branch.to_owned()
     };
 
+    type Call<'b> =
+        dyn FnMut(&Path, &str, &[(&str, SdkValue)]) -> Result<SdkValue, (String, String)> + 'b;
     struct Cleanup<'a, 'b> {
         home: &'a Path,
         store: &'a str,
         project: &'a str,
         branch: Option<String>,
         ws: Option<String>,
-        call: &'b mut dyn FnMut(
-            &Path,
-            &str,
-            &[(&str, SdkValue)],
-        ) -> Result<SdkValue, (String, String)>,
+        call: &'b mut Call<'b>,
     }
     impl Drop for Cleanup<'_, '_> {
         fn drop(&mut self) {
