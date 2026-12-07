@@ -6,6 +6,7 @@ mod expected;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod lane_rules;
 #[allow(dead_code)]
 #[path = "../support/live.rs"]
 mod live;

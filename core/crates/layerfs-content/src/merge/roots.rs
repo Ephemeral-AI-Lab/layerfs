@@ -5,7 +5,8 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::plan::spill::{Resident, Spill};
 use super::{
-    decide::entries, plan::build, serial::walk, MergeInput, MergeOutcome, Rules, RulesFrom, Side,
+    decide::entries, plan::build, serial::walk, LoadedRules, MergeInput, MergeOutcome, RuleFile,
+    Rules, RulesFrom, Side,
 };
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
@@ -34,6 +35,7 @@ pub fn merge_roots(
         root: input.theirs,
         conflicts: Vec::new(),
         lww: Vec::new(),
+        rules: None,
         verdicts: Vec::new(),
         decided: 0,
         work: DifferenceWork::default(),
@@ -78,11 +80,23 @@ pub fn merge_roots(
             None => u64::MAX,
         },
     };
-    let rules = Rules::load(&mut |path| {
-        let entry = resolver.entry(rules_side, path)?;
-        decider.text(reader, entry)
-    })?;
-    decider.rules = &rules;
+    // A previous merge's rules are reused when every file their load read
+    // has the same identity on this merge's rules side; one mismatch, an
+    // added or a removed rule file included, loads again. A reuse borrows:
+    // the lane's hold must not grow with the rule count (#341).
+    let loaded = match input.reuse_rules {
+        Some(reuse) if reuse.reusable(&mut resolver, rules_side)? => None,
+        _ => Some(LoadedRules::load(
+            &mut resolver,
+            rules_side,
+            &decider,
+            reader,
+        )?),
+    };
+    decider.rules = match &loaded {
+        Some(loaded) => &loaded.rules,
+        None => &input.reuse_rules.expect("reuse checked").rules,
+    };
     let mut objects = FilesystemObjects::new_with_accepted(reader, consumer, reader);
     let mut ctx = walk::Ctx {
         reader,
@@ -138,5 +152,41 @@ pub fn merge_roots(
     outcome.work = work;
     outcome.naming = naming;
     outcome.hinted = hinted && input.hints.is_some();
+    outcome.rules = loaded;
     Ok(outcome)
+}
+
+impl LoadedRules {
+    /// Loads `/.lww` and its includes from `side`'s tree, recording every
+    /// path the load resolved with the entry's identity, in read order.
+    fn load(
+        resolver: &mut entries::Resolver<'_>,
+        side: usize,
+        decider: &entries::Decider<'_>,
+        reader: &dyn AuthenticatedObjects,
+    ) -> ContentResult<Self> {
+        let mut files = Vec::new();
+        let rules = Rules::load(&mut |path| {
+            let entry = resolver.entry(side, path)?;
+            files.push(RuleFile {
+                path: path.to_owned(),
+                entry: entry.map(|entry| (entry.value.kind, entry.value.content_root)),
+            });
+            decider.text(reader, entry)
+        })?;
+        Ok(Self { rules, files })
+    }
+
+    /// True when every path this load resolved carries the same identity
+    /// on `side`: the identity fixes the bytes, so loading there would
+    /// read the same files again.
+    fn reusable(&self, resolver: &mut entries::Resolver<'_>, side: usize) -> ContentResult<bool> {
+        for file in &self.files {
+            let entry = resolver.entry(side, &file.path)?;
+            if entry.map(|entry| (entry.value.kind, entry.value.content_root)) != file.entry {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }

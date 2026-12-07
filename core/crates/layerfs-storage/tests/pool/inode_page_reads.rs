@@ -265,6 +265,7 @@ fn a_merge_reconstructs_one_branch_chain_per_demanded_branch_page() {
                 theirs: FilesystemRootId(theirs),
                 labels: ["ours", "theirs"],
                 rules_from: RulesFrom::Theirs,
+                reuse_rules: None,
                 policy,
                 capacities: &capacities,
                 hints: None,

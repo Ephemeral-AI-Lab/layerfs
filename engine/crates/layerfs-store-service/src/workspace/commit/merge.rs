@@ -6,7 +6,7 @@ use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{
     compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
     filesystem::FilesystemRootId,
-    merge::{merge_roots, paths_with_markers, MergeInput, RulesFrom, Side},
+    merge::{merge_roots, paths_with_markers, LoadedRules, MergeInput, RulesFrom, Side},
     ContentError, ContentResult,
 };
 use layerfs_content::{AuthenticatedObjects, ObjectId};
@@ -128,7 +128,7 @@ impl BoundWorkspace {
         bound: &BranchSnapshot,
         current: &BranchSnapshot,
         candidate: FilesystemRootId,
-    ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
+    ) -> Result<(FilesystemRootId, MergeReport, Option<LoadedRules>), CommitError> {
         let over = self
             .pending
             .lock()
@@ -136,13 +136,16 @@ impl BoundWorkspace {
             .as_ref()
             .and_then(|pending| pending.merge_base)
             .map(FilesystemRootId);
-        self.merge_stage(save, bound, current, candidate, candidate, None, over)
+        self.merge_stage(save, bound, current, candidate, candidate, None, over, None)
     }
 
     /// The in-lane step (#355): the head moved from `merged_with` to
     /// `current` after the merge, so only the changes between those two heads
     /// are merged into `result`, in memory and without merge records. More
     /// than [`LANE_MERGE_PATHS`] changed serials to decide is refused `LaneMerge`.
+    /// `rules` are what the merge before the lane loaded: the step reuses
+    /// them when every rule file still carries the same identity at the
+    /// head, and loads again otherwise (#341).
     pub(super) fn merge_in_lane(
         &self,
         save: &Save<'_>,
@@ -150,6 +153,7 @@ impl BoundWorkspace {
         current: &BranchSnapshot,
         result: FilesystemRootId,
         candidate: FilesystemRootId,
+        rules: Option<&LoadedRules>,
     ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
         let merged = self.merge_stage(
             save,
@@ -159,13 +163,14 @@ impl BoundWorkspace {
             candidate,
             Some(LANE_MERGE_PATHS),
             None,
+            rules,
         );
         match &merged {
-            Ok((_, report)) => self.store.note_lane(report.lane_paths),
+            Ok((_, report, _)) => self.store.note_lane(report.lane_paths),
             Err(CommitError::LaneMerge { .. }) => self.store.note_lane(None),
             Err(_) => {}
         }
-        merged
+        merged.map(|(root, report, _)| (root, report))
     }
 
     /// One merge of `ours` into `current`'s root against `bound`'s root.
@@ -173,7 +178,9 @@ impl BoundWorkspace {
     /// is built in memory on `ours`; otherwise they are named from ours and
     /// the result is built on the head with merge records. `shown` is the
     /// Workspace's candidate, against which written paths are listed.
-    /// `over` replaces `bound`'s root as the base.
+    /// `over` replaces `bound`'s root as the base. `reuse_rules` are a
+    /// previous merge's loaded rules, reused after their files' identities
+    /// are re-checked against `current`.
     #[allow(clippy::too_many_arguments)]
     fn merge_stage(
         &self,
@@ -184,7 +191,8 @@ impl BoundWorkspace {
         shown: FilesystemRootId,
         lane: Option<usize>,
         over: Option<FilesystemRootId>,
-    ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
+        reuse_rules: Option<&LoadedRules>,
+    ) -> Result<(FilesystemRootId, MergeReport, Option<LoadedRules>), CommitError> {
         let ports = self.store.ports(bound.scope);
         let mut range = (0u64, 0u64);
         let mut refused = None;
@@ -239,6 +247,7 @@ impl BoundWorkspace {
             theirs: other,
             labels: ["workspace", &theirs],
             rules_from: RulesFrom::Theirs,
+            reuse_rules,
             policy,
             capacities: &capacities,
             hints: Some(&hints),
@@ -323,6 +332,7 @@ impl BoundWorkspace {
                 written_truncated,
                 lane_paths: lane.map(|_| merged.decided),
             },
+            merged.rules,
         ))
     }
 }

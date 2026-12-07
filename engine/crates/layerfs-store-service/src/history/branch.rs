@@ -427,6 +427,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             theirs: sides.theirs,
             labels: [&labels[0], &labels[1]],
             rules_from: RulesFrom::Ours,
+            reuse_rules: None,
             policy,
             capacities: &capacities,
             hints: Some(&hints),

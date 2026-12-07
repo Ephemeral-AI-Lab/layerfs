@@ -2,10 +2,12 @@
 
 use crate::compare::{BindingHints, DifferenceWork};
 use crate::filesystem::FilesystemRootId;
+use crate::object::inode_leaf::InodeKind;
 use crate::object::ObjectId;
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
 
 use super::decide::text::Hunk;
+use super::rule::lww::Rules;
 
 /// Kind of one conflicting path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +71,28 @@ pub struct LwwDecision {
     pub rule: String,
 }
 
+/// One path a `/.lww` load resolved, with the entry's identity. The load
+/// reads a path's text only through its kind and content root, so two
+/// entries with the same identity read the same text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleFile {
+    /// Absolute path read.
+    pub path: String,
+    /// Kind and content root of the entry; `None` when the path was absent.
+    pub entry: Option<(InodeKind, ObjectId)>,
+}
+
+/// The rules one merge's `/.lww` load produced and every path the load
+/// resolved, in read order, `/.lww` first. A later merge may reuse the
+/// rules when every recorded path resolves to the same identity on its
+/// rules side: the identity fixes the bytes, so its load would read the
+/// same files, includes and absence included.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedRules {
+    pub(crate) rules: Rules,
+    pub(crate) files: Vec<RuleFile>,
+}
+
 /// Which side's `/.lww` decides.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RulesFrom {
@@ -99,6 +123,10 @@ pub struct MergeInput<'a> {
     pub labels: [&'a str; 2],
     /// Side whose `/.lww` applies.
     pub rules_from: RulesFrom,
+    /// A previous merge's loaded rules, reused when every path its load
+    /// resolved carries the same identity on `rules_from`'s side. The check
+    /// re-resolves those paths here; one mismatch loads again.
+    pub reuse_rules: Option<&'a LoadedRules>,
     /// Construction policy of merged files.
     pub policy: ConstructionPolicy,
     /// Construction capacities of merged files.
@@ -124,6 +152,10 @@ pub struct MergeOutcome {
     pub conflicts: Vec<Conflict>,
     /// `.lww` decisions, in path order.
     pub lww: Vec<LwwDecision>,
+    /// The rules the merge loaded and the paths the load resolved;
+    /// `None` when it loaded none: its roots were equal, or it reused a
+    /// caller's verified rules (which the caller still holds).
+    pub rules: Option<LoadedRules>,
     /// Each conflicted file the merge wrote, by content root (sorted), and
     /// whether its bytes hold a complete marker block (#272): a retry
     /// decides an untouched one without reading it.
