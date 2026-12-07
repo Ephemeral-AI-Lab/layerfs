@@ -64,8 +64,8 @@ owner; `blocked` when a sqlite Store's machine is not ready, with
 `blocked_by { machine, reason }`; `broken` with the reason the last live read found (`missing`,
 `unreachable`) or `unsupported` for a record kind this build does not read;
 else `ready`. A dead Store `op` never makes the Store `broken` `unresolved` or
-blocks subsequent calls: the next call that takes the Store's record settles
-the dead `op` under the Store's lock into `last_op { name, phase, at, outcome: "stopped" }`
+blocks subsequent calls: the next call that takes the Store's record for an
+operation settles the dead `op` under the Store's lock into `last_op { name, phase, at, outcome: "stopped" }`
 alongside any implied `leftovers`. A later successful completion of the same
 operation clears `last_op` while preserving any `last_op` of another operation. A live exclusive operation (move, remove,
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
@@ -551,9 +551,10 @@ phase moves bytes, else null. Each step runs once and a lost worker answer
 is never resent; every refusal's message starts `store move, <phase>:` and
 carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
-A dead move whose owner is gone settles on the next call taking the Store's
-record (`settle::touch`), converting `op` into `last_op` and recording any
-leftover copies in `leftovers` before a later move (`settle::clean`, while
+A dead move whose owner is gone settles on the next call that takes the
+Store's record for an operation (`settle::touch`), converting `op` into
+`last_op` and recording any leftover copies in `leftovers` before a later
+move (`settle::clean`, while
 still reading legacy `incoming_on` and `last_transfer.retired: false`) or
 `store remove` deletes them; a succeeding `store.move` (including `unchanged`)
 clears a prior `store.move` `last_op`. It replaces `store.push` and `store.pull`, removed with no alias.
@@ -746,8 +747,8 @@ Progress phases, sent as each starts with null counts: `mark`, `build`,
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
-| `Unresolved` | the engine's admission met a Store-scope GC intent (compaction) whose owner is dead and uncertain and that has no `gc_op` row to settle it (PostgreSQL); it carries the intent's `{entity, phase, op}` | `fix: layerfs store compact <store>` |
-| `Unknown` | the reply was lost after the request went out; the dead `op` settles to `last_op` on the next call taking the record (and the next `store compact` adopts leftovers) | `fix: layerfs store compact <store>` |
+| `Unresolved` | the engine's admission met a Store-scope GC intent (compaction) marked uncertain, with no `gc_op` row to settle it (PostgreSQL); it carries the intent's `{entity, phase, op}`. The flag alone decides, not the owner's liveness | no call clears this one: `store compact` meets the same intent again, and `store repair-mount-holders` reaches only project scope. An operator clears it at the engine: `gc_mark_uncertain` on the intent, then `gc_release` (or `gc_release_done`, which keeps a `done` audit row). The `fix` the refusal carries automatically (`layerfs store compact <store>`, from `with_store_fix`) does not apply to this case |
+| `Unknown` | the reply was lost after the request went out; the dead `op` settles to `last_op` on the next call that takes the record for an operation (and the next `store compact` adopts leftovers) | `fix: layerfs store compact <store>` |
 | `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
 | `Capacity` | a real allocation refusal during the rebuild; the old Store is kept | |
 | `Conflict` | the sealed state changed at install | |

@@ -99,8 +99,12 @@ fn last_field<'a>(fields: &'a SdkValue, name: &str) -> Option<&'a SdkValue> {
 /// that holds the last transfer that did not work: `{ call, at, error }`.
 /// The backup package writes it when a backup or restore fails; a live
 /// read never does (R4: it writes no dead `op` and no `attempt`). When the
-/// owner is gone, the next call that takes the Store's record settles the
-/// dead `op` into `last_op` and writes the `attempt` there.
+/// owner is gone, the next call that takes the Store's record for an
+/// operation settles the dead `op` into `last_op`; it writes the `attempt`
+/// only when the dead `op` can name one — a `backup.create` past `check`
+/// (or uncertain) with the bucket's link, or a `backup.restore` not
+/// installed — while a create stopped at `check` with a known outcome
+/// settles into `last_op` alone.
 pub const ATTEMPT: &str = "attempt";
 
 /// The record's `last_transfer` as answers show it: `{ call, from, to,
