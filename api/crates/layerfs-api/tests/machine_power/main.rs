@@ -4,6 +4,8 @@ mod force_native;
 mod no_start;
 #[path = "../support/root.rs"]
 mod root;
+mod settle;
+mod settle_start_stop;
 mod start_stop;
 mod take_down;
 mod worker_dial;

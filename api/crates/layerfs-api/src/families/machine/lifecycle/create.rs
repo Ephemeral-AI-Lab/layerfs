@@ -46,7 +46,7 @@ pub(crate) const CALL: Call = call(
 )
 .policy(Policy::Platform("platform"))
 .form(&FORM)
-.phases(&[phase("bundle"), phase("boot"), phase("worker")]);
+.phases(&[phase("bundle"), phase("boot").commit(), phase("worker")]);
 
 /// Runs `machine.create`: `{ phase, done, total }` events, phases
 /// `bundle`, `boot` and `worker`.

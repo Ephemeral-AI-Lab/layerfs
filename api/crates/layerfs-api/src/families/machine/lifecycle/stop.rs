@@ -56,7 +56,7 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .form(&FORM)
-.phases(&[phase("check"), phase("stop")]);
+.phases(&[phase("check"), phase("stop").commit()]);
 
 /// Runs `machine.stop`: `{ phase, done, total }` events, phases `check` and
 /// `stop`.

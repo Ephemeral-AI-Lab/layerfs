@@ -186,4 +186,64 @@ fn progress_calls_declare_phases_in_form_with_commit_and_bytes_flags() {
             ("retire".to_owned(), false, false),
         ]
     );
+    assert_eq!(
+        find("machine.start"),
+        vec![
+            ("bundle".to_owned(), false, false),
+            ("image".to_owned(), false, false),
+            ("boot".to_owned(), true, false),
+            ("worker".to_owned(), false, false),
+        ]
+    );
+    assert_eq!(
+        find("machine.stop"),
+        vec![
+            ("check".to_owned(), false, false),
+            ("stop".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("machine.create"),
+        vec![
+            ("bundle".to_owned(), false, false),
+            ("boot".to_owned(), true, false),
+            ("worker".to_owned(), false, false),
+        ]
+    );
+    assert_eq!(
+        find("machine.remove"),
+        vec![
+            ("check".to_owned(), false, false),
+            ("delete".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("machine.load_image"),
+        vec![
+            ("inspect".to_owned(), false, false),
+            ("lock".to_owned(), false, false),
+            ("export".to_owned(), false, false),
+            ("send".to_owned(), false, true),
+            ("unpack".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("sandbox.create"),
+        vec![
+            ("inspect".to_owned(), false, false),
+            ("lock".to_owned(), false, false),
+            ("export".to_owned(), false, false),
+            ("send".to_owned(), false, true),
+            ("unpack".to_owned(), false, false),
+            ("start".to_owned(), true, false),
+        ]
+    );
+    assert_eq!(
+        find("sandbox.remove"),
+        vec![
+            ("cancel".to_owned(), false, false),
+            ("stop".to_owned(), true, false),
+            ("delete".to_owned(), false, false),
+        ]
+    );
 }

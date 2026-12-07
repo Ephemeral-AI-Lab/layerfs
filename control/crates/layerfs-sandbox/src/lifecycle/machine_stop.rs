@@ -23,7 +23,7 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) -> Outcome {
     let intent = Op::begin(
         "machine.stop",
-        "stop",
+        "check",
         SdkValue::map([("force", SdkValue::Bool(true))]),
     )?;
     let (spec, hosted, sandboxes) = {
@@ -64,11 +64,29 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
         }
         (spec, hosted, sandboxes)
     };
+    if let Err(stopped) = phases.checkpoint("check", name) {
+        let _home = lock::take(home)?;
+        let at = disk::now_ms();
+        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
+            update(home, machine, |record| {
+                record.with_last_op(&intent, "stopped", at)
+            })?;
+        }
+        return Err(stopped);
+    }
+    let intent = intent.at("stop");
+    {
+        let _home = lock::take(home)?;
+        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
+            update(home, machine, |record| record.with_op(&intent))?;
+        }
+    }
     phases.begin("stop");
     let mut unknown = Vec::new();
     let mut stopped = Vec::new();
     let mut skipped = Vec::new();
     let mut native_attempt = None;
+    let mut provider_attempted = false;
     let attempted = (|| -> Result<()> {
         // no provider holds the machine (`native`): no VM to stop, so each
         // Sandbox's runtime on the host's own OS is stopped from here
@@ -123,7 +141,10 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
                 return Err(refusal);
             }
         } else {
-            layerfs_machine::platform::stop_force(&spec).map_err(refusal)?;
+            let outcome =
+                phases.run_alive("stop", || layerfs_machine::platform::stop_force(&spec))?;
+            provider_attempted = true;
+            outcome.map_err(refusal)?;
             for sandbox in &sandboxes {
                 mark(home, sandbox, true)?;
                 stopped.push(sandbox.name().to_owned());
@@ -142,7 +163,7 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
         // one being signalled is uncertain; a provider stop covers them all.
         let uncertain = match spec.kind.provided() {
             false => native_attempt.is_some(),
-            true => error.code != "Unsupported" || !stopped.is_empty(),
+            true => (provider_attempted && error.code != "Unsupported") || !stopped.is_empty(),
         };
         // Recording the outcome must not replace the stop's own refusal: a
         // failure here is reported beside it.
@@ -160,7 +181,7 @@ pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) ->
             for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
                 update(home, machine, |record| {
                     if uncertain {
-                        record.with_op(&intent.clone().as_uncertain())
+                        record.with_op(&intent.clone().as_uncertain().unowned())
                     } else {
                         record.without_op()
                     }
@@ -276,7 +297,9 @@ fn native_runtime(home: &Path, sandbox: &SandboxRecord) -> Result<Native> {
                 ),
             ));
         }
-        sandbox.free()?;
+        if sandbox.op().is_some_and(|op| op.owner_alive()) {
+            sandbox.free()?;
+        }
         return Ok(Native::NeverStarted);
     };
     let environment = reopen::recorded(&host, sandbox.name(), &daemon)?.for_stop()?;
@@ -326,4 +349,76 @@ fn update(
     change: impl FnOnce(MachineRecord) -> MachineRecord,
 ) -> Result<()> {
     change(MachineRecord::of(home, name)?).write(home)
+}
+
+/// Settles `machine_stop_unknown` Sandboxes on machine `name` (and any hosted
+/// child machines) on the next write call that reaches `name`, aligned with
+/// `force_stop` settlement: provider `Stopped`/`Missing` (or ended native
+/// processes) marks each unchanged-runtime Sandbox `machine_stopped: true`,
+/// while a still-running machine leaves them as they are.
+pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
+    use std::time::{Duration, Instant};
+    const CHECK: Duration = Duration::from_secs(10);
+
+    let hosted = if name == layerfs_home::names::HOST_MACHINE {
+        Vec::new()
+    } else {
+        inventory::hosted_on(home, name)?
+    };
+    let matches = |machine: &str| machine == name || hosted.iter().any(|child| child == machine);
+    let unknown: Vec<SandboxRecord> = inventory::sandboxes(home)?
+        .into_iter()
+        .filter(|sandbox| sandbox.machine_stop_unknown() && matches(sandbox.machine()))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let Some(machine) = MachineRecord::read(home, name)? else {
+        return Ok(());
+    };
+    if machine.op().is_some_and(|op| op.owner_alive()) {
+        return Ok(());
+    }
+    let Ok(spec) = machine_spec(home, &machine) else {
+        return Ok(());
+    };
+    if !spec.kind.provided() {
+        for sandbox in &unknown {
+            if matches!(
+                native_runtime(home, sandbox),
+                Ok(Native::Stopped | Native::NeverStarted)
+            ) {
+                let _ = mark(home, sandbox, true);
+            }
+        }
+        return Ok(());
+    }
+    let Ok(status) = layerfs_machine::platform::provider_within(&spec, Instant::now() + CHECK)
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        status.state,
+        layerfs_machine::platform::State::Stopped | layerfs_machine::platform::State::Missing
+    ) {
+        return Ok(());
+    }
+    for sandbox in &unknown {
+        let _ = mark(home, sandbox, true);
+    }
+    let _home = lock::take(home)?;
+    for target in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
+        if let Some(current) = MachineRecord::read(home, target)? {
+            if current.op().is_some_and(|op| op.owner_alive()) {
+                continue;
+            }
+            if current.recorded_state() == Some("running") {
+                current
+                    .with("state", SdkValue::text("stopped"))
+                    .mended()
+                    .write(home)?;
+            }
+        }
+    }
+    Ok(())
 }

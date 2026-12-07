@@ -150,7 +150,7 @@ fn last_op(record: &StoreRecord) -> SdkValue {
 /// The record's visible `leftovers` rows and summed `leftover_bytes` (null when no entry records bytes).
 fn leftovers_fields(record: &StoreRecord) -> (SdkValue, SdkValue) {
     let mut total_bytes: Option<i64> = None;
-    let rows = crate::admin::record::settle::visible(record)
+    let rows = crate::admin::record::leftovers::visible(record)
         .into_iter()
         .map(|item| {
             if let Some(bytes) = item.bytes {

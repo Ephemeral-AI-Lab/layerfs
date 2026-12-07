@@ -51,7 +51,7 @@ pub(crate) const CALL: Call = call(
     phase("lock"),
     phase("export"),
     phase("send").bytes(),
-    phase("unpack"),
+    phase("unpack").commit(),
 ]);
 
 /// Runs `machine.load_image`.

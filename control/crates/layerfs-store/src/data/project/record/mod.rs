@@ -6,3 +6,4 @@ pub mod intent;
 pub mod project;
 #[doc(hidden)]
 pub mod restored;
+pub mod settle;

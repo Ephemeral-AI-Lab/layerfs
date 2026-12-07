@@ -22,7 +22,7 @@ The `sandbox` calls: start, list, read, remove and check a named Sandbox (an env
                      +--> doctor                       (record, runtime, daemon, Workspaces)
                      v
                   remove <sandbox> [--force]   (ends its daemons and its environment;
-                                                clears an unresolved create or remove)
+                                                clears any incomplete record)
 ```
 
 | Call | Short answer | MCP |
@@ -41,8 +41,9 @@ folder scope refuses every `sandbox` call (`out of scope: sandbox.<call>`).
 **A Sandbox's state** ([`state.rs`](../../../../control/crates/layerfs-sandbox/src/status/state.rs))
 is derived from its record and its machine's record, with no probe, in this
 order: `busy` with `op { name, phase, started_at }` while a `create` or
-`remove` runs; `broken` `unresolved` once one lost its answer and its process
-ended (or a machine stop's outcome was not known); `broken` `missing` with no
+`remove` runs; `broken` `unresolved` only when `machine_stop_unknown` holds
+(a dead `create` or `remove` `op`, even `uncertain: true`, is ignored on reads
+and settles into `last_op` on the next write); `broken` `missing` with no
 runtime id, or a runtime a confirmed machine stop ended; `blocked` with
 `blocked_by { machine, reason }` while its machine is not ready; `broken`
 `unsupported` for the retired docker backend; `broken` `lost` or
@@ -69,8 +70,8 @@ Node    await layerfs.sandbox.create(name, { machine, image, workspaces, on_prog
 
 | Answer | Keys |
 | --- | --- |
-| short | when set: `ok` |
-| long | `ok, outcome, sandbox, machine, platform, image, backend, route, state, created_at, workspaces` |
+| short | when set: `ok`, `unchanged` |
+| long | `ok, unchanged, outcome, sandbox, machine, platform, image, backend, route, state, created_at, workspaces` |
 | call | sends progress; writes one call-log line; MCP `work` |
 
 **Records layout 4.** A Sandbox is an *environment*: a runtime on a machine
@@ -91,9 +92,15 @@ Sandbox records a daemon of it, `starting` included: the entry is written
 under the home lock before the mount that starts the daemon is sent.
 
 The name is checked with its machine under one home lock, where it is
-claimed with the `op` `create`; a name taken anywhere in the home is
-`Exists`. The machine starts the environment, and the record is written
-once with the answer, dropping the `op`; a refused start removes the record.
+claimed with the `op` `create`; a started name taken anywhere in the home is
+`Exists`. An incomplete or cooperatively stopped `sandbox.create` is taken over
+on rerun (`unchanged: true`, `outcome: "unchanged"` when already committed with
+matching arguments, or `Exists` with fix `layerfs sandbox remove <name>` if
+arguments differ or an older worker refuses it). The machine starts the
+environment, and the record is written once with the answer, dropping the `op`;
+a fresh refused start removes the record, while a cooperative stop before
+entering `start` (or during `--image` copy) writes `last_op` (`outcome: "stopped"`)
+and returns `Stopped { phase, committed: false, where }`.
 Nothing starts a stopped machine. A Sandbox recorded by an earlier build
 (layout 3: one project, one daemon) is never migrated: any call that would
 run it is refused `Unsupported` with a message to remove it and create it
@@ -110,7 +117,8 @@ the sealed bundle's archive
 ([`deploy.rs`](../../../../control/crates/layerfs-sandbox/src/deploy.rs),
 [`load.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/load.rs)).
 Progress: with `--image`, the copy's `inspect`, `lock`, `export`, `send`,
-`unpack`; then `start`.
+`unpack`; then `start` (`commit`, emits periodic `alive_ms` heartbeats while
+blocking, and checks cooperative stop before entering).
 
 A start that fails is `Failed` in words: "Sandbox `<name>` did not start:
 it stopped `<where>`: `<cause>`". Its `detail` holds what was started and
@@ -120,17 +128,21 @@ Its `fix` is `layerfs machine doctor <machine>` unless the refusal names a
 closer one. A daemon that a mount starts and that fails is the mount's
 refusal, in the same words. A start whose cleanup failed is `Unknown` and
 says what is left; a create whose outcome is not known is `Unknown`, and its
-record keeps the `op`, uncertain, until `sandbox remove`.
+record keeps the `op` (`uncertain: true`, unowned) without blocking reads as
+`unresolved`; rerunning `sandbox create` or `sandbox remove` clears or takes it
+over, while `mount` and `workspace` writes refuse `Unavailable` with a fix
+naming `sandbox create` or `sandbox remove`.
 
 | Refusal | When |
 | --- | --- |
-| `Exists` | the name is taken in the home |
+| `Exists` | the name is taken in the home, a taken-over committed create differs in settings, or an older worker rejects takeover |
 | `InvalidInput` | the host machine's name or `docker` as the name (they name the built-in machines), a name ending in `.root`, or `--workspaces` outside 1 to 256 |
 | `Unsupported` | an `--image` on `macos-host`; an image for another architecture or OS; a Sandbox of an earlier build |
 | `Capacity` | copying the image needs `2 × size × 1.05` bytes, less what a resumed copy staged, and the machine has fewer (`detail { needed_bytes, free_bytes, path }`, `fix: layerfs machine prune <machine> --unused`) |
 | `Unavailable` | the machine is stopped (`detail { what: "machine" }`) or Docker cannot be read (`detail { what: "docker" }`) |
 | `Failed` | the start failed: what stopped it in words, `fix` as above |
-| `Unknown` | the start's answer was lost; the record keeps the `op` |
+| `Unknown` | the start's answer was lost; the record keeps the `op` (unowned, settles on rerun or `sandbox remove`) |
+| `Stopped` | cooperatively stopped before `start` or during `--image` copy; `last_op` written (`outcome: "stopped"`) |
 
 ```console
 $ layerfs sandbox create tests --progress
@@ -324,8 +336,11 @@ machine whose record has no 2.0 name, whose worker is not asked either
 `missing`, its worker not asked: no retired tombstone is written, since a VM
 a provider did not list may come back with its daemon running, and `left`
 names `layerfs store repair-mount-holders <project> <branch> list` for the
-mount intents it held (#787 review). A lost answer keeps the record with the `op` uncertain
-(`broken` `unresolved`) until another `remove`; any other refusal leaves the
+mount intents it held (#787 review). `stop` is marked `commit`, emits periodic
+`alive_ms` heartbeats while blocking, and checks cooperative stop before
+entering `stop` (writing `last_op`). A lost answer keeps the record with the
+`op` uncertain (unowned) without blocking reads as `Unresolved`, and settles into
+`last_op` on the next write; any other refusal leaves the
 Sandbox as it was ([`remove.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs)).
 It was `sandbox.close`, removed with no alias.
 
@@ -541,7 +556,9 @@ Source: [`sandbox.doctor`](../../../../api/crates/layerfs-api/src/families/sandb
 `InvalidInput` (a bad name, a folder scope), `NotFound` (no Store, project
 or Sandbox of that name;
 [`family.rs`](../../../../control/crates/layerfs-sandbox/src/family.rs)),
-`Busy` or `Unresolved` (an operation holds the Sandbox or its Store),
+`Busy` (an operation holds the Sandbox or its Store; dead `sandbox.remove` ops
+settle into `last_op` on the next write, and unstarted/dead `sandbox.create`
+refuses `Unavailable` naming `sandbox create` or `sandbox remove`),
 `Unavailable` (the worker is not recorded or does not answer, a PostgreSQL
 server is not reached;
 [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)), each
@@ -549,8 +566,11 @@ with the `fix` that clears it where there is one. New work on a removed
 platform is `Unsupported` before the home is touched
 ([`guard/platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs)).
 After `Unknown` from `create` or `remove`, a line goes to
-`log/uncertain.jsonl` and later calls are `Unresolved`, naming
-`sandbox get` (shows it) and `sandbox remove` (clears it).
+`log/uncertain.jsonl` and `op` stays `uncertain: true` with no owner without
+blocking reads as `Unresolved`: `sandbox.create` takes over `create`,
+`sandbox.remove` and `workspace` writes settle dead `remove` into `last_op`, and
+`mount`/`workspace` calls refuse incomplete creates `Unavailable` with a fix
+naming `layerfs sandbox create <sandbox>` or `layerfs sandbox remove <sandbox>`.
 
 ## Related
 

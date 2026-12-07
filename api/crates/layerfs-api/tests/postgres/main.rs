@@ -7,4 +7,5 @@ mod refusals;
 #[path = "../support/root.rs"]
 mod root;
 mod sandbox_reach;
+mod settle;
 mod url_parse;

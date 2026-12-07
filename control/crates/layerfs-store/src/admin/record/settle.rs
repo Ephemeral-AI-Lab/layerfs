@@ -3,14 +3,14 @@
 //! the local Store catalog when installed), and cleans non-compaction leftovers
 //! in maintenance calls.
 use crate::admin::record::intent;
-use crate::admin::record::store::{self, StoreRecord, LEFTOVERS};
+use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::sqlite::family::{begin, ended, step_on};
 use crate::backend::sqlite::step_request::StoreStep;
 use crate::data::project::record::restored::Records;
 use crate::Related;
 use layerfs_home::disk::{self, paths, with_field};
-use layerfs_home::record::intent::{self as op, Op, Standing};
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -31,16 +31,19 @@ pub enum Kind {
     RestoreStaging,
     /// Interrupted compaction artifacts beside the Store (`<store>.compact*`).
     Compaction,
+    /// Interrupted `project.init` worker staging copy (`incoming/init-<id>`).
+    InitStaged,
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::StoreCopy => "store_copy",
             Self::Partial => "partial",
             Self::BackupStaged => "backup_staged",
             Self::RestoreStaging => "restore_staging",
             Self::Compaction => "compaction",
+            Self::InitStaged => "init_staged",
         }
     }
 
@@ -51,6 +54,7 @@ impl Kind {
             "backup_staged" => Some(Self::BackupStaged),
             "restore_staging" => Some(Self::RestoreStaging),
             "compaction" => Some(Self::Compaction),
+            "init_staged" => Some(Self::InitStaged),
             _ => None,
         }
     }
@@ -79,7 +83,7 @@ impl Leftover {
         ])
     }
 
-    fn from_record(value: &SdkValue) -> Option<Self> {
+    pub(super) fn from_record(value: &SdkValue) -> Option<Self> {
         Some(Self {
             kind: Kind::parse(value.get_text("kind")?)?,
             on: value.get_text("on")?.to_owned(),
@@ -111,138 +115,31 @@ pub(crate) enum Caller {
     Use,
 }
 
+pub(crate) use super::leftovers::{
+    clean_init_staged, discard_init_staged_copy, record_init_staged,
+};
+pub use super::leftovers::{leftovers, visible, VisibleLeftover};
 /// One read-only leftover residue visible on `record`: from `leftovers`
 /// (including kinds owned by other operations or future builds), a dead
-/// `Stale` `store.move` intent, or legacy `incoming_on` / `last_transfer`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VisibleLeftover {
-    /// Residue kind (`store_copy`, `partial`, `backup_staged`,
-    /// `restore_staging`, `compaction`, or a newer build's kind).
-    pub kind: String,
-    /// Machine holding the residue (or `bucket`).
+/// `store.move` intent, or legacy `incoming_on` / `last_transfer`.
+use super::leftovers::{raw_leftovers, with_raw_leftovers};
+
+/// One pending leftover cleanup item derived from a Store record.
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// Residue kind.
+    pub kind: Kind,
+    /// Machine holding the residue.
     pub on: String,
     /// Operation id that recorded it, if known.
     pub by: Option<String>,
-    /// Recorded timestamp in milliseconds since 1970, if known.
-    pub at: Option<i64>,
-    /// Project name for `init_staged` leftovers.
+    /// Project name for `init_staged`, if known.
     pub project: Option<String>,
-    /// Staging copy id (`incoming/init-<copy>`) for `init_staged` leftovers.
+    /// Copy id (`incoming/init-<copy>`) for `init_staged`, if known.
     pub copy: Option<String>,
-    /// Recorded byte size of the leftover residue, when known.
-    pub bytes: Option<i64>,
 }
 
-/// Read-only view of leftover residues implied by `record` without byte I/O
-/// or record mutation.
-pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
-    let op = record.op();
-    let standing = op.as_ref().map(Op::standing);
-    let running_id = op
-        .as_ref()
-        .filter(|op| op.standing() == Standing::Running)
-        .map(Op::id);
-    let mut items = Vec::new();
-    for entry in record.leftovers() {
-        if !entry.by.is_empty() && running_id == Some(entry.by.as_str()) {
-            continue;
-        }
-        items.push(VisibleLeftover {
-            kind: entry.kind,
-            on: entry.on,
-            by: (!entry.by.is_empty()).then_some(entry.by),
-            at: Some(entry.at),
-            project: None,
-            copy: None,
-            bytes: entry.bytes,
-        });
-    }
-    if let Some(op) = op.as_ref().filter(|op| {
-        !op.owner_alive() && op.phase() != intent::WORKER_CLOSE && intent::is_move(op.name())
-    }) {
-        if let Ok(Some(settled)) = crate::backend::sqlite::move_leftover::settle(record, op) {
-            for left in settled.left {
-                let kind = left.kind.as_str();
-                if !items.iter().any(|e| {
-                    e.kind == kind && e.on == left.on && e.by.as_deref() == Some(left.by.as_str())
-                }) {
-                    items.push(VisibleLeftover {
-                        kind: kind.to_owned(),
-                        on: left.on,
-                        by: Some(left.by),
-                        at: Some(left.at),
-                        project: None,
-                        copy: None,
-                        bytes: None,
-                    });
-                }
-            }
-        }
-    }
-    if standing != Some(Standing::Running) {
-        if let Some(on) = record.text("incoming_on") {
-            let kind = Kind::Partial.as_str();
-            if !items.iter().any(|e| e.kind == kind && e.on == on) {
-                items.push(VisibleLeftover {
-                    kind: kind.to_owned(),
-                    on: on.to_owned(),
-                    by: None,
-                    at: None,
-                    project: None,
-                    copy: None,
-                    bytes: None,
-                });
-            }
-        }
-        if let Some(last) = record.field("last_transfer") {
-            if last.get("retired") == Some(&SdkValue::Bool(false))
-                && record.machine().ok().as_deref() == last.get_text("to")
-            {
-                if let Some(from) = last.get_text("from") {
-                    let kind = Kind::StoreCopy.as_str();
-                    if !items.iter().any(|e| e.kind == kind && e.on == from) {
-                        items.push(VisibleLeftover {
-                            kind: kind.to_owned(),
-                            on: from.to_owned(),
-                            by: None,
-                            at: None,
-                            project: None,
-                            copy: None,
-                            bytes: None,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    items
-}
-
-/// Decoded `leftovers` entries on `record`.
-pub fn leftovers(record: &StoreRecord) -> Vec<Leftover> {
-    match record.field(LEFTOVERS) {
-        Some(SdkValue::List(items)) => items.iter().filter_map(Leftover::from_record).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn raw_leftovers(record: &StoreRecord) -> Vec<SdkValue> {
-    match record.field(LEFTOVERS) {
-        Some(SdkValue::List(items)) => items.clone(),
-        _ => Vec::new(),
-    }
-}
-
-fn with_raw_leftovers(record: StoreRecord, items: Vec<SdkValue>) -> StoreRecord {
-    if items.is_empty() {
-        record.without(LEFTOVERS)
-    } else {
-        record.with(LEFTOVERS, SdkValue::List(items))
-    }
-}
-
-/// Appends `item` unless `(kind, on, by)` is already recorded, preserving any
-/// unknown `leftovers` entries and extra fields on existing entries.
 pub(crate) fn add_leftover(record: StoreRecord, item: Leftover) -> StoreRecord {
     let mut items = raw_leftovers(&record);
     let kind = item.kind.as_str();
@@ -468,18 +365,6 @@ pub(crate) fn touch_stoppable(
     apply_settled_stoppable(home, store, op.id(), &record, settled, stop)
 }
 
-/// One pending leftover cleanup item derived from a Store record.
-#[doc(hidden)]
-#[derive(Clone, PartialEq, Eq)]
-pub struct Pending {
-    /// Residue kind.
-    pub kind: Kind,
-    /// Machine holding the residue.
-    pub on: String,
-    /// Operation id that recorded it, if known.
-    pub by: Option<String>,
-}
-
 fn same_residue_group(a: Kind, b: Kind) -> bool {
     matches!(
         (a, b),
@@ -492,14 +377,21 @@ fn same_residue_group(a: Kind, b: Kind) -> bool {
     )
 }
 
+fn same_pending(a: &Pending, b: &Pending) -> bool {
+    if a.on != b.on {
+        return false;
+    }
+    if a.kind == Kind::InitStaged && b.kind == Kind::InitStaged {
+        return a.copy == b.copy;
+    }
+    same_residue_group(a.kind, b.kind)
+}
+
 fn push_pending(items: &mut Vec<Pending>, item: Pending) {
     if item.kind == Kind::Compaction {
         return;
     }
-    if let Some(existing) = items
-        .iter_mut()
-        .find(|e| e.on == item.on && same_residue_group(e.kind, item.kind))
-    {
+    if let Some(existing) = items.iter_mut().find(|e| same_pending(e, &item)) {
         if existing.kind == Kind::Partial && item.kind == Kind::StoreCopy {
             *existing = item;
         }
@@ -508,15 +400,20 @@ fn push_pending(items: &mut Vec<Pending>, item: Pending) {
     }
 }
 
-fn pending_cleanups(record: &StoreRecord) -> Vec<Pending> {
+pub(super) fn pending_cleanups(record: &StoreRecord) -> Vec<Pending> {
     let mut items = Vec::new();
-    for item in leftovers(record) {
+    for entry in record.leftovers() {
+        let Some(kind) = Kind::parse(&entry.kind) else {
+            continue;
+        };
         push_pending(
             &mut items,
             Pending {
-                kind: item.kind,
-                on: item.on,
-                by: Some(item.by),
+                kind,
+                on: entry.on,
+                by: (!entry.by.is_empty()).then_some(entry.by),
+                project: entry.project,
+                copy: entry.copy,
             },
         );
     }
@@ -527,6 +424,8 @@ fn pending_cleanups(record: &StoreRecord) -> Vec<Pending> {
                 kind: Kind::Partial,
                 on: on.to_owned(),
                 by: None,
+                project: None,
+                copy: None,
             },
         );
     }
@@ -541,6 +440,8 @@ fn pending_cleanups(record: &StoreRecord) -> Vec<Pending> {
                         kind: Kind::StoreCopy,
                         on: from.to_owned(),
                         by: None,
+                        project: None,
+                        copy: None,
                     },
                 );
             }
@@ -557,7 +458,7 @@ fn is_unretired_source(record: &StoreRecord, on: &str) -> bool {
     })
 }
 
-fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
+pub(super) fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
     let mut entries = raw_leftovers(&record);
     let before = entries.len();
     entries.retain(|entry| {
@@ -567,6 +468,9 @@ fn remove_pending_entry(record: StoreRecord, item: &Pending) -> StoreRecord {
         let Some(on) = entry.get_text("on") else {
             return true;
         };
+        if kind == Kind::InitStaged && item.kind == Kind::InitStaged {
+            return !(on == item.on && entry.get_text("copy") == item.copy.as_deref());
+        }
         !(on == item.on
             && (kind == item.kind || (item.kind == Kind::StoreCopy && kind == Kind::Partial)))
     });
@@ -694,6 +598,21 @@ pub fn clean_items(
             let mut now = StoreRecord::of(home, store)?;
             check_held(&now, store, held)?;
             crate::backup::jobs::restore::sweep(&home.join("store"));
+            if last_item && held.is_some_and(|h| now.op().is_some_and(|cur| cur.id() == h.id())) {
+                now = now.without(op::FIELD);
+            }
+            now = remove_pending_entry(now, item);
+            now.write(home)?;
+            continue;
+        }
+        if item.kind == Kind::InitStaged {
+            if let (Some(project), Some(copy)) = (item.project.as_deref(), item.copy.as_deref()) {
+                discard_init_staged_copy(home, store, project, &item.on, copy)?;
+            }
+            let _home = layerfs_home::lock::home::take(home)?;
+            let _store = store::lock(home, store)?;
+            let mut now = StoreRecord::of(home, store)?;
+            check_held(&now, store, held)?;
             if last_item && held.is_some_and(|h| now.op().is_some_and(|cur| cur.id() == h.id())) {
                 now = now.without(op::FIELD);
             }

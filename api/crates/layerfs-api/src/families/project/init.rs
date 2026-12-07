@@ -11,9 +11,10 @@ use layerfs_store::data::project::init::run::{init, ProjectInit};
 /// `commit` is main's first Layer, the full id.
 const FORM: Form = Form::of(
     &["commit"],
-    &[],
+    &["unchanged"],
     &[
         "commit",
+        "unchanged",
         "outcome",
         "project",
         "store",

@@ -214,7 +214,9 @@ pub fn upgrade_with(
     })();
     run.end(&outcome);
     if outcome.is_ok() {
+        settle::clean_init_staged(home, store, None)?;
         crate::data::project::export::sweep_dead_staging(home, store, None);
+        crate::data::project::record::settle::settle_store_projects(home, store)?;
     }
     outcome
 }

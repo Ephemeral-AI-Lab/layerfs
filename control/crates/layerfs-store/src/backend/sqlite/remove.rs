@@ -44,6 +44,7 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     if let Executor::Worker(worker) = &mut executor {
         worker.ready()?;
     }
+    crate::admin::record::settle::clean_init_staged(home, name, None)?;
     crate::data::project::export::sweep_dead_staging(home, name, record.binding());
     // the copies an ended move left on other machines, if the record names
     // any: they go too, and `op.args.leftover` (and `leftovers` when

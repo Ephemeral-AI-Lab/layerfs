@@ -7,12 +7,12 @@ use super::install::abort_before_install;
 use super::install::abort_run;
 use super::install::install_fence;
 use super::install::prepare_target;
+use super::install::prepare_working_rows;
 use super::install::remove_scratch;
 use super::install::settle;
 use super::install::settle_leftover;
 use super::install::sidecar_present;
 use super::install::sync_directory;
-use super::install::unfinished_work;
 use super::install::WriterGuard;
 use super::lengths::PackLengths;
 use super::op::mark_returned;
@@ -134,7 +134,6 @@ impl SqliteHandles {
                 history,
                 acquisition,
             } = self;
-            drop(acquisition);
             let session = storage.session.clone();
             let store = session.path.clone();
             let profile = session.profile.clone();
@@ -154,11 +153,10 @@ impl SqliteHandles {
                 return Err(HistoryError::Busy);
             }
 
-            // §5: an unfinished Init or merge holds the Store; its working
-            // rows are not wiped by a compaction that was never admitted.
-            if unfinished_work(&session)? {
-                return Err(HistoryError::Busy);
-            }
+            // §5: discard abandoned init_* working rows left by dead owners,
+            // and refuse any live init/merge working rows with an explicit message.
+            prepare_working_rows(&session, &acquisition)?;
+            drop(acquisition);
 
             // §7 step 1: the exclusive lane first, so the generation this run
             // records cannot move between the mark, the seal and the rename.

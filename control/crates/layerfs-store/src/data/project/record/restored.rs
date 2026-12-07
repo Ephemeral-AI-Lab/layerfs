@@ -167,11 +167,58 @@ fn record(
             )),
         });
     };
-    let mut record = match existing {
-        Some(old) => old.with_fields_of(&rebuilt),
-        None => rebuilt,
-    };
+    let mut record = merge_rebuilt(store, &project.name, &project.stack, existing, &rebuilt)?;
     // the record's own time: a restored project's is when it was restored
+    if record.created().is_none() {
+        record = record.created_now();
+    }
+    Ok(Some(record))
+}
+
+fn merge_rebuilt(
+    store: &str,
+    name: &str,
+    stack: &SdkValue,
+    existing: Option<ProjectRecord>,
+    rebuilt: &ProjectRecord,
+) -> Result<ProjectRecord> {
+    let mut record = match existing {
+        Some(old) => {
+            let folder = old.field("folder").cloned().or_else(|| {
+                old.op()
+                    .and_then(|op| op.args().get("folder").cloned())
+                    .filter(|v| !matches!(v, SdkValue::Null))
+            });
+            let mut merged = old
+                .with_fields_of(rebuilt)
+                .without(layerfs_home::record::intent::FIELD);
+            if let Some(folder) = folder {
+                if merged.field("folder").is_none() {
+                    merged = merged.with("folder", folder);
+                }
+            }
+            merged
+        }
+        None => ProjectRecord::found(store, name, stack.clone()).with_fields_of(rebuilt),
+    };
+    if record.field("stack").is_none() {
+        record = record.with("stack", stack.clone());
+    }
+    Ok(record)
+}
+
+/// Rebuilds a complete SQLite [`ProjectRecord`] from [`Found`] `item` when `item`
+/// holds `main`, dropping any dead `init` `op` and preserving `created`/`folder`.
+pub(crate) fn sqlite_rebuilt_from_found(
+    store: &str,
+    restored: &Restored,
+    item: &Found,
+    existing: Option<ProjectRecord>,
+) -> Result<Option<ProjectRecord>> {
+    let Some(rebuilt) = item.rebuilt(store, restored)? else {
+        return Ok(None);
+    };
+    let mut record = merge_rebuilt(store, &item.name, &item.stack, existing, &rebuilt)?;
     if record.created().is_none() {
         record = record.created_now();
     }
@@ -250,12 +297,16 @@ fn match_rebuilt(
     let Some(rebuilt) = item.rebuilt(store, restored)? else {
         return Ok(None);
     };
-    Ok(Some(existing.with_fields_of(&rebuilt)))
+    merge_rebuilt(store, name, &item.stack, Some(existing), &rebuilt).map(Some)
 }
 
-/// A record repair needs: it holds no `op` and is not [`complete`].
+/// A record repair needs: it holds no `op` (and is not [`complete`]), or holds
+/// a dead `project.init` `op` left by a stopped/crashed process.
 fn needs_repair(record: &ProjectRecord) -> bool {
-    record.op().is_none() && !complete(record)
+    match record.op() {
+        None => !complete(record),
+        Some(op) => op.name() == crate::data::project::record::intent::INIT && !op.owner_alive(),
+    }
 }
 
 /// Rebuilds `manifest` and `installed` on existing incomplete SQLite project

@@ -318,6 +318,13 @@ pub fn load_held(
         )?
         .ok_or_else(|| refused("Failed", "the image export changed while it was sent"))?,
     };
+    if events.stopped() {
+        return Err(layerfs_home::reply::outcome::stopped(
+            Some("send"),
+            false,
+            Some(target.machine()),
+        ));
+    }
     phase(events, "unpack", None);
     lock.at("unpack");
     let publish = SdkValue::map([
@@ -779,9 +786,23 @@ fn send(
     let shown = |offset: u64| Some((offset, total.map(|t| t.max(offset))));
     phase(events, "send", shown(offset));
     loop {
+        if events.stopped() {
+            return Err(layerfs_home::reply::outcome::stopped(
+                Some("send"),
+                false,
+                Some(target.machine()),
+            ));
+        }
         let n = fill(&mut tar, &mut buffer)?;
         if n == 0 {
             break;
+        }
+        if events.stopped() {
+            return Err(layerfs_home::reply::outcome::stopped(
+                Some("send"),
+                false,
+                Some(target.machine()),
+            ));
         }
         let next = offset + n as u64;
         if next > checked {
@@ -845,6 +866,11 @@ pub fn machine_load(
 ) -> Outcome {
     use layerfs_store::admin::route::executor::{self, Executor};
     let machine = name.as_str();
+    #[cfg(feature = "machine")]
+    {
+        crate::lifecycle::machine_stop::settle_unknown(home, machine)?;
+        layerfs_machine::settle_dead(home, machine)?;
+    }
     let choice = crate::deploy::choose(home, machine, None)?;
     let mut executor = executor::on_machine(home, machine)?;
     if crate::image::list::host_mode(&executor) {

@@ -551,10 +551,13 @@
       "always": [
        "commit"
       ],
-      "sometimes": []
+      "sometimes": [
+       "unchanged"
+      ]
      },
      "long": [
       "commit",
+      "unchanged",
       "outcome",
       "project",
       "store",
@@ -568,7 +571,7 @@
       "short": [
        "{\"commit\":\"32ab9e01\"}"
       ],
-      "long": "{\"commit\":\"32ab9e01\",\"outcome\":\"created\",\"project\":\"shop/api\",\"store\":\"shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"root\":\"9f3c0b7a\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
+      "long": "{\"commit\":\"32ab9e01\",\"unchanged\":false,\"outcome\":\"created\",\"project\":\"shop/api\",\"store\":\"shop\",\"engine\":\"sqlite\",\"machine\":\"native\",\"root\":\"9f3c0b7a\",\"created_at\":\"2026-11-18T09:16:59Z\"}"
      },
      "dropped": [],
      "new_work": null
@@ -2607,11 +2610,13 @@
      "short": {
       "always": [],
       "sometimes": [
-       "ok"
+       "ok",
+       "unchanged"
       ]
      },
      "long": [
       "ok",
+      "unchanged",
       "outcome",
       "sandbox",
       "machine",
@@ -2626,9 +2631,10 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true}"
+       "{\"ok\":true}",
+       "already created on takeover: {\"unchanged\":true}"
       ],
-      "long": "{\"ok\":true,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"created\",\"sandbox\":\"tests\",\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"state\":\"ready\",\"created_at\":\"2026-11-18T09:16:59Z\",\"workspaces\":null}"
      },
      "dropped": [
       {
@@ -2642,7 +2648,7 @@
        "why": "anything optional is an option"
       }
      ],
-     "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`.",
+     "new_work": "Records layout 4: a Sandbox is an environment bound to no project; the first mount from each Store starts that Store's daemon in it. `--mount` and `--writeback` leave this call (mount with `workspace mount <project> <branch> --sandbox S`). `--workspaces K` is new, and so is `machine update --workspaces`. `start` is marked as the commit phase with pre-commit cooperative stop checks (writing `last_op`), `start` emits periodic `alive_ms` heartbeats while blocking, and rerunning `sandbox.create` after a dead or stopped attempt takes over (`unchanged: true, outcome: \"unchanged\"` when already committed on the machine with matching settings; `Exists` with `sandbox remove` fix when settings differ or an older worker rejects it).",
      "refusals": [
       {
        "error": "InvalidInput",
@@ -2774,7 +2780,7 @@
        "why": "a state comes from records; `sandbox get` asks one Sandbox and `machine stats` counts a machine's running daemons"
       }
      ],
-     "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a recorded `op` is `busy` (`op.name` is `create` or `remove`), an operation whose outcome is not known is `broken` with `reason: unresolved`, a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
+     "new_work": "`state` and its companions are new on a row: today a row carries the record's own word (`creating`, `closing`, `unresolved`, `gone`, `running`). From records: a live recorded `op` is `busy` (`op.name` is `create` or `remove`), a dead `create` or `remove` `op` never blocks or reads `unresolved` (settling into `last_op` on the next write; unconfirmed forced `machine.stop` keeps `unresolved`), a record with no runtime id is `broken` with `reason: missing`, a record of the retired docker backend is `broken` with `reason: unsupported`, and a machine that is not ready makes it `blocked`; `broken` with `reason: lost` or `not_answering` appears once a `sandbox get` saw it and wrote it to the record; every `fix` is `layerfs sandbox remove <sandbox>`, and the long form's `message` is the sentence behind a `blocked` or `broken` state. `workspaces` and `workspaces_not_listed` are new: each handle and Branch come from the Workspace records the home keeps, which needs every Workspace to have a name (new work of `workspace.mount`). `--machine` is new. `--cursor` is new: today the call pages by position (`page_size`, `page_pos`, default 50).",
      "nested": {
       "workspaces": {
        "short": {
@@ -3069,7 +3075,7 @@
        "why": "a thing goes by its own word"
       }
      ],
-     "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` and `delete`.",
+     "new_work": "The rename (no alias, R1). `outcome` is `removed`, `already_gone` (its runtime was gone; today `was_gone` and the unstarted case) (also a Sandbox of the retired docker backend, whose container `left` names when its record keeps the name; `forgotten` and its `container`/`fix` keys were removed in v20). `unmounted` holds Workspace handles: today's `unknown` lists their paths. `left` is a list of sentences in every case (today a text on one outcome and a list on another). The refusal while a Workspace is mounted is `InUse` (`MountsActive` today) and lists `workspaces`; the `Busy` refusal lists `running` (`detail.execs` today). Progress is new: today the call records its op (phase `stop`) and takes no `on_progress`; the events are the op's phases, `cancel` (forced, one per command), `stop` (marked `commit` with pre-commit cooperative stop checks and `alive_ms` heartbeats) and `delete`; a dead or `Unknown` remove op never blocks as `Unresolved` and settles into `last_op` on the next write.",
      "refusals": [
       {
        "error": "Busy",
@@ -6212,7 +6218,7 @@
        "stopped: {\"platform\":\"docker\",\"state\":\"stopped\"}",
        "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}",
        "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}",
-       "lost reply on a start: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine get dev --with live\"}",
+       "lost reply on a create: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine remove dev\"}",
        "--with live, Docker not running: {\"platform\":\"docker\",\"state\":\"broken\",\"reason\":\"engine_down\",\"fix\":\"open -a Docker\"}",
        "--with live: {\"platform\":\"lima\",\"state\":\"ready\",\"observed_at\":\"2026-11-18T09:16:59Z\",\"live\":{\"disk_free_bytes\":52613349376,\"tool_version\":\"1.2.3\",\"worker\":{\"protocol\":3,\"bundle\":\"8888888888888888888888888888888888888888888888888888888888888888\"}}}",
        "--with live, the probe did not answer: {\"platform\":\"lima\",\"state\":\"unknown\",\"observed_at\":\"2026-11-18T09:15:59Z\"}"
@@ -6226,7 +6232,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Records-only state with the six states and reason codes (see machine.list). `--with live` adds one worker hello to today's provider probe, so it can tell not_answering and outdated; today machine.status asks the provider only. `engine_down` and the other codes replace today's `down_reason` sentence; the `fix` that starts Docker (`open -a Docker` on macOS, `sudo systemctl start docker` on Linux) is new. Settling: with `--with live`, an uncertain start or stop whose owner is gone is dropped once the probe answers and the observed state is recorded (C13); today a read never clears an intent and only `machine remove` clears one. An uncertain create or remove still needs `machine remove`. A live read writing the record when the state word or reason changes, the observation file for `observed_at`, and the `--force` form of the outdated fix with the Sandbox count in `message` are new.",
+     "new_work": "Records-only state with the six states and reason codes (see machine.list). `--with live` adds one worker hello to today's provider probe, so it can tell not_answering and outdated; today machine.status asks the provider only. `engine_down` and the other codes replace today's `down_reason` sentence; the `fix` that starts Docker (`open -a Docker` on macOS, `sudo systemctl start docker` on Linux) is new. Dead `start`/`stop` ops never read `unresolved` and never get dropped by reads (they settle into `last_op` on the next machine write); an uncertain `create` or `remove` still stays `unresolved` until `machine remove`. A live read writing the record when the state word or reason changes, the observation file for `observed_at`, and the `--force` form of the outdated fix with the Sandbox count in `message` are new.",
      "states": {
       "reasons": [
        "engine_down",
@@ -6407,7 +6413,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "v19: `dropped` (the FIFO and device paths, first 20, with `dropped_count`) and `expanded_bytes` come from the copy's tar filter report, which today's answer carries as `dropped {fifos, devices, init}` and `sparse`; init files leave the answer. The `lock` phase is `{phase: lock}` without today's `waiting` and `holder` (a pid). `Capacity` carries the prune fix and `{needed_bytes, free_bytes, path}` (today `{needed, free, where}`); `Unsupported` carries `{architecture}` or `{os}` (today `{reason, value}`); an ambiguous reference carries `{images}` (today `{reason, ref, ids}`); a staged part that does not match and a frame out of order are `Failed` (today `InvalidInput`). A reused image's `size` is the tar bytes its sidecar records, never Docker's own size.",
+     "new_work": "v19: `dropped` (the FIFO and device paths, first 20, with `dropped_count`) and `expanded_bytes` come from the copy's tar filter report, which today's answer carries as `dropped {fifos, devices, init}` and `sparse`; init files leave the answer. The `lock` phase is `{phase: lock}` without today's `waiting` and `holder` (a pid). `send` checks cooperative stop on each frame and before `unpack`, which is marked as the `commit` phase with `alive_ms` heartbeats while publishing (alongside `export`). `Capacity` carries the prune fix and `{needed_bytes, free_bytes, path}` (today `{needed, free, where}`); `Unsupported` carries `{architecture}` or `{os}` (today `{reason, value}`); an ambiguous reference carries `{images}` (today `{reason, ref, ids}`); a staged part that does not match and a frame out of order are `Failed` (today `InvalidInput`). A reused image's `size` is the tar bytes its sidecar records, never Docker's own size.",
      "refusals": [
       {
        "error": "Capacity",
@@ -6897,7 +6903,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Recording an `op` for a start is new: today only create, remove and a forced stop record one, so a start shows as busy only in the client that made it. The four phase names and the {phase, done, total} events (done and total count phases) replace today's {stage, state, elapsed_ms} events. An uncertain start settled by `machine get --with live` is new. A start that finds a worker of another build must record the reason code `outdated`. `unchanged` is today's silent success on a running machine, now said."
+     "new_work": "Recording an `op` for a start is new: today only create, remove and a forced stop record one, so a start shows as busy only in the client that made it. The four phase names and the {phase, done, total} events (done and total count phases) replace today's {stage, state, elapsed_ms} events, with `boot` marked as the commit phase and pre-commit cooperative stop checks. Dead/uncertain start ops settle into `last_op` on the next machine write and never refuse `Unresolved`. A start that finds a worker of another build must record the reason code `outdated`. `unchanged` is today's silent success on a running machine, now said."
     },
     {
      "call": "machine.stop",
@@ -6972,7 +6978,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Recording an `op` for a plain stop is new (a forced stop records one today). Progress events on a stop are new: today's call takes no on_progress. An uncertain stop settled by `machine get --with live` is new; today a new `machine stop --force` reconciles a forced stop it left."
+     "new_work": "Recording an `op` for a plain stop is new (a forced stop records one today). Progress events on a stop are new: today's call takes no on_progress; `stop` is marked as the commit phase with pre-commit cooperative stop at `check`. Dead/uncertain stop ops settle into `last_op` on the next machine write and never refuse `Unresolved`."
     },
     {
      "call": "machine.create",
@@ -7055,7 +7061,7 @@
       "long": "{\"ok\":true,\"outcome\":\"created\",\"machine\":\"lab\",\"platform\":\"lima\",\"backend\":\"namespaces\",\"cpus\":2,\"memory_bytes\":4294967296,\"disk_bytes\":21474836480,\"image\":null,\"os_image\":null,\"created_at\":\"2026-11-18T09:16:59Z\"}"
      },
      "dropped": [],
-     "new_work": "The {phase, done, total} events with the three phase names replace today's {stage, state, elapsed_ms} and {phase: create, machine} events. Nothing else is new: the `op` is recorded today as machine.create and is shown as name `create`."
+     "new_work": "The {phase, done, total} events with the three phase names replace today's {stage, state, elapsed_ms} and {phase: create, machine} events (`boot` is marked as the commit phase, emits `alive_ms` heartbeats, and supports cooperative stop at `bundle`). A dead or uncertain `machine.create` reads as `broken` `failed` (`fix: layerfs machine start <machine>`) and settles into `last_op` on the next machine write by probing the provider within 10 s (`reason: missing` when uncommitted and taken over on rerun, or `state: failed` when committed and converged by matching rerun via `machine start`; `Unavailable` with `layerfs machine doctor <machine>` when the provider cannot answer)."
     },
     {
      "call": "machine.remove",
@@ -7104,7 +7110,7 @@
        "why": "an existing thing is named by its own word, never `name`"
       }
      ],
-     "new_work": "Progress events on a remove are new: today's call takes no on_progress. Removing the machine's own PostgreSQL addresses is new: today the remove deletes only the machine's folder, so a PostgreSQL Store's record keeps the removed machine's address (`machines.<machine>`), which nothing then uses or cleans. Deleting the home's image copy locks of the machine (`run/image-lock/<machine>/`) is new (v19): today they stay after the machine is gone."
+     "new_work": "Progress events on a remove are new: today's call takes no on_progress; `delete` is marked as the commit phase, emits `alive_ms` heartbeats, and supports cooperative stop at `check`. Dead/uncertain `machine.remove` ops are ignored on reads and settle into `last_op` on the next machine write by probing the provider within 10 s (`reason: missing` when committed, unchanged recorded state when uncommitted; `Unavailable` with `layerfs machine doctor <machine>` when the provider cannot answer). Removing the machine's own PostgreSQL addresses is new: today the remove deletes only the machine's folder, so a PostgreSQL Store's record keeps the removed machine's address (`machines.<machine>`), which nothing then uses or cleans. Deleting the home's image copy locks of the machine (`run/image-lock/<machine>/`) is new (v19): today they stay after the machine is gone."
     },
     {
      "call": "machine.update",
@@ -8221,7 +8227,7 @@
       "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
      },
      "dropped": [],
-     "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where: null}.",
+     "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where} (where is the Store's machine for sqlite, null for PostgreSQL).",
      "refusals": [
       {
        "error": "InUse",
@@ -8261,7 +8267,7 @@
       },
       {
        "error": "Stopped",
-       "when": "stopped by the caller before COMMIT (detail {phase, committed: false, where: null})",
+       "when": "stopped by the caller before COMMIT (detail {phase, committed: false, where}; where is the Store's machine for sqlite, null for PostgreSQL)",
        "adds": []
       },
       {

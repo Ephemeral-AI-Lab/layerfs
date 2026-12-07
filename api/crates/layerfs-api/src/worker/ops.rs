@@ -340,6 +340,11 @@ pub(super) fn run_cancellable(
             let root = home_of(Some(root))?;
             in_worker(&root, &InitFrame::decode(&args)?)
         }
+        // settles an interrupted `project.init` against this worker's Store (#225 Step 7)
+        "project.settle" => {
+            let root = home_of(Some(root))?;
+            layerfs_store::data::project::record::settle::settle_in_worker(&root, &args)
+        }
         // streams one project's snapshot from a Store under this worker's
         // root as folder-copy parts (#53)
         "project.export" => export_in_worker(root, &ExportFrame::decode(&args)?, events),

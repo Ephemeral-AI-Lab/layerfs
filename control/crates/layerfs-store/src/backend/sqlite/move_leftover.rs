@@ -203,7 +203,9 @@ fn collect_recorded(record: &StoreRecord, machine: &str, found: &mut Vec<Leftove
                 }
             }
             Kind::Partial => {}
-            Kind::BackupStaged | Kind::RestoreStaging | Kind::Compaction => continue,
+            Kind::BackupStaged | Kind::RestoreStaging | Kind::Compaction | Kind::InitStaged => {
+                continue;
+            }
         }
         let from = if item.on != machine {
             machine.to_owned()

@@ -172,6 +172,18 @@ fn a_running_operation_is_busy_and_an_unresolved_one_an_error() {
     );
     assert_eq!(found.evidence.get_text("standing"), Some("unresolved"));
     assert_eq!(found.evidence.get_text("phase"), Some("start"));
+    let reason = found.no_fix_reason.as_deref().unwrap();
+    assert!(
+        reason.contains("machine write")
+            && reason.contains("machine start")
+            && reason.contains("machine remove")
+            && reason.contains("read calls leave `op` untouched"),
+        "{found:?}"
+    );
+    assert!(
+        !reason.contains("live read") && !reason.contains("machine get"),
+        "{found:?}"
+    );
     std::fs::remove_dir_all(home).unwrap();
 }
 

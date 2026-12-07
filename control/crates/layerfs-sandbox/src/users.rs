@@ -57,6 +57,11 @@ impl MachineUsers for Machine {
     ) -> layerfs_home::reply::outcome::Outcome {
         crate::lifecycle::machine_stop::force_stop(home, name, phases)
     }
+
+    #[cfg(feature = "machine")]
+    fn settle_stop_unknown(&self, home: &Path, machine: &str) -> Result<()> {
+        crate::lifecycle::machine_stop::settle_unknown(home, machine)
+    }
 }
 
 /// Who uses a Store or a project, and the machine reads the Store calls
