@@ -110,7 +110,7 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
+pub(crate) fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
     Ok(match text {
         "mount" => GcIntentKind::Mount,
         "init" => GcIntentKind::Init,
@@ -121,7 +121,7 @@ fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
     })
 }
 
-fn scope_of(text: &str) -> HistoryResult<GcScopeKind> {
+pub(crate) fn scope_of(text: &str) -> HistoryResult<GcScopeKind> {
     Ok(match text {
         "store" => GcScopeKind::Store,
         "project" => GcScopeKind::Project,
@@ -130,7 +130,7 @@ fn scope_of(text: &str) -> HistoryResult<GcScopeKind> {
     })
 }
 
-fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32]>> {
+pub(crate) fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32]>> {
     let Some(text) = text else {
         return Ok(None);
     };
@@ -405,14 +405,14 @@ pub(super) fn settle_dead(
 ) -> HistoryResult<Vec<GcIntent>> {
     let mut live = Vec::with_capacity(found.len());
     for mut intent in found {
-        if place.settleable(tx, &intent, shared_store, owners)? {
+        if place.settleable(&intent, shared_store, owners)? {
             if shared_store {
                 super::sweep::release_adopted_postgresql(tx, &intent)?;
             } else {
                 release_in(tx, &intent.op_id)?;
             }
         } else {
-            if place.liveness(tx, &intent, shared_store, owners)? == Liveness::Uncertain {
+            if place.liveness(&intent, shared_store, owners)? == Liveness::Uncertain {
                 intent.uncertain = true;
             }
             live.push(intent);

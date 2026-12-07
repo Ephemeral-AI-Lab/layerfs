@@ -405,6 +405,147 @@ fn another_open_connection_is_in_use_and_a_held_lane_is_busy() {
         .expect("free again");
 }
 
+/// #300 helpers: owner evidence tokens a provable judgment reads (Linux: it
+/// needs this boot's id, this PID namespace and `/proc` stat).
+#[cfg(target_os = "linux")]
+fn boot_token() -> String {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    format!("boot:{}:probe", id.trim().replace('-', ""))
+}
+#[cfg(target_os = "linux")]
+fn namespace() -> u64 {
+    let link = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let text = link.to_str().unwrap();
+    text.strip_prefix("pid:[")
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+#[cfg(target_os = "linux")]
+fn live_runtime() -> String {
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let rest = stat.rsplit_once(')').unwrap().1.trim_start();
+    let mut fields = rest.split_whitespace();
+    let _ = fields.next();
+    let start: u64 = fields.nth(18).unwrap().parse().unwrap();
+    format!("pid:{pid}@{start}@ns:{}", namespace())
+}
+#[cfg(target_os = "linux")]
+fn insert_intent(path: &Path, runtime: &str, boot: &str, uncertain: i64) {
+    let c = Connection::open(path).unwrap();
+    c.execute(
+        "INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,state,uncertain,owner_runtime,owner_boot,updated_ms) \
+         SELECT randomblob(16),'mount','store',catalog_id,'live',?1,?2,?3,1 FROM history_meta",
+        rusqlite::params![uncertain, runtime, boot],
+    )
+    .unwrap();
+    c.close().unwrap();
+}
+#[cfg(target_os = "linux")]
+fn live_intents(path: &Path) -> Vec<(String, Option<String>, i64)> {
+    let c = Connection::open(path).unwrap();
+    let mut s = c
+        .prepare("SELECT state, owner_boot, uncertain FROM gc_intent")
+        .unwrap();
+    let rows = s
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(s);
+    c.close().unwrap();
+    rows
+}
+
+/// A provably dead mount intent (another boot of this machine) no longer
+/// refuses the upgrade: it is settled inside the upgrade's transaction and
+/// the Store upgrades (#300).
+#[cfg(target_os = "linux")]
+#[test]
+fn provably_dead_intents_are_settled_and_the_upgrade_proceeds() {
+    let temp = Temp::new("upgrade-settle-dead");
+    let path = sqlite_v2_copy(temp.path());
+    let stale = format!("pid:1@0@ns:{}", namespace());
+    insert_intent(&path, &stale, "boot:1:settled", 0);
+    let report = run(&path, &AtomicBool::new(false), None)
+        .0
+        .expect("the upgrade proceeds over a provably dead intent");
+    assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
+    assert_eq!(report.format_before, 2);
+    assert_eq!(
+        report.format_after,
+        layerfs_persistence::upgrade::SQLITE_LATEST
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("settled")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(live_intents(&path).len(), 0, "the stale row is settled");
+}
+
+/// A mount intent whose owner is provably live (this boot, this namespace,
+/// this process) still refuses the upgrade; the provably dead row beside it
+/// rolls back with the refusal, so nothing is settled and the file is
+/// unchanged (#300).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_owner_intent_still_refuses_and_nothing_is_settled() {
+    let temp = Temp::new("upgrade-live-owner");
+    let path = sqlite_v2_copy(temp.path());
+    insert_intent(
+        &path,
+        &format!("pid:1@0@ns:{}", namespace()),
+        "boot:1:settled",
+        0,
+    );
+    insert_intent(&path, &live_runtime(), &boot_token(), 0);
+    let state = store_state(&path);
+    let error = run(&path, &AtomicBool::new(false), None).0.unwrap_err();
+    let UpgradeError::Busy(text) = error else {
+        unreachable!()
+    };
+    assert!(text.contains("1 live"), "{text}");
+    assert_eq!(store_state(&path), state);
+    assert_eq!(live_intents(&path).len(), 2, "the refusal settled nothing");
+}
+
+/// An uncertain row is never settled by the upgrade, even with a provably
+/// dead owner: its operation may not have finished, so the evidence stays
+/// (#300).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_uncertain_intent_is_never_settled_by_the_upgrade() {
+    let temp = Temp::new("upgrade-uncertain");
+    let path = sqlite_v2_copy(temp.path());
+    insert_intent(
+        &path,
+        &format!("pid:1@0@ns:{}", namespace()),
+        "boot:1:settled",
+        1,
+    );
+    let error = run(&path, &AtomicBool::new(false), None).0.unwrap_err();
+    let UpgradeError::Busy(text) = error else {
+        unreachable!()
+    };
+    assert!(text.contains("1 live"), "{text}");
+    let rows = live_intents(&path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, 1, "the uncertain flag is kept");
+}
+
 #[test]
 fn a_cancel_in_each_phase_before_commit_changes_nothing_and_at_commit_is_too_late() {
     for ((_, folder), at) in SQLITE_V2
