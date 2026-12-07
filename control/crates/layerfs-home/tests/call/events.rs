@@ -36,31 +36,33 @@ fn uncounted_phases_emit_periodic_alive_ms_while_byte_phases_do_not() {
             }
         };
         let mut events = Events::new(&mut sink);
-        events.run_phased_with_tick(
-            None,
-            Duration::from_millis(1),
-            move |tx| {
-                let _ = tx.send(PhaseUpdate::Phase("mark".to_owned()));
-                mark_hb_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("mark phase did not emit periodic alive_ms heartbeats");
-                let _ = tx.send(PhaseUpdate::Bytes {
-                    phase: "build".to_owned(),
-                    done: 0,
-                    total: Some(100),
-                });
-                build_tick_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("heartbeat wait did not tick during byte-counted build phase");
-                let _ = tx.send(PhaseUpdate::Bytes {
-                    phase: "build".to_owned(),
-                    done: 100,
-                    total: Some(100),
-                });
-            },
-            &mut |phase| entered.push(phase.to_owned()),
-            &mut on_tick,
-        );
+        events
+            .run_phased_with_tick(
+                None,
+                Duration::from_millis(1),
+                move |tx| {
+                    let _ = tx.send(PhaseUpdate::Phase("mark".to_owned()));
+                    mark_hb_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("mark phase did not emit periodic alive_ms heartbeats");
+                    let _ = tx.send(PhaseUpdate::Bytes {
+                        phase: "build".to_owned(),
+                        done: 0,
+                        total: Some(100),
+                    });
+                    build_tick_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("heartbeat wait did not tick during byte-counted build phase");
+                    let _ = tx.send(PhaseUpdate::Bytes {
+                        phase: "build".to_owned(),
+                        done: 100,
+                        total: Some(100),
+                    });
+                },
+                &mut |phase| entered.push(phase.to_owned()),
+                &mut on_tick,
+            )
+            .unwrap();
     }
     assert_eq!(entered, ["mark", "build"]);
     let mark_events: Vec<&SdkValue> = seen
@@ -108,12 +110,14 @@ fn run_alive_emits_heartbeats_until_work_returns() {
         };
         let mut events = Events::new(&mut sink);
         events.phase("convert", None, None, Vec::new());
-        let value = events.run_alive_every("convert", Duration::from_millis(1), move || {
-            hb_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("run_alive did not emit periodic alive_ms heartbeats");
-            42
-        });
+        let value = events
+            .run_alive_every("convert", Duration::from_millis(1), move || {
+                hb_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("run_alive did not emit periodic alive_ms heartbeats");
+                42
+            })
+            .unwrap();
         assert_eq!(value, 42);
     }
     assert!(seen.len() >= 2, "expected initial + heartbeat(s): {seen:?}");
@@ -138,10 +142,12 @@ fn phase_update_waits_for_sink_delivery_before_work_proceeds() {
         }
     };
     let mut events = Events::new(&mut sink);
-    events.run_phased(None, |tx| {
-        let _ = tx.send(PhaseUpdate::Phase("verify".to_owned()));
-        saw_delivered_on_worker.store(delivered.load(Ordering::SeqCst), Ordering::SeqCst);
-    });
+    events
+        .run_phased(None, |tx| {
+            let _ = tx.send(PhaseUpdate::Phase("verify".to_owned()));
+            saw_delivered_on_worker.store(delivered.load(Ordering::SeqCst), Ordering::SeqCst);
+        })
+        .unwrap();
     assert!(
         saw_delivered_on_worker.load(Ordering::SeqCst),
         "worker resumed before PhaseUpdate::Phase reached sink"

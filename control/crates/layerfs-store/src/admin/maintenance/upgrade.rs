@@ -323,7 +323,7 @@ impl Run<'_> {
             &mut |phase| {
                 let _ = intent::advance_stop(home, store, op, phase, Some(cancel));
             },
-        );
+        )?;
         let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
@@ -355,7 +355,7 @@ impl Run<'_> {
             &mut |phase| {
                 let _ = intent::advance_stop(home, store, op, phase, Some(cancel));
             },
-        );
+        )?;
         let phase = self.op.phase().to_owned();
         report
             .map(|report| answer(self.store, &report))
@@ -633,7 +633,7 @@ pub fn in_worker(
             let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
         });
         (report, current_phase)
-    });
+    })?;
     let where_machine = record.sqlite_machine().map(str::to_owned);
     report
         .map(|report| answer(store, &report))

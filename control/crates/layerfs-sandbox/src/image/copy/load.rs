@@ -290,7 +290,7 @@ pub fn load_held(
             Err(_) => None,
         };
         Ok((container, unpacked))
-    })?;
+    })??;
     // the container's root refines the progress estimate only: the capacity
     // decision above is taken before anything is created
     let estimate = Some(unpacked.unwrap_or(0).max(inspected.size)).filter(|n| *n > 0);
@@ -332,7 +332,7 @@ pub fn load_held(
         ("architecture", SdkValue::text(&inspected.architecture)),
         ("config", inspected.config.clone()),
     ]);
-    events.run_alive("unpack", || target.step(publish))?;
+    events.run_alive("unpack", || target.step(publish))??;
     container.remove();
     let loaded = Loaded {
         id: id.clone(),

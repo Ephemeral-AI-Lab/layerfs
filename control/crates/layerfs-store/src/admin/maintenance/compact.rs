@@ -688,7 +688,7 @@ fn compact_sqlite(
                 })
         },
         on_phase,
-    )?;
+    )??;
     Ok(crate::admin::maintenance::compact_report::compact_report(
         store, &receipt,
     ))
@@ -780,7 +780,7 @@ fn compact_postgresql(
                     })
             },
             &mut |phase| marker.at(phase),
-        )?;
+        )??;
         Ok(crate::admin::maintenance::compact_report::compact_report(
             store, &receipt,
         ))

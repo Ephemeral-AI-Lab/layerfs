@@ -1,7 +1,8 @@
 //! A running call's one event stream (O22): progress, a worker's events and
 //! a command's output. The entities emit through it; the call surface
 //! (`layerfs-api`) gives each call one (layerfs-project#107).
-use layerfs_protocol::sdk::SdkValue;
+use crate::reply::outcome::refused;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
@@ -172,7 +173,11 @@ impl Events<'_> {
 
     /// Runs `work` while in `phase`, emitting `{ phase, done: null, total: null, alive_ms }`
     /// at most every [`HEARTBEAT_INTERVAL`] while it stays silent.
-    pub fn run_alive<T: Send>(&mut self, phase: &str, work: impl FnOnce() -> T + Send) -> T {
+    pub fn run_alive<T: Send>(
+        &mut self,
+        phase: &str,
+        work: impl FnOnce() -> T + Send,
+    ) -> Result<T, SdkRefusal> {
         self.run_alive_every(phase, HEARTBEAT_INTERVAL, work)
     }
 
@@ -182,7 +187,7 @@ impl Events<'_> {
         phase: &str,
         interval: Duration,
         work: impl FnOnce() -> T + Send,
-    ) -> T {
+    ) -> Result<T, SdkRefusal> {
         self.run_phased_with_every(Some(phase), interval, |_tx| work(), &mut |_| {})
     }
 
@@ -192,7 +197,7 @@ impl Events<'_> {
         &mut self,
         initial_phase: Option<&str>,
         work: impl FnOnce(&PhaseSender) -> T + Send,
-    ) -> T {
+    ) -> Result<T, SdkRefusal> {
         self.run_phased_with(initial_phase, work, &mut |_| {})
     }
 
@@ -203,7 +208,7 @@ impl Events<'_> {
         initial_phase: Option<&str>,
         work: impl FnOnce(&PhaseSender) -> T + Send,
         on_phase_entered: &mut dyn FnMut(&str),
-    ) -> T {
+    ) -> Result<T, SdkRefusal> {
         self.run_phased_with_every(initial_phase, HEARTBEAT_INTERVAL, work, on_phase_entered)
     }
 
@@ -214,7 +219,7 @@ impl Events<'_> {
         interval: Duration,
         work: impl FnOnce(&PhaseSender) -> T + Send,
         on_phase_entered: &mut dyn FnMut(&str),
-    ) -> T {
+    ) -> Result<T, SdkRefusal> {
         self.run_phased_with_tick(initial_phase, interval, work, on_phase_entered, &mut || {})
     }
 
@@ -227,7 +232,7 @@ impl Events<'_> {
         work: impl FnOnce(&PhaseSender) -> T + Send,
         on_phase_entered: &mut dyn FnMut(&str),
         on_tick: &mut dyn FnMut(),
-    ) -> T {
+    ) -> Result<T, SdkRefusal> {
         let interval = interval.max(Duration::from_millis(1));
         struct Tracker {
             active: Option<String>,
@@ -293,29 +298,15 @@ impl Events<'_> {
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<(PhaseUpdate, Option<mpsc::SyncSender<()>>)>();
             let sender = PhaseSender(tx);
-            // The phase thread only observes: one the OS refuses leaves the
-            // call to run `work` here, so the call's own thread admissions
-            // (and refusal) still decide its outcome.
-            let work = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
-            let slot = std::sync::Arc::clone(&work);
-            let spawned = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("layerfs-phase".into())
-                .spawn_scoped(scope, move || {
-                    let work = slot
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take()
-                        .expect("the phase work");
-                    work(&sender)
-                });
-            let Ok(worker) = spawned else {
-                let work = work
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .take()
-                    .expect("the phase work");
-                return work(&PhaseSender(mpsc::channel().0));
-            };
+                .spawn_scoped(scope, move || work(&sender))
+                .map_err(|error| {
+                    refused(
+                        "Unavailable",
+                        format!("the phase thread did not start ({error})"),
+                    )
+                })?;
             let mut tracker = Tracker {
                 active: initial_phase.map(str::to_owned),
                 byte_counted: false,
@@ -361,9 +352,9 @@ impl Events<'_> {
                     let _ = ack.send(());
                 }
             }
-            worker
+            Ok(worker
                 .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         })
     }
 
