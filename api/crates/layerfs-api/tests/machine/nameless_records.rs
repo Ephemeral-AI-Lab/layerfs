@@ -8,9 +8,12 @@
 //!   nothing on the machine; each records-only answer says in `left` what
 //!   may remain there.
 //! - Every view of that machine's broken state (`machine get`, `machine
-//!   list`, both with `--with live`, short and long, `home get --with
-//!   tree` and `machine doctor`'s finding) shows the same chain as its fix, shrinking as each step runs
+//!   list`, both with `--with live`, short and long, and `home get --with
+//!   tree`) shows the same chain as its fix, shrinking as each step runs
 //!   (RT5 note 3); with nothing left on it the fix is `machine remove`.
+//!   `machine doctor` judges the machine itself (#900): a `machine.provider`
+//!   error with no remedy until one is proven (D6), and what is on it not
+//!   checked, blocked by the machine.
 //!   `machine start` and `machine stop`, which need its VM, are refused
 //!   with that same fix.
 //! - A call on the Store recorded on it (`store compact`, `branch get`,
@@ -83,8 +86,8 @@ fn item<'a>(list: &'a SdkValue, name: &str) -> &'a SdkValue {
 
 /// The `fix` every view of machine `name`'s state shows, checked equal:
 /// `machine get` and `machine list`, long and short, each with and
-/// without `--with live`, the home's tree, and the doctor's
-/// `machine.configuration` finding.
+/// without `--with live`, and the home's tree; and the doctor's own
+/// verdict on the machine, which names no remedy (D6).
 fn shown_fix(home: &Path, name: &str) -> String {
     let machine = ("machine", t(name));
     let live = ("with", SdkValue::List(vec![t("live")]));
@@ -117,23 +120,35 @@ fn shown_fix(home: &Path, name: &str) -> String {
         .find(|node| node.get_text("machine") == Some(name))
         .unwrap_or_else(|| panic!("no {name} in {tree:?}"));
     seen.push(node.get_text("fix").map(str::to_owned));
+    // the doctor judges the machine itself (#900): its provider check is
+    // an error naming the record that names no VM, with no remedy until
+    // one is proven (D6), and what is on it is not checked, blocked by it
     let doctor = call(home, "machine.doctor", &[machine]).unwrap();
-    let Some(SdkValue::List(found)) = doctor.get("findings") else {
-        panic!("no findings in {doctor:?}")
-    };
-    let found = (found.iter())
-        .find(|f| f.get_text("check") == Some("machine.configuration"))
-        .unwrap_or_else(|| panic!("no configuration finding in {doctor:?}"));
-    assert!(
-        (found.get_text("message").unwrap_or("")).contains("has no vm_name"),
-        "{found:?}"
+    assert_eq!(doctor.get_text("status"), Some("error"), "{doctor:?}");
+    assert_eq!(
+        doctor.get_text("check"),
+        Some("machine.provider"),
+        "{doctor:?}"
     );
-    seen.push(found.get_text("fix").map(str::to_owned));
-    // what is on it is blocked for the reason its state says
-    if let Some(SdkValue::List(blocked)) = doctor.get("not_checked") {
-        for entry in blocked {
-            let by = entry.get("blocked_by").and_then(|by| by.get_text("reason"));
-            assert_eq!(by, Some("outdated"), "{entry:?}");
+    assert!(
+        (doctor.get_text("message").unwrap_or("")).contains("names no VM"),
+        "{doctor:?}"
+    );
+    assert_eq!(doctor.get("remedy"), Some(&SdkValue::Null), "{doctor:?}");
+    assert!(doctor.get_text("no_fix_reason").is_some(), "{doctor:?}");
+    // a list with nothing in it is left out of the answer
+    for kind in ["workers", "sandboxes"] {
+        let children = match doctor.get(kind) {
+            Some(SdkValue::List(children)) => children.as_slice(),
+            None => &[],
+            other => panic!("{kind} is {other:?} in {doctor:?}"),
+        };
+        for child in children {
+            assert_eq!(child.get_text("status"), Some("not_checked"), "{child:?}");
+            let by = child
+                .get("blocked_by")
+                .and_then(|by| by.get_text("machine"));
+            assert_eq!(by, Some(name), "{child:?}");
         }
     }
     let first = seen[0].clone().expect("a fix");

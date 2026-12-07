@@ -302,65 +302,85 @@ fn the_generation_moves_when_a_record_is_written_or_removed_and_not_on_a_read() 
     let _ = std::fs::remove_dir_all(root(&home));
 }
 
-/// The machine nodes of `home.get --with tree`, long form.
-fn tree_machines(home: &Path) -> Vec<SdkValue> {
+/// The `name` list of `home.get --with tree`, long form.
+fn tree_list(home: &Path, name: &str) -> Vec<SdkValue> {
     let asked = SdkValue::map([
         ("detail", SdkValue::Bool(true)),
         ("with", SdkValue::List(vec![SdkValue::text("tree")])),
     ]);
     let answer = layerfs_api::call(Some(root(home)), "home.get", asked, &mut |_| {})
         .unwrap_or_else(|r| panic!("home.get: {}: {}", r.code, r.message));
-    match answer.get("tree").and_then(|tree| tree.get("machines")) {
-        Some(SdkValue::List(machines)) => machines.clone(),
-        other => panic!("no machines: {other:?}"),
+    match answer.get("tree").and_then(|tree| tree.get(name)) {
+        Some(SdkValue::List(items)) => items.clone(),
+        other => panic!("no {name}: {other:?}"),
     }
 }
 
+/// The node of `list` keyed `key` = `name`.
+fn node<'a>(list: &'a [SdkValue], key: &str, name: &str) -> &'a SdkValue {
+    (list.iter())
+        .find(|item| item.get_text(key) == Some(name))
+        .unwrap_or_else(|| panic!("no {key} {name} in {list:?}"))
+}
+
+/// The names of the machine nodes of `machines`, sorted.
+fn machine_names(machines: &[SdkValue]) -> Vec<String> {
+    let mut names: Vec<String> = (machines.iter())
+        .filter_map(|m| m.get_text("machine").map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The home's tree lists the built-in machines (the host machine and
+/// `docker`, which exist from a home's first call, #535 R6) with or without
+/// their records, and a machine a Store names; its Stores are its own list
+/// beside the machines, each naming its machine (#900).
 #[test]
-fn the_tree_lists_a_machine_only_a_store_names() {
+fn the_tree_lists_the_built_in_machines_and_one_a_store_names() {
+    let host = layerfs_home::names::HOST_MACHINE;
     let home = place();
     call(&home, "home.init");
     let named = SdkValue::map([("name", SdkValue::text("shop"))]);
     layerfs_api::call(Some(root(&home)), "store.create", named, &mut |_| {}).unwrap();
-    // `native` exists with or without a record: its Store is under it, ready
+    // the built-in machines are listed with or without a record
     let _ = std::fs::remove_dir_all(home.join("machine"));
-    let machines = tree_machines(&home);
-    assert_eq!(machines.len(), 1, "{machines:?}");
-    let native = &machines[0];
-    assert_eq!(
-        native.get_text("machine"),
-        Some(layerfs_home::names::HOST_MACHINE)
-    );
-    assert_eq!(native.get_text("platform"), Some("host"));
-    assert_eq!(native.get_text("state"), Some("ready"));
-    let Some(SdkValue::List(stores)) = native.get("stores") else {
-        panic!("{native:?}")
-    };
-    assert_eq!(stores[0].get_text("store"), Some("shop"));
-    assert_eq!(stores[0].get_text("state"), Some("ready"));
+    let machines = tree_list(&home, "machines");
+    let mut built_in = vec![host.to_owned(), "docker".to_owned()];
+    built_in.sort();
+    assert_eq!(machine_names(&machines), built_in, "{machines:?}");
+    let native = node(&machines, "machine", host);
+    assert_eq!(native.get_text("platform"), Some("host"), "{native:?}");
+    assert_eq!(native.get_text("state"), Some("ready"), "{native:?}");
+    let stores = tree_list(&home, "stores");
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let shop = node(&stores, "store", "shop");
+    assert_eq!(shop.get_text("machine"), Some(host), "{shop:?}");
+    assert_eq!(shop.get_text("state"), Some("ready"), "{shop:?}");
     // a Store whose record names a machine that has none is still listed,
-    // under a machine that says it is missing
+    // and so is that machine, saying it is missing
     let record = home.join("store").join("shop").join("record.json");
     let text = std::fs::read_to_string(&record).unwrap();
-    let placement = format!(r#""machine":"{}""#, layerfs_home::names::HOST_MACHINE);
+    let placement = format!(r#""machine":"{host}""#);
     assert!(text.contains(&placement), "{text}");
     let moved = text.replace(&placement, r#""machine":"gone""#);
     std::fs::write(&record, moved).unwrap();
-    let machines = tree_machines(&home);
-    assert_eq!(machines.len(), 1, "{machines:?}");
-    let gone = &machines[0];
-    assert_eq!(gone.get_text("machine"), Some("gone"));
-    assert_eq!(gone.get("platform"), Some(&SdkValue::Null));
-    assert_eq!(gone.get_text("state"), Some("broken"));
-    assert_eq!(gone.get_text("reason"), Some("missing"));
-    let Some(SdkValue::List(stores)) = gone.get("stores") else {
-        panic!("{gone:?}")
-    };
-    assert_eq!(stores[0].get_text("store"), Some("shop"));
-    assert_eq!(stores[0].get_text("state"), Some("blocked"));
-    let by = stores[0].get("blocked_by").unwrap();
-    assert_eq!(by.get_text("machine"), Some("gone"));
-    assert_eq!(by.get_text("reason"), Some("missing"));
+    let machines = tree_list(&home, "machines");
+    let mut listed = built_in.clone();
+    listed.push("gone".to_owned());
+    listed.sort();
+    assert_eq!(machine_names(&machines), listed, "{machines:?}");
+    let gone = node(&machines, "machine", "gone");
+    assert_eq!(gone.get("platform"), Some(&SdkValue::Null), "{gone:?}");
+    assert_eq!(gone.get_text("state"), Some("broken"), "{gone:?}");
+    assert_eq!(gone.get_text("reason"), Some("missing"), "{gone:?}");
+    let stores = tree_list(&home, "stores");
+    let shop = node(&stores, "store", "shop");
+    assert_eq!(shop.get_text("machine"), Some("gone"), "{shop:?}");
+    assert_eq!(shop.get_text("state"), Some("blocked"), "{shop:?}");
+    let by = shop.get("blocked_by").expect("blocked_by");
+    assert_eq!(by.get_text("machine"), Some("gone"), "{shop:?}");
+    assert_eq!(by.get_text("reason"), Some("missing"), "{shop:?}");
     let _ = std::fs::remove_dir_all(root(&home));
 }
 
