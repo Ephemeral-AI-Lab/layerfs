@@ -185,17 +185,12 @@ from a live compaction's own record beside the file (a run
 live there is `busy` even when this home's record holds its owner dead),
 or `unknown` with when LayerFS last knew, when the machine or
 worker does not answer. A dead compaction record does not mark the Store
-`broken` `unresolved` (it reads `ready`, while any dead Store `op` is
-settled via `settle::touch` into `last_op` and any `leftovers`). The record
-is written only when what the read found wrong changed (which moves the
-home's `generation`) or when a dead `op` settles; `observed_at` goes to
-`store/<store>/observed.json` (keeping the reaches there), which does not. Any
-dead `op` (including `backup.create` and `backup.restore`) is settled here via
-`settle::touch` into `last_op` (`backup.create` also writes `attempt` when
-past `check` or uncertain, with `"stopped in phase <phase>"` for a stopped run
-and `"its outcome is not known: its process ended in phase <phase>"` when
-uncertain; `backup.restore` rebuilds project records and writes the link if
-installed, else writes the bucket row's `attempt`). The `live`
+`broken` `unresolved` (it reads `ready`). The read observes only: it never
+settles a dead `op` into `last_op` and writes no `attempt` (R4; the next call
+taking the Store's record does that under lock). The record is written only
+when what the read found wrong changed, which moves the home's `generation`;
+`observed_at` goes to `store/<store>/observed.json` (keeping the reaches
+there), which does not. The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup
@@ -752,6 +747,7 @@ Progress phases, sent as each starts with null counts: `mark`, `build`,
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
+| `Unresolved` | the engine's admission met a Store-scope GC intent (compaction) whose owner is dead and uncertain and that has no `gc_op` row to settle it (PostgreSQL); it carries the intent's `{entity, phase, op}` | `fix: layerfs store compact <store>` |
 | `Unknown` | the reply was lost after the request went out; the dead `op` settles to `last_op` on the next call taking the record (and the next `store compact` adopts leftovers) | `fix: layerfs store compact <store>` |
 | `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
 | `Capacity` | a real allocation refusal during the rebuild; the old Store is kept | |
