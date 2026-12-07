@@ -10,6 +10,7 @@
 //! succeeded when it returns its result, never before.
 use crate::backup::bucket::progress::{observe_stoppable, Progress, INTERVAL};
 use layerfs_home::reply::events::{Events, HEARTBEAT_INTERVAL};
+use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -98,6 +99,19 @@ impl Progress for Recorder {
     fn pieces(&self, _done: u64, _of: u64) {}
 }
 
+/// A panic caught from a backup transfer worker thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferPanic(pub String);
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("backup transfer panicked")
+        .to_owned()
+}
+
 /// The progress one call sends: each update once, in order.
 #[derive(Default)]
 pub struct Shown {
@@ -174,16 +188,16 @@ impl Shown {
     /// Runs `work`, one transfer through the bucket library, on a thread
     /// of its own that reports to this call; this thread sends the
     /// reports every [`INTERVAL`] and once more when `work` ends, however
-    /// it ends. A panic in `work` is resumed here. Nothing is retried.
+    /// it ends. The thread is admitted before the transfer: one the OS
+    /// refuses is `Unavailable` (the outer error), and none of `work` runs.
+    /// A panic in `work` is caught and returned as [`TransferPanic`] (the
+    /// inner error) so the caller ends its `op` cleanly. Nothing is retried.
     pub fn transfer<T: Send>(
         &mut self,
         events: &mut Events<'_>,
         work: impl FnOnce() -> T + Send,
-    ) -> T {
-        match self.transfer_with(events, work, |_| Ok(())) {
-            Ok(value) => value,
-            Err(refusal) => unreachable!("no-op phase hook failed: {refusal:?}"),
-        }
+    ) -> Result<Result<T, TransferPanic>, SdkRefusal> {
+        self.transfer_with(events, work, |_| Ok(()))
     }
 
     /// Runs `work` like [`Self::transfer`], invoking `on_phase` when a new
@@ -193,7 +207,7 @@ impl Shown {
         events: &mut Events<'_>,
         work: impl FnOnce() -> T + Send,
         mut on_phase: impl FnMut(&'static str) -> Result<(), SdkRefusal>,
-    ) -> Result<T, SdkRefusal> {
+    ) -> Result<Result<T, TransferPanic>, SdkRefusal> {
         struct Done(mpsc::Sender<Option<mpsc::SyncSender<()>>>);
         impl Drop for Done {
             fn drop(&mut self) {
@@ -208,10 +222,22 @@ impl Shown {
             let recorder = Arc::new(Recorder::new(wake_tx.clone()));
             let reporting: Arc<dyn Progress> = recorder.clone();
             // dropped when `work` returns or unwinds
-            let worker = scope.spawn(move || {
-                let _done = Done(wake_tx);
-                observe_stoppable(reporting, stop, work)
-            });
+            let worker = std::thread::Builder::new()
+                .name("layerfs-backup-xfer".into())
+                .spawn_scoped(scope, move || {
+                    let _done = Done(wake_tx);
+                    observe_stoppable(reporting, stop, || {
+                        #[cfg(feature = "store-fault")]
+                        crate::admin::fault::hit(crate::admin::fault::FaultPoint::BackupTransfer);
+                        work()
+                    })
+                })
+                .map_err(|error| {
+                    refused(
+                        "Unavailable",
+                        format!("the transfer did not start: its thread did not start ({error})"),
+                    )
+                })?;
             loop {
                 match wake_rx.recv_timeout(INTERVAL) {
                     Ok(Some(ack)) => {
@@ -242,7 +268,7 @@ impl Shown {
             self.flush_updates(events, recorder.take(), &mut on_phase)?;
             Ok(worker
                 .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .map_err(|panic| TransferPanic(panic_message(&*panic))))
         })
     }
 }

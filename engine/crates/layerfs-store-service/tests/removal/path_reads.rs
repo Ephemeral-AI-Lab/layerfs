@@ -433,6 +433,128 @@ fn paged_list_and_glob_skip_hidden_entries_before_paging() {
 }
 
 #[test]
+fn list_counts_existing_direct_hidden_children_across_windows() {
+    // Long names spread these bindings across multiple directory leaves.
+    let suffix = "x".repeat(160);
+    let hidden_name = |index| format!("hidden-{index:02}-{suffix}");
+    let fixture = Fixture::new("list-hidden-windows", |source| {
+        for directory in ["listed", "listed/nested", "listed-other"] {
+            fs::create_dir(source.join(directory)).unwrap();
+        }
+        for index in 0..65 {
+            fs::write(source.join("listed").join(hidden_name(index)), "").unwrap();
+        }
+        for file in ["listed/visible", "listed/nested/file", "listed-other/file"] {
+            fs::write(source.join(file), "").unwrap();
+        }
+        71
+    });
+    fixture.fork("work");
+    for index in 0..65 {
+        remove(&fixture, &format!("/listed/{}", hidden_name(index)));
+    }
+    for path in [
+        "/listed/missing",
+        "/listed/nested/file",
+        "/listed-other/file",
+    ] {
+        remove(&fixture, path);
+    }
+
+    let list = |pagination| {
+        fixture.call(
+            "file.list",
+            vec![
+                ("branch", text("work")),
+                ("path", text("/listed")),
+                ("pageSize", SdkValue::Int(1)),
+                pagination,
+            ],
+        )
+    };
+    for (answer, expected) in [
+        (list(("page", SdkValue::Int(1))), "/listed/nested"),
+        (list(("pagePos", SdkValue::Int(1))), "/listed/visible"),
+        (list(("afterName", text("nested"))), "/listed/visible"),
+    ] {
+        assert_eq!(paths(&answer), vec![expected], "{answer:?}");
+        assert_eq!(answer.get_int("removed_count"), Some(65));
+    }
+
+    fixture.apply(
+        "work",
+        vec![
+            write(&format!("/listed/{}", hidden_name(0)), "recreated"),
+            write(&format!("/listed/{}", hidden_name(64)), "recreated"),
+        ],
+    );
+    remove(&fixture, &format!("/listed/{}", hidden_name(64)));
+    let later = list(("page", SdkValue::Int(1)));
+    assert_eq!(
+        paths(&later),
+        vec![format!("/listed/{}", hidden_name(0))],
+        "{later:?}"
+    );
+    assert_eq!(later.get_int("removed_count"), Some(1));
+    fixture.cleanup();
+}
+
+/// The hidden count of a listing reads the listed directory's bindings, not
+/// the hidden children's inodes (#287 E2): `/a` and `/b` hold the same 1,000
+/// files and every tenth of `/a` is hidden. The hidden names sit in every
+/// one of `/a`'s directory leaves and, ten serials apart, in every inode leaf
+/// that holds `/a`'s files, so reading their inodes would cost one more
+/// object per inode leaf (at least 10, for leaves of at most 100 rows).
+/// Listing `/b` first leaves the shared upper pages to `/a`, so the extra
+/// objects of `/a`'s page are its directory leaves at most.
+///
+/// Measured: 1 extra object here; the inode reads it replaced cost 21.
+#[test]
+fn list_hidden_count_reads_bindings_not_hidden_inodes() {
+    let fixture = Fixture::new("list-hidden-bindings", |source| {
+        for directory in ["a", "b"] {
+            fs::create_dir(source.join(directory)).unwrap();
+            for index in 0..1000 {
+                fs::write(source.join(directory).join(format!("f{index:04}")), "").unwrap();
+            }
+        }
+        2002
+    });
+    fixture.fork("work");
+    for index in (9..1000).step_by(10) {
+        remove(&fixture, &format!("/a/f{index:04}"));
+    }
+    let list = |path: &str| {
+        let before = fixture.work();
+        let answer = fixture.call(
+            "file.list",
+            vec![
+                ("branch", text("work")),
+                ("path", text(path)),
+                ("pageSize", SdkValue::Int(5)),
+            ],
+        );
+        (answer, fixture.since(before))
+    };
+    let (plain, plain_work) = list("/b");
+    let (hidden, hidden_work) = list("/a");
+    assert_eq!(plain.get_int("removed_count"), Some(0));
+    assert_eq!(hidden.get_int("removed_count"), Some(100));
+    assert_eq!(
+        paths(&hidden),
+        ["/a/f0000", "/a/f0001", "/a/f0002", "/a/f0003", "/a/f0004"]
+    );
+    // Below one inode leaf's read per ten hidden children.
+    const EXTRA_OBJECTS: u64 = 4;
+    let extra = hidden_work.object_ids.saturating_sub(plain_work.object_ids);
+    assert!(
+        extra <= EXTRA_OBJECTS,
+        "the hidden count read {extra} objects beyond the plain listing: plain={plain_work:?} hidden={hidden_work:?}"
+    );
+    fixture.cleanup();
+}
+
+#[test]
 fn commit_diff_treats_a_hidden_side_as_absent_in_both_directions() {
     let fixture = Fixture::new("t56-branch-diff", |source| {
         fs::write(source.join("a"), "a\n").unwrap();

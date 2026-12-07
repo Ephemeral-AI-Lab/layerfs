@@ -28,7 +28,7 @@
 //!   also how an export kept at Detach for a mount still listed is finished.
 //!   A helper that outlives its KILL goes to the retained queue, whose one
 //!   background thread polls it (no call waits for it).
-pub(crate) use super::custody::{ExportKept, ExportLeaving, Exported};
+pub(crate) use super::custody::{ExportGuard, ExportKept, ExportLeaving, Exported};
 use super::{
     super::{
         kernel::{Kernel, MountPoint},
@@ -342,26 +342,30 @@ impl Service {
         (name, target): (Option<&str>, Option<&str>),
     ) -> Result<Success, Failure> {
         let workspace = self.admit_export(token)?;
-        match self.export_admitted(serving, (token, name, target), &workspace) {
-            Ok(exported) => {
-                let reply = Reply::Ready(Box::new(exported.ready.clone()));
-                self.settle(token, Kernel::Exported(Box::new(exported)), Activity::Idle);
-                Ok(Success::reply(reply))
+        self.guard_custody(token, || {
+            #[cfg(feature = "daemon-fault")]
+            crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::AttachMount);
+            match self.export_admitted(serving, (token, name, target), &workspace) {
+                Ok(exported) => {
+                    let reply = Reply::Ready(Box::new(exported.ready.clone()));
+                    self.settle(token, Kernel::Exported(Box::new(exported)), Activity::Idle);
+                    Ok(Success::reply(reply))
+                }
+                Err(Stop::Unattached(failure)) => {
+                    self.settle(token, Kernel::Unattached, Activity::Idle);
+                    Err(failure)
+                }
+                Err(Stop::Unknown(failure)) => {
+                    self.settle(token, Kernel::Attaching, Activity::Uncertain);
+                    Err(failure)
+                }
+                Err(Stop::Retained(kept)) => {
+                    let custody = kept.custody(token);
+                    self.settle(token, Kernel::ExportKept(kept), Activity::Uncertain);
+                    Err(Failure::Retained(Box::new(custody)))
+                }
             }
-            Err(Stop::Unattached(failure)) => {
-                self.settle(token, Kernel::Unattached, Activity::Idle);
-                Err(failure)
-            }
-            Err(Stop::Unknown(failure)) => {
-                self.settle(token, Kernel::Attaching, Activity::Uncertain);
-                Err(failure)
-            }
-            Err(Stop::Retained(kept)) => {
-                let custody = kept.custody(token);
-                self.settle(token, Kernel::ExportKept(kept), Activity::Uncertain);
-                Err(Failure::Retained(Box::new(custody)))
-            }
-        }
+        })
     }
     fn admit_export(&self, token: WorkspaceToken) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
@@ -649,32 +653,43 @@ impl Service {
         }
         Ok(true)
     }
+    fn detach_helper(
+        &self,
+        exported: &Exported,
+        pick: fn(&Mounter) -> &Helper,
+    ) -> (Option<Helper>, Ran) {
+        let helper = self
+            .export
+            .as_ref()
+            .map(|s| pick(&s.config.mounter).clone());
+        let port = exported.server.local_addr().port();
+        let ran = match &helper {
+            Some(h) => {
+                self.export
+                    .as_ref()
+                    .unwrap()
+                    .helpers
+                    .run(h, port, &exported.ready.directory)
+            }
+            None => Ran::Failed("export serving not assembled".into()),
+        };
+        (helper, ran)
+    }
     /// Normal terminal unmount of an export-owning entry, admitted by
-    /// [`take`]. A busy client mount is the reversible answer.
+    /// [`take`] (caller holds [`CustodyGuard`]). A busy client mount is the reversible answer.
     pub(crate) fn unmount_export(
         &self,
         token: WorkspaceToken,
         workspace: Arc<BoundWorkspace>,
-        exported: Exported,
+        mut export_guard: ExportGuard<'_>,
+        prior: Activity,
     ) -> Result<Success, Failure> {
-        let helper = self
-            .export
-            .as_ref()
-            .map(|serving| serving.config.mounter.unmount.clone());
-        let port = exported.server.local_addr().port();
-        let ran =
-            match &helper {
-                Some(helper) => self.export.as_ref().unwrap().helpers.run(
-                    helper,
-                    port,
-                    &exported.ready.directory,
-                ),
-                None => Ran::Failed("export serving not assembled".into()),
-            };
+        let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
         match ran {
             Ran::Done => {}
             Ran::Busy(detail) => {
-                self.settle(token, Kernel::Exported(Box::new(exported)), Activity::Idle);
+                let exported = export_guard.disarm();
+                self.settle(token, Kernel::Exported(Box::new(exported)), prior);
                 return Err(kernel_failure(
                     ControlCode::Busy,
                     "unmount:kernel",
@@ -682,17 +697,19 @@ impl Service {
                 ));
             }
             Ran::Failed(_) | Ran::Interrupted(..)
-                if self.detached_export(&exported, helper.as_ref(), &ran) => {}
+                if self.detached_export(export_guard.exported(), helper.as_ref(), &ran) => {}
             Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
+                let exported = export_guard.disarm();
                 return Err(self.keep_export(
                     token,
                     TeardownStage::Detach,
                     format!("client unmount: {detail}"),
                     exported,
                     None,
-                ))
+                ));
             }
         }
+        let exported = export_guard.disarm();
         self.teardown_export(token, &workspace, exported, None)?;
         self.close(token, &workspace, None, None, true)
     }
@@ -749,22 +766,18 @@ impl Service {
         if let Err(failure) = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
             client.kernel_revoke(route, mount)
         }) {
-            let custody = ExportKept {
-                ready: Some(ready),
-                stage: TeardownStage::Revoke,
-                detail: failure.wire().detail,
-                work: None,
-                exported: None,
-                evidence: Box::new((failure, mount, released)),
-                forced,
-            };
-            let reply = custody.custody(token);
-            self.settle(
+            return Err(self.settle_kept(
                 token,
-                Kernel::ExportKept(Box::new(custody)),
-                Activity::Uncertain,
-            );
-            return Err(Failure::Retained(Box::new(reply)));
+                ExportKept {
+                    ready: Some(ready),
+                    stage: TeardownStage::Revoke,
+                    detail: failure.wire().detail,
+                    work: None,
+                    exported: None,
+                    evidence: Box::new((failure, mount, released)),
+                    forced,
+                },
+            ));
         }
         if !adopted {
             drop(std::fs::remove_dir(&ready.directory));
@@ -783,31 +796,6 @@ impl Service {
             .map(|mut last| *last = Some((token, released)))
             .ok();
         Ok(stopped)
-    }
-    fn keep_export(
-        &self,
-        token: WorkspaceToken,
-        stage: TeardownStage,
-        detail: String,
-        exported: Exported,
-        forced: Option<ForcedFacts>,
-    ) -> Failure {
-        let kept = ExportKept {
-            ready: Some(exported.ready.clone()),
-            stage,
-            detail,
-            work: Some(work(&exported.server)),
-            exported: Some(Box::new(exported)),
-            evidence: Box::new(()),
-            forced,
-        };
-        let custody = kept.custody(token);
-        self.settle(
-            token,
-            Kernel::ExportKept(Box::new(kept)),
-            Activity::Uncertain,
-        );
-        Failure::Retained(Box::new(custody))
     }
     fn export_phase(&self, token: WorkspaceToken, phase: MountPhase, work: Option<MountWork>) {
         if let Ok(mut entries) = self.entries.lock() {
@@ -841,7 +829,7 @@ impl Service {
         relinquish_unknown: bool,
     ) -> Result<Success, Failure> {
         if let Some(workspace) = self.admit_unattached(token)? {
-            return self.close(token, &workspace, None, None, false);
+            return self.guard_custody(token, || self.close(token, &workspace, None, None, false));
         }
         let (workspace, exported, commit, prior) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
@@ -856,91 +844,81 @@ impl Service {
             value.epoch = value.epoch.saturating_add(1);
             (value.workspace.clone(), exported, commit, prior)
         };
-        let mut facts = ForcedFacts {
-            abort: AbortDisposition::Written,
-            detach: DetachDisposition::NotAttempted,
-            commit: prior.as_ref().map_or(commit, |facts| facts.commit.clone()),
-            fenced: prior.as_ref().map_or(0, |facts| facts.fenced),
-        };
-        let helper = self
-            .export
-            .as_ref()
-            .map(|serving| serving.config.mounter.force.clone());
-        let port = exported.server.local_addr().port();
-        let ran =
-            match &helper {
-                Some(helper) => self.export.as_ref().unwrap().helpers.run(
-                    helper,
-                    port,
-                    &exported.ready.directory,
-                ),
-                None => Ran::Failed("export serving not assembled".into()),
+        self.guard_custody(token, || {
+            let mut facts = ForcedFacts {
+                abort: AbortDisposition::Written,
+                detach: DetachDisposition::NotAttempted,
+                commit: prior.as_ref().map_or(commit, |facts| facts.commit.clone()),
+                fenced: prior.as_ref().map_or(0, |facts| facts.fenced),
             };
-        match ran {
-            Ran::Done => {}
-            Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
-                if self.detached_export(&exported, helper.as_ref(), &ran) => {}
-            // A helper that reported the mount busy while the host still
-            // lists it leaves the one detach to one more forced call; every
-            // other result is terminal (#538).
-            Ran::Busy(detail) => {
-                facts.detach = DetachDisposition::Busy;
-                return Err(self.keep_export(
-                    token,
-                    TeardownStage::Detach,
-                    format!("forced client unmount: {detail}"),
-                    exported,
-                    Some(facts),
-                ));
+            let panic_facts = ForcedFacts {
+                detach: DetachDisposition::Failed,
+                ..facts.clone()
+            };
+            let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
+            let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
+            match ran {
+                Ran::Done => {}
+                Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
+                    if self.detached_export(export_guard.exported(), helper.as_ref(), &ran) => {}
+                other => {
+                    let (detach, detail) = match other {
+                        Ran::Busy(detail) => (DetachDisposition::Busy, detail),
+                        Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
+                            (DetachDisposition::Failed, detail)
+                        }
+                        Ran::Done => unreachable!(),
+                    };
+                    facts.detach = detach;
+                    let exported = export_guard.disarm();
+                    return Err(self.keep_export(
+                        token,
+                        TeardownStage::Detach,
+                        format!("forced client unmount: {detail}"),
+                        exported,
+                        Some(facts),
+                    ));
+                }
             }
-            Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
-                facts.detach = DetachDisposition::Failed;
-                return Err(self.keep_export(
-                    token,
-                    TeardownStage::Detach,
-                    format!("forced client unmount: {detail}"),
-                    exported,
-                    Some(facts),
-                ));
-            }
-        }
-        facts.detach = DetachDisposition::Detached;
-        let work = self.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
-        let kernel = self.closed(token, &workspace, None, Some(facts.clone()), true)?;
-        let (cleanup, observation_failure) = match self
-            .owner
-            .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
-            .map_err(Failure::Owner)
-        {
-            Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
-            Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
-            Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
-            Ok(CleanupState::Live) => (
-                ForcedCleanup::Unobserved,
-                Some(Box::new(Failure::Rejected(
-                    ControlCode::Unknown,
-                    "closed Workspace remains live",
-                ))),
-            ),
-            Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
-        };
-        self.depart(
-            token,
-            Success {
-                reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
-                    token,
-                    outcome: ForcedOutcome {
-                        facts,
-                        work,
-                        cleanup,
-                    },
-                })),
-                commit: None,
-                observation_failure,
-                kernel,
-            },
-            true,
-        )
+            facts.detach = DetachDisposition::Detached;
+            let exported = export_guard.disarm();
+            let work = self.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
+            let kernel = self.closed(token, &workspace, None, Some(facts.clone()), true)?;
+            let (cleanup, observation_failure) = match self
+                .owner
+                .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+                .map_err(Failure::Owner)
+            {
+                Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
+                Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
+                Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
+                Ok(CleanupState::Live) => (
+                    ForcedCleanup::Unobserved,
+                    Some(Box::new(Failure::Rejected(
+                        ControlCode::Unknown,
+                        "closed Workspace remains live",
+                    ))),
+                ),
+                Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
+            };
+            self.depart(
+                token,
+                Success {
+                    reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
+                        token,
+                        outcome: ForcedOutcome {
+                            facts,
+                            work,
+                            cleanup,
+                        },
+                    })),
+                    commit: None,
+                    observation_failure,
+                    kernel,
+                },
+                true,
+            )
+        })
     }
 }
 /// Terminal admission over an export-owning entry; the entry observes the

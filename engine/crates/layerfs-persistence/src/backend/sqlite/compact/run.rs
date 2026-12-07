@@ -107,7 +107,7 @@ impl SqliteHandles {
         // leftover even while this process is still alive; the window before
         // this point stays protected by the owner liveness guard.
         drop(returned);
-        metrics.finish(&result);
+        metrics.finish(result.as_ref(), None);
         result
     }
 

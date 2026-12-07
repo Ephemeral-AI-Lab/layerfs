@@ -1,8 +1,9 @@
 //! An ordinary command's streams, copied to the caller's sinks as they
 //! arrive, and its standard input fed without blocking the answer once the
-//! root process exits. Both local backends share [`drive`]: stdout and stderr
-//! are drained until EOF while the root runs and for up to [`POST_EXIT_DRAIN`]
-//! after it exits; stdin feeding stops immediately when the root exits.
+//! root process exits. Both local backends share [`Waiter`]: stdout and
+//! stderr are drained until EOF while the root runs and for up to
+//! [`POST_EXIT_DRAIN`] after it exits; stdin feeding stops immediately when
+//! the root exits. The waiter is admitted before the command is launched.
 use nix::errno::Errno;
 #[cfg(not(target_os = "linux"))]
 use nix::fcntl::FdFlag;
@@ -15,7 +16,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Fixed time limit for draining stdout and stderr after the command's root
@@ -51,7 +53,7 @@ impl Input {
     }
 }
 
-/// The outcome of [`drive`].
+/// The outcome of [`Waiter::drive`].
 pub(crate) struct Driven {
     pub(crate) status: ExitStatus,
     pub(crate) stdout_bytes: u64,
@@ -67,71 +69,89 @@ enum Slot {
     In,
 }
 
-/// Drives `child`'s stdin, stdout and stderr until `child` exits and its
-/// output either reaches EOF or hits [`POST_EXIT_DRAIN`].
-///
-/// A sink failure closes all pipes, still waits for `child` to exit, and
-/// returns the sink's error. Stdin stops as soon as `child` exits and never
-/// blocks the answer.
-pub(crate) fn drive(
-    child: Child,
-    mut input: Option<Input>,
-    stdin_bytes: Option<&[u8]>,
-    mut out: Option<ChildStdout>,
-    stdout: &mut (dyn Write + Send),
-    mut err: Option<ChildStderr>,
-    stderr: &mut (dyn Write + Send),
-) -> io::Result<Driven> {
-    let stdin_bytes = stdin_bytes.filter(|bytes| !bytes.is_empty());
-    if stdin_bytes.is_none() {
-        close_input(&mut input);
-    }
-    let (wake_read, wake_write) = match prepare(&input, &out, &err) {
-        Ok(pair) => pair,
-        Err(error) => {
-            close_input(&mut input);
-            drop(out);
-            drop(err);
-            reap_aborted(child);
-            return Err(error);
-        }
-    };
-    let exited_at = OnceLock::new();
-    let wait_state = Mutex::new(Some((child, wake_write)));
+/// The `layerfs-exec-wait` thread and the wake pipe, admitted while nothing
+/// is launched: a thread the OS refuses is an error then, with no command to
+/// clean up. The thread waits on a one-shot channel for the launched child,
+/// so it never outlives a launch that failed or was not handed to it.
+pub(crate) struct Waiter {
+    child: Option<mpsc::Sender<(Child, OwnedFd)>>,
+    wake: Option<(OwnedFd, OwnedFd)>,
+    thread: Option<std::thread::JoinHandle<io::Result<ExitStatus>>>,
+    exited_at: Arc<OnceLock<Instant>>,
+}
 
-    std::thread::scope(|scope| {
-        let waiter = match std::thread::Builder::new()
+impl Waiter {
+    /// The wake pipe and the waiter, before the command or helper starts.
+    pub(crate) fn admit() -> io::Result<Self> {
+        let (wake_read, wake_write) = wake_pipe()?;
+        set_nonblocking(wake_read.as_fd())?;
+        let (child, handed) = mpsc::channel::<(Child, OwnedFd)>();
+        let exited_at = Arc::new(OnceLock::new());
+        let seen = Arc::clone(&exited_at);
+        let thread = std::thread::Builder::new()
             .name("layerfs-exec-wait".into())
-            .spawn_scoped(scope, || {
-                let Some((mut child, wake_write)) =
-                    wait_state.lock().unwrap_or_else(|e| e.into_inner()).take()
-                else {
-                    return Err(io::Error::other("exec waiter state missing"));
-                };
+            .spawn(move || {
+                let (mut child, wake_write) = handed
+                    .recv()
+                    .map_err(|_| io::Error::other("exec waiter was not handed its command"))?;
                 let status = child.wait();
-                let _ = exited_at.set(Instant::now());
+                let _ = seen.set(Instant::now());
                 // Writing one byte wakes poll() via POLLIN even if another
                 // concurrent spawn inherited the write end before FD_CLOEXEC;
                 // dropping wake_write then closes it.
                 while matches!(nix::unistd::write(&wake_write, &[1]), Err(Errno::EINTR)) {}
                 drop(wake_write);
                 status
-            }) {
-            Ok(waiter) => waiter,
-            Err(error) => {
-                drop(wake_read);
-                close_input(&mut input);
-                drop(out);
-                drop(err);
-                if let Some((child, wake_write)) =
-                    wait_state.lock().unwrap_or_else(|e| e.into_inner()).take()
-                {
-                    drop(wake_write);
-                    reap_aborted(child);
-                }
-                return Err(error);
-            }
-        };
+            })?;
+        Ok(Self {
+            child: Some(child),
+            wake: Some((wake_read, wake_write)),
+            thread: Some(thread),
+            exited_at,
+        })
+    }
+
+    /// This end of the launched command's pipes, non-blocking: the wake
+    /// pipe is already, the command's own exist only once it started.
+    pub(crate) fn prepare(&self, input: &Option<Input>, child: &mut Child) -> io::Result<()> {
+        if let Some(ref stream) = input {
+            set_nonblocking(stream.as_fd())?;
+        }
+        if let Some(ref pipe) = child.stdout {
+            set_nonblocking(pipe.as_fd())?;
+        }
+        if let Some(ref pipe) = child.stderr {
+            set_nonblocking(pipe.as_fd())?;
+        }
+        Ok(())
+    }
+
+    /// Hands `child` to the waiter and drives its stdin, stdout and stderr
+    /// until `child` exits and its output either reaches EOF or hits
+    /// [`POST_EXIT_DRAIN`].
+    ///
+    /// A sink failure closes all pipes, still waits for `child` to exit, and
+    /// returns the sink's error. Stdin stops as soon as `child` exits and never
+    /// blocks the answer.
+    pub(crate) fn drive(
+        mut self,
+        mut child: Child,
+        mut input: Option<Input>,
+        stdin_bytes: Option<&[u8]>,
+        stdout: &mut (dyn Write + Send),
+        stderr: &mut (dyn Write + Send),
+    ) -> io::Result<Driven> {
+        let stdin_bytes = stdin_bytes.filter(|bytes| !bytes.is_empty());
+        if stdin_bytes.is_none() {
+            close_input(&mut input);
+        }
+        let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+        let (wake_read, wake_write) = self.wake.take().expect("admitted");
+        self.child
+            .take()
+            .expect("admitted")
+            .send((child, wake_write))
+            .map_err(|_| io::Error::other("exec waiter ended before its command came"))?;
 
         let mut wake = Some(wake_read);
         let mut stdin_pos = 0usize;
@@ -220,7 +240,7 @@ pub(crate) fn drive(
                         wake = None;
                         close_input(&mut input);
                         if drain_deadline.is_none() {
-                            let exited = exited_at.get().copied().unwrap_or_else(Instant::now);
+                            let exited = self.exited_at.get().copied().unwrap_or_else(Instant::now);
                             let deadline = exited + POST_EXIT_DRAIN;
                             drain_deadline = Some(deadline);
                             if Instant::now() >= deadline {
@@ -262,7 +282,10 @@ pub(crate) fn drive(
         drop(err);
         drop(wake);
 
-        let status = waiter
+        let status = self
+            .thread
+            .take()
+            .expect("admitted")
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("exec waiter panicked")));
         if let Some(error) = sink_error {
@@ -274,26 +297,18 @@ pub(crate) fn drive(
             stderr_bytes,
             output_held,
         })
-    })
+    }
 }
 
-fn prepare(
-    input: &Option<Input>,
-    out: &Option<ChildStdout>,
-    err: &Option<ChildStderr>,
-) -> io::Result<(OwnedFd, OwnedFd)> {
-    if let Some(ref stream) = input {
-        set_nonblocking(stream.as_fd())?;
+impl Drop for Waiter {
+    /// A waiter no command was handed to ends here: its channel closes
+    /// first, and it is joined, so none outlives the call that admitted it.
+    fn drop(&mut self) {
+        self.child = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
-    if let Some(ref stream) = out {
-        set_nonblocking(stream.as_fd())?;
-    }
-    if let Some(ref stream) = err {
-        set_nonblocking(stream.as_fd())?;
-    }
-    let (wake_read, wake_write) = wake_pipe()?;
-    set_nonblocking(wake_read.as_fd())?;
-    Ok((wake_read, wake_write))
 }
 
 fn wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -308,11 +323,6 @@ fn wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         set_cloexec(write.as_fd())?;
         Ok((read, write))
     }
-}
-
-fn reap_aborted(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Drains streams whose write ends already closed (`POLLHUP`) at deadline

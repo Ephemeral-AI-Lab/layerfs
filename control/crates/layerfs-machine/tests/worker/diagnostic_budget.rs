@@ -1,6 +1,7 @@
 //! Diagnostic worker probes enforce one absolute socket budget, including trickling frames.
 use layerfs_machine::route::{
-    diagnostic_connect, frame_bytes, read_frame_within, write_frame, Endpoint, MAX_HELLO, PROTOCOL,
+    diagnostic_connect, frame_bytes, read_frame_within, request, send_observed, write_frame,
+    Budget, Endpoint, MAX_HELLO, PROTOCOL,
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Write;
@@ -163,4 +164,44 @@ fn oversized_hello_is_refused_before_reading_body() {
         .unwrap();
     assert_eq!(error.code, "TooLarge");
     server.join().unwrap();
+}
+
+#[test]
+fn ordinary_observation_distinguishes_a_truncated_reply_an_expired_read_and_a_refusal() {
+    use std::io::Read;
+    for reason in ["lost", "timeout", "busy", "refused"] {
+        let (endpoint, worker) = mock(move |mut stream| {
+            auth(&mut stream);
+            write_frame(&mut stream, &ready(PROTOCOL)).unwrap();
+            let received = read_frame_within(&mut stream, MAX_HELLO).unwrap().unwrap();
+            assert_eq!(received.get_text("op"), Some("workspace.list"));
+            match reason {
+                "lost" => stream.write_all(&[0, 0]).unwrap(),
+                "timeout" => assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0),
+                _ => {
+                    let code = if reason == "busy" {
+                        "Busy"
+                    } else {
+                        "Unavailable"
+                    };
+                    let refusal = SdkValue::map([
+                        ("code", SdkValue::text(code)),
+                        ("message", SdkValue::text("could not reserve in time")),
+                    ]);
+                    write_frame(&mut stream, &SdkValue::map([("refused", refusal)])).unwrap();
+                }
+            }
+        });
+        let budget = Budget {
+            connect: Duration::from_secs(1),
+            hello: Duration::from_secs(1),
+            answer: Duration::from_millis(100),
+        };
+        let request = request("workspace.list", SdkValue::Null).unwrap();
+        let failure = send_observed(&endpoint, "workspace.list", &request, budget)
+            .expect("request sent")
+            .unwrap_err();
+        assert_eq!(failure.reason(), reason, "{failure:?}");
+        worker.join().unwrap();
+    }
 }

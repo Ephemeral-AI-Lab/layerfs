@@ -4,6 +4,7 @@ mod grep_reads;
 mod installed;
 mod large_file_budget;
 mod list_entries;
+mod page_budget;
 mod query;
 mod reads_during_publish;
 mod reads_under_publish;

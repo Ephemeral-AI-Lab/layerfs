@@ -48,3 +48,8 @@ path = "tests/standalone/commit_abort_failed_save.rs"
 [[test]]
 name = "commit_abort_paused_commit_sweeps"
 path = "tests/standalone/commit_abort_paused_commit_sweeps.rs"
+
+[features]
+# Test-only fault switches for reclaim thread panic recovery tests (#214).
+# Never a default feature; checked by the boundary guard.
+daemon-fault = []

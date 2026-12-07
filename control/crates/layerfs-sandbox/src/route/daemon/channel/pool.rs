@@ -205,8 +205,16 @@ impl Dial {
             .set_write_timeout(Some(remaining()))
             .map_err(failed)?;
         // armed before the handshake: a trickling far side cannot outlive the
-        // deadline this open promised, and neither can the one call made on it
-        let fence = Fence::on(stream.try_clone().map_err(failed)?, deadline);
+        // deadline this open promised, and neither can the one call made on it.
+        // A fence the OS refuses ends the open with nothing sent.
+        let fence = Fence::on(stream.try_clone().map_err(failed)?, deadline).map_err(|error| {
+            refused(
+                "Unavailable",
+                format!(
+                    "the Sandbox's daemon connection could not be fenced ({error}); nothing was sent"
+                ),
+            )
+        })?;
         let connection = match initiate_observed(stream, &self.secret, self.peer).result {
             Ok(connection) => connection,
             Err(ChannelError::Admission(notice)) => return Err(notice_refusal(notice)),
@@ -439,7 +447,10 @@ impl Controls {
             let Ok(handle) = control.close_handle() else {
                 continue;
             };
-            let fence = Fence::channel(handle, deadline);
+            // one that cannot be armed closes the connection unfenced, unsent
+            let Ok(fence) = Fence::channel(handle, deadline) else {
+                continue;
+            };
             if matches!(control.call(Request::EndSession), Ok(Reply::SessionEnded)) {
                 ended += 1;
             }

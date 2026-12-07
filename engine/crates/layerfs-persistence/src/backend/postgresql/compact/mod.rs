@@ -27,4 +27,4 @@ mod types;
 pub use op::{decode_kept_waste, encode_kept_waste};
 pub use receipt::report;
 pub use sync::{effective_rank, standby_satisfied, sync_name, sync_rank, Replica};
-pub use types::takes_rebuild_path;
+pub use types::{takes_rebuild_path, PostgresCompactError};

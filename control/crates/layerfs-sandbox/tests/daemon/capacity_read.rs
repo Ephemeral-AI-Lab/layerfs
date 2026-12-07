@@ -6,6 +6,7 @@
 //!
 //! Nothing runs: a stand-in daemon answers the query on the connections it
 //! accepts, and counts what it saw.
+use crate::thread_limit;
 use layerfs_home::disk::paths;
 use layerfs_home::secret::keys;
 use layerfs_protocol::daemon::{
@@ -13,7 +14,7 @@ use layerfs_protocol::daemon::{
     RetainedModel, OPERATION,
 };
 use layerfs_protocol::duplex;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::SandboxRecord;
 use layerfs_sandbox::route::daemon::channel::exchange::ControlPhase;
 use layerfs_sandbox::route::daemon::channel::operator;
@@ -88,6 +89,8 @@ fn dial(endpoint: SocketAddr) -> Dial {
 #[derive(Default)]
 struct Seen {
     connections: AtomicUsize,
+    /// The connections whose Hello the stand-in read.
+    hellos: AtomicUsize,
     queries: AtomicUsize,
     ended: AtomicBool,
     fenced: AtomicBool,
@@ -143,13 +146,16 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
         let Ok(call) = Call::decode(bytes) else { break };
         let id = call.id;
         let reply = match call.request {
-            Request::Hello(_) => Reply::Hello(DaemonStatus {
-                instance: DAEMON_INSTANCE,
-                phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
-                store_session: layerfs_protocol::daemon::StoreSession::Unknown,
-            }),
+            Request::Hello(_) => {
+                seen.hellos.fetch_add(1, Ordering::SeqCst);
+                Reply::Hello(DaemonStatus {
+                    instance: DAEMON_INSTANCE,
+                    phase: DaemonPhase::ControlReady,
+                    overlay_sqlite: Some("3.51.0".into()),
+                    store_sqlite: Some("3.51.0".into()),
+                    store_session: layerfs_protocol::daemon::StoreSession::Unknown,
+                })
+            }
             Request::EndSession => {
                 seen.ended.store(true, Ordering::SeqCst);
                 if matches!(answer, Behavior::SilentEnd) {
@@ -514,4 +520,114 @@ struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
     fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+}
+
+/// `what`'s outcome: an answer, or its refusal.
+fn refusal_of<T>(what: &str, outcome: Result<T, SdkRefusal>) -> String {
+    match outcome {
+        Ok(_) => format!("{what}=answered"),
+        Err(refusal) => format!("{what}={} {}", refusal.code, refusal.message),
+    }
+}
+
+/// Waits until the stand-in accepted `connections` connections.
+fn accepted(seen: &Seen, connections: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while seen.connections.load(Ordering::SeqCst) < connections && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// In the copy: its pool's reads under the limit, then the same once the
+/// limit is gone.
+fn fence_copy(copy: &thread_limit::Copy) {
+    let home = copy.arg();
+    let keys = keys::daemon_keys(&paths::sandbox_dir(&home, "s1"))
+        .unwrap()
+        .unwrap();
+    let endpoint: SocketAddr = keys.get_text("endpoint").unwrap().parse().unwrap();
+    let dial = dial(endpoint);
+    let controls = Controls::new(dial.open().unwrap(), dial.clone());
+    capacity::lent(&controls).unwrap();
+    copy.ready();
+    let lent = refusal_of("lent", capacity::lent(&controls));
+    let opened = refusal_of("opened", dial.open_within(capacity::WAIT).map(|_| ()));
+    let at = Instant::now();
+    let ended = controls.end_idle(at + Duration::from_secs(2));
+    let took = at.elapsed().as_millis();
+    copy.limited(format!("ended={ended} took={took}ms|{lent}|{opened}"));
+    let read = match capacity::lent(&controls) {
+        Ok(answer) => {
+            let model = CapacityModel::parse(&answer);
+            format!(
+                "vacant={} running={}",
+                model.admission.pool_vacant, model.admission.pool_running
+            )
+        }
+        Err(refusal) => format!("{}: {}", refusal.code, refusal.message),
+    };
+    copy.restored(read);
+}
+
+/// A fence thread the OS refused to start is the read's refusal
+/// (layerfs-project#213): nothing is sent, a connection that cannot be
+/// fenced opens with no hello, and an idle end that cannot be fenced closes
+/// its connection unfenced. The same pool reads once threads are admitted.
+/// The stand-in daemon runs in the parent, so it keeps answering the copy.
+#[test]
+fn thread_limit_a_fence_the_os_refused_refuses_the_read_unsent() {
+    if let Some(copy) = thread_limit::copy("daemon-fence") {
+        return fence_copy(&copy);
+    }
+    let (endpoint, seen) = daemon(Behavior::Model);
+    let home = tempdir("limit");
+    sandbox_folder(&home, endpoint, false);
+    let Some(mut parent) = thread_limit::Parent::start(
+        "daemon-fence",
+        "capacity_read::thread_limit_a_fence_the_os_refused_refuses_the_read_unsent",
+        &home,
+    ) else {
+        eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
+        std::fs::remove_dir_all(home).unwrap();
+        return;
+    };
+    let saw = || {
+        (
+            seen.hellos.load(Ordering::SeqCst),
+            seen.queries.load(Ordering::SeqCst),
+            seen.connections.load(Ordering::SeqCst),
+            seen.ended.load(Ordering::SeqCst),
+        )
+    };
+    parent.deny();
+    let line = parent.limited();
+    let (ended, refused) = line.split_once('|').unwrap_or_else(|| panic!("{line}"));
+    let took = ended
+        .strip_prefix("ended=0 took=")
+        .and_then(|took| took.strip_suffix("ms"))
+        .and_then(|took| took.parse::<u128>().ok())
+        .unwrap_or_else(|| panic!("the idle end waited for an exchange: {line}"));
+    assert!(took < 500, "the idle end waited for an exchange: {line}");
+    assert!(
+        refused.starts_with("lent=Unavailable the capacity read could not be fenced (")
+            && refused.contains("os error 11)"),
+        "{line}"
+    );
+    assert!(
+        refused
+            .contains("|opened=Unavailable the Sandbox's daemon connection could not be fenced ("),
+        "{line}"
+    );
+    accepted(&seen, 2);
+    assert_eq!(
+        saw(),
+        (1, 1, 2, false),
+        "something was sent under the limit"
+    );
+    let line = parent.restored();
+    assert_eq!(line, "vacant=0 running=8");
+    accepted(&seen, 3);
+    assert_eq!(saw(), (2, 2, 3, false));
+    parent.finish();
+    std::fs::remove_dir_all(home).unwrap();
 }

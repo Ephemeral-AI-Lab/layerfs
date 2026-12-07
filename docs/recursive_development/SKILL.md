@@ -122,15 +122,19 @@ it.
 12. **Shell helpers** export `LAYERFS_ROOT` (a call without it does not find
     the Store) and run under bash with arrays and `printf`: zsh does not
     split `$VAR` into words, and its `echo` rewrites `\n` escapes.
-13. **Remove softly during work, compact in a quiet window.** Remove
-    finished Branches and `--discard` throwaway output as you go; run
-    `store compact` only when no Workspace of the Store is mounted anywhere
-    (it is refused `InUse` otherwise), as a run's closing step. A removed
-    Branch's name stays taken until compaction; `project hide-path` frees no
-    bytes; old Commits of a kept Branch are never reclaimed
+13. **Keep Branches as the record; discard throwaway output.** Finished
+    task, probe, measurement and build Branches stay (owner, 2026-12-06):
+    no `branch remove` and no `store compact` unless the owner asks.
+    `--discard` throwaway build output and unmount what is done. A removed
+    Branch is soft-removed until the next compaction and comes back by
+    forking a new Branch from its head Commit (its old name stays taken);
+    compaction makes the removal permanent, so it runs only when the owner
+    asks, and only when no Workspace of the Store is mounted anywhere (it is
+    refused `InUse` otherwise). `project hide-path` frees no bytes; old
+    Commits of a kept Branch are never reclaimed
     ([compaction.md](references/postgresql/compaction.md)), so a Branch that
     takes a build Commit on every run is replaced by a fresh fork of `base`
-    every few runs. Remove a working
+    every few runs, and the old one is kept. Remove a working
     Sandbox only when nobody else uses it; a lost one is recreated at once
     (rule 14).
 14. **A lost Sandbox is recreated at once, by whoever finds it.** A restart
@@ -220,6 +224,6 @@ These assume a PostgreSQL Store shared by the host and a Docker machine.
 | [rust.md](references/postgresql/rust.md) | Source and build output in two projects; the Sandbox and macOS loops; measured costs |
 | [node.md](references/postgresql/node.md) | One project with `node_modules`; measured costs; keeping build output out of Commits; `/.lww`; when to split |
 | [workflow.md](references/postgresql/workflow.md) | Where work runs, privileged tests, Store health, recreating a lost Sandbox, measured times |
-| [compaction.md](references/postgresql/compaction.md) | What each removal frees, removing softly during work, `store compact` in a quiet window, what compaction cannot reclaim |
+| [compaction.md](references/postgresql/compaction.md) | What each removal frees, keeping Branches as the record, `store compact` only when the owner asks, what compaction cannot reclaim |
 | [sync-and-publish.md](references/postgresql/sync-and-publish.md) | Syncing `main` from GitHub (`git pull --ff-only`), publishing a Branch to `main` without skipping what it gained, pull requests, contributor pull requests (merge, then fix) |
 | [multi-repo.md](references/postgresql/multi-repo.md) | LayerFS only, dsh-layerfs only, or both; splitting a task between several agents (a Branch and a Sandbox each, contract first, merging on the task Branch); delivery order |

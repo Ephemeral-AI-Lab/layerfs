@@ -78,9 +78,36 @@ pub fn matches(
     fold: bool,
     visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
-    matches_bounded(reader, entry, view, prefix, pattern, fold, u64::MAX, visit)
-        .map(|_| ())
-        .map_err(window::without_scan_detail)
+    matches_from(reader, entry, view, prefix, pattern, fold, 0, 1, visit)
+}
+
+/// [`matches`] resumed from a known `(start_offset, start_line)` line boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn matches_from(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    prefix: usize,
+    pattern: &str,
+    fold: bool,
+    start_offset: u64,
+    start_line: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    matches_bounded_from(
+        reader,
+        entry,
+        view,
+        prefix,
+        pattern,
+        fold,
+        start_offset,
+        start_line,
+        u64::MAX,
+        visit,
+    )
+    .map(|_| ())
+    .map_err(window::without_scan_detail)
 }
 
 /// Literal matching with an actual delivered-byte budget; the legacy wrapper is unchanged.
@@ -96,6 +123,25 @@ pub fn matches_bounded(
     pattern: &str,
     fold: bool,
     budget: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<window::Scan, SdkRefusal> {
+    matches_bounded_from(
+        reader, entry, view, prefix, pattern, fold, 0, 1, budget, visit,
+    )
+}
+
+/// [`matches_bounded`] resumed from a known `(start_offset, start_line)` line boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn matches_bounded_from(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    prefix: usize,
+    pattern: &str,
+    fold: bool,
+    start_offset: u64,
+    start_line: u64,
+    budget: u64,
     mut visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<window::Scan, SdkRefusal> {
     let folded = fold.then(|| pattern.to_ascii_lowercase());
@@ -103,11 +149,15 @@ pub fn matches_bounded(
     let never = pattern.as_bytes()[..pattern.len() - 1].contains(&b'\n');
     // The open line's last bytes, for a match that crosses into the next part.
     let keep = pattern.len() - 1;
-    let (mut open, mut matched, mut tail, mut stopped) = (Open::new(), false, String::new(), false);
-    let scan = window::texts_bounded(reader, entry, view, budget, |text| {
+    let (mut open, mut matched, mut tail, mut stopped) =
+        (Open::from_line(start_line), false, String::new(), false);
+    let mut offset = start_offset;
+    let scan = window::texts_bounded_from(reader, entry, view, start_offset, budget, |text| {
         let lowered = fold.then(|| text.to_ascii_lowercase());
         let hay = lowered.as_deref().unwrap_or(text);
         let bytes = text.as_bytes();
+        let chunk_start = offset;
+        offset += bytes.len() as u64;
         if never {
             open.number += newlines(bytes);
             return Ok(true);
@@ -131,7 +181,8 @@ pub fn matches_bounded(
                     return Ok(true);
                 };
                 open.take(&bytes[at..at + i + 1], prefix);
-                if !visit(open.number, open.finish(true))? {
+                let end_offset = chunk_start + (at + i + 1) as u64;
+                if !visit(open.number, open.finish(true, end_offset))? {
                     stopped = true;
                     return Ok(false);
                 }
@@ -171,7 +222,7 @@ pub fn matches_bounded(
         }
     })?;
     if !stopped && matched {
-        visit(open.number, open.finish(true))?;
+        visit(open.number, open.finish(true, offset))?;
     }
     Ok(scan)
 }

@@ -159,20 +159,6 @@ fn work(handles: &PostgresHandles) -> SqlWork {
     handles.diagnostics().unwrap()
 }
 
-/// Barrier keys (`objsubid` 2) any backend of this database holds.
-fn barrier_keys(schema: &Schema) -> i64 {
-    schema
-        .admin()
-        .query_one(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2 \
-             AND granted AND database = (SELECT oid FROM pg_database \
-             WHERE datname = current_database())",
-            &[],
-        )
-        .unwrap()
-        .get(0)
-}
-
 #[test]
 fn unit_commits_rolls_back_and_guards() {
     let Some(url) = url() else { return };
@@ -221,7 +207,7 @@ fn unit_commits_rolls_back_and_guards() {
         "2 flights + release"
     );
     assert_eq!(after.rollbacks - before.rollbacks, 1);
-    assert_eq!(barrier_keys(&schema), 0);
+    assert_eq!(schema.barrier_keys(), 0);
 
     // While the transaction is open: an ordinary flight, a prepare and a
     // statement not prepared are refused with nothing sent; the turn ends
@@ -276,7 +262,7 @@ fn unit_commits_rolls_back_and_guards() {
     assert_eq!(after.statements - before.statements, 2);
     assert_eq!(after.rollbacks - before.rollbacks, 1);
     assert_eq!(after.write_commits, before.write_commits);
-    assert_eq!(barrier_keys(&schema), 0);
+    assert_eq!(schema.barrier_keys(), 0);
 
     // After a refused flight rolled the unit back, a further flight of the
     // turn is refused with nothing sent: it would run outside the unit.
@@ -314,7 +300,7 @@ fn unit_commits_rolls_back_and_guards() {
     );
     assert_eq!(after.statements - before.statements, 3);
     assert_eq!(after.rollbacks - before.rollbacks, 1);
-    assert_eq!(barrier_keys(&schema), 0);
+    assert_eq!(schema.barrier_keys(), 0);
 
     // A first flight that sends nothing (its statement cannot be encoded)
     // began no transaction and took no barrier: no ROLLBACK goes out, and
@@ -341,7 +327,7 @@ fn unit_commits_rolls_back_and_guards() {
     assert_eq!(after.statements, before.statements);
     assert_eq!(after.rollbacks, before.rollbacks);
     assert_eq!(rows(&schema).len(), 4);
-    assert_eq!(barrier_keys(&schema), 0);
+    assert_eq!(schema.barrier_keys(), 0);
 
     // The session is usable after both.
     let answer = postgresql_unit(&handles, |turn| unit(turn, &texts, 7, 8));

@@ -213,7 +213,9 @@ pub fn load_held(
     let mut inspected = match docker.inspect(&[image]) {
         Ok(mut found) if !found.is_empty() => found.remove(0),
         Ok(_) => return Err(Failure::Missing(String::new()).refusal(image)),
-        Err(Failure::Missing(m)) => return Err(Failure::Missing(m).refusal(image)),
+        Err(failure @ (Failure::Missing(_) | Failure::ThreadStart(_))) => {
+            return Err(failure.refusal(image));
+        }
         Err(failure) => {
             if !cache::digest(image) {
                 let probe = target.probe(None, Some(image), archive, false)?;
@@ -224,7 +226,9 @@ pub fn load_held(
             return Err(failure.refusal(image));
         }
     };
-    docker.measure(std::slice::from_mut(&mut inspected));
+    docker
+        .measure(std::slice::from_mut(&mut inspected))
+        .map_err(|failure| failure.refusal(image))?;
     let Inspected { id, refs, .. } = &inspected;
     let mut probe = target.probe(Some(id), None, archive, false)?;
     let machine_arch = probe.get_text("architecture").unwrap_or("").to_owned();
@@ -270,21 +274,21 @@ pub fn load_held(
     lock.at("export");
     let (container, unpacked) = events.run_alive("export", || -> Result<_> {
         let container = ExportContainer::create(docker, &home_id, &machine, id)?;
-        let unpacked = docker
-            .read(
-                &[
-                    "container",
-                    "inspect",
-                    "--size",
-                    "--format",
-                    "{{.SizeRootFs}}",
-                    container.name(),
-                ],
-                docker::READ,
-            )
-            .ok()
-            .and_then(|out| out.trim().parse::<u64>().ok())
-            .filter(|n| *n > 0);
+        let unpacked = match docker.read(
+            &[
+                "container",
+                "inspect",
+                "--size",
+                "--format",
+                "{{.SizeRootFs}}",
+                container.name(),
+            ],
+            docker::READ,
+        ) {
+            Ok(out) => out.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            Err(failure @ Failure::ThreadStart(_)) => return Err(failure.refusal(id)),
+            Err(_) => None,
+        };
         Ok((container, unpacked))
     })?;
     // the container's root refines the progress estimate only: the capacity

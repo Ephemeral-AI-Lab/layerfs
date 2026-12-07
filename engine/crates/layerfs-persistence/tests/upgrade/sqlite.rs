@@ -598,3 +598,26 @@ fn a_shm_a_read_only_session_left_is_not_the_upgrades_leftover() {
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
+
+#[test]
+fn a_panicking_phase_callback_unwinds_and_releases_the_writer_lane() {
+    let temp = Temp::new("upgrade-phase-panic");
+    let path = sqlite_v2_copy(temp.path());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cancel = AtomicBool::new(false);
+        let request = UpgradeRequest {
+            cancel: &cancel,
+            failpoint: None,
+        };
+        upgrade_sqlite(&path, &request, &mut |step| {
+            if step == "convert" {
+                panic!("phase callback panicked");
+            }
+        })
+    }));
+    assert!(panicked.is_err());
+    let (answer, _) = run(&path, &AtomicBool::new(false), None);
+    let report = answer.expect("the Writer lane and connection cleaned up on panic");
+    assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}

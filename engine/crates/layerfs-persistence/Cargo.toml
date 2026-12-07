@@ -48,3 +48,9 @@ test = true
 [[test]]
 name = "postgresql_session_keys"
 path = "tests/standalone/postgresql_session_keys.rs"
+
+[features]
+# Test-only fault switches for store upgrade and SQLite WAL checkpointer
+# panic recovery tests (#214). Never a default feature; checked by the
+# boundary guard.
+store-fault = []

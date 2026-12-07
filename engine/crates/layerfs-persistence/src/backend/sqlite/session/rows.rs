@@ -20,6 +20,17 @@ pub(crate) fn blob<'a>(row: &'a Row<'_>, index: usize) -> Result<&'a [u8], Backe
         .as_blob()
         .map_err(|_| BackendError::Integrity)
 }
+pub(crate) fn row_bytes(row: &Row<'_>) -> u64 {
+    let mut bytes = 0u64;
+    for index in 0..row.as_ref().column_count() {
+        bytes += match row.get_ref(index) {
+            Ok(ValueRef::Null) | Err(_) => 0,
+            Ok(ValueRef::Integer(_) | ValueRef::Real(_)) => 8,
+            Ok(ValueRef::Text(v) | ValueRef::Blob(v)) => v.len() as u64,
+        };
+    }
+    bytes
+}
 pub(crate) fn record(row: &Row<'_>, count: usize) -> Result<Record, BackendError> {
     let mut cells = Vec::with_capacity(count);
     for index in 0..count {

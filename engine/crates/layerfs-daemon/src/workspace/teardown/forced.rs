@@ -7,7 +7,7 @@
 use super::super::{
     kernel::Kernel,
     receipts::KernelFailure,
-    registry::{bound_mut, Binding},
+    registry::{bound_mut, Binding, CustodyGuard},
     Failure, Service, Success,
 };
 #[cfg(target_os = "linux")]
@@ -85,10 +85,14 @@ pub(crate) fn guard(
     }
     #[cfg(target_os = "linux")]
     if let Kernel::Retained(kept) = &value.kernel {
-        if kept.forceable() {
+        if kept.interrupted() {
+            // Interrupted pre-detach teardown keeps Commit custody in
+            // activity/published; check Commit custody and capability below.
+        } else if kept.forceable() {
             return Ok((CommitKnowledge::Absent, None));
+        } else {
+            return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
-        return Err(Failure::Retained(Box::new(kept.custody(token))));
     }
     if matches!(
         value.activity,
@@ -148,6 +152,8 @@ fn connection(kernel: &Kernel) -> Result<bool, Failure> {
         )),
         // A terminal operation owns the connection; its activity or stored
         // custody answered above.
+        #[cfg(target_os = "linux")]
+        Kernel::Retained(kept) if kept.interrupted() => Ok(true),
         #[cfg(target_os = "linux")]
         Kernel::Leaving(_) | Kernel::Retained(_) => Err(refused(
             ControlCode::Busy,
@@ -220,7 +226,10 @@ impl Service {
             return self.force_export(token, relinquish_unknown);
         }
         if let Some(workspace) = self.admit_unattached(token)? {
-            return self.close(token, &workspace, None, None, false);
+            let mut custody = CustodyGuard::arm(self, token);
+            let outcome = self.close(token, &workspace, None, None, false);
+            custody.disarm();
+            return outcome;
         }
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let _ = guard(bound_mut(&mut entries, token)?, token, relinquish_unknown)?;
@@ -244,28 +253,28 @@ struct Admitted {
     /// Taken from a normal unmount stalled at Join: already detached.
     stalled: bool,
 }
-/// Moves a stalled normal unmount's session out of its retained custody,
-/// which `guard` checked, into the forced teardown's own first phase.
+/// Moves a forceable retained FUSE session (`Stalled` or pre-detach `Interrupted`)
+/// out of its retained custody into the forced teardown's own first phase.
 #[cfg(target_os = "linux")]
-fn take_stalled(kernel: &mut Kernel) -> Box<Attached> {
+fn take_retained(kernel: &mut Kernel) -> (Box<Attached>, bool) {
     let Kernel::Retained(kept) = std::mem::replace(kernel, Kernel::Attaching) else {
         unreachable!("checked retained custody")
     };
     let kept = *kept;
-    let (Some(ready), Some(observer), Evidence::Stalled(undrained)) =
-        (kept.ready, kept.observer, kept.evidence)
-    else {
-        unreachable!("checked stalled custody")
+    let (Some(ready), Some(observer)) = (kept.ready, kept.observer) else {
+        unreachable!("checked retained custody")
+    };
+    let (session, stalled) = match kept.evidence {
+        Evidence::Stalled(undrained) => (undrained.session, true),
+        Evidence::Interrupted(session) => (*session, false),
+        _ => unreachable!("checked forceable retained custody"),
     };
     *kernel = Kernel::Leaving(Box::new(Leaving {
         ready: ready.clone(),
         observer,
         phase: MountPhase::Stopping,
     }));
-    Box::new(Attached {
-        session: undrained.session,
-        ready,
-    })
+    (Box::new(Attached { session, ready }), stalled)
 }
 #[cfg(target_os = "linux")]
 fn detach(attempt: DetachAttempt) -> DetachDisposition {
@@ -288,15 +297,25 @@ impl Service {
             return self.force_export(token, relinquish_unknown);
         }
         if let Some(workspace) = self.admit_unattached(token)? {
-            return self.close(token, &workspace, None, None, false);
+            let mut custody = CustodyGuard::arm(self, token);
+            let outcome = self.close(token, &workspace, None, None, false);
+            custody.disarm();
+            return outcome;
         }
         // A forced detach the kernel refused `EBUSY`: its holder may be gone.
         if let Some(retry) = self.take_retryable(token)? {
-            let retried = self.retry_detach(token, retry)?;
-            return self.force_completed(token, retried);
+            let mut custody = CustodyGuard::arm(self, token);
+            let outcome = self
+                .retry_detach(token, retry)
+                .and_then(|retried| self.force_completed(token, retried));
+            custody.disarm();
+            return outcome;
         }
         let admitted = self.admit_force(token, relinquish_unknown)?;
-        self.force_admitted(token, admitted)
+        let mut custody = CustodyGuard::arm(self, token);
+        let outcome = self.force_admitted(token, admitted);
+        custody.disarm();
+        outcome
     }
     /// One short registry step. Admission is the first effect: the entry is
     /// `Stopping` and closing before the lock is released.
@@ -308,11 +327,13 @@ impl Service {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         let (commit, carried) = guard(value, token, relinquish_unknown)?;
-        let stalled = matches!(value.kernel, Kernel::Retained(_));
-        let attached = if stalled {
-            take_stalled(&mut value.kernel)
+        let (attached, stalled) = if matches!(value.kernel, Kernel::Retained(_)) {
+            take_retained(&mut value.kernel)
         } else {
-            super::kernel_detach::take(&mut value.kernel, MountPhase::Stopping)?
+            (
+                super::kernel_detach::take(&mut value.kernel, MountPhase::Stopping)?,
+                false,
+            )
         };
         let prior = value.activity;
         value.enter(Activity::Closing);
@@ -342,9 +363,8 @@ impl Service {
             carried,
             stalled,
         } = admitted;
-        let Attached { mut session, ready } = *attached;
-        let mount = session.mount();
-        let observer = session.observer();
+        let mount = attached.session.mount();
+        let observer = attached.session.observer();
         let mut facts = ForcedFacts {
             abort: AbortDisposition::Written,
             detach: if stalled {
@@ -357,16 +377,26 @@ impl Service {
                 .map_or(commit, |facts| facts.commit.clone()),
             fenced: carried.as_ref().map_or(0, |facts| facts.fenced),
         };
-        let aborted = if stalled {
-            session.abort_detached()
-        } else {
-            session.abort()
+        let panic_facts = ForcedFacts {
+            abort: AbortDisposition::Failed,
+            ..facts.clone()
+        };
+        let mut session_guard =
+            super::kernel_detach::SessionGuard::forced(self, token, attached, panic_facts);
+        let aborted = {
+            let session = &mut session_guard.attached_mut().session;
+            if stalled {
+                session.abort_detached()
+            } else {
+                session.abort()
+            }
         };
         let written = match aborted {
             Ok(written) => written,
             // Admitted under the lock with its control bound and unused, so
             // this cannot happen; the detached owner is kept, never released.
             Err(refusal) if stalled => {
+                let Attached { session, .. } = *session_guard.disarm();
                 return Err(self.retain(
                     token,
                     TeardownStage::Join,
@@ -374,16 +404,13 @@ impl Service {
                     Some(observer),
                     Box::new(session),
                     None,
-                ))
+                ));
             }
             Err(refusal) => {
                 // Refused before the write: the same connection returns with
                 // the activity it had.
-                self.settle(
-                    token,
-                    Kernel::Ready(Box::new(Attached { session, ready })),
-                    prior,
-                );
+                let attached = session_guard.disarm();
+                self.settle(token, Kernel::Ready(attached), prior);
                 return Err(Failure::kernel(
                     ControlCode::Failed,
                     CAPABILITY,
@@ -406,6 +433,7 @@ impl Service {
         };
         if let Some((abort, detail)) = unwritten {
             facts.abort = abort;
+            let Attached { session, .. } = *session_guard.disarm();
             return Err(self.retain(
                 token,
                 TeardownStage::Abort,
@@ -415,6 +443,7 @@ impl Service {
                 Some(facts),
             ));
         }
+        let Attached { session, .. } = *session_guard.disarm();
         let drained = match session.force_drain() {
             Ok(drained) => drained,
             Err(undrained) => {
@@ -472,10 +501,20 @@ impl Service {
         facts: &ForcedFacts,
     ) -> Result<Box<Drained>, Failure> {
         self.leaving(token, MountPhase::Draining);
-        match self.job(
+        let mut drained_guard = super::kernel_detach::DrainedGuard::new(
+            self,
+            token,
+            TeardownStage::Revoke,
+            drained,
+            Some(facts.clone()),
+        )
+        .with_context(None, observer.clone());
+        let revoked = self.job(
             workspace.route(),
             |job_client: &crate::OwnerClient, job_route| job_client.kernel_revoke(job_route, mount),
-        ) {
+        );
+        let drained = drained_guard.disarm();
+        match revoked {
             Ok(()) => Ok(drained),
             Err(failure) => Err(self.retain(
                 token,

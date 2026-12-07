@@ -371,7 +371,7 @@ drive the same machines.
 | `<to>` not empty | `Exists` | yes |
 | `<to>` on another filesystem | `Unsupported` | yes |
 | an open host-machine Sandbox (its record has a runtime `id` or an `op`; the built-in host environment only while a daemon of it runs, since it is never removed) | `InUse`, fix `layerfs sandbox remove <name>` | yes |
-| a live Store lease, or the host worker running | `InUse` | yes |
+| a live Store lease, the host worker running, or a backup restore downloading into the home (the lock of its folder under `store/` is held) | `InUse` | yes |
 | a rename fails | `Failed`; the entries already moved are put back | the move is undone |
 | a path cannot be rewritten | `Failed`, naming the new home | the home has moved |
 

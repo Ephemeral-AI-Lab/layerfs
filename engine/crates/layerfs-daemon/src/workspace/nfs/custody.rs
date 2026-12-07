@@ -7,12 +7,13 @@
 //! teardown and Force name one ownership model instead of two.
 use super::super::{
     kernel::{bounded, Kernel},
-    Service,
+    registry::bound_mut,
+    Failure, Service,
 };
 use layerfs_nfs::{Released, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    AbortDisposition, DetachDisposition, ForcedFacts, MountPhase, MountWork, ReadyMount,
+    AbortDisposition, Activity, DetachDisposition, ForcedFacts, MountPhase, MountWork, ReadyMount,
     TeardownCustody, TeardownStage, WorkspaceToken,
 };
 use std::{fmt, sync::Arc};
@@ -124,6 +125,107 @@ impl Service {
         match &super::super::registry::bound(&entries, token).ok()?.kernel {
             Kernel::Exported(exported) => Some(exported.server.held()),
             _ => None,
+        }
+    }
+    pub(crate) fn retain_panicked_export(
+        &self,
+        token: WorkspaceToken,
+        exported: Exported,
+        forced: Option<ForcedFacts>,
+    ) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(binding) = bound_mut(&mut entries, token) else {
+            return;
+        };
+        let work = super::export::work(&exported.server);
+        let ready = exported.ready.clone();
+        binding.kernel = Kernel::ExportKept(Box::new(ExportKept {
+            ready: Some(ready),
+            stage: TeardownStage::Detach,
+            detail: "export teardown panicked".into(),
+            work: Some(work),
+            exported: Some(Box::new(exported)),
+            evidence: Box::new(()),
+            forced,
+        }));
+        let activity = if binding.published.is_some() {
+            Activity::LocalFailure
+        } else {
+            Activity::Uncertain
+        };
+        binding.enter(activity);
+        binding.epoch = binding.epoch.saturating_add(1);
+    }
+    pub(super) fn settle_kept(&self, token: WorkspaceToken, kept: ExportKept) -> Failure {
+        let custody = kept.custody(token);
+        self.settle(
+            token,
+            Kernel::ExportKept(Box::new(kept)),
+            Activity::Uncertain,
+        );
+        Failure::Retained(Box::new(custody))
+    }
+    pub(super) fn keep_export(
+        &self,
+        token: WorkspaceToken,
+        stage: TeardownStage,
+        detail: String,
+        exported: Exported,
+        forced: Option<ForcedFacts>,
+    ) -> Failure {
+        self.settle_kept(
+            token,
+            ExportKept {
+                ready: Some(exported.ready.clone()),
+                stage,
+                detail,
+                work: Some(super::export::work(&exported.server)),
+                exported: Some(Box::new(exported)),
+                evidence: Box::new(()),
+                forced,
+            },
+        )
+    }
+}
+
+/// Retains a serving export inside `Kernel::ExportKept` at `Detach` if an
+/// unmount or force-unmount unwinds before the client mount is detached.
+pub(crate) struct ExportGuard<'a> {
+    service: &'a Service,
+    token: WorkspaceToken,
+    exported: Option<Exported>,
+    forced: Option<ForcedFacts>,
+}
+
+impl<'a> ExportGuard<'a> {
+    pub(crate) fn new(
+        service: &'a Service,
+        token: WorkspaceToken,
+        exported: Exported,
+        forced: Option<ForcedFacts>,
+    ) -> Self {
+        Self {
+            service,
+            token,
+            exported: Some(exported),
+            forced,
+        }
+    }
+
+    pub(crate) fn exported(&self) -> &Exported {
+        self.exported.as_ref().expect("export still guarded")
+    }
+
+    pub(crate) fn disarm(&mut self) -> Exported {
+        self.exported.take().expect("export already disarmed")
+    }
+}
+
+impl Drop for ExportGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(exported) = self.exported.take() {
+            self.service
+                .retain_panicked_export(self.token, exported, self.forced.take());
         }
     }
 }
