@@ -4,6 +4,8 @@
 //! Nothing in the product calls these; they exist so an integration test can
 //! cover the same §7/§8 helpers the product source used to test in place.
 pub use crate::backend::error::BackendError;
+#[cfg(feature = "store-fault")]
+pub use crate::backend::fault;
 pub use crate::backend::postgresql::compact::{decode_kept_waste, encode_kept_waste, report};
 pub use crate::backend::postgresql::compact::{
     effective_rank, standby_satisfied, sync_name, sync_rank, takes_rebuild_path, Replica,
@@ -15,6 +17,7 @@ pub use crate::backend::postgresql::session::pipeline::{
     Refusal as PipelineRefusal, Reply as PipelineReply, Request as PipelineRequest, UnitStatements,
 };
 pub use crate::backend::postgresql::session::rows::sqlstate;
+pub use crate::backend::postgresql::session::transaction::TypedQuery;
 pub use crate::backend::sqlite::compact::{
     io_error, peak_temp_bytes, receipt, reserve, source_mmap, staged_windows, trim,
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
@@ -26,6 +29,17 @@ pub use crate::upgrade::chain::{
     check_chain as upgrade_check_chain, plan as upgrade_plan, run as upgrade_run,
     Step as UpgradeStep,
 };
+
+/// Last recorded failure from a Store's SQLite WAL checkpointer thread, if any.
+#[cfg(feature = "store-fault")]
+pub fn checkpointer_failure(handles: &crate::SqliteHandles) -> Option<String> {
+    handles
+        .storage
+        .session
+        .background
+        .as_ref()
+        .and_then(|checkpointer| checkpointer.last_failure())
+}
 
 /// One shipped upgrade step's data: `(from, to, raw encodings, variants)`.
 pub type StepData = (i64, i64, &'static [(i64, i64)], &'static [&'static str]);
@@ -77,6 +91,13 @@ pub fn decode_hint_block(
     crate::storage::blocks::hints::decode(group, body)
 }
 
+/// The two-key advisory lock `(class, key)` of the lane barrier of the Store
+/// in `schema` (`session::profile::barrier_key`), so a test can tell its own
+/// Store's barrier from other Stores' in a shared database.
+pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
+    crate::backend::postgresql::session::profile::barrier_key(schema)
+}
+
 /// One pipelined flight on the session of `handles`
 /// (`postgresql::session::pipeline`): every request sent before any reply is
 /// awaited, every reply returned in order. Stage 2 of #768 sends a Commit
@@ -86,6 +107,18 @@ pub fn postgresql_pipeline(
     requests: &[PipelineRequest<'_>],
 ) -> Result<Vec<Result<PipelineReply, PipelineRefusal>>, BackendError> {
     handles.storage.session.pipeline(requests)
+}
+
+/// One read-only autocommit flight of independent fenced queries on `handles`
+/// (layerfs-project#290 R2). Works on read-only and writable sessions alike.
+pub fn postgresql_read_flight(
+    handles: &crate::PostgresHandles,
+    queries: &[TypedQuery<'_>],
+) -> Result<Vec<Result<Vec<postgres::Row>, BackendError>>, BackendError> {
+    handles
+        .storage
+        .session
+        .read_immutable(|tx| tx.typed_flight(queries))
 }
 
 /// The replies of one flight, and whether the session is still trusted.

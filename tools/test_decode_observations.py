@@ -73,7 +73,7 @@ class DecoderTests(unittest.TestCase):
         self.assertFalse(decoded[2]["complete"], "no footer means incomplete")
 
     def test_every_named_section_matches_its_source_width(self):
-        widths = {1: 15, 2: 17, 13: 58, 15: 47, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11}
+        widths = {1: 15, 2: 17, 13: 61, 15: 47, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11}
         for section, width in widths.items():
             self.assertEqual(len(decode_observations.SECTIONS[section][1]), width, section)
 
@@ -111,6 +111,31 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(decoded[9]["inode_page_ns"], 35)
         self.assertEqual(decoded[9]["backing_ns"], 46)
         self.assertNotIn("unnamed", decoded[9])
+
+    def test_immutable_cache_decodes_old_and_current_lengths(self):
+        # The 10-value layout predates Lane A counters (#288 A0); both stay
+        # decodable with older records lacking the 4 trailing names.
+        old = list(range(10))
+        new = list(range(14))
+        current = list(range(15))
+        lines = [
+            *group(10),
+            row(10, 10, 0, old),
+            *group(11),
+            row(11, 10, 0, new),
+            *group(12),
+            row(12, 10, 0, current),
+        ]
+        decoded = {g["call"]: g["sections"]["immutable_cache"] for g in decode_observations.decode(lines, {})}
+        self.assertEqual(decoded[10]["seeded_lengths"], 9)
+        for name in ["payload_batches", "payload_bytes", "speculative_unused_evictions", "metadata_redemands"]:
+            self.assertNotIn(name, decoded[10])
+        self.assertEqual(decoded[11]["payload_batches"], 10)
+        self.assertEqual(decoded[11]["payload_bytes"], 11)
+        self.assertEqual(decoded[11]["speculative_unused_evictions"], 12)
+        self.assertEqual(decoded[11]["metadata_redemands"], 13)
+        self.assertNotIn("metadata_batches", decoded[11])
+        self.assertEqual(decoded[12]["metadata_batches"], 14)
 
 
 if __name__ == "__main__":

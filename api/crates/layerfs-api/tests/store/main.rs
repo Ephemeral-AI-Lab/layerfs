@@ -9,6 +9,9 @@ mod projects;
 mod root;
 mod routes;
 mod stats;
+#[path = "../../../../../control/crates/layerfs-machine/tests/support/thread_limit.rs"]
+mod thread_limit;
+mod threads;
 mod transfer_crash;
 mod upgrade;
 mod upgrade_fresh;

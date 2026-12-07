@@ -315,8 +315,12 @@ fn configured_unix_then_tcp_fallback_preserves_saved_options() {
     };
     let parsed = postgres::Config::from_str(&f.selection.url).unwrap();
     let port = parsed.get_ports()[0];
+    // The fallback host is the configured server's, which need not be local.
+    let postgres::config::Host::Tcp(host) = &parsed.get_hosts()[0] else {
+        panic!("the test server must be reached over TCP");
+    };
     let mut conninfo = format!(
-        "host=/tmp/doctor-no-such-unix-socket,127.0.0.1 port={port},{port} user={} dbname={} sslmode=disable options='-c application_name=doctor_unix_fallback'",
+        "host=/tmp/doctor-no-such-unix-socket,{host} port={port},{port} user={} dbname={} sslmode=disable options='-c application_name=doctor_unix_fallback'",
         parsed.get_user().unwrap_or("postgres"),
         parsed.get_dbname().unwrap_or("postgres")
     );
@@ -335,7 +339,7 @@ fn configured_unix_then_tcp_fallback_preserves_saved_options() {
     );
     let mut random = f.selection.clone();
     random.url = conninfo::with_option(&random.url, "load_balance_hosts", "random");
-    random.url = conninfo::with_option(&random.url, "host", "127.0.0.1,127.0.0.1");
+    random.url = conninfo::with_option(&random.url, "host", &format!("{host},{host}"));
     let out = connection(&random, BINDING);
     assert!(
         has(&out, "store.connection.configuration", Outcome::Unknown),

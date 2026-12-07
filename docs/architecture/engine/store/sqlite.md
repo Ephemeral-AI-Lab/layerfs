@@ -214,7 +214,7 @@ wait for (#776 S4).
 
 | Rule | Source |
 | --- | --- |
-| A pass that cannot copy every frame leaves them valid; the next wake, the idle checkpoint or the last close copies them. Each wake is a new pass, never a retry. | [`checkpointer.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/checkpointer.rs) |
+| A pass that cannot copy every frame leaves them valid; the next wake, the idle checkpoint or the last close copies them. Each wake is a new pass, never a retry. Every pass runs under `catch_unwind`: a panic clears `pass` poison, records the failure and keeps the thread serving later wakes; `committed` records a disconnected wake channel instead of silently dropping it. | [`checkpointer.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/checkpointer.rs) |
 | A PASSIVE checkpoint takes no lock a writer needs, so it adds no `Busy`. | same |
 | Routine passes sync the Store file with plain `fsync` (`checkpoint_fullfsync=0` on the thread's connection). The idle TRUNCATE, `checkpoint_holding` and the last close run on the session's own connection with `checkpoint_fullfsync=1`, so on macOS a checkpoint there syncs with `F_FULLFSYNC` (owner, 2026-11-23: narrowed from every pass, which on the macOS host pushed `kept_node_closure`, `kept_objects_sort_files` and store-service `scale_lineage_cap` past the 120 s test ceiling; one sample each). Linux ignores both settings. | same |
 | **Remaining window (macOS only).** On macOS `fsync` does not flush the drive's write cache, so after a routine pass the copied pages may still sit only in that cache. Once a pass has copied every frame, the next write restarts the log over those frames; a power loss before the pages leave the cache can then lose database pages, not only the last commits. A later `F_FULLFSYNC` flushes the whole drive cache and closes the window, but SQLite syncs the Store file during a checkpoint only when that checkpoint copies at least one frame: an idle TRUNCATE or last close that finds every frame already copied truncates or deletes the log with no sync at all. Linux is unaffected. No power-loss guarantee is claimed for the Normal profile until layerfs-project#155 §7.5/§7.6 runs. | [`sqlite3.c`](https://sqlite.org/src/file/src/wal.c) `walCheckpoint` |
@@ -242,7 +242,7 @@ wait for (#776 S4).
 | --- | --- | --- |
 | `seal` | Consumes the sole session; never runs on a live shared Store (a daemon keeps its Store open across Saves and Commits). It holds the writer lane from its checkpoint to its sidecar check; a refused seal closes its connection under that same hold and then frees the lane. A compaction seals through the same steps under the lane it already holds (`seal_holding`); a refused compaction seal hands the lane back with its error instead of freeing it, so the run's cleanup writes under it, including the macOS refusal of a Store path that is a symbolic link or has a second hard link, but without the extent release below: its rename replaces the sealed file | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`lifecycle/seal.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal.rs) |
 | macOS extent release | Only in `seal`, never in a compaction. Unused extents past logical EOF move to a same-volume scratch (`F_TRANSFEREXTENTS`), which is removed; no logical byte is copied or truncated. APFS refuses the move with `ENOENT` for a file that was ever one side of a clone (`cp -c`, `clonefile`, `std::fs::copy`, a Finder duplicate; the origin as well as the copy, also after the other side is deleted or every byte is rewritten) and has blocks past its end. Measured on macOS 26.4.1 the refusal moves nothing, and the release checks that (same length and block count, empty scratch) before it removes the scratch and reports nothing released: the seal succeeds and the file keeps its allocation. Any other unknown result, or a refusal after which a block count changed, is `Uncertain` and keeps the scratch. The one module allowed `unsafe` | [`seal_allocation.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal_allocation.rs), [`file_control.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs) |
-| `snapshot` | One read transaction; the copy is written with the Store's own `synchronous` (NORMAL), never OFF; page size, `auto_vacuum`, `user_version` and `application_id` carry over; destination must not exist; a busy source is `Busy`, never retried; a failed copy may leave a file for the caller to remove | [`snapshot.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/snapshot.rs) |
+| `snapshot` | One read transaction; the copy is written with the Store's own `synchronous` (NORMAL), never OFF; page size, `auto_vacuum`, `user_version` and `application_id` carry over; destination must not exist; a busy source is `Busy`, never retried; the copy's thread is admitted before the copy starts, so one the OS refuses is `Refused { status: "Capacity" }` with no file written, where a copy thread that panicked is `Uncertain`; a failed copy may leave a file for the caller to remove | [`snapshot.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/snapshot.rs) |
 | Free-space guard | A pack batch must leave 64 MiB after counting its bytes twice (WAL, then file); metadata-only batches are not guarded | [`headroom.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/headroom.rs) |
 | `reclaim_space(pages)` | `1..=RECLAMATION_PAGE_LIMIT` (512) pages by `incremental_vacuum`, stepped in one short write until the free list is empty or the page budget is spent (SQLite 3.40 removes one page per statement, not `N`); only Stores created with `auto_vacuum=2` | [`reclamation.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/reclamation.rs) |
 
@@ -476,7 +476,7 @@ set in memory peaked at 1.73 GB.
 
 | Function | Returns | Source |
 | --- | --- | --- |
-| `read_heads(path)` | Sorted lines `stack <name> <head_layer_id>` and `branch <project> <name> <base_layer_id> <head_commit_id or ->` for live rows only, lowercase hex | [`heads.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/heads.rs) |
+| `read_heads(path)` | Sorted lines `stack <name> <head_layer_id>` and `branch <project> <name> <base_layer_id> <head_commit_id or ->`, and for a project with a `path_removed` marker `visibility <name> <digest>`; live rows only, lowercase hex | [`heads.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/heads.rs) |
 | `heads_digest(path)` | sha256 of those lines, each ending in `\n` | same |
 
 `read_heads` opens its own read-write but `query_only` connection, because
@@ -484,15 +484,22 @@ SQLite cannot open a WAL file read-only without a `-shm`. Its close may be
 SQLite's last, which checkpoints and removes `-wal`/`-shm`, so it holds the
 writer lane from before the open to after the close, as a writable session
 does (#776 C3, C4). It waits for the lane like any writer; a Store busy once
-the lane is held is reported, never retried. The heads change exactly when history changes, so
-the digest identifies a backup copy
-([Control: Backups](../../control/backups/README.md)). Both reads are filtered
-by the same §4.2 markers the catalog uses: a row named by `branch_retired`
-leaves no `branch` line, and a row named by `layer_stack_retired` leaves
-neither its `stack` line nor its Branches' lines. A soft removal is a marker,
-not a delete, so the base rows can still be present while the backup digest
-already names the visible history; `visibility_guard` scans inline SQL in
-`src` too, which is what holds `heads.rs` to that filter.
+the lane is held is reported, never retried. The lines change exactly when
+history changes or a project hides a path, so the digest identifies a backup
+copy ([Control: Backups](../../control/backups/README.md)). A hidden path
+(`project.hide_path`) moves no head: its project's `visibility` line is the
+sha256 of its marker rows (`path_key`, `path`, `frontier_serial`,
+`removed_ms`, in `path_key` order), hashed as one statement streams them, so
+the read gathers no marker. A project without a marker has no `visibility`
+line, and a marker is never removed, so a Store whose projects hide nothing
+keeps the digest a link recorded without these lines. All three reads are
+filtered by the same §4.2 markers the catalog uses: a row named by
+`branch_retired` leaves no `branch` line, and a row named by
+`layer_stack_retired` leaves neither its `stack` line nor its Branches'
+lines nor its `visibility` line. A soft removal is a marker, not a delete, so
+the base rows can still be present while the backup digest already names the
+visible history; `visibility_guard` scans inline SQL in `src` too, which is
+what holds `heads.rs` to that filter.
 
 ## Objects
 
@@ -665,16 +672,13 @@ It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 
 | Phase | What runs | Refusal |
 | --- | --- | --- |
-| (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire` | `InUse`; `Busy` |
+| (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire`; then the cancel watcher thread is admitted, before the transaction it guards | `InUse`; `Busy`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
 | `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 upgrades, 3 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); no live or uncertain `gc_intent` row; the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
 | `convert` | the chain: step 2 → 3 recognizes source (d) exactly (the recorded source equals the frozen one for its `user_version`, the recorded definition equals the live one, each live row is the frozen (d) row, variant `d`, or its position-migrated form, variant `d-appended`) and runs `ADD COLUMN attempt`, `CREATE UNIQUE INDEX commit_attempt`, `ignore_check_constraints=ON`, the two `writable_schema` CHECK rewrites, `writable_schema=RESET`, `user_version`, `store_policy`, `history_meta` (version, frozen schema-3 source, live definition), `ignore_check_constraints=OFF` | `Unsupported`, `Failed` |
 | `verify` | §7 on the same transaction: before values unchanged; the live rows equal the frozen target (the exact rows before with the attempt text after `history_serial`, the new CHECK versions and the index); the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
 | `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_read_only` and `open_diagnostic` with this build | after COMMIT only warnings |
 
-Any failure before COMMIT rolls back, closes the connection (never reused
-after a `writable_schema` change) and releases the lane. A cancel flag set
-before `commit` interrupts the running statement through the connection's
-interrupt handle and answers `Cancelled`; from `commit` on it is not read.
+Any failure or panic before COMMIT stops and joins the cancel watcher (via `Drop` guard inside the scope), rolls back, closes the connection (never reused after a `writable_schema` change) and releases the Writer lane in that order (`Cleanup` guard). A cancel flag set before `commit` interrupts the running statement through the connection's interrupt handle and answers `Cancelled`; from `commit` on it is not read.
 A test-only failpoint (`UpgradeRequest::failpoint`, statement `n` counted
 from `BEGIN` to `COMMIT`, 13 statements for step 2 → 3) stops the run, and
 with `LAYERFS_UPGRADE_CRASH_GATE` naming a Unix socket reports there and

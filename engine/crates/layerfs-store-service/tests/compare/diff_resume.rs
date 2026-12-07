@@ -213,3 +213,62 @@ fn a_resumed_walk_lists_what_the_whole_walk_lists_after_its_cursor() {
     }
     fixture.cleanup();
 }
+
+#[test]
+fn wide_planned_diff_resumes_at_the_same_rows_as_the_full_page() {
+    const WIDTH: usize = 160;
+    let fixture = Fixture::new("diff-wide-resume", |root| {
+        fs::create_dir(root.join("wide")).unwrap();
+        for index in 0..WIDTH {
+            fs::write(root.join(format!("wide/a{index:04}")), b"before\n").unwrap();
+        }
+        WIDTH + 1
+    });
+    fixture.fork("work");
+    let changed = (0..WIDTH)
+        .map(|index| write(&format!("/wide/a{index:04}"), "after\n"))
+        .collect();
+    let edited = head(&fixture.apply("work", changed));
+    let moves = (0..WIDTH)
+        .map(|index| {
+            SdkValue::map([
+                ("op", SdkValue::text("mv")),
+                ("from", SdkValue::text(format!("/wide/a{index:04}"))),
+                ("to", SdkValue::text(format!("/wide/z{index:04}"))),
+            ])
+        })
+        .collect();
+    let moved = head(&fixture.apply("work", moves));
+    for (from, to, files) in [
+        ("main", edited.as_str(), WIDTH),
+        (edited.as_str(), moved.as_str(), 2 * WIDTH),
+    ] {
+        let whole = pages(&fixture, from, to, 1000);
+        // Renames may also record a directory metadata change. Include that
+        // row in the cursor oracle and check the file count independently.
+        let paths = whole.iter().map(|row| row.get_text("path").unwrap());
+        assert!(paths
+            .clone()
+            .all(|path| path == "/wide" || path.starts_with("/wide/")));
+        assert_eq!(
+            paths.filter(|path| path.starts_with("/wide/")).count(),
+            files
+        );
+        let count = whole.len();
+        for index in [0, count / 2 - 1, count / 2, count - 1, count] {
+            let cursor = index.checked_sub(1).map_or(SdkValue::Null, |previous| {
+                whole[previous].get("path").unwrap().clone()
+            });
+            let page = super::commit_diff(&fixture, from, to, 1, &cursor, false);
+            let expected = whole.get(index).map_or(&[][..], std::slice::from_ref);
+            assert_eq!(items(&page), expected);
+            let next = if index + 1 < count {
+                expected[0].get("path").unwrap()
+            } else {
+                &SdkValue::Null
+            };
+            assert_eq!(page.get("next").unwrap_or(&SdkValue::Null), next);
+        }
+    }
+    fixture.cleanup();
+}

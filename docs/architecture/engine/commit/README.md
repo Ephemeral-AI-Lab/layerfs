@@ -154,6 +154,7 @@ the work counted and the release error that stopped the sequence
 | Definite, settled, owners released | `Idle` | Admitted | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | Published, then install or a release failed | `LocalFailure` | Its one resolution first (below); unresolved, refused: code `Unknown`, phase `admission`; the daemon keeps `published`, the SDK refusal does not carry it | [`resolve.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/resolve.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
 | Uncertain (`CommitFailure::uncertain()`) | `Uncertain` | As above | [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
+| Control reply lost: the daemon expired or reclaimed the request, or the socket closed, before the reply was delivered ([Daemon](../daemon/README.md#connections)) | `Committing` while running; the Commit route settles the entry per the rows above before building and attempting to deliver the reply | While `Committing`: `Busy` for another Commit, a discarding or clean unmount, or a force unmount; `Dirty` for an unmount without `discard` while uncommitted or captured changes exist. Once settled before reply delivery, admitted or one `resolve_retained` first (below), never a retry | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`resolve.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/resolve.rs), [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs), [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
 
 `CommitFailure::uncertain()` depends on the phase. `commit_branch` is the
 only write that publishes, so before the `Publish` phase nothing in history
@@ -265,7 +266,7 @@ the reason), and the custody stays.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| Second Commit on the same Workspace | `CommitError::InFlight` (control code `Busy`) | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
+| Second Commit on the same Workspace, including while an earlier admitted Commit is still `Committing` after its caller lost its reply | Control code `Busy`: `CommitError::InFlight`, or admission `Workspace control operation active` (which also refuses a force unmount or a discarding or clean unmount meanwhile, after any non-`discard` `dirty` check) | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
 | A capture already held | `OverlayError::CaptureInFlight` | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | Captured page | `PAGE_ROWS` = 1,024 rows | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | Head moved again after the merge | Up to `LANE_MERGE_PATHS` = 1,024 serials merged in the lane, else `CommitError::LaneMerge { paths, limit }`; nothing published | [`merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
@@ -283,8 +284,7 @@ the reason), and the custody stays.
 | A fused request too large for one message | `Fused::Overflow`, nothing sent: the tail and the hints are published first, then the Commit alone is attempted fused | [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs) |
 | New bindings past one hint transaction (4,096 rows) | The tail is published, then every binding recorded, then the Commit alone is attempted fused; no hint row precedes its objects | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`hints.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/hints.rs) |
 
-No total file, edit or Commit size cap exists: captured input is paged and
-construction state lives in indexed operation records.
+No total file, edit or Commit size cap exists: captured input is paged and construction state lives in indexed operation records.
 
 ## Demonstration
 

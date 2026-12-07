@@ -838,3 +838,115 @@ fn range_cursor_keeps_active_wave_hits_when_the_page_cache_fills() {
     .unwrap();
     assert_eq!(out, expected);
 }
+
+#[test]
+fn whole_read_and_digest_keep_mapping_hits_when_the_cache_fills() {
+    use layerfs_content::file::content_digest;
+    use layerfs_content::file::mapping::{decode_node, ExtentNode, READ_NAVIGATION_WAVE};
+    use std::io::{self, Write};
+
+    const CHUNK_BYTES: usize = 32 * 1024;
+    const LEAF_BYTES: usize = 4 * 1024 * 1024;
+    const LEAVES: usize = 66;
+
+    // The first 64 leaves fill the 64-page cache (root plus 63 unique
+    // leaves). The last wave needs one cached leaf and one uncached leaf.
+    let mut tags: Vec<u8> = (0..LEAVES as u8).collect();
+    tags[32] = tags[0];
+    tags[64] = tags[0];
+    assert_eq!(READ_NAVIGATION_WAVE, 32);
+    assert_eq!(READ_NAVIGATION_CACHE_PAGES, 64);
+    assert_eq!(MAX_ENTRIES * CHUNK_BYTES, LEAF_BYTES);
+
+    let policy = ConstructionPolicy::frozen_default();
+    let mut store = MemoryStore::new();
+    let mut builder = ExtentBuilder::new(&policy.capacities());
+    for &tag in &tags {
+        builder
+            .push_repeated_chunk(&[tag; CHUNK_BYTES], MAX_ENTRIES as u64, &mut store)
+            .unwrap();
+    }
+    let build = builder.finish(&mut store).unwrap();
+    let root = emit_file_state(&mut store, build.root.unwrap()).unwrap();
+    let state = decode_file_state(store.canonical(root).unwrap()).unwrap();
+    assert_eq!(state.logical_len, (LEAVES * LEAF_BYTES) as u64);
+    let ExtentNode::Branch { children, .. } =
+        decode_node(store.canonical(state.mapping_root).unwrap()).unwrap()
+    else {
+        panic!("expected a root with 66 leaves");
+    };
+    assert_eq!(children.len(), LEAVES);
+    assert_eq!(children[32].child_object_id, children[0].child_object_id);
+    assert_eq!(children[64].child_object_id, children[0].child_object_id);
+
+    let mut range = Vec::new();
+    let mut expected = blake3::Hasher::new();
+    for (leaf, &tag) in tags.iter().enumerate() {
+        range.clear();
+        let from = (leaf * LEAF_BYTES) as u64;
+        disabled_scope(|scope| {
+            read_range(
+                &store,
+                root,
+                from..from + LEAF_BYTES as u64,
+                &mut range,
+                scope.child("read"),
+            )
+        })
+        .unwrap();
+        assert_eq!(range.len(), LEAF_BYTES);
+        assert!(range.iter().all(|&byte| byte == tag), "leaf {leaf}");
+        expected.update(&range);
+    }
+    drop(range);
+
+    struct Verify<'a> {
+        tags: &'a [u8],
+        bytes: usize,
+    }
+
+    impl Write for Verify<'_> {
+        fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+            let len = bytes.len();
+            while !bytes.is_empty() {
+                let count = bytes.len().min(LEAF_BYTES - self.bytes % LEAF_BYTES);
+                let leaf = self.bytes / LEAF_BYTES;
+                assert!(bytes[..count].iter().all(|&byte| byte == self.tags[leaf]));
+                self.bytes += count;
+                bytes = &bytes[count..];
+            }
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut whole = Verify {
+        tags: &tags,
+        bytes: 0,
+    };
+    let work = disabled_scope(|scope| read_all(&store, root, &mut whole, scope.child("read")))
+        .expect("whole read across the cache boundary");
+    assert_eq!(whole.bytes as u64, state.logical_len);
+    assert_eq!(work.nodes_read, 65, "root and 64 unique leaves");
+    assert_eq!(work.max_node_batch as usize, READ_NAVIGATION_WAVE);
+
+    let digest =
+        disabled_scope(|scope| content_digest(&store, root, scope.child("digest"))).unwrap();
+    assert_eq!(digest, (*expected.finalize().as_bytes(), state.logical_len));
+
+    assert!(store.remove(children[65].child_object_id));
+    let from = state.logical_len - LEAF_BYTES as u64;
+    let missing = disabled_scope(|scope| {
+        read_range(
+            &store,
+            root,
+            from..state.logical_len,
+            &mut io::sink(),
+            scope.child("read"),
+        )
+    });
+    assert_eq!(missing.unwrap_err(), ContentError::MissingObject);
+}

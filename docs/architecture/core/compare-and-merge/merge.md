@@ -83,6 +83,12 @@ repeats avoid expanding the full rule list. Matching starts with the highest
 priority rule and stops at the first match, including a negation.
 [`Rules::load` and `matching`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs)
 
+An unanchored pattern confined to one component checks the basename for a
+whole-path glob, or checks components in order for an inherited rule. The
+general matcher seeds the eligible starts together and advances two state
+rows once per token. A single `*` propagates state forward only within a
+component, while `**` can cross a separator.
+
 ## Places and names
 
 A move follows its serial: an edit inside a directory one side moved lands

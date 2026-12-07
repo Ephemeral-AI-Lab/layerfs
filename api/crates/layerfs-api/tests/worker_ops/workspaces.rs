@@ -26,6 +26,7 @@ fn t(text: &str) -> SdkValue {
 fn sandbox(home: &Path) {
     let record = SdkValue::map([
         ("name", t("sb")),
+        ("layout", SdkValue::Int(4)),
         ("machine", t("box")),
         ("id", t("runtime-1")),
         (
@@ -66,6 +67,19 @@ fn listed(daemon: &SdkValue) -> Vec<String> {
     }
 }
 
+fn record_worker(home: &Path, listener: &TcpListener) {
+    let address = listener.local_addr().unwrap();
+    let record = SdkValue::map([
+        ("name", t("box")),
+        ("platform", t("lima")),
+        ("vm_name", t("layerfs-00000000-box")),
+        ("state", t("running")),
+    ]);
+    write_record(&paths::machine_record(home, "box"), &record).unwrap();
+    let worker = SdkValue::map([("address", t(&address.to_string())), ("secret", t(SECRET))]);
+    write_record(&paths::worker_record(home, "box"), &worker).unwrap();
+}
+
 #[test]
 fn the_worker_lists_a_sandbox_s_workspaces_and_a_busy_one_leaves_them_not_listed() {
     let scratch =
@@ -79,16 +93,7 @@ fn the_worker_lists_a_sandbox_s_workspaces_and_a_busy_one_leaves_them_not_listed
     // machine `box`, recorded running (so its Sandbox is not blocked), and
     // its worker: this build's server on `root`, in this process
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let record = SdkValue::map([
-        ("name", t("box")),
-        ("platform", t("lima")),
-        ("vm_name", t("layerfs-00000000-box")),
-        ("state", t("running")),
-    ]);
-    write_record(&paths::machine_record(&home, "box"), &record).unwrap();
-    let worker = SdkValue::map([("address", t(&address.to_string())), ("secret", t(SECRET))]);
-    write_record(&paths::worker_record(&home, "box"), &worker).unwrap();
+    record_worker(&home, &listener);
     let served = root.clone();
     std::thread::spawn(move || {
         layerfs_api::worker::serve::serve(listener, SECRET.to_owned(), served)
@@ -155,4 +160,91 @@ fn the_worker_lists_a_sandbox_s_workspaces_and_a_busy_one_leaves_them_not_listed
     });
     assert_eq!(listed(&tree(&home, &daemon, true).unwrap()), ["sb:w1"]);
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn workspace_list_reports_the_actual_worker_failure() {
+    use layerfs_machine::route::{read_frame, write_frame, Hello};
+    use layerfs_workspace::list::{list, ListRequest, OP};
+    use std::io::Read;
+
+    let home =
+        std::env::temp_dir().join(format!("workspace-list-transport-{}", std::process::id()));
+    layerfs_home::disk::private_dir(&home).unwrap();
+    layerfs_home::disk::open(&home).unwrap();
+    sandbox(&home);
+    for reason in ["lost", "timeout", "busy", "refused"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        record_worker(&home, &listener);
+        listener.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(4);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(error) => panic!("worker accept: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(12)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut socket).unwrap().unwrap().get_text("secret"),
+                Some(SECRET)
+            );
+            write_frame(&mut socket, &Hello::own().to_frame()).unwrap();
+            assert_eq!(
+                read_frame(&mut socket).unwrap().unwrap().get_text("op"),
+                Some(OP)
+            );
+            match reason {
+                "lost" => {}
+                "timeout" => assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0),
+                _ => {
+                    let code = if reason == "busy" {
+                        "Busy"
+                    } else {
+                        "Unavailable"
+                    };
+                    let refusal = SdkValue::map([
+                        ("code", t(code)),
+                        ("message", t("could not reserve in time")),
+                    ]);
+                    write_frame(&mut socket, &SdkValue::map([("refused", refusal)])).unwrap();
+                }
+            }
+        });
+        let page = list(
+            &home,
+            &ListRequest {
+                sandbox: Some("sb".to_owned()),
+                ..ListRequest::default()
+            },
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let Some(SdkValue::List(skipped)) = page.get("not_listed") else {
+            panic!("{page:?}");
+        };
+        assert_eq!(skipped.len(), 1, "{page:?}");
+        assert_eq!(skipped[0].get_text("sandbox"), Some("sb"));
+        assert_eq!(skipped[0].get_text("reason"), Some(reason), "{page:?}");
+        if matches!(reason, "busy" | "refused") {
+            assert_eq!(
+                skipped[0].get_text("message"),
+                Some("could not reserve in time")
+            );
+        }
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }

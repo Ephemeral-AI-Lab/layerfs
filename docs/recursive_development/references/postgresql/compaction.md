@@ -1,4 +1,4 @@
-# Compaction: soft removal during work, hard removal in a quiet window
+# Compaction: soft removal, and hard removal only when the owner asks
 
 > **Status:** Current general guide. Part of the
 > [`layerfs-recursive-development`](../../SKILL.md) skill. From the 2.0.0
@@ -30,10 +30,15 @@ holds frees almost nothing. In the lab, after syncing merged work into
 `main`, removing about 13 task Branches left 2.16 MB of dead bytes, and the
 compaction freed 0.
 
-## During work: remove softly and often
+## During work: keep Branches, discard throwaway output
 
-- **Branches.** Remove finished task, piece, `-pub`, sync and push Branches
-  as soon as they are done (`branch remove`).
+- **Branches.** Keep finished task, piece, probe, measurement and build
+  Branches as the record (owner, 2026-12-06); remove one only when the owner
+  asks. A removed Branch stays recoverable until the next compaction: fork
+  a new Branch from its head Commit (the old name stays taken). The
+  plumbing Branches that [sync-and-publish.md](sync-and-publish.md) removes
+  in its own steps (`sync-`, `-pub`, `push-`, `pr-`) copy content held
+  elsewhere and are not records; their removal stays soft.
 - **Build output.** End a build Workspace whose remaining output is
   throwaway with `workspace unmount --discard`
   ([rust.md](rust.md#in-a-sandbox)).
@@ -44,6 +49,9 @@ compaction freed 0.
   Branch only keeps its bytes until the next compaction.
 
 ## Hard removal: `store compact` in a quiet window
+
+Compaction runs only when the owner asks (owner, 2026-12-06): it makes
+every earlier `branch remove` permanent.
 
 `store compact` is refused `InUse` while any Workspace of the Store is
 mounted, by any agent, in any project. On a shared Store it therefore never

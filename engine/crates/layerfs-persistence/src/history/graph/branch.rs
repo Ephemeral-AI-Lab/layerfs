@@ -20,7 +20,7 @@ use layerfs_history::records::{
 use layerfs_history::{ContextTarget, NamedSnapshot, NodeRecord, ReadContext};
 
 use super::super::statement::rows::{
-    branch_row, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
+    branch_row, branch_row_at, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
 };
 use crate::backend::seam::{Record as Row, Value};
 use layerfs_content::ObjectId;
@@ -466,6 +466,50 @@ pub(crate) fn branches_from(
         params![stack.as_slice(), from.to_owned(), i64::from(limit)],
         branch_row,
     )
+}
+
+const BRANCH_FROM_PAGE_CHECKED: &str = "branch_from_page_checked";
+const BRANCH_NEXT_PAGE_CHECKED: &str = "branch_next_page_checked";
+
+/// PostgreSQL single-statement [`branches_from`] (layerfs-project#290 R2):
+/// checks stack visibility and reads the ordered Branch page in one fenced
+/// autocommit snapshot, avoiding `BEGIN`/`COMMIT` round trips.
+pub(crate) fn branches_from_checked(
+    tx: &Transaction<'_>,
+    stack: LayerStackId,
+    from: &str,
+    inclusive: bool,
+    limit: u16,
+) -> HistoryResult<Vec<BranchRecord>> {
+    if limit == 0 || limit > layerfs_history::records::MAXIMUM_PAGE_RECORDS {
+        return Err(HistoryError::InvalidInput("page limit"));
+    }
+    let statement = if inclusive {
+        BRANCH_FROM_PAGE_CHECKED
+    } else {
+        BRANCH_NEXT_PAGE_CHECKED
+    };
+    let rows = tx.query(
+        statement,
+        params![stack.as_slice(), from.to_owned(), i64::from(limit)],
+    )?;
+    let mut stack_found = false;
+    let mut records = Vec::new();
+    for row in rows {
+        let kind = cell::<i64>(&row, 0)?;
+        match kind {
+            0 => stack_found = true,
+            1 => records.push(branch_row_at(&row, 1)?),
+            _ => return Err(HistoryError::Integrity("branch page row")),
+        }
+    }
+    if !stack_found {
+        return Err(HistoryError::Missing(Missing::LayerStack));
+    }
+    // The generation fence wraps the query in a join. Its input has already
+    // selected the bounded page in the index's C collation.
+    records.sort_unstable_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    Ok(records)
 }
 
 /// Creates one Branch that shares the selected ancestry.

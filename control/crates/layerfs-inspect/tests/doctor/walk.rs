@@ -1,6 +1,8 @@
 //! Walk: dependencies and blocking, rollup, order of parallel results,
 //! the at-most-4 machines at once, `doctor.sandbox` answers, cancel and
-//! progress, through a fake seam (layerfs-project#227 §1.2, §2.2, §8.1).
+//! progress, through a fake seam (layerfs-project#227 §1.2, §2.2, §8.1);
+//! machines no thread walks, under a real kernel refusal.
+use crate::thread_limit;
 use layerfs_home::reply::events::Events;
 use layerfs_inspect::doctor::answer::{self, FailOn};
 use layerfs_inspect::doctor::probe::{Options, Probe};
@@ -802,4 +804,88 @@ fn one_progress_event_per_finished_node_in_order() {
     assert_eq!(last.get_text("workspace"), Some("s:w"));
     assert_eq!(last.get_text("status"), Some("error"));
     assert_eq!(last.get_text("check"), Some("workspace.root"));
+}
+
+// ---- a thread the OS refused ----
+
+/// In the copy: the walk under the limit, then the same once the limit is
+/// gone.
+fn machines_copy(copy: &thread_limit::Copy) {
+    let fake = three_machines();
+    copy.ready();
+    let (report, events) = walk(&fake, "home", true);
+    copy.limited(format!(
+        "{} probed={} events={}",
+        machines(&report),
+        fake.probed().len(),
+        events.len()
+    ));
+    let (report, events) = walk(&fake, "home", true);
+    copy.restored(format!(
+        "{} probed={} events={}",
+        machines(&report),
+        fake.probed().len(),
+        events.len()
+    ));
+}
+
+/// A home with three machines, each with a worker.
+fn three_machines() -> Fake {
+    let mut fake = Fake::default();
+    fake.add(None, node("home", &[]));
+    for name in ["one", "two", "three"] {
+        let machine = format!("machine:{name}");
+        fake.add(Some("home"), node(&machine, &[]))
+            .add(Some(&machine), node(&format!("worker:{name}"), &[&machine]));
+    }
+    fake
+}
+
+/// The home's three machines, each its status (and reason when it has no
+/// verdict), then how many of their workers were walked.
+fn machines(report: &Report) -> String {
+    let mut said = Vec::new();
+    let mut workers = 0;
+    for name in ["one", "two", "three"] {
+        let machine = find(&report.root, &format!("machine:{name}"));
+        said.push(match &machine.verdict.reason {
+            Some(reason) => format!("{:?}:{reason:?}", machine.verdict.status),
+            None => format!("{:?}", machine.verdict.status),
+        });
+        workers += usize::from(walked(&report.root, &format!("worker:{name}")));
+    }
+    format!("machines={} workers={workers}", said.join(","))
+}
+
+#[test]
+fn thread_limit_machines_no_thread_walks_are_not_checked_busy_and_walked_once_threads_are_admitted()
+{
+    if let Some(copy) = thread_limit::copy("doctor-machines") {
+        return machines_copy(&copy);
+    }
+    let token = std::env::temp_dir().join(format!("layerfs-doctor-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&token).unwrap();
+    let Some(mut parent) = thread_limit::Parent::start(
+        "doctor-machines",
+        "walk::thread_limit_machines_no_thread_walks_are_not_checked_busy_and_walked_once_threads_are_admitted",
+        &token,
+    ) else {
+        eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
+        let _ = std::fs::remove_dir_all(&token);
+        return;
+    };
+    parent.deny();
+    let line = parent.limited();
+    assert_eq!(
+        line,
+        "machines=NotChecked:Busy,NotChecked:Busy,NotChecked:Busy workers=0 probed=1 events=4",
+        "{line}"
+    );
+    let line = parent.restored();
+    assert_eq!(
+        line, "machines=Ok,Ok,Ok workers=3 probed=8 events=7",
+        "{line}"
+    );
+    parent.finish();
+    let _ = std::fs::remove_dir_all(&token);
 }

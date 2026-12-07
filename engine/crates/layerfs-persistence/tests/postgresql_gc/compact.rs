@@ -1098,6 +1098,336 @@ fn a_rebuild_writes_the_build_and_cleanup_phases_to_the_op() {
     clean(&schema.open());
 }
 
+/// The fixture server uses local commit for setup and a configured synchronous
+/// standby. The harness runs this once with the standby down and again with
+/// it streaming under a differently cased application_name.
+#[test]
+fn synchronous_preflight_runs_before_admission() {
+    let Ok(expectation) = std::env::var("LAYERFS_TEST_POSTGRES_SYNC_EXPECT") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_SYNC_EXPECT is unset");
+        return;
+    };
+    let Some(url) = url() else { return };
+    let mut schema = Schema::new(&url, "sync_preflight");
+    let initial = schema.create();
+    let before = generation(&initial);
+    drop(initial);
+    schema.selection.synchronous_commit = layerfs_persistence::SynchronousCommit::On;
+    let handles = schema.open();
+    let outcome = handles.compact(&request(101));
+    match expectation.as_str() {
+        "down" => {
+            assert!(matches!(
+                outcome,
+                Err(layerfs_history::HistoryError::BusyOp(op))
+                    if op.phase.as_deref() == Some("mark") && op.op == "65".repeat(16)
+            ));
+            assert!(compaction_intents(&handles, &schema).is_empty());
+            let lock_is_free: bool = schema
+                .client()
+                .query_one(
+                    "SELECT pg_try_advisory_lock($1)",
+                    &[&store_advisory_key(&schema.binding)],
+                )
+                .unwrap()
+                .get(0);
+            assert!(lock_is_free);
+        }
+        "up" => assert_eq!(outcome.unwrap().path, CompactPath::None),
+        other => panic!("expected 'down' or 'up', got {other}"),
+    }
+    assert_eq!(db_generation(&schema), before);
+    assert_settled(&schema, 101);
+}
+
+/// Runs on the isolated live-replication fixture only. Change eligibility
+/// at the swap observer after the build has committed with a healthy quorum.
+#[test]
+fn a_standby_lost_before_swap_preserves_recovery() {
+    if std::env::var("LAYERFS_TEST_POSTGRES_SYNC_EXPECT").as_deref() != Ok("up") {
+        eprintln!("NOT_RUN: this test changes the dedicated fixture's standby configuration");
+        return;
+    }
+    let Some(url) = url() else { return };
+    let mut schema = Schema::new(&url, "standby_swap");
+    let initial = schema.create();
+    let before = generation(&initial);
+    let live = filesystem_root(&initial, 1);
+    initialize(&initial, 1, live);
+    let _dead = whole_file(&initial, b"a pack the recovered compaction discards");
+    drop(initial);
+
+    let mut admin = schema.client();
+    let original: String = admin
+        .query_one(
+            "SELECT quote_literal(current_setting('synchronous_standby_names'))",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let configure = |admin: &mut postgres::Client, setting: &str, healthy: bool| {
+        admin
+            .batch_execute(&format!(
+                "ALTER SYSTEM SET synchronous_standby_names = {setting}"
+            ))
+            .unwrap();
+        admin.query_one("SELECT pg_reload_conf()", &[]).unwrap();
+        for _ in 0..100 {
+            let ready: bool = admin
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_replication \
+                     WHERE state='streaming' AND sync_state IN ('sync','quorum'))",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            if ready == healthy {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("synchronous standby availability did not change");
+    };
+    schema.selection.synchronous_commit = layerfs_persistence::SynchronousCommit::On;
+    let handles = schema.open();
+    let refused = handles.compact_observed(&request(105), &mut |phase| {
+        if phase == "swap" {
+            configure(&mut admin, "'FIRST 1 (unavailable235)'", false);
+        }
+    });
+    configure(&mut admin, &original, true);
+    assert!(matches!(
+        refused,
+        Err(layerfs_history::HistoryError::BusyOp(op)) if op.phase.as_deref() == Some("swap")
+    ));
+    assert_eq!(db_generation(&schema), before);
+    assert_eq!(schema.count("gc_op"), 1);
+    assert_eq!(schema.count("gc_intent"), 1);
+    drop(handles);
+    let recovered = schema.open().compact(&request(106)).unwrap();
+    assert_eq!(recovered.generation_after, before + 1);
+    assert_settled(&schema, 106);
+}
+
+fn compact_status_while_blocked(
+    schema: &Schema,
+    admin: &mut postgres::Client,
+) -> Option<layerfs_persistence::CompactStatus> {
+    let pid: i32 = admin
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    for _ in 0..160 {
+        let blocked: bool = admin
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                &[&pid],
+            )
+            .unwrap()
+            .get(0);
+        if blocked {
+            return layerfs_persistence::postgresql_compact_status(
+                &schema.url,
+                &schema.selection.schema,
+            )
+            .unwrap()
+            .map(|op| op.status());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    None
+}
+
+#[test]
+fn live_status_distinguishes_an_in_flight_compaction_release() {
+    let Some(url) = url() else { return };
+    let mut schema = Schema::new(&url, "release_status");
+    schema.selection.lock_timeout_ms = 5_000;
+    let handles = schema.create();
+    let mut admin = schema.client();
+    let key = store_advisory_key(&schema.binding) ^ 1;
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION gate_release() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                 PERFORM pg_advisory_xact_lock({key}::bigint);
+                 RAISE EXCEPTION USING ERRCODE='55P03', MESSAGE='release refused';
+               END $$;
+             CREATE TRIGGER gate_release BEFORE DELETE ON gc_intent
+               FOR EACH ROW EXECUTE FUNCTION gate_release();"
+        ))
+        .unwrap();
+    admin
+        .query_one("SELECT pg_advisory_lock($1)", &[&key])
+        .unwrap();
+    let worker = std::thread::spawn(move || {
+        let result = handles.compact(&request(107));
+        (handles, result)
+    });
+    let live = compact_status_while_blocked(&schema, &mut admin);
+    admin
+        .query_one("SELECT pg_advisory_unlock($1)", &[&key])
+        .unwrap();
+    let (handles, refusal) = worker.join().unwrap();
+    let in_flight = live.expect("finalizer waited on the fixture's gate");
+    assert_eq!(in_flight.state, "busy");
+    assert_eq!(in_flight.phase, "cleanup");
+    assert_eq!(refusal.unwrap_err(), layerfs_history::HistoryError::Busy);
+
+    // Keep the same backend alive and prove unrelated SQL cannot make the
+    // returned release appear to be in flight again.
+    admin
+        .batch_execute("BEGIN; LOCK TABLE branch IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let ordinary_read = std::thread::spawn(move || handles.history.branch(branch_id(1)));
+    let returned = compact_status_while_blocked(&schema, &mut admin);
+    admin.batch_execute("COMMIT").unwrap();
+    ordinary_read.join().unwrap().unwrap();
+    assert_eq!(
+        returned.expect("unrelated query blocked").state,
+        "unresolved"
+    );
+}
+
+#[test]
+fn live_status_names_the_recovery_backend_after_the_original_intent_is_gone() {
+    let Some(url) = url() else { return };
+    let mut schema = Schema::new(&url, "release_status_resume");
+    schema.selection.lock_timeout_ms = 5_000;
+    let first = schema.create();
+    let before = generation(&first);
+    let live = filesystem_root(&first, 1);
+    initialize(&first, 1, live);
+    let _dead = whole_file(&first, b"a pack collected by the resumed status fixture");
+    assert!(matches!(
+        first.compact(&request_at(108, CompactFailpoint::PostgresAfterSwap)),
+        Err(layerfs_history::HistoryError::UnknownOutcome)
+    ));
+    drop(first);
+    assert_eq!(schema.count("gc_intent"), 0);
+    let recovering = schema.open();
+    let mut admin = schema.client();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE gc_intent IN SHARE MODE")
+        .unwrap();
+    let worker = std::thread::spawn(move || recovering.compact(&request(109)));
+    let live = compact_status_while_blocked(&schema, &mut admin);
+    admin.batch_execute("COMMIT").unwrap();
+    let receipt = worker.join().unwrap().unwrap();
+    let in_flight = live.expect("recovery waited on the finalizer SQL");
+    assert_eq!(in_flight.state, "busy");
+    assert_eq!(in_flight.phase, "cleanup");
+    assert_eq!(receipt.generation_after, before + 1);
+    assert_settled(&schema, 109);
+}
+
+#[test]
+fn compaction_release_refusals_keep_the_round_recoverable() {
+    use layerfs_persistence::PostgresCompactError;
+
+    let Some(url) = url() else { return };
+    for (tag, rebuild, resumed) in [
+        ("release_mark", false, false),
+        ("release_rebuild", true, false),
+        ("release_resume", true, true),
+    ] {
+        let schema = Schema::new(&url, tag);
+        let handles = schema.create();
+        let before = generation(&handles);
+        if rebuild {
+            let live = filesystem_root(&handles, 1);
+            initialize(&handles, 1, live);
+            let _dead = whole_file(&handles, b"a pack the release test collects");
+        }
+        schema
+            .client()
+            .batch_execute(
+                "CREATE SEQUENCE release_attempts;
+                 CREATE FUNCTION refuse_compaction_release() RETURNS trigger
+                   LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+                   BEGIN
+                     PERFORM nextval('release_attempts');
+                     RAISE EXCEPTION USING ERRCODE='55P03', MESSAGE='intent release refused';
+                   END $$;
+                 CREATE TRIGGER refuse_compaction_release BEFORE DELETE ON gc_intent
+                   FOR EACH ROW WHEN (OLD.kind = 'compaction')
+                   EXECUTE FUNCTION refuse_compaction_release();",
+            )
+            .unwrap();
+
+        if resumed {
+            let stopped = handles.compact(&request_at(102, CompactFailpoint::PostgresAfterSwap));
+            assert!(matches!(
+                stopped,
+                Err(layerfs_history::HistoryError::UnknownOutcome)
+            ));
+        }
+        let op = if resumed { 103 } else { 102 };
+        let failure = handles
+            .compact_with_release_status(&request(op), &mut |_| {})
+            .unwrap_err();
+        let after = before + u64::from(rebuild);
+        assert_eq!(
+            failure,
+            PostgresCompactError::Release {
+                op_id: [102; 16],
+                generation: after,
+                error: layerfs_history::HistoryError::Busy,
+            },
+            "{tag}"
+        );
+        assert_eq!(db_generation(&schema), after, "{tag}");
+        assert_eq!(schema.count("gc_op"), 1, "{tag}");
+        assert_eq!(schema.count("gc_intent"), 1, "{tag}");
+        let key_is_free: bool = schema
+            .client()
+            .query_one(
+                "SELECT pg_try_advisory_lock($1)",
+                &[&store_advisory_key(&schema.binding)],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            !key_is_free,
+            "{tag}: a refused release keeps the exclusive key"
+        );
+        assert_eq!(
+            schema.scalar("SELECT last_value FROM {s}.release_attempts"),
+            if resumed { 2 } else { 1 },
+            "{tag}: exactly one release attempt per call"
+        );
+        let totals_before_recovery = totals(&schema);
+        schema
+            .client()
+            .batch_execute("DROP TRIGGER refuse_compaction_release ON gc_intent")
+            .unwrap();
+        drop(handles);
+
+        let mut phases = Vec::new();
+        let receipt = schema
+            .open()
+            .compact_with_release_status(&request(104), &mut |phase| phases.push(phase))
+            .unwrap();
+        assert_eq!(
+            phases,
+            ["cleanup"],
+            "{tag}: recovery only releases the settled intent"
+        );
+        let path = if rebuild {
+            CompactPath::Rebuild
+        } else {
+            CompactPath::None
+        };
+        assert_eq!(receipt.path, path, "{tag}");
+        assert_eq!(receipt.generation_before, before, "{tag}");
+        assert_eq!(receipt.generation_after, after, "{tag}");
+        assert_eq!(totals(&schema), totals_before_recovery, "{tag}");
+        assert_settled(&schema, 104);
+        clean(&schema.open());
+    }
+}
+
 #[test]
 fn a_lost_swap_reply_is_resumed_by_the_next_compact() {
     let Some(url) = url() else { return };

@@ -98,11 +98,12 @@ impl Session {
         }
         let mut lane = self.lane.lock().map_err(|_| BackendError::Unknown)?;
         if lane.is_none() {
+            let started = std::time::Instant::now();
             self.lane_work.add(1, 0);
-            *lane = Some(LaneConnection {
-                client: self.connector.connect()?,
-                xid: None,
-            });
+            let client = self.connector.connect()?;
+            self.lane_work
+                .add_connect_ns(started.elapsed().as_nanos() as u64);
+            *lane = Some(LaneConnection { client, xid: None });
         }
         let connection = lane.as_mut().ok_or(BackendError::Unknown)?;
         self.lane_work.add(0, 1);

@@ -16,6 +16,57 @@ use std::time::Duration;
 static REAPER_STARTED: OnceLock<()> = OnceLock::new();
 static START_REAPER: Mutex<()> = Mutex::new(());
 
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("reaper panicked")
+        .to_owned()
+}
+
+fn record_reaper_failure(what: &str, panic: &(dyn std::any::Any + Send)) {
+    let message = format!("{what}: {}", panic_message(panic));
+    let _ = writeln!(io::stderr(), "layerfs store reaper: panic in {message}");
+    #[cfg(feature = "store-fault")]
+    crate::admin::fault::record_reaper_failure(message);
+}
+
+fn run_reap_step(what: &str, step: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        OPEN.clear_poison();
+        record_reaper_failure(what, &*panic);
+    }
+}
+
+fn reaper_idle() -> Duration {
+    #[cfg(feature = "store-fault")]
+    if let Some(idle) = crate::admin::fault::reaper_idle_override() {
+        return idle;
+    }
+    IDLE
+}
+
+fn reap_tick() {
+    let idle = reaper_idle();
+    run_reap_step("store cache", || {
+        close_idle(idle);
+    });
+    run_reap_step("postgresql reader", || {
+        crate::backend::postgresql::reader::close_idle(idle);
+    });
+    run_reap_step("postgresql pool", || {
+        crate::backend::postgresql::pool::close_idle(idle);
+    });
+}
+
+fn wait_reaper_tick() {
+    #[cfg(feature = "store-fault")]
+    crate::admin::fault::reaper_sleep(Duration::from_secs(5));
+    #[cfg(not(feature = "store-fault"))]
+    std::thread::sleep(Duration::from_secs(5));
+}
+
 /// Starts the reaper thread once per process: every 5 s it closes the open
 /// Stores, the PostgreSQL host sessions ([`crate::backend::postgresql::reader`]) and
 /// a host worker's held PostgreSQL read sessions
@@ -33,10 +84,8 @@ pub(crate) fn reaper() -> Result<(), SdkRefusal> {
     std::thread::Builder::new()
         .name("layerfs-store-reaper".to_owned())
         .spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(5));
-            close_idle(IDLE);
-            crate::backend::postgresql::reader::close_idle(IDLE);
-            crate::backend::postgresql::pool::close_idle(IDLE);
+            wait_reaper_tick();
+            reap_tick();
         })
         .map_err(|error| {
             refused(
@@ -184,14 +233,18 @@ pub fn close_idle_report(idle: Duration) -> Vec<(PathBuf, Result<CloseReport, Sd
     if idle.is_zero() {
         crate::backend::postgresql::pool::close_idle(Duration::ZERO);
     }
-    let names: Vec<_> = cache()
-        .iter()
-        .filter_map(|(path, cached)| match &cached.state {
-            Slot::Ready(entry) if is_idle(entry, idle) => Some(path.clone()),
-            Slot::Opening(_) | Slot::Closing(_) if idle.is_zero() => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
+    let names: Vec<_> = {
+        let open = cache();
+        #[cfg(feature = "store-fault")]
+        crate::admin::fault::hit(crate::admin::fault::FaultPoint::ReaperTick);
+        open.iter()
+            .filter_map(|(path, cached)| match &cached.state {
+                Slot::Ready(entry) if is_idle(entry, idle) => Some(path.clone()),
+                Slot::Opening(_) | Slot::Closing(_) if idle.is_zero() => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
     names
         .into_iter()
         .filter_map(|path| {
