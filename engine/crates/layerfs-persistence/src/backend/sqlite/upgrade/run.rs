@@ -237,7 +237,10 @@ pub(crate) fn upgrade(
         }) => {
             let mut warnings = Vec::new();
             if settled > 0 {
-                warnings.push(format!("settled {settled} provably dead gc_intent rows"));
+                warnings.push(format!(
+                    "settled {settled} provably dead {}",
+                    verify::intent_rows(settled)
+                ));
             }
             match connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 r.get::<_, i64>(0)
@@ -319,14 +322,7 @@ fn transaction(
         Header::Schema(schema) => schema,
         _ => FLOOR,
     };
-    let (settled, remaining) = verify::settle_dead_intents(connection)?;
-    if remaining > 0 {
-        return Err(UpgradeError::Busy(format!(
-            "{remaining} live or uncertain gc_intent rows name this Store and nothing in \
-             this process proves them dead: release them from the machine that owns them, \
-             or settle them only when you know they are gone"
-        )));
-    }
+    let settled = verify::settle_dead_intents(connection)?;
     let before = verify::values(connection)?;
     let rows_before = verify::rows(connection)?;
     let binding: Vec<u8> = connection

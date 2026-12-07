@@ -489,11 +489,49 @@ fn provably_dead_intents_are_settled_and_the_upgrade_proceeds() {
         report
             .warnings
             .iter()
-            .any(|warning| warning.contains("settled")),
+            .any(|warning| warning == "settled 1 provably dead gc_intent row"),
         "{:?}",
         report.warnings
     );
     assert_eq!(live_intents(&path).len(), 0, "the stale row is settled");
+}
+
+/// The second proof on the same boot: an owner pid in this namespace that
+/// has exited, or that now names another process (a reused pid: its start
+/// time differs), is dead, so both rows are settled and the upgrade proceeds
+/// (#300).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_vanished_or_reused_pid_on_this_boot_is_settled() {
+    let temp = Temp::new("upgrade-settle-pid");
+    let path = sqlite_v2_copy(temp.path());
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let gone = child.id();
+    child.wait().unwrap();
+    insert_intent(
+        &path,
+        &format!("pid:{gone}@1@ns:{}", namespace()),
+        &boot_token(),
+        0,
+    );
+    let live = live_runtime();
+    let (head, start) = live.split_once("@ns:").unwrap().0.rsplit_once('@').unwrap();
+    let start: u64 = start.parse().unwrap();
+    let reused = format!("{head}@{}@ns:{}", start + 1, namespace());
+    insert_intent(&path, &reused, &format!("{}2", boot_token()), 0);
+    let report = run(&path, &AtomicBool::new(false), None)
+        .0
+        .expect("the upgrade proceeds over the dead owners");
+    assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning == "settled 2 provably dead gc_intent rows"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(live_intents(&path).len(), 0, "both rows are settled");
 }
 
 /// A mount intent whose owner is provably live (this boot, this namespace,
@@ -517,7 +555,12 @@ fn a_live_owner_intent_still_refuses_and_nothing_is_settled() {
     let UpgradeError::Busy(text) = error else {
         unreachable!()
     };
-    assert!(text.contains("1 live"), "{text}");
+    assert!(
+        text.contains("has 1 live or uncertain gc_intent row that"),
+        "{text}"
+    );
+    assert!(text.contains("the build that wrote it"), "{text}");
+    assert!(text.contains("then `release`"), "{text}");
     assert_eq!(store_state(&path), state);
     assert_eq!(live_intents(&path).len(), 2, "the refusal settled nothing");
 }
@@ -544,6 +587,31 @@ fn an_uncertain_intent_is_never_settled_by_the_upgrade() {
     let rows = live_intents(&path);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].2, 1, "the uncertain flag is kept");
+}
+
+/// A row this build cannot decode (here a workspace that is not 64 hex
+/// characters) is never judged: it refuses `Busy` like a live row and the
+/// refusal names it, instead of failing the upgrade; nothing changes (#300).
+#[test]
+fn an_unreadable_intent_refuses_busy_and_is_named() {
+    let temp = Temp::new("upgrade-unreadable");
+    let path = sqlite_v2_copy(temp.path());
+    let c = Connection::open(&path).unwrap();
+    c.execute(
+        "INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,workspace,state,uncertain,updated_ms) \
+         SELECT randomblob(16),'mount','store',catalog_id,'not-hex','live',0,1 FROM history_meta",
+        [],
+    )
+    .unwrap();
+    c.close().unwrap();
+    let state = store_state(&path);
+    let error = run(&path, &AtomicBool::new(false), None).0.unwrap_err();
+    let UpgradeError::Busy(text) = error else {
+        unreachable!()
+    };
+    assert!(text.contains("1 of them this build cannot read"), "{text}");
+    assert!(text.contains("gc intent workspace"), "{text}");
+    assert_eq!(store_state(&path), state);
 }
 
 #[test]
