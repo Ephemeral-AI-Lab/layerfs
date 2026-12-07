@@ -4,8 +4,10 @@
 //! the copy it is about to send in the link); a certain failure
 //! drops `op` and writes what was tried to the link's `attempt`
 //! ([`crate::admin::status::get::ATTEMPT`]), which `store.get`'s `backups` section reads;
-//! an `Unknown` one leaves `op` unresolved for `store get --with live` to
-//! settle.
+//! an `Unknown` one leaves `op` uncertain for `settle` to turn into `last_op`
+//! (recording `attempt` and any `backup_staged` leftover) on the next call
+//! that takes the Store's record for an operation, such as the next
+//! `backup create`; a live read observes only (R4).
 use crate::admin::record::intent;
 use crate::admin::record::settle;
 use crate::admin::record::store::{self, StoreRecord};

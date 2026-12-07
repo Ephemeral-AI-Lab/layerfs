@@ -229,7 +229,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `upload`, or `committed: true` if interrupted on post-upload Store lock wait, settling `op` into `last_op { outcome: "stopped" }` while preserving `sending`; `where` is the Store's machine) |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
-| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call taking its record, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
+| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call that takes its record for an operation, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
 
 ### backup.restore
 
@@ -275,7 +275,7 @@ It writes only after a complete, checked download, and the install is one
 rename (for an existing Store) or hard link plus record write (for a new Store)
 under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
 holding `(dev, ino)` plus the link metadata) before `install` and writing
-project records before `ended::finished` drops `op`, clears any prior `last_op` for `backup.restore`, and sets the link (or returns `Stopped` with `committed: true` if interrupted while waiting on the Store lock after install, settling `op` into `last_op { outcome: "stopped" }` and writing the link via `intent::end_refusal`, or retiring `op` in-process if the Store lock stays held so the Store immediately reads `ready` and the next call taking its record settles it via `settle::touch` into `last_op`). `restore::settle`
+project records before `ended::finished` drops `op`, clears any prior `last_op` for `backup.restore`, and sets the link (or returns `Stopped` with `committed: true` if interrupted while waiting on the Store lock after install, settling `op` into `last_op { outcome: "stopped" }` and writing the link via `intent::end_refusal`, or retiring `op` in-process if the Store lock stays held so the Store immediately reads `ready` and the next call that takes the record for an operation settles it via `settle::touch` into `last_op`). `restore::settle`
 compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
 to heads comparison on older records): before install (`!op.uncertain()`, absent target file, or mismatched `staged`) it drops `op` and writes
 `attempt` (`"stopped in phase <phase>"` when stopped or resolved not installed

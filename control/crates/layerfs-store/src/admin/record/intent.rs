@@ -53,7 +53,8 @@ pub fn exclusive(name: &str) -> bool {
 }
 
 /// Only a running operation blocks Store leases or Store calls; a dead
-/// Store `op` settles to `last_op` on the next call taking the record.
+/// Store `op` settles to `last_op` on the next call that takes the record
+/// for an operation.
 pub fn blocks(op: &Op) -> bool {
     op.standing() == Standing::Running && (exclusive(op.name()) || op.phase() == WORKER_CLOSE)
 }
@@ -301,7 +302,8 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
 /// Keeps `op` in Store `store`'s record with its outcome unknown and no
 /// owner (`uncertain: true`), logs it to `log/uncertain.jsonl` with
 /// `message`, and leaves settlement into `last_op` (and any leftover
-/// sidecar) to the next call taking the record; read-only calls read
+/// sidecar) to the next call that takes the record for an operation;
+/// read-only calls read
 /// `ready` (nothing runs). A record that cannot be written changes no
 /// outcome.
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) {

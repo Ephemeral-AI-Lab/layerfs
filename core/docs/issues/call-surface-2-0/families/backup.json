@@ -291,7 +291,7 @@
           "why": "anything optional is an option"
         }
       ],
-      "new_work": "Recording the backup as the Store's `op` (name `backup`) is new, so every client sees `busy`: today it holds the Store's lease and a file lock and records nothing, so today nothing is left to clear after a lost reply. With the `op`, an uncertain backup whose owner is gone is settled by `store get --with live` (new work; see store.get). The link's `attempt` record is new. The {phase, done, total} events replace today's events with `pieces: {done, of}`."
+      "new_work": "Recording the backup as the Store's `op` (name `backup`) is new, so every client sees `busy`: today it holds the Store's lease and a file lock and records nothing, so today nothing is left to clear after a lost reply. With the `op`, an uncertain backup whose owner is gone is settled into `last_op` (with `attempt` when past `check`, and any `backup_staged` leftover) by the next call that takes the Store's record for an operation, such as the next `backup create`; a live read observes only (R4). The link's `attempt` record is new. The {phase, done, total} events replace today's events with `pieces: {done, of}`."
     },
     {
       "call": "backup.restore",
@@ -358,7 +358,7 @@
           "why": "a restore names the file it reads; today it is the Store's linked file, else its name, when left out"
         }
       ],
-      "new_work": "Recording the restore as the Store's `op` (name `restore`) is new when it replaces an existing Store: today it works under the home lock and a locked staging folder and records nothing. With the `op`, an uncertain restore whose owner is gone is settled by `store get --with live` (new work; see store.get). The positional order changes from <store> <bucket> [file]; nothing else is new."
+      "new_work": "Recording the restore as the Store's `op` (name `restore`) is new when it replaces an existing Store: today it works under the home lock and a locked staging folder and records nothing. With the `op`, an uncertain restore whose owner is gone is settled into `last_op` (with `attempt`, or the link and project records when installed) by the next call that takes the Store's record for an operation; a live read observes only (R4). The positional order changes from <store> <bucket> [file]; nothing else is new."
     },
     {
       "call": "backup.doctor",

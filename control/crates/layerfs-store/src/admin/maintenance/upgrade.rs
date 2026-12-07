@@ -41,7 +41,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -365,9 +365,12 @@ impl Run<'_> {
     /// A sqlite Store on another machine: one worker request, its events
     /// passed on. While it runs a watcher looks at `cancel`; once it is set
     /// and the worker has begun (its first phase came back, so the worker
-    /// holds the run's flag), it sends [`CANCEL_OP`] once on a second
-    /// connection. The first connection keeps reading the answer, which
-    /// decides the outcome.
+    /// holds the run's flag), it wakes the cancel sender once. That thread,
+    /// admitted before the request and never joined, sends [`CANCEL_OP`] on
+    /// a second connection, bounded by [`executor::READ`]. The first
+    /// connection keeps reading the answer, which decides the outcome.
+    /// Either thread the OS refuses answers `Unavailable` before the request
+    /// is sent.
     fn worker(
         &mut self,
         mut worker: Worker,
@@ -389,7 +392,30 @@ impl Run<'_> {
             ("op", SdkValue::text(&op)),
         ]);
         let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
-        let mut canceller = Some(worker.clone());
+        // One cancel request for the run, on a thread nobody joins: its dial
+        // has no time limit of ours, and a stalled socket never holds the
+        // run's scope. Admitted before the request, woken once by the
+        // watcher; a refused start sends no upgrade request.
+        let (signal, signalled) = mpsc::channel::<()>();
+        let mut canceller = worker.clone();
+        let cancel_op = op.clone();
+        let _cancel = std::thread::Builder::new()
+            .name("layerfs-store-upgrade-cancel".into())
+            .spawn(move || {
+                if signalled.recv().is_ok() {
+                    let args = SdkValue::map([("op", SdkValue::text(&cancel_op))]);
+                    let _ = canceller.read(CANCEL_OP, args, executor::READ);
+                }
+            })
+            .map_err(|error| {
+                refused(
+                    "Unavailable",
+                    format!(
+                        "the upgrade's cancel sender did not start ({error}); \
+                         no upgrade request was sent"
+                    ),
+                )
+            })?;
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
@@ -397,9 +423,8 @@ impl Run<'_> {
             }
         }
         std::thread::scope(|scope| {
-            let op_ref = &op;
             // admitted before the request: without the watcher no cancel
-            // could reach the run, so one the OS refuses sends none
+            // could reach the sender, so one the OS refuses sends none
             std::thread::Builder::new()
                 .name("layerfs-upgrade-watch".into())
                 .spawn_scoped(scope, || loop {
@@ -407,17 +432,7 @@ impl Run<'_> {
                     // run stopped the watcher is still sent
                     let finished = done.load(Ordering::SeqCst);
                     if begun.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst) {
-                        // one cancel, on a thread nobody joins: a stalled
-                        // cancel socket never holds the run's scope
-                        if let Some(mut worker) = canceller.take() {
-                            let cancel_op = op_ref.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("layerfs-store-upgrade-cancel".into())
-                                .spawn(move || {
-                                    let args = SdkValue::map([("op", SdkValue::text(&cancel_op))]);
-                                    let _ = worker.read(CANCEL_OP, args, executor::READ);
-                                });
-                        }
+                        let _ = signal.send(());
                         return;
                     }
                     if finished {
