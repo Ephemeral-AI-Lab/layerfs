@@ -200,6 +200,7 @@ fn measure(
                 offset: 2,
                 after: None,
                 attributes: true,
+                budget: None,
             },
         )
         .unwrap();
@@ -305,6 +306,7 @@ fn measure(
                 offset: 2,
                 after: None,
                 attributes: true,
+                budget: None,
             },
         )
         .unwrap();
@@ -338,6 +340,7 @@ fn measure(
                 offset: first + names.len() as u64 - 2,
                 after: None,
                 attributes: true,
+                budget: None,
             },
         )
         .unwrap();

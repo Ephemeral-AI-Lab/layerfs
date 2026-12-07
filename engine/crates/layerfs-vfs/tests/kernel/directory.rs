@@ -12,8 +12,9 @@ use layerfs_content::{
 };
 use layerfs_overlay::{KernelDirectory, KernelMount, OverlayError, PAGE_ROWS};
 use layerfs_vfs::{
-    CanonicalCache, CanonicalClient, KernelDirectoryBatch, KernelDirectoryRead,
-    KernelDirectoryWindow, KernelReadDecision, KernelReadOperation, VisitFacts,
+    CanonicalCache, CanonicalClient, KernelDirectoryBatch, KernelDirectoryBudget,
+    KernelDirectoryRead, KernelDirectoryWindow, KernelReadDecision, KernelReadOperation,
+    VisitFacts,
 };
 use std::sync::Arc;
 /// A memory-only client over a cache that holds nothing.
@@ -93,6 +94,7 @@ fn visit_with(
                 offset,
                 after,
                 attributes,
+                budget: None,
             },
         )
         .unwrap();
@@ -811,4 +813,236 @@ fn batched_portable_metadata_symlinks_and_bounded_subdirs() {
     }
     let resolved = base.inode(huge.serial).unwrap();
     assert_eq!(base.subdirs(resolved.value).unwrap(), 0);
+}
+
+#[test]
+fn one_reply_budget_truncates_names_and_facts_for_short_buffers_and_long_names() {
+    use std::sync::atomic::Ordering;
+
+    let build_files = |count: u64, name_len: usize| {
+        let store = common::Store::default();
+        let mut sink = store.clone();
+        let mut objects = FilesystemObjects::new(&store, &mut sink);
+        let scope = scope_for_seed([0x6au8; 32]);
+        let inline_dir = InodeMetadata::Inline(PortableMetadata {
+            mode: 0o755,
+            mtime_seconds: 10,
+            mtime_nanoseconds: 0,
+        });
+        let inline_reg = InodeMetadata::Inline(PortableMetadata {
+            mode: 0o644,
+            mtime_seconds: 20,
+            mtime_nanoseconds: 0,
+        });
+        let mut inodes = vec![InodeUpdate {
+            serial: 1,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(&[1; 8]),
+                metadata_root: inline_dir,
+                namespace_ref_count: 0,
+            },
+        }];
+        let mut root_entries = Vec::with_capacity(count as usize);
+        let pad = "x".repeat(name_len.saturating_sub(6));
+        for i in 0..count {
+            let serial = i + 2;
+            let payload = format!("payload-{i:04}");
+            let content = common::file(&store, payload.as_bytes());
+            inodes.push(InodeUpdate {
+                serial,
+                value: InodeValue {
+                    kind: InodeKind::RegularFile,
+                    content_root: content,
+                    metadata_root: inline_reg,
+                    namespace_ref_count: 1,
+                },
+            });
+            root_entries.push((common::name(&format!("f{i:04}_{pad}")), Some(serial)));
+        }
+        let new_inodes: Vec<u64> = (1..=count + 1).collect();
+        let directories = [DirectoryUpdate {
+            parent: 1,
+            changes: root_entries,
+        }];
+        let root = build_filesystem(
+            &mut objects,
+            &FilesystemInput {
+                base: None,
+                scope,
+                root_serial: 1,
+                directories: &directories,
+                inodes: &inodes,
+                new_inodes: &new_inodes,
+                resources: FilesystemResources::default(),
+            },
+            None,
+        )
+        .unwrap()
+        .root;
+        common::Fixture {
+            store,
+            root,
+            scope,
+            bytes: Vec::new(),
+        }
+    };
+
+    // 1. Short 512 B FUSE READDIRPLUS buffer with short 8-byte names (160 B/entry -> 3 fit).
+    let short_budget = KernelDirectoryBudget {
+        bytes: 512,
+        entry_overhead: 152,
+        align: 8,
+    };
+    let b = Bench::over("kernel-dir-budget-short", build_files(40, 8), 0);
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let dir = open(&b, mount, 1, 1);
+    let window = b
+        .workspace
+        .kernel_directory_visit(
+            empty(),
+            dir.mount(),
+            dir.serial(),
+            dir.owner_id(),
+            KernelDirectoryRead {
+                offset: 2,
+                after: None,
+                attributes: true,
+                budget: Some(short_budget),
+            },
+        )
+        .unwrap()
+        .perform(&b.overlay)
+        .unwrap();
+    let before = b.fixture.store.length_demands.load(Ordering::Relaxed);
+    let base = b.workspace.base().unwrap();
+    let listed = window.finish_with(Some(&base), true).unwrap();
+    let demands = b.fixture.store.length_demands.load(Ordering::Relaxed) - before;
+    assert_eq!(
+        listed.entries.len(),
+        3,
+        "512 B fits exactly 3 short entries"
+    );
+    assert_eq!(
+        demands, 3,
+        "facts() must request lengths only for the 3 fitting entries"
+    );
+    assert!(!listed.exhausted);
+
+    // 2. 4 KiB FUSE READDIRPLUS buffer with 200-byte names (352 B/entry -> 11 fit).
+    let long_budget = KernelDirectoryBudget {
+        bytes: 4096,
+        entry_overhead: 152,
+        align: 8,
+    };
+    let b = Bench::over("kernel-dir-budget-long", build_files(40, 200), 0);
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let dir = open(&b, mount, 1, 1);
+    let base = b.workspace.base().unwrap();
+    let mut offset = 2_u64;
+    let mut seen = Vec::new();
+    for page_idx in 0..16 {
+        let window = b
+            .workspace
+            .kernel_directory_visit(
+                empty(),
+                dir.mount(),
+                dir.serial(),
+                dir.owner_id(),
+                KernelDirectoryRead {
+                    offset,
+                    after: None,
+                    attributes: true,
+                    budget: Some(long_budget),
+                },
+            )
+            .unwrap()
+            .perform(&b.overlay)
+            .unwrap();
+        let before = b.fixture.store.length_demands.load(Ordering::Relaxed);
+        let listed = window.finish_with(Some(&base), true).unwrap();
+        let demands = b.fixture.store.length_demands.load(Ordering::Relaxed) - before;
+        if page_idx == 0 {
+            assert_eq!(
+                listed.entries.len(),
+                11,
+                "4 KiB fits 11 entries of 200-byte names"
+            );
+        }
+        assert_eq!(
+            demands,
+            listed.entries.len() as u64,
+            "facts() must demand lengths only for the entries sent in this reply"
+        );
+        if listed.entries.is_empty() {
+            assert!(listed.exhausted);
+            break;
+        }
+        let names: Vec<Vec<u8>> = listed.entries.iter().map(|e| e.name.clone()).collect();
+        let last_cookie = listed.first + listed.entries.len() as u64 - 1;
+        let offer = listed.publish.expect("fresh reply publishes");
+        b.overlay.publish_kernel_cookies(&offer, &names).unwrap();
+        seen.extend(names);
+        offset = last_cookie;
+        if listed.exhausted {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 40, "walking with 4 KiB budget lists every file");
+
+    // 3. An empty resident EOF window with a budget skips offer_kernel_cookies
+    //    and mints no owner numbers.
+    let b = Bench::over("kernel-dir-budget-eof", build_files(3, 8), 1 << 20);
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let dir = open(&b, mount, 1, 1);
+    let base = b.workspace.base().unwrap();
+    let first_window = b
+        .workspace
+        .kernel_directory_visit(
+            empty(),
+            dir.mount(),
+            dir.serial(),
+            dir.owner_id(),
+            KernelDirectoryRead {
+                offset: 2,
+                after: None,
+                attributes: false,
+                budget: Some(long_budget),
+            },
+        )
+        .unwrap()
+        .perform(&b.overlay)
+        .unwrap();
+    let first_batch = first_window.finish(Some(&base)).unwrap();
+    let first_names: Vec<Vec<u8>> = first_batch.entries.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(first_names.len(), 3);
+    let eof_offset = first_batch.first + first_names.len() as u64 - 1;
+    let first_offer = first_batch.publish.expect("first reply publishes");
+    b.overlay
+        .publish_kernel_cookies(&first_offer, &first_names)
+        .unwrap();
+    let eof_window = b
+        .workspace
+        .kernel_directory_visit(
+            Arc::new(CanonicalClient::resident(b.cache.clone())),
+            dir.mount(),
+            dir.serial(),
+            dir.owner_id(),
+            KernelDirectoryRead {
+                offset: eof_offset,
+                after: None,
+                attributes: false,
+                budget: Some(long_budget),
+            },
+        )
+        .unwrap()
+        .perform(&b.overlay)
+        .unwrap();
+    assert!(
+        eof_window.offer.is_none(),
+        "empty budgeted EOF window must skip cookie offer"
+    );
+    let eof_batch = eof_window.finish(None).unwrap();
+    assert!(eof_batch.entries.is_empty());
+    assert!(eof_batch.publish.is_none());
 }

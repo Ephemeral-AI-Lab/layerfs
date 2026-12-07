@@ -110,6 +110,7 @@ impl RequestServices for FilesystemPort {
         offset: u64,
         after: Option<Vec<u8>>,
         attributes: bool,
+        budget: Option<layerfs_vfs::KernelDirectoryBudget>,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>> {
         // A stopped mount refuses before anything about the request is read.
         if let Err(fenced) = self.fenced(true) {
@@ -124,6 +125,7 @@ impl RequestServices for FilesystemPort {
                 offset,
                 after,
                 attributes,
+                budget,
             },
         );
         match visit {

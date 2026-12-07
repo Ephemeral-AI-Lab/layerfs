@@ -1533,12 +1533,13 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         offset: u64,
         after: Option<Vec<u8>>,
         attributes: bool,
+        budget: Option<layerfs_vfs::KernelDirectoryBudget>,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<
         '_,
         layerfs_vfs::ports::mount::ServiceReply<Arc<layerfs_vfs::KernelDirectoryWindow>>,
     > {
         self.inner
-            .directory_visit(mount, serial, handle, offset, after, attributes)
+            .directory_visit(mount, serial, handle, offset, after, attributes, budget)
     }
     fn directory_attributes(
         &self,

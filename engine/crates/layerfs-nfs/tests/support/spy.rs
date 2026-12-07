@@ -100,10 +100,11 @@ impl RequestServices for Request {
         offset: u64,
         after: Option<Vec<u8>>,
         attributes: bool,
+        budget: Option<layerfs_vfs::KernelDirectoryBudget>,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>> {
         self.watch.directory_visits.fetch_add(1, Ordering::Relaxed);
         self.inner
-            .directory_visit(mount, serial, handle, offset, after, attributes)
+            .directory_visit(mount, serial, handle, offset, after, attributes, budget)
     }
     fn directory_attributes(
         &self,

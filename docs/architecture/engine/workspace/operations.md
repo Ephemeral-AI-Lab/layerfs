@@ -151,7 +151,7 @@ leaves the write unchanged
 | `kernel_read_visit` | LOOKUP, GETATTR | [`visit.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/visit.rs) |
 | `kernel_open_visit`, `kernel_opendir_visit` | OPEN of a regular file, OPENDIR; record the descriptor | same |
 | `kernel_data_visit` | READ, READLINK: copies local bytes and names the base root for the rest; `whole` is a fully local reply, `inherits` says a Store read is needed | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/read.rs) |
-| `kernel_directory_visit` | READDIR | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
+| `kernel_directory_visit` | READDIR, READDIRPLUS | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | `kernel_mutation_visit` | Every mutating request | [`visit.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/visit.rs) |
 
 Each visit uses the same evaluator as the path route
@@ -189,7 +189,7 @@ inode is still `InvalidRecord`.
 | --- | --- | --- |
 | Offset from before the handle was last listed from 0 | `rewound()`: lists nothing | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | Window of whiteouts only | Empty with a continuation; the request reads the next window | same |
-| READDIRPLUS reply | Names and kinds come first (batched per inode-tree level), the reply's offer truncates the window to the names it publishes, and only those names' facts are read outside the owner in batched waves (inode values, regular-file lengths, non-inline portable metadata roots, symlink targets, and bounded single-leaf child-directory counts; over-budget cold subdirectories omit attributes so a later LOOKUP derives exact link counts). A re-sent reply reads nothing for a name it does not send | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
+| READDIRPLUS reply | Names and kinds come first (batched per inode-tree level), trimmed to the reply buffer's wire budget (`KernelDirectoryBudget`, at most one wire reply per window) before fetching attributes. Only those fitting names' facts are read outside the owner in batched waves (inode values, regular-file lengths, non-inline portable metadata roots, symlink targets, and bounded single-leaf child-directory counts; over-budget cold subdirectories omit attributes so a later LOOKUP derives exact link counts). A re-sent reply reads nothing for a name it does not send | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | Names the kernel buffer accepted | Become resume cookies; nothing is held between the two visits or after the reply | same |
 
 ## Kernel mutations

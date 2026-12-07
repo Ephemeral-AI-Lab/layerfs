@@ -7,6 +7,41 @@ use crate::{
     KernelDirectoryPage, Overlay, OverlayError, OverlayResult, PAGE_ROWS,
 };
 impl Overlay {
+    /// Number of names in the latest reusable published reply of this open
+    /// directory after the same cursor, or `0` when none is reusable
+    /// (including `Start`, which rewinds instead of reusing). Reads memory
+    /// only and never mints owner numbers.
+    pub fn published_kernel_cookie_len(&self, page: &KernelDirectoryPage) -> OverlayResult<usize> {
+        self.available()?;
+        if page.cursor == KernelDirectoryCursor::Start {
+            return Ok(0);
+        }
+        let after = page.cursor.after_name().unwrap_or(&[]).to_vec();
+        let state = self.open.borrow();
+        let store = state
+            .cookies
+            .get(&page.directory.owner)
+            .ok_or(OverlayError::Stale)?;
+        let Some(names) = store
+            .after
+            .range((after.clone(), page.floor)..=(after, u64::MAX))
+            .next_back()
+            .and_then(|((_, first), _)| store.offsets.get(first).map(|p| p.names.as_slice()))
+        else {
+            return Ok(0);
+        };
+        let mut rest = names;
+        let mut count = 0usize;
+        while let Some((&len, tail)) = rest.split_first() {
+            let len = usize::from(len);
+            if len == 0 || tail.len() < len {
+                return Err(OverlayError::Invalid("cookie names"));
+            }
+            rest = &tail[len..];
+            count += 1;
+        }
+        Ok(count)
+    }
     /// Inside the reading visit's job, for a window that may list a name:
     /// the latest published reply of this open directory listed after the
     /// same name, and a fresh range of `PAGE_ROWS` numbers from the engine's

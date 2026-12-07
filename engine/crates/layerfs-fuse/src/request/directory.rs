@@ -10,6 +10,7 @@ use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_vfs::{
     ports::mount::{Fence, ServiceError},
     requests::{DirectoryStep, DirectoryStream},
+    KernelDirectoryBudget,
 };
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt};
 
@@ -32,6 +33,17 @@ impl KernelFilesystem {
         let fence = self.fence.clone();
         let identity = self.identity;
         let request = req.unique().0;
+        let reply_cap = reply.capacity().min(layerfs_overlay::READ_WINDOW);
+        let initial_dots = match offset {
+            0 => 2 * 32,
+            1 => 32,
+            _ => 0,
+        };
+        let initial_budget = KernelDirectoryBudget {
+            bytes: reply_cap.saturating_sub(initial_dots),
+            entry_overhead: 24,
+            align: 8,
+        };
         self.serve(
             permit,
             Box::pin(async move {
@@ -46,15 +58,22 @@ impl KernelFilesystem {
                         .map_err(|error| io::Error::from_raw_os_error(error.code()))?;
                     let services = services.request(&fence)?;
                     Ok::<_, ServiceError>(
-                        DirectoryStream::prepare(
-                            services, mount, request, serial, handle.0, offset, false,
+                        DirectoryStream::prepare_with_budget(
+                            services,
+                            mount,
+                            request,
+                            serial,
+                            handle.0,
+                            offset,
+                            false,
+                            Some(initial_budget),
                         )
                         .await,
                     )
                 }
                 .await;
                 match prepared {
-                    Ok(Ok(stream)) => enumerate(reply, stream, identity, &fence).await,
+                    Ok(Ok(stream)) => enumerate(reply, reply_cap, stream, identity, &fence).await,
                     // An offset from before the handle's last rewind: the
                     // visit recorded nothing and nothing is retained.
                     Ok(Err(failure)) if failure.rewound() => {
@@ -142,6 +161,7 @@ impl KernelFilesystem {
 }
 async fn enumerate(
     mut reply: ReplyDirectory,
+    reply_cap: usize,
     mut stream: DirectoryStream,
     identity: Identity,
     fence: &Fence,
@@ -159,6 +179,7 @@ async fn enumerate(
         };
         if add(
             &mut reply,
+            reply_cap,
             &mut reply_bytes,
             inode,
             cookie,
@@ -169,6 +190,11 @@ async fn enumerate(
             return RequestDisposition::Complete;
         }
     }
+    stream.set_budget(KernelDirectoryBudget {
+        bytes: reply_cap.saturating_sub(reply_bytes),
+        entry_overhead: 24,
+        align: 8,
+    });
     loop {
         let batch = match stream.next().await {
             // Nothing is held in the engine after the visits: the reply
@@ -200,6 +226,7 @@ async fn enumerate(
             };
             if add(
                 &mut reply,
+                reply_cap,
                 &mut reply_bytes,
                 inode,
                 cookie,
@@ -229,17 +256,19 @@ async fn enumerate(
 }
 fn add(
     reply: &mut ReplyDirectory,
+    reply_cap: usize,
     used: &mut usize,
     inode: INodeNo,
     cookie: u64,
     kind: FileType,
     name: &OsStr,
 ) -> bool {
-    // Pinned fuse_dirent has two u64s and two u32s; fuser pads each entry to8.
-    // This bounds our reply even if the kernel offers a larger buffer. It does
-    // not limit directory size: the last published cookie resumes the next call.
+    // Pinned fuse_dirent has two u64s and two u32s; fuser pads each entry to 8.
+    // This bounds our reply to `reply_cap` (which is at most READ_WINDOW). It
+    // does not limit directory size: the last published cookie resumes the next
+    // call.
     let size = (24 + name.as_bytes().len()).next_multiple_of(8);
-    if size > layerfs_overlay::READ_WINDOW - *used {
+    if size > reply_cap - *used {
         return true;
     }
     if reply.add(inode, cookie, kind, name) {
