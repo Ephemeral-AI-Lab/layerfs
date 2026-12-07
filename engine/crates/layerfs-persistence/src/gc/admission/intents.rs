@@ -101,7 +101,7 @@ pub(super) fn now_ms() -> i64 {
         })
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -110,7 +110,7 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
+fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
     Ok(match text {
         "mount" => GcIntentKind::Mount,
         "init" => GcIntentKind::Init,
@@ -121,7 +121,7 @@ pub(crate) fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
     })
 }
 
-pub(crate) fn scope_of(text: &str) -> HistoryResult<GcScopeKind> {
+fn scope_of(text: &str) -> HistoryResult<GcScopeKind> {
     Ok(match text {
         "store" => GcScopeKind::Store,
         "project" => GcScopeKind::Project,
@@ -130,7 +130,7 @@ pub(crate) fn scope_of(text: &str) -> HistoryResult<GcScopeKind> {
     })
 }
 
-pub(crate) fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32]>> {
+fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32]>> {
     let Some(text) = text else {
         return Ok(None);
     };
@@ -155,7 +155,7 @@ pub(crate) fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32
 /// Decodes the fifteen columns every intent query returns, in order: op_id,
 /// kind, scope_kind, scope_id, workspace, sandbox, machine, project, branch,
 /// owner_runtime, owner_boot, state, uncertain, phase, evidence (place tokens).
-pub(super) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<GcIntent> {
+pub(crate) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<GcIntent> {
     let op_id: Vec<u8> = cell(row, 0)?;
     let op_id: [u8; 16] = op_id
         .as_slice()

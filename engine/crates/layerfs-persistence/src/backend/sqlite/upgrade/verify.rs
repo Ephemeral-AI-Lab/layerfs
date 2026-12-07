@@ -59,35 +59,72 @@ pub(crate) fn rows(connection: &Connection) -> Result<Vec<Row>, UpgradeError> {
 /// the GC admission, needs no Store read beyond the row itself, and the
 /// deletes go away with this transaction's COMMIT — or roll back with the
 /// refusal. An uncertain row is never settled by an observer, even when
-/// dead: the owning call (or an operator's `gc_release`) clears it. The
-/// count of rows nothing proves dead for is returned with the settled one.
-pub(crate) fn settle_dead_intents(connection: &Connection) -> Result<(usize, usize), UpgradeError> {
+/// dead: the owning call (or an operator's `gc_release`) clears it. A row
+/// this build cannot read is never judged: it holds the Store like a live
+/// one, and the refusal names it. Answers the number of rows settled.
+pub(crate) fn settle_dead_intents(connection: &Connection) -> Result<usize, UpgradeError> {
     let owners = crate::gc::admission::intents::OwnerView::now();
     let mut place = crate::gc::admission::place::PlaceView::supplied();
     let mut settled = 0;
     let mut remaining = 0;
+    let mut unreadable = Vec::new();
     for intent in live_intents(connection)? {
+        let intent = match intent {
+            Ok(intent) => intent,
+            Err(why) => {
+                remaining += 1;
+                unreadable.push(why);
+                continue;
+            }
+        };
         let settleable = place
             .settleable(&intent, false, &owners)
             .map_err(|e| UpgradeError::Failed(format!("judging gc_intent: {e:?}")))?;
-        if settleable {
-            connection
-                .execute(
-                    "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
-                    [intent.op_id.as_slice()],
-                )
-                .map_err(|e| error(e, "settling a provably dead gc_intent row"))?;
-            settled += 1;
-        } else {
+        if !settleable {
             remaining += 1;
+            continue;
         }
+        settled += connection
+            .execute(
+                "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
+                [intent.op_id.as_slice()],
+            )
+            .map_err(|e| error(e, "settling a provably dead gc_intent row"))?;
     }
-    Ok((settled, remaining))
+    if remaining == 0 {
+        return Ok(settled);
+    }
+    let unread = match unreadable.len() {
+        0 => String::new(),
+        n => format!(
+            " ({n} of them this build cannot read: {})",
+            unreadable.join("; ")
+        ),
+    };
+    Err(UpgradeError::Busy(format!(
+        "this Store has {remaining} live or uncertain {} that nothing in this process \
+         proves dead{unread}. This build does not open the Store before its \
+         upgrade: release them with the build that wrote it (an owner that still runs \
+         releases its own row when it ends; `store repair-mount-holders` settles one \
+         whose owner is gone), then upgrade again",
+        intent_rows(remaining)
+    )))
 }
 
-/// The live or uncertain `gc_intent` rows, mapped as the admission reads
-/// them, on the upgrade's raw connection.
-fn live_intents(connection: &Connection) -> Result<Vec<layerfs_history::GcIntent>, UpgradeError> {
+/// `gc_intent row` or `gc_intent rows`, for `n` rows.
+pub(crate) fn intent_rows(n: usize) -> &'static str {
+    match n {
+        1 => "gc_intent row",
+        _ => "gc_intent rows",
+    }
+}
+
+/// The live or uncertain `gc_intent` rows, each decoded by the admission's
+/// own row decoder, or why it could not be: the row's op and the decoder's
+/// refusal.
+fn live_intents(
+    connection: &Connection,
+) -> Result<Vec<Result<layerfs_history::GcIntent, String>>, UpgradeError> {
     let mut statement = connection
         .prepare(
             "SELECT op_id, kind, scope_kind, scope_id, workspace, sandbox, machine, project, branch,
@@ -95,77 +132,24 @@ fn live_intents(connection: &Connection) -> Result<Vec<layerfs_history::GcIntent
              FROM gc_intent WHERE state <> 'done' OR uncertain <> 0",
         )
         .map_err(|e| error(e, "reading gc_intent"))?;
-    let rows = statement
-        .query_map([], |row| {
-            let op_id: Vec<u8> = row.get(0)?;
-            let state: String = row.get(11)?;
-            let uncertain_flag: i64 = row.get(12)?;
-            let evidence: Option<String> = row.get(14)?;
-            Ok((
-                op_id,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                state,
-                uncertain_flag,
-                row.get::<_, Option<String>>(13)?,
-                evidence,
-            ))
-        })
+    let mut rows = statement
+        .query([])
         .map_err(|e| error(e, "reading gc_intent"))?;
-    use crate::gc::admission::intents::{kind_of, scope_of, workspace_of};
-    use layerfs_history::error::HistoryError;
-    rows.map(|row| {
-        let (
-            op_id,
-            kind,
-            scope_kind,
-            scope_id,
-            workspace,
-            sandbox,
-            machine,
-            project,
-            branch,
-            owner_runtime,
-            owner_boot,
-            state,
-            uncertain_flag,
-            phase,
-            evidence,
-        ) = row.map_err(|e| error(e, "reading gc_intent"))?;
-        let op_id: [u8; 16] = op_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| UpgradeError::Failed("gc_intent op_id".to_owned()))?;
-        let failed = |_: HistoryError| UpgradeError::Failed("gc_intent row".to_owned());
-        let (machine_incarnation, sandbox_generation) = crate::history::place_tokens(evidence);
-        Ok(layerfs_history::GcIntent {
-            op_id,
-            kind: kind_of(&kind).map_err(failed)?,
-            scope_kind: scope_of(&scope_kind).map_err(failed)?,
-            scope_id,
-            workspace: workspace_of(workspace).map_err(failed)?,
-            sandbox,
-            machine,
-            project,
-            branch,
-            owner_runtime,
-            owner_boot,
-            project_id: None,
-            phase,
-            machine_incarnation,
-            sandbox_generation,
-            uncertain: state == "uncertain" || uncertain_flag != 0,
-        })
-    })
-    .collect()
+    let mut intents = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| error(e, "reading gc_intent"))? {
+        let op = match row.get_ref(0) {
+            Ok(rusqlite::types::ValueRef::Blob(bytes)) => crate::gc::admission::intents::hex(bytes),
+            _ => "?".to_owned(),
+        };
+        let intent = crate::backend::sqlite::session::rows::record(row, 15)
+            .map_err(|e| format!("op {op}: {e:?}"))
+            .and_then(|record| {
+                crate::gc::admission::intents::intent_row(&record)
+                    .map_err(|e| format!("op {op}: {e:?}"))
+            });
+        intents.push(intent);
+    }
+    Ok(intents)
 }
 
 /// §7 on the open transaction: `before` taken in `check`, `expected` the
