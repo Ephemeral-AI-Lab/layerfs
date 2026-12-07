@@ -660,6 +660,9 @@ impl BoundWorkspace {
                     fused_outcome,
                 ))
             })();
+            // The in-lane step was the `.lww` rules' last reader (#341): a
+            // large rule set is not held through validation and install.
+            drop(merge_rules.take());
             retained.storage = Some(super::producer::since(storage.diagnostics(), before));
             // Held here from now on, so a failure below still has it.
             producer = Some(storage);
