@@ -1,16 +1,23 @@
 //! The history heads of a closed or live SQLite Store file (#506 E2): one
-//! line per project, `stack <name> <head_layer_id>`, and one per Branch,
-//! `branch <project> <name> <base_layer_id> <head_commit_id or ->`, sorted,
+//! line per project, `stack <name> <head_layer_id>`, one per Branch,
+//! `branch <project> <name> <base_layer_id> <head_commit_id or ->`, and one
+//! per project with a persisted path-visibility marker (`path_removed`,
+//! written by `project.hide_path`), `visibility <name> <digest>`; sorted,
 //! ids in lowercase hex. Exactly these rows change when history a pull
 //! would bring changes: projects added or removed, Branches made, moved,
 //! merged or deleted, and every Commit (a Branch Commit moves its head).
 //!
+//! A hidden path moves no head, so it has a line of its own: `digest` is
+//! the sha256 of the project's marker rows (`path_key`, `path`,
+//! `frontier_serial`, `removed_ms`, in `path_key` order), hashed where they
+//! are read and never gathered. A project without a marker adds no line.
+//!
 //! A soft removal is a marker, not a delete, so the base rows can still be
 //! present; the listing is filtered by the same `branch_retired` and
 //! `layer_stack_retired` markers the catalog uses (spec 4.2). A retired
-//! Branch leaves no `branch` line, and a retired project leaves neither its
-//! `stack` line nor its Branches' lines: a backup copy's digest names the
-//! visible history, not the leftover rows.
+//! Branch leaves no `branch` line, and a retired project leaves none of
+//! its lines: a backup copy's digest names the visible history, not the
+//! leftover rows.
 //!
 //! Read on a connection of its own, opened for this read and closed before
 //! it returns, so it never keeps the Store open. SQLite cannot open a WAL
@@ -28,7 +35,8 @@ use super::super::lane::writer_admission::Writer;
 use super::super::session::rows;
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{Connection, OpenFlags};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn hex(bytes: &[u8]) -> String {
@@ -41,7 +49,8 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// The sorted heads lines of the Store file at `path`, which must exist.
+/// The sorted heads lines of the Store file at `path`, which must exist:
+/// `stack`, `branch` and `visibility` lines.
 pub fn read_heads(path: &Path) -> Result<Vec<String>, PersistenceError> {
     let failed = |error: rusqlite::Error| PersistenceError::from(rows::error(error));
     // Declared first, so every exit closes the connection before the lane.
@@ -58,6 +67,8 @@ pub fn read_heads(path: &Path) -> Result<Vec<String>, PersistenceError> {
         .execute_batch("PRAGMA query_only=1; BEGIN")
         .map_err(failed)?;
     let mut lines = Vec::new();
+    // one sha256 per project that has a marker, by project id
+    let mut digests: BTreeMap<Vec<u8>, Sha256> = BTreeMap::new();
     {
         let mut stacks = connection
             .prepare(
@@ -89,6 +100,42 @@ pub fn read_heads(path: &Path) -> Result<Vec<String>, PersistenceError> {
             let head: Option<Vec<u8>> = row.get(3).map_err(failed)?;
             let head = head.map_or_else(|| "-".to_owned(), |head| hex(&head));
             lines.push(format!("branch {stack} {name} {} {head}", hex(&base)));
+        }
+        let mut markers = connection
+            .prepare(
+                "SELECT m.layer_stack_id, m.path_key, m.path, m.frontier_serial, m.removed_ms \
+                 FROM path_removed m WHERE NOT EXISTS ( \
+                     SELECT 1 FROM layer_stack_retired d \
+                     WHERE d.layer_stack_id = m.layer_stack_id) \
+                 ORDER BY m.layer_stack_id, m.path_key",
+            )
+            .map_err(failed)?;
+        let mut found = markers.query([]).map_err(failed)?;
+        while let Some(row) = found.next().map_err(failed)? {
+            let id: Vec<u8> = row.get(0).map_err(failed)?;
+            let key: Vec<u8> = row.get(1).map_err(failed)?;
+            let hidden: Vec<u8> = row.get(2).map_err(failed)?;
+            let frontier: i64 = row.get(3).map_err(failed)?;
+            let removed: i64 = row.get(4).map_err(failed)?;
+            let digest = digests.entry(id).or_default();
+            let row = format!("{} {} {frontier} {removed}\n", hex(&key), hex(&hidden));
+            digest.update(row.as_bytes());
+        }
+    }
+    {
+        let mut named = connection
+            .prepare(
+                "SELECT s.name FROM layer_stack s WHERE s.layer_stack_id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM layer_stack_retired r \
+                                 WHERE r.layer_stack_id = s.layer_stack_id)",
+            )
+            .map_err(failed)?;
+        for (id, digest) in digests {
+            let mut found = named.query([&id]).map_err(failed)?;
+            if let Some(row) = found.next().map_err(failed)? {
+                let name: String = row.get(0).map_err(failed)?;
+                lines.push(format!("visibility {name} {}", hex(&digest.finalize())));
+            }
         }
     }
     connection.execute_batch("COMMIT").map_err(failed)?;

@@ -210,6 +210,24 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
         reply(&b, window, 2, 0, 4096, false),
         (Ok(SMALL.to_vec()), true)
     );
+    // Now serial 2's whole-file payload (<= 64 KiB) is cached: a subsequent
+    // visit replies directly from memory in one copy without taking the base
+    // (A4), while chunked serial 8 still leaves the visit undecided.
+    let window = visit(&b, resident(&b), mount, 2, 0, 4096);
+    assert_eq!(window.whole(false), Some(SMALL));
+    assert_eq!(
+        reply(&b, window, 2, 0, 4096, false),
+        (Ok(SMALL.to_vec()), false)
+    );
+    let slice_window = visit(&b, resident(&b), mount, 2, 2, 4);
+    assert_eq!(slice_window.whole(false), Some(&SMALL[2..6]));
+    assert_eq!(
+        reply(&b, slice_window, 2, 2, 4, false),
+        (Ok(SMALL[2..6].to_vec()), false)
+    );
+    let chunked_window = visit(&b, resident(&b), mount, 8, 0, 4096);
+    assert!(chunked_window.whole(false).is_none());
+    assert!(chunked_window.inherits(0, false));
     for (serial, link, refusal) in [
         (3, false, Refusal::Invalid),
         (4, false, Refusal::IsDirectory),

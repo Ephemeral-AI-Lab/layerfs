@@ -28,7 +28,7 @@ Read-only audits of a [Store](README.md): one pinned snapshot, streamed observat
 | `Observation { id, outcome, message, object, label, update }` | One stage, such as `store.snapshot`, `store.identity`, `store.schema`, `store.database.structure`, `store.history.lineage` or `store.ordinal_blocks`; messages never carry credentials | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
 | `Outcome` | `Pass`, `Fail` (a concrete inconsistency), `Skipped` (excluded on purpose), `Unknown` (coverage not established); unsupported coverage is never a pass | same |
 | `Options.quick` | Skip exhaustive pack, canonical object and namespace or content reads | same |
-| `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict | same |
+| `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict. When SQLite has either set, or PostgreSQL has a cancellation flag and sink, a watcher thread is admitted before the SQL it guards runs: one the OS refuses is `Refused { status: "Capacity" }` and that SQL does not run | same |
 | `Resolver` | Bounded host resolution supplied by the control layer for PostgreSQL | same |
 
 A SQLite audit runs in the kernel that holds the file. The control
@@ -47,7 +47,7 @@ schema and bounded admission views. Data scans use the engine audit.
    shipped schema and storage classes       --> store.schema, store.database.types
    history and lineage                      --> store.history.*
    content and head attribution              --> store.objects.*
- watcher: deadline or cancel -> interrupt the connection; joined
+ watcher (admitted first): deadline or cancel -> interrupt; joined
 ```
 
 | Rule | Source |
@@ -75,7 +75,10 @@ with `query_only`,
 separate observation, not the logical audit's snapshot, and it clears
 nothing. Only `SQLITE_CORRUPT`, `SQLITE_NOTADB` or non-`ok` check rows
 confirm a structural failure; busy, permission, I/O, a missing file or an
-unknown application schema do not. A clean result says nothing about schema,
+unknown application schema do not. With a deadline or a cancel flag its
+watcher is admitted before the check's SQL: one the OS refuses is
+`Refused { status: "Capacity" }`, the check refused and no structural
+finding. A clean result says nothing about schema,
 authority, objects or history
 ([`structure.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/structure.rs)).
 
@@ -103,7 +106,7 @@ authority, objects or history
 | Heap tables, materialized views and sequences get `verify_heapam(check_toast, skip=none)`; ready, valid B-tree indexes get `bt_index_check(heapallindexed)`. Other relations are `Unknown` without a call. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 | Missing amcheck, a missing signature or denied execution is `Unknown`; SQLSTATE `XX001`/`XX002` or returned heap rows are a `Fail` for that relation. amcheck is never installed, `bt_index_parent_check` never called, offline checksums never claimed. Heap output is capped at 100 rows. | same |
 | Randomized multi-host admission is refused rather than changing the saved selection's meaning. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs) |
-| Cancellation is carried by a scoped, joined watcher. The exporting session and its readers share up to 750 ms for server cancellation and `ROLLBACK`, and unacknowledged release leaves coverage incomplete. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+| Cancellation is carried by a scoped, joined watcher that is admitted before the audited body runs: a thread the OS refuses is `Capacity`, and no check runs. The exporting session and its readers share up to 750 ms for server cancellation and `ROLLBACK`, and unacknowledged release leaves coverage incomplete. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 
 Reads already admitted in the pinned transaction can stay valid after access
 is revoked; a later denied read leaves coverage incomplete. Losing the backend
@@ -216,6 +219,7 @@ graphs block it explicitly
 | [`store.rs`](../../../../engine/crates/layerfs-persistence/tests/diagnostic/store.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test diagnostic store` | Audits of real Normal Stores with live WAL; damage found in full mode and named as excluded in quick mode |
 | [`overwrite.rs`](../../../../engine/crates/layerfs-persistence/tests/diagnostic/overwrite.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test diagnostic overwrite` | Exact overwrite reconstruction, including late publication and retained forks |
 | [`sqlite_structure.rs`](../../../../engine/crates/layerfs-persistence/tests/diagnostic/sqlite_structure.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test diagnostic sqlite_structure` | Raw structural errors stay distinct from unsupported schemas |
+| [`threads.rs`](../../../../api/crates/layerfs-api/tests/store/threads.rs) `thread_limit_a_structural_check` | `cargo +1.85.1 test --locked -p layerfs-api --test store thread_limit_a_structural_check` | Linux, non-root (`prlimit`; `NOT_RUN` elsewhere): a structural check under a deadline whose watcher thread the OS refused to start answers `Refused { status: "Capacity" }`, changes no byte of the file, and the same check passes once threads are admitted |
 | [`doctor_physical.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_diagnostic/doctor_physical.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_diagnostic doctor_physical` | Per-relation amcheck coverage; a missing extension is `Unknown` |
 
 The `diagnostic_*.rs` tests beside them damage one table family each

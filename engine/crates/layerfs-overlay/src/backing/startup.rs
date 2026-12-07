@@ -175,6 +175,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             maintenance_ready: Cell::new(false),
             orphan_seen: Cell::new(false),
             pieces_seen: Cell::new(false),
+            overlay_written: Cell::new(false),
             release_step: Cell::new(false),
             transaction: Cell::new(super::connection::Transaction::None),
             tickets: std::sync::Arc::new(crate::ReplyTickets::new(identity)),

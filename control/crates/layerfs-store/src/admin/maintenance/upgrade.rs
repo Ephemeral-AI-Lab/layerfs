@@ -41,7 +41,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -179,6 +179,8 @@ pub fn upgrade_with(
         store,
         op,
         previous,
+        dispatched: false,
+        settled: false,
     };
     let outcome = (|| {
         let store_ref = record.store_ref()?;
@@ -255,6 +257,26 @@ struct Run<'a> {
     op: Op,
     /// The unresolved upgrade this run adopted, if any.
     previous: Option<Op>,
+    dispatched: bool,
+    settled: bool,
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if self.dispatched {
+            intent::leave(
+                self.home,
+                self.store,
+                &self.op,
+                "store.upgrade panicked before the worker reply was read",
+            );
+        } else {
+            let _ = family::replace_op(self.home, self.store, self.op.id(), self.previous.as_ref());
+        }
+    }
 }
 
 impl Run<'_> {
@@ -262,7 +284,8 @@ impl Run<'_> {
     /// refusal puts back the upgrade it adopted (or drops it), or settles a
     /// cooperative stop into `last_op`; an unknown outcome leaves it
     /// unresolved, with no owner.
-    fn end(&self, outcome: &Outcome) {
+    fn end(&mut self, outcome: &Outcome) {
+        self.settled = true;
         match outcome {
             Ok(_) => {
                 let _ = intent::finish(self.home, self.store, &self.op);
@@ -346,9 +369,12 @@ impl Run<'_> {
     /// A sqlite Store on another machine: one worker request, its events
     /// passed on. While it runs a watcher looks at `cancel`; once it is set
     /// and the worker has begun (its first phase came back, so the worker
-    /// holds the run's flag), it sends [`CANCEL_OP`] once on a second
-    /// connection. The first connection keeps reading the answer, which
-    /// decides the outcome.
+    /// holds the run's flag), it wakes the cancel sender once. That thread,
+    /// admitted before the request and never joined, sends [`CANCEL_OP`] on
+    /// a second connection, bounded by [`executor::READ`]. The first
+    /// connection keeps reading the answer, which decides the outcome.
+    /// Either thread the OS refuses answers `Unavailable` before the request
+    /// is sent.
     fn worker(
         &mut self,
         mut worker: Worker,
@@ -370,19 +396,68 @@ impl Run<'_> {
             ("op", SdkValue::text(&op)),
         ]);
         let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        // One cancel request for the run, on a thread nobody joins: its dial
+        // has no time limit of ours, and a stalled socket never holds the
+        // run's scope. Admitted before the request, woken once by the
+        // watcher; a refused start sends no upgrade request.
+        let (signal, signalled) = mpsc::channel::<()>();
         let mut canceller = worker.clone();
+        let cancel_op = op.clone();
+        let _cancel = std::thread::Builder::new()
+            .name("layerfs-store-upgrade-cancel".into())
+            .spawn(move || {
+                if signalled.recv().is_ok() {
+                    let args = SdkValue::map([("op", SdkValue::text(&cancel_op))]);
+                    let _ = canceller.read(CANCEL_OP, args, executor::READ);
+                }
+            })
+            .map_err(|error| {
+                refused(
+                    "Unavailable",
+                    format!(
+                        "the upgrade's cancel sender did not start ({error}); \
+                         no upgrade request was sent"
+                    ),
+                )
+            })?;
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
+            // admitted before the request: without the watcher no cancel
+            // could reach the sender, so one the OS refuses sends none
+            std::thread::Builder::new()
+                .name("layerfs-upgrade-watch".into())
+                .spawn_scoped(scope, || loop {
+                    // `done` is read first: a cancel set before an unwinding
+                    // run stopped the watcher is still sent
+                    let finished = done.load(Ordering::SeqCst);
                     if begun.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst) {
-                        let args = SdkValue::map([("op", SdkValue::text(&op))]);
-                        let _ = canceller.call(CANCEL_OP, args, &mut |_| {});
+                        let _ = signal.send(());
+                        return;
+                    }
+                    if finished {
                         return;
                     }
                     std::thread::sleep(WATCH);
-                }
-            });
-            let outcome = worker.call(WORKER_OP, request, &mut |event| {
+                })
+                .map_err(|error| {
+                    refused(
+                        "Unavailable",
+                        format!(
+                            "the upgrade's cancel watcher did not start ({error}); \
+                             no upgrade request was sent"
+                        ),
+                    )
+                })?;
+            let _stop = Stop(&done);
+            #[cfg(feature = "store-fault")]
+            crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
+            self.dispatched = true;
+            worker.call(WORKER_OP, request, &mut |event| {
                 let p = event.get("progress");
                 let alive = p.and_then(|p| p.get("alive_ms")).is_some();
                 if !alive {
@@ -398,9 +473,7 @@ impl Run<'_> {
                     }
                 }
                 events.event(event);
-            });
-            done.store(true, Ordering::SeqCst);
-            outcome
+            })
         })
     }
 }

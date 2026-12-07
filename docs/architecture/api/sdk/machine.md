@@ -206,9 +206,13 @@ the machine holds `ready` is not offered), each `{image, refs, size, os,
 architecture, usable, needed_bytes, fits, unusable}`. `size` is what the
 image's layers unpack to (the sum of `docker history`'s layer sizes);
 `needed_bytes` is `2 × size × 1.05` and `fits` is `needed_bytes <=` the
-cache's free bytes. A Docker that does not answer fills `reason` and
-`message` and never fails the call
+cache's free bytes. A Docker that does not answer—or one whose reader or
+measurement thread the OS refuses to start—fills `reason` (`"error"` on a
+thread refusal) and `message` and never fails the call
 ([`docker.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/docker.rs)).
+On `machine.load_image` and `sandbox.create --image`, a Docker reader
+thread the OS refuses fails `Unavailable` (`what: "docker"`) without
+falling back to a cached tag or to compressed container size.
 
 ```console
 $ layerfs machine images macos-host

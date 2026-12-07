@@ -155,6 +155,19 @@ impl Guest {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // admitted before either side starts: a thread the OS refuses starts
+        // none, and one handed no pipe ends at once
+        let (err_sent, err_received) = std::sync::mpsc::channel();
+        let err_thread = std::thread::Builder::new()
+            .name("layerfs-unpack-err".into())
+            .spawn(move || {
+                let mut text = String::new();
+                if let Ok(Some(mut stderr)) = err_received.recv() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+                }
+                text
+            })
+            .map_err(|e| tool::spawn_failed(&what, &e))?;
         let mut packer = pack.spawn().map_err(|e| tool::spawn_failed(&what, &e))?;
         let stream = packer.stdout.take().expect("piped stdout");
         let unpack = [
@@ -179,16 +192,10 @@ impl Guest {
                 format!("{what}: the guest side did not start"),
             ));
         };
-        let err = unpacker.stderr.take().map(|mut e| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = std::io::Read::read_to_string(&mut e, &mut text);
-                text
-            })
-        });
+        let _ = err_sent.send(unpacker.stderr.take());
         let unpacked = tool::wait(&mut unpacker, deadline);
         let packed = tool::wait(&mut packer, deadline);
-        let said = err.and_then(|e| e.join().ok()).unwrap_or_default();
+        let said = err_thread.join().unwrap_or_default();
         match (unpacked, packed) {
             (Ok(Some(u)), Ok(Some(p))) if u.success() && p.success() => Ok(()),
             (Ok(Some(u)), Ok(Some(p))) => Err(MachineError::new(

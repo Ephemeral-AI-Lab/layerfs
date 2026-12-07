@@ -151,6 +151,22 @@ impl ReadSession {
             })
         })
     }
+    /// Per-object results using the mounted reader's ordinary kept pack cache.
+    pub fn objects_each(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Vec<layerfs_storage::StorageResult<Vec<u8>>>, Arc<PortError>> {
+        self.attempt(|handle, cache, counts| {
+            counts.objects.fetch_add(1, Ordering::Relaxed);
+            counts
+                .object_ids
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            self.cached(cache, |cache| match cache {
+                Some(cache) => handle.storage.read_each_kept(cache, ids),
+                None => handle.storage.reader()?.read_objects_each(ids),
+            })
+        })
+    }
     /// [`Self::objects`] through a caller's caches; the lock is held for
     /// this one demand only.
     pub fn objects_with(

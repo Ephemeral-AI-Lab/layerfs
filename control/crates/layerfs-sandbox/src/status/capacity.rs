@@ -66,7 +66,15 @@ pub fn lent(controls: &Controls) -> Result<SdkValue, SdkRefusal> {
             ),
         ));
     }
-    let fence = Fence::channel((control.close_handle().map_err(failed))?, deadline);
+    // a fence the OS refuses refuses the read unsent; the connection goes
+    // back to its pool unused
+    let fence =
+        Fence::channel((control.close_handle().map_err(failed))?, deadline).map_err(|error| {
+            refused(
+                "Unavailable",
+                format!("the capacity read could not be fenced ({error}); it was not sent"),
+            )
+        })?;
     let answer = exchange(&mut control);
     drop(fence);
     answer
@@ -87,15 +95,26 @@ pub fn endpoint(home: &Path, sandbox: &SandboxRecord) -> Option<SocketAddr> {
 
 /// [`query`] under a hard wall: a daemon that accepts a connection and then
 /// says nothing must not hold the caller past [`WAIT`], even where the fence
-/// itself cannot be armed.
+/// itself cannot be armed. A thread the OS refuses is the refusal, before
+/// any query is made or waited for.
 fn bounded<T: Send + 'static>(
     within: Duration,
     work: impl FnOnce() -> Result<T, SdkRefusal> + Send + 'static,
 ) -> Result<T, SdkRefusal> {
     let (sent, received) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sent.send(work());
-    });
+    std::thread::Builder::new()
+        .name("layerfs-capacity".into())
+        .spawn(move || {
+            let _ = sent.send(work());
+        })
+        .map_err(|error| {
+            refused(
+                "Unavailable",
+                format!(
+                    "the daemon's capacity could not be read: its thread did not start ({error})"
+                ),
+            )
+        })?;
     match received.recv_timeout(within) {
         Ok(result) => result,
         Err(_) => Err(refused(

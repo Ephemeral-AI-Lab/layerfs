@@ -82,6 +82,10 @@ fn sample(
     let (_, branch, _) = project(&control.history, 1);
     let head = control.history.branch_snapshot(branch).unwrap();
     let selection = PostgresSelection::new(proxied_url, &schema.name);
+    // A writable open dials its session first, then a short-lived
+    // transaction-pooler probe connection (`Connector::one_row`), so the
+    // session is the first connection it opens, not the last.
+    let session = proxy.pids().len();
     let writer = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
     let storage = Storage::new(writer.storage.clone()).unwrap();
 
@@ -125,7 +129,7 @@ fn sample(
             let clean = clean.unwrap();
             assert_eq!(fired.at, at);
             assert_eq!(fired.kind, clean.messages.log[at as usize].1);
-            assert_eq!(fired.connection + 1, first_connection_count);
+            assert_eq!(fired.connection, session, "the writer's session carries it");
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
             }

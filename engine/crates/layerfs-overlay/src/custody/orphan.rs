@@ -8,7 +8,10 @@ use crate::{
     WorkspaceState,
 };
 pub(crate) const DOMAIN: i64 = -1;
-#[derive(Clone, Copy)]
+/// Hard per-Workspace cap on deferred inode payloads, including payloads
+/// retained by a job's undo journal. Overflow uses the SQLite orphan domain.
+pub const MAX_DEFERRED_ORPHANS: usize = 4_096;
+#[derive(Clone)]
 pub(crate) struct Orphan {
     pub root: [u8; 32],
     pub top: i64,
@@ -21,21 +24,82 @@ impl Orphan {
     }
 }
 impl Overlay {
+    /// Current and committed-peak count of in-memory deferred orphans on this
+    /// Workspace (bounded by [`MAX_DEFERRED_ORPHANS`]).
+    pub fn deferred_orphan_counts(&self) -> (usize, usize) {
+        let open = self.open.borrow();
+        (open.orphans.deferred_count(), open.orphans.peak_deferred())
+    }
     pub(crate) fn orphan(&self, serial: i64) -> OverlayResult<Option<Orphan>> {
         self.available()?;
-        Ok(self.open.borrow().orphans.rows.get(&serial).copied())
+        Ok(self.open.borrow().orphans.owners.rows.get(&serial).cloned())
     }
     pub(crate) fn orphan_holds(&self, serial: i64, gen: i64) -> OverlayResult<bool> {
         Ok(self.orphan(serial)?.is_some_and(|o| o.holds(gen)))
     }
+    /// Materializes a deferred lookup-only orphan into its `fs_inode
+    /// (generation = -1)` row inside an owning job before a descriptor, write,
+    /// metadata mutation, or migration needs its SQL domain.
+    pub(crate) fn materialize_orphan(&self, serial: i64) -> OverlayResult<()> {
+        let inode = self.open.borrow().orphans.deferred_inode(serial).cloned();
+        let Some(inode) = inode else {
+            return Ok(());
+        };
+        self.insert_orphan_inode(serial, &inode, &self.state()?)?;
+        self.open.borrow_mut().orphans.materialized(serial);
+        Ok(())
+    }
+    fn insert_orphan_inode(
+        &self,
+        serial: i64,
+        inode: &Inode,
+        state: &WorkspaceState,
+    ) -> OverlayResult<()> {
+        self.execute(
+            StatementKind::Inode,
+            sql::INODE_INSERT,
+            &[
+                &serial,
+                &DOMAIN,
+                &(inode.kind as i64),
+                &i64::from(inode.mode),
+                &inode.mtime_seconds,
+                &i64::from(inode.mtime_nanoseconds),
+                &0_i64,
+                &integer(inode.size)?,
+                &integer(inode.size)?,
+                &integer(inode.born)?,
+                &0_i64,
+                &0_i64,
+                &0_i64,
+                &0_i64,
+                &(state.revision + 1),
+            ],
+            128,
+        )?;
+        Ok(())
+    }
+    pub(crate) fn mark_orphan_queued(&self, serial: i64) {
+        self.open.borrow_mut().orphans.mark_queued(serial);
+    }
     /// The orphan-domain row of one serial. A serial has such a row only
     /// while the journaled orphan map holds it: the row is written after the
-    /// map entry (`detach_orphan`, `put_inode_domain`) and deleted before it
-    /// (`reclaim_orphan`). Nothing is read for any other serial (#359 F-B2).
+    /// map entry (`detach_orphan`, `materialize_orphan`, `put_inode_domain`)
+    /// and deleted before it (`reclaim_orphan`). Nothing is read for any other
+    /// serial (#359 F-B2).
     pub(crate) fn orphan_inode(&self, serial: i64) -> OverlayResult<Option<Inode>> {
-        if !self.orphan_seen.get() || self.orphan(serial)?.is_none() {
+        if !self.orphan_seen.get() {
             return Ok(None);
         }
+        self.available()?;
+        let open = self.open.borrow();
+        if !open.orphans.owners.rows.contains_key(&serial) {
+            return Ok(None);
+        }
+        if let Some(inode) = open.orphans.deferred_inode(serial) {
+            return Ok(Some(inode.clone()));
+        }
+        drop(open);
         self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
             FROM fs_inode WHERE inode=?1 AND generation=-1",&[&serial],16,inode::decode).map(|mut rows|rows.pop())
     }
@@ -45,12 +109,20 @@ impl Overlay {
     /// row was deleted before its orphan row, so inode reads stop probing.
     pub(crate) fn orphans_deleted(&self) -> OverlayResult<()> {
         self.orphan_seen
-            .set(!self.open.borrow().orphans.rows.is_empty());
+            .set(!self.open.borrow().orphans.owners.rows.is_empty());
         Ok(())
     }
     /// Last unlink creates only ownership/metadata. Its at-most-two lower
     /// domains are retained, never copied or folded in the unlink transaction.
-    pub(crate) fn detach_orphan(&self, state: &WorkspaceState, inode: &Inode) -> OverlayResult<()> {
+    /// When only kernel lookups hold the file and the per-Workspace deferred
+    /// cap has headroom, materialization of the `generation = -1` row is
+    /// deferred to first open, mutation, or migration.
+    pub(crate) fn detach_orphan(
+        &self,
+        state: &WorkspaceState,
+        inode: &Inode,
+        clean_active_only: bool,
+    ) -> OverlayResult<()> {
         if inode.nlink != 0 {
             return Ok(());
         }
@@ -75,15 +147,17 @@ impl Overlay {
         }
         // The orphan holds its lower layers, whose retirement is queued by
         // the step that releases each of them.
-        // From here an orphan-domain row may exist: inode reads probe for it
-        // until the last orphan row of this engine is deleted.
+        // From here an orphan-domain row (or deferred entry) may exist: inode
+        // reads probe for it until the last orphan of this engine is deleted.
         self.orphan_seen.set(true);
-        {
+        let deferred = {
             let mut open = self.open.borrow_mut();
-            if open.orphans.rows.contains_key(&serial) {
+            if open.orphans.owners.rows.contains_key(&serial) {
                 return Err(OverlayError::Stale);
             }
-            open.orphans.put(
+            let deferred =
+                users == 0 && open.orphans.defer(serial, inode.clone(), clean_active_only);
+            open.orphans.owners.put(
                 serial,
                 Orphan {
                     root: state.base_root,
@@ -91,38 +165,38 @@ impl Overlay {
                     floor: state.installed,
                 },
             );
+            deferred
+        };
+        if deferred {
+            return Ok(());
         }
-        self.execute(
-            StatementKind::Inode,
-            sql::INODE_INSERT,
-            &[
-                &serial,
-                &DOMAIN,
-                &(inode.kind as i64),
-                &i64::from(inode.mode),
-                &inode.mtime_seconds,
-                &i64::from(inode.mtime_nanoseconds),
-                &0_i64,
-                &integer(inode.size)?,
-                &integer(inode.size)?,
-                &integer(inode.born)?,
-                &0_i64,
-                &0_i64,
-                &0_i64,
-                &0_i64,
-                &(state.revision + 1),
-            ],
-            128,
-        )?;
+        self.insert_orphan_inode(serial, inode, state)?;
         // Migration serves a descriptor or a reader. Under kernel lookups
-        // alone nothing is queued: the last lookup's release queues the
-        // orphan's item and an earlier open or read queues it then.
+        // alone (including cap overflow) nothing is queued: the last lookup's
+        // release queues the orphan's item and an earlier open or read queues
+        // it then.
         if users != 0 {
             self.enqueue(ORPHAN, serial, DOMAIN)?;
         }
         Ok(())
     }
     pub(crate) fn orphan_layer(&self, serial: i64) -> OverlayResult<Layer> {
+        self.available()?;
+        if let Some(inode) = self.open.borrow().orphans.deferred_inode(serial) {
+            // The absent domain has no local payload, pieces, or shrink
+            // steps. Its inode supplies EOF and the lower-layer cutoff.
+            return Ok(Layer {
+                gen: DOMAIN,
+                kind: inode.kind,
+                size: inode.size,
+                cutoff: inode.inherited_cutoff,
+                epoch: 0,
+                height: 0,
+                nlink: inode.nlink,
+                referenced: false,
+                sequence: 0,
+            });
+        }
         self.layers(serial, DOMAIN, DOMAIN - 1)?
             .pop()
             .ok_or(OverlayError::Stale)
@@ -137,12 +211,13 @@ impl Overlay {
         state.waits.remove((gen, serial));
         let mut orphan = state
             .orphans
+            .owners
             .rows
             .get(&serial)
-            .copied()
+            .cloned()
             .ok_or(OverlayError::Stale)?;
         orphan.top = next;
-        state.orphans.put(serial, orphan);
+        state.orphans.owners.put(serial, orphan);
         Ok(())
     }
     /// One current descriptor-read window. Its independent reader/source
@@ -158,16 +233,21 @@ impl Overlay {
         let Some(orphan) = self.orphan(serial)? else {
             return self.source_read(read.source, read.serial, offset, length);
         };
-        self.orphan_read(serial, orphan, offset, length)
+        self.orphan_read(serial, &orphan, offset, length, false)
     }
     pub(crate) fn orphan_read(
         &self,
         serial: i64,
-        orphan: Orphan,
+        orphan: &Orphan,
         offset: u64,
         length: u32,
+        lookup_only: bool,
     ) -> OverlayResult<Option<LocalRead>> {
-        let mut layers = vec![self.orphan_layer(serial)?];
+        let upper = self.orphan_layer(serial)?;
+        if lookup_only && upper.kind == crate::InodeKind::File {
+            return Err(OverlayError::Missing);
+        }
+        let mut layers = vec![upper];
         layers.extend(self.layers(serial, orphan.top, orphan.floor)?);
         if layers.len() > 3 {
             return Err(OverlayError::Invalid("orphan composition invariant"));

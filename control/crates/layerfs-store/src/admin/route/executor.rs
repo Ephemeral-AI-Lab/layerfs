@@ -9,7 +9,8 @@
 use crate::admin::record::store::StoreRef;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix, with_next, Outcome, FIX};
-use layerfs_machine::route::{self, Budget, Endpoint, EventSink, Unreached};
+pub use layerfs_machine::route::ReadFailure;
+use layerfs_machine::route::{self, Budget, Endpoint, EventSink, ReadCause, Unreached};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -183,6 +184,44 @@ impl Worker {
                 ),
             ),
             _ => refusal,
+        })
+    }
+
+    /// Reads once, keeping a worker's refusal separate from an expired wait or a lost socket.
+    pub fn read_observed(
+        &mut self,
+        op: &str,
+        request: SdkValue,
+        budget: Budget,
+    ) -> std::result::Result<SdkValue, ReadFailure> {
+        let request = route::request(op, request).map_err(ReadFailure::route)?;
+        let endpoint = match &self.endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => recorded(&self.home, &self.machine).map_err(ReadFailure::route)?,
+        };
+        let outcome =
+            route::send_observed(&endpoint, op, &request, budget).map_err(|mut failure| {
+                if failure.cause != ReadCause::Refused || route::is_mismatch(&failure.refusal) {
+                    failure.refusal = stopped(&self.machine, failure.refusal);
+                }
+                failure
+            })?;
+        self.endpoint = Some(endpoint);
+        outcome.map_err(|mut failure| {
+            if failure.cause != ReadCause::Refused && failure.refusal.code == "Unknown" {
+                let why = match failure.cause {
+                    ReadCause::Timeout => "did not answer in time",
+                    _ => "lost its connection",
+                };
+                failure.refusal = refused(
+                    "Unavailable",
+                    format!(
+                        "machine {}'s worker {why} ({}); {op} changes nothing",
+                        self.machine, failure.refusal.message,
+                    ),
+                );
+            }
+            failure
         })
     }
 

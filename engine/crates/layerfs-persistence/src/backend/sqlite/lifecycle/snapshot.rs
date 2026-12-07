@@ -82,19 +82,28 @@ impl Session {
             .map_err(|_| PersistenceError::Malformed)?;
         let bound = pages * page_size;
         let (done, finished) = mpsc::channel::<()>();
-        let copied = std::thread::scope(|scope| {
-            let copy = scope.spawn(move || {
-                let result = source.execute("VACUUM INTO ?1", [&target]);
-                let _ = done.send(());
-                (source, result)
-            });
+        let copied = std::thread::scope(|scope| -> Result<_, std::io::Error> {
+            // admitted before the copy starts: a thread the OS refuses copies
+            // nothing, and its connection closes with the closure
+            let copy = std::thread::Builder::new()
+                .name("layerfs-snapshot-copy".into())
+                .spawn_scoped(scope, move || {
+                    let result = source.execute("VACUUM INTO ?1", [&target]);
+                    let _ = done.send(());
+                    (source, result)
+                })?;
             while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(PROGRESS_EVERY) {
                 let written = std::fs::metadata(destination).map_or(0, |m| m.len());
                 progress(written.min(bound), bound);
             }
-            copy.join()
+            Ok(copy.join())
         });
-        let (source, vacuumed) = copied.map_err(|_| PersistenceError::Uncertain)?;
+        // A copy whose thread the OS refused wrote nothing; one that panicked
+        // may have written an unknown part
+        let (source, vacuumed) = match copied {
+            Ok(copied) => copied.map_err(|_| PersistenceError::Uncertain)?,
+            Err(_) => return Err(BackendError::Capacity.into()),
+        };
         if let Err(error) = vacuumed {
             let message = error.to_string();
             return Err(match rows::error(error) {

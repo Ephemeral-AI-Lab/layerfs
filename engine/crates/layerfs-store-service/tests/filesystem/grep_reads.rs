@@ -62,3 +62,537 @@ fn grep_reads_each_root_once_whatever_its_size() {
     );
     fixture.cleanup();
 }
+
+#[test]
+fn grep_in_file_offset_resume_reads_bounded_chunks_and_supports_legacy_after_skip() {
+    let fixture = Fixture::new("sdk-grep-offset-resume", |source| {
+        // Build a ~2 MiB chunked file with sparse matches across its length.
+        let mut body = String::with_capacity(2 * 1024 * 1024);
+        for n in 1..=40_000 {
+            if n % 4_000 == 0 {
+                writeln!(body, "needle match at line {n:06} padding 0123456789abcdef").unwrap();
+            } else {
+                writeln!(body, "filler entry at line {n:06} padding 0123456789abcdef").unwrap();
+            }
+        }
+        fs::write(source.join("big.log"), &body).unwrap();
+        fs::write(source.join("zzz.log"), "needle in zzz\n").unwrap();
+        2
+    });
+
+    // Page through big.log + zzz.log 1 match per page using nextResume.
+    let mut cursor: Option<SdkValue> = None;
+    let mut works = Vec::new();
+    let mut lines_seen = Vec::new();
+    let mut saw_done = false;
+    for _ in 0..32 {
+        let mut args = vec![
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text("needle")),
+            ("pageSize", SdkValue::Int(1)),
+        ];
+        if let Some(resume) = &cursor {
+            if let Some(p) = resume.get_text("path") {
+                args.push(("afterPath", SdkValue::text(p)));
+            }
+            if let Some(r) = resume.get_text("root") {
+                args.push(("afterRoot", SdkValue::text(r)));
+            }
+            if let Some(off) = resume.get_int("offset") {
+                args.push(("afterOffset", SdkValue::Int(off)));
+            }
+            if let Some(ln) = resume.get_int("line") {
+                args.push(("afterLine", SdkValue::Int(ln)));
+            }
+            if let Some(f) = resume.get_int("following") {
+                args.push(("afterFollowing", SdkValue::Int(f)));
+            }
+            if let Some(proof) = resume.get_text("proof") {
+                args.push(("afterProof", SdkValue::text(proof)));
+            }
+            if resume.get_bool("done") {
+                saw_done = true;
+                args.push(("afterDone", SdkValue::Bool(true)));
+            }
+            if let Some(s) = resume.get_int("skipped") {
+                args.push(("afterSkipped", SdkValue::Int(s)));
+            }
+        }
+        let before = fixture.work();
+        let page = fixture.call("file.grep", args);
+        works.push(fixture.since(before));
+        let Some(SdkValue::List(items)) = page.get("items") else {
+            panic!("missing items: {page:?}");
+        };
+        assert_eq!(items.len(), 1);
+        lines_seen.push((
+            items[0].get_text("path").unwrap().to_owned(),
+            items[0].get_int("line").unwrap(),
+        ));
+        match page.get("nextResume") {
+            Some(SdkValue::Map(_)) => cursor = page.get("nextResume").cloned(),
+            _ => break,
+        }
+    }
+    assert_eq!(lines_seen.len(), 11, "{lines_seen:?}");
+    assert_eq!(lines_seen[0], ("/big.log".to_owned(), 4_000));
+    assert_eq!(lines_seen[9], ("/big.log".to_owned(), 40_000));
+    assert_eq!(lines_seen[10], ("/zzz.log".to_owned(), 1));
+    assert!(
+        saw_done,
+        "transition from finished /big.log to /zzz.log must emit done=true"
+    );
+    // Last page inside /big.log (index 9) must read roughly the same bounded
+    // number of objects as the first page (index 0), never scaling linearly
+    // with the whole file.
+    assert!(
+        works[9].object_ids <= works[0].object_ids * 2 + 4,
+        "expected O(page) object reads on last in-file page: first={:?}, last={:?}",
+        works[0],
+        works[9]
+    );
+    // Legacy afterSkip resume remains backward compatible.
+    let legacy = fixture.call(
+        "file.grep",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text("needle")),
+            ("pageSize", SdkValue::Int(1)),
+            ("afterPath", SdkValue::text("/big.log")),
+            ("afterSkip", SdkValue::Int(2)),
+        ],
+    );
+    let Some(SdkValue::List(items)) = legacy.get("items") else {
+        panic!("missing items: {legacy:?}");
+    };
+    assert_eq!(items[0].get_int("line"), Some(12_000));
+    fixture.cleanup();
+}
+
+#[test]
+fn grep_rejects_unproven_and_mismatched_byte_resume() {
+    let fixture = Fixture::new("sdk-grep-resume-proof", |source| {
+        fs::write(source.join("bad.txt"), b"abc\0\nneedle suffix\n").unwrap();
+        fs::write(source.join("text.txt"), b"needle one\nneedle two\n").unwrap();
+        2
+    });
+    let request = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("needle")),
+        ("path", SdkValue::text("/text.txt")),
+        ("pageSize", SdkValue::Int(1)),
+    ];
+    let first = fixture.call("file.grep", request.clone());
+    let raw = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("needle")),
+        ("path", SdkValue::text("/bad.txt")),
+        ("afterPath", SdkValue::text("/bad.txt")),
+        ("afterOffset", SdkValue::Int(5)),
+        ("afterLine", SdkValue::Int(2)),
+    ];
+    assert_eq!(
+        fixture.try_call("file.grep", raw).unwrap_err().code,
+        "InvalidInput"
+    );
+    let resume = first.get("nextResume").unwrap();
+    let proof = resume.get_text("proof").unwrap();
+    let mut next = request;
+    next.extend([
+        (
+            "afterPath",
+            SdkValue::text(resume.get_text("path").unwrap()),
+        ),
+        (
+            "afterRoot",
+            SdkValue::text(resume.get_text("root").unwrap()),
+        ),
+        (
+            "afterOffset",
+            SdkValue::Int(resume.get_int("offset").unwrap()),
+        ),
+        ("afterLine", SdkValue::Int(3)),
+        ("afterProof", SdkValue::text(proof)),
+    ]);
+    assert_eq!(
+        fixture.try_call("file.grep", next).unwrap_err().code,
+        "InvalidInput"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn read_start_offset_validates_pin_and_proof_and_reads_bounded_chunks() {
+    let fixture = Fixture::new("sdk-read-offset-resume", |source| {
+        let mut body = String::with_capacity(2 * 1024 * 1024);
+        for n in 1..=35_000 {
+            writeln!(body, "read line {n:06} payload 0123456789abcdef0123456789").unwrap();
+        }
+        fs::write(source.join("big.txt"), &body).unwrap();
+        1
+    });
+
+    // Page through the entire ~1.8 MiB file using startOffset / nextOffset.
+    let first_before = fixture.work();
+    let first = fixture.call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/big.txt")),
+            ("startLine", SdkValue::Int(1)),
+            ("endLine", SdkValue::Int(9_007_199_254_740_991)),
+        ],
+    );
+    let first_work = fixture.since(first_before);
+    let pin = first
+        .get("at")
+        .and_then(|at| at.get_text("id"))
+        .expect("at.id")
+        .to_owned();
+    let mut assembled = first.get_text("text").unwrap().to_owned();
+    let mut next_line = first.get_int("nextLine");
+    let mut next_offset = first.get_int("nextOffset");
+    let mut next_proof = first.get_text("nextOffsetProof").map(str::to_owned);
+    assert!(next_line.is_some() && next_offset.is_some());
+
+    // Unpinned branch read with startOffset must be refused InvalidInput.
+    let unpinned = fixture.try_call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/big.txt")),
+            ("startLine", SdkValue::Int(next_line.unwrap())),
+            ("startOffset", SdkValue::Int(next_offset.unwrap())),
+            (
+                "offsetProof",
+                SdkValue::text(next_proof.as_deref().unwrap()),
+            ),
+        ],
+    );
+    assert_eq!(unpinned.unwrap_err().code, "InvalidInput");
+
+    // Non-newline offset must be refused InvalidInput.
+    let mid_line = fixture.try_call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("commit", SdkValue::text(&pin)),
+            ("path", SdkValue::text("/big.txt")),
+            ("startLine", SdkValue::Int(next_line.unwrap())),
+            ("startOffset", SdkValue::Int(next_offset.unwrap() - 1)),
+            (
+                "offsetProof",
+                SdkValue::text(next_proof.as_deref().unwrap()),
+            ),
+        ],
+    );
+    assert_eq!(mid_line.unwrap_err().code, "InvalidInput");
+
+    let mut last_work = first_work;
+    while let (Some(line), Some(off)) = (next_line, next_offset) {
+        let before = fixture.work();
+        let page = fixture.call(
+            "file.read",
+            vec![
+                ("branch", SdkValue::text("main")),
+                ("commit", SdkValue::text(&pin)),
+                ("path", SdkValue::text("/big.txt")),
+                ("startLine", SdkValue::Int(line)),
+                ("endLine", SdkValue::Int(9_007_199_254_740_991)),
+                ("startOffset", SdkValue::Int(off)),
+                (
+                    "offsetProof",
+                    SdkValue::text(next_proof.as_deref().unwrap()),
+                ),
+            ],
+        );
+        last_work = fixture.since(before);
+        assembled.push_str(page.get_text("text").unwrap());
+        next_line = page.get_int("nextLine");
+        next_offset = page.get_int("nextOffset");
+        next_proof = page.get_text("nextOffsetProof").map(str::to_owned);
+    }
+    assert_eq!(assembled.lines().count(), 35_000);
+    assert!(assembled.starts_with("read line 000001 "));
+    assert!(assembled.ends_with("read line 035000 payload 0123456789abcdef0123456789\n"));
+    assert!(
+        last_work.object_ids <= first_work.object_ids * 2 + 4,
+        "last file.read page with startOffset must read O(page) objects: first={first_work:?}, last={last_work:?}"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn read_positive_offset_needs_proof_of_the_text_prefix() {
+    let fixture = Fixture::new("sdk-read-offset-binary-prefix", |source| {
+        fs::write(source.join("binary.txt"), b"ab\0\nvalid-looking suffix\n").unwrap();
+        fs::write(source.join("text.txt"), b"abc\nvalid-looking suffix\n").unwrap();
+        2
+    });
+    let first = fixture.call(
+        "file.read",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/text.txt")),
+            ("endLine", SdkValue::Int(1)),
+        ],
+    );
+    let pin = first.get("at").unwrap().get_text("id").unwrap();
+    let request = vec![
+        ("commit", SdkValue::text(pin)),
+        ("path", SdkValue::text("/binary.txt")),
+        ("startLine", SdkValue::Int(2)),
+        ("binary", SdkValue::Bool(true)),
+    ];
+    assert!(fixture
+        .call("file.read", request.clone())
+        .get_bool("binary"));
+
+    let mut seek = request;
+    seek.push(("startOffset", SdkValue::Int(4)));
+    assert_eq!(
+        fixture
+            .try_call("file.read", seek.clone())
+            .unwrap_err()
+            .code,
+        "InvalidInput",
+    );
+    let proof = first.get_text("nextOffsetProof").unwrap();
+    seek.push(("offsetProof", SdkValue::text(proof)));
+    assert_eq!(
+        fixture.try_call("file.read", seek).unwrap_err().code,
+        "InvalidInput",
+    );
+    fixture.cleanup();
+}
+
+/// An in-file continuation's proof covers every filter, however long the
+/// request is: a `paths` list larger than one control record still resumes.
+#[test]
+fn grep_offset_resume_with_paths_larger_than_a_control_record() {
+    let fixture = Fixture::new("sdk-grep-resume-long-paths", |source| {
+        fs::write(source.join("big.txt"), "needle one\nfiller\nneedle two\n").unwrap();
+        1
+    });
+    // 9,000 copies of one path: about 99 KiB of filters, more than the
+    // 64 KiB control record a wire encoding of the proof input allowed and
+    // the 16 KiB payload the Store's query authenticator signs.
+    let paths = SdkValue::List(vec![SdkValue::text("/big.txt"); 9_000]);
+    let request = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("needle")),
+        ("paths", paths),
+        ("pageSize", SdkValue::Int(1)),
+    ];
+    let first = fixture.call("file.grep", request.clone());
+    let resume = first.get("nextResume").expect("a first page with more");
+    assert_eq!(resume.get_int("offset"), Some(11));
+    assert_eq!(resume.get_int("line"), Some(2));
+    let mut next = request;
+    next.extend([
+        ("afterPath", resume.get("path").cloned().unwrap()),
+        ("afterRoot", resume.get("root").cloned().unwrap_or_default()),
+        ("afterOffset", SdkValue::Int(11)),
+        ("afterLine", SdkValue::Int(2)),
+        ("afterSkipped", SdkValue::Int(0)),
+        ("afterProof", resume.get("proof").cloned().unwrap()),
+    ]);
+    let second = fixture.call("file.grep", next);
+    let Some(SdkValue::List(items)) = second.get("items") else {
+        panic!("missing items: {second:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].get_int("line"), Some(3));
+    assert!(second
+        .get("nextResume")
+        .is_none_or(|v| *v == SdkValue::Null));
+    fixture.cleanup();
+}
+
+/// Pages `request` to its end through `nextResume` alone and returns every
+/// item in order, with each cursor it followed.
+fn grep_pages(
+    fixture: &Fixture,
+    request: &[(&str, SdkValue)],
+    size: i64,
+) -> (Vec<SdkValue>, Vec<SdkValue>) {
+    let mut items = Vec::new();
+    let mut cursors = Vec::new();
+    let mut cursor: Option<SdkValue> = None;
+    for _ in 0..10_000 {
+        let mut args = request.to_vec();
+        args.push(("pageSize", SdkValue::Int(size)));
+        if let Some(resume) = &cursor {
+            for (field, arg) in [
+                ("path", "afterPath"),
+                ("root", "afterRoot"),
+                ("offset", "afterOffset"),
+                ("line", "afterLine"),
+                ("following", "afterFollowing"),
+                ("proof", "afterProof"),
+                ("done", "afterDone"),
+                ("skipped", "afterSkipped"),
+            ] {
+                if let Some(value) = resume.get(field) {
+                    args.push((arg, value.clone()));
+                }
+            }
+        }
+        let page = fixture.call("file.grep", args);
+        let Some(SdkValue::List(found)) = page.get("items") else {
+            panic!("missing items: {page:?}");
+        };
+        items.extend(found.iter().cloned());
+        match page.get("nextResume") {
+            Some(next @ SdkValue::Map(_)) => {
+                cursors.push(next.clone());
+                cursor = Some(next.clone());
+            }
+            _ => {
+                assert!(!page.get_bool("hasMore"), "{page:?}");
+                return (items, cursors);
+            }
+        }
+    }
+    panic!("grep at page size {size} did not finish");
+}
+
+/// Keyset pages give exactly the largest page's answer across nested roots, lines
+/// that cross 16 KiB windows, context that ends a page on a before-context
+/// line, and a NUL that appears only after a resume point.
+#[test]
+fn grep_keyset_pages_equal_one_unpaged_scan() {
+    let fixture = Fixture::new("sdk-grep-keyset-equivalence", |source| {
+        fs::create_dir_all(source.join("d/e")).unwrap();
+        let mut long = String::new();
+        for n in 1..=1_400 {
+            // Lines of varied length so matches and line ends fall on both
+            // sides of each 16 KiB window edge.
+            let pad = "x".repeat((n * 37) % 90);
+            if n % 9 == 0 || n % 9 == 2 {
+                writeln!(long, "needle {n:05} {pad}").unwrap();
+            } else {
+                writeln!(long, "plain {n:05} {pad}").unwrap();
+            }
+        }
+        assert!(long.len() > 4 * 16_384);
+        fs::write(source.join("d/long.txt"), &long).unwrap();
+        let mut late = String::new();
+        for n in 1..=900 {
+            writeln!(late, "needle late {n:04} 0123456789abcdef0123456789").unwrap();
+        }
+        let mut late = late.into_bytes();
+        late.extend_from_slice(b"after\0binary needle\n");
+        fs::write(source.join("d/e/late.txt"), &late).unwrap();
+        fs::write(source.join("d/e/short.txt"), "needle short\n").unwrap();
+        // Three files and the folders /d and /d/e.
+        5
+    });
+    for context in [(0, 0), (2, 3)] {
+        let request = vec![
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text("needle")),
+            (
+                "paths",
+                SdkValue::List(vec![SdkValue::text("/d"), SdkValue::text("/d/e")]),
+            ),
+            ("before", SdkValue::Int(context.0)),
+            ("after", SdkValue::Int(context.1)),
+        ];
+        let (whole, _) = grep_pages(&fixture, &request, 1_000);
+        assert!(whole.len() > 100, "{context:?}: {}", whole.len());
+        // The NUL's window is binary: nothing from it is reported.
+        assert!(
+            whole
+                .iter()
+                .all(|item| !item.get_text("text").unwrap_or("").contains("binary")),
+            "{context:?}: a line of the binary window was reported"
+        );
+        for size in [1, 2, 3, 7] {
+            let (paged, cursors) = grep_pages(&fixture, &request, size);
+            assert_eq!(paged.len(), whole.len(), "{context:?} size {size}");
+            assert!(paged == whole, "{context:?} size {size}: pages differ");
+            if size == 1 {
+                // The resume points really fall where the test claims: past
+                // the first 16 KiB window, in a file under the nested root /d/e, and
+                // (with context) inside a pending after-context.
+                assert!(cursors
+                    .iter()
+                    .any(|c| c.get_int("offset").is_some_and(|o| o > 16_384)));
+                assert!(cursors
+                    .iter()
+                    .any(|c| c.get_text("path").is_some_and(|p| p.starts_with("/d/e/"))));
+                if context.1 > 0 {
+                    assert!(cursors
+                        .iter()
+                        .any(|c| c.get_int("following").is_some_and(|f| f > 0)));
+                }
+            }
+        }
+    }
+    fixture.cleanup();
+}
+
+/// Keyset fields that would be ignored or contradict each other are refused,
+/// never treated as a first page.
+#[test]
+fn grep_refuses_orphan_and_mixed_keyset_fields() {
+    let fixture = Fixture::new("sdk-grep-keyset-refusals", |source| {
+        fs::write(source.join("text.txt"), "needle one\nneedle two\n").unwrap();
+        1
+    });
+    let base = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("needle")),
+        ("pageSize", SdkValue::Int(1)),
+    ];
+    let first = fixture.call("file.grep", base.clone());
+    let resume = first.get("nextResume").unwrap().clone();
+    let refused = |extra: Vec<(&str, SdkValue)>| {
+        let mut args = base.clone();
+        args.extend(extra);
+        fixture.try_call("file.grep", args).unwrap_err().code
+    };
+    // The first page ends inside text.txt, so its cursor is an offset.
+    assert_eq!(resume.get_int("line"), Some(2), "{resume:?}");
+    let offset = resume.get("offset").cloned().unwrap();
+    let line = resume.get("line").cloned().unwrap();
+    let proof = resume.get("proof").cloned().unwrap();
+    let path = resume.get("path").cloned().unwrap();
+    // Orphans: no afterPath.
+    for orphan in [
+        vec![("afterOffset", offset.clone()), ("afterLine", line.clone())],
+        vec![("afterProof", proof.clone())],
+        vec![("afterDone", SdkValue::Bool(true))],
+        vec![("afterFollowing", SdkValue::Int(1))],
+        vec![("afterRoot", SdkValue::text("/"))],
+        vec![("afterSkip", SdkValue::Int(1))],
+        vec![("afterSkipped", SdkValue::Int(1))],
+    ] {
+        assert_eq!(refused(orphan), "InvalidInput");
+    }
+    // Mixed: a legacy skip with an offset or done, or a proof alone.
+    assert_eq!(
+        refused(vec![
+            ("afterPath", path.clone()),
+            ("afterOffset", offset),
+            ("afterLine", line),
+            ("afterProof", proof.clone()),
+            ("afterSkip", SdkValue::Int(1)),
+        ]),
+        "InvalidInput"
+    );
+    assert_eq!(
+        refused(vec![
+            ("afterPath", path.clone()),
+            ("afterDone", SdkValue::Bool(true)),
+            ("afterSkip", SdkValue::Int(1)),
+        ]),
+        "InvalidInput"
+    );
+    assert_eq!(
+        refused(vec![("afterPath", path), ("afterProof", proof)]),
+        "InvalidInput"
+    );
+    fixture.cleanup();
+}

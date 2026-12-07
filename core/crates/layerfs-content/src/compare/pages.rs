@@ -12,8 +12,8 @@
 //! side at the same level and that the walk will certainly expand too, in one
 //! batched demand (#95): a Store then locates them and their pooled values in
 //! one round trip instead of one per page. When both fronts expand at once,
-//! both sides' pages go in that one demand (#810). Every page read ahead is
-//! expanded exactly once, so nothing is read that the walk would have skipped.
+//! both sides' pages go in that one demand (#810). A complete walk expands all
+//! pages it reads ahead. A paged walk limits read-ahead to its window.
 //!
 //! Which pages are certain (#810 F4): each frontier page carries the largest
 //! key its parent records for it. A page is skipped only against a page of
@@ -83,72 +83,143 @@ pub(crate) fn difference<F: Format>(
 where
     F::Value: PartialEq,
 {
-    let start = |root: Option<ObjectId>| {
-        root.map(|id| Item::Page {
-            id,
-            level: MAXIMUM_TREE_LEVEL,
-            max: None,
-        })
-        .into_iter()
-        .collect::<VecDeque<Item<F::Key, F::Value>>>()
-    };
-    let (mut l, mut r) = (start(left), start(right));
-    let mut ahead = HashMap::new();
-    loop {
-        let expand = match (l.front(), r.front()) {
-            (None, None) => return Ok(()),
-            (Some(Item::Page { id: a, .. }), Some(Item::Page { id: b, .. })) if a == b => {
-                l.pop_front();
-                r.pop_front();
-                work.pages_shared = work.pages_shared.saturating_add(1);
-                continue;
-            }
-            (Some(Item::Page { level: a, .. }), Some(Item::Page { level: b, .. })) => {
-                (a >= b, b >= a)
-            }
-            (Some(Item::Page { .. }), _) => (true, false),
-            (_, Some(Item::Page { .. })) => (false, true),
-            (Some(Item::Row { key: a, value: x }), Some(Item::Row { key: b, value: y })) => {
-                work.rows_compared = work.rows_compared.saturating_add(1);
-                match a.cmp(b) {
-                    std::cmp::Ordering::Less => {
-                        visit(a, Some(x), None)?;
-                        l.pop_front();
-                    }
-                    std::cmp::Ordering::Greater => {
-                        visit(b, None, Some(y))?;
-                        r.pop_front();
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if x != y {
-                            visit(a, Some(x), Some(y))?;
+    let mut walk = Difference::<F>::new(left, right, None);
+    let mut ahead = ReadAhead::new(READ_AHEAD_PAGES);
+    while let Some((key, left, right)) = walk.next(reader, &mut ahead, work)? {
+        visit(&key, left.as_ref(), right.as_ref())?;
+    }
+    Ok(())
+}
+
+type Frontier<F> = VecDeque<Item<<F as Format>::Key, <F as Format>::Value>>;
+type Change<F> = (
+    <F as Format>::Key,
+    Option<<F as Format>::Value>,
+    Option<<F as Format>::Value>,
+);
+
+/// A seekable ordered comparison. The frontiers survive a window refill.
+pub(crate) struct Difference<F: Format> {
+    left: Frontier<F>,
+    right: Frontier<F>,
+    from: Option<F::Key>,
+}
+
+/// Speculative bodies share one budget across an entire path walk.
+pub(crate) struct ReadAhead {
+    limit: usize,
+    pages: HashMap<ObjectId, Vec<u8>>,
+}
+
+impl ReadAhead {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.min(READ_AHEAD_PAGES),
+            pages: HashMap::new(),
+        }
+    }
+
+    fn room(&self) -> usize {
+        self.limit - self.pages.len()
+    }
+}
+
+impl<F: Format> Difference<F>
+where
+    F::Value: PartialEq,
+{
+    /// The optional lower boundary is inclusive on both sides.
+    pub(crate) fn new(
+        left: Option<ObjectId>,
+        right: Option<ObjectId>,
+        from: Option<F::Key>,
+    ) -> Self {
+        let start = |root: Option<ObjectId>| {
+            root.map(|id| Item::Page {
+                id,
+                level: MAXIMUM_TREE_LEVEL,
+                max: None,
+            })
+            .into_iter()
+            .collect()
+        };
+        Self {
+            left: start(left),
+            right: start(right),
+            from,
+        }
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        ahead: &mut ReadAhead,
+        work: &mut DifferenceWork,
+    ) -> ContentResult<Option<Change<F>>> {
+        let (left, right) = (&mut self.left, &mut self.right);
+        loop {
+            let expand = match (left.front(), right.front()) {
+                (None, None) => return Ok(None),
+                (Some(Item::Page { id: a, .. }), Some(Item::Page { id: b, .. })) if a == b => {
+                    left.pop_front();
+                    right.pop_front();
+                    work.pages_shared = work.pages_shared.saturating_add(1);
+                    continue;
+                }
+                (Some(Item::Page { level: a, .. }), Some(Item::Page { level: b, .. })) => {
+                    (a >= b, b >= a)
+                }
+                (Some(Item::Page { .. }), _) => (true, false),
+                (_, Some(Item::Page { .. })) => (false, true),
+                (Some(Item::Row { key: a, value: x }), Some(Item::Row { key: b, value: y })) => {
+                    work.rows_compared = work.rows_compared.saturating_add(1);
+                    match a.cmp(b) {
+                        std::cmp::Ordering::Less => {
+                            let (key, value) = pop_row(left);
+                            return Ok(Some((key, Some(value), None)));
                         }
-                        l.pop_front();
-                        r.pop_front();
+                        std::cmp::Ordering::Greater => {
+                            let (key, value) = pop_row(right);
+                            return Ok(Some((key, None, Some(value))));
+                        }
+                        std::cmp::Ordering::Equal if x != y => {
+                            let (key, before) = pop_row(left);
+                            let (_, after) = pop_row(right);
+                            return Ok(Some((key, Some(before), Some(after))));
+                        }
+                        std::cmp::Ordering::Equal => {
+                            left.pop_front();
+                            right.pop_front();
+                            continue;
+                        }
                     }
                 }
-                continue;
+                (Some(Item::Row { .. }), None) => {
+                    let (key, value) = pop_row(left);
+                    return Ok(Some((key, Some(value), None)));
+                }
+                (None, Some(Item::Row { .. })) => {
+                    let (key, value) = pop_row(right);
+                    return Ok(Some((key, None, Some(value))));
+                }
+            };
+            if expand.0 && expand.1 {
+                fill(reader, left, right, ahead)?;
             }
-            (Some(Item::Row { key, value }), None) => {
-                visit(key, Some(value), None)?;
-                l.pop_front();
-                continue;
+            if expand.0 {
+                open::<F>(reader, left, right, ahead, work, self.from.as_ref())?;
             }
-            (None, Some(Item::Row { key, value })) => {
-                visit(key, None, Some(value))?;
-                r.pop_front();
-                continue;
+            if expand.1 {
+                open::<F>(reader, right, left, ahead, work, self.from.as_ref())?;
             }
-        };
-        if expand.0 && expand.1 {
-            fill(reader, &l, &r, &mut ahead)?;
         }
-        if expand.0 {
-            open::<F>(reader, &mut l, &r, &mut ahead, work)?;
-        }
-        if expand.1 {
-            open::<F>(reader, &mut r, &l, &mut ahead, work)?;
-        }
+    }
+}
+
+fn pop_row<K, V>(side: &mut VecDeque<Item<K, V>>) -> (K, V) {
+    match side.pop_front() {
+        Some(Item::Row { key, value }) => (key, value),
+        _ => unreachable!("the frontier starts with a row"),
     }
 }
 
@@ -158,22 +229,23 @@ fn open<F: Format>(
     reader: &dyn AuthenticatedObjects,
     side: &mut VecDeque<Item<F::Key, F::Value>>,
     other: &VecDeque<Item<F::Key, F::Value>>,
-    ahead: &mut HashMap<ObjectId, Vec<u8>>,
+    ahead: &mut ReadAhead,
     work: &mut DifferenceWork,
+    from: Option<&F::Key>,
 ) -> ContentResult<()> {
     let Some(Item::Page { id, level, .. }) = side.pop_front() else {
         return Err(ContentError::InvalidRecord("difference frontier"));
     };
-    let body = match ahead.remove(&id) {
+    let body = match ahead.pages.remove(&id) {
         Some(body) => body,
         None => {
-            let room = READ_AHEAD_PAGES.saturating_sub(ahead.len());
-            let ids = ahead_of(id, level, side, other, ahead, room, &[]);
+            let ids = ahead_of(id, level, side, other, &ahead.pages, ahead.room(), &[]);
             if ids.len() == 1 {
                 reader.read_canonical(id)?
             } else {
-                read_ahead(reader, &ids, ahead)?;
+                read_ahead(reader, &ids, &mut ahead.pages)?;
                 ahead
+                    .pages
                     .remove(&id)
                     .ok_or(ContentError::InvalidRecord("read-ahead cardinality"))?
             }
@@ -182,6 +254,11 @@ fn open<F: Format>(
     let wire = F::decode(&body)?;
     work.pages_read = work.pages_read.saturating_add(1);
     for entry in wire.entries.into_iter().rev() {
+        // A branch row's key is its child's maximum. The whole child lies
+        // before the resume point when that maximum does.
+        if from.is_some_and(|from| &entry.key < from) {
+            break;
+        }
         let item = match (entry.child, entry.value) {
             (Some(child), None) if wire.level > 0 => Item::Page {
                 id: child,
@@ -220,24 +297,24 @@ fn fill<K: Ord, V>(
     reader: &dyn AuthenticatedObjects,
     l: &VecDeque<Item<K, V>>,
     r: &VecDeque<Item<K, V>>,
-    ahead: &mut HashMap<ObjectId, Vec<u8>>,
+    ahead: &mut ReadAhead,
 ) -> ContentResult<()> {
     let mut ids = Vec::new();
     for (side, other) in [(l, r), (r, l)] {
         let Some(Item::Page { id, level, .. }) = side.front() else {
             continue;
         };
-        let room = READ_AHEAD_PAGES.saturating_sub(ahead.len() + ids.len());
-        if room == 0 || ahead.contains_key(id) || ids.contains(id) {
+        let room = ahead.room().saturating_sub(ids.len());
+        if room == 0 || ahead.pages.contains_key(id) || ids.contains(id) {
             continue;
         }
-        let more = ahead_of(*id, *level, side, other, ahead, room, &ids);
+        let more = ahead_of(*id, *level, side, other, &ahead.pages, room, &ids);
         ids.extend(more);
     }
     if ids.len() < 2 {
         return Ok(());
     }
-    read_ahead(reader, &ids, ahead)
+    read_ahead(reader, &ids, &mut ahead.pages)
 }
 
 /// `id`, then the pages after it on `side` at the same `level` that the walk

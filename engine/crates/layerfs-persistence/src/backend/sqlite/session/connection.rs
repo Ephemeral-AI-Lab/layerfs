@@ -89,6 +89,9 @@ pub struct SqlWork {
     pub reprepares: u64,
     /// Successfully decoded returned rows, including prefixes of failed statements.
     pub returned_rows: u64,
+    /// Payload bytes returned in decoded rows: text/BLOB lengths plus 8 per
+    /// scalar on SQLite, and wire column payload bytes on PostgreSQL.
+    pub returned_bytes: u64,
     /// Input binding bytes; integer scalars count eight.
     pub bound_bytes: u64,
     /// Accumulated prepare, execution/counter and lease-return wall. Shared
@@ -153,6 +156,12 @@ pub struct SqlWork {
     /// PostgreSQL only: new server connections opened by the session,
     /// including its publication-lane connection.
     pub connects: u64,
+    /// PostgreSQL only: wall time spent opening new server connections,
+    /// including lane, mount-peer, reopen, diagnostic and pooler-probe dials.
+    pub connect_ns: u64,
+    /// PostgreSQL only: short-lived connections opened by `Connector::one_row`
+    /// (transaction-pooler probes), counted separately from `connects`.
+    pub probe_connects: u64,
     /// PostgreSQL only: times a quarantined writer session opened a new
     /// connection and settled what the closed one left (`session/reopen.rs`).
     pub reopens: u64,

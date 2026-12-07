@@ -10,7 +10,10 @@ mod rig;
 mod spy;
 
 use client::Client;
+use layerfs_content::{filesystem::PathName, ContentError, ObjectId};
 use layerfs_overlay::READ_WINDOW;
+use layerfs_store_service::store::PortError;
+use layerfs_vfs::SiblingReads;
 use std::{
     fs,
     net::TcpListener,
@@ -95,6 +98,71 @@ fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
     }
 
     drop(writer);
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_resident_inherited_read_keeps_the_files_full_logical_length() {
+    let path =
+        std::env::temp_dir().join(format!("layerfs-nfs-resident-eof-{}", std::process::id()));
+    let source = path.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let contents = b"a small inherited file";
+    fs::write(source.join("file"), contents).unwrap();
+    let rig = rig::Rig::new(&source, &path.join("work"), Duration::from_secs(30));
+    let absent = ObjectId::for_bytes(b"absent sibling fixture");
+    {
+        let operation = rig.bound.operation().unwrap();
+        let base = operation.workspace().base().unwrap();
+        let present = base
+            .child(
+                base.root().root_inode().serial(),
+                &PathName::new("file").unwrap(),
+            )
+            .unwrap()
+            .value
+            .content_root;
+        let results = operation.ports().read_siblings(&[present, absent]).unwrap();
+        assert!(results[0].is_ok());
+        assert!(matches!(results[1], Err(ContentError::MissingObject)));
+        assert!(operation.ports().failure().unwrap().is_none());
+    }
+    {
+        let operation = rig.bound.operation().unwrap();
+        assert!(matches!(
+            operation.ports().read_siblings(&[absent]),
+            Err(ContentError::MissingObject)
+        ));
+        let retained = operation.ports().failure().unwrap();
+        assert!(matches!(
+            retained.as_deref(),
+            Some(PortError::Storage(layerfs_storage::StorageError::ObjectMissing(id))) if *id == absent
+        ));
+    }
+
+    let server = rig.serve(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID);
+    let mut reader = Client::connect(server.local_addr(), UID, GID);
+    let root = reader.mnt("/");
+    let (handle, _) = reader.lookup(&root, b"file").unwrap();
+
+    // The first partial read fills the cache. A subsequent inherited window
+    // can reply from memory; EOF still comes from the whole file's length.
+    assert_eq!(
+        reader.read(&handle, 0, 2).unwrap(),
+        (contents[..2].to_vec(), false)
+    );
+    assert_eq!(
+        reader.read(&handle, 0, 2).unwrap(),
+        (contents[..2].to_vec(), false)
+    );
+    assert_eq!(
+        reader.read(&handle, 2, 4096).unwrap(),
+        (contents[2..].to_vec(), true)
+    );
+
+    drop(reader);
     let (_, outstanding) = rig.stop(server.stop());
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(path).unwrap();

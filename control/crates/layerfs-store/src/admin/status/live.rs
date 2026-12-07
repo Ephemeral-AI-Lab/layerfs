@@ -13,8 +13,8 @@
 //! record is written only when what the read found wrong ([`state::SEEN`])
 //! changed, which moves the home's generation; `observed_at` goes to the
 //! observation file, which does not. A live read does not rewrite a dead
-//! `op` into `last_op` (R4: the next call taking the Store's record settles
-//! it under lock).
+//! `op` into `last_op` (R4: the next call that takes the Store's record for
+//! an operation settles it under lock).
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor;
 use crate::admin::status::state;

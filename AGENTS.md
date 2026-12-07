@@ -22,8 +22,10 @@ assignment. Earlier wording of these guides is in the
 | Refactors delete tests that are tricky to adapt; never weaken a surviving assertion | [§4](#4-code-build-and-docs) |
 | Architecture docs change in the same commit as the code | [§4](#4-code-build-and-docs) |
 | Every commit records production LOC, split by core, engine, control and api | [Production LOC](#production-loc-comparison-for-every-commit) |
+| No AI tool or bot is credited as a commit author or co-author | [§4](#4-code-build-and-docs) |
 | A warm cache never credits a measured phase; one sample per case | [Measurements](#measurements) |
 | Retired stays retired: the v0.1.6 reference, `layerfs-server`, standalone UI pages, removed platforms; fs-bench-pro is frozen | [Retired and frozen](#retired-and-frozen) |
+| Developing inside LayerFS: keep every task Branch as the record; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
 
 ## Layers
 
@@ -271,6 +273,17 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 | A measurement | [measurement workflow](docs/general/agent-measurement-policy.md), [benchmark rules](docs/general/benchmark_rules.md), [report template](docs/general/benchmark_agent_report.md), the owning harness contract, and every lesson in [docs/lesson/measurement/](docs/lesson/measurement/) |
 | Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [recursive development skill](docs/recursive_development/SKILL.md), then [rust.md](docs/recursive_development/references/postgresql/rust.md) and [workflow.md](docs/recursive_development/references/postgresql/workflow.md); [multi-repo.md](docs/recursive_development/references/postgresql/multi-repo.md) when dsh-layerfs changes too |
 
+**Keep task Branches as the record** (owner, 2026-12-06). When developing
+inside LayerFS, do not remove finished task, probe, measurement or build
+Branches and do not run `store compact`, unless the owner asks. Clean up
+what is not a record: unmount Workspaces (`--discard` for throwaway build
+output), and remove your own containers, volumes and other scratch
+resources. A removed Branch is only soft-removed until the next
+compaction: fork a new Branch from its head Commit to bring it back (the
+old name stays taken until compaction). The plumbing Branches that the
+skill's sync and publish steps remove (`sync-`, `-pub`, `push-`, `pr-`) are
+not records.
+
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.
 
@@ -364,6 +377,15 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   owner-only documents still require owner approval. Follow the
   [code review policy](docs/policy/code-review.md) for tiers, evidence and
   performance checks.
+- **No AI attribution in commits** (owner, 2026-12-06). A commit's author is
+  a person, and its message carries no `Co-authored-by:` line naming an AI
+  tool or bot (Claude, Codex, Devin, Cursor, Copilot, Gemini or any
+  `[bot]` account): GitHub credits those lines in the contributors graph.
+  Turn the tool's attribution off ([`.claude/settings.json`](.claude/settings.json)
+  does it for Claude Code) and delete such lines from a squash-merge message.
+  `python3 -B tools/check_product_boundary.py --ai-co-authors` checks the
+  commits in `origin/main..HEAD` (or the range or message file given after
+  it); run it before every push and treat any finding as a blocker.
 - **Local tools are optional.** The
   [parallel worktree launcher](docs/general/parallel-worktrees.md) and
   [cleanup script](docs/general/cleanup.md) are local tools; disk thresholds,

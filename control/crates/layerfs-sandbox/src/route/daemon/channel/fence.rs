@@ -9,6 +9,7 @@
 //! observation (`doctor/sandbox_channel.rs` outside this crate) uses the same
 //! pattern.
 use layerfs_protocol::duplex::CloseHandle;
+use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -38,7 +39,8 @@ impl End {
 }
 
 /// A socket fence, armed at one absolute deadline; its `Drop` cancels the
-/// deadline and joins the thread that waits for it.
+/// deadline and joins the thread that waits for it. Arming needs a thread
+/// the OS may refuse: that is the error, and nothing is fenced.
 pub struct Fence {
     stop: mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -46,29 +48,31 @@ pub struct Fence {
 
 impl Fence {
     /// Arms `socket` (a clone of the connection's) at `deadline`.
-    pub fn on(socket: TcpStream, deadline: Instant) -> Self {
+    pub fn on(socket: TcpStream, deadline: Instant) -> io::Result<Self> {
         Self::armed(End::Socket(socket), deadline)
     }
 
     /// Arms established channel `handle` at `deadline`.
-    pub fn channel(handle: CloseHandle, deadline: Instant) -> Self {
+    pub fn channel(handle: CloseHandle, deadline: Instant) -> io::Result<Self> {
         Self::armed(End::Channel(handle), deadline)
     }
 
-    fn armed(end: End, deadline: Instant) -> Self {
+    fn armed(end: End, deadline: Instant) -> io::Result<Self> {
         let (stop, wait) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            if matches!(
-                wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                end.shut();
-            }
-        });
-        Self {
+        let thread = std::thread::Builder::new()
+            .name("layerfs-daemon-fence".into())
+            .spawn(move || {
+                if matches!(
+                    wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    end.shut();
+                }
+            })?;
+        Ok(Self {
             stop,
             thread: Some(thread),
-        }
+        })
     }
 }
 

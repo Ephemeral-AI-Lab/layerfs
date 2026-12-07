@@ -292,10 +292,30 @@ impl Events<'_> {
         }
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<(PhaseUpdate, Option<mpsc::SyncSender<()>>)>();
-            let worker = scope.spawn(move || {
-                let sender = PhaseSender(tx);
-                work(&sender)
-            });
+            let sender = PhaseSender(tx);
+            // The phase thread only observes: one the OS refuses leaves the
+            // call to run `work` here, so the call's own thread admissions
+            // (and refusal) still decide its outcome.
+            let work = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
+            let slot = std::sync::Arc::clone(&work);
+            let spawned = std::thread::Builder::new()
+                .name("layerfs-phase".into())
+                .spawn_scoped(scope, move || {
+                    let work = slot
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .take()
+                        .expect("the phase work");
+                    work(&sender)
+                });
+            let Ok(worker) = spawned else {
+                let work = work
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                    .expect("the phase work");
+                return work(&PhaseSender(mpsc::channel().0));
+            };
             let mut tracker = Tracker {
                 active: initial_phase.map(str::to_owned),
                 byte_counted: false,

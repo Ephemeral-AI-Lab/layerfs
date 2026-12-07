@@ -8,12 +8,64 @@
 //! block boundary.
 use crate::support;
 
+use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
+use layerfs_history::LayerStackId;
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::filesystem::{facts::value_bytes, root, text::search};
+use std::fs;
 use support::Fixture;
 
 const WINDOW: usize = 16 * 1024;
 const BLOCK: usize = 16 * WINDOW;
 const BUDGET: usize = 48 * 1024;
+
+#[test]
+fn resumed_match_page_stops_within_the_first_delivery_and_one_chunk() {
+    let line = b"match\n";
+    let fixture = Fixture::new("sdk-resumed-first-delivery", |source| {
+        fs::write(source.join("hits.txt"), line.repeat(100_000)).unwrap();
+        1
+    });
+    let store = &fixture.service.store;
+    let stack = store
+        .history()
+        .layer_stack(LayerStackId::from_authority([23; 16]))
+        .unwrap()
+        .unwrap();
+    let reader = store.ports(stack.scope);
+    let snap = root::resolve(store, &stack, &reader, "main").unwrap();
+    let entry = root::lookup(reader.as_ref(), &snap.tree, "/hits.txt")
+        .unwrap()
+        .unwrap();
+    let start = 1001;
+    let offset = (start - 1) * line.len() as u64;
+    let scan = search::matches_bounded_from(
+        reader.as_ref(),
+        &entry,
+        None,
+        line.len(),
+        "match",
+        false,
+        offset,
+        start,
+        u64::MAX,
+        |n, hit| {
+            assert_eq!(n, start);
+            assert_eq!(hit.text.as_bytes(), line);
+            assert_eq!(hit.end_offset, offset + line.len() as u64);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert!(scan.bytes >= line.len() as u64);
+    assert!(
+        scan.bytes <= (2 * WINDOW + MAXIMUM_CHUNK_BYTES) as u64,
+        "{} logical bytes were delivered for one resumed match",
+        scan.bytes,
+    );
+    drop(reader);
+    fixture.cleanup();
+}
 
 /// The window-at-a-time scan before #354, over the file's bytes.
 fn reference(
@@ -93,10 +145,13 @@ fn reference(
 type Item = (String, i64, String, bool);
 
 /// The reference grep over files in walk order: items, skipped, more.
+/// Each match is charged its answered size and, while it may end the page,
+/// the cursor naming its file and `root`, against the page's `room`.
 fn reference_grep(
     files: &[(String, Vec<u8>)],
     pattern: &str,
     limit: usize,
+    (room, root): (usize, &str),
 ) -> (Vec<Item>, i64, bool) {
     let (mut items, mut spent, mut more, mut skipped) = (Vec::new(), 0, false, 0);
     for (path, bytes) in files {
@@ -108,8 +163,15 @@ fn reference_grep(
                 if !matched {
                     return true;
                 }
-                let cost = path.len() + text.len() + 160;
-                if items.len() == limit || spent + cost > BUDGET {
+                let cost = value_bytes(&SdkValue::map([
+                    ("path", SdkValue::text(path)),
+                    ("line", SdkValue::Int(n as i64)),
+                    ("text", SdkValue::text(text)),
+                    ("lineTruncated", SdkValue::Bool(truncated)),
+                ])) + 1;
+                let cursor =
+                    value_bytes(&SdkValue::text(path)) + value_bytes(&SdkValue::text(root));
+                if items.len() == limit || spent + cost + cursor > room {
                     more = true;
                     return false;
                 }
@@ -298,7 +360,14 @@ fn boolean(value: &SdkValue, key: &str) -> bool {
     matches!(value.get(key), Some(SdkValue::Bool(true)))
 }
 
-fn grep(fixture: &Fixture, path: &str, pattern: &str, limit: i64) -> (Vec<Item>, i64, bool) {
+/// The page's items, skipped files and whether it says more, with the room
+/// its answer header leaves items and cursor.
+fn grep(
+    fixture: &Fixture,
+    path: &str,
+    pattern: &str,
+    limit: i64,
+) -> ((Vec<Item>, i64, bool), usize) {
     let reply = fixture.call(
         "file.grep",
         vec![
@@ -323,7 +392,10 @@ fn grep(fixture: &Fixture, path: &str, pattern: &str, limit: i64) -> (Vec<Item>,
         })
         .collect();
     let skipped = int(&reply, "skipped").unwrap() as i64;
-    (items, skipped, boolean(&reply, "hasMore"))
+    let header = ["kind", "snapshot", "root", "path"]
+        .map(|field| (field, SdkValue::text(text(&reply, field))));
+    let room = layerfs_store_service::filesystem::tree::positional::grep_room(header.to_vec());
+    ((items, skipped, boolean(&reply, "hasMore")), room)
 }
 
 fn read_shape(reply: &SdkValue) -> (String, Option<u64>, bool, Option<u64>) {
@@ -337,15 +409,34 @@ fn read_shape(reply: &SdkValue) -> (String, Option<u64>, bool, Option<u64>) {
 
 /// Validate the public bounded window without duplicating its clipping algorithm.
 fn assert_pinned_window(reply: &SdkValue, raw: &SdkValue, at: &SdkValue, start: u64) {
-    use layerfs_store_service::filesystem::facts::value_bytes;
     assert_eq!(reply.get("at"), Some(at));
     assert!(value_bytes(reply) <= BUDGET);
     let SdkValue::Map(mut complete) = raw.clone() else {
         panic!("nonmap saved read")
     };
     complete.push(("at".into(), at.clone()));
-    let whole = SdkValue::Map(complete);
-    if value_bytes(&whole) <= BUDGET {
+    let proof = reply.get_text("nextOffsetProof");
+    if reply.get_int("nextOffset").is_some() {
+        assert!(proof
+            .is_some_and(|tag| { tag.len() == 64 && tag.bytes().all(|c| c.is_ascii_hexdigit()) }));
+    } else {
+        assert_eq!(reply.get("nextOffsetProof"), None);
+    }
+    let has_offset = raw.get_int("nextOffset").is_some();
+    let mut whole = SdkValue::Map(complete);
+    let proof_field = SdkValue::map([("nextOffsetProof", SdkValue::text("0".repeat(64)))]);
+    let reserve = if has_offset {
+        value_bytes(&proof_field) - value_bytes(&SdkValue::Map(Vec::new()))
+    } else {
+        0
+    };
+    if value_bytes(&whole) + reserve <= BUDGET {
+        if has_offset {
+            let SdkValue::Map(fields) = &mut whole else {
+                unreachable!()
+            };
+            fields.push(("nextOffsetProof".into(), SdkValue::text(proof.unwrap())));
+        }
         assert_eq!(reply, &whole, "a complete fitting read must not be clipped");
         return;
     }
@@ -404,16 +495,18 @@ fn grep_and_read_give_the_window_scan_results() {
         "00086",
     ] {
         for limit in [1000, 7] {
+            let (page, room) = grep(&fixture, "/", pattern, limit);
             assert_eq!(
-                grep(&fixture, "/", pattern, limit),
-                reference_grep(&rooted, pattern, limit as usize),
+                page,
+                reference_grep(&rooted, pattern, limit as usize, (room, "/")),
                 "grep / {pattern:?} {limit}"
             );
         }
         for file in rooted.iter().filter(|_| late.contains(&pattern)) {
+            let (page, room) = grep(&fixture, &file.0, pattern, 1000);
             assert_eq!(
-                grep(&fixture, &file.0, pattern, 1000),
-                reference_grep(std::slice::from_ref(file), pattern, 1000),
+                page,
+                reference_grep(std::slice::from_ref(file), pattern, 1000, (room, &file.0)),
                 "grep {} {pattern:?}",
                 file.0
             );
@@ -457,6 +550,7 @@ fn grep_and_read_give_the_window_scan_results() {
                 entry,
                 Ok(start),
                 Ok(end.unwrap_or(9_007_199_254_740_991)),
+                None,
                 false,
             );
             match (&public, &got) {

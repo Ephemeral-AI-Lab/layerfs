@@ -95,24 +95,39 @@ pub(crate) fn save_files(
             let jobs = &jobs;
             let counters = &counters;
             let stop = stop.as_deref();
-            constructors.push(workers.spawn(move || {
-                // This constructor's logical bytes, merged once at the end.
-                let mut logical = 0u128;
-                let mut producer = BatchProducer::new(&sender);
-                while let Some(job) = next_job(jobs, (&took, me), &mut producer) {
-                    let result =
-                        construct_file(&job, policy, &capacities, &mut producer, deadline, stop);
-                    if result.is_ok() {
-                        counters.built(job.stamp.len);
-                        logical += u128::from(job.stamp.len);
+            // admitted before the job queue is read: one the OS refuses
+            // ends the run before any constructor starts on a job
+            let started = std::thread::Builder::new()
+                .name(format!("layerfs-init-file-{me}"))
+                .spawn_scoped(workers, move || {
+                    // This constructor's logical bytes, merged once at the end.
+                    let mut logical = 0u128;
+                    let mut producer = BatchProducer::new(&sender);
+                    while let Some(job) = next_job(jobs, (&took, me), &mut producer) {
+                        let result =
+                            construct_file(&job, policy, &capacities, &mut producer, deadline, stop);
+                        if result.is_ok() {
+                            counters.built(job.stamp.len);
+                            logical += u128::from(job.stamp.len);
+                        }
+                        if producer.done(job.id as usize, result).is_err() {
+                            return logical;
+                        }
                     }
-                    if producer.done(job.id as usize, result).is_err() {
-                        return logical;
-                    }
+                    let _ = producer.flush();
+                    logical
+                });
+            match started {
+                Ok(constructor) => constructors.push(constructor),
+                Err(_) => {
+                    // The constructors already started would wait on the job
+                    // queue for good: with it and their outputs closed they
+                    // end, and the scope joins them before it returns
+                    drop(feed.take());
+                    drop(outputs);
+                    return Err(Failure::WorkerUnavailable);
                 }
-                let _ = producer.flush();
-                logical
-            }));
+            }
         }
         drop(took);
         let (mut sent, mut finished) = (0usize, 0usize);
