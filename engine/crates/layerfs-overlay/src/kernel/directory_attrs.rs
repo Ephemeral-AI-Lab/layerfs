@@ -13,6 +13,14 @@ const INODES: &str = "SELECT i.inode,i.kind,i.mode,i.mtime_seconds,i.mtime_nanos
     AND i.generation=(SELECT max(j.generation) FROM fs_inode j
         WHERE j.inode=requested.value AND j.generation>?2 AND j.generation<=?3)";
 
+/// One seek by serial in the orphan domain (`generation = -1`) for materialized
+/// orphans held in `open.orphans`, matching `Overlay::orphan_inode`.
+const ORPHAN_INODES: &str =
+    "SELECT i.inode,i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,
+    i.size,i.inherited_cutoff,i.born,i.entries,i.subdirs
+    FROM json_each(?1) AS requested JOIN fs_inode i ON i.inode=requested.value
+    AND i.generation=-1";
+
 /// On concurrent publication only, check effective bindings against the
 /// immutable names the directory already read. A NULL binding with a local
 /// row is a whiteout; it is never equivalent to an absent local row.
@@ -71,14 +79,56 @@ impl Overlay {
         if serials.len() > PAGE_ROWS || !serials.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(OverlayError::Invalid("directory inode batch"));
         }
-        let requested = serials_json(serials)?;
-        let mut rows = self.query(
-            StatementKind::Inode,
-            INODES,
-            &[&requested, &installed, &active.0],
-            requested.len() as u64 + 16,
-            |row| inode::decode(row).map(|inode| (inode.serial, inode)),
-        )?;
+        let mut rows = Vec::new();
+        let mut materialized_orphans = Vec::new();
+        let mut remaining = Vec::new();
+        if self.orphan_seen.get() {
+            let open = self.open.borrow();
+            for &serial in serials {
+                let key = integer(serial)?;
+                if open.orphans.owners.rows.contains_key(&key) {
+                    if let Some(inode) = open.orphans.deferred_inode(key) {
+                        rows.push((serial, inode.clone()));
+                    } else {
+                        materialized_orphans.push(serial);
+                    }
+                } else {
+                    remaining.push(serial);
+                }
+            }
+        } else {
+            remaining.extend_from_slice(serials);
+        }
+        if !materialized_orphans.is_empty() {
+            let requested = serials_json(&materialized_orphans)?;
+            let orphan_rows = self.query(
+                StatementKind::Inode,
+                ORPHAN_INODES,
+                &[&requested],
+                requested.len() as u64 + 8,
+                |row| inode::decode(row).map(|inode| (inode.serial, inode)),
+            )?;
+            if orphan_rows.len() != materialized_orphans.len() {
+                for serial in materialized_orphans {
+                    if !orphan_rows.iter().any(|(found, _)| *found == serial) {
+                        remaining.push(serial);
+                    }
+                }
+                remaining.sort_unstable();
+            }
+            rows.extend(orphan_rows);
+        }
+        if !remaining.is_empty() && self.overlay_write_seen() {
+            let requested = serials_json(&remaining)?;
+            let local_rows = self.query(
+                StatementKind::Inode,
+                INODES,
+                &[&requested, &installed, &active.0],
+                requested.len() as u64 + 16,
+                |row| inode::decode(row).map(|inode| (inode.serial, inode)),
+            )?;
+            rows.extend(local_rows);
+        }
         rows.sort_unstable_by_key(|row| row.0);
         Ok(rows)
     }

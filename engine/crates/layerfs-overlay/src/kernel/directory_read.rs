@@ -185,7 +185,8 @@ impl Overlay {
                 && (state.dirty_inodes != 0
                     || state.captured.is_some()
                     || state.consolidating.is_some()
-                    || !self.open.borrow().kept_live.rows.is_empty()))
+                    || !self.open.borrow().kept_live.rows.is_empty()
+                    || self.orphan_seen.get()))
             .then_some(KernelDirectoryAttributeScope {
                 directory,
                 floor,

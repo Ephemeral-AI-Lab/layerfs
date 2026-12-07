@@ -1362,3 +1362,142 @@ fn deferred_orphan_terminal_unmount_disposes_cleanly() {
     db.release_base_source(source).unwrap();
     db.close_database().unwrap();
 }
+
+#[test]
+fn batched_directory_overrides_include_deferred_and_materialized_orphans() {
+    use layerfs_overlay::{KernelDirectoryAttribute, KernelDirectoryAttributeCandidate};
+
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([187; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    // Open root directory (serial 1) for READDIRPLUS.
+    let open_dir = db.opendir_kernel_visit(mount, 1, 1, |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(Inode {
+                kind: InodeKind::Directory,
+                mode: 0o755,
+                nlink: 2,
+                ..plain(1, 0, 2)
+            }),
+            value: (),
+        })
+    });
+    assert!(open_dir.result.is_ok());
+    let handle = open_dir.directory_candidate.unwrap().owner_id();
+
+    // 1) Serial 30: in-place edited inherited file (active fs_inode override).
+    let edited = Inode {
+        mode: 0o640,
+        ..plain(30, 512, 1)
+    };
+    let p = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![edited.clone()],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(p).unwrap();
+
+    // 2) Serial 31: lookup-only unlinked file -> deferred in-memory orphan.
+    kernel_lookup_file(&db, mount, 31, 64);
+    unlink_with_lookup(&db, source, 31, 64);
+    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+
+    // 3) Serial 32: open-file unlinked -> materialized orphan (generation = -1).
+    let open_file = db.open_file(source, 2, &plain(32, 99, 1), false).unwrap();
+    let p2 = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![plain(32, 99, 0)],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(p2).unwrap();
+
+    // 4) Serial 33: untouched inherited entry (no local row).
+    let mut page = db
+        .read_kernel_directory_visit(mount, 1, handle, 0, None, true)
+        .unwrap();
+    let scope = page
+        .attribute_scope()
+        .expect("dirty + orphan workspace exposes attribute scope");
+
+    // Verify resident batched fill includes all 3 overrides (edited + deferred + materialized)
+    // in at most 2 Inode SQL statements (1 orphan batch + 1 local batch).
+    let before = db.diagnostics();
+    db.fill_kernel_directory_inodes(&mut page, &[30, 31, 32, 33])
+        .unwrap();
+    let work = db.diagnostics().since(&before);
+    assert!(
+        work.statements[StatementKind::Inode as usize].attempts <= 2,
+        "batched override fill must issue <= 2 Inode queries, got {:?}",
+        work.statements[StatementKind::Inode as usize]
+    );
+    let by_serial = |s: u64| {
+        page.local_inodes
+            .iter()
+            .find(|(k, _)| *k == s)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(by_serial(30).unwrap().mode, 0o640);
+    assert_eq!(by_serial(30).unwrap().size, 512);
+    assert_eq!(by_serial(31).unwrap().nlink, 0);
+    assert_eq!(by_serial(31).unwrap().size, 64);
+    assert_eq!(by_serial(32).unwrap().nlink, 0);
+    assert_eq!(by_serial(32).unwrap().size, 99);
+    assert!(by_serial(33).is_none());
+
+    // Verify cold read_kernel_directory_attributes marks both deferred & materialized orphans
+    // as Unverified (nlink == 0), returns Local for edited serial 30, and Inherited for 33.
+    let candidates = vec![
+        KernelDirectoryAttributeCandidate {
+            name: b"edited".to_vec(),
+            serial: 30,
+            inherited_binding: true,
+        },
+        KernelDirectoryAttributeCandidate {
+            name: b"deferred_orphan".to_vec(),
+            serial: 31,
+            inherited_binding: true,
+        },
+        KernelDirectoryAttributeCandidate {
+            name: b"materialized_orphan".to_vec(),
+            serial: 32,
+            inherited_binding: true,
+        },
+        KernelDirectoryAttributeCandidate {
+            name: b"untouched".to_vec(),
+            serial: 33,
+            inherited_binding: true,
+        },
+    ];
+    let before_cold = db.diagnostics();
+    let resolved = db
+        .read_kernel_directory_attributes(scope, &candidates)
+        .unwrap();
+    let cold_work = db.diagnostics().since(&before_cold);
+    assert!(
+        cold_work.statements[StatementKind::Inode as usize].attempts <= 2,
+        "cold batched attributes must issue <= 2 Inode queries"
+    );
+    assert!(
+        matches!(resolved[0], KernelDirectoryAttribute::Local(ref i) if i.mode == 0o640 && i.size == 512)
+    );
+    assert!(matches!(resolved[1], KernelDirectoryAttribute::Unverified));
+    assert!(matches!(resolved[2], KernelDirectoryAttribute::Unverified));
+    assert!(matches!(resolved[3], KernelDirectoryAttribute::Inherited));
+
+    db.close_file(open_file).unwrap();
+    db.kernel_forget(mount, 31, 1).unwrap();
+    db.close().unwrap();
+    db.release_base_source(source).unwrap();
+    db.close_database().unwrap();
+}
