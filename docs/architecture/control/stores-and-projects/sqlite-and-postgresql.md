@@ -20,7 +20,7 @@ chooses by `StoreKind`. Every sqlite Store opens with the Normal profile
 | Call | Does | Refusals |
 | --- | --- | --- |
 | `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named | `Exists`; `Unsupported` on a host with no such machine |
-| `store.remove <s>` | deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any copy an ended move left on the other machine (`op.args.leftover`, so a second remove finishes an interrupted one); clears a gone process's unresolved `op` | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy` |
+| `store.remove <s>` | settles any non-unresolved dead move intent, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one); clears a gone process's unresolved `op` | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy` |
 
 ## Transfer (`sqlite/transfer/`)
 
@@ -47,8 +47,9 @@ its own operation; on a host with no such machine every move is
  record    incomplete SQLite project records without an `op` are completed
            read-only from the local `store.sqlite` (`restored::complete_existing`),
            best effort: each one left incomplete is a line of log/repair.jsonl;
-           record names the new machine; last_transfer {.., retired:false}
- retire    delete the source's copy; retired: true; op dropped
+           record names the new machine; last_transfer {.., retired:false};
+           leftovers appends {kind: "store_copy", on: from, by: op.id, at}
+ retire    delete the source's copy; retired: true; leftovers entry and op dropped
 ```
 
 | Step (`StoreStep`) | On the side holding the file | Source |
@@ -63,7 +64,10 @@ its own operation; on a host with no such machine every move is
 
 Steps run in the caller's process for the host machine and in the machine's worker
 (`store.file`, decoded once into `StepFrame`) for every other machine.
-Paths come from the root and the Store's name only. A step that reads,
+Paths come from the root and the Store's name only. `Create`, `Snapshot`,
+`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove`
+serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
+removed by `Remove` and `store.remove`. A step that reads,
 replaces or deletes the file first closes this process's open copy; a call
 running on it is `InUse`
 ([`step_request.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_request.rs)).
@@ -71,12 +75,15 @@ running on it is `InUse`
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
 | a phase fails certain | whatever exists; the refusal names the phase | — |
-| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move`, which first deletes the copy the record does not name |
-| a retire that did not finish | the source's copy; `last_transfer.retired: false` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) |
-| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming`; the record's `incoming_on` names the machine | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (doctor reports its bytes) |
+| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move` to the same target, which deletes leftovers before dropping the `Unresolved` intent (so a failed recovery keeps `Unresolved`) |
+| a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
+| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports it) |
 
 The copy the record names is never touched, and nothing is deleted while
-another operation holds the Store
+another operation holds the Store; [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
+also unifies dead-intent settlement and lazy `leftovers` tracking across
+`store.move`, `backup.create`, `store.compact` (recording `compaction` without
+bypassing engine adoption) and `store.upgrade`
 ([`move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs)).
 
 ## PostgreSQL (`postgresql/`)

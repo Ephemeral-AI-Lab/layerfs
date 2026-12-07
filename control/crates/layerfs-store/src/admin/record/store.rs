@@ -168,6 +168,35 @@ fn take_lock(home: &Path, name: &str, wait: std::time::Duration) -> Result<Entit
 /// The record field listing the machines attached to a PostgreSQL Store.
 pub const ATTACHED: &str = "attached";
 
+/// The record field listing unretired leftover residue entries (`leftovers`).
+pub const LEFTOVERS: &str = "leftovers";
+
+/// One recorded leftover entry in [`LEFTOVERS`], preserving unknown `kind` values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedLeftover {
+    /// Residue kind (`store_copy`, `partial`, `backup_staged`,
+    /// `restore_staging`, `compaction`, or a newer build's kind).
+    pub kind: String,
+    /// Machine holding the residue (or `bucket` for staged backup blobs).
+    pub on: String,
+    /// Operation id that left it (empty when omitted on a synthetic entry).
+    pub by: String,
+    /// Recorded timestamp in milliseconds since 1970.
+    pub at: i64,
+}
+
+impl RecordedLeftover {
+    /// Decodes one `leftovers` entry without dropping unknown `kind` values.
+    pub fn from_record(value: &SdkValue) -> Option<Self> {
+        Some(Self {
+            kind: value.get_text("kind")?.to_owned(),
+            on: value.get_text("on")?.to_owned(),
+            by: value.get_text("by").unwrap_or_default().to_owned(),
+            at: value.get_int("at").unwrap_or(0),
+        })
+    }
+}
+
 /// The profile label a new sqlite Store's record is written with: the WAL
 /// Store opened with NORMAL synchronization (owner, 2026-11-23).
 pub const PROFILE: &str = "normal";
@@ -268,6 +297,17 @@ impl StoreRecord {
     /// The record's field `field` as written.
     pub fn field(&self, field: &str) -> Option<&SdkValue> {
         self.fields.get(field)
+    }
+
+    /// Recorded [`LEFTOVERS`] entries on this Store, including unknown `kind` values.
+    pub fn leftovers(&self) -> Vec<RecordedLeftover> {
+        match self.field(LEFTOVERS) {
+            Some(SdkValue::List(items)) => items
+                .iter()
+                .filter_map(RecordedLeftover::from_record)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// The text field `field` (a PostgreSQL Store's `url`, `user`,

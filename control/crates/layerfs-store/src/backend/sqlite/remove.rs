@@ -8,7 +8,7 @@ use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::{Op, Standing};
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// `store.remove`: deletes a sqlite Store wherever it is, with every project
@@ -20,7 +20,11 @@ use std::path::Path;
 /// by its records alone, and `left` says what may remain.
 pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     handoff::recover(home, name, intent::REMOVE, None)?;
-    let record = store::StoreRecord::of(home, name)?;
+    let record = crate::admin::record::settle::touch(
+        home,
+        name,
+        crate::admin::record::settle::Caller::Remove,
+    )?;
     let Ok(store_ref) = record.store_ref() else {
         let left = store::forget_unread(home, name, related)?;
         return Ok(answer(name, left));
@@ -40,23 +44,31 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     if let Executor::Worker(worker) = &mut executor {
         worker.ready()?;
     }
-    // the copy an ended move left on the other machine, if the
-    // record names one: it goes too, and `op.args.leftover` records it so a
-    // second `store.remove` finishes an interrupted one
-    let left = crate::backend::sqlite::move_leftover::leftover(&record);
-    let mut leftover_executor = match &left {
-        Some(left) if left.on != machine => {
-            let mut ex = executor::on_machine(home, &left.on)?;
-            if let Executor::Worker(worker) = &mut ex {
-                worker.ready()?;
-            }
-            Some((left.clone(), ex))
+    // the copies an ended move left on other machines, if the record names
+    // any: they go too, and `op.args.leftover` (and `leftovers` when
+    // multiple) records them so a second `store.remove` finishes an
+    // interrupted one
+    let mut want_left = std::collections::BTreeSet::new();
+    for left in crate::backend::sqlite::move_leftover::leftover(&record) {
+        if left.on != machine {
+            want_left.insert(left.on);
         }
-        _ => None,
-    };
+    }
+    let mut leftover_executors = Vec::new();
+    for on in &want_left {
+        let mut ex = executor::on_machine(home, on)?;
+        if let Executor::Worker(worker) = &mut ex {
+            worker.ready()?;
+        }
+        leftover_executors.push(ex);
+    }
     let mut fields = vec![("machine", SdkValue::text(&machine))];
-    if let Some((left, _)) = &leftover_executor {
-        fields.push(("leftover", SdkValue::text(&left.on)));
+    if let Some(first) = want_left.iter().next() {
+        fields.push(("leftover", SdkValue::text(first)));
+    }
+    if want_left.len() > 1 {
+        let list = want_left.iter().map(SdkValue::text).collect();
+        fields.push(("leftovers", SdkValue::List(list)));
     }
     let args = layerfs_home::reply::values::map_of(fields);
     let mut op = Op::begin(intent::REMOVE, "check", args)?;
@@ -68,10 +80,13 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
                 format!("Store {name} moved off {machine} meanwhile; nothing was removed"),
             ));
         }
-        let now_left = crate::backend::sqlite::move_leftover::leftover(record)
-            .filter(|left| left.on != machine);
-        let want_left = leftover_executor.as_ref().map(|(left, _)| left);
-        if now_left.as_ref() != want_left {
+        let now_left: std::collections::BTreeSet<String> =
+            crate::backend::sqlite::move_leftover::leftover(record)
+                .into_iter()
+                .filter(|left| left.on != machine)
+                .map(|left| left.on)
+                .collect();
+        if now_left != want_left {
             return Err(refused(
                 "Conflict",
                 format!("Store {name} changed meanwhile; nothing was removed"),
@@ -101,7 +116,7 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         let unknown = op.clone().as_uncertain();
         op = unknown;
         advance(home, name, &mut op, phase)?;
-        if let Some((_, ex)) = &mut leftover_executor {
+        for ex in &mut leftover_executors {
             if let Executor::Worker(_) = ex {
                 step_on(home, ex, name, StoreStep::Remove)?;
             }
@@ -126,9 +141,37 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     }
     let _lock = layerfs_home::lock::home::take(home)?;
     let _store = store::lock(home, name)?;
-    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
-    layerfs_home::record::generation::moved(home);
+    if store::StoreRecord::read(home, name)?.is_some_and(|r| {
+        crate::admin::record::settle::leftovers(&r)
+            .iter()
+            .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
+    }) {
+        crate::backup::jobs::restore::sweep(&home.join("store"));
+    }
+    remove_store_dir(home, name)?;
     Ok(answer(name, Vec::new()))
+}
+
+fn remove_store_dir(home: &Path, name: &str) -> Result<(), SdkRefusal> {
+    let steps_lock = paths::store_steps_lock(home, name);
+    let held_steps = match std::fs::symlink_metadata(&steps_lock) {
+        Ok(_) => {
+            let held = format!("another Store {name} step held its lock");
+            Some(layerfs_home::lock::entity::take_current(
+                &steps_lock,
+                layerfs_home::lock::entity::WAIT,
+                &held,
+            )?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(failed(error)),
+    };
+    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
+    if let Some(lock) = held_steps {
+        lock.remove(&steps_lock)?;
+    }
+    layerfs_home::record::generation::moved(home);
+    Ok(())
 }
 
 /// What a remove answers: `left` (each sentence about what may remain)
@@ -178,10 +221,19 @@ fn forget_on_nameless(
         now.unheld()?;
     }
     (related.store_idle)(home, name)?;
-    let leftover =
-        crate::backend::sqlite::move_leftover::leftover(&now).filter(|l| l.on != machine);
-    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
-    layerfs_home::record::generation::moved(home);
+    let leftovers: std::collections::BTreeSet<String> =
+        crate::backend::sqlite::move_leftover::leftover(&now)
+            .into_iter()
+            .filter(|l| l.on != machine)
+            .map(|l| l.on)
+            .collect();
+    if crate::admin::record::settle::leftovers(&now)
+        .iter()
+        .any(|l| l.kind == crate::admin::record::settle::Kind::RestoreStaging)
+    {
+        crate::backup::jobs::restore::sweep(&home.join("store"));
+    }
+    remove_store_dir(home, name)?;
     let on = layerfs_machine::record::machine::MachineRecord::read(home, machine)?;
     let mut left = vec![match on.is_some_and(|record| record.nameless()) {
         true => format!(
@@ -194,10 +246,9 @@ fn forget_on_nameless(
              file was on that VM's disk, which its provider no longer holds"
         ),
     }];
-    if let Some(leftover) = leftover {
+    for on in leftovers {
         left.push(format!(
-            "the copy an ended move left on machine {} was not touched either",
-            leftover.on
+            "the copy an ended move left on machine {on} was not touched either"
         ));
     }
     Ok(left)

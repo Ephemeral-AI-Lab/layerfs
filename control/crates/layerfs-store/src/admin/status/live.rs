@@ -14,10 +14,12 @@
 //! found wrong ([`state::SEEN`]) changed, which moves the home's
 //! generation; `observed_at` goes to the observation file, which does not.
 //! A backup or a restore whose owner is gone with its outcome unknown is
-//! settled here: a backup changes nothing in the Store and a restore
-//! installs by one rename, so the read drops the `op` and writes what was
-//! tried to the link's `attempt` ([`crate::admin::status::get::ATTEMPT`]).
+//! settled here: `backup.restore` settles via `settle::touch` (rebuilding
+//! project records and writing the link if installed via `rename` or
+//! `hard_link`, else writing [`crate::admin::status::get::ATTEMPT`]);
+//! `backup.create` drops `op` and writes `attempt`.
 use crate::admin::record::intent;
+use crate::admin::record::settle::{self as record_settle, Caller};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor;
 use crate::admin::status::get::ATTEMPT;
@@ -135,15 +137,19 @@ fn compacting(record: &StoreRecord, compaction: &SdkValue) -> Option<State> {
     }
 }
 
-/// Settles the backup or restore a gone owner left on Store `store` with
-/// its outcome unknown: drops the `op` and writes what was tried to the
-/// bucket's link as its `attempt`. `record` is the record as read; it is
-/// read again under the Store's lock only when it holds such an operation.
-/// Answers the record as it now is.
+/// Settles a dead `backup.create` or `backup.restore` (via `settle::touch`),
+/// or falls back to dropping `op` and writing `attempt` for legacy
+/// `settled_by_read` operations on Store `store`, returning the current record.
 fn settle(home: &Path, store: &str, record: StoreRecord) -> Result<StoreRecord> {
+    if record.op().is_none() {
+        return Ok(record);
+    }
+    let record = record_settle::touch(home, store, Caller::LiveRead)?;
     let unsettled = |record: &StoreRecord| {
         record.op().is_some_and(|op| {
-            op.standing() == Standing::Unresolved && intent::settled_by_read(op.name())
+            op.name() == intent::RESTORE
+                && op.standing() == Standing::Unresolved
+                && intent::settled_by_read(op.name())
         })
     };
     // read first without the lock: a read that finds nothing to settle
@@ -164,10 +170,7 @@ fn settle(home: &Path, store: &str, record: StoreRecord) -> Result<StoreRecord> 
             ("at", SdkValue::Int(now_ms())),
             (
                 "error",
-                SdkValue::text(format!(
-                    "its outcome is not known: its process ended in phase {}",
-                    op.phase()
-                )),
+                SdkValue::text(crate::backup::jobs::ended::attempt_message(&op)),
             ),
         ]);
         let fields = with_field(link.to_record().clone(), ATTEMPT, tried);

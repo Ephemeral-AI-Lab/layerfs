@@ -25,6 +25,7 @@
 use crate::admin::host_worker::handoff;
 use crate::admin::open::lease;
 use crate::admin::record::intent;
+use crate::admin::record::settle::{self, Caller, Settled};
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family::{self, progress};
@@ -131,6 +132,7 @@ pub fn upgrade_with(
     if let Executor::Worker(mut worker) = executor::plan(home, seen.store_ref()?)? {
         worker.ready()?;
     }
+    let seen = settle::touch(home, store, Caller::Upgrade)?;
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
     // where the run goes, the URL and schema, the session closed
@@ -190,6 +192,20 @@ pub fn upgrade_with(
     })();
     run.end(&outcome);
     outcome
+}
+
+/// Settles an interrupted upgrade whose owner died cleanly before commit
+/// (`Stale`), dropping `op` with no leftover bytes; an `Unresolved` upgrade
+/// stays for [`adopt`].
+pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Result<Option<Settled>> {
+    if op.standing() != Standing::Stale {
+        return Ok(None);
+    }
+    Ok(Some(Settled {
+        record: record.clone().without(layerfs_home::record::intent::FIELD),
+        left: Vec::new(),
+        projects: None,
+    }))
 }
 
 /// The check `begin` makes of the record: an upgrade a gone process left

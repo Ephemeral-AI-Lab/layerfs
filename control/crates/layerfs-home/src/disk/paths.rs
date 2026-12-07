@@ -10,6 +10,11 @@ pub fn store_dir(home: &Path, store: &str) -> PathBuf {
     home.join("store").join(store)
 }
 
+/// `store/.<name>.steps.lock`: per-Store step lock outside `store/<name>/`.
+pub fn store_steps_lock(home: &Path, store: &str) -> PathBuf {
+    home.join("store").join(format!(".{store}.steps.lock"))
+}
+
 /// `store/<name>/record.json`: kind, machine, backups.
 pub fn store_record(home: &Path, store: &str) -> PathBuf {
     store_dir(home, store).join("record.json")

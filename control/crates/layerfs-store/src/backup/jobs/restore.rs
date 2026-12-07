@@ -64,7 +64,20 @@ pub fn restore(
     }
     let bucket = request.bucket.as_str();
     let driver = BucketRecord::of(&home, bucket)?.driver(&home)?;
-    let existing = StoreRecord::read(&home, store)?;
+    let mut existing = StoreRecord::read(&home, store)?;
+    if let Some(record) = &existing {
+        if record.kind()? == StoreKind::Postgresql {
+            return Err(refused(
+                "InvalidInput",
+                format!("Store {store} is a PostgreSQL database"),
+            ));
+        }
+        existing = Some(crate::admin::record::settle::touch(
+            &home,
+            store,
+            crate::admin::record::settle::Caller::Restore,
+        )?);
+    }
     let file = request
         .file
         .clone()
@@ -75,32 +88,27 @@ pub fn restore(
         .unwrap_or_else(|| store.to_owned());
     let mut _lease = None;
     let mut op = None;
-    let identity = match &existing {
-        None => None,
-        Some(record) => {
-            if record.kind()? == StoreKind::Postgresql {
-                return Err(refused(
-                    "InvalidInput",
-                    format!("Store {store} is a PostgreSQL database"),
-                ));
-            }
-            let identity = crate::admin::record::identity::identity_in(record)?;
-            // refused before the download too; checked again before the install
-            {
-                let _lock = layerfs_home::lock::home::take(&home)?;
-                let _store = crate::admin::record::store::lock(&home, store)?;
-                replaceable(&home, store, bucket, record, related)?;
-            }
-            _lease = Some(lease::hold(&home, store)?);
-            // what a killed `backup create` of it left goes (spec v20)
-            super::create::stale_here(&home, store);
-            let args = SdkValue::map([
-                ("bucket", SdkValue::text(bucket)),
-                ("file", SdkValue::text(&file)),
-            ]);
-            op = Some(intent::begin(&home, store, intent::RESTORE, "check", args)?);
-            Some(identity)
+    let identity = if let Some(record) = existing.take() {
+        let identity = crate::admin::record::identity::identity_in(&record)?;
+        // refused before the download too; checked again before the install
+        {
+            let _lock = layerfs_home::lock::home::take(&home)?;
+            let _store = crate::admin::record::store::lock(&home, store)?;
+            replaceable(&home, store, bucket, &record, related)?;
         }
+        crate::admin::record::settle::clean_restore(&home, store, related)?;
+        existing = Some(StoreRecord::of(&home, store)?);
+        _lease = Some(lease::hold(&home, store)?);
+        // what a killed `backup create` of it left goes (spec v20)
+        super::create::stale_here(&home, store);
+        let args = SdkValue::map([
+            ("bucket", SdkValue::text(bucket)),
+            ("file", SdkValue::text(&file)),
+        ]);
+        op = Some(intent::begin(&home, store, intent::RESTORE, "check", args)?);
+        Some(identity)
+    } else {
+        None
     };
     let ran = run(
         &home,
@@ -232,27 +240,55 @@ fn run(
         &loaded.sha256,
         loaded.heads.as_ref(),
     );
-    if let Some(op) = op.as_mut() {
-        // from here a killed restore may or may not have replaced the Store:
-        // its `op` is uncertain, so a gone owner leaves it unresolved
-        intent::advance(home, store, op, "install")?;
-        *op = op.clone().as_uncertain();
-        intent::replace(home, store, op.id(), Some(op))?;
-    }
+    let staged_id = file_identity(&staged)?;
+    let args = install_args(bucket, file, staged_id, &loaded);
+    let (install_record, new_op) = match op.as_mut() {
+        Some(op) => {
+            // from here a killed restore may or may not have replaced the Store:
+            // its `op` is uncertain, so a gone owner leaves it unresolved
+            *op = op.clone().with_args(args).at("install").as_uncertain();
+            intent::replace(home, store, op.id(), Some(op))?;
+            (record.clone(), None)
+        }
+        None => {
+            let new_op = Op::begin(intent::RESTORE, "install", args)?.as_uncertain();
+            let with_op = record.clone().with(
+                layerfs_home::record::intent::FIELD,
+                new_op.to_record().clone(),
+            );
+            (with_op, Some(new_op))
+        }
+    };
     install(
         home,
         store,
         bucket,
         existing.as_ref(),
-        &record,
+        &install_record,
         &staged,
         related,
     )?;
+    if let Some(new_op) = new_op {
+        *op = Some(new_op);
+    }
+    let projects = match projects.write(home) {
+        Ok(written) => written,
+        Err(refusal) => {
+            if let Some(committed) = op.take() {
+                intent::leave(home, store, &committed, &refusal.message);
+            }
+            return Err(refusal);
+        }
+    };
     match op.take() {
-        Some(op) => super::ended::finished(home, store, &op, bucket, &link)?,
+        Some(committed) => {
+            if let Err(refusal) = super::ended::finished(home, store, &committed, bucket, &link) {
+                intent::leave(home, store, &committed, &refusal.message);
+                return Err(refusal);
+            }
+        }
         None => write_link(home, store, bucket, link)?,
     }
-    let projects = projects.write(home)?;
     let names = match projects {
         SdkValue::List(names) => names
             .iter()
@@ -301,7 +337,10 @@ pub fn install(
             disk::private_dir(&paths::store_dir(home, store))?;
             // a link never replaces a Store that appeared meanwhile
             std::fs::hard_link(staged, &destination).map_err(failed)?;
-            record.write(home)?;
+            if let Err(refusal) = record.write(home) {
+                let _ = std::fs::remove_file(&destination);
+                return Err(refusal);
+            }
         }
         (None, _) => {
             return Err(refused(
@@ -401,13 +440,21 @@ pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
 }
 
 /// Removes the restore folders under `parent` whose restore has ended: their
-/// lock can be taken. A folder without a lock file is left alone.
-fn sweep(parent: &Path) {
+/// lock can be taken. Also removes any orphan hard link left when a new-Store
+/// restore was killed between `hard_link` and `record.write`. A folder without
+/// a lock file is left alone. The lock is held from the probe until the folder
+/// and its orphan links are gone, so a restore that starts meanwhile cannot
+/// have its folder swept out from under it; [`free`] only probes, for
+/// [`downloading`], where nothing is removed.
+pub(crate) fn sweep(parent: &Path) {
     for dir in folders(parent) {
-        if let Some(lock) = lock_of(&dir) {
-            if free(&dir, &lock).unwrap_or(false) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+        let Some(lock) = lock_of(&dir) else {
+            continue;
+        };
+        if try_lock(&lock, true).unwrap_or(false) {
+            sweep_orphan_link(parent, &dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            unlock(&lock);
         }
     }
 }
@@ -437,7 +484,9 @@ fn lock_of(dir: &Path) -> Option<File> {
 }
 
 /// Whether the lock of restore folder `dir` can be taken, so no restore
-/// holds it; a lock that can be taken is released again.
+/// holds it; a lock that can be taken is released again. Only for callers
+/// that remove nothing, such as [`downloading`]; [`sweep`] takes the lock
+/// itself and holds it until the folder is gone.
 fn free(dir: &Path, lock: &File) -> Result<bool> {
     match try_lock(lock, true) {
         Ok(taken) => {
@@ -447,6 +496,42 @@ fn free(dir: &Path, lock: &File) -> Result<bool> {
             Ok(taken)
         }
         Err(error) => Err(failed(format!("{}: {error}", dir.join("lock").display()))),
+    }
+}
+
+fn sweep_orphan_link(parent: &Path, dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let staged = dir.join(remote::STORE_FILE);
+    let Ok(staged_meta) = std::fs::symlink_metadata(&staged) else {
+        return;
+    };
+    if !staged_meta.is_file() || staged_meta.nlink() <= 1 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let store_dir = entry.path();
+        if !std::fs::symlink_metadata(&store_dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if store_dir.join("record.json").exists() {
+            continue;
+        }
+        let dest = store_dir.join(remote::STORE_FILE);
+        let Ok(dest_meta) = std::fs::symlink_metadata(&dest) else {
+            continue;
+        };
+        if dest_meta.dev() == staged_meta.dev()
+            && dest_meta.ino() == staged_meta.ino()
+            && std::fs::remove_file(&dest).is_ok()
+        {
+            let _ = std::fs::remove_dir(&store_dir);
+        }
     }
 }
 
@@ -531,4 +616,184 @@ fn projects_in(home: &Path, store: &str, record: &StoreRecord, file: &Path) -> R
             sqlite: service.opened.sqlite_version.clone(),
         })
     })
+}
+
+fn file_identity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(failed)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn file_identity_if_exists(path: &Path) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+fn install_args(bucket: &str, file: &str, staged: (u64, u64), loaded: &remote::Loaded) -> SdkValue {
+    let mut fields = vec![
+        ("bucket", SdkValue::text(bucket)),
+        ("file", SdkValue::text(file)),
+        (
+            "staged",
+            SdkValue::map([
+                ("dev", SdkValue::text(staged.0.to_string())),
+                ("ino", SdkValue::text(staged.1.to_string())),
+            ]),
+        ),
+        ("bytes", SdkValue::Int(loaded.bytes as i64)),
+        ("sha256", SdkValue::Bytes(loaded.sha256.to_vec())),
+    ];
+    if let Some(heads) = &loaded.heads {
+        fields.push(("heads", SdkValue::Bytes(heads.to_vec())));
+    }
+    if let Some(sqlite) = &loaded.sqlite {
+        fields.push(("sqlite", SdkValue::text(sqlite)));
+    }
+    layerfs_home::reply::values::map_of(fields)
+}
+
+fn parse_u64(value: Option<&SdkValue>) -> Option<u64> {
+    match value? {
+        SdkValue::Text(text) => text.parse().ok(),
+        SdkValue::Int(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn staged_identity(args: &SdkValue) -> Option<(u64, u64)> {
+    let staged = args.get("staged")?;
+    Some((parse_u64(staged.get("dev"))?, parse_u64(staged.get("ino"))?))
+}
+
+fn settled_after(destination: &Path, record: &StoreRecord, bucket: &str, op: &Op) -> Result<bool> {
+    let Some(current) = file_identity_if_exists(destination)? else {
+        return Ok(false);
+    };
+    if let Some(staged) = staged_identity(op.args()) {
+        return Ok(current == staged);
+    }
+    if op.phase() != "install" && !op.uncertain() {
+        return Ok(false);
+    }
+    // Legacy record without `op.args.staged`: heads equal to link means Before.
+    let linked = record.link(bucket).and_then(|link| link.heads());
+    let now = remote::heads(destination).map_err(failed)?;
+    Ok(linked.as_deref() != Some(hex(&now).as_str()))
+}
+
+fn settled_link(record: &StoreRecord, bucket: &str, file: &str, op: &Op) -> Option<StoreLink> {
+    let bytes = op
+        .args()
+        .get_int("bytes")
+        .and_then(|n| u64::try_from(n).ok());
+    let sha256 = match op.args().get("sha256") {
+        Some(SdkValue::Bytes(bytes)) => <[u8; 32]>::try_from(bytes.as_slice()).ok(),
+        Some(SdkValue::Text(text)) => crate::backup::bucket::pieces::parse_hex32(text),
+        _ => None,
+    };
+    let heads = match op.args().get("heads") {
+        Some(SdkValue::Bytes(bytes)) => <[u8; 32]>::try_from(bytes.as_slice()).ok(),
+        Some(SdkValue::Text(text)) => crate::backup::bucket::pieces::parse_hex32(text),
+        _ => None,
+    };
+    if let (Some(bytes), Some(sha256)) = (bytes, sha256) {
+        return Some(StoreLink::new(
+            file,
+            "restore",
+            bytes,
+            &sha256,
+            heads.as_ref(),
+        ));
+    }
+    let existing = record.link(bucket)?.to_record().clone();
+    let fields = match existing {
+        SdkValue::Map(entries) => SdkValue::Map(
+            entries
+                .into_iter()
+                .filter(|(k, _)| k != crate::admin::status::get::ATTEMPT)
+                .collect(),
+        ),
+        other => other,
+    };
+    Some(StoreLink::from_record(fields))
+}
+
+/// Decides a dead owner's `backup.restore` intent by comparing `store.sqlite`'s
+/// `(dev, ino)` against `op.args.staged` (#225 step 2).
+pub(crate) fn settle(
+    home: &Path,
+    record: &StoreRecord,
+    op: &Op,
+) -> Result<Option<crate::admin::record::settle::Settled>> {
+    if op.owner_alive() || op.name() != intent::RESTORE || op.phase() == intent::WORKER_CLOSE {
+        return Ok(None);
+    }
+    let Ok(store_ref) = record.store_ref() else {
+        return Ok(None);
+    };
+    let Ok(machine) = store_ref.machine() else {
+        return Ok(None);
+    };
+    if !matches!(
+        crate::admin::route::executor::plan(home, store_ref),
+        Ok(crate::admin::route::executor::Executor::Local)
+    ) {
+        return Ok(None);
+    }
+    let Some(bucket) = op.args().get_text("bucket") else {
+        return Ok(None);
+    };
+    let file = op.args().get_text("file").unwrap_or_else(|| record.name());
+    let destination = paths::store_file(home, record.name());
+    let after = settled_after(&destination, record, bucket, op)?;
+    let at = disk::now_ms();
+    let left = if op.phase() != "check" || op.uncertain() {
+        vec![crate::admin::record::settle::Leftover {
+            kind: crate::admin::record::settle::Kind::RestoreStaging,
+            on: machine.to_owned(),
+            by: op.id().to_owned(),
+            at,
+        }]
+    } else {
+        Vec::new()
+    };
+    if !after {
+        let message = super::ended::attempt_message(op);
+        let link =
+            StoreLink::with_attempt(record.link(bucket), file, intent::word(op.name()), &message);
+        return Ok(Some(crate::admin::record::settle::Settled {
+            record: record.clone().with_link(bucket, &link),
+            left,
+            projects: None,
+        }));
+    }
+    let identity = crate::admin::record::identity::identity_in(record)?;
+    let (found_projects, found_sqlite) =
+        crate::data::project::record::restored::projects_in_diagnostic(&destination, &identity)?;
+    let sqlite = op
+        .args()
+        .get_text("sqlite")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(found_sqlite);
+    let restored = Restored {
+        identity,
+        file: destination.clone(),
+        sqlite,
+    };
+    let projects = records(home, record.name(), &restored, &found_projects)?;
+    let record = match settled_link(record, bucket, file, op) {
+        Some(link) => record.clone().with_link(bucket, &link),
+        None => record.clone(),
+    };
+    Ok(Some(crate::admin::record::settle::Settled {
+        record,
+        left,
+        projects: Some(projects),
+    }))
 }

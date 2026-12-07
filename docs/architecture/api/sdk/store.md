@@ -6,7 +6,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 
 | | |
 | --- | --- |
-| Source | [`crates/layerfs-api/src/families/store`](../../../../api/crates/layerfs-api/src/families/store) (one file per call), [`layerfs-store/src`](../../../../control/crates/layerfs-store/src) (`sqlite/`, `postgresql/`, `list.rs`, `get.rs`, `state.rs`, `live.rs`, `stats.rs`, `intent.rs`, `compact.rs`, `upgrade.rs`), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) |
+| Source | [`crates/layerfs-api/src/families/store`](../../../../api/crates/layerfs-api/src/families/store) (one file per call), [`layerfs-store/src`](../../../../control/crates/layerfs-store/src) (`sqlite/`, `postgresql/`, `list.rs`, `get.rs`, `state.rs`, `live.rs`, `stats.rs`, `intent.rs`, `settle.rs`, `compact.rs`, `upgrade.rs`), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) |
 | Runs by default | the caller's process (records, locks, leases, saved passwords, PostgreSQL connections); a sqlite Store's file steps run in its machine's worker when it is not on a locally executing machine |
 | Design | [Stores and projects](../../control/stores-and-projects/README.md) (records, placement, leases), [SQLite and PostgreSQL](../../control/stores-and-projects/sqlite-and-postgresql.md), [Engine: Store](../../engine/store/README.md) |
 
@@ -185,9 +185,12 @@ live there is `busy` even when this home's record holds it unresolved after
 a lost reply), or `unknown` with when LayerFS last knew, when the machine or
 worker does not answer. The record is written only when what the read found
 wrong changed (which moves the home's `generation`); `observed_at` goes to
-`store/<store>/observed.json` (keeping the reaches there), which does not. A backup or restore whose
-owner is gone with its outcome unknown is settled here: the `op` is dropped
-and what was tried is written to the bucket row's `attempt`. The `live`
+`store/<store>/observed.json` (keeping the reaches there), which does not. A
+backup whose owner is gone with its outcome unknown (or a stale `backup.create`)
+is settled here via `settle::touch` (`ended::settle`), and a gone owner's
+unresolved `backup.restore` is still settled here: the `op` is dropped and what
+was tried is written to the bucket row's `attempt` (for `backup.create`, only
+when past `check` or uncertain). The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup
@@ -549,8 +552,11 @@ phase moves bytes, else null. Each step runs once and a lost worker answer
 is never resent; every refusal's message starts `store move, <phase>:` and
 carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
-A move whose owner is gone is cleared by the same move or by `store
-remove`. It replaces `store.push` and `store.pull`, removed with no alias.
+A move whose owner is gone is settled from the record's `machine` by the
+same move (`settle::clean_unresolved` / `settle::touch` + `settle::clean`,
+keeping `Unresolved` if recovery fails and recording any leftover copies
+in `leftovers` before deleting them, while still reading legacy `incoming_on`
+and `last_transfer.retired: false`) or cleared by `store remove`. It replaces `store.push` and `store.pull`, removed with no alias.
 
 | Refusal | When |
 | --- | --- |
@@ -590,8 +596,8 @@ Node    await layerfs.store.remove(store)
 Deletes a sqlite Store, wherever its file is, with every project in it; also
 the call that clears an unresolved operation on the Store. What goes: the
 file with its `-wal` and `-shm`, `store/<name>/` in the home (record and
-project entries), its folder under a worker's root, and a partial copy a
-move left elsewhere. What stays: its backups in their buckets
+project entries), its folder under a worker's root, and any leftover copies
+a move left elsewhere (from `leftovers` as well as legacy records). What stays: its backups in their buckets
 ([`sqlite/remove.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/remove.rs)).
 The long form is `ok, outcome ("removed"), store, left`. Two cases take
 the Store's records alone and answer `left`, each sentence about what may
@@ -724,7 +730,11 @@ run keeps, and the rebuild writes each such pack again without them;
 inode_blocks_bytes}`) reports what the rebuild still kept. A sqlite Store on
 another machine is compacted by that machine's worker, which sends the same
 phases; the call starts no machine. A returned run's record left unresolved
-is adopted and settled by the next `store compact`
+is settled in `record.json` via `settle::touch` (probing `<store>.compact-op` or
+PostgreSQL `gc_op` outside the Store lock and recording `compaction` in
+`leftovers` without deleting compaction bytes outside the writer lane) and then
+adopted and settled under the engine's writer lane by the next `store compact`,
+which clears `compaction` from `leftovers` once confirmed clean
 ([`compact_report.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact_report.rs)).
 Progress phases, sent as each starts with null counts: `mark`, `build`,
 `verify`, `install` (SQLite; an `unchanged` run sends `mark` only), `mark`,
@@ -775,7 +785,9 @@ Brings a Store written in an earlier format in place, in one transaction,
 to the latest format this build writes, keeping everything it holds (#804;
 [`upgrade.rs`](../../../../api/crates/layerfs-api/src/families/store/maintenance/upgrade.rs), one
 call of [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs)
-`upgrade`). Nothing else converts a Store: open refuses an older one
+`upgrade`). After readiness is confirmed, stale non-unresolved operations are
+settled via `settle::touch`, while an `Unresolved` upgrade stays for `adopt` /
+`Run::end`. Nothing else converts a Store: open refuses an older one
 (`OldStore`, whose `fix` names this call when a step exists). The steps
 today: SQLite 2 → 3 and PostgreSQL 3 → 4. It runs where the Store's record
 says: a sqlite Store on the host machine in this process, on another machine in that

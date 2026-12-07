@@ -207,8 +207,11 @@ total}`: `check` (the bucket holds what this home expects), `snapshot`
 bytes), `hash`, `upload` (bytes); at most one byte update per 250 ms, each
 phase's exact last count before the next starts
 ([`jobs/progress.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/progress.rs)).
-The stage is removed afterwards; one a killed backup left is a `home
-leftovers` entry of kind `backup_staging`. Before its first upload request the
+The stage is removed afterwards; a staged snapshot or local staging file a
+failed or killed `backup.create` left past `check` is settled through
+`settle` (`backup_staged` in the Store record's `leftovers`, alongside
+`backup_staging` in `home leftovers`) and cleaned lazily by the next
+`backup.create`, `store.move` or `store.remove`. Before its first upload request the
 link names the copy it is about to send (`sending`), so a backup killed,
 or whose answer is lost, after its upload replaced the bucket's copy
 leaves that copy known: the next `backup create` replaces it instead of
@@ -225,7 +228,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
-| `Unknown` | the reply to the upload was lost: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` settles it |
+| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store is `broken` `unresolved` until `layerfs store get <store> --with live` or the next `backup create` settles it |
 
 ### backup.restore
 
@@ -263,10 +266,20 @@ staged and again under the home lock before the install. Progress phases:
 records of projects it lacks are removed
 ([`record/restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs)).
 It writes only after a complete, checked download, and the install is one
-rename under the home lock. A restore whose reply is lost while it replaces
-a Store leaves it `broken` `unresolved` until `layerfs store get <store>
---with live` settles it; a killed restore's staging folder is removed by the
-next restore
+rename (for an existing Store) or hard link plus record write (for a new Store)
+under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
+holding `(dev, ino)` plus the link metadata) before `install` and writing
+project records before `ended::finished` drops `op` and writes the link. A
+restore stopped at `install` leaves `op` on the record (`broken` `unresolved`
+until `layerfs store get <store> --with live` settles it); `restore::settle`
+compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
+to heads comparison on older records): before install it drops `op` and writes
+`attempt`, and after install it rebuilds project records from the local Store's
+catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
+previous link on legacy records without transfer metadata) and drops
+`op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
+or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
+also removes any orphan hard link left between `hard_link` and `record.write`
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
 A restore holds the lock of its staging folder until it ends, and
 `home.move` refuses `InUse` while it is held.
