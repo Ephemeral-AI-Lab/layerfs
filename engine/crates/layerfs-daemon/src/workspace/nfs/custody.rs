@@ -2,9 +2,10 @@
 //! operation is tearing down, and one kept exactly as a terminal or attach
 //! step left it.
 //!
-//! [`export`](super::export) owns the mount entry and the `Service` steps; the
-//! types here are what an entry holds while an export lives, so status,
-//! teardown and Force name one ownership model instead of two.
+//! [`export`](super::export) owns the mount entry and its `Service` steps,
+//! [`teardown`](super::teardown) the terminal ones; the types here are what an
+//! entry holds while an export lives, so status, teardown and Force name one
+//! ownership model instead of two.
 use super::super::{
     kernel::{bounded, Kernel},
     registry::bound_mut,

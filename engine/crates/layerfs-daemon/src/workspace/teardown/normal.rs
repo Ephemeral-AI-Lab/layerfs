@@ -151,7 +151,7 @@ impl Service {
         let departure = match value.kernel {
             Kernel::Unattached => Departure::Unattached,
             Kernel::Exported(_) | Kernel::ExportLeaving(_) | Kernel::ExportKept(_) => {
-                Departure::Export(Box::new(super::super::nfs::export::take(
+                Departure::Export(Box::new(super::super::nfs::teardown::take(
                     &mut value.kernel,
                     layerfs_protocol::daemon::MountPhase::Probing,
                 )?))
