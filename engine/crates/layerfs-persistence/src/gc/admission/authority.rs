@@ -135,11 +135,11 @@ pub(crate) fn liveness(
     intents: &[GcIntent],
 ) -> HistoryResult<Vec<Liveness>> {
     let postgres = postgres(provider);
-    provider.read(|tx| {
+    provider.read(|_tx| {
         let owners = OwnerView::now();
         let mut place = PlaceView::supplied();
         (intents.iter())
-            .map(|intent| place.liveness(tx, intent, postgres, &owners))
+            .map(|intent| place.liveness(intent, postgres, &owners))
             .collect()
     })
 }
@@ -169,7 +169,7 @@ pub(crate) fn reconcile_machine(
             ..GcReconcile::default()
         };
         for intent in found {
-            match place.liveness(tx, &intent, postgres, &owners)? {
+            match place.liveness(&intent, postgres, &owners)? {
                 Liveness::Dead if !intent.uncertain => {
                     release_in(tx, &intent.op_id)?;
                     reconcile.settled.push(intent.op_id);

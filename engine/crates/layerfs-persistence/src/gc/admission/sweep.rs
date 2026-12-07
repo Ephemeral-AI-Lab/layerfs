@@ -262,7 +262,7 @@ fn sweep_batch(
     for row in unseen.iter().take(take) {
         state.examined += 1;
         state.judged.insert(row.intent.op_id);
-        if place.settleable(tx, &row.intent, postgres, owners)? {
+        if place.settleable(&row.intent, postgres, owners)? {
             if settle_dead_tuple(tx, row)? == 1 {
                 released += 1;
             } else {
