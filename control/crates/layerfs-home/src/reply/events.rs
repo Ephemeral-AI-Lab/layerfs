@@ -298,15 +298,22 @@ impl Events<'_> {
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<(PhaseUpdate, Option<mpsc::SyncSender<()>>)>();
             let sender = PhaseSender(tx);
-            let worker = std::thread::Builder::new()
-                .name("layerfs-phase".into())
-                .spawn_scoped(scope, move || work(&sender))
-                .map_err(|error| {
-                    refused(
-                        "Unavailable",
-                        format!("the phase thread did not start ({error})"),
-                    )
-                })?;
+            let spawned = if take_phase_thread_refusal() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "injected layerfs-phase spawn failure",
+                ))
+            } else {
+                std::thread::Builder::new()
+                    .name("layerfs-phase".into())
+                    .spawn_scoped(scope, move || work(&sender))
+            };
+            let worker = spawned.map_err(|error| {
+                refused(
+                    "Unavailable",
+                    format!("the phase thread did not start ({error})"),
+                )
+            })?;
             let mut tracker = Tracker {
                 active: initial_phase.map(str::to_owned),
                 byte_counted: false,
@@ -370,4 +377,29 @@ impl Events<'_> {
             ("bytes", SdkValue::Bytes(bytes.to_vec())),
         ]));
     }
+}
+
+std::thread_local! {
+    static REFUSE_NEXT_PHASE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn take_phase_thread_refusal() -> bool {
+    REFUSE_NEXT_PHASE_THREAD.with(|flag| flag.replace(false))
+}
+
+/// Clears any unconsumed one-shot `"layerfs-phase"` refusal on drop.
+#[doc(hidden)]
+pub struct PhaseThreadRefusalGuard(());
+
+impl Drop for PhaseThreadRefusalGuard {
+    fn drop(&mut self) {
+        REFUSE_NEXT_PHASE_THREAD.with(|flag| flag.set(false));
+    }
+}
+
+/// Refuses only the next `"layerfs-phase"` thread spawn on the calling thread.
+#[doc(hidden)]
+pub fn refuse_next_phase_thread() -> PhaseThreadRefusalGuard {
+    REFUSE_NEXT_PHASE_THREAD.with(|flag| flag.set(true));
+    PhaseThreadRefusalGuard(())
 }
