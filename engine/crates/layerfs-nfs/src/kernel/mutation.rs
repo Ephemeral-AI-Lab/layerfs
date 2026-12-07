@@ -396,6 +396,9 @@ impl Kernel {
         })?;
         let stat = published.stat.ok_or(Status::ServerFault)?;
         self.entry_taken(&stat, parent, name);
+        if self.refuses_apple_double() {
+            self.table().mkdir_clean_dirs.insert(stat.serial);
+        }
         let rest = Sattr {
             mode: None,
             size: None,
@@ -553,6 +556,9 @@ impl Kernel {
             tickets,
             |_| Ok(MutationInput::Named(remove::rmdir(parent, checked))),
         )?;
+        if let Some(detached) = &published.detached {
+            self.table().mkdir_clean_dirs.remove(&detached.serial);
+        }
         self.finish_unlink(parent, name, retire, published.detached);
         Ok(published.wcc[0].clone())
     }
@@ -605,7 +611,10 @@ impl Kernel {
         let source_name = self.checked(name, false)?;
         // Replacing a `._` file the view holds is an ordinary RENAME.
         let destination_name = match self.kept_name(to, new_name)? {
-            Kept::Workspace => PathName::from_bytes(new_name).map_err(|_| Status::Inval)?,
+            Kept::Workspace => {
+                self.table().mkdir_clean_dirs.remove(&to);
+                PathName::from_bytes(new_name).map_err(|_| Status::Inval)?
+            }
             _ => self.checked(new_name, true)?,
         };
         if names::silly(new_name) {

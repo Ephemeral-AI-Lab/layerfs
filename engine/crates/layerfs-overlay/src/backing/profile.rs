@@ -43,10 +43,16 @@ pub struct DatabaseProfile {
 pub(crate) fn initialize(
     c: &Connection,
     config: ProfileConfig,
+    from_template: bool,
     work: &RefCell<DatabaseWork>,
     configuration_calls: &mut u64,
 ) -> OverlayResult<DatabaseProfile> {
     let max_pages = config.max_pages.unwrap_or(u32::MAX - 1);
+    let expected_page_size: i64 = if config.max_pages.is_none() {
+        16384
+    } else {
+        4096
+    };
     // The floor is below the schema's own pages, so the smallest quota is a
     // real creation failure rather than a refused setting.
     if config.pager_kib == 0 || max_pages < 24 || max_pages == u32::MAX {
@@ -57,10 +63,10 @@ pub(crate) fn initialize(
     *configuration_calls += 1;
     c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     crate::backing::batch::batch(c, work, &format!(
-        "PRAGMA page_size=4096; PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
+        "PRAGMA page_size={}; PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
          PRAGMA locking_mode=EXCLUSIVE; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON;
          PRAGMA temp_store=MEMORY; PRAGMA cache_size=-{}; PRAGMA max_page_count={};",
-        config.pager_kib, max_pages
+        expected_page_size, config.pager_kib, max_pages
     ))?;
     let integer = |name: &str| readback(c, work, &format!("PRAGMA {name}"), |r| r.get::<_, i64>(0));
     let text = |name: &str| {
@@ -104,12 +110,17 @@ pub(crate) fn initialize(
             "unqualified SQLite physical growth profile",
         ));
     }
+    let page_size_ok = if from_template {
+        matches!(p.page_size, 4096 | 16384)
+    } else {
+        p.page_size == expected_page_size
+    };
     if p.journal_mode != "memory"
         || p.locking_mode != "exclusive"
         || p.synchronous != 0
         || p.mmap_size != 0
         || p.cache_size != -i64::from(config.pager_kib)
-        || p.page_size != 4096
+        || !page_size_ok
         || p.max_pages != i64::from(max_pages)
         || p.foreign_keys != 1
         || p.busy_timeout != 0

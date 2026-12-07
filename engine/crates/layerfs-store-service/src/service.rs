@@ -53,10 +53,9 @@ pub const CALLS: usize = 64;
 /// The Store's shared immutable-object cache, sized to enable VFS sequential
 /// read-ahead (`READ_AHEAD_CACHE = 16 MiB`) while bounding pooled worker RSS.
 pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
-/// Each private overlay's page cache, as a daemon's: 4 MiB, four 4 KiB pages
-/// per byte of one write window's payload, so a window's transaction does not
-/// spill half way through it.
-const PAGER_KIB: u32 = 4096;
+/// Each private overlay's page cache: 64 MiB so large sequential writes keep
+/// B-tree internal pages and working cells resident across commits.
+const PAGER_KIB: u32 = 65536;
 
 /// Why a Store could not be opened directly.
 #[derive(Debug)]

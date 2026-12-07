@@ -125,6 +125,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
         let mut profile = super::profile::initialize(
             &connection,
             config,
+            template.is_some(),
             &sql,
             &mut work.connection_configuration_calls,
         )?;
