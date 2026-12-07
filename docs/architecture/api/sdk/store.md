@@ -271,7 +271,8 @@ The long form is `ok, outcome ("created"), store, engine, machine, profile,
 sqlite_version, created_at`.
 
 Refusals: `Exists` (a Store of that name, of either engine, or a file at the
-target); `Unsupported` (the kernel guard refuses `store/<name>/`: not on a
+target; or a `store/<name>/` with no record that still holds project records
+once the ended restore folders are swept, the message naming what it holds); `Unsupported` (the kernel guard refuses `store/<name>/`: not on a
 local lock-carrying filesystem, or an existing folder not owned by this user,
 a symlink, or with group or other access); `Unavailable` (the machine is
 stopped, or a lock is held too long).
@@ -340,7 +341,10 @@ On a Store's first connect `--user` and the password are required and are
 checked from this process before anything is saved; `--synchronous-commit`
 defaults to `local`. It creates the `layerfs` schema in an empty database or
 reads the Store's id from it; an existing database's projects become this
-home's project records. Short: `projects` (the first 20 names,
+home's project records. A `store/<store>/` folder with no record is swept
+first, under the home lock, as `store.create` sweeps it; project records it
+still holds refuse `Exists` and nothing is recorded, so a new Store never
+takes over records its schema does not list. Short: `projects` (the first 20 names,
 `projects_count` only past those), or `{"ok":true}` for an empty database.
 The long `outcome` is `connected`.
 
@@ -626,7 +630,8 @@ FAIL 1).
 | `Busy` | another live process's operation runs on the Store |
 | `InUse` | a live process, or this one, holds it; a Sandbox of one of its projects is recorded: the next field `sandboxes` names them, and when no process holds it the `fix` removes them ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`) |
 | `Conflict` | the Store moved to another machine meanwhile; nothing removed |
-| `Unknown` | the worker's answer was lost; the `op` stays uncertain; remove again |
+| `Failed` | before anything is deleted, an ended restore folder of this Store (or naming none) could not be removed: nothing changed, the next `store remove` sweeps again. After the deletes, the last step refused (a restore folder left, a lock's 120 s wait, the Store's folder could not be deleted), or a delete was refused after a leftover copy on another machine went: `detail.deleted` names the machines whose file or copy went, `detail.cause {code, message, detail}` why the rest did not (`detail` only when the cause has one), and the `op` stays uncertain after the last step; never "nothing was changed" |
+| `Unknown` | the worker's answer was lost; the `op` stays uncertain; remove again. After a leftover copy went, it names it too (`detail.deleted`, `detail.cause`) |
 
 ```console
 $ layerfs store remove nope

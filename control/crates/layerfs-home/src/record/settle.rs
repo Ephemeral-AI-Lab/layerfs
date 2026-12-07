@@ -5,15 +5,24 @@
 //! order, the locks and the rules live here, once:
 //!
 //! 1. read the record without a lock; no `op`, or a live owner: done;
-//! 2. `decide`, outside every lock and read-only: [`Decision::Live`] and
-//!    [`Decision::CannotTell`] keep the `op` and refuse (S3), except that a
-//!    [`Reach::Records`] caller (a lease or a mount) keeps a `CannotTell`
-//!    for the next write call, since a dead `op` blocks nothing;
+//! 2. `decide`, outside every lock. It writes no record: what it may write
+//!    is only forward work its truth needs, right whatever is decided and
+//!    safe to repeat (a `project.init`'s decide forks a missing `main` in
+//!    the Store and discards the Init's staged copy: here, or on a worker
+//!    in the same `project.settle` call that reads the truth).
+//!    [`Decision::Live`] and [`Decision::CannotTell`] keep the `op` and
+//!    refuse (S3), except that a [`Reach::Records`] caller (a lease or a
+//!    mount) keeps a `CannotTell` for the next write call, since a dead
+//!    `op` blocks nothing;
 //! 3. under the locks the entity names ([`Hold`]), once: when the record is
 //!    the one `decide` read and still holds that `op`, the decision is
 //!    written; when the record changed with that `op` still in it the call
 //!    is refused `Conflict` (no second decision, no loop); when another call
-//!    settled that `op` meanwhile, the current record is answered;
+//!    settled that `op` meanwhile, the current record is answered. Records
+//!    other than the entity's own that the write touches (a restore's
+//!    project entries) are read by `apply`, under these locks, never taken
+//!    from `decide`, so [`Entity::same`] needs to compare only the entity's
+//!    record;
 //! 4. every failure to write reaches the caller (S4).
 use crate::lock::{entity::EntityLock, home};
 use crate::record::intent::Op;
@@ -78,7 +87,8 @@ pub trait Entity {
     fn hold(&self, op: &Op) -> Hold;
     /// Takes the entity's own lock.
     fn lock(&self, stop: Option<&AtomicBool>) -> Result<EntityLock>;
-    /// What the entity's truth says about dead `op` in `record`.
+    /// What the entity's truth says about dead `op` in `record`, with no
+    /// lock held; it writes no record (module, step 2).
     fn decide(
         &self,
         record: &Self::Record,
@@ -86,7 +96,9 @@ pub trait Entity {
         reach: Reach,
     ) -> Result<Decision<Self::Change>>;
     /// Writes `change` over `now`, which still holds `op`: `op` becomes
-    /// `last_op` with outcome `stopped`. Answers the record written.
+    /// `last_op` with outcome `stopped`. Any other record it writes it reads
+    /// here, under [`Entity::hold`]'s locks (module, step 3). Answers the
+    /// record written.
     fn apply(&self, now: Self::Record, op: &Op, change: Self::Change) -> Result<Self::Record>;
 }
 

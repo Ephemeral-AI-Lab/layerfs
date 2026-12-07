@@ -5,7 +5,10 @@
 //! `upgrade_sqlite` on the call's phase thread, so these boundaries are that
 //! crate's (`backend/fault.rs` `stage`), behind the same gate. The Store's
 //! format is the truth: schema 2 (`outdated`) before the commit point,
-//! current after it, and the answer's `committed` must say which.
+//! current after it, and the answer's `committed` must say which. A kill
+//! past the commit point leaves a dead `op` at `commit` that settles by
+//! that format (layerfs-project#373 B4): the upgraded Store ends it as the
+//! run's success would, with no `last_op`.
 use crate::fixture::call;
 use crate::gate::{park, park_at, Kill};
 use crate::invariants::{
@@ -128,10 +131,11 @@ enum Coop {
 
 /// One case: `store upgrade fx` parked at `point` and stopped by `how`. A
 /// `SIGKILL` leaves the Store before the commit point unless `committed`,
-/// and its dead `op` names `phase` until a call settles it.
+/// and its dead `op` names `phase` until a call settles it: into
+/// `last_op` before the commit point, as the success it was past it (B4).
 fn case(point: &str, phase: &str, committed: bool, coop: Coop, how: Kill) {
     if !Path::new(FIXTURE).exists() {
-        eprintln!("NOT_RUN: {FIXTURE} is missing");
+        crate::invariants::not_run(&format!("{FIXTURE} is missing"));
         return;
     }
     let tag = format!("{point}-{how:?}").to_lowercase();
@@ -150,6 +154,9 @@ fn case(point: &str, phase: &str, committed: bool, coop: Coop, how: Kill) {
                 .unwrap_or_else(|| panic!("{point}: {record:?}"));
             assert_eq!(op.get_text("name"), Some("store.upgrade"), "{record:?}");
             assert_eq!(op.get_text("phase"), Some(phase), "{record:?}");
+            if committed {
+                landed = None;
+            }
         }
         Some(ended) => {
             let code = ended.status.code();
@@ -239,10 +246,11 @@ macro_rules! cases {
 
 use Coop::{Finishes, Stopped};
 
-// The SIGKILL cases before the commit point are pending
-// (lab/stopfix/x1/pending/upgrade_before_commit_sigkill): on a Store still of
-// schema 2, `store get` and `project list` leave the dead upgrade `op` in
-// the record (I1); `branch list` settles it.
+// No SIGKILL case before the commit point: on a Store still of schema 2,
+// `store get` and `project list` leave the dead upgrade `op` in the record
+// until a write call settles it (`branch list` does), and whether read
+// calls may settle is an open owner decision (layerfs-project#373). The
+// cooperative stops before the commit point are listed.
 cases! {
     upgrade_after_check: "AfterCheck", "check", false, Stopped(&["check"]) => sigint;
     upgrade_after_convert: "AfterConvert", "convert", false, Stopped(&["convert", "verify"]) => sigint;
@@ -253,11 +261,12 @@ cases! {
 /// B5 (S2): a stop raised past the last stop check before the COMMIT
 /// (`SIGINT` after verify) does not freeze the phase the record names. The
 /// upgrade commits, its `op` follows it to `commit`, and a `SIGKILL` right
-/// after the COMMIT leaves a dead `op` that settles as `commit`, committed.
+/// after the COMMIT leaves a dead `op` at `commit` that settles as the
+/// success it was, with no `last_op` (layerfs-project#373 B4).
 #[test]
 fn a_stop_past_the_last_check_keeps_the_recorded_phase_moving() {
     if !Path::new(FIXTURE).exists() {
-        eprintln!("NOT_RUN: {FIXTURE} is missing");
+        crate::invariants::not_run(&format!("{FIXTURE} is missing"));
         return;
     }
     let h = home("b5");
@@ -279,7 +288,7 @@ fn a_stop_past_the_last_check_keeps_the_recorded_phase_moving() {
         Some("commit"),
         "the recorded phase stopped at the stop: {record:?}"
     );
-    assert_settled_invariants(&h.0, "fx", &settled(Some("commit"), true, None));
+    assert_settled_invariants(&h.0, "fx", &settled(None, true, None));
     let again = call(&h.0, &["store", "upgrade", "fx"]);
     assert_eq!(again.get_text("outcome"), Some("current"), "{again:?}");
 }

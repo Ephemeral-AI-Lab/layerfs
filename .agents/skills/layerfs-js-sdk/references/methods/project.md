@@ -123,14 +123,16 @@ Exports a Branch's committed tree (`branch`, default `main`; or `at`) to
 `destination`, an absolute path on this computer that is absent or an empty
 folder, outside the home. Short: `{ file_count, size }`; long adds
 `dir_count, symlink_count, commit, root`. Progress: `prepare`, `export`
-(`done` the bytes written), `finalize`.
+(`done` the bytes written), `finalize`; `total` is the pinned Commit's
+recorded logical bytes (null until `finalize` from a worker that sends
+none, an older build), an estimate until `finalize` sends `done == total`.
 
 ```bash
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress   # seen
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":19}
+{"phase":"export","done":0,"total":19}
+{"phase":"export","done":14,"total":19}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 ```
 

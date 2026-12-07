@@ -8,6 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Says that a case, or one of its checks, did not run, and why: one line
+/// `NOT_RUN <case>: <reason>` on the process's own standard error, `<case>`
+/// the test's name. The harness keeps a passing case's `eprintln!` output
+/// to itself; this line it does not, so a run shows every skip beside the
+/// case's result and a lane counts them by the `NOT_RUN ` prefix (E4,
+/// layerfs-project#373 N5).
+pub fn not_run(reason: &str) {
+    let case = std::thread::current().name().unwrap_or("?").to_owned();
+    let _ = writeln!(std::io::stderr(), "NOT_RUN {case}: {reason}");
+}
+
 pub type CallFn<'a> =
     &'a mut dyn FnMut(&Path, &str, &[(&str, SdkValue)]) -> Result<SdkValue, (String, String)>;
 
@@ -369,15 +380,9 @@ fn assert_leftovers(
                 .is_some()
             && doctor.get("blocked_by").and_then(|b| b.get_text("status")) == Some("error");
         if blocked_without_machine {
-            // the harness keeps `eprintln!` output from a passing case; this
-            // line goes to the process's own standard error, beside the
-            // case's result, so a run shows each case whose doctor check did
-            // not run (E4)
-            let case = std::thread::current().name().unwrap_or("?").to_owned();
-            let _ = writeln!(
-                std::io::stderr(),
-                "NOT_RUN {case}: store.doctor for {store} (built without feature \"machine\")"
-            );
+            not_run(&format!(
+                "store.doctor for {store} (built without feature \"machine\")"
+            ));
         } else {
             assert_eq!(
                 status, "ok",
@@ -488,11 +493,15 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
     };
     #[cfg(unix)]
     if layerfs_home::lock::flock::euid() == 0 {
-        eprintln!("NOT_RUN: workspace mount --host skipped for {store} (refused as root; uid 0)");
+        not_run(&format!(
+            "workspace mount --host skipped for {store} (refused as root; uid 0)"
+        ));
         return;
     }
     let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset (workspace mount requires daemon)");
+        not_run(&format!(
+            "workspace mount skipped for {store} (LAYERFS_DAEMON unset; it needs a daemon)"
+        ));
         return;
     };
     if std::env::var_os("LAYERFS_TEST_HOST_IDLE_MS").is_none() {

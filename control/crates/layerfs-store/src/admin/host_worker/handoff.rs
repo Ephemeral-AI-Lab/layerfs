@@ -188,8 +188,8 @@ pub(crate) fn finish_stoppable(
     });
     if let Err(refusal) = &closed {
         if refusal.code == "Unknown" {
-            intent::leave(home, name, &worker.fence(op), &refusal.message);
-            return closed;
+            let left = intent::leave(home, name, &worker.fence(op), &refusal.message);
+            return Err(intent::with_settle(refusal.clone(), left));
         }
     }
     let settled = closed.and_then(|()| {
@@ -213,11 +213,18 @@ pub(crate) fn finish_stoppable(
         record.with(op::FIELD, op.to_record().clone()).write(home)
     });
     // a stopped close restores the record as any other refusal does, with
-    // the Store lock's bounded wait (B6)
-    if settled.is_err() {
-        let _ = intent::replace(home, name, op.id(), previous);
+    // the Store lock's bounded wait (B6); a record it cannot restore goes
+    // beside the refusal, its fence ended in this process (S4)
+    match settled {
+        Err(refusal) => {
+            let restored = intent::replace(home, name, op.id(), previous).map_err(|cause| {
+                op.end_in_process();
+                intent::unended(name, op, &cause)
+            });
+            Err(intent::with_settle(refusal, restored))
+        }
+        done => done,
     }
-    settled
 }
 
 fn worker_in_use(mut error: SdkRefusal, owner: &Owner) -> SdkRefusal {

@@ -44,7 +44,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertIn(("layerfs-cli", "store-fault", "--test stage_stop"), groups)
         self.assertIn(("layerfs-daemon", "daemon-fault", "--test daemon_fault --test daemon_fault_fuse"), groups)
         self.assertIn(("layerfs-persistence", "store-fault", "--test store_fault"), groups)
-        self.assertIn(("layerfs-store", "store-fault", "--test store_fault"), groups)
+        self.assertIn(("layerfs-store", "store-fault", "--test export_race --test store_fault"), groups)
         self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
 
     def test_mount_group_includes_moved_sdk_targets(self):

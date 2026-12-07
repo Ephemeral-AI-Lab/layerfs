@@ -317,18 +317,10 @@ struct InitCall<'a> {
     timeout: i64,
 }
 
-/// `project.init` into a sqlite Store on another machine (H11, H11a): this
-/// process walks the folder on its own host (refusing what Init would
-/// before the machine is reached), checks the machine has room for a copy,
-/// copies it to the machine's worker ([`crate::data::project::init::send`]), and the
-/// worker adds the copy under its own lease and removes the copy. This process holds the Store's lease meanwhile, as for
-/// any call it sends there, then records the project in the home. One
-/// attempt per request: a lost answer is `Unknown`, and the claimed entry
-/// stays with its `op` uncertain (`project list` shows the project `broken`
-/// `unresolved`; the Store may hold it).
 /// Asks the worker to discard the copy an Init stopped before its install
 /// sent; a copy the worker does not say it discarded is recorded as an
-/// `init_staged` leftover for the next maintenance call.
+/// `init_staged` leftover for the next maintenance call. A record that
+/// cannot be written is answered, for the stop to attach ([`stopped_with`]).
 fn discard_sent(
     worker: &mut crate::admin::route::executor::Worker,
     copy: &crate::data::project::init::send::Copy<'_>,
@@ -355,6 +347,33 @@ fn discard_sent(
     Ok(())
 }
 
+/// The answer of a worker Init stopped before its Init request was sent:
+/// `Stopped { phase, committed: false, where: machine }`, with `ended`'s
+/// failure beside it when the stop could not discard or record its copy
+/// or remove its entry (the S4 shape [`intent::settle_init`] answers: the
+/// message's `; settling its entry failed too: …` and `detail.settle`).
+/// The failure never replaces the Init's own `Stopped` (layerfs-project#373
+/// B7), and its entry stays for the call that settles it.
+fn stopped_with(
+    phase: &str,
+    machine: &str,
+    ended: Result<(), layerfs_protocol::sdk::SdkRefusal>,
+) -> layerfs_protocol::sdk::SdkRefusal {
+    let stop = stopped(Some(phase), false, Some(machine));
+    crate::admin::record::intent::with_settle(stop, ended)
+}
+
+/// `project.init` into a sqlite Store on another machine (H11, H11a): this
+/// process walks the folder on its own host (refusing what Init would
+/// before the machine is reached), checks the machine has room for a copy,
+/// copies it to the machine's worker ([`crate::data::project::init::send`]), and the
+/// worker adds the copy under its own lease and removes the copy. This process holds the Store's lease meanwhile, as for
+/// any call it sends there, then records the project in the home. One
+/// attempt per request: a lost answer is `Unknown`, and the claimed entry
+/// stays with its `op` uncertain (`project list` shows the project `broken`
+/// `unresolved`; the Store may hold it). A stop before the Init request is
+/// sent discards the copy ([`discard_sent`]) and answers `Stopped`
+/// ([`stopped_with`]).
 fn init_on_worker(
     home: &Path,
     events: &mut Events<'_>,
@@ -405,8 +424,8 @@ fn init_on_worker(
     let sent = send::send(events, &worker, &copy, total)?;
     stage!("project.init", "AfterSend", events.stopped());
     if events.stopped() {
-        discard_sent(&mut worker, &copy)?;
-        return Err(stopped(Some("send"), false, Some(machine)));
+        let ended = discard_sent(&mut worker, &copy);
+        return Err(stopped_with("send", machine, ended));
     }
     let request = InitFrame {
         store: store.clone(),
@@ -425,9 +444,10 @@ fn init_on_worker(
     // stop after the send; once sent, the Init is never cancelled (S2, B11)
     if events.stopped() {
         drop(lease);
-        discard_sent(&mut worker, &copy)?;
-        intent::abandon(&home, store.as_str(), name)?;
-        return Err(stopped(Some("install"), false, Some(machine)));
+        // a copy neither discarded nor recorded keeps its entry
+        let ended = discard_sent(&mut worker, &copy)
+            .and_then(|()| intent::abandon(&home, store.as_str(), name));
+        return Err(stopped_with("install", machine, ended));
     }
     let sent_ms = layerfs_home::disk::now_ms();
     let added = events.run_phased(Some("install"), |tx| {

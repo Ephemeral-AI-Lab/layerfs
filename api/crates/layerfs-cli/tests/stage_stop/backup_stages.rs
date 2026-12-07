@@ -4,12 +4,14 @@
 //! variables `layerfs-store`'s `tests/minio_service.sh` prints; without
 //! them each case says NOT_RUN and passes. A restore installs as the
 //! daemons' user: on Linux its cases need uid 0, and say NOT_RUN without.
+//! Each NOT_RUN line goes past the harness ([`not_run`]), so a run shows
+//! every case that did not run.
 use crate::common::{layerfs, run_with_stdin, tempdir, text};
 use crate::fixture::{call, noise, spawn_worker, WorkerProc};
 use crate::gate::{park, Ended, Kill};
 use crate::invariants::{
-    assert_settled_invariants, branch_heads, DoctorCheck, FileCheck, LeftoverScope, MountCheck,
-    SettledExpect,
+    assert_settled_invariants, branch_heads, not_run, DoctorCheck, FileCheck, LeftoverScope,
+    MountCheck, SettledExpect,
 };
 use layerfs_home::disk::paths;
 use layerfs_home::names::HOST_MACHINE;
@@ -186,7 +188,7 @@ fn create_case(
     how: Kill,
 ) {
     let Some(remote) = remote() else {
-        eprintln!("NOT_RUN: LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
+        not_run("LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
         return;
     };
     let tag = format!("c-{machine}-{point}-{how:?}").to_lowercase();
@@ -261,11 +263,11 @@ fn restore_case(
     how: Kill,
 ) {
     let Some(remote) = remote() else {
-        eprintln!("NOT_RUN: LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
+        not_run("LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
         return;
     };
     if layerfs_home::lock::flock::euid() != 0 {
-        eprintln!("NOT_RUN: backup.restore installs as uid 0 on Linux (run as root)");
+        not_run("backup.restore installs as uid 0 on Linux (run as root)");
         return;
     }
     let tag = format!("r-{into:?}-{point}-{how:?}").to_lowercase();
@@ -331,11 +333,11 @@ fn restore_case(
 /// Store: it never takes those project records over (stopfix v1 item 4).
 fn orphan_case(then_restore: bool) {
     let Some(remote) = remote() else {
-        eprintln!("NOT_RUN: LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
+        not_run("LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
         return;
     };
     if layerfs_home::lock::flock::euid() != 0 {
-        eprintln!("NOT_RUN: backup.restore installs as uid 0 on Linux (run as root)");
+        not_run("backup.restore installs as uid 0 on Linux (run as root)");
         return;
     }
     let tag = format!("orphan-{then_restore}");

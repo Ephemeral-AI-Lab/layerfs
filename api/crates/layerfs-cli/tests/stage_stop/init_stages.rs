@@ -281,7 +281,7 @@ cases! {
 fn a_settle_that_fails_keeps_the_inits_own_answer() {
     use std::os::unix::fs::PermissionsExt;
     if layerfs_home::lock::flock::euid() == 0 {
-        eprintln!("NOT_RUN: a read-only folder does not stop uid 0");
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
         return;
     }
     let h = home("settle-fails", HOST);
@@ -308,4 +308,94 @@ fn a_settle_that_fails_keeps_the_inits_own_answer() {
     let again = call(&h.home, &words);
     assert!(again.get("commit").is_some(), "{again:?}");
     assert_eq!(read_q(&h.home).as_deref(), Ok(MORE));
+}
+
+/// Which record a stopped worker Init cannot read once its worker is gone.
+#[derive(Clone, Copy, Debug)]
+enum Unreadable {
+    /// Store `s`'s record: the copy's `init_staged` record cannot be
+    /// written, so the entry's `op` is made uncertain instead.
+    Store,
+    /// Project `s/q`'s record: the entry cannot be read to record the copy.
+    Project,
+}
+
+/// A worker Init stopped at `point`, after its copy was sent and before its
+/// Init request, whose copy's discard is not confirmed (its worker is gone)
+/// and whose copy cannot be recorded `init_staged` (`unreadable`), still
+/// answers its own `Stopped { phase, committed: false, where }` (130), the
+/// record's failure beside it once, in the message and in `detail.settle`
+/// (layerfs-project#373 B7; before, the record's failure replaced it). The
+/// entry stays with its `op`, which names the copy, so the Init run again
+/// (its worker back) settles it, and `store compact` leaves no copy.
+fn unrecorded_discard(point: &str, phase: &str, unreadable: Unreadable) {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("an unreadable record does not stop uid 0");
+        return;
+    }
+    let tag = format!("unrecorded-{point}-{unreadable:?}").to_lowercase();
+    let mut h = home(&tag, WORKER);
+    let words = ["project", "init", "s/q", h.more.to_str().unwrap()];
+    let parked = park(&h.home, &words, "project.init", point);
+    // the worker is gone: the stop's discard of the copy is not confirmed
+    drop(h.worker.take());
+    let record = paths::project_record(&h.home, "s", "q");
+    let blocked = match unreadable {
+        Unreadable::Store => paths::store_record(&h.home, "s"),
+        Unreadable::Project => record.clone(),
+    };
+    let mode = std::fs::metadata(&blocked).unwrap().permissions().mode();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let ended = parked.stop(Kill::Sigint);
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(mode)).unwrap();
+    let ended = ended.expect("a SIGINT answers");
+    assert_eq!(ended.status.code(), Some(130), "{ended:?}");
+    let refusal = ended.refusal().unwrap_or_else(|| panic!("{ended:?}"));
+    assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
+    let detail = refusal.get("detail").cloned().unwrap_or_default();
+    assert_eq!(detail.get_text("phase"), Some(phase), "{refusal:?}");
+    assert_eq!(detail.get("committed"), Some(&SdkValue::Bool(false)));
+    assert_eq!(detail.get_text("where"), Some(WORKER), "{refusal:?}");
+    let settle = detail
+        .get("settle")
+        .unwrap_or_else(|| panic!("the record's failure is not reported: {refusal:?}"));
+    assert!(settle.get_text("message").is_some(), "{refusal:?}");
+    let message = refusal.get_text("message").unwrap_or_default();
+    assert_eq!(
+        message.matches("settling its entry failed too").count(),
+        1,
+        "{refusal:?}"
+    );
+    // the entry stays, its `op` naming the copy for the call that settles it
+    let rec = read_record(&record).unwrap().expect("s/q's entry stays");
+    let op = rec.get("op").unwrap_or_else(|| panic!("{rec:?}"));
+    let args = op.get("args").cloned().unwrap_or_default();
+    assert!(args.get_text("copy").is_some(), "{rec:?}");
+    // its worker back, the Init again settles the entry and works
+    h.worker = Some(spawn_worker(&h.scratch, &h.home, WORKER));
+    let again = call(&h.home, &words);
+    assert!(again.get("commit").is_some(), "{again:?}");
+    assert_eq!(read_q(&h.home).as_deref(), Ok(MORE));
+    let rec = read_record(&record).unwrap().expect("s/q's record");
+    assert_eq!(rec.get("op"), None, "{rec:?}");
+    // the next maintenance call leaves no copy on the worker
+    call(&h.home, &["store", "compact", "s"]);
+    let root = h.worker.as_ref().map(|w| w.root.clone()).unwrap();
+    assert_eq!(init_copies(&root), Vec::<PathBuf>::new(), "{point}");
+}
+
+#[test]
+fn init_worker_after_send_unrecorded_copy_answers_stopped() {
+    unrecorded_discard("AfterSend", "send", Unreadable::Store);
+}
+
+#[test]
+fn init_worker_before_install_unrecorded_copy_answers_stopped() {
+    unrecorded_discard("BeforeInstall", "install", Unreadable::Store);
+}
+
+#[test]
+fn init_worker_after_send_unreadable_entry_answers_stopped() {
+    unrecorded_discard("AfterSend", "send", Unreadable::Project);
 }

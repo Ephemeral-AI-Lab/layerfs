@@ -241,7 +241,9 @@ pub(crate) fn advance_stop(
 /// Ends a move, a remove or a create that failed or stopped at `phase` after
 /// writing `op`: a certain failure drops it (or puts back `previous`); a
 /// cooperative stop settles it into `last_op`; an uncertain one keeps it,
-/// marked uncertain, and is logged to `log/uncertain.jsonl`.
+/// marked uncertain, and is logged to `log/uncertain.jsonl`. An end that
+/// could not be written is answered ([`intent::unended`]) for the caller
+/// to carry beside `refusal` ([`intent::with_settle`], S4, B6).
 pub fn ended(
     home: &Path,
     name: &str,
@@ -250,7 +252,7 @@ pub fn ended(
     refusal: &SdkRefusal,
     uncertain: bool,
     previous: Option<&Op>,
-) {
+) -> Result<()> {
     ended_with(
         home,
         name,
@@ -260,7 +262,7 @@ pub fn ended(
         uncertain,
         previous,
         |r, _| r,
-    );
+    )
 }
 
 /// [`ended`], applying `extra` under the Store's lock on definite outcomes.
@@ -274,9 +276,9 @@ pub(crate) fn ended_with(
     uncertain: bool,
     previous: Option<&Op>,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
-) {
+) -> Result<()> {
     let op = op.clone().at(phase);
-    let _ = intent::end_refusal(home, name, &op, refusal, uncertain, previous, extra);
+    intent::end_refusal(home, name, &op, refusal, uncertain, previous, extra)
 }
 
 /// `{ phase, done, total }` (#536 §10b): `done` and `total` are bytes

@@ -787,3 +787,196 @@ fn a_remove_of_a_worker_store_deletes_nothing_while_a_restore_folder_is_left() {
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The `deleted` list of a refusal's detail.
+fn deleted_of(refusal: &layerfs_protocol::sdk::SdkRefusal) -> Vec<String> {
+    match refusal.detail.get("deleted") {
+        Some(SdkValue::List(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                SdkValue::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect(),
+        other => panic!("no detail.deleted ({other:?}): {}", refusal.message),
+    }
+}
+
+/// B1 (layerfs-project#373): once the worker's Remove deleted the Store's
+/// file, a refusal of the remove's last step (here the Store's folder in
+/// the home, which a read-only subfolder keeps from going) says what was
+/// deleted (`detail.deleted`, S2) and why the rest did not go, never that
+/// nothing was changed or that the Store was not removed.
+#[test]
+fn a_worker_stores_remove_whose_folder_cannot_go_names_what_was_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let file = paths::store_file(&root, "shop");
+    assert!(file.exists(), "the move left no file on box");
+    let stuck = paths::store_dir(&home, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = refusal(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!file.exists(), "the worker's Remove did not run");
+    let message = &removed.message;
+    assert_eq!(removed.code, "Failed", "{message}");
+    assert!(!message.contains("nothing was changed"), "{message}");
+    assert!(!message.contains("not removed"), "{message}");
+    assert!(message.contains("deleted on machine box"), "{message}");
+    assert_eq!(deleted_of(&removed), ["box"], "{message}");
+    let cause = removed.detail.get("cause");
+    assert!(
+        cause.and_then(|c| c.get_text("message")).is_some(),
+        "no detail.cause: {:?}",
+        removed.detail
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// #373 review F4 (B1's breadth): a remove that deleted the copy an
+/// earlier move left on another machine (`spare`), and was then refused by
+/// the Store's own worker (whose folder cannot go), says what it deleted
+/// (`detail.deleted`, S2), never that nothing was changed or that the Store
+/// was not removed. Once the folder can go, the next remove finishes.
+#[test]
+fn a_remove_refused_after_deleting_a_leftover_copy_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    // the copy an earlier move left on machine `spare`, served by a worker
+    // of its own
+    machine(&home, "spare", "lima", Some("running"));
+    let spare = tempdir("spare");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let guest = spare.clone();
+    std::thread::spawn(move || layerfs_api::worker::serve(listener, "k".to_owned(), guest));
+    write_record(
+        &paths::worker_record(&home, "spare"),
+        &SdkValue::map([("address", t(&address)), ("secret", t("k"))]),
+    )
+    .unwrap();
+    let copy = paths::store_file(&spare, "shop");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    let entry = SdkValue::map([
+        ("kind", t("store_copy")),
+        ("on", t("spare")),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    write_record(
+        &paths::store_record(&home, "shop"),
+        &home::with_field(record(&home), "leftovers", SdkValue::List(vec![entry])),
+    )
+    .unwrap();
+    // the Store's own worker cannot remove its folder
+    let stuck = paths::store_dir(&root, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = refusal(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!copy.exists(), "the leftover copy on spare was not deleted");
+    let message = &removed.message;
+    assert!(!message.contains("nothing was changed"), "{message}");
+    assert!(!message.contains("not removed"), "{message}");
+    assert!(message.contains("deleted on machine spare"), "{message}");
+    assert_eq!(deleted_of(&removed), ["spare"], "{message}");
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!paths::store_dir(&root, "shop").exists());
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(spare);
+}
+
+/// An ended restore's folder, `store/.restore-<tag>`, that names Store
+/// `store` (its `store-name` file, as `backup.restore` writes it) and holds
+/// a read-only subfolder no sweep can empty.
+fn stuck_restore_folder(home: &Path, tag: &str, store: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let staging = home.join("store").join(format!(".restore-{tag}"));
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("store-name"), store).unwrap();
+    std::fs::write(staging.join("lock"), b"").unwrap();
+    let stuck = staging.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    staging
+}
+
+/// N3 (layerfs-project#373): `store remove` counts only the ended restore
+/// folders of its own Store (or of none named) against F6. A folder of
+/// Store `shop` that cannot go keeps `shop`; once it can, another Store's
+/// folder that cannot go does not hold the remove, and stays.
+#[test]
+fn a_remove_is_held_only_by_its_own_stores_restore_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    let entry = SdkValue::map([
+        ("kind", t("restore_staging")),
+        ("on", t(layerfs_home::names::HOST_MACHINE)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    let path = paths::store_record(&home, "shop");
+    let leftovers = SdkValue::List(vec![entry]);
+    write_record(
+        &path,
+        &home::with_field(record(&home), "leftovers", leftovers),
+    )
+    .unwrap();
+    let mine = stuck_restore_folder(&home, "mine", "shop");
+    let theirs = stuck_restore_folder(&home, "theirs", "other");
+    let open = |staging: &Path| {
+        std::fs::set_permissions(
+            staging.join("stuck"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap()
+    };
+    let held = call(&home, "store.remove", &[("store", t("shop"))]);
+    open(&mine);
+    let (code, message) = held.expect_err("a folder of shop's own was left, yet shop went");
+    assert_eq!(code, "Failed", "{message}");
+    assert!(paths::store_dir(&home, "shop").exists(), "{message}");
+    let removed = call(&home, "store.remove", &[("store", t("shop"))]);
+    open(&theirs);
+    removed.unwrap_or_else(|(code, message)| {
+        panic!("another Store's restore folder held shop's remove: {code}: {message}")
+    });
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(!mine.exists(), "shop's own restore folder stayed");
+    assert!(
+        theirs.join("stuck").join("store.sqlite").exists(),
+        "the other Store's folder lost its bytes"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}

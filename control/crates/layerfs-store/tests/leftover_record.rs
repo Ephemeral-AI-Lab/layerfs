@@ -6,6 +6,9 @@ use layerfs_store::admin::record::settle;
 use layerfs_store::admin::record::store::{StoreRecord, LEFTOVERS};
 use std::path::PathBuf;
 
+#[path = "support/not_run.rs"]
+mod not_run;
+
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn new_home(tag: &str) -> PathBuf {
@@ -614,6 +617,187 @@ mod settle_core {
         assert!(leftovers(&record).is_empty(), "{:?}", record.to_record());
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    /// A worker Init stopped before its request whose entry could not be
+    /// removed (`init/run.rs` `stopped_with`) answers its `Stopped` with
+    /// `detail.settle` as it is, and marks the entry's `op` uncertain and
+    /// no longer this process's, so another process's call settles it while
+    /// this one goes on (#373 review 1; before, the `op` stayed this
+    /// process's until it ended).
+    #[test]
+    fn a_stopped_init_whose_end_failed_leaves_its_op_to_other_processes() {
+        let home = new_home("stopped-init");
+        store(&home, HOST_MACHINE, None);
+        let args = SdkValue::map([("folder", SdkValue::text("/src"))]);
+        project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
+        project_intent::phase(&home, "shop", "p", "install").unwrap();
+        let stop = intent::beside(
+            refused("Stopped", "stopped in install"),
+            intent::Beside::Settle,
+            &refused("Failed", "the entry could not be removed"),
+        );
+        let settled = project_intent::settle_init::<()>(&home, "shop", "p", Err(stop), false);
+        let refusal = settled.expect_err("the Init's refusal");
+        assert_eq!(refusal.code, "Stopped", "{refusal:?}");
+        assert!(refusal.detail.get("settle").is_some(), "{refusal:?}");
+        let entry = ProjectRecord::read(&home, "shop", "p")
+            .unwrap()
+            .expect("the entry stays");
+        let op: Op = entry.op().expect("the Init's op stays");
+        assert!(op.uncertain() && !op.mine(), "{:?}", entry.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A call that answers its own `Stopped` (its phase, its machine) in
+    /// place of a step's, as an upgrade, a compaction, a backup and a
+    /// restore do, keeps the failures the step's `Stopped` carried beside
+    /// it: a worker-close fence whose restore failed stays reported (#373
+    /// review 2; before, a bare `stopped in check` replaced it).
+    #[test]
+    fn a_calls_own_stopped_keeps_what_the_step_could_not_end() {
+        use layerfs_home::reply::outcome::stopped;
+        let step = intent::beside(
+            stopped(Some("worker-close"), false, None),
+            intent::Beside::Settle,
+            &refused(
+                "Failed",
+                "the record could not be restored; nothing was changed",
+            ),
+        );
+        let step = intent::beside(
+            step,
+            intent::Beside::Cleanup,
+            &refused("Failed", "a staged copy stayed"),
+        );
+        let own = intent::restopped(stopped(Some("check"), false, Some("box")), &step);
+        assert_eq!(own.code, "Stopped", "{own:?}");
+        assert_eq!(own.detail.get_text("phase"), Some("check"), "{own:?}");
+        assert_eq!(own.detail.get_text("where"), Some("box"), "{own:?}");
+        let settle = own.detail.get("settle").expect("the settle failure stays");
+        assert_eq!(settle.get_text("code"), Some("Failed"), "{own:?}");
+        assert_eq!(
+            settle.get_text("message"),
+            Some("the record could not be restored"),
+            "{own:?}"
+        );
+        assert!(own.detail.get("cleanup").is_some(), "{own:?}");
+        assert!(
+            own.message.contains("settling its entry failed too")
+                && own.message.contains("cleaning up failed too"),
+            "{own:?}"
+        );
+        let plain = intent::restopped(
+            stopped(Some("check"), false, None),
+            &refused("Stopped", "x"),
+        );
+        assert_eq!(plain.detail.get("settle"), None, "{plain:?}");
+    }
+
+    /// A restore that replaced the Store's files and could not write its
+    /// end says the Store was replaced (`detail.committed`), leaves the
+    /// restore uncertain for the next call, and says that, never that
+    /// other processes read it running (#373 review 3; before, the answer
+    /// was the record's failure alone, saying the restore read running).
+    #[test]
+    fn a_replaced_stores_unwritten_end_says_it_was_replaced() {
+        use layerfs_store::backup::jobs::ended::replaced;
+        let home = new_home("replaced");
+        let op = Op::begin(intent::RESTORE, "install", SdkValue::Null).unwrap();
+        store(&home, HOST_MACHINE, Some(op.to_record().clone()));
+        let cause = refused("Busy", "the Store's lock was held; nothing was changed");
+        let answer = replaced(&home, "shop", true, Some(op), cause);
+        assert_eq!(answer.code, "Busy", "{answer:?}");
+        let message = &answer.message;
+        assert!(message.contains("Store shop was replaced"), "{answer:?}");
+        assert!(message.contains("uncertain"), "{answer:?}");
+        assert!(!message.contains("read it running"), "{answer:?}");
+        assert!(!message.contains("nothing was changed"), "{answer:?}");
+        let committed = answer.detail.get("committed");
+        assert_eq!(committed, Some(&SdkValue::Bool(true)), "{answer:?}");
+        assert_eq!(answer.detail.get("settle"), None, "{answer:?}");
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        let held = record.op().expect("the restore stays named");
+        assert!(held.uncertain() && !held.mine(), "{:?}", record.to_record());
+        // a new Store is created, not replaced
+        let cause = refused("Failed", "a project record could not be written");
+        let answer = replaced(&home, "fresh", false, None, cause);
+        assert!(
+            answer
+                .message
+                .starts_with("Store fresh was created by the restore"),
+            "{answer:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// When the stopped Init's entry cannot even be marked uncertain, the
+    /// mark's failure goes beside the answer too (`; marking it uncertain
+    /// failed too: …`), its `detail.settle` keeping the first failure, and
+    /// the `op` stays this process's (#373 review 1, second review).
+    #[test]
+    fn a_stopped_init_whose_mark_failed_says_so() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            println!("NOT_RUN: an unreadable record does not stop uid 0");
+            return;
+        }
+        let home = new_home("unmarked-init");
+        store(&home, HOST_MACHINE, None);
+        let args = SdkValue::map([("folder", SdkValue::text("/src"))]);
+        project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
+        project_intent::phase(&home, "shop", "p", "install").unwrap();
+        let stop = intent::beside(
+            refused("Stopped", "stopped in install"),
+            intent::Beside::Settle,
+            &refused("Failed", "the entry could not be removed"),
+        );
+        let record = paths::project_record(&home, "shop", "p");
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let settled = project_intent::settle_init::<()>(&home, "shop", "p", Err(stop), false);
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refusal = settled.expect_err("the Init's refusal");
+        assert_eq!(refusal.code, "Stopped", "{refusal:?}");
+        let settle = refusal.detail.get("settle").expect("detail.settle");
+        assert_eq!(
+            settle.get_text("message"),
+            Some("the entry could not be removed"),
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.message.contains("marking it uncertain failed too"),
+            "{refusal:?}"
+        );
+        let entry = ProjectRecord::read(&home, "shop", "p")
+            .unwrap()
+            .expect("the entry stays");
+        let op: Op = entry.op().expect("the Init's op stays");
+        assert!(op.mine() && !op.uncertain(), "{:?}", entry.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A backup whose upload committed and whose end could not be written
+    /// says the backup is in the bucket (#373 review 4; before, the answer
+    /// was the record's failure alone).
+    #[test]
+    fn an_uploaded_backups_unwritten_end_says_it_is_in_the_bucket() {
+        use layerfs_store::backup::jobs::ended::uploaded;
+        let cause = refused("Busy", "Store shop's record still names backup.create");
+        let answer = uploaded(cause, "archive", "shop", "p/shop.lfsb");
+        assert_eq!(answer.code, "Busy", "{answer:?}");
+        assert!(
+            answer
+                .message
+                .starts_with("backup shop is in bucket archive as p/shop.lfsb"),
+            "{answer:?}"
+        );
+        assert!(
+            answer.message.ends_with("still names backup.create"),
+            "{answer:?}"
+        );
+        let committed = answer.detail.get("committed");
+        assert_eq!(committed, Some(&SdkValue::Bool(true)), "{answer:?}");
+        assert_eq!(answer.detail.get_text("object"), Some("p/shop.lfsb"));
+    }
 }
 
 /// The one cleanup entry point (stopfix J2) with its idle check (C2) and
@@ -757,6 +941,42 @@ mod clean_entry {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// #373 review F6 (N3 for the cleanup): another Store's ended restore
+    /// folder (its `store-name` names that Store) that the sweep cannot
+    /// remove does not keep this Store's `restore_staging` entry; the
+    /// folder keeps its bytes for its own Store.
+    #[test]
+    fn another_stores_restore_folder_left_on_disk_does_not_keep_the_entry() {
+        if layerfs_home::lock::flock::euid() == 0 {
+            crate::not_run::not_run("a read-only folder does not stop uid 0");
+            return;
+        }
+        let home = new_home("f6-other");
+        store(&home, HOST_MACHINE, "restore_staging", HOST_MACHINE);
+        let staging = home.join("store").join(".restore-theirs");
+        disk::private_dir(&staging).unwrap();
+        std::fs::write(staging.join("store-name"), b"other").unwrap();
+        std::fs::write(staging.join("lock"), b"").unwrap();
+        let stuck = staging.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        clean(&home);
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            stuck.join("store.sqlite").exists(),
+            "the other Store's folder lost its bytes"
+        );
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        let left: Vec<Kind> = entries(&record).into_iter().map(|l| l.kind).collect();
+        assert!(
+            left.is_empty(),
+            "another Store's folder kept shop's entry: {:?}",
+            record.to_record()
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The partial copy a move to `HOST_MACHINE` left, for a Store on `box`.
     fn partial(home: &Path) -> PathBuf {
         store(home, "box", "partial", HOST_MACHINE);
@@ -798,6 +1018,162 @@ mod clean_entry {
         assert!(staging.is_dir(), "a held Store's cleanup swept a folder");
         let record = StoreRecord::of(&home, "shop").unwrap();
         assert_eq!(entries(&record).len(), 1, "{:?}", record.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// #373 B5: a dead `backup.restore` settled `After` writes the Store's
+/// project entries from the restored Store, under the home lock. An entry a
+/// live operation holds is never removed or rewritten: when that write would
+/// touch one, the settle refuses `Busy`, writes nothing and keeps the
+/// restore's `op` until the operation ends (S3).
+#[cfg(unix)]
+mod b5_restore_settle_live_project {
+    use layerfs_home::disk::{self, paths};
+    use layerfs_protocol::sdk::SdkValue;
+    use layerfs_store::admin::record::intent;
+    use layerfs_store::admin::record::leftovers::{clean, Caller};
+    use layerfs_store::admin::record::settle::settle_dead;
+    use layerfs_store::admin::record::store::{StoreRecord, LAST_OP};
+    use layerfs_store::data::project::record::intent::claim;
+    use layerfs_store::data::project::record::project::ProjectRecord;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn new_home(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("layerfs-b5-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        disk::open(&root).unwrap();
+        root
+    }
+
+    /// Store `shop` holding the `op` of a dead `backup.restore` whose staged
+    /// `(dev, ino)` is the installed `store.sqlite`'s: it settles `After`.
+    /// `false` (the test does not run) where this filesystem cannot hold a
+    /// Store.
+    fn restored_shop(home: &Path) -> bool {
+        match layerfs_store::backend::sqlite::create::create(home, "shop", None) {
+            Ok(_) => {}
+            Err(refusal) if refusal.code == "Unsupported" => {
+                crate::not_run::not_run(&format!(
+                    "this filesystem cannot hold a Store: {refusal:?}"
+                ));
+                return false;
+            }
+            Err(refusal) => panic!("store.create: {refusal:?}"),
+        }
+        let installed = std::fs::metadata(paths::store_file(home, "shop")).unwrap();
+        let staged = SdkValue::map([
+            ("dev", SdkValue::text(installed.dev().to_string())),
+            ("ino", SdkValue::text(installed.ino().to_string())),
+        ]);
+        let args = SdkValue::map([
+            ("bucket", SdkValue::text("b1")),
+            ("file", SdkValue::text("shop")),
+            ("staged", staged),
+        ]);
+        let op = SdkValue::map([
+            ("id", SdkValue::text("op-restore-dead")),
+            ("name", SdkValue::text(intent::RESTORE)),
+            ("phase", SdkValue::text("install")),
+            ("args", args),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(1)),
+            ("uncertain", SdkValue::Bool(true)),
+        ]);
+        let record = StoreRecord::of(home, "shop").unwrap().with("op", op);
+        record.write(home).unwrap();
+        true
+    }
+
+    /// An Init's claim of a project the restored Store does not hold, by a
+    /// live owner (this process): a write call's settle (here a maintenance
+    /// call's cleanup) refuses `Busy` naming it, removes nothing and keeps
+    /// the restore's `op`. Once the Init's owner is gone the restore
+    /// settles, and the entry goes with it.
+    #[test]
+    fn a_live_init_claim_is_not_removed_and_the_restore_waits_for_it() {
+        let home = new_home("live-claim");
+        if !restored_shop(&home) {
+            let _ = std::fs::remove_dir_all(&home);
+            return;
+        }
+        claim(&home, "shop", "late", "check").unwrap();
+        let refusal = clean(&home, "shop", Caller::before(layerfs_store::LEASES), None)
+            .expect_err("the settle went on over a live claim");
+        assert_eq!(refusal.code, "Busy", "{refusal:?}");
+        assert!(refusal.message.contains("shop/late"), "{refusal:?}");
+        let entry = ProjectRecord::read(&home, "shop", "late").unwrap();
+        let held = entry.as_ref().and_then(ProjectRecord::op);
+        assert!(
+            held.as_ref().is_some_and(|op| op.mine()),
+            "the live Init's entry changed: {:?}",
+            entry.as_ref().map(ProjectRecord::to_record)
+        );
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(
+            record.op().map(|op| op.id().to_owned()).as_deref(),
+            Some("op-restore-dead"),
+            "{:?}",
+            record.to_record()
+        );
+        assert!(record.field(LAST_OP).is_none(), "{:?}", record.to_record());
+
+        // the Init's owner is gone: the restore settles, and the entry of a
+        // project the restored Store does not hold goes
+        held.unwrap().end_in_process();
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(settled.op().is_none(), "{:?}", settled.to_record());
+        assert_eq!(
+            settled.field(LAST_OP).and_then(|v| v.get_text("outcome")),
+            Some("stopped")
+        );
+        assert!(
+            ProjectRecord::read(&home, "shop", "late")
+                .unwrap()
+                .is_none(),
+            "an entry the restored Store does not hold stayed"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #373 review F7: a lease or mount (`settle_dead`, which reads
+    /// records only) is never refused by a dead restore waiting for a live
+    /// project operation (a dead `op` blocks nothing, D2): it goes on,
+    /// nothing is written, and the restore's `op` stays for a later call.
+    #[test]
+    fn a_lease_goes_on_while_the_restore_waits_for_a_live_claim() {
+        let home = new_home("lease-wait");
+        if !restored_shop(&home) {
+            let _ = std::fs::remove_dir_all(&home);
+            return;
+        }
+        claim(&home, "shop", "late", "check").unwrap();
+        let kept = settle_dead(&home, "shop")
+            .expect("a dead restore refused a lease")
+            .expect("the Store's record");
+        assert_eq!(
+            kept.op().map(|op| op.id().to_owned()).as_deref(),
+            Some("op-restore-dead"),
+            "{:?}",
+            kept.to_record()
+        );
+        assert!(kept.field(LAST_OP).is_none(), "{:?}", kept.to_record());
+        let entry = ProjectRecord::read(&home, "shop", "late").unwrap();
+        assert!(
+            entry
+                .as_ref()
+                .and_then(ProjectRecord::op)
+                .is_some_and(|op| op.mine()),
+            "the live Init's entry changed: {:?}",
+            entry.as_ref().map(ProjectRecord::to_record)
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }

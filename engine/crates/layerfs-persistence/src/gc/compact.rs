@@ -113,13 +113,19 @@ pub enum CompactFailpoint {
     PostgresAfterSwap,
     /// PostgreSQL: after Phase C settled the op.
     PostgresAfterCleanup,
+    /// Not a crash: the run's own `stop` flag is set where `BeforeSeal`
+    /// stops, after the mark is committed and before the seal, so the
+    /// cooperative stop there (D5) is exercised.
+    StopBeforeSeal,
 }
 
 impl CompactFailpoint {
     /// The phase the sidecar records for this stop point.
     pub(crate) const fn phase(self) -> &'static str {
         match self {
-            Self::BeforeSeal | Self::BeforeSealRead | Self::AfterSeal => "mark",
+            Self::BeforeSeal | Self::BeforeSealRead | Self::AfterSeal | Self::StopBeforeSeal => {
+                "mark"
+            }
             Self::BeforeCopy
             | Self::BeforeLoad
             | Self::DuringCopy

@@ -217,9 +217,11 @@ pub fn prepare(home_dir: &Path, request: &StoreConnect) -> Result<Option<Update>
 /// process with the given login ([`check::first`], each refusal naming
 /// its step); an empty database is then given the schema and a new id, or
 /// the id the schema holds is kept, and its projects are listed, before
-/// the home lock; the lock covers the re-checks and the writes only: the
-/// record, then the password. A database whose id another Store of this
-/// home holds is `Exists`. Once saved, the check's reach is this
+/// the home lock; the lock covers the re-checks, the sweep of a folder no
+/// Store record names (`store::unrecorded`: project records left there are
+/// `Exists`) and the writes only: the password, then
+/// the record. A database whose id another Store of this home holds is
+/// `Exists`. Once saved, the check's reach is this
 /// computer's (`here`); a refused connect records nothing. A dry run stops
 /// after the check, before any schema is made, and answers [`tested`]:
 /// `here.empty` says the database has no Store schema yet.
@@ -299,6 +301,13 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         return Err(refused("Exists", format!("a Store named {name} exists")));
     }
     unclaimed_by_others(home_dir, name, &binding)?;
+    // a folder no record names is swept as `store.create` sweeps it, so the
+    // Store takes over no project records a killed restore left there
+    crate::admin::record::store::unrecorded(
+        home_dir,
+        name,
+        &format!("Store {name} was not recorded: remove that folder, then connect it again"),
+    )?;
     disk::private_dir(&directory)?;
     // the password first: a login revision is never visible without it
     login::save(home_dir, name, password)?;

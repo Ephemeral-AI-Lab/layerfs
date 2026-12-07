@@ -153,6 +153,23 @@ pub fn lock_stoppable(
     take_lock(home, name, entity::WAIT, stop)
 }
 
+/// [`lock`] for a record write that follows a run which goes on whatever
+/// the record says (N9): a free lock is taken at once, even with `stop`
+/// raised, so it is always written (S2, B5); a held one is waited for as
+/// [`lock_stoppable`] waits, `Stopped` at once when `stop` is raised.
+pub fn lock_following(
+    home: &Path,
+    name: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<EntityLock> {
+    match take_lock(home, name, std::time::Duration::ZERO, None) {
+        Err(error) if error.code == "Unavailable" => {
+            take_lock(home, name, entity::WAIT, Some(stop))
+        }
+        taken => taken,
+    }
+}
+
 /// The machine Store `name` lives on when its record exists and names a sqlite Store.
 pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
     if layerfs_home::names::StoreName::parse(name).is_err() {
@@ -187,6 +204,7 @@ fn take_lock(
         return Err(refused("NotFound", format!("no Store named {name}")));
     }
     let held = format!("Store {name}'s lock was held");
+    let wait = crate::admin::stage::lock_wait(wait);
     entity::take_stoppable(&dir.join("lock"), wait, &held, stop)
 }
 
@@ -651,4 +669,70 @@ pub(crate) fn forget_unread(
          removes it and its -wal and -shm files",
         file.display()
     )])
+}
+
+/// Store `name`'s folder when no record names it, under the home lock,
+/// before a call makes Store `name` (`store.create`, a new
+/// `store.connect`): the ended restore folders are swept first, which
+/// removes what a killed new-Store restore left there once its folder
+/// proves the Store file its own (B10: the project records, then the link,
+/// then the folder). Project records still there refuse `Exists`, so a
+/// new Store never takes them over; the refusal names what the folder
+/// holds, not a cause (a restore the sweep could not prove, a Store
+/// removed in part, or anything else leaves the same), and ends with
+/// `then`, what the call did not do.
+pub(crate) fn unrecorded(home: &Path, name: &str, then: &str) -> Result<()> {
+    let folder = paths::store_dir(home, name);
+    if !folder.exists() {
+        return Ok(());
+    }
+    crate::backup::jobs::restore::sweep(&home.join("store"));
+    let projects = folder.join("project");
+    if !projects.exists() {
+        return Ok(());
+    }
+    let mut held = match paths::names(&projects) {
+        Err(error) => format!("a project folder it could not list ({error})"),
+        Ok(names) => match names.len() {
+            0 => "a project folder with no project record".to_owned(),
+            1 => format!("1 project record ({})", names[0]),
+            count => {
+                let more = if count > 5 { ", …" } else { "" };
+                let shown = names[..count.min(5)].join(", ");
+                format!("{count} project records ({shown}{more})")
+            }
+        },
+    };
+    let file = paths::store_file(home, name);
+    if let Ok(meta) = std::fs::symlink_metadata(&file) {
+        held.push_str(" and a Store file, store.sqlite");
+        if let Some(restore) = restore_folder_of(home, &meta) {
+            held.push_str(&format!(
+                ", also in restore folder {}, which the sweep left (log/sweep.jsonl says why)",
+                restore.display()
+            ));
+        }
+    }
+    Err(refused(
+        "Exists",
+        format!(
+            "{} has no Store record but holds {held}; {then}",
+            folder.display()
+        ),
+    ))
+}
+
+/// The restore folder (`store/.restore-*`) whose download is the file
+/// `meta` describes, a hard link to it, when one is still there.
+fn restore_folder_of(home: &Path, meta: &std::fs::Metadata) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let entries = std::fs::read_dir(home.join("store")).ok()?;
+    entries.flatten().map(|entry| entry.path()).find(|dir| {
+        let restore = dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(".restore-"));
+        restore
+            && std::fs::symlink_metadata(dir.join("store.sqlite"))
+                .is_ok_and(|its| its.dev() == meta.dev() && its.ino() == meta.ino())
+    })
 }

@@ -455,6 +455,9 @@ class ProductBoundaryTests(unittest.TestCase):
         # #833 review: a spawned host worker's descriptors marked close-on-exec
         inherit = Path("engine/crates/layerfs-os/src/process/inherit.rs")
         self.assertFalse(unsafe_violations(inherit, "fn f() { unsafe { command.pre_exec(mark); } }"))
+        # layerfs-project#373 review 7: the CLI's handler after a failed signal wait
+        exit_on = Path("engine/crates/layerfs-os/src/process/exit_on.rs")
+        self.assertFalse(unsafe_violations(exit_on, "fn f() { unsafe { libc::_exit(3) } }"))
         for sibling in ("process/identity.rs", "process/linux.rs", "process/mod.rs", "runtime.rs"):
             with self.subTest(sibling=sibling):
                 path = Path("engine/crates/layerfs-os/src") / sibling

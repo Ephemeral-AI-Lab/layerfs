@@ -118,11 +118,17 @@ pub fn park(home: &Path, words: &[&str], call: &str, point: &str) -> Parked {
 /// [`park`] at the first of `points`; the call parks at each later one in
 /// turn once released there ([`Parked::signal_then_park`]).
 pub fn park_at(home: &Path, words: &[&str], call: &str, points: &[&str]) -> Parked {
+    let named: Vec<String> = points.iter().map(|p| format!("{call}:{p}")).collect();
+    park_named(home, words, &named)
+}
+
+/// [`park_at`] with each point named in full (`<call>:<Point>`), so a case
+/// may name points of several calls (`layerfs:WaitFails` beside a call's).
+pub fn park_named(home: &Path, words: &[&str], named: &[String]) -> Parked {
     let socket = socket();
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("the stage gate socket");
     listener.set_nonblocking(true).expect("a nonblocking gate");
-    let named: Vec<String> = points.iter().map(|p| format!("{call}:{p}")).collect();
     let mut child = Command::new(LAYERFS)
         .args(words)
         .args(["--json", "--detail"])

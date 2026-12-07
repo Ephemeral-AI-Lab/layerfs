@@ -319,7 +319,7 @@ pub fn create_with(
     let (moved, heads) = match result {
         Ok(done) => done,
         Err(refusal) => {
-            super::ended::create_failed(
+            let ended = super::ended::create_failed(
                 &home,
                 store,
                 &op,
@@ -328,7 +328,7 @@ pub fn create_with(
                 staged_left,
                 &refusal,
             );
-            return Err(refusal);
+            return Err(intent::with_settle(refusal, ended));
         }
     };
     stage!("backup.create", "AfterUpload", events.stopped());
@@ -338,7 +338,7 @@ pub fn create_with(
     {
         if refusal.code == "Stopped" {
             let stop_refusal = stopped(Some(op.phase()), true, Some(&machine));
-            super::ended::create_failed(
+            let ended = super::ended::create_failed(
                 &home,
                 store,
                 &op,
@@ -347,9 +347,9 @@ pub fn create_with(
                 staged_left,
                 &stop_refusal,
             );
-            return Err(stop_refusal);
+            return Err(intent::with_settle(stop_refusal, ended));
         }
-        return Err(refusal);
+        return Err(super::ended::uploaded(refusal, bucket, &file, &object));
     }
     Ok(SdkValue::map([
         ("file", SdkValue::text(&file)),
@@ -373,7 +373,7 @@ pub fn create_with(
 /// stop interrupts while acquiring the Store lock.
 fn stop_as(machine: &str, phase: &str, committed: bool, refusal: SdkRefusal) -> SdkRefusal {
     if refusal.code == "Stopped" {
-        stopped(Some(phase), committed, Some(machine))
+        intent::restopped(stopped(Some(phase), committed, Some(machine)), &refusal)
     } else {
         refusal
     }

@@ -186,7 +186,7 @@ fn another_call_s_dead_operation_settles_to_last_op_without_refusal() {
         return;
     };
     let compact = intent::begin(&home, "shop", intent::COMPACT, "build", SdkValue::Null).unwrap();
-    intent::leave(&home, "shop", &compact, "lost");
+    intent::leave(&home, "shop", &compact, "lost").unwrap();
     // the dead compaction is settled and the upgrade runs: the Store is new
     let (outcome, _) = upgrade(&home);
     let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
@@ -210,7 +210,7 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
         return;
     };
     let earlier = intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
-    intent::leave(&home, "shop", &earlier, "the worker's reply was lost");
+    intent::leave(&home, "shop", &earlier, "the worker's reply was lost").unwrap();
     let record = StoreRecord::of(&home, "shop").unwrap();
     assert_eq!(record.op().unwrap().standing(), Standing::Unresolved);
     assert!(layerfs_store::admin::status::state::held(&record).is_none());
@@ -228,7 +228,7 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     // A re-run after another dead upgrade settles it and answers `current`.
     let earlier2 =
         intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
-    intent::leave(&home, "shop", &earlier2, "lost again");
+    intent::leave(&home, "shop", &earlier2, "lost again").unwrap();
     let (outcome, _) = upgrade(&home);
     let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");

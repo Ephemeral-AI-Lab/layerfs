@@ -11,12 +11,17 @@
 //! run, so a move, a remove or a disconnect is refused `InUse` even if a
 //! read drops the operation. Each phase goes out as `{ progress: { phase,
 //! done: null, total: null } }` as it starts and is written to the
-//! operation ([`Follow`]): that write is not stoppable (S2, B5), so the
-//! phase the record names follows the run past a stop, which only the
-//! engine's own checks read. A known outcome (upgraded, current, a refusal) drops the
+//! operation ([`Follow`]): a free lock is always written (S2, B5), a held
+//! one is waited for until a stop, except for the phase at the commit
+//! point, whose write waits out its bound so the record names it whenever
+//! the commit may have happened. A known outcome (upgraded, current, a refusal) drops the
 //! operation, a cooperative stop settles it into `last_op`; an unknown one
-//! (a lost reply) leaves it uncertain with no owner, and the next call that
-//! takes the Store's record settles it into `last_op`.
+//! (a lost reply) leaves it uncertain with no owner, at the phase the run
+//! reached, and the next call that takes the Store's record settles it:
+//! from the Store's format when it died at the commit point ([`settle`],
+//! B4), into `last_op` `stopped` otherwise. An end that could not be
+//! written is answered beside the outcome (S4, B6): a warning of an answer,
+//! `detail.settle` of a refusal.
 //!
 //! Where it runs follows the Store's record, as compaction's: a sqlite
 //! Store whose calls run here in this process; one on another machine in
@@ -28,17 +33,19 @@ use crate::admin::host_worker::handoff;
 use crate::admin::open::lease;
 use crate::admin::record::intent;
 use crate::admin::record::leftovers::{self, Caller, Kinds, When};
-use crate::admin::record::settle::Kind;
+use crate::admin::record::settle::{Decided, Kind, Settled};
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family;
 use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
+use layerfs_home::record::settle::{Decision, Reach};
 use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
-    upgrade_postgresql, upgrade_sqlite, UpgradeError, UpgradeReport, UpgradeRequest,
+    postgresql_format, sqlite_format, upgrade_postgresql, upgrade_sqlite, FormatStatus,
+    UpgradeError, UpgradeReport, UpgradeRequest,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
@@ -156,10 +163,12 @@ pub fn upgrade_with(
         Some(&stop_flag),
     )
     .map_err(|r| stop_as(where_machine.as_deref(), r))?;
+    let follow = Follow::from(&op, if postgres { "convert" } else { "commit" });
     let mut run = Run {
         home,
         store,
         op,
+        follow,
         dispatched: false,
         settled: false,
     };
@@ -195,23 +204,36 @@ pub fn upgrade_with(
             }
         }
     })();
-    run.end(&outcome);
-    if outcome.is_ok() {
-        let caller = Caller {
-            when: When::After,
-            kinds: Kinds::InitStaged(None),
-            ..Caller::before(related)
-        };
-        leftovers::clean(home, store, caller, None)?;
-        crate::data::project::export::sweep_dead_staging(home, store, None);
-        crate::data::project::record::settle::settle_store_projects(home, store)?;
-    }
-    outcome
+    let answer = run.end(outcome)?;
+    // the upgrade is done: what follows never replaces its answer (S2); a
+    // failure goes among its warnings (S4)
+    let caller = Caller {
+        when: When::After,
+        kinds: Kinds::InitStaged(None),
+        ..Caller::before(related)
+    };
+    let cleaned = leftovers::clean(home, store, caller, None);
+    crate::data::project::export::sweep_dead_staging(home, store, None);
+    let projects = crate::data::project::record::settle::settle_store_projects(home, store);
+    Ok([cleaned, projects]
+        .into_iter()
+        .filter_map(|done| done.err())
+        .fold(answer, |answer, failure| warned(answer, &failure.message)))
+}
+
+/// `answer` with `warning` added to its `warnings`.
+fn warned(answer: SdkValue, warning: &str) -> SdkValue {
+    let mut warnings = match answer.get("warnings") {
+        Some(SdkValue::List(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    warnings.push(SdkValue::text(warning));
+    layerfs_home::disk::with_field(answer, "warnings", SdkValue::List(warnings))
 }
 
 fn stop_as(where_machine: Option<&str>, refusal: SdkRefusal) -> SdkRefusal {
     if refusal.code == "Stopped" {
-        stopped(Some("check"), false, where_machine)
+        intent::restopped(stopped(Some("check"), false, where_machine), &refusal)
     } else {
         refusal
     }
@@ -222,6 +244,7 @@ struct Run<'a> {
     home: &'a Path,
     store: &'a str,
     op: Op,
+    follow: Follow,
     dispatched: bool,
     settled: bool,
 }
@@ -232,14 +255,23 @@ impl Drop for Run<'_> {
             return;
         }
         if self.dispatched {
-            intent::leave(
+            let op = self.op.clone().at(&self.follow.reached);
+            // a panic has no answer to carry it: `leave` logged a record it
+            // could not write to log/uncertain.jsonl beside the op
+            let _logged = intent::leave(
                 self.home,
                 self.store,
-                &self.op,
+                &op,
                 "store.upgrade panicked before the worker reply was read",
             );
-        } else {
-            let _ = family::replace_op(self.home, self.store, self.op.id(), None);
+        } else if let Err(failure) = family::replace_op(self.home, self.store, self.op.id(), None) {
+            self.op.end_in_process();
+            let message = format!(
+                "store.upgrade panicked before its request went out and its op could not be dropped: {}",
+                failure.message
+            );
+            self.op
+                .log_uncertain(self.home, "store", self.store, &message);
         }
     }
 }
@@ -247,25 +279,39 @@ impl Drop for Run<'_> {
 impl Run<'_> {
     /// The run ended with `outcome`: an answer drops the operation; a
     /// refusal drops it, or settles a cooperative stop into `last_op`; an
-    /// unknown outcome leaves it uncertain, with no owner, for the next call
-    /// that takes the Store's record to settle into `last_op` before its
-    /// own work.
-    fn end(&mut self, outcome: &Outcome) {
+    /// unknown outcome leaves it uncertain, with no owner, at the phase the
+    /// run reached (N11), for the next call that takes the Store's record
+    /// to settle before its own work. Answers `outcome` with what it could
+    /// not write beside it (B6): a record left behind the run or an end not
+    /// written among an answer's warnings, an end not written as a
+    /// refusal's `detail.settle`.
+    fn end(&mut self, outcome: Outcome) -> Outcome {
         self.settled = true;
         match outcome {
-            Ok(_) => {
-                let _ = intent::finish(self.home, self.store, &self.op);
+            Ok(answer) => {
+                let ended = intent::finish(self.home, self.store, &self.op).err();
+                let behind = self.follow.behind.as_deref();
+                Ok(behind
+                    .into_iter()
+                    .chain(ended.as_ref().map(|failure| failure.message.as_str()))
+                    .fold(answer, warned))
             }
             Err(refusal) => {
-                let _ = intent::end_refusal(
+                let unknown = refusal.code == "Unknown";
+                let op = match unknown {
+                    true => self.op.clone().at(&self.follow.reached),
+                    false => self.op.clone(),
+                };
+                let ended = intent::end_refusal(
                     self.home,
                     self.store,
-                    &self.op,
-                    refusal,
-                    refusal.code == "Unknown",
+                    &op,
+                    &refusal,
+                    unknown,
                     None,
                     |record, _| record,
                 );
+                Err(intent::with_settle(refusal, ended))
             }
         }
     }
@@ -282,8 +328,7 @@ impl Run<'_> {
             cancel,
             failpoint: crash_failpoint(),
         };
-        let mut follow = Follow::from(&self.op);
-        let (home, store, op) = (self.home, self.store, &mut self.op);
+        let (home, store, op, follow) = (self.home, self.store, &mut self.op, &mut self.follow);
         let report = events.run_phased_with(
             None,
             |tx| {
@@ -291,11 +336,11 @@ impl Run<'_> {
                     let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
                 })
             },
-            &mut |phase| follow.at(home, store, op, phase),
+            &mut |phase| follow.at(home, store, op, phase, cancel),
         )?;
         report
-            .map(|report| follow.noted(answer(self.store, &report)))
-            .map_err(|error| refusal(error, &follow.reached, where_machine))
+            .map(|report| answer(self.store, &report))
+            .map_err(|error| refusal(error, &self.follow.reached, where_machine))
     }
 
     /// A PostgreSQL Store, from this process: its URL with its login and
@@ -312,8 +357,7 @@ impl Run<'_> {
             cancel,
             failpoint: None,
         };
-        let mut follow = Follow::from(&self.op);
-        let (home, store, op) = (self.home, self.store, &mut self.op);
+        let (home, store, op, follow) = (self.home, self.store, &mut self.op, &mut self.follow);
         let report = events.run_phased_with(
             None,
             |tx| {
@@ -321,11 +365,11 @@ impl Run<'_> {
                     let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
                 })
             },
-            &mut |phase| follow.at(home, store, op, phase),
+            &mut |phase| follow.at(home, store, op, phase, cancel),
         )?;
         report
-            .map(|report| follow.noted(answer(self.store, &report)))
-            .map_err(|error| refusal(error, &follow.reached, None))
+            .map(|report| answer(self.store, &report))
+            .map_err(|error| refusal(error, &self.follow.reached, None))
     }
 
     /// A sqlite Store on another machine: one worker request, its events
@@ -353,44 +397,54 @@ impl Run<'_> {
         #[cfg(feature = "store-fault")]
         crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
         self.dispatched = true;
-        let mut follow = Follow::from(&self.op);
-        let (home, store, run) = (self.home, self.store, &mut self.op);
+        let (home, store, run, follow) = (self.home, self.store, &mut self.op, &mut self.follow);
         call_stoppable(
             &mut worker,
             (WORKER_OP, request),
             (&op, "upgrade"),
             cancel,
-            &mut |phase| follow.at(home, store, run, phase),
+            &mut |phase| follow.at(home, store, run, phase, cancel),
             &mut |event| events.event(event),
         )
-        .map(|answer| follow.noted(answer))
     }
 }
 
 /// The phase an upgrade's run reached and the record following it (S2,
-/// B5). Each phase is written to the run's `op` as it starts, waiting for
-/// the Store's lock as any record write does (bounded, never stopped): a
-/// stop requested meanwhile cannot freeze the phase the record names while
-/// the engine goes on to its COMMIT, so a stop answers, and a kill settles,
-/// from the phase the run reached. A write that still fails leaves the
-/// record behind the run; a success says so among its warnings.
+/// B5, N9). Each phase is written to the run's `op` as it starts. A free
+/// lock is always written, so a stop requested meanwhile cannot freeze the
+/// phase the record names while the engine goes on; a held lock is waited
+/// for until the stop (N9: the engine reads the same stop at its next
+/// check, so the run stops there and a stop is not held up for the whole
+/// bound), except at `gate`, the commit point (`commit` of a sqlite Store,
+/// `convert` of a PostgreSQL one), whose write waits out its bound, never
+/// stopped: a kill past the commit point leaves the record naming it, and
+/// the settle reads the Store's format there ([`settle`], B4). A write that
+/// still fails leaves the record behind the run; a success says so among
+/// its warnings, and an unknown outcome is left at the phase reached (N11).
 struct Follow {
     reached: String,
+    gate: &'static str,
     behind: Option<String>,
 }
 
 impl Follow {
-    fn from(op: &Op) -> Self {
+    fn from(op: &Op, gate: &'static str) -> Self {
         Follow {
             reached: op.phase().to_owned(),
+            gate,
             behind: None,
         }
     }
 
-    /// The run entered `phase`: recorded in `op` on Store `store`.
-    fn at(&mut self, home: &Path, store: &str, op: &mut Op, phase: &str) {
+    /// The run entered `phase`: recorded in `op` on Store `store`, waking
+    /// on `stop` before the commit point.
+    fn at(&mut self, home: &Path, store: &str, op: &mut Op, phase: &str, stop: &AtomicBool) {
         self.reached = phase.to_owned();
-        self.behind = intent::advance(home, store, op, phase).err().map(|why| {
+        let written = match phase == self.gate {
+            true => intent::advance(home, store, op, phase),
+            false => intent::advance_following(home, store, op, phase, stop),
+        };
+        self.behind = written.err().map(|why| {
             format!(
                 "the Store's record named phase {} while the upgrade ran {phase}: {}",
                 op.phase(),
@@ -398,18 +452,84 @@ impl Follow {
             )
         });
     }
+}
 
-    /// `answer` with a record left behind the run among its warnings.
-    fn noted(&self, answer: SdkValue) -> SdkValue {
-        let Some(behind) = &self.behind else {
-            return answer;
-        };
-        let mut warnings = match answer.get("warnings") {
-            Some(SdkValue::List(items)) => items.clone(),
-            _ => Vec::new(),
-        };
-        warnings.push(SdkValue::text(behind));
-        layerfs_home::disk::with_field(answer, "warnings", SdkValue::List(warnings))
+/// What a dead `store.upgrade` `op` on Store `record` decides (B4): a run
+/// that died before its commit point (`commit` of a sqlite Store, `convert`
+/// of a PostgreSQL one, whose writes are never stopped) changed nothing and
+/// settles `stopped`. One that died at it may have committed, so the
+/// Store's format decides: `current` or `newer` is the upgraded Store,
+/// which settles as the run's success would (`After`: `op` and any earlier
+/// `last_op` of an upgrade dropped, never `stopped`); `outdated` or
+/// `unsupported` is the old one (`Before`). A format that cannot be read
+/// (a header that does not read, a worker status that names neither) may
+/// be either, so it cannot be told and keeps the `op` (S3, #373 review
+/// F3). The header of a Store here is read on every reach; one on a
+/// worker or a PostgreSQL server is read only by a write call
+/// ([`Reach::Calls`]), and one it cannot reach keeps the `op` (S3).
+pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
+    let store = record.name();
+    let by = |status: FormatStatus| match status {
+        FormatStatus::Current | FormatStatus::Newer => Ok(Decision::After(Settled::kept(record))),
+        FormatStatus::Outdated | FormatStatus::Unsupported => {
+            Ok(Decision::Before(Settled::kept(record)))
+        }
+    };
+    let cannot = |why: &str| {
+        Ok(Decision::CannotTell(crate::admin::record::settle::busy(
+            store, op, why,
+        )))
+    };
+    let store_ref = record.store_ref()?;
+    match store_ref {
+        StoreRef::Postgres { .. } if op.phase() != "convert" => {
+            Ok(Decision::Before(Settled::kept(record)))
+        }
+        StoreRef::Postgres { .. } if reach == Reach::Records => {
+            cannot("its format is read on its PostgreSQL server")
+        }
+        StoreRef::Postgres { .. } => {
+            let url = crate::admin::record::store::url(record)?;
+            match postgresql_format(&url, &postgresql_schema(record)?) {
+                Ok(format) => by(format.status),
+                Err(error) => Ok(Decision::CannotTell(refusal(error, "convert", None))),
+            }
+        }
+        StoreRef::Sqlite { .. } if op.phase() != "commit" => {
+            Ok(Decision::Before(Settled::kept(record)))
+        }
+        StoreRef::Sqlite { .. } => match executor::plan(home, store_ref) {
+            Ok(Executor::Local) => match sqlite_format(&paths::store_file(home, store)) {
+                Ok(format) => by(format.status),
+                Err(error) => cannot(
+                    format!(
+                        "its format could not be read: {}",
+                        refusal(error, "commit", None).message
+                    )
+                    .as_str(),
+                ),
+            },
+            Ok(Executor::Worker(_)) if reach == Reach::Records => {
+                cannot("its format is read on its machine's worker")
+            }
+            Ok(Executor::Worker(mut worker)) => {
+                let request = SdkValue::map([("store", SdkValue::text(store))]);
+                match worker.read(FORMAT_OP, request, executor::READ) {
+                    Ok(section) => match section.get_text("status") {
+                        Some("current" | "newer") => by(FormatStatus::Current),
+                        Some("outdated" | "unsupported") => by(FormatStatus::Outdated),
+                        other => cannot(
+                            format!(
+                            "its machine's worker answered no format status it names ({other:?})"
+                        )
+                            .as_str(),
+                        ),
+                    },
+                    Err(refusal) => Ok(Decision::CannotTell(refusal)),
+                }
+            }
+            Err(refusal) => Ok(Decision::CannotTell(refusal)),
+        },
     }
 }
 

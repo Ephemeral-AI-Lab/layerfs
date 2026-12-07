@@ -229,12 +229,15 @@ HEAVY = {
 # `stage_stop` is the stop at every stage boundary (stopfix E1): 9.97 s as uid 0
 # in a Linux container with MinIO, all 98 cases run, 2026-12-07; without the
 # `LAYERFS_REMOTE_*` variables or uid 0 its backup cases say NOT_RUN.
+# `export_race` is `project.export`'s staging against a concurrent sweep
+# (stopfix A5): 0.06 s as uid 501 in a Linux Sandbox, 2 tests, 2026-12-08.
 FEATURED = {
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
     ("layerfs-cli", "stage_stop"): ("store-fault", 9.97),
     ("layerfs-daemon", "daemon_fault"): ("daemon-fault", 0.20),
     ("layerfs-daemon", "daemon_fault_fuse"): ("daemon-fault", 0.20),
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
+    ("layerfs-store", "export_race"): ("store-fault", 0.06),
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),
 }
 

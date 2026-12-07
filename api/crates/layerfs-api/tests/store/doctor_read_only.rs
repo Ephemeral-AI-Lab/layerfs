@@ -123,7 +123,9 @@ impl Shop {
     /// the probe tests in `layerfs-inspect` cover the report instead.
     fn reported(&self, long: &SdkValue) -> Option<SdkValue> {
         if long.get_text("status") == Some("not_checked") && long.get("blocked_by").is_some() {
-            eprintln!("NOT_RUN store.leftovers report through the walk: {long:?}");
+            crate::invariants::not_run(&format!(
+                "store.leftovers report through the walk: the Store node is not_checked: {long:?}"
+            ));
             return None;
         }
         Some(long.clone())

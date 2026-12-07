@@ -467,7 +467,7 @@ fn the_table_lists_the_call_quiet_with_a_path_and_its_options() {
         .collect();
     assert_eq!(
         sandbox,
-        ["create", "list", "get", "remove", "files", "log", "doctor"]
+        ["create", "list", "get", "remove", "files", "log", "tree", "doctor"]
     );
 }
 

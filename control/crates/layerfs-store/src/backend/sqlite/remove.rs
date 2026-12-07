@@ -24,7 +24,11 @@ use std::path::{Path, PathBuf};
 /// lock is taken before its operation is recorded and before the home and
 /// Store locks it holds for that operation, so a wait for another call's
 /// step holds neither (C3). The ended restore folders the record names are
-/// swept first, before anything is deleted or sent (F6).
+/// swept first, before anything is deleted or sent (F6); only this Store's
+/// own folders (or ones naming no Store) that stay hold the remove (N3).
+/// Once anything is deleted, a refusal names it (`detail.deleted`, B1): a
+/// later delete's refusal after a leftover copy went (#373 review F4), and
+/// every refusal of the last step.
 pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     handoff::recover(home, name, intent::REMOVE, None)?;
     let record = crate::admin::record::settle::touch(home, name, None)?;
@@ -132,6 +136,8 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     // a machine whose Stores open in this process keeps the file under the
     // home: it goes with the Store's directory below
     let mut phase = "check";
+    // the leftover copies deleted so far, which a later refusal names
+    let mut gone: Vec<String> = Vec::new();
     let removed = settle(home, name, related, &op).and_then(|lease| {
         drop(lease);
         // a crash from here on leaves the file's fate unknown
@@ -139,9 +145,10 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         let unknown = op.clone().as_uncertain();
         op = unknown;
         advance(home, name, &mut op, phase)?;
-        for ex in &mut leftover_executors {
+        for (on, ex) in want_left.iter().zip(&mut leftover_executors) {
             if let Executor::Worker(_) = ex {
                 step_on(home, ex, name, StoreStep::Remove)?;
+                gone.push(on.clone());
             }
         }
         match executor {
@@ -151,7 +158,7 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     });
     if let Err(refusal) = removed {
         let uncertain = refusal.code == "Unknown";
-        ended(
+        let ended = ended(
             home,
             name,
             &op,
@@ -160,30 +167,57 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
             uncertain,
             previous.as_ref(),
         );
-        return Err(refusal);
+        // once a copy is gone, the answer says so (S2, #373 review F4)
+        let refusal = match gone.is_empty() {
+            true => refusal,
+            false => unfinished(name, refusal, &gone, RECORDS_STAY),
+        };
+        return Err(intent::with_settle(refusal, ended));
     }
-    // F6: a restore folder recorded since the first sweep is swept under the
-    // final locks; the Store's folder, its records and their
-    // `restore_staging` entry with them, goes only once none is left, else
-    // the remove stays unfinished for the next `store remove`, and its
-    // answer says what it already deleted (S2)
-    let removed = (|| {
-        let _lock = layerfs_home::lock::home::take(home)?;
-        let _store = store::lock(home, name)?;
-        let now = store::StoreRecord::read(home, name)?;
-        if now.is_some_and(|r| restore_staging(&r)) {
-            let left = crate::backup::jobs::restore::sweep(&home.join("store"));
-            if left > 0 {
-                return Err(left_meanwhile(name, left, &deleted));
-            }
+    // from here on a refusal names what the remove already deleted (S2,
+    // B1): the copies and file on workers, and the local file when part of
+    // the Store's folder went with it
+    if let Err((cause, stays)) = finish(home, name, steps) {
+        let file = std::fs::symlink_metadata(paths::store_file(home, name));
+        let file_gone = matches!(file, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if matches!(executor, Executor::Local) && file_gone {
+            deleted.push(machine.clone());
         }
-        remove_store_dir(home, name, steps)
-    })();
-    if let Err(refusal) = removed {
-        ended(home, name, &op, phase, &refusal, true, previous.as_ref());
-        return Err(refusal);
+        let refusal = unfinished(name, cause, &deleted, &stays);
+        let ended = ended(home, name, &op, phase, &refusal, true, previous.as_ref());
+        return Err(intent::with_settle(refusal, ended));
     }
     Ok(answer(name, Vec::new()))
+}
+
+/// What a refusal of [`finish`] before the Store's folder leaves.
+const RECORDS_STAY: &str = "its records stay, and the next `store remove` finishes";
+/// What a restore folder left at [`finish`] leaves (F6).
+const SWEEPS_AGAIN: &str =
+    "its records stay, and the next `store remove` sweeps again and finishes";
+
+/// The remove's last step, after its deletes on workers: under the home
+/// and Store locks, F6's sweep again when the record names a restore
+/// folder (so one recorded since the first sweep goes too), then the
+/// Store's folder, its records and their `restore_staging` entry with it.
+/// A refusal comes with what it leaves, for [`unfinished`].
+fn finish(
+    home: &Path,
+    name: &str,
+    steps: Option<(PathBuf, EntityLock)>,
+) -> Result<(), (SdkRefusal, String)> {
+    let records = |refusal| (refusal, RECORDS_STAY.to_owned());
+    let _lock = layerfs_home::lock::home::take(home).map_err(records)?;
+    let _store = store::lock(home, name).map_err(records)?;
+    let now = store::StoreRecord::read(home, name).map_err(records)?;
+    if now.is_some_and(|r| restore_staging(&r)) {
+        let left = crate::backup::jobs::restore::sweep_of(&home.join("store"), name);
+        if left > 0 {
+            let cause = refused("Failed", folders_left(name, left));
+            return Err((cause, SWEEPS_AGAIN.to_owned()));
+        }
+    }
+    remove_store_dir(home, name, steps)
 }
 
 /// Store `name`'s step lock (`store/.<name>.steps.lock`) when a step ever
@@ -225,64 +259,86 @@ fn restore_staging(record: &store::StoreRecord) -> bool {
 /// as every sweeper: a restore makes its folder and the folder's lock file
 /// under it and takes that lock only after, so no folder is swept between
 /// the two. The lock is released before the remove waits for its step lock
-/// (C3). A folder it could not remove (the home's `log/sweep.jsonl` says
-/// why) refuses `Failed` with nothing changed, so the records that name it
-/// stay (F6).
+/// (C3). A folder of this Store's (or naming none) it could not remove
+/// (the home's `log/sweep.jsonl` says why) refuses `Failed` with nothing
+/// changed, so the records that name it stay (F6); another Store's folder
+/// does not hold this remove (N3).
 fn sweep_restores(home: &Path, name: &str, staging: bool) -> Result<(), SdkRefusal> {
     if !staging {
         return Ok(());
     }
     let _lock = layerfs_home::lock::home::take(home)?;
-    match crate::backup::jobs::restore::sweep(&home.join("store")) {
+    match crate::backup::jobs::restore::sweep_of(&home.join("store"), name) {
         0 => Ok(()),
         left => Err(refused(
             "Failed",
             format!(
-                "Store {name} was not removed: {left} folder(s) an ended restore left could not \
-                 be removed (the home's log/sweep.jsonl says why); nothing was changed, and the \
-                 next `store remove` sweeps again"
+                "Store {name} was not removed: {}; nothing was changed, and the next `store \
+                 remove` sweeps again",
+                folders_left(name, left)
             ),
         )),
     }
 }
 
-/// `left` restore folders, recorded after the remove's first sweep, that a
-/// sweep under the final locks could not remove either: the records that
-/// name them stay (F6), and the answer says what the remove already
-/// deleted, on the machines `deleted` names (S2): never that nothing was
-/// removed when bytes are gone.
-fn left_meanwhile(name: &str, left: usize, deleted: &[String]) -> SdkRefusal {
-    let folders = format!(
-        "{left} folder(s) an ended restore recorded meanwhile could not be removed (the home's \
-         log/sweep.jsonl says why)"
-    );
-    let rest = "its records stay, and the next `store remove` sweeps again and finishes";
-    let mut refusal = match deleted {
-        [] => refused(
-            "Failed",
-            format!("Store {name} was not removed: {folders}; {rest}"),
-        ),
-        _ => refused(
-            "Failed",
-            format!(
-                "Store {name} was deleted on machine {}, but {folders}; {rest}",
-                deleted.join(", ")
-            ),
+/// `left` ended restore folders of Store `name`, or naming no Store, that a
+/// sweep could not remove (F6, N3).
+fn folders_left(name: &str, left: usize) -> String {
+    format!(
+        "{left} folder(s) an ended restore of Store {name} (or naming no Store) left could not \
+         be removed (the home's log/sweep.jsonl says why)"
+    )
+}
+
+/// A remove that refused (`cause`) after deleting on the machines `deleted`
+/// names: `Failed` (`Unknown` when the cause's outcome is unknown), saying
+/// what it deleted (`detail.deleted`, S2) and what it leaves (`stays`),
+/// with the cause's code, words ([`intent::cause_words`]: a lock's
+/// expiry says nothing was changed, true of its own wait only) and any
+/// detail of its own (`detail.cause {code, message, detail}`); never that
+/// nothing was changed or that the Store was not removed (B1).
+fn unfinished(name: &str, cause: SdkRefusal, deleted: &[String], stays: &str) -> SdkRefusal {
+    let why = intent::cause_words(&cause.message);
+    let head = match deleted {
+        [] => format!("Store {name}'s remove did not finish"),
+        _ => format!(
+            "Store {name} was deleted on machine {}, but its remove did not finish",
+            deleted.join(", ")
         ),
     };
+    let code = match cause.code.as_str() {
+        "Unknown" => "Unknown",
+        _ => "Failed",
+    };
+    let mut refusal = refused(code, format!("{head}: {why}; {stays}"));
     let deleted = deleted.iter().map(SdkValue::text).collect();
-    refusal.detail = SdkValue::map([("deleted", SdkValue::List(deleted))]);
+    let mut about = vec![
+        ("code", SdkValue::text(&cause.code)),
+        ("message", SdkValue::text(why)),
+    ];
+    if !matches!(cause.detail, SdkValue::Null) {
+        about.push(("detail", cause.detail.clone()));
+    }
+    let about = layerfs_home::reply::values::map_of(about);
+    refusal.detail = SdkValue::map([("deleted", SdkValue::List(deleted)), ("cause", about)]);
     refusal
 }
 
+/// Deletes Store `name`'s folder, then its step lock; a refusal comes with
+/// what it leaves.
 fn remove_store_dir(
     home: &Path,
     name: &str,
     steps: Option<(PathBuf, EntityLock)>,
-) -> Result<(), SdkRefusal> {
-    std::fs::remove_dir_all(paths::store_dir(home, name)).map_err(failed)?;
+) -> Result<(), (SdkRefusal, String)> {
+    let dir = paths::store_dir(home, name);
+    std::fs::remove_dir_all(&dir).map_err(|error| {
+        let stays = format!("what is left of {} stays", dir.display());
+        (failed(format!("{}: {error}", dir.display())), stays)
+    })?;
     if let Some((path, lock)) = steps {
-        lock.remove(&path)?;
+        let stays = format!("its step lock {} stays", path.display());
+        lock.remove(&path).map_err(|refusal| (refusal, stays))?;
     }
     layerfs_home::record::generation::moved(home);
     Ok(())
@@ -345,12 +401,14 @@ fn forget_on_nameless(
             .map(|l| l.on)
             .collect();
     if restore_staging(&now) {
-        let left = crate::backup::jobs::restore::sweep(&home.join("store"));
+        let left = crate::backup::jobs::restore::sweep_of(&home.join("store"), name);
         if left > 0 {
-            return Err(left_meanwhile(name, left, &[]));
+            let cause = refused("Failed", folders_left(name, left));
+            return Err(unfinished(name, cause, &[], SWEEPS_AGAIN));
         }
     }
-    remove_store_dir(home, name, steps)?;
+    remove_store_dir(home, name, steps)
+        .map_err(|(cause, stays)| unfinished(name, cause, &[], &stays))?;
     let on = layerfs_machine::record::machine::MachineRecord::read(home, machine)?;
     let mut left = vec![match on.is_some_and(|record| record.nameless()) {
         true => format!(

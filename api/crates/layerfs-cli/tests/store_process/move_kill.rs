@@ -791,9 +791,12 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
     let _ = &store_lock;
     let (mut child, rx, seen, held) =
         spawn_move_parked_at_record_write(&home, "docker", &worker.root, "move sigterm commit");
-    kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
-    // the stopped move settles its `op` under the Store lock with the lock's
-    // bounded wait (B6), so the lock goes before the move is waited for
+    // the lock goes only once the move has taken its signal and asked its
+    // stop, so the waiting record write cannot take the freed lock first
+    // (layerfs-project#373 N6); the stopped move then settles its `op` under
+    // the Store lock with the lock's bounded wait (B6), so the lock goes
+    // before the move is waited for
+    common::signal_taken(&mut child.0, Signal::SIGTERM);
     drop(held);
     let st = common::ended(&mut child.0);
     assert_eq!(st.code(), Some(130), "{st:?}");

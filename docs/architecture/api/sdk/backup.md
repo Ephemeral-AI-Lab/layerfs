@@ -229,6 +229,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `upload`, or `committed: true` if interrupted on post-upload Store lock wait, settling `op` into `last_op { outcome: "stopped" }` while preserving `sending`; `where` is the Store's machine) |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
+| any code, `detail.committed: true` | the upload committed but the create's end could not be written: `backup <file> is in bucket <bucket> as <object>, but its end was not written: …`, with `detail.file` and `detail.object` (the backup is in the bucket) |
 | `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call that takes its record for an operation, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
 
 ### backup.restore
@@ -305,6 +306,7 @@ never unhidden) and no Store that hides a path: back it up again first.
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` if interrupted on post-install Store lock wait, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
 | `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 | `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
+| any code, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` (or `created`) `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
 
 ### backup.doctor
 

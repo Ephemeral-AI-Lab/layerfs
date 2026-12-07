@@ -160,7 +160,15 @@ their answer), or by `leftovers::clean` before `store.compact`, `store.move`,
 `sweep.jsonl`; `store.doctor` reports it and deletes nothing;
 [Store leftovers](../../control/doctor/checks.md#store-leftovers)); a copy that cannot be recorded keeps the entry. A settle of the Init's claim
 that fails never replaces the Init's own refusal (an `Unknown` stays `Unknown`): it is
-answered beside it, in the message and as `detail.settle { code, message }`. An unsettled `install` `Unknown` is settled forward by write or
+answered beside it, in the message and as `detail.settle { code, message }`. So is a stopped worker Init's failure to discard or record its sent copy: the answer stays `Stopped` (130) and the entry stays for the next call. Every Store operation ends the same way (layerfs-project#373 B6):
+`intent::beside` in [`admin/record/intent.rs`](../../../../control/crates/layerfs-store/src/admin/record/intent.rs) is the one place that builds `detail.settle` (and
+`detail.cleanup`, `; cleaning up failed too: …`, for what a call made and could not remove, such as a restore's install whose record could not be written): the
+code stays the call's, a detail that has the key keeps its first failure, and the message names each. A call that answers its own `Stopped` in place of a step's (an upgrade's `check`, a compaction's `mark`, a backup's or a restore's phase) keeps the step's `detail.settle` and `detail.cleanup` (`intent::restopped`, layerfs-project#373 review 2). An end that could not be written leaves the `op` on the
+record: its message says the record still names it as running in that process, which other processes read until the process ends, and the next call that takes
+the record then settles it; the process itself reads it ended at once. A record that is gone is said to be gone instead, and a failure beside an answer never
+says "nothing was changed", which a lock's expiry says of its own wait only (#373 review F1, F2). A success that could not end its `op` keeps its answer: `store.upgrade` says so among its
+`warnings`, `store.compact` (whose report has no place for it) in `sweep.jsonl`. A dead compaction on a PostgreSQL Store whose server does not answer refuses with the
+server's own error and code (`Unavailable`, `Denied`, `Failed`), never `Busy` (#373 N10). An unsettled `install` `Unknown` is settled forward by write or
 maintenance calls, refused `Busy` while the worker's Init still holds its copy ([`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs),
 [`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)).
 

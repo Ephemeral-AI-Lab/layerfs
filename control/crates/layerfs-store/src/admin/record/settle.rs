@@ -5,7 +5,7 @@
 //! decision records; [`super::leftovers::clean`] deletes them.
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
-use crate::data::project::record::restored::Records;
+use crate::backup::jobs::restore_settle::Rebuild;
 use layerfs_home::disk;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::{self as core, Decision, Hold, Reach};
@@ -100,8 +100,9 @@ pub struct Settled {
     pub record: StoreRecord,
     /// Leftover residue entries to record.
     pub left: Vec<Leftover>,
-    /// Rebuilt project records to persist alongside the Store record.
-    pub projects: Option<Records>,
+    /// A restore's projects, whose entries the write reads and rebuilds
+    /// under the home lock alongside the Store record.
+    pub(crate) projects: Option<Rebuild>,
 }
 
 impl Settled {
@@ -164,6 +165,24 @@ pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
 struct Store<'a> {
     home: &'a Path,
     name: &'a str,
+    /// `decide` found a dead upgrade's run done (B4): `apply` ends its `op`
+    /// as the run's success would, never as `stopped`.
+    done: std::cell::Cell<bool>,
+    /// `apply` refused because a dead restore's project entries wait for a
+    /// live project operation ([`Rebuild::refuse_live`], B5): a lease or
+    /// mount then goes on ([`settle_dead`], #373 review F7).
+    waits: std::cell::Cell<bool>,
+}
+
+impl<'a> Store<'a> {
+    fn new(home: &'a Path, name: &'a str) -> Self {
+        Store {
+            home,
+            name,
+            done: std::cell::Cell::new(false),
+            waits: std::cell::Cell::new(false),
+        }
+    }
 }
 
 impl core::Entity for Store<'_> {
@@ -222,21 +241,34 @@ impl core::Entity for Store<'_> {
             intent::COMPACT => {
                 crate::admin::maintenance::compact::settle(self.home, record, op, reach)
             }
-            // an upgrade, a create and any other operation leave nothing
+            intent::UPGRADE => {
+                let decided =
+                    crate::admin::maintenance::upgrade::settle(self.home, record, op, reach)?;
+                self.done.set(matches!(decided, Decision::After(_)));
+                Ok(decided)
+            }
+            // a create and any other operation leave nothing
             _ => Ok(Decision::Before(Settled::kept(record))),
         }
     }
 
     fn apply(&self, _now: StoreRecord, op: &Op, settled: Settled) -> Result<StoreRecord> {
         if let Some(projects) = settled.projects {
+            let live = projects.refuse_live(self.home, op);
+            // only a live operation in the way is a wait; a listing that
+            // fails stays a failure on every path
+            self.waits
+                .set(matches!(&live, Err(refusal) if refusal.code == "Busy"));
+            live?;
             projects.write(self.home)?;
         }
         let ended = (settled.record.op())
             .filter(|held| held.id() == op.id())
             .unwrap_or_else(|| op.clone());
-        let mut record = settled
-            .record
-            .settle_op_as(&ended, "stopped", disk::now_ms());
+        let mut record = match self.done.get() {
+            true => settled.record.finish_op(ended.name()),
+            false => (settled.record).settle_op_as(&ended, "stopped", disk::now_ms()),
+        };
         for item in settled.left {
             record = add_leftover(record, item);
         }
@@ -286,16 +318,23 @@ fn removed(record: &StoreRecord, op: &Op) -> Settled {
 
 /// Settles a dead Store `op` on the lease and mount paths: records (and
 /// cheap file identity) only; what needs a worker waits for the next write
-/// call, since a dead `op` blocks nothing (D2).
+/// call, since a dead `op` blocks nothing (D2). So does a dead restore
+/// whose project entries wait for a live project operation: nothing is
+/// written, the `op` stays, and the record as it is now is answered
+/// (#373 review F7); a write call's settle ([`touch`]) refuses `Busy`.
 pub fn settle_dead(home: &Path, store: &str) -> Result<Option<StoreRecord>> {
-    core::settle(&Store { home, name: store }, Reach::Records, None)
+    let entity = Store::new(home, store);
+    match core::settle(&entity, Reach::Records, None) {
+        Err(_) if entity.waits.get() => StoreRecord::read(home, store),
+        settled => settled,
+    }
 }
 
 /// Settles a dead Store `op` before a write or maintenance call runs:
 /// answers the record afterwards; an `op` whose owner may still run, or
 /// whose truth cannot be read, keeps the Store and refuses (S3).
 pub(crate) fn touch(home: &Path, store: &str, stop: Option<&AtomicBool>) -> Result<StoreRecord> {
-    match core::settle(&Store { home, name: store }, Reach::Calls, stop)? {
+    match core::settle(&Store::new(home, store), Reach::Calls, stop)? {
         Some(record) => Ok(record),
         None => StoreRecord::of(home, store),
     }

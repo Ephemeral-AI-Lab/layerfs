@@ -271,7 +271,9 @@ fn project_export_stopped_in_prepare() {
     let (mut child, rx) = spawn_export(&home, &dest);
     let pid = child.0.id();
     wait_parked_at(pid, &lock, &mut child);
-    kill(Pid::from_raw(pid as i32), Signal::SIGINT).unwrap();
+    // the lock goes only once the export has taken its signal and asked its
+    // stop, so its lock wait cannot take the freed lock first (N6)
+    crate::common::signal_taken(&mut child.0, Signal::SIGINT);
     drop(held);
     let status = wait_exit(&mut child);
     assert_eq!(status.code(), Some(130), "{status:?}");

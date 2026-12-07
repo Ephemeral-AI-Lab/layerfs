@@ -234,8 +234,8 @@ macro_rules! cases {
 
 use Coop::{Finishes, Stopped};
 
-// The cooperative stop at `AfterRetire` (spec B4) fails on `main`: it is
-// in `lab/stopfix/e1/pending/` and lands with B4's fix.
+// At `AfterRetire` the retire's delete has run: a cooperative stop there
+// changes nothing, and the move finishes and answers it moved (B4, S2).
 cases! {
     push_after_check: Push, "AfterCheck", "check", Stopped("snapshot"), false => sigkill sigint;
     push_after_snapshot: Push, "AfterSnapshot", "snapshot", Stopped("send"), false => sigkill sigint;

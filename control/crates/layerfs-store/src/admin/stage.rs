@@ -41,6 +41,19 @@ macro_rules! stage {
 }
 pub(crate) use stage;
 
+/// The wait a Store-record lock takes: `wait` itself without `store-fault`.
+#[cfg(not(feature = "store-fault"))]
+pub(crate) fn lock_wait(wait: std::time::Duration) -> std::time::Duration {
+    wait
+}
+
+/// With `store-fault`: a test's bounded override of the entity wait
+/// ([`super::fault::set_store_lock_wait`]), so a lock test cannot wait 120 s.
+#[cfg(feature = "store-fault")]
+pub(crate) fn lock_wait(wait: std::time::Duration) -> std::time::Duration {
+    super::fault::store_lock_wait(wait)
+}
+
 /// The test side of a stage boundary, compiled with `store-fault` only.
 #[cfg(feature = "store-fault")]
 pub mod gate {

@@ -483,8 +483,11 @@ Short: `{ file_count, size }` (`size` the bytes written); long adds
 `dir_count, symlink_count, commit` (the exported node, its full id) and
 `root`. Progress on stderr is JSON Lines of `{phase, done, total}`:
 `prepare`, `export` and `finalize`, `done` the bytes written so far and
-`total` null; `finalize` is the last event and comes only once the folder
-is in place. Events arrive at most every 200 ms.
+`total` the pinned Commit's recorded logical bytes (null until `finalize`
+from a worker that sends none, an older build), an estimate until
+`finalize`, which sends `done == total` (below, the hidden `/x.txt` is not
+written); `finalize` is the last event and comes only once the folder is in
+place. Events arrive at most every 200 ms.
 
 Run for this manual (macOS `macos-host`, a debug build of `61960e3f5f`, a scratch
 home; ids shortened to 8 characters and `…`):
@@ -506,10 +509,10 @@ $ layerfs project stats shop/api
 $ layerfs project hide-path shop/api /x.txt
 {"ok":true}
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":19}
+{"phase":"export","done":0,"total":19}
+{"phase":"export","done":14,"total":19}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 $ layerfs project doctor shop/api
 {"ok":true}

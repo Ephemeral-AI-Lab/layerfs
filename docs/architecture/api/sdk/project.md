@@ -284,7 +284,8 @@ or Store maintenance call without touching concurrent or unrelated folders
 Progress events are `{phase, done, total}`: `prepare`, `export` and
 `finalize`, `done` the bytes written so far and `total` the pinned node's
 recorded logical bytes (one record read, no prescan; a worker sends it in
-its `prepare` event). `total` is an estimate until `finalize`: a hard
+its `prepare` event, and from a worker that sends none, an older build,
+`total` is null until `finalize`). `total` is an estimate until `finalize`: a hard
 link's bytes are written once per path, so the export can exceed it and
 `total` follows `done` up (never below it); hidden paths are skipped, so
 the export can end below it; `finalize` sends `done == total`, the bytes

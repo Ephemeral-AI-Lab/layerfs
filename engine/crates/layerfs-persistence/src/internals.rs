@@ -19,7 +19,7 @@ pub use crate::backend::postgresql::session::pipeline::{
 pub use crate::backend::postgresql::session::rows::sqlstate;
 pub use crate::backend::postgresql::session::transaction::TypedQuery;
 pub use crate::backend::sqlite::compact::{
-    io_error, peak_temp_bytes, receipt, reserve, source_mmap, staged_windows, trim,
+    db_error, io_error, peak_temp_bytes, receipt, reserve, source_mmap, staged_windows, trim,
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
     GAP_BYTES, SRC_MMAP_BYTES, WINDOW_BYTES,
 };

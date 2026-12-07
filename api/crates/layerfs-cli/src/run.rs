@@ -56,7 +56,7 @@ pub fn main(words: Vec<String>) -> ExitCode {
             }
             // a call's shell name has `-` for its `_` (`workspace exec-cancel`)
             match layerfs_api::find(&format!("{family}.{}", name.replace('-', "_"))) {
-                Some(call) => crate::signals::answered(one(call, &words[2..])),
+                Some(call) => one(call, &words[2..]),
                 None => match layerfs_api::families().iter().find(|f| f.name == family) {
                     Some(fam) => {
                         let target = name.replace('-', "_");
@@ -244,7 +244,9 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // form is the command's own output, and `--stream` wrote that itself
     let exits = call.arg("stream").is_some();
     let value = match outcome {
-        Err(refusal) => return output::refusal(&refusal, switches.detail, text),
+        Err(refusal) => {
+            return crate::signals::answered(output::refusal(&refusal, switches.detail, text))
+        }
         Ok(value) => value,
     };
     let printed = match (exits, stream, text) {
@@ -257,7 +259,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();
     let fail = fails(&value, call, switches.fail_on);
-    output::completed(printed, text, command_exit, fail)
+    crate::signals::answered(output::completed(printed, text, command_exit, fail))
 }
 
 /// Whether the doctor's rollup matches `--fail-on` or the bucket write
