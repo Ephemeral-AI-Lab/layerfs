@@ -34,9 +34,9 @@ its own operation; on a host with no such machine every move is
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 
 ```text
- check     record unblocked; sides; InUse (leases, Sandboxes) under the
-           Store lock; both executors reached (stopped -> Unavailable);
-           target Stat: no file there (Exists), free >= bytes + WAL +
+ check     record unblocked; sides (unchanged when already on machine); InUse
+           (leases, Sandboxes) under the Store lock; both executors reached
+           (stopped -> Unavailable); target Stat: no file there (Exists), free >= bytes + WAL +
            max(1 GiB, bytes/10) (Capacity, detail {needed, free});
            write op {from, to}
  snapshot  source: the idle Store's bytes, sha256, heads
@@ -72,8 +72,8 @@ running on it is `InUse`
 | --- | --- | --- |
 | a phase fails certain | whatever exists; the refusal names the phase | — |
 | `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move`, which first deletes the copy the record does not name |
-| a retire that did not finish | the source's copy; `last_transfer.retired: false` | the next `store move` |
-| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming`; the record's `incoming_on` names the machine | the next `store move` or `store remove` (doctor reports its bytes) |
+| a retire that did not finish | the source's copy; `last_transfer.retired: false` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) |
+| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming`; the record's `incoming_on` names the machine | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (doctor reports its bytes) |
 
 The copy the record names is never touched, and nothing is deleted while
 another operation holds the Store

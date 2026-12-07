@@ -303,19 +303,21 @@ fn a_move_checks_the_stores_side() {
         "pg",
         r#"{"name":"pg","kind":"postgresql","url":"postgresql://u@h/d"}"#,
     );
-    let code = |result: Result<String, layerfs_protocol::sdk::SdkRefusal>| result.unwrap_err().code;
+    let code = |result: Result<Option<String>, layerfs_protocol::sdk::SdkRefusal>| {
+        result.unwrap_err().code
+    };
     // to or from this computer: the machine it goes from
     assert_eq!(
         can_move(&home, &on_dev, layerfs_home::names::HOST_MACHINE).unwrap(),
-        "dev"
+        Some("dev".to_owned())
     );
     assert_eq!(
         can_move(&home, &here, "dev").unwrap(),
-        layerfs_home::names::HOST_MACHINE
+        Some(layerfs_home::names::HOST_MACHINE.to_owned())
     );
     assert_eq!(
-        code(can_move(&home, &here, layerfs_home::names::HOST_MACHINE)),
-        "InvalidInput"
+        can_move(&home, &here, layerfs_home::names::HOST_MACHINE).unwrap(),
+        None
     );
     let refusal = can_move(&home, &pg, layerfs_home::names::HOST_MACHINE).unwrap_err();
     assert!(

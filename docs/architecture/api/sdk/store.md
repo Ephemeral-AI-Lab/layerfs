@@ -537,23 +537,24 @@ Moves a sqlite Store's file between this computer and a machine, checked
 byte for byte. One side is always the host machine: a Store on a machine moves to
 another by `store move <store> macos-host` (or `linux-host`) first (refused `InvalidInput` naming
 that call; [`backend/sqlite/move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs)).
-`moved_bytes` is the bytes moved; the long form adds `outcome` (`moved`),
+`moved_bytes` is the bytes moved (`0` when the Store is already on `machine`); the long form adds `outcome` (`moved`, or `unchanged` when already on `machine`),
 `store`, `from`, `to` and `heads_sha256`, the digest of the Store's heads
-and hidden paths, checked on the target. The source takes `heads` from its
-snapshot and the target computes it again from the staged copy, each with
-the LayerFS it runs, so a Store that hides a path passes `verify` only
-between two machines whose LayerFS count the heads alike. Progress phases:
-`check`, `snapshot`, `send`, `verify`, `install`, `record`, `retire`; `done`
-and `total` are bytes while a phase moves bytes, else null. Each step runs
-once and a lost worker answer is never resent; every refusal's message
-starts `store move, <phase>:` and carries `detail.phase`
+and hidden paths, checked on the target (null when `unchanged`). The source
+takes `heads` from its snapshot and the target computes it again from the
+staged copy, each with the LayerFS it runs, so a Store that hides a path
+passes `verify` only between two machines whose LayerFS count the heads
+alike. Progress phases: `check`, `snapshot`, `send`,
+`verify`, `install`, `record`, `retire`; `done` and `total` are bytes while a
+phase moves bytes, else null. Each step runs once and a lost worker answer
+is never resent; every refusal's message starts `store move, <phase>:` and
+carries `detail.phase`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 A move whose owner is gone is cleared by the same move or by `store
 remove`. It replaces `store.push` and `store.pull`, removed with no alias.
 
 | Refusal | When |
 | --- | --- |
-| `InvalidInput` | a PostgreSQL Store; the Store is already on `machine`; neither side is the host machine |
+| `InvalidInput` | a PostgreSQL Store; neither side is the host machine |
 | `NotFound` | no such Store or machine; no Store file at snapshot |
 | `InUse` | a live process holds the Store, or a Sandbox of one of its projects is recorded (`detail.related`); the next field `sandboxes` names them, and when no process holds it the `fix` removes them (`layerfs sandbox remove a && layerfs sandbox remove b`; [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`) |
 | `Exists` | the target already holds a Store file of that name |
