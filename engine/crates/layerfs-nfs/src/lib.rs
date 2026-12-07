@@ -20,6 +20,7 @@
 pub mod apple_double;
 pub mod kernel;
 pub(crate) mod procedures;
+pub mod profile;
 pub mod protocol;
 mod server;
 

@@ -153,6 +153,7 @@ struct Shared {
     verifier: [u8; 8],
     config: ExportConfig,
     counters: Counters,
+    profile: crate::profile::Profile,
     stopping: AtomicBool,
     exited: AtomicBool,
     joined: AtomicBool,
@@ -186,6 +187,7 @@ impl Server {
             verifier: fresh_verifier(),
             config,
             counters: Counters::default(),
+            profile: crate::profile::Profile::default(),
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
@@ -206,6 +208,9 @@ impl Server {
     }
     pub fn counters(&self) -> Vec<Count> {
         self.shared.counters.snapshot()
+    }
+    pub fn profile_report(&self) -> Option<String> {
+        crate::profile::enabled().then(|| self.shared.profile.format(&self.counters()))
     }
     /// The synthetic kernel's current holdings.
     pub fn held(&self) -> Released {
@@ -324,24 +329,47 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
     }
 }
 fn connection(mut stream: TcpStream, shared: &Shared) {
+    shared.profile.connection_open();
+    let prev_phases = crate::profile::enabled()
+        .then(|| layerfs_vfs::requests::phase::enter(shared.profile.phases.clone()));
     let mut records = rpc::Records::new();
-    while let Ok(Some(record)) = records.read(&mut stream) {
+    loop {
+        let read_start = Instant::now();
+        let record = match records.read(&mut stream) {
+            Ok(Some(record)) => {
+                shared.profile.add_read(read_start, record.len());
+                record
+            }
+            _ => break,
+        };
         if shared.stopping.load(Ordering::Acquire) {
-            return;
+            break;
         }
         let mut tickets = Tickets::default();
         let Some(reply) = answer(shared, &record, &mut tickets) else {
+            let t_start = Instant::now();
+            let t_len = tickets.len();
             tickets.replied(&shared.kernel);
+            shared.profile.add_tickets(t_start, t_len);
             continue;
         };
         // The single reply attempt, then the release of every ticket it
         // owed, whether or not the reply reached the client.
+        let write_start = Instant::now();
         let sent = rpc::write_record(&mut stream, &reply);
+        shared.profile.add_write(write_start, reply.len());
+        let t_start = Instant::now();
+        let t_len = tickets.len();
         tickets.replied(&shared.kernel);
+        shared.profile.add_tickets(t_start, t_len);
         if sent.is_err() {
-            return;
+            break;
         }
     }
+    if let Some(prev) = prev_phases {
+        layerfs_vfs::requests::phase::restore(prev);
+    }
+    shared.profile.connection_close();
 }
 /// A verifier no earlier export of this process or machine is likely to
 /// have used: the clock and the process, under a per-process random key.
@@ -363,6 +391,7 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
         Err(Refused::Reply(reply)) => return Some(reply),
         Err(Refused::Undecodable) => return None,
     };
+    shared.profile.add_parse(started);
     let mut out = rpc::accepted(call.xid, Accept::Success);
     let result = match (call.program, call.version) {
         (program::PROGRAM, program::VERSION) => program::call(
@@ -395,5 +424,8 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
     shared
         .counters
         .charge(call.program, call.procedure, started);
+    shared
+        .profile
+        .record_proc(call.program, call.procedure, started);
     Some(reply)
 }
