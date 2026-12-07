@@ -287,6 +287,30 @@ not records.
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.
 
+## GitHub issue assignment
+
+1. Before moving a parent issue, read its GitHub sub-issue tree, including
+   nested sub-issues. Record the sprint, release label and immediate parent
+   of each issue in the move. A blocker or related issue is in scope only if
+   it is in the sub-issue tree or the user explicitly includes it.
+2. Apply the requested move to the parent and every sub-issue unless the user
+   explicitly gives a sub-issue a different assignment. Set the **Track**
+   field in the LayerFS GitHub Project for a sprint move. For a release move,
+   apply the target version label and remove the superseded release label.
+   Change only the assignment fields the user requested and preserve the
+   existing parent links.
+3. Read back the sprint, release label and parent link of every issue in the
+   move. Confirm the requested assignments, the prior value of any assignment
+   field outside the move, and each sub-issue's link to its immediate parent.
+   Report the parent, how many sub-issues moved, and any exceptions or
+   incomplete updates by issue number.
+
+## GitHub issue completion
+
+After closing an issue as completed or merging a pull request that closes one,
+apply the [LayerFS project workstream closure rule](https://github.com/Ephemeral-AI-Lab/layerfs-project#closing-a-workstream)
+before handing off. Verify the parent's GitHub state after closing it.
+
 ## Measurements
 
 The [measurement workflow](docs/general/agent-measurement-policy.md) owns these
