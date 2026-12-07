@@ -490,3 +490,157 @@ sigkill_at!(
     false,
     false
 );
+
+#[test]
+fn sigint_and_sigterm_during_build_before_commit_stop_cleanly() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::io::BufRead;
+    use std::sync::mpsc;
+
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let home = tempdir(&format!("g65-sig-{tag}-home"));
+        let source = tempdir(&format!("g65-sig-{tag}-src"));
+        std::fs::write(source.join("a.txt"), b"the retained bytes\n").unwrap();
+        call(&home, &["store", "create", "s"]);
+        call(&home, &["project", "init", "s/p", source.to_str().unwrap()]);
+        call(&home, &["branch", "fork", "s/p", "dev", "main"]);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let big: Vec<u8> = (0..(16 << 20))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let written = run_with_stdin(
+            &mut layerfs(&home, &["file", "write", "s/p", "dev", "/big"]),
+            &big,
+        );
+        assert!(written.status.success(), "{}", text(&written.stderr));
+        call(&home, &["branch", "remove", "s/p", "dev"]);
+        let heads = branch_heads(&home, "s/p");
+
+        let mut child = Command::new(LAYERFS)
+            .args(["store", "compact", "s", "--json", "--progress", "--detail"])
+            .env("LAYERFS_ROOT", crate::root::root_of(&home))
+            .env("LAYERFS_PROGRESS_JSON", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no build phase: {seen:?}"));
+            let phase = json::parse(&line)
+                .ok()
+                .and_then(|e| e.get_text("phase").map(str::to_owned));
+            seen.push(line);
+            if phase.as_deref() == Some("build") {
+                break;
+            }
+        }
+        kill(Pid::from_raw(child.id() as i32), which).unwrap();
+        let status = child.wait().unwrap();
+        if status.code() == Some(130) {
+            while let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) {
+                seen.push(line);
+            }
+            let refusal = seen
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .rfind(|l| l.starts_with('{') && l.contains("\"error\""))
+                .and_then(|l| json::parse(l).ok())
+                .unwrap_or_else(|| panic!("no Stopped JSON on stderr: {seen:?}"));
+            assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
+            assert_eq!(
+                refusal.get("detail").and_then(|d| d.get("committed")),
+                Some(&SdkValue::Bool(false))
+            );
+            let stopped_phase = refusal
+                .get("detail")
+                .and_then(|d| d.get_text("phase"))
+                .expect("stopped phase")
+                .to_owned();
+            assert_settled_invariants(
+                &home,
+                "s",
+                &SettledExpect {
+                    call: "store.compact",
+                    phase: Some(&stopped_phase),
+                    committed: false,
+                    machine: Some(HOST_MACHINE),
+                    retired: None,
+                    format_status: None,
+                    branch_heads: Some(("s/p", &heads)),
+                    file: Some(FileCheck::Read {
+                        project: "s/p",
+                        branch: "main",
+                        path: "/a.txt",
+                        expected_text: Some("the retained bytes\n"),
+                    }),
+                    mount: MountCheck::Host {
+                        project: "s/p",
+                        from_branch: "main",
+                        verify_path: Some("/a.txt"),
+                        verify_text: Some("the retained bytes\n"),
+                    },
+                    leftovers: None,
+                },
+            );
+            let recovered = compact(&home);
+            assert_eq!(recovered.get_text("outcome"), Some("compacted"));
+        } else {
+            // If build+install finished before signal delivery, Store must still be healthy and compacted.
+            assert_eq!(status.code(), Some(0), "{status:?}: {seen:?}");
+        }
+        assert_settled_invariants(
+            &home,
+            "s",
+            &SettledExpect {
+                call: "store.compact",
+                phase: None,
+                committed: true,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: None,
+                branch_heads: Some(("s/p", &heads)),
+                file: Some(FileCheck::Read {
+                    project: "s/p",
+                    branch: "main",
+                    path: "/a.txt",
+                    expected_text: Some("the retained bytes\n"),
+                }),
+                mount: MountCheck::Host {
+                    project: "s/p",
+                    from_branch: "main",
+                    verify_path: Some("/a.txt"),
+                    verify_text: Some("the retained bytes\n"),
+                },
+                leftovers: Some(LeftoverScope {
+                    other_root: None,
+                    doctor: DoctorCheck::All,
+                }),
+            },
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&source);
+    }
+}

@@ -272,13 +272,7 @@ pub(crate) fn ended_with(
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) {
     let op = op.clone().at(phase);
-    if uncertain {
-        let unknown = op.as_uncertain();
-        let _ = replace_op(home, name, unknown.id(), Some(&unknown));
-        unknown.log_uncertain(home, "store", name, &refusal.message);
-        return;
-    }
-    let _ = intent::end_refusal(home, name, &op, refusal, false, previous, extra);
+    let _ = intent::end_refusal(home, name, &op, refusal, uncertain, previous, extra);
 }
 
 /// `{ phase, done, total }` (#536 §10b): `done` and `total` are bytes

@@ -105,30 +105,6 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
     let _creating = Creating::take(&home, store)?;
     let record = settle::touch_stoppable(&home, store, Caller::Backup, Some(&stop_flag))
         .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
-    let expected = expected(&record, bucket, &file);
-    let args = SdkValue::map([
-        ("bucket", SdkValue::text(bucket)),
-        ("file", SdkValue::text(&file)),
-    ]);
-    let mut op = intent::begin_stop(
-        &home,
-        store,
-        intent::BACKUP,
-        "check",
-        args,
-        Some(&stop_flag),
-    )
-    .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
-    let mut shown = Shown::new();
-    shown.phase(events, "check");
-    let step = |step: StoreStep| {
-        let frame = StepFrame {
-            store: store.to_owned(),
-            store_record: Some(record.to_record().clone()),
-            step,
-        };
-        crate::backend::sqlite::family::step(&home, &mut executor.borrow_mut(), &frame)
-    };
     // a machine whose calls run here stages beside the Store; a worker's
     // copy comes here
     let local = match local_steps {
@@ -157,6 +133,34 @@ pub fn create(home: &Path, events: &mut Events<'_>, request: &BackupCreate) -> O
     if !cleaned_here {
         let _ = settle::unstage_backup(&home, store, &machine, Some(&mut executor.borrow_mut()));
     }
+    settle::clean_non_backup_best_effort(&home, store)
+        .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
+    let record = StoreRecord::of(&home, store)
+        .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
+    let expected = expected(&record, bucket, &file);
+    let args = SdkValue::map([
+        ("bucket", SdkValue::text(bucket)),
+        ("file", SdkValue::text(&file)),
+    ]);
+    let mut op = intent::begin_stop(
+        &home,
+        store,
+        intent::BACKUP,
+        "check",
+        args,
+        Some(&stop_flag),
+    )
+    .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
+    let mut shown = Shown::new();
+    shown.phase(events, "check");
+    let step = |step: StoreStep| {
+        let frame = StepFrame {
+            store: store.to_owned(),
+            store_record: Some(record.to_record().clone()),
+            step,
+        };
+        crate::backend::sqlite::family::step(&home, &mut executor.borrow_mut(), &frame)
+    };
     let mut staged_any = false;
     let result = (|| {
         if events.stopped() {

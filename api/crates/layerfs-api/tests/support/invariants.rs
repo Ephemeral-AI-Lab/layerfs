@@ -360,24 +360,40 @@ fn assert_leftovers(
         let status = doctor
             .get_text("status")
             .unwrap_or_else(|| panic!("I5 store.doctor missing status: {doctor:?}"));
-        assert_eq!(
-            status, "ok",
-            "I5 unexpected store.doctor status {status}: {doctor:?}"
-        );
-        if scope.doctor == DoctorCheck::All {
-            if let Some(rollup) = doctor.get("rollup").and_then(|r| r.get_text("status")) {
-                assert_eq!(
-                    rollup, "ok",
-                    "I5 unexpected store.doctor rollup {rollup}: {doctor:?}"
-                );
-            }
-            if let Some(SdkValue::List(projects)) = doctor.get("projects") {
-                for project in projects {
-                    let p_status = project.get_text("status").unwrap_or("ok");
+        let blocked_without_machine = cfg!(not(feature = "machine"))
+            && status == "not_checked"
+            && doctor
+                .get("blocked_by")
+                .and_then(|b| b.get("machine"))
+                .is_some()
+            && doctor
+                .get("blocked_by")
+                .and_then(|b| b.get_text("status"))
+                == Some("error");
+        if blocked_without_machine {
+            eprintln!(
+                "NOT_RUN: store.doctor skipped for {store} (built without feature \"machine\")"
+            );
+        } else {
+            assert_eq!(
+                status, "ok",
+                "I5 unexpected store.doctor status {status}: {doctor:?}"
+            );
+            if scope.doctor == DoctorCheck::All {
+                if let Some(rollup) = doctor.get("rollup").and_then(|r| r.get_text("status")) {
                     assert_eq!(
-                        p_status, "ok",
-                        "I5 unexpected project doctor status {p_status}: {project:?}"
+                        rollup, "ok",
+                        "I5 unexpected store.doctor rollup {rollup}: {doctor:?}"
                     );
+                }
+                if let Some(SdkValue::List(projects)) = doctor.get("projects") {
+                    for project in projects {
+                        let p_status = project.get_text("status").unwrap_or("ok");
+                        assert_eq!(
+                            p_status, "ok",
+                            "I5 unexpected project doctor status {p_status}: {project:?}"
+                        );
+                    }
                 }
             }
         }
@@ -466,6 +482,13 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
             verify_text,
         } => (project, branch, false, verify_path, verify_text),
     };
+    #[cfg(unix)]
+    if layerfs_home::lock::flock::euid() == 0 {
+        eprintln!(
+            "NOT_RUN: workspace mount --host skipped for {store} (refused as root; uid 0)"
+        );
+        return;
+    }
     let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
         eprintln!("NOT_RUN: LAYERFS_DAEMON unset (workspace mount requires daemon)");
         return;
@@ -526,7 +549,7 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
                 let _ = (self.call)(
                     self.home,
                     "branch.remove",
-                    &[("project", t(self.project)), ("name", t(&branch))],
+                    &[("project", t(self.project)), ("branch", t(&branch))],
                 );
             }
         }
@@ -587,7 +610,7 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
         (guard.call)(
             home,
             "branch.remove",
-            &[("project", t(project)), ("name", t(&tmp))],
+            &[("project", t(project)), ("branch", t(&tmp))],
         )
         .unwrap_or_else(|e| panic!("I1 branch.remove {project}/{tmp}: {e:?}"));
     }

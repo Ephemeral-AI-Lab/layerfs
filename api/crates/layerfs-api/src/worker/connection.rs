@@ -180,7 +180,9 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
     let (op, args) = op_and_args(request);
     let op = served.insert(op).as_str();
     #[cfg(feature = "worker-fault")]
-    server.faults.before(op, &mut |event| wire.event(event));
+    let drop_reply = server.faults.take(op, &args).is_some_and(|fault| {
+        super::fault::Faults::apply_before(op, fault, &mut |event| wire.event(event))
+    });
     let outcome = if op == "store.diagnose"
         && args.get_text("cut") == Some(layerfs_store::admin::verify::CUT)
     {
@@ -204,6 +206,11 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
         layerfs_home::log::trace::step("result");
         let steps = layerfs_home::log::trace::steps_value(layerfs_home::log::trace::steps_take());
         frame = layerfs_home::disk::with_field(frame, "steps", steps);
+    }
+    #[cfg(feature = "worker-fault")]
+    if drop_reply {
+        let _ = wire.stream.shutdown(Shutdown::Both);
+        return;
     }
     wire.answer(&frame, waits.close);
 }

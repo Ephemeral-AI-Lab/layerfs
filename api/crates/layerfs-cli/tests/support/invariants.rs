@@ -76,7 +76,7 @@ fn cli_call(
             "branch".into(),
             "remove".into(),
             arg_text(args, "project").into(),
-            arg_text(args, "name").into(),
+            arg_text(args, "branch").into(),
             "--json".into(),
         ],
         "machine.update" => vec![

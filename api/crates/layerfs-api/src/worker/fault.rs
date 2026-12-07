@@ -26,6 +26,8 @@ pub enum OpFault {
         /// The bytes each one carries.
         bytes: usize,
     },
+    /// Runs the operation and then drops its reply.
+    DropReply,
 }
 
 /// The operation name [`Faults::on`] takes for a fault an `inspect` request
@@ -159,23 +161,33 @@ impl Faults {
     /// What an inspect request meets on its helper thread
     /// ([`INSPECT_HELPER`]); it sends no events.
     pub(super) fn in_helper(&self) {
-        self.before(INSPECT_HELPER, &mut |_| Ok(()));
+        if let Some(fault) = self.take(INSPECT_HELPER, &SdkValue::Null) {
+            let _ = Self::apply_before(INSPECT_HELPER, fault, &mut |_| Ok(()));
+        }
     }
 
-    /// What a request of `op` meets before it runs; its events go to
-    /// `events`, as the operation's own do.
-    pub(super) fn before(
-        &self,
+    pub(super) fn take(&self, op: &str, args: &SdkValue) -> Option<OpFault> {
+        let sub = args.get_text("op");
+        let mut ops = held(&self.ops);
+        let at = ops.iter().position(|(named, _)| {
+            named == op
+                || sub.is_some_and(|step| {
+                    named.len() == op.len() + 1 + step.len()
+                        && named.starts_with(op)
+                        && named.as_bytes()[op.len()] == b':'
+                        && named.ends_with(step)
+                })
+        })?;
+        Some(ops.remove(at).1)
+    }
+
+    /// Runs a taken fault before the operation executes; returns `true` when
+    /// the reply must be dropped after the operation completes.
+    pub(super) fn apply_before(
         op: &str,
+        fault: OpFault,
         events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
-    ) {
-        let fault = {
-            let mut ops = held(&self.ops);
-            let Some(at) = ops.iter().position(|(named, _)| named == op) else {
-                return;
-            };
-            ops.remove(at).1
-        };
+    ) -> bool {
         let event = |bytes: usize| SdkValue::map([("fault", SdkValue::Bytes(vec![0; bytes]))]);
         match fault {
             OpFault::Panic => panic!("the worker-fault switch of {op}"),
@@ -183,12 +195,17 @@ impl Faults {
                 let _ = events(event(1));
                 panic!("the worker-fault switch of {op}, after an event");
             }
-            OpFault::Hang(wait) => std::thread::sleep(wait),
+            OpFault::Hang(wait) => {
+                std::thread::sleep(wait);
+                false
+            }
             OpFault::Events { count, bytes } => {
                 for _ in 0..count {
                     let _ = events(event(bytes));
                 }
+                false
             }
+            OpFault::DropReply => true,
         }
     }
 }

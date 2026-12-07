@@ -165,8 +165,8 @@ fn on_machine(home: &Path, name: &str, machine: &str, executor: &mut Executor) -
             Ok(created(&record))
         }
         Err(refusal) if refusal.code == "Unknown" => {
-            // the file's fate is not known: the record keeps the operation
-            op.log_uncertain(home, "store", name, &refusal.message);
+            // the file's fate is not known: leave the operation unowned for the next call to settle
+            intent::leave(home, name, &op, &refusal.message);
             Err(refusal)
         }
         Err(refusal) => {

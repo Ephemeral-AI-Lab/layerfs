@@ -1959,3 +1959,97 @@ fn killed_export_staging_is_swept_without_touching_unrelated_or_live_dirs() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[test]
+fn cooperative_stop_before_and_at_export_commit() {
+    let home = private_home("stop-commit-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("stop-commit-src");
+    std::fs::write(source.join("big.bin"), big_bytes()).unwrap();
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    let parent = tempdir("stop-commit-out");
+
+    // 1. Cooperative stop during `export` (before final flush / staging rename).
+    let dest_before = parent.join("before");
+    let stop_before = layerfs_api::Stop::new();
+    let err_before = layerfs_api::call_with_stop(
+        Some(crate::root::root_of(&home)),
+        "project.export",
+        SdkValue::map([
+            ("project", t("shop/app")),
+            ("destination", t(&dest_before.display().to_string())),
+        ]),
+        &mut |ev| {
+            if ev.get("progress").and_then(|p| p.get_text("phase")) == Some("export") {
+                stop_before.request();
+            }
+        },
+        &stop_before,
+    )
+    .unwrap_err();
+    assert_eq!(err_before.code, "Stopped", "{err_before:?}");
+    assert_eq!(err_before.detail.get_text("phase"), Some("export"));
+    assert_eq!(
+        err_before.detail.get("committed"),
+        Some(&SdkValue::Bool(false))
+    );
+    assert!(!dest_before.exists());
+
+    // 2. Cooperative stop right at commit boundary (final `export` event, before staging rename).
+    let dest_at = parent.join("at-commit");
+    let stop_at = layerfs_api::Stop::new();
+    let err_at = layerfs_api::call_with_stop(
+        Some(crate::root::root_of(&home)),
+        "project.export",
+        SdkValue::map([
+            ("project", t("shop/app")),
+            ("destination", t(&dest_at.display().to_string())),
+        ]),
+        &mut |ev| {
+            if let Some(p) = ev.get("progress") {
+                if p.get_text("phase") == Some("export") && p.get_int("done").is_some_and(|d| d > 0)
+                {
+                    stop_at.request();
+                }
+            }
+        },
+        &stop_at,
+    )
+    .unwrap_err();
+    assert_eq!(err_at.code, "Stopped", "{err_at:?}");
+    assert_eq!(err_at.detail.get_text("phase"), Some("export"));
+    assert_eq!(err_at.detail.get("committed"), Some(&SdkValue::Bool(false)));
+    assert!(!dest_at.exists());
+
+    // 3. Stop requested after staging rename (`finalize` event) completes normally.
+    let dest_after = parent.join("after");
+    let stop_after = layerfs_api::Stop::new();
+    let done = layerfs_api::call_with_stop(
+        Some(crate::root::root_of(&home)),
+        "project.export",
+        SdkValue::map([
+            ("project", t("shop/app")),
+            ("destination", t(&dest_after.display().to_string())),
+        ]),
+        &mut |ev| {
+            if ev.get("progress").and_then(|p| p.get_text("phase")) == Some("finalize") {
+                stop_after.request();
+            }
+        },
+        &stop_after,
+    )
+    .unwrap();
+    assert_eq!(done.get_int("file_count"), Some(1));
+    assert!(dest_after.join("big.bin").is_file());
+
+    for d in [home, source, parent] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
