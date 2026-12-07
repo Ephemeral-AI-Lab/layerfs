@@ -109,7 +109,14 @@ fn home() -> PathBuf {
     home
 }
 
+/// Without the `machine` feature the host machine's doctor answers `error`,
+/// every Store below it is `not_checked`, and no doctor opens the Store
+/// file: the test would pass having checked nothing, so it is ignored there.
 #[test]
+#[cfg_attr(
+    not(feature = "machine"),
+    ignore = "needs the `machine` feature: without it no doctor opens the Store"
+)]
 fn no_doctor_writes_or_deletes_anything_under_the_home() {
     let home = home();
     let detail = ("detail", SdkValue::Bool(true));
@@ -138,6 +145,16 @@ fn no_doctor_writes_or_deletes_anything_under_the_home() {
     for (name, args) in doctors {
         let (answer, _) = call(&home, name, &args);
         layerfs_api::close_idle(Duration::ZERO);
+        if name == "store.doctor" {
+            let status = answer
+                .as_ref()
+                .ok()
+                .and_then(|root| root.get_text("status"));
+            assert!(
+                status.is_some_and(|status| status != "not_checked"),
+                "store.doctor did not open the Store, so nothing here was checked: {answer:?}"
+            );
+        }
         let now = files(&home);
         let changed: Vec<&PathBuf> = (before.keys().chain(now.keys()))
             .filter(|path| before.get(*path) != now.get(*path))
