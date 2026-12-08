@@ -119,9 +119,12 @@ it.
 11. **Tests that need root, FUSE or namespaces** cannot run as a Sandbox
     command (non-root, no capabilities): use a privileged container on an
     exported tree.
-12. **Shell helpers** export `LAYERFS_ROOT` (a call without it does not find
-    the Store) and run under bash with arrays and `printf`: zsh does not
-    split `$VAR` into words, and its `echo` rewrites `\n` escapes.
+12. **Shell helpers** use their caller's home: the default one, with
+    `LAYERFS_ROOT` unset; a private home's `LAYERFS_ROOT` is exported, or a
+    call does not find its Store
+    ([setup.md](references/postgresql/setup.md#1-the-default-cli-and-home)).
+    They run under bash with arrays and `printf`: zsh does not split `$VAR`
+    into words, and its `echo` rewrites `\n` escapes.
 13. **Keep Branches as the record; discard throwaway output.** Finished
     task, probe, measurement and build Branches stay (owner, 2026-12-06):
     no `branch remove` and no `store compact` unless the owner asks.

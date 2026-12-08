@@ -57,6 +57,12 @@ recorded. Reasons: `engine_down` (Docker is not running; `fix` starts it:
 `not_answering`, `outdated`, `missing`, `failed` and
 `unsupported` (dead machine `create` reads as `broken` `failed`; dead `remove`/`start`/`stop` are ignored on reads). A records-only read answers the last state word and reason a
 start or a live read recorded, and `observed_at` from the last live read.
+`outdated` holds only for the build that recorded it (its worker is not the
+one that build expects), so the record keeps that worker beside it
+(`outdated_by {protocol, bundle}`); a build that expects another worker, or
+a record without `outdated_by`, reads the recorded `state` instead, dials
+nothing, and records its own verdict at its next live read or start
+([`state.rs`](../../../../control/crates/layerfs-machine/src/status/state.rs)).
 
 Firecracker, Microsandbox and SSH machines were removed in 2.0: a record for
 one is shown by `list` and `get` as `broken` `unsupported`, `remove`
@@ -684,8 +690,10 @@ provider's stock image even when a prepared one exists. The record keeps
 VM). A name longer than 46 characters, or whose VM name is longer than the
 platform's provider takes on this host, is `InvalidInput` (the message
 states the longest name that fits); a name whose VM name is another
-machine's is `Exists`. The name is claimed with an `op` `create` under the
-home lock; the boot runs under `start.lock` only. Progress phases:
+machine's is `Exists`; a name is taken by its `record.json`, not by a folder
+holding only `start.lock`. A create takes `start.lock` first, making the
+machine's folder for a new name; the name is claimed with an `op` `create`
+under the home lock; the boot runs under `start.lock` only. Progress phases:
 `bundle`, `boot` (`commit`, emits periodic `alive_ms` heartbeats), `worker`,
 with cooperative stop before entering `boot`. Settles any dead `op` first via
 the provider within 10 s: an uncommitted `missing` dead create is cleaned and
@@ -696,7 +704,7 @@ naming what differs otherwise.
 | Adapter outcome | Record afterwards |
 | --- | --- |
 | ready | `op` dropped, `worker.json` written |
-| failed before the VM existed | the machine folder is removed |
+| failed before the VM existed | the machine folder is removed (also when the create stopped or was refused before it recorded the machine) |
 | failed after the VM existed | `broken` `failed`; the VM is kept for inspection |
 | `Unknown` | everything kept; `op` unowned and uncertain; logged to `log/uncertain.jsonl`; settles into `last_op` on next machine write (`fix: layerfs machine start <name>`) |
 

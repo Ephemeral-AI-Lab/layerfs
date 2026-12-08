@@ -15,10 +15,20 @@ The PostgreSQL server is yours, local or remote: LayerFS only connects to
 the URL you give it and does not manage the server's life cycle (start,
 upgrade, backup). This guide shows a light local setup for development.
 
-## 1. A home of its own
+## 1. The default CLI and home
 
-Give the development setup its own home, so it never touches another home's
-Stores, machines or ports. Set it on every call:
+Use the default CLI and home (owner, 2026-12-09): `layerfs` on `PATH`, with
+`LAYERFS_ROOT` unset, so the home is `~/.layerfs/home`. Front ends that use
+the default home, such as dsh-layerfs, then show the Stores you work in.
+
+```sh
+unset LAYERFS_ROOT
+layerfs home get                       # the home is ~/.layerfs/home
+```
+
+Give a setup a private home only when it needs isolation (its own Stores,
+machines and ports). Set it on every call, and expect front ends on the
+default home not to show it:
 
 ```sh
 export LAYERFS_ROOT=<folder for this home>

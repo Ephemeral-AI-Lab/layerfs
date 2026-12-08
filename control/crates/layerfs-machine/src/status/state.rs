@@ -15,9 +15,18 @@
 //! (`native`) is always `ready`; a record
 //! with no `vm_name` (an earlier build's) is `broken` `outdated` with the
 //! fix `machine remove`, after the removes of what is recorded on it
-//! ([`MachineRecord::status_held`]); a recorded `reason` is `broken` with it; then
+//! ([`MachineRecord::status_held`]); a recorded `reason` is `broken` with it,
+//! except an `outdated` that another build recorded; then
 //! `running` is `ready` and anything else `stopped`. `unknown` is never
 //! recorded: only a live read that could not be made answers it.
+//!
+//! `outdated` says the worker is not the one the recording build expects,
+//! so the record keeps that worker beside it (`outdated_by`, `{ protocol,
+//! bundle }`, [`crate::route::Hello::this_build`]). A read by a build that
+//! expects another worker (or of a record with no `outdated_by`, made
+//! before it was kept) does not answer it: it answers the recorded `state`,
+//! as for any other records-only read, and dials nothing. Its next live
+//! read or start finds and records its own verdict.
 //!
 //! Built without the `machine` feature too: the caller says whether the
 //! record's platform was removed (`layerfs-sandbox`'s
@@ -30,6 +39,10 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 /// The record field that holds a broken machine's reason code.
 pub const REASON: &str = "reason";
+
+/// The record field that names, beside an `outdated` reason, the worker the
+/// build that recorded it expects (`{ protocol, bundle }`).
+pub const OUTDATED_BY: &str = "outdated_by";
 
 /// The reason codes a machine's record may hold.
 const RECORDED: [Reason; 6] = [
@@ -117,10 +130,31 @@ impl MachineRecord {
         self.text(REASON).and_then(reason_of)
     }
 
-    /// The record as broken for `reason`, with the sentence behind it.
+    /// The record as broken for `reason`, with the sentence behind it;
+    /// `outdated` also keeps the worker this build expects ([`OUTDATED_BY`]).
     pub fn broken_as(self, reason: Reason, message: &str) -> Self {
-        let record = self.with(REASON, SdkValue::text(reason.word()));
+        let record = match reason {
+            Reason::Outdated => self.with(OUTDATED_BY, crate::route::Hello::this_build().to_sdk()),
+            _ => self.without(OUTDATED_BY),
+        };
+        let record = record.with(REASON, SdkValue::text(reason.word()));
         record.with("error", SdkValue::text(message))
+    }
+
+    /// Whether the record's `outdated` is this build's verdict: the worker
+    /// kept beside it ([`OUTDATED_BY`]) is the one this build expects. One
+    /// another build recorded (or a record with none) says nothing of this
+    /// build's worker.
+    pub fn outdated_here(&self) -> bool {
+        self.field(OUTDATED_BY)
+            .is_some_and(|by| crate::route::Hello::of(by) == crate::route::Hello::this_build())
+    }
+
+    /// The reason the record holds that this build answers: an `outdated`
+    /// another build recorded is none ([`Self::outdated_here`]).
+    pub fn current_reason(&self) -> Option<Reason> {
+        self.reason()
+            .filter(|reason| *reason != Reason::Outdated || self.outdated_here())
     }
 
     /// Whether nothing on the machine can be reached again: its record has
@@ -156,7 +190,9 @@ impl MachineRecord {
 
     /// The record with no reason and no `error`: the machine is not broken.
     pub fn mended(self) -> Self {
-        self.without(REASON).with("error", SdkValue::Null)
+        self.without(REASON)
+            .without(OUTDATED_BY)
+            .with("error", SdkValue::Null)
     }
 
     /// The machine's state as its record says it, with no probe. `removed`
@@ -194,7 +230,7 @@ impl MachineRecord {
             let fix = crate::record::machine::no_vm_name_fix(name, Holders::default());
             return State::broken(Reason::Outdated, Some(&fix));
         }
-        if let Some(reason) = self.reason() {
+        if let Some(reason) = self.current_reason() {
             let fix = fix(name, reason, false, sandboxes);
             return State::broken(reason, fix.as_deref());
         }

@@ -1,4 +1,8 @@
-//! The machine calls (S §3.7, O11, O34). Record writes take the home lock;
+//! The machine calls (S §3.7, O11, O34). A create first takes the
+//! machine's `start.lock`, making its folder for a new name, and holds it
+//! to the end; a machine is its `record.json`, so a folder holding only
+//! that lock is no machine, and a create that ends without a record removes
+//! the folder. Record writes take the home lock;
 //! a create holds it only to claim and to record, never while
 //! the VM boots. The record it claims holds its `op` (#536 §7.1), which
 //! keeps every other call off the machine meanwhile; the write that records
@@ -70,10 +74,12 @@ fn check_name_syntax(home: &Path, id: &str, kind: Platform, name: &str) -> Resul
     provider_room(kind, &record::vm_name(id, name), name)
 }
 
-/// A new machine's name: not already claimed (unless `takeover` replaces a
+/// A new machine's name: not already recorded (unless `takeover` replaces a
 /// settled `Missing` record), and no punctuation collision with another machine.
+/// A machine is its `record.json`: the folder alone, holding only the
+/// `start.lock` this create took, is no machine.
 fn check_name_free(home: &Path, id: &str, name: &str, takeover: bool) -> Result<()> {
-    if !takeover && paths::machine_dir(home, name).exists() {
+    if !takeover && paths::machine_record(home, name).exists() {
         return Err(refused("Exists", format!("a machine named {name} exists")));
     }
     let wanted = record::vm_name(id, name);
@@ -95,6 +101,67 @@ fn check_name_free(home: &Path, id: &str, name: &str, takeover: bool) -> Result<
                      which a VM name does not keep; choose another name"
                 ),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// A create's hold on machine `name`: its `start.lock`, in a folder the
+/// create makes when the name has none ([`super::boot::new_start_lock`]).
+/// Dropped while that folder holds no `record.json` (the create stopped or
+/// failed before it recorded the machine, or cleared what it recorded with
+/// [`clear_but_lock`]), the folder goes too, under the home lock and while
+/// the lock is still held, so a failed create leaves no folder; then the
+/// lock is released. It is the only removal of the folder, and only of the
+/// folder whose `start.lock` is the file it holds: a later create that
+/// already made a new folder keeps it.
+struct Claim<'a> {
+    home: &'a Path,
+    name: &'a str,
+    _start: super::boot::StartLock,
+}
+
+impl<'a> Claim<'a> {
+    fn take(home: &'a Path, name: &'a str) -> Result<Self> {
+        let _start = super::boot::new_start_lock(home, name)?;
+        Ok(Self { home, name, _start })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let Ok(_lock) = lock::take(self.home) else {
+            return;
+        };
+        let dir = paths::machine_dir(self.home, self.name);
+        let ours = self._start.is_current(&dir.join("start.lock"));
+        if ours.unwrap_or(false) && !paths::machine_record(self.home, self.name).exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Removes what machine `name`'s folder holds but the `start.lock` this
+/// create holds: a takeover replaces the old record and everything beside
+/// it, while a call waiting on the lock still waits on the same file.
+fn clear_but_lock(home: &Path, name: &str) -> Result<()> {
+    let entries = match std::fs::read_dir(paths::machine_dir(home, name)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(failed(err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        if entry.file_name() == "start.lock" {
+            continue;
+        }
+        let gone = match entry.file_type().map_err(failed)?.is_dir() {
+            true => std::fs::remove_dir_all(entry.path()),
+            false => std::fs::remove_file(entry.path()),
+        };
+        match gone {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(failed(err)),
+            _ => {}
         }
     }
     Ok(())
@@ -346,7 +413,7 @@ pub fn create(
     let fields = fields.into_iter().map(|(n, v)| (n.to_owned(), v));
     let op = Op::begin(CREATE, "bundle", SdkValue::Null)?;
     let record = MachineRecord::from_record(name, SdkValue::Map(fields.collect())).with_op(&op);
-    let _start = super::boot::start_lock(&home, name)?;
+    let claim = Claim::take(&home, name)?;
     let takeover = if let Some(existing) =
         super::settle::touch_with(&home, name, Some((phases.events(), "bundle")))?
     {
@@ -357,7 +424,7 @@ pub fn create(
                 if !diffs.is_empty() {
                     return Err(different_params(name, &diffs));
                 }
-                drop(_start);
+                drop(claim);
                 super::boot::bring_up(&home, name, related, events)?;
                 return changed(&machine_of(&home, name)?, "created", &ANSWER);
             }
@@ -381,11 +448,7 @@ pub fn create(
         let _lock = lock::take(&home)?;
         check_name_free(&home, &id, name, takeover)?;
         if takeover {
-            match std::fs::remove_dir_all(paths::machine_dir(&home, name)) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(failed(err)),
-            }
+            clear_but_lock(&home, name)?;
             layerfs_home::record::generation::moved(&home);
         }
         let incarnation = layerfs_home::record::token::ordered_token(&id, "worker", &[]);
@@ -399,14 +462,15 @@ pub fn create(
     let spec = match spec {
         Ok(spec) => spec,
         Err(refusal) => {
-            let _ = std::fs::remove_dir_all(paths::machine_dir(&home, name));
+            let _lock = lock::take(&home)?;
+            let _ = clear_but_lock(&home, name);
             layerfs_home::record::generation::moved(&home);
             return Err(refusal);
         }
     };
     if let Err(stopped) = phases.checkpoint("bundle", name) {
         let _lock = lock::take(&home)?;
-        let _ = std::fs::remove_dir_all(paths::machine_dir(&home, name));
+        let _ = clear_but_lock(&home, name);
         layerfs_home::record::generation::moved(&home);
         return Err(stopped);
     }
@@ -415,7 +479,7 @@ pub fn create(
         Ok(outcome) => outcome,
         Err(refusal) => {
             let _lock = lock::take(&home)?;
-            let _ = std::fs::remove_dir_all(paths::machine_dir(&home, name));
+            let _ = clear_but_lock(&home, name);
             layerfs_home::record::generation::moved(&home);
             return Err(refusal);
         }
@@ -491,7 +555,8 @@ fn finish(
             Err(refusal(error))
         }
         Err(error) => {
-            std::fs::remove_dir_all(paths::machine_dir(home, name)).map_err(failed)?;
+            // the folder itself goes with the create's `Claim`, under its lock
+            clear_but_lock(home, name)?;
             layerfs_home::record::generation::moved(home);
             Err(refusal(error))
         }

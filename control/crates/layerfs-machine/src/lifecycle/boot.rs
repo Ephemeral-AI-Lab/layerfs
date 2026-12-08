@@ -98,9 +98,10 @@ enum Answer {
 }
 
 /// Whether the recorded worker answers its secret and is this build's; a
-/// record that says otherwise then is put right. A worker of another build
-/// is refused, never replaced by a start over it: the machine is recorded
-/// `outdated`.
+/// record that says otherwise then is put right (an `outdated` another
+/// build recorded included). A worker of another build is refused, never
+/// replaced by a start over it: the machine is recorded `outdated` by this
+/// build.
 fn answers(home: &Path, name: &str, record: &MachineRecord, related: Related) -> Result<Answer> {
     let Some(recorded) = record::worker(home, name)? else {
         return Ok(Answer::Unrecorded);
@@ -113,14 +114,14 @@ fn answers(home: &Path, name: &str, record: &MachineRecord, related: Related) ->
     if let Some(mismatch) = hello.mismatch(&endpoint.address.to_string()) {
         let noted = {
             let _lock = home::take(home)?;
-            record::update(home, name, |record| match record.reason() {
+            record::update(home, name, |record| match record.current_reason() {
                 Some(Reason::Outdated) => record,
                 _ => record.broken_as(Reason::Outdated, &mismatch.message),
             })
         };
         return Err(outdated(home, name, mismatch, related, noted.err()));
     }
-    if record.recorded(0) != State::Ready {
+    if record.recorded(0) != State::Ready || record.reason().is_some() {
         let _lock = home::take(home)?;
         record::update(home, name, |record| {
             record.with("state", SdkValue::text("running")).mended()
@@ -459,11 +460,27 @@ fn record_socket(home: &Path, name: &str, socket: &Path) -> Result<()> {
 /// VM. A wait for it, at most [`START_WAIT`], is not a retry.
 pub type StartLock = layerfs_home::lock::entity::EntityLock;
 
-/// Take the machine lifecycle lock before a start, stop, create or remove.
+fn held(name: &str) -> String {
+    format!("machine {name} was being started, made or removed by another process")
+}
+
+/// Take the machine lifecycle lock before a start, stop or remove.
 pub fn start_lock(home: &Path, name: &str) -> Result<StartLock> {
     let path = layerfs_home::disk::paths::machine_dir(home, name).join("start.lock");
-    let held = format!("machine {name} was being started, made or removed by another process");
-    layerfs_home::lock::entity::take(&path, START_WAIT, &held)
+    layerfs_home::lock::entity::take(&path, START_WAIT, &held(name))
+}
+
+/// [`start_lock`] for a create, whose name may have no folder yet: the
+/// folder is made (0700, as a record write makes it) before each open, and
+/// the lock is held on the file the folder still links. A create that
+/// failed before it recorded the machine removes the folder with its lock
+/// while it holds it; a create waiting meanwhile, or finding the folder
+/// gone, makes it again and takes the new file, within [`START_WAIT`]
+/// ([`layerfs_home::lock::entity::take_current_making`]). A folder that
+/// holds only `start.lock` is no machine: a machine is its `record.json`.
+pub(super) fn new_start_lock(home: &Path, name: &str) -> Result<StartLock> {
+    let path = layerfs_home::disk::paths::machine_dir(home, name).join("start.lock");
+    layerfs_home::lock::entity::take_current_making(&path, START_WAIT, &held(name))
 }
 
 /// The worker endpoint `machine/<name>/worker.json` records, as the client

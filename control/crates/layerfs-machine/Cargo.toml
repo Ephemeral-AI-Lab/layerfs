@@ -50,6 +50,10 @@ name = "create_kept_vm"
 path = "tests/standalone/create_kept_vm.rs"
 
 [[test]]
+name = "create_new_name"
+path = "tests/standalone/create_new_name.rs"
+
+[[test]]
 name = "docker_socket_choice"
 path = "tests/standalone/docker_socket_choice.rs"
 
