@@ -6,12 +6,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { client } from "../../src/index.js";
+import { client, LayerFSError } from "../../src/index.js";
 
 const hostMachine = process.platform === "darwin" ? "macos-host" : "linux-host";
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -98,6 +98,138 @@ test("a throwing on_progress does not stop a push; every event comes before it s
     box.stop();
     rmSync(root, { recursive: true, force: true });
     rmSync(guest, { recursive: true, force: true });
+  }
+});
+
+test("signal stops only its call, surfaces Stopped and detail, and isolates concurrent calls", { timeout: 60_000 }, async () => {
+  const root = temp("signal-home");
+  const home = join(root, "home");
+  const guest = temp("signal-guest");
+  const src = temp("signal-src");
+  const out = temp("signal-out");
+  const box = await worker(guest);
+  try {
+    const lfs = client({ root });
+    await lfs.store.create("shop");
+    mkdirSync(join(home, "machine", "box"), { recursive: true });
+    writeFileSync(join(home, "machine", "box", "record.json"), JSON.stringify({ name: "box", platform: "lima", vm_name: "layerfs-00000000-box" }));
+    writeFileSync(join(home, "machine", "box", "worker.json"), JSON.stringify({ address: box.address, secret: "s3cret" }), { mode: 0o600 });
+
+    await assert.rejects(
+      () => lfs.store.list({ signal: "not-a-signal" }),
+      (e) => e instanceof LayerFSError && e.code === "InvalidInput",
+    );
+
+    await assert.rejects(
+      () => lfs.store.list({ signal: AbortSignal.abort(), detail: true }),
+      (e) => {
+        assert.ok(e instanceof LayerFSError);
+        assert.equal(e.code, "Stopped");
+        assert.equal(e.error, "Stopped");
+        assert.deepEqual(e.detail, { phase: null, committed: false, where: null });
+        return true;
+      },
+    );
+
+    const moveAc = new AbortController();
+    await assert.rejects(
+      () => lfs.store.move("shop", "box", {
+        signal: moveAc.signal,
+        detail: true,
+        on_progress: (p) => {
+          if (p.phase === "send") moveAc.abort();
+        },
+      }),
+      (e) => {
+        assert.ok(e instanceof LayerFSError);
+        assert.equal(e.code, "Stopped");
+        assert.equal(e.detail?.phase, "send");
+        assert.equal(e.detail?.committed, false);
+        assert.equal(e.detail?.where, hostMachine);
+        return true;
+      },
+    );
+    assert.equal((await lfs.store.get("shop")).machine, hostMachine);
+
+    writeFileSync(join(src, "big.bin"), Buffer.alloc(9 * 1024 * 1024, 0x61));
+    await lfs.project.init("shop/app", src);
+
+    const exportAc = new AbortController();
+    const keepAc = new AbortController();
+    const stoppedDest = join(out, "stopped");
+    const keptDest = join(out, "kept");
+    const [resStop, resKeep] = await Promise.allSettled([
+      lfs.project.export("shop/app", stoppedDest, {
+        signal: exportAc.signal,
+        detail: true,
+        on_progress: (p) => {
+          if (p.phase === "export") exportAc.abort();
+        },
+      }),
+      lfs.project.export("shop/app", keptDest, { signal: keepAc.signal, detail: true }),
+    ]);
+
+    assert.equal(resStop.status, "rejected");
+    assert.ok(resStop.reason instanceof LayerFSError);
+    assert.equal(resStop.reason.code, "Stopped");
+    assert.equal(resStop.reason.detail?.committed, false);
+    assert.equal(resStop.reason.detail?.where, null);
+
+    assert.equal(resKeep.status, "fulfilled", String(resKeep.reason));
+    assert.ok(existsSync(join(keptDest, "big.bin")));
+  } finally {
+    box.stop();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(guest, { recursive: true, force: true });
+    rmSync(src, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("concurrent calls across two Stores: aborting one stops only that call", { timeout: 60_000 }, async () => {
+  const root = temp("two-stores-home");
+  const srcA = temp("two-stores-srcA");
+  const srcB = temp("two-stores-srcB");
+  const out = temp("two-stores-out");
+  try {
+    const lfs = client({ root });
+    await lfs.store.create("store-a");
+    await lfs.store.create("store-b");
+    writeFileSync(join(srcA, "a.bin"), Buffer.alloc(9 * 1024 * 1024, 0x41));
+    writeFileSync(join(srcB, "b.bin"), Buffer.alloc(9 * 1024 * 1024, 0x42));
+    await lfs.project.init("store-a/app", srcA);
+    await lfs.project.init("store-b/app", srcB);
+
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const destA = join(out, "destA");
+    const destB = join(out, "destB");
+    const [resA, resB] = await Promise.allSettled([
+      lfs.project.export("store-a/app", destA, {
+        signal: acA.signal,
+        detail: true,
+        on_progress: (p) => {
+          if (p.phase === "export") acA.abort();
+        },
+      }),
+      lfs.project.export("store-b/app", destB, { signal: acB.signal, detail: true }),
+    ]);
+
+    assert.equal(resA.status, "rejected");
+    assert.ok(resA.reason instanceof LayerFSError);
+    assert.equal(resA.reason.code, "Stopped");
+    assert.equal(resA.reason.detail?.committed, false);
+    assert.ok(!existsSync(destA));
+
+    assert.equal(resB.status, "fulfilled", String(resB.reason));
+    assert.ok(existsSync(join(destB, "b.bin")));
+    assert.equal((await lfs.store.get("store-a")).state, "ready");
+    assert.equal((await lfs.store.get("store-b")).state, "ready");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(srcA, { recursive: true, force: true });
+    rmSync(srcB, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
   }
 });
 

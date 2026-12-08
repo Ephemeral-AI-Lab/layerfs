@@ -175,8 +175,15 @@ pub fn written(store: &TestStore) -> String {
 pub fn amcheck(store: &TestStore) -> Vec<String> {
     let s = schema(store);
     let mut admin = store.admin();
+    // Concurrent `CREATE EXTENSION IF NOT EXISTS` on a server without it
+    // races (one fails 23505 on `pg_extension_name_index`): tests and
+    // binaries take one transaction-scoped advisory lock first (the two-key
+    // form, apart from the Store's one-key locks).
     admin
-        .batch_execute("CREATE EXTENSION IF NOT EXISTS amcheck WITH SCHEMA public")
+        .batch_execute(
+            "BEGIN; SELECT pg_advisory_xact_lock(768, 1); \
+             CREATE EXTENSION IF NOT EXISTS amcheck WITH SCHEMA public; COMMIT",
+        )
         .unwrap();
     let mut failures = Vec::new();
     let indexes = admin

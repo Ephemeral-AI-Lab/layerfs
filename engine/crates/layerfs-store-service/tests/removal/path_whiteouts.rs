@@ -414,6 +414,7 @@ fn a_mount_keeps_its_markers_for_every_commit_it_makes() {
     change.finish().unwrap();
     let second = workspace
         .commit_captured(&CommitOptions {
+            author: None,
             force: false,
             message: Some("over its own Commit".into()),
             expected: None,

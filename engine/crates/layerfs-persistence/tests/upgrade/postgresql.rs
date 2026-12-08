@@ -19,7 +19,7 @@ use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use support::pg::fixture::{FixtureDb, SCHEMA};
-use support::upgrade::{fixtures, hex, manifest_branches, unhex};
+use support::upgrade::{fixtures, hex, manifest_branches, steps, unhex};
 
 fn run(
     db: &FixtureDb,
@@ -69,16 +69,27 @@ fn golden_upgrade_keeps_every_head_and_commit_in_two_round_trips() {
     let Some(admin) = support::pg::url() else {
         return;
     };
-    let db = FixtureDb::restore(&admin, "golden");
+    for (tag, folder, from, variant) in [
+        ("golden", "postgresql/v3", 3, "25c261b205"),
+        ("golden4", "postgresql/v4", 4, "4"),
+        ("golden4u", "postgresql/v4/4-upgraded", 4, "4-upgraded"),
+    ] {
+        golden(&admin, tag, folder, from, variant);
+    }
+}
+
+fn golden(admin: &str, tag: &str, folder: &str, from: i64, variant: &str) {
+    let db = FixtureDb::restore_from(admin, tag, folder);
     let format = postgresql_format(&db.url, SCHEMA).unwrap();
     assert_eq!(
         (format.version, format.status),
-        (Some(3), FormatStatus::Outdated)
+        (Some(from), FormatStatus::Outdated)
     );
     let evidence = postgresql_format_evidence(&db.url, SCHEMA).unwrap();
     assert_eq!(
         (evidence.raw, evidence.variant.as_deref()),
-        (3, Some("25c261b205"))
+        (from, Some(variant)),
+        "{folder}"
     );
     let before_ids = ids(&db);
     let g = incarnation(&db);
@@ -88,8 +99,8 @@ fn golden_upgrade_keeps_every_head_and_commit_in_two_round_trips() {
     eprintln!("upgrade took {:?}", started.elapsed());
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(report.engine, "postgresql");
-    assert_eq!((report.format_before, report.format_after), (3, 4));
-    assert_eq!(report.steps, vec!["3->4".to_owned()]);
+    assert_eq!((report.format_before, report.format_after), (from, 5));
+    assert_eq!(report.steps, steps(from, 5));
     assert!(report.warnings.is_empty());
     assert_eq!(
         report.work,
@@ -102,15 +113,15 @@ fn golden_upgrade_keeps_every_head_and_commit_in_two_round_trips() {
     assert_eq!(phases, POSTGRESQL_PHASES.to_vec());
     assert_eq!(ids(&db), before_ids);
     // I: every session opened before the upgrade fences on G and fails Stale.
-    assert_eq!(incarnation(&db), g + 1);
+    assert_eq!(incarnation(&db), g + report.steps.len() as i64);
     let format = postgresql_format(&db.url, SCHEMA).unwrap();
     assert_eq!(
         (format.version, format.status),
-        (Some(4), FormatStatus::Current)
+        (Some(5), FormatStatus::Current)
     );
 
     let handles = PostgresHandles::open_read_only(&selection(&db), &binding(&db), [1; 32]).unwrap();
-    let manifest = manifest_branches(&fixtures().join("postgresql/v3/manifest.json"));
+    let manifest = manifest_branches(&fixtures().join(folder).join("manifest.json"));
     assert!(!manifest.is_empty());
     for (project, branch, head, commits) in manifest {
         let NamedSnapshot::Found(snapshot) = handles
@@ -193,7 +204,9 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
         definition,
         layerfs_persistence::internals::postgresql_step_columns(true).1
     );
-    assert!(definition.contains("commit history_serial bigint NO\ncommit attempt bytea YES\n"));
+    assert!(definition.contains(
+        "commit history_serial bigint NO\ncommit attempt bytea YES\ncommit author text YES\n"
+    ));
 
     let binding = binding(&db);
     let mut resolver =
@@ -254,6 +267,7 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
             second_parent: None,
             meta: CommitMeta {
                 attempt: Some(attempt),
+                author: Some("agent-a".to_owned()),
                 ..CommitMeta::new(CommitVia::Files)
             },
             force: false,
@@ -263,10 +277,9 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
     let CommitOutcome::Committed { record, .. } = outcome else {
         panic!("not committed: {outcome:?}");
     };
-    assert_eq!(
-        history.commit_by_attempt(attempt).unwrap().unwrap().id,
-        record.id
-    );
+    let found = history.commit_by_attempt(attempt).unwrap().unwrap();
+    assert_eq!(found.id, record.id);
+    assert_eq!(found.meta.author.as_deref(), Some("agent-a"));
 }
 
 /// Applies `edit` (SQL on the Store schema) to a fresh restore and expects
@@ -316,7 +329,7 @@ fn refusals_change_nothing() {
     for (tag, version, word) in [
         ("v2", 2, "schema version 2"),
         ("v1", 1, "schema version 1"),
-        ("newer", 5, "newer than this build"),
+        ("newer", 6, "newer than this build"),
     ] {
         let UpgradeError::Unsupported(text) =
             refused(&admin, tag, &set_version(version), unsupported)
@@ -440,7 +453,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
             cancel.store(true, Ordering::SeqCst);
         }
     });
-    assert_eq!(answer.unwrap_err(), UpgradeError::Cancelled);
+    assert_eq!(answer.unwrap_err(), UpgradeError::Stopped);
     assert_eq!(db.digest(), digest);
     drop(db);
 
@@ -474,7 +487,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
     // the 2 s lock timeout may fire first. Either way nothing changed.
     let error = answer.unwrap_err();
     assert!(
-        matches!(error, UpgradeError::Cancelled | UpgradeError::Busy(_)),
+        matches!(error, UpgradeError::Stopped | UpgradeError::Busy(_)),
         "{error:?}"
     );
     assert!(
@@ -519,10 +532,10 @@ fn a_cancel_racing_commit_follows_the_server() {
             .get(0);
         match answer {
             Ok(report) => {
-                assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 4));
+                assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 5));
                 seen.0 += 1;
             }
-            Err(UpgradeError::Cancelled) => {
+            Err(UpgradeError::Stopped) => {
                 assert_eq!(db.digest(), digest);
                 seen.1 += 1;
             }

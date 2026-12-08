@@ -6,12 +6,12 @@ use crate::platform::{self as adapters, Code};
 use crate::record::adapter_spec::{self as record, refusal};
 use crate::record::machine::{MachineRecord, REMOVE};
 use crate::Related;
-use layerfs_home::disk::paths;
+use layerfs_home::disk::{self, paths};
 use layerfs_home::lock::home;
 use layerfs_home::names::MachineName;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -33,10 +33,10 @@ fn removed(name: &str, message: Option<String>) -> SdkValue {
 /// The home lock covers only the checks and the record writes: the record
 /// holds this call's `op` while the VM is deleted under the machine's start
 /// lock, so no call starts it, moves to it or runs on it meanwhile. It is
-/// refused `Busy` while a live process holds the machine; it clears a gone
-/// one's unresolved intent. A refused delete puts the record back as it
-/// was; one whose outcome is unknown keeps its `op`, uncertain, with the
-/// `error`, and is logged.
+/// refused `Busy` while a live process holds the machine, settles any dead `op`
+/// via the provider first, supports cooperative stop at `check`, and emits
+/// heartbeats while `delete` runs. A refused delete puts the record back as it
+/// was; an `Unknown` outcome keeps its `op` unowned and uncertain and is logged.
 fn take_down(
     home: &Path,
     name: &MachineName,
@@ -45,10 +45,10 @@ fn take_down(
 ) -> Outcome {
     let home = home.to_path_buf();
     let mut phases = Phases::new(events, &PHASES);
-    phases.begin("check");
     let record = MachineRecord::of(&home, name)?;
     record.not_running()?;
     if let Some(reason) = record.removed() {
+        phases.begin("check");
         let answer = drop_record(&home, name, reason, related)?;
         phases.end();
         return Ok(answer);
@@ -59,6 +59,7 @@ fn take_down(
     // call. `native` has no provider name and is built in: it goes on to
     // the built-in refusal below
     if record.nameless() {
+        phases.begin("check");
         let reason = match record.platform()?.built_in() {
             true => "its record has no vm_name; the next call records it again",
             false => "its record has no vm_name",
@@ -68,27 +69,55 @@ fn take_down(
         phases.end();
         return Ok(answer);
     }
+    if record.platform()?.built_in() {
+        return Err(refused(
+            "InvalidInput",
+            format!("{name} is built in and never removed"),
+        ));
+    }
+    super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
     let _start = super::boot::start_lock(&home, name)?;
+    super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
+    phases.begin("check");
     let (record, spec, op) = {
         let _lock = home::take(&home)?;
         let (record, spec) = removable(&home, name, related)?;
-        let op = Op::begin(REMOVE, "delete", SdkValue::Null)?;
+        let op = Op::begin(REMOVE, "check", SdkValue::Null)?;
         record.clone().with_op(&op).write(&home)?;
         (record, spec, op)
     };
-    phases.begin("delete");
-    if let Err(error) = adapters::remove(&spec) {
-        // an unknown outcome says so in the record; a refused one leaves it as it was
+    if let Err(stopped) = phases.checkpoint("check", name.as_str()) {
         let _lock = home::take(&home)?;
-        if error.code == Code::Unknown {
-            let op = op.as_uncertain();
-            let message = SdkValue::text(&error.message);
-            record.with_op(&op).with("error", message).write(&home)?;
-            op.log_uncertain(&home, "machine", name, &error.message);
-        } else {
-            record.write(&home)?;
+        record
+            .with_last_op(&op, "stopped", disk::now_ms())
+            .write(&home)?;
+        return Err(stopped);
+    }
+    let op = super::boot::enter(&home, name.as_str(), op, "delete", &mut phases)?;
+    match phases.run_alive("delete", || adapters::remove(&spec)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            // an unknown outcome says so in the record; a refused one leaves it as it was
+            let _lock = home::take(&home)?;
+            if error.code == Code::Unknown {
+                let op = op.as_uncertain().unowned();
+                let message = SdkValue::text(&error.message);
+                record.with_op(&op).with("error", message).write(&home)?;
+                op.log_uncertain(&home, "machine", name, &error.message);
+                return Err(with_fix(
+                    refusal(error),
+                    format!("layerfs machine remove {}", shell_word(name.as_str())),
+                ));
+            } else {
+                record.write(&home)?;
+            }
+            return Err(refusal(error));
         }
-        return Err(refusal(error));
+        Err(refusal) => {
+            let _lock = home::take(&home)?;
+            record.write(&home)?;
+            return Err(refusal);
+        }
     }
     let _lock = home::take(&home)?;
     std::fs::remove_dir_all(paths::machine_dir(&home, name)).map_err(failed)?;

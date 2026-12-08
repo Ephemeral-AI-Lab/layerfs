@@ -21,11 +21,19 @@ export const families = [...new Set(table.map((c) => c.family))];
 
 const FUNCTION = "function";
 // passed with any call's arguments; the library takes them out before
-// checking: the log tag, and the global options `detail` and `with`
-const GLOBAL = new Set(["log_tag", "detail", "with"]);
+// checking: the log tag, the global options `detail` and `with`, and `signal`
+const GLOBAL = new Set(["log_tag", "detail", "with", "signal"]);
 
 function invalid(message) {
   return new LayerFSError("InvalidInput", message, null);
+}
+
+function isAbortSignal(value) {
+  return typeof value === "object"
+    && value !== null
+    && typeof value.aborted === "boolean"
+    && typeof value.addEventListener === "function"
+    && typeof value.removeEventListener === "function";
 }
 
 /** One table entry as a function of `client`. */
@@ -50,10 +58,15 @@ function bind(client, spec) {
       if (given[i] !== undefined && given[i] !== null) args[arg.name] = given[i];
     });
     const on = {};
+    let signal;
     for (const [key, value] of Object.entries(options)) {
-      if (key === "signal") continue;
       if (!known.has(key) && !GLOBAL.has(key)) throw invalid(`${name}: unknown option "${key}"`);
-      if (handlers.includes(key)) {
+      if (key === "signal") {
+        if (value !== undefined) {
+          if (!isAbortSignal(value)) throw invalid(`${name}: signal must be an AbortSignal`);
+          signal = value;
+        }
+      } else if (handlers.includes(key)) {
         if (typeof value !== "function") throw invalid(`${name}: ${key} must be a function`);
         on[key] = value;
       } else if (value !== undefined) {
@@ -84,11 +97,9 @@ function bind(client, spec) {
         process.emitWarning(`${name}: an event handler threw: ${description}`, "LayerFSHandlerWarning");
       }
     };
-    const signal = options.signal;
     let cancel;
     let abort;
     if (signal !== undefined) {
-      if (!(signal instanceof AbortSignal)) throw invalid(`${name}: signal must be an AbortSignal`);
       cancel = new native.Cancellation();
       abort = () => cancel.request();
       signal.addEventListener("abort", abort, { once: true });

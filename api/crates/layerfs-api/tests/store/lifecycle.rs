@@ -209,25 +209,42 @@ fn taking_a_lease_removes_the_leases_of_processes_that_ended_and_keeps_live_ones
 }
 
 #[test]
-fn a_gone_pushers_uncertain_op_is_unresolved_until_store_remove_clears_it() {
+fn a_gone_pushers_uncertain_op_is_ready_and_settles_into_last_op() {
     let (home, root) = home_with_shop();
     set_op(&home, this_process_pushing(1, true));
-    let (code, message) = read(&home).unwrap_err();
-    assert_eq!(code, "Unresolved", "{message}");
-    // a new move is the call that clears a move's intent (H6; the move
-    // that does it is in store_transfer_crash.rs)
-    for named in ["`layerfs store get shop`", "`layerfs store move shop box`"] {
-        assert!(message.contains(named), "{named} not in {message}");
-    }
-    assert_eq!(
-        lease::hold(&home, "shop").err().map(|r| r.code).as_deref(),
-        Some("Unresolved")
-    );
     let status = call(&home, "store.get", &[("store", t("shop"))]).unwrap();
-    assert_eq!(status.get_text("state"), Some("broken"));
-    assert_eq!(status.get_text("reason"), Some("unresolved"));
-    assert_eq!(status.get_text("fix"), Some("layerfs store move shop box"));
-    // the clearing call is not refused by what it clears
+    assert_eq!(status.get_text("state"), Some("ready"), "{status:?}");
+    assert_eq!(status.get("reason"), None, "{status:?}");
+    assert_eq!(status.get("op"), None, "{status:?}");
+    let live = call(
+        &home,
+        "store.get",
+        &[("store", t("shop")), ("with", t("live"))],
+    )
+    .unwrap();
+    assert_eq!(live.get_text("state"), Some("ready"), "{live:?}");
+    assert!(
+        record(&home).get("op").is_some(),
+        "read-only checks keep op unchanged"
+    );
+    // Taking a lease settles the dead op into `last_op` without refusing `Unresolved`.
+    let held = lease::hold(&home, "shop").unwrap();
+    drop(held);
+    let settled = record(&home);
+    assert_eq!(settled.get("op"), None, "{settled:?}");
+    let last_op = settled.get("last_op").expect("last_op");
+    assert_eq!(last_op.get_text("name"), Some("store.move"));
+    assert_eq!(last_op.get_text("phase"), Some("record"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
+    assert!(last_op.get_int("at").is_some(), "{last_op:?}");
+    // A subsequent Store read/list/remove works without `Unresolved` refusal.
+    assert_eq!(
+        call(&home, "project.list", &[("store", t("shop"))])
+            .unwrap()
+            .get("items"),
+        Some(&SdkValue::List(vec![]))
+    );
+    assert_ne!(read(&home).unwrap_err().0, "Unresolved");
     call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
     assert!(!paths::store_dir(&home, "shop").exists());
     std::fs::remove_dir_all(home).unwrap();
@@ -320,11 +337,12 @@ fn a_store_on_a_stopped_machine_is_blocked_and_its_read_starts_nothing() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// v19: a live read answers `blocked` first while the Store's machine is
-/// not ready, even when this home's record holds an op left unresolved;
-/// the records-only read keeps the held state first.
+/// v19 / #225 D1: a live read answers `blocked` first while the Store's machine
+/// is not ready, even when this home's record holds a dead uncertain op; the
+/// records-only read sees `ready` (dead Store op does not show `broken`
+/// `unresolved`).
 #[test]
-fn a_live_read_is_blocked_first_even_over_a_held_op() {
+fn a_live_read_is_blocked_first_even_with_a_dead_op() {
     let home = home_with_stopped(t("vm"));
     let path = paths::store_record(&home, "shop");
     let held = home::with_field(
@@ -348,8 +366,14 @@ fn a_live_read_is_blocked_first_even_over_a_held_op() {
         ]))
     );
     let recorded = call(&home, "store.get", &[("store", t("shop"))]).unwrap();
-    assert_eq!(recorded.get_text("state"), Some("broken"), "{recorded:?}");
-    assert_eq!(recorded.get_text("reason"), Some("unresolved"));
+    assert_eq!(recorded.get_text("state"), Some("blocked"), "{recorded:?}");
+    assert_eq!(
+        recorded.get("blocked_by"),
+        Some(&SdkValue::map([
+            ("machine", t("vm")),
+            ("reason", t("stopped"))
+        ]))
+    );
     assert!(
         !paths::machine_dir(&home, "vm").join("start.lock").exists(),
         "no start was attempted"
@@ -414,18 +438,22 @@ fn remove_reaches_a_stopped_machine_before_it_takes_the_home_lock() {
 
 #[test]
 fn a_move_refuses_the_wrong_side_and_a_stopped_machine_naming_machine_start() {
-    // on native: a move here is refused, one to the stopped `vm` names its start
+    // on native: a move here answers unchanged, one to the stopped `vm` names its start
     let home = home_with_stopped(t(layerfs_home::names::HOST_MACHINE));
     let here = [
         ("store", t("shop")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ("detail", SdkValue::Bool(true)),
     ];
-    let (code, message) = call(&home, "store.move", &here).unwrap_err();
-    assert_eq!(code, "InvalidInput", "{message}");
-    assert!(
-        message.contains(&format!("already on {}", layerfs_home::names::HOST_MACHINE)),
-        "{message}"
+    let same = call(&home, "store.move", &here).unwrap();
+    assert_eq!(same.get_int("moved_bytes"), Some(0));
+    assert_eq!(same.get_text("outcome"), Some("unchanged"));
+    assert_eq!(
+        same.get_text("from"),
+        Some(layerfs_home::names::HOST_MACHINE)
     );
+    assert_eq!(same.get_text("to"), Some(layerfs_home::names::HOST_MACHINE));
+    assert_eq!(record(&home).get("op"), None);
     let args = [("store", t("shop")), ("machine", t("nosuch"))];
     assert_eq!(call(&home, "store.move", &args).unwrap_err().0, "NotFound");
     let args = [("store", t("shop")), ("machine", t("vm"))];
@@ -451,17 +479,57 @@ fn a_move_refuses_the_wrong_side_and_a_stopped_machine_naming_machine_start() {
     );
     std::fs::remove_dir_all(home).unwrap();
 
-    // on the stopped `vm`: a move there is refused, one here names its start
+    // on the stopped `vm`: a move there answers unchanged, one here names its start
     let home = home_with_stopped(t("vm"));
-    let args = [("store", t("shop")), ("machine", t("vm"))];
-    let (code, message) = call(&home, "store.move", &args).unwrap_err();
-    assert_eq!(code, "InvalidInput", "{message}");
-    assert!(message.contains("already on vm"), "{message}");
+    let args = [
+        ("store", t("shop")),
+        ("machine", t("vm")),
+        ("detail", SdkValue::Bool(true)),
+    ];
+    let same = call(&home, "store.move", &args).unwrap();
+    assert_eq!(same.get_int("moved_bytes"), Some(0));
+    assert_eq!(same.get_text("outcome"), Some("unchanged"));
+    assert_eq!(same.get_text("from"), Some("vm"));
+    assert_eq!(same.get_text("to"), Some("vm"));
+    assert_eq!(record(&home).get("op"), None);
+    assert_eq!(record(&home).get_text("machine"), Some("vm"));
     let (code, message) = call(&home, "store.move", &here).unwrap_err();
     assert_eq!(code, "Unavailable", "{message}");
     assert!(message.contains("`layerfs machine start vm`"), "{message}");
     assert_eq!(record(&home).get("op"), None);
     assert_eq!(record(&home).get_text("machine"), Some("vm"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_move_to_the_host_machine_refuses_unavailable_when_the_host_is_stopped() {
+    let home = home_with_stopped(t(layerfs_home::names::HOST_MACHINE));
+    machine(
+        &home,
+        layerfs_home::names::HOST_MACHINE,
+        "host",
+        Some("stopped"),
+    );
+    let args = [
+        ("store", t("shop")),
+        ("machine", t(layerfs_home::names::HOST_MACHINE)),
+    ];
+    let stopped = refusal(&home, "store.move", &args);
+    let fix = format!(
+        "layerfs machine start {}",
+        layerfs_home::names::HOST_MACHINE
+    );
+    assert_eq!(stopped.code, "Unavailable", "{}", stopped.message);
+    assert!(
+        stopped.message.contains(&format!(
+            "host machine {} is stopped",
+            layerfs_home::names::HOST_MACHINE
+        )),
+        "{}",
+        stopped.message
+    );
+    assert_eq!(stopped.detail.get_text("fix"), Some(fix.as_str()));
+    assert_eq!(record(&home).get("op"), None);
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -571,4 +639,455 @@ fn a_move_names_what_holds_the_store_and_needs_room_on_the_target() {
 
 fn call_ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
     call(home, name, args).unwrap_or_else(|(code, message)| panic!("{name}: {code}: {message}"))
+}
+
+/// C3: `store remove` waits for a step another call holds on its Store
+/// (`store/.<name>.steps.lock`) before it takes the home lock, so a call
+/// that takes the home lock (`store.create`) answers at once meanwhile, and
+/// the remove completes once the step ends.
+#[test]
+fn a_remove_waiting_for_a_step_holds_no_home_lock() {
+    let (home, root) = home_with_shop();
+    let steps = paths::store_steps_lock(&home, "shop");
+    let step = layerfs_home::lock::entity::take(&steps, Duration::from_secs(5), "the test's step")
+        .unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(step);
+    });
+    let remover = {
+        let home = home.clone();
+        std::thread::spawn(move || call(&home, "store.remove", &[("store", t("shop"))]))
+    };
+    // the remove reaches its wait for the step
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    let created = call(&home, "store.create", &[("name", t("other"))]);
+    let waited = started.elapsed();
+    holder.join().unwrap();
+    let removed = remover.join().unwrap();
+    assert!(
+        waited < Duration::from_secs(1),
+        "store.create waited {waited:?} for the home lock while the remove waited for the step"
+    );
+    created.unwrap();
+    removed.unwrap();
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(paths::store_dir(&home, "other").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// F6: a restore folder the sweep cannot remove keeps Store `shop`, its
+/// records and their `restore_staging` entry with them: `store remove`
+/// answers `Failed`, and once the folder can go the next remove completes
+/// and the folder is gone.
+#[test]
+fn a_remove_keeps_the_store_while_a_restore_folder_is_left() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        println!("NOT_RUN: a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    let entry = SdkValue::map([
+        ("kind", t("restore_staging")),
+        ("on", t(layerfs_home::names::HOST_MACHINE)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    let path = paths::store_record(&home, "shop");
+    let leftovers = SdkValue::List(vec![entry]);
+    write_record(
+        &path,
+        &home::with_field(record(&home), "leftovers", leftovers),
+    )
+    .unwrap();
+    let staging = home.join("store").join(".restore-left");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("store-name"), b"shop").unwrap();
+    std::fs::write(staging.join("lock"), b"").unwrap();
+    let stuck = staging.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        stuck.join("store.sqlite").exists(),
+        "the folder's bytes went"
+    );
+    let (code, message) = refused.expect_err("the remove dropped the records of a folder left");
+    assert_eq!(code, "Failed", "{message}");
+    let kept = record(&home);
+    let kinds: Vec<&str> = match kept.get("leftovers") {
+        Some(SdkValue::List(items)) => items.iter().filter_map(|l| l.get_text("kind")).collect(),
+        _ => Vec::new(),
+    };
+    assert!(kinds.contains(&"restore_staging"), "{kept:?}");
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(!staging.exists(), "the next remove left the restore folder");
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A Store on a worker whose record names a restore folder the sweep
+/// cannot remove: `store remove` refuses before it deletes or sends
+/// anything, so the worker's file stays and the answer that it was not
+/// removed is true (stopfix v1 item 3, S2). Once the folder can go, the
+/// next remove deletes the file.
+#[test]
+fn a_remove_of_a_worker_store_deletes_nothing_while_a_restore_folder_is_left() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        println!("NOT_RUN: a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let file = paths::store_file(&root, "shop");
+    assert!(file.exists(), "the move left no file on box");
+    let entry = SdkValue::map([
+        ("kind", t("restore_staging")),
+        ("on", t(layerfs_home::names::HOST_MACHINE)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    let path = paths::store_record(&home, "shop");
+    let leftovers = SdkValue::List(vec![entry]);
+    write_record(
+        &path,
+        &home::with_field(record(&home), "leftovers", leftovers),
+    )
+    .unwrap();
+    let staging = home.join("store").join(".restore-left");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("store-name"), b"shop").unwrap();
+    std::fs::write(staging.join("lock"), b"").unwrap();
+    let stuck = staging.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (code, message) = refused.expect_err("the remove went on with a folder left");
+    assert_eq!(code, "Failed", "{message}");
+    assert!(
+        file.exists(),
+        "the worker's file was deleted, yet the answer says: {message}"
+    );
+    let kept = record(&home);
+    assert_eq!(kept.get_text("machine"), Some("box"), "{kept:?}");
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!file.exists(), "the next remove left the worker's file");
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The `deleted` list of a refusal's detail.
+fn deleted_of(refusal: &layerfs_protocol::sdk::SdkRefusal) -> Vec<String> {
+    match refusal.detail.get("deleted") {
+        Some(SdkValue::List(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                SdkValue::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect(),
+        other => panic!("no detail.deleted ({other:?}): {}", refusal.message),
+    }
+}
+
+/// B1 (layerfs-project#373): once the worker's Remove deleted the Store's
+/// file, a refusal of the remove's last step (here the Store's folder in
+/// the home, which a read-only subfolder keeps from going) says what was
+/// deleted (`detail.deleted`, S2) and why the rest did not go, never that
+/// nothing was changed or that the Store was not removed.
+#[test]
+fn a_worker_stores_remove_whose_folder_cannot_go_names_what_was_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let file = paths::store_file(&root, "shop");
+    assert!(file.exists(), "the move left no file on box");
+    let stuck = paths::store_dir(&home, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = refusal(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!file.exists(), "the worker's Remove did not run");
+    let message = &removed.message;
+    assert_eq!(removed.code, "Failed", "{message}");
+    assert!(!message.contains("nothing was changed"), "{message}");
+    assert!(!message.contains("not removed"), "{message}");
+    assert!(message.contains("deleted on machine box"), "{message}");
+    assert_eq!(deleted_of(&removed), ["box"], "{message}");
+    let cause = removed.detail.get("cause");
+    assert!(
+        cause.and_then(|c| c.get_text("message")).is_some(),
+        "no detail.cause: {:?}",
+        removed.detail
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// #373 review F4 (B1's breadth): a remove that deleted the copy an
+/// earlier move left on another machine (`spare`), and was then refused by
+/// the Store's own worker (whose folder cannot go), says what it deleted
+/// (`detail.deleted`, S2), never that nothing was changed or that the Store
+/// was not removed. Once the folder can go, the next remove finishes.
+#[test]
+fn a_remove_refused_after_deleting_a_leftover_copy_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    // the copy an earlier move left on machine `spare`, served by a worker
+    // of its own
+    machine(&home, "spare", "lima", Some("running"));
+    let spare = tempdir("spare");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let guest = spare.clone();
+    std::thread::spawn(move || layerfs_api::worker::serve(listener, "k".to_owned(), guest));
+    write_record(
+        &paths::worker_record(&home, "spare"),
+        &SdkValue::map([("address", t(&address)), ("secret", t("k"))]),
+    )
+    .unwrap();
+    let copy = paths::store_file(&spare, "shop");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    let entry = SdkValue::map([
+        ("kind", t("store_copy")),
+        ("on", t("spare")),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    write_record(
+        &paths::store_record(&home, "shop"),
+        &home::with_field(record(&home), "leftovers", SdkValue::List(vec![entry])),
+    )
+    .unwrap();
+    // the Store's own worker cannot remove its folder
+    let stuck = paths::store_dir(&root, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = refusal(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!copy.exists(), "the leftover copy on spare was not deleted");
+    let message = &removed.message;
+    assert!(!message.contains("nothing was changed"), "{message}");
+    assert!(!message.contains("not removed"), "{message}");
+    assert!(message.contains("deleted on machine spare"), "{message}");
+    assert_eq!(deleted_of(&removed), ["spare"], "{message}");
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!paths::store_dir(&root, "shop").exists());
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(spare);
+}
+
+/// #373 review item 5 (S2): a Store on worker `box` whose record names the
+/// copy an earlier move left on the host, in the Store's folder in the
+/// home: the remove deletes the worker's file, then the Store's folder,
+/// the Store file first. A refusal of that folder's deletion (a read-only
+/// subfolder keeps it) after the host's copy went names both machines in
+/// `detail.deleted`, never the worker's alone. The next remove finishes.
+#[test]
+fn a_remove_refused_after_the_hosts_leftover_copy_went_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let host = layerfs_home::names::HOST_MACHINE;
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let copy = paths::store_file(&home, "shop");
+    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    let entry = SdkValue::map([
+        ("kind", t("store_copy")),
+        ("on", t(host)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    write_record(
+        &paths::store_record(&home, "shop"),
+        &home::with_field(record(&home), "leftovers", SdkValue::List(vec![entry])),
+    )
+    .unwrap();
+    let stuck = paths::store_dir(&home, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = refusal(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        !paths::store_file(&root, "shop").exists(),
+        "box kept its file"
+    );
+    assert!(!copy.exists(), "the host's leftover copy was not deleted");
+    let message = &removed.message;
+    assert_eq!(removed.code, "Failed", "{message}");
+    assert!(!message.contains("nothing was changed"), "{message}");
+    assert_eq!(deleted_of(&removed), ["box", host], "{message}");
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An ended restore's folder, `store/.restore-<tag>`, that names Store
+/// `store` (its `store-name` file, as `backup.restore` writes it) and holds
+/// a read-only subfolder no sweep can empty.
+fn stuck_restore_folder(home: &Path, tag: &str, store: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let staging = home.join("store").join(format!(".restore-{tag}"));
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("store-name"), store).unwrap();
+    std::fs::write(staging.join("lock"), b"").unwrap();
+    let stuck = staging.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("store.sqlite"), b"staged").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    staging
+}
+
+/// N3 (layerfs-project#373): `store remove` counts only the ended restore
+/// folders of its own Store (or of none named) against F6. A folder of
+/// Store `shop` that cannot go keeps `shop`; once it can, another Store's
+/// folder that cannot go does not hold the remove, and stays.
+#[test]
+fn a_remove_is_held_only_by_its_own_stores_restore_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    let entry = SdkValue::map([
+        ("kind", t("restore_staging")),
+        ("on", t(layerfs_home::names::HOST_MACHINE)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    let path = paths::store_record(&home, "shop");
+    let leftovers = SdkValue::List(vec![entry]);
+    write_record(
+        &path,
+        &home::with_field(record(&home), "leftovers", leftovers),
+    )
+    .unwrap();
+    let mine = stuck_restore_folder(&home, "mine", "shop");
+    let theirs = stuck_restore_folder(&home, "theirs", "other");
+    let open = |staging: &Path| {
+        std::fs::set_permissions(
+            staging.join("stuck"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap()
+    };
+    let held = call(&home, "store.remove", &[("store", t("shop"))]);
+    open(&mine);
+    let (code, message) = held.expect_err("a folder of shop's own was left, yet shop went");
+    assert_eq!(code, "Failed", "{message}");
+    assert!(paths::store_dir(&home, "shop").exists(), "{message}");
+    // what is left of a folder still names its Store and keeps its lock
+    // (#373 review item 6), so it still holds only its own Store's remove
+    assert!(
+        mine.join("store-name").is_file(),
+        "shop's folder lost its name"
+    );
+    assert!(mine.join("lock").is_file(), "shop's folder lost its lock");
+    assert!(
+        theirs.join("store-name").is_file(),
+        "the other folder lost its name"
+    );
+    let removed = call(&home, "store.remove", &[("store", t("shop"))]);
+    open(&theirs);
+    removed.unwrap_or_else(|(code, message)| {
+        panic!("another Store's restore folder held shop's remove: {code}: {message}")
+    });
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(!mine.exists(), "shop's own restore folder stayed");
+    assert!(
+        theirs.join("stuck").join("store.sqlite").exists(),
+        "the other Store's folder lost its bytes"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// #373 review item 6: an ended restore folder that names no Store (a
+/// restore cut short between its lock and its `store-name` file, under the
+/// home lock and before any download) holds no Store's remove: it is swept
+/// and logged like any other, and one that cannot go stays for the next
+/// sweep, but `shop`'s remove goes on.
+#[test]
+fn a_restore_folder_naming_no_store_holds_no_remove() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    let entry = SdkValue::map([
+        ("kind", t("restore_staging")),
+        ("on", t(layerfs_home::names::HOST_MACHINE)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    write_record(
+        &paths::store_record(&home, "shop"),
+        &home::with_field(record(&home), "leftovers", SdkValue::List(vec![entry])),
+    )
+    .unwrap();
+    let nameless = stuck_restore_folder(&home, "nameless", "shop");
+    std::fs::remove_file(nameless.join("store-name")).unwrap();
+    let removed = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(
+        nameless.join("stuck"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    removed.unwrap_or_else(|(code, message)| {
+        panic!("a restore folder naming no Store held shop's remove: {code}: {message}")
+    });
+    assert!(!paths::store_dir(&home, "shop").exists());
+    assert!(
+        nameless.join("stuck").join("store.sqlite").exists(),
+        "the folder that stayed lost its bytes"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }

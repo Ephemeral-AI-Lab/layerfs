@@ -87,3 +87,20 @@ fn an_entity_lock_excludes_a_second_holder_until_dropped() {
     entity::take(&path, Duration::ZERO, "Store app was held").unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn op_last_op_and_unowned_clear_ownership_and_build_summary() {
+    let op = Op::begin("machine.start", "boot", SdkValue::Null).unwrap();
+    assert!(op.owner_alive());
+    let unowned = op.clone().as_uncertain().unowned();
+    assert!(!unowned.owner_alive());
+    assert!(unowned.uncertain());
+    assert_eq!(unowned.standing(), Standing::Unresolved);
+
+    let last = unowned.last_op("stopped", 12345);
+    assert_eq!(last.get_text("name"), Some("machine.start"));
+    assert_eq!(last.get_text("phase"), Some("boot"));
+    assert_eq!(last.get_int("at"), Some(12345));
+    assert_eq!(last.get_text("outcome"), Some("stopped"));
+    assert!(last.get("uncertain").is_none(), "{last:?}");
+}

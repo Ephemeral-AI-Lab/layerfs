@@ -352,6 +352,7 @@ impl Finished {
 fn commit(service: Arc<Service>, token: WorkspaceToken) -> JoinHandle<Finished> {
     thread::spawn(move || {
         let request = Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,

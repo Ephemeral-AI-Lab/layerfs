@@ -1,0 +1,564 @@
+//! Forward settlement for interrupted `project.init`, idempotent convergence,
+//! worker pre-creation removal, and `init_staged` leftovers (#225 Step 7).
+use super::worker::{
+    call, home_with_box, init_args, move_store_file, place_store, serve, t, tempdir,
+};
+use layerfs_api::home::{self, paths, write_record};
+use layerfs_content::filesystem::{profile_id, scope_for_seed};
+use layerfs_content::ObjectId;
+use layerfs_history::{HistoryName, LayerStackId, NamedSnapshot, StackInitialization};
+use layerfs_home::record::intent::{Op, FIELD};
+use layerfs_protocol::sdk::{unhex, SdkValue};
+use layerfs_store::admin::open::args::OpenArgs;
+use layerfs_store::admin::open::service::with_service;
+use layerfs_store::admin::record::settle::{leftovers, Kind};
+use layerfs_store::admin::record::store::StoreRecord;
+use layerfs_store::data::project::record::project::ProjectRecord;
+use layerfs_store::data::project::record::restored::complete;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn ok(home: &Path, name: &str, args: SdkValue) -> SdkValue {
+    call(home, name, args, &mut |_| {}).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+fn ok_pairs(home: &Path, name: &str, pairs: &[(&str, SdkValue)]) -> SdkValue {
+    let args = SdkValue::Map(
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    );
+    ok(home, name, args)
+}
+
+fn call_pairs(
+    home: &Path,
+    name: &str,
+    pairs: &[(&str, SdkValue)],
+) -> Result<SdkValue, (String, String)> {
+    let args = SdkValue::Map(
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    );
+    call(home, name, args, &mut |_| {})
+}
+
+fn root_of_hex(root_hex: &str) -> ObjectId {
+    let bytes = unhex(root_hex).expect("hex root id");
+    ObjectId::from_bytes(&bytes).expect("32-byte object id")
+}
+
+fn dead_init_op(args: SdkValue) -> SdkValue {
+    let op = Op::begin("project.init", "install", args)
+        .expect("begin op")
+        .as_uncertain();
+    home::with_field(op.to_record().clone(), "owner", SdkValue::Null)
+}
+
+fn write_torn_init_record(home: &Path, store: &str, project: &str, args: SdkValue) {
+    let dir = paths::project_dir(home, store, project);
+    home::private_dir(&dir).unwrap();
+    let rec = SdkValue::map([("name", t(project)), (FIELD, dead_init_op(args))]);
+    write_record(&paths::project_record(home, store, project), &rec).unwrap();
+}
+
+fn create_stack_without_main(
+    open: &OpenArgs,
+    project: &str,
+    root: ObjectId,
+    seed: [u8; 16],
+) -> LayerStackId {
+    let stack_id = LayerStackId::from_authority(seed);
+    let name = HistoryName::new(project).expect("valid history name");
+    let mut scope_seed = [0u8; 32];
+    scope_seed[..16].copy_from_slice(&seed);
+    with_service(open, |service| {
+        service
+            .store
+            .history()
+            .initialize_layerstack(&StackInitialization {
+                stack: stack_id,
+                name,
+                scope: scope_for_seed(scope_seed).object(),
+                profile: profile_id(),
+                genesis_root: root,
+                logical: 0,
+            })
+            .expect("initialize_layerstack");
+        Ok(())
+    })
+    .expect("with_service initialize_layerstack");
+    layerfs_api::close_idle(Duration::ZERO);
+    stack_id
+}
+
+fn has_main_branch(open: &OpenArgs, project: &str) -> bool {
+    let p_name = HistoryName::new(project).unwrap();
+    let main_name = HistoryName::new("main").unwrap();
+    let found = with_service(open, |service| {
+        let res = service
+            .store
+            .published(|h| h.branch_snapshot_named(&p_name, &main_name))
+            .expect("branch_snapshot_named");
+        Ok(matches!(res, NamedSnapshot::Found(_)))
+    })
+    .unwrap();
+    layerfs_api::close_idle(Duration::ZERO);
+    found
+}
+
+fn setup_local_home(tag: &str) -> (PathBuf, PathBuf, ObjectId) {
+    let home = tempdir(&format!("{tag}-home"));
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    home::open(&home).unwrap();
+    ok_pairs(&home, "store.create", &[("name", t("shop"))]);
+    let seed_dir = tempdir(&format!("{tag}-seed"));
+    std::fs::write(seed_dir.join("seed.txt"), b"seed\n").unwrap();
+    let seeded = ok(&home, "project.init", init_args("shop/seed", &seed_dir));
+    let root = root_of_hex(seeded.get_text("root").expect("seed root"));
+    layerfs_api::close_idle(Duration::ZERO);
+    (home, seed_dir, root)
+}
+
+#[test]
+fn local_sqlite_reads_never_settle_while_writes_forward_fork_and_converge() {
+    let (home, seed_dir, empty_root) = setup_local_home("local-settle");
+    let store_record = StoreRecord::of(&home, "shop").unwrap();
+    let open = OpenArgs::of_record(&home, "shop", &store_record).unwrap();
+
+    // Case 1: Store holds stack without `main` + dead `project.init` op.
+    let api_dir = tempdir("local-settle-api");
+    std::fs::write(api_dir.join("a.txt"), b"a\n").unwrap();
+    let stack_id = create_stack_without_main(&open, "api", empty_root, [1u8; 16]);
+    write_torn_init_record(
+        &home,
+        "shop",
+        "api",
+        SdkValue::map([("folder", t(&api_dir.display().to_string()))]),
+    );
+
+    // R4: read calls must not settle or fork `main`.
+    let got = ok_pairs(&home, "project.get", &[("project", t("shop/api"))]);
+    assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
+    assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
+    let listed = ok_pairs(&home, "project.list", &[("store", t("shop"))]);
+    assert!(listed.get("items").is_some(), "{listed:?}");
+    let export_dir = tempdir("local-settle-export").join("out");
+    let _ = call_pairs(
+        &home,
+        "project.export",
+        &[
+            ("project", t("shop/api")),
+            ("destination", t(&export_dir.display().to_string())),
+        ],
+    );
+    let _ = call_pairs(&home, "branch.list", &[("project", t("shop/api"))]);
+    let _ = ok_pairs(&home, "store.doctor", &[("store", t("shop"))]);
+    let _ = ok_pairs(&home, "project.doctor", &[("project", t("shop/api"))]);
+    assert!(
+        ProjectRecord::read(&home, "shop", "api")
+            .unwrap()
+            .unwrap()
+            .op()
+            .is_some(),
+        "reads must leave dead init op intact"
+    );
+    assert!(!has_main_branch(&open, "api"), "reads must not fork main");
+
+    // Write call (`branch.fork`) settles forward: forks `main`, completes record, drops `op`.
+    let forked = ok_pairs(
+        &home,
+        "branch.fork",
+        &[("project", t("shop/api")), ("name", t("feat"))],
+    );
+    assert!(forked.get_text("commit").is_some(), "{forked:?}");
+    assert!(has_main_branch(&open, "api"), "write forked missing main");
+    let rec = ProjectRecord::read(&home, "shop", "api").unwrap().unwrap();
+    assert!(rec.op().is_none(), "settled record cleared op");
+    assert!(complete(&rec), "settled record has manifest and installed");
+
+    // R2+R6: re-running `project.init` with same folder converges to `unchanged: true`;
+    // different folder or retired stack refuses `Exists`.
+    let same = ok(&home, "project.init", init_args("shop/api", &api_dir));
+    assert_eq!(
+        same.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{same:?}"
+    );
+    assert_eq!(same.get_text("outcome"), Some("unchanged"), "{same:?}");
+
+    let other_dir = tempdir("local-settle-other");
+    std::fs::write(other_dir.join("other.txt"), b"x\n").unwrap();
+    let diff = call(
+        &home,
+        "project.init",
+        init_args("shop/api", &other_dir),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(diff.0, "Exists", "{diff:?}");
+
+    // Delete stack in Store behind home's back -> retired/deleted project still refuses `Exists`.
+    with_service(&open, |service| {
+        service.store.history().remove_layerstack(stack_id).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    layerfs_api::close_idle(Duration::ZERO);
+    let retired = call(
+        &home,
+        "project.init",
+        init_args("shop/api", &api_dir),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(retired.0, "Exists", "{retired:?}");
+
+    // Case 2: Store holds NO stack + dead `project.init` op -> reads keep entry, write removes it.
+    let ghost_dir = tempdir("local-settle-ghost");
+    std::fs::write(ghost_dir.join("g.txt"), b"g\n").unwrap();
+    write_torn_init_record(
+        &home,
+        "shop",
+        "ghost",
+        SdkValue::map([("folder", t(&ghost_dir.display().to_string()))]),
+    );
+    let _ = ok_pairs(&home, "project.get", &[("project", t("shop/ghost"))]);
+    assert!(paths::project_dir(&home, "shop", "ghost").exists());
+    // `project.init` cleans the dead absent-stack entry and initializes cleanly.
+    let created = ok(&home, "project.init", init_args("shop/ghost", &ghost_dir));
+    assert_eq!(created.get_text("outcome"), Some("created"), "{created:?}");
+
+    for d in [
+        &home,
+        &seed_dir,
+        &api_dir,
+        &other_dir,
+        &ghost_dir,
+        export_dir.parent().unwrap(),
+    ] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn worker_sqlite_skips_precreate_on_failure_and_settles_missing_main() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_box("wk-settle-home", &listener);
+    let root = tempdir("wk-settle-root");
+    serve(listener, &root);
+
+    ok_pairs(&home, "store.create", &[("name", t("shop"))]);
+    let seed_dir = tempdir("wk-settle-seed");
+    std::fs::write(seed_dir.join("seed.txt"), b"s\n").unwrap();
+    let seeded = ok(&home, "project.init", init_args("shop/seed", &seed_dir));
+    let empty_root = root_of_hex(seeded.get_text("root").expect("seed root"));
+    layerfs_api::close_idle(Duration::ZERO);
+
+    move_store_file(&home, &root, "shop");
+    place_store(&home, "shop", "box");
+
+    // 1) Pre-creation fix: colliding init in worker fails BEFORE creating `<root>/store/shop/project/taken/`.
+    let worker_store = StoreRecord::of(&home, "shop").unwrap();
+    let worker_open = OpenArgs::in_root(&root, "shop", Some(worker_store.to_record().clone()));
+    let _ = create_stack_without_main(&worker_open, "taken", empty_root, [2u8; 16]);
+    let taken_dir = tempdir("wk-taken-src");
+    std::fs::write(taken_dir.join("t.txt"), b"t\n").unwrap();
+    let refused = call(
+        &home,
+        "project.init",
+        init_args("shop/taken", &taken_dir),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(refused.0, "Exists", "{refused:?}");
+    assert!(
+        !paths::project_dir(&root, "shop", "taken").exists(),
+        "worker must not pre-create project entry directory before Store commit"
+    );
+
+    // 2) Worker torn `project.init`: Store holds stack `torn` without `main`, caller holds dead op + staged copy.
+    let _ = create_stack_without_main(&worker_open, "torn", empty_root, [3u8; 16]);
+    let torn_dir = tempdir("wk-torn-src");
+    std::fs::write(torn_dir.join("w.txt"), b"w\n").unwrap();
+    let copy_id = "0102030405060708090a0b0c0d0e0f10";
+    let staged_dir = root.join("incoming").join(format!("init-{copy_id}"));
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    std::fs::write(staged_dir.join("w.txt"), b"w\n").unwrap();
+    write_torn_init_record(
+        &home,
+        "shop",
+        "torn",
+        SdkValue::map([
+            ("folder", t(&torn_dir.display().to_string())),
+            ("copy", t(copy_id)),
+            ("machine", t("box")),
+        ]),
+    );
+
+    // R4: reads do not settle or delete staged copy.
+    let got = ok_pairs(&home, "project.get", &[("project", t("shop/torn"))]);
+    assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
+    assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
+    assert!(!has_main_branch(&worker_open, "torn"));
+    assert!(staged_dir.is_dir());
+
+    // Write (`branch.fork`) settles via `project.settle`, forks `main`, completes caller & worker records, and cleans staged copy.
+    let forked = ok_pairs(
+        &home,
+        "branch.fork",
+        &[("project", t("shop/torn")), ("name", t("work"))],
+    );
+    assert!(forked.get_text("commit").is_some(), "{forked:?}");
+    assert!(has_main_branch(&worker_open, "torn"));
+    assert!(!staged_dir.exists(), "settle discarded unheld staged copy");
+    let rec = ProjectRecord::read(&home, "shop", "torn").unwrap().unwrap();
+    assert!(rec.op().is_none());
+    assert!(complete(&rec));
+    assert!(paths::project_record(&root, "shop", "torn").is_file());
+
+    // R2+R6 convergence over worker route.
+    let same = ok(&home, "project.init", init_args("shop/torn", &torn_dir));
+    assert_eq!(
+        same.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{same:?}"
+    );
+    let other_dir = tempdir("wk-torn-other");
+    std::fs::write(other_dir.join("o.txt"), b"o\n").unwrap();
+    let diff = call(
+        &home,
+        "project.init",
+        init_args("shop/torn", &other_dir),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(diff.0, "Exists", "{diff:?}");
+
+    for d in [&home, &root, &seed_dir, &taken_dir, &torn_dir, &other_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// B1: a host caller died while the worker's Init reads its copy. Settling
+/// is refused `Busy` and keeps the `op` and the copy while the copy is
+/// held; once the Init lets go, the next write settles the project as
+/// present.
+#[test]
+fn worker_settle_refuses_busy_while_the_init_holds_its_copy() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_box("wk-held-home", &listener);
+    let root = tempdir("wk-held-root");
+    serve(listener, &root);
+
+    ok_pairs(&home, "store.create", &[("name", t("shop"))]);
+    let seed_dir = tempdir("wk-held-seed");
+    std::fs::write(seed_dir.join("seed.txt"), b"s\n").unwrap();
+    let seeded = ok(&home, "project.init", init_args("shop/seed", &seed_dir));
+    let empty_root = root_of_hex(seeded.get_text("root").expect("seed root"));
+    layerfs_api::close_idle(Duration::ZERO);
+    move_store_file(&home, &root, "shop");
+    place_store(&home, "shop", "box");
+
+    let worker_store = StoreRecord::of(&home, "shop").unwrap();
+    let worker_open = OpenArgs::in_root(&root, "shop", Some(worker_store.to_record().clone()));
+    let _ = create_stack_without_main(&worker_open, "held", empty_root, [4u8; 16]);
+    let src = tempdir("wk-held-src");
+    std::fs::write(src.join("h.txt"), b"h\n").unwrap();
+    let copy_id = "1112131415161718191a1b1c1d1e1f20";
+    let staged_dir = root.join("incoming").join(format!("init-{copy_id}"));
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    std::fs::write(staged_dir.join("h.txt"), b"h\n").unwrap();
+    write_torn_init_record(
+        &home,
+        "shop",
+        "held",
+        SdkValue::map([
+            ("folder", t(&src.display().to_string())),
+            ("copy", t(copy_id)),
+            ("machine", t("box")),
+        ]),
+    );
+
+    // the worker's Init holds its copy as it reads it
+    let hold = layerfs_store::data::project::init::staged::hold(&staged_dir)
+        .unwrap()
+        .expect("the copy is free before the test holds it");
+    let busy = call_pairs(
+        &home,
+        "branch.fork",
+        &[("project", t("shop/held")), ("name", t("work"))],
+    )
+    .unwrap_err();
+    assert_eq!(busy.0, "Busy", "{busy:?}");
+    let rec = ProjectRecord::read(&home, "shop", "held").unwrap().unwrap();
+    assert!(
+        rec.op().is_some(),
+        "a held copy keeps the Init's op: {rec:?}"
+    );
+    assert!(staged_dir.is_dir(), "a held copy is not discarded");
+    let sr = StoreRecord::of(&home, "shop").unwrap();
+    assert!(
+        leftovers(&sr).iter().all(|l| l.kind != Kind::InitStaged),
+        "a held copy is no leftover: {:?}",
+        leftovers(&sr)
+    );
+
+    drop(hold);
+    let forked = ok_pairs(
+        &home,
+        "branch.fork",
+        &[("project", t("shop/held")), ("name", t("work"))],
+    );
+    assert!(forked.get_text("commit").is_some(), "{forked:?}");
+    let rec = ProjectRecord::read(&home, "shop", "held").unwrap().unwrap();
+    assert!(rec.op().is_none());
+    assert!(complete(&rec));
+    assert!(!staged_dir.exists(), "the released copy is discarded");
+
+    for d in [&home, &root, &seed_dir, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// D2: settling on the lease path reads records only. Ten leases of a
+/// Store whose dead compaction ran on machine `box` open no connection to
+/// its worker (a count, not a timing); the `op` stays, blocking nothing.
+#[test]
+fn leases_ask_no_worker_about_a_dead_compaction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_box("d2-home", &listener);
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&dials);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let op = SdkValue::map([
+        ("id", t("op-dead")),
+        ("name", t("store.compact")),
+        ("phase", t("build")),
+        ("args", SdkValue::Null),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("started", SdkValue::Int(1)),
+        ("updated", SdkValue::Int(1)),
+        ("uncertain", SdkValue::Bool(true)),
+    ]);
+    let record = SdkValue::map([
+        ("name", t("shop")),
+        ("kind", t("sqlite")),
+        ("machine", t("box")),
+        ("op", op),
+    ]);
+    home::private_dir(&paths::store_dir(&home, "shop")).unwrap();
+    write_record(&paths::store_record(&home, "shop"), &record).unwrap();
+    for _ in 0..10 {
+        let kept = layerfs_store::admin::record::settle::settle_dead(&home, "shop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kept.op().map(|op| op.id().to_owned()).as_deref(),
+            Some("op-dead")
+        );
+    }
+    assert_eq!(dials.load(Ordering::SeqCst), 0, "a lease asked the worker");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn seed_init_staged(home: &Path, root: &Path, project: &str, copy: &str) -> PathBuf {
+    let dir = root.join("incoming").join(format!("init-{copy}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("staged.txt"), b"staged\n").unwrap();
+    let rec_path = paths::store_record(home, "shop");
+    let rec = home::read_record(&rec_path).unwrap().unwrap();
+    let entry = SdkValue::map([
+        ("kind", t("init_staged")),
+        ("on", t("box")),
+        ("by", t(copy)),
+        ("at", SdkValue::Int(1_700_000_000_000)),
+        ("project", t(project)),
+        ("copy", t(copy)),
+    ]);
+    let next = home::with_field(rec, "leftovers", SdkValue::List(vec![entry]));
+    write_record(&rec_path, &next).unwrap();
+    dir
+}
+
+#[test]
+fn init_staged_leftover_doctor_read_only_and_cleaned_by_delete_compact_move_and_remove() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_box("staged-clean-home", &listener);
+    let root = tempdir("staged-clean-root");
+    serve(listener, &root);
+
+    ok_pairs(&home, "store.create", &[("name", t("shop"))]);
+    layerfs_api::close_idle(Duration::ZERO);
+    move_store_file(&home, &root, "shop");
+    place_store(&home, "shop", "box");
+
+    // 1) Read-only `store.get` reports `init_staged` without deleting, then `project.delete` cleans it.
+    let copy1 = seed_init_staged(&home, &root, "p1", "1111111111111111");
+    let got = ok_pairs(&home, "store.get", &[("store", t("shop"))]);
+    let leftovers_view = format!("{:?}", got.get("leftovers"));
+    assert!(
+        leftovers_view.contains("init_staged") && leftovers_view.contains("1111111111111111"),
+        "{got:?}"
+    );
+    assert!(
+        copy1.is_dir(),
+        "read-only store.get must never remove staged leftovers"
+    );
+    // B8: no entry was removed, so the delete answers its refusal
+    let del = call_pairs(&home, "project.delete", &[("project", t("shop/p1"))]).unwrap_err();
+    assert_eq!(del.0, "NotFound", "{del:?}");
+    assert!(
+        !copy1.exists(),
+        "project.delete cleaned init_staged: {del:?}"
+    );
+    let sr = StoreRecord::of(&home, "shop").unwrap();
+    assert!(leftovers(&sr).is_empty(), "{:?}", leftovers(&sr));
+
+    // 2) `store.compact` cleans `init_staged`.
+    let copy2 = seed_init_staged(&home, &root, "p2", "2222222222222222");
+    let _ = ok_pairs(&home, "store.compact", &[("store", t("shop"))]);
+    assert!(!copy2.exists(), "store.compact cleaned init_staged");
+    let sr = StoreRecord::of(&home, "shop").unwrap();
+    assert!(leftovers(&sr).iter().all(|l| l.kind != Kind::InitStaged));
+
+    // 3) `store.move` cleans `init_staged`.
+    let copy3 = seed_init_staged(&home, &root, "p3", "3333333333333333");
+    let _ = ok_pairs(
+        &home,
+        "store.move",
+        &[
+            ("store", t("shop")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ],
+    );
+    assert!(!copy3.exists(), "store.move cleaned init_staged");
+    let sr = StoreRecord::of(&home, "shop").unwrap();
+    assert!(leftovers(&sr).iter().all(|l| l.kind != Kind::InitStaged));
+
+    // Move back to worker, seed copy4, and verify `store.remove` cleans `init_staged` too.
+    let _ = ok_pairs(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let copy4 = seed_init_staged(&home, &root, "p4", "4444444444444444");
+    let _ = ok_pairs(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!copy4.exists(), "store.remove cleaned init_staged");
+
+    for d in [&home, &root] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

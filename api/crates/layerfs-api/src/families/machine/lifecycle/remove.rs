@@ -1,7 +1,7 @@
 //! `machine.remove`: delete a VM machine and its disk; of a machine of a
 //! platform removed in 2.0 only the record goes.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 #[cfg(feature = "machine")]
 use crate::dispatch::Context;
 use crate::dispatch::Form;
@@ -24,7 +24,8 @@ pub(crate) const CALL: Call = call(
     "delete a VM machine and its disk",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[phase("check"), phase("delete").commit()]);
 
 /// Runs `machine.remove`: `{ phase, done, total }` events, phases `check`
 /// and `delete`. The machine's own PostgreSQL addresses go with it.

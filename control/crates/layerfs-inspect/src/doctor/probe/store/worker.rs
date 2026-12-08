@@ -8,6 +8,7 @@ use layerfs_home::reply::values::map_of;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::identity::{self, Identity};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// The bounded schema cut used by the doctor and live status.
@@ -53,6 +54,16 @@ pub fn in_worker(
     args: SdkValue,
     events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
 ) -> Outcome {
+    in_worker_cancellable(root, args, &AtomicBool::new(false), events)
+}
+
+/// [`in_worker`] with an explicit cancellation flag for `verify`.
+pub fn in_worker_cancellable(
+    root: &Path,
+    args: SdkValue,
+    cancelled: &AtomicBool,
+    events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
+) -> Outcome {
     let name = args
         .get_text("store")
         .ok_or_else(|| refused("InvalidInput", "store required"))?;
@@ -82,7 +93,7 @@ pub fn in_worker(
             .map_err(|_| refused("InvalidInput", "cursor width"))?,
     };
     if cut == Some(verify::CUT) {
-        return verify::in_worker(root, &args, &identity, events);
+        return verify::in_worker_cancellable(root, &args, &identity, cancelled, events);
     }
     let heads = args.get("heads") == Some(&SdkValue::Bool(true));
     Ok(shallow(&paths::store_file(root, name), &identity, heads))

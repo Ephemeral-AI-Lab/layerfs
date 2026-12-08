@@ -52,7 +52,7 @@ pub fn history(error: HistoryError) -> SdkRefusal {
         HistoryError::NotInHistory(_) => "NotInHistory",
         HistoryError::Busy => "Busy",
         HistoryError::MountsActive(_) => "MountsActive",
-        HistoryError::BusyOp(_) => "Busy",
+        HistoryError::BusyOp(_) | HistoryError::BusyWorkingRows(_) => "Busy",
         HistoryError::Unresolved(_) => "Unresolved",
         HistoryError::Capacity(_) => "Capacity",
         HistoryError::NameTaken(_) => "NameTaken",
@@ -61,6 +61,7 @@ pub fn history(error: HistoryError) -> SdkRefusal {
         HistoryError::Exists(_) => "Exists",
         HistoryError::StaleStore => "StaleStore",
         HistoryError::Unsupported(_) => "Unsupported",
+        HistoryError::Stopped => "Stopped",
         HistoryError::UnknownOutcome | HistoryError::UnknownOutcomeOp(_) => "Unknown",
         _ => "Failed",
     };

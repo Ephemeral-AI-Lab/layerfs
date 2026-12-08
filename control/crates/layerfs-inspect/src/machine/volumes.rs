@@ -27,6 +27,14 @@ pub fn section(home: &Path, name: &str) -> layerfs_protocol::sdk::SdkValue {
         }
         _ => return SdkValue::Null,
     };
+    if record.removed().is_some()
+        || record.nameless()
+        || record.op().is_some_and(|op| {
+            op.owner_alive() || op.name() == layerfs_machine::record::machine::CREATE
+        })
+    {
+        return SdkValue::Null;
+    }
     let Ok(spec) = layerfs_machine::machine_provider_spec(home, &record) else {
         return SdkValue::Null;
     };

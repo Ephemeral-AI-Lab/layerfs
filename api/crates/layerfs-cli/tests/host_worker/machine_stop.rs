@@ -122,7 +122,10 @@ fn stop_fences_warm_sdk_and_new_cli_calls_until_explicit_start() {
     state(&home, "enabled", "ready");
     assert_ne!(home.ping().get("generation"), Some(&gen));
     assert_eq!(cli(&home, &read).ok(), expected);
-    assert_eq!(proof::commits(&home), history);
+    // read through the CLI, as the worker runs: `proof::commits` reads in
+    // this process, whose idle Store lease would hold the CLI's stop
+    let after = cli(&home, &["commit", "list", "shop/api", "main"]).ok();
+    assert_eq!(after.get("items"), history.get("items"), "{after:?}");
     cli(&home, &stop).ok();
 }
 
@@ -147,17 +150,37 @@ fn force_reconciles_only_the_gone_owners_uncertain_stop() {
         ]);
         let pending = with_field(stopped.clone(), "op", intent);
         write_record(&path, &pending).unwrap();
-        cli(&home, &["machine", "start", HOST_MACHINE]).refused("Unresolved");
-        cli(&home, &["machine", "stop", HOST_MACHINE]).refused("Unresolved");
-        assert_eq!(read_record(&path).unwrap().unwrap(), pending);
-        let mut force = cli(&home, &["machine", "stop", HOST_MACHINE, "--force"]);
         if operation == "machine.stop" {
-            force.ok();
+            cli(&home, &["machine", "stop", HOST_MACHINE, "--force"]).ok();
             let resolved = read_record(&path).unwrap().unwrap();
             assert_eq!(resolved.get_text("state"), Some("stopped"));
             assert!(resolved.get("op").is_none());
+            let last = resolved.get("last_op").expect("last_op");
+            assert_eq!(last.get_text("name"), Some("machine.stop"));
+            assert_eq!(last.get_text("phase"), Some("stop"));
+            assert_eq!(last.get_text("outcome"), Some("stopped"));
+
+            write_record(&path, &pending).unwrap();
+            cli(&home, &["machine", "stop", HOST_MACHINE]).ok();
+            let resolved = read_record(&path).unwrap().unwrap();
+            assert_eq!(resolved.get_text("state"), Some("stopped"));
+            assert!(resolved.get("op").is_none());
+            assert_eq!(
+                resolved.get("last_op").and_then(|v| v.get_text("name")),
+                Some("machine.stop")
+            );
+
+            write_record(&path, &pending).unwrap();
+            cli(&home, &["machine", "start", HOST_MACHINE]).ok();
+            let started = read_record(&path).unwrap().unwrap();
+            assert_eq!(started.get_text("state"), Some("enabled"));
+            assert!(started.get("op").is_none());
+            cli(&home, &["machine", "stop", HOST_MACHINE]).ok();
         } else {
-            force.refused("Unresolved");
+            cli(&home, &["machine", "start", HOST_MACHINE]).refused("Unresolved");
+            cli(&home, &["machine", "stop", HOST_MACHINE]).refused("Unresolved");
+            assert_eq!(read_record(&path).unwrap().unwrap(), pending);
+            cli(&home, &["machine", "stop", HOST_MACHINE, "--force"]).refused("Unresolved");
             assert_eq!(read_record(&path).unwrap().unwrap(), pending);
         }
     }

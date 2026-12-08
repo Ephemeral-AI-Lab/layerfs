@@ -14,8 +14,9 @@
 //! with the record write that ends it: `running`; broken `outdated` or
 //! `not_answering` when the worker it started is not one this build may
 //! use; broken `failed` when its provider refused. A lost reply keeps the
-//! `op`, uncertain, and `machine get <m> --with live` settles it. A worker
-//! of another build is never replaced by a start over it (ruling R2).
+//! `op`, uncertain (unowned), and the next machine write settles it into
+//! `last_op` (`machine get <m> --with live` preserves `op`). A worker of
+//! another build is never replaced by a start over it (ruling R2).
 use super::progress::Phases;
 use super::stop::CHECK;
 use crate::platform::{self as adapters, Code, HostOs, Platform, Route};
@@ -24,7 +25,7 @@ use crate::record::adapter_spec::{
 };
 use crate::record::machine::{MachineRecord, START};
 use crate::route::{self, Endpoint};
-use crate::status::state::{replace_worker, settle};
+use crate::status::state::replace_worker;
 use crate::Related;
 use layerfs_home::lock::home;
 use layerfs_home::record::intent::Op;
@@ -64,6 +65,7 @@ pub(super) fn bring_up(
     related: Related,
     events: &mut Events<'_>,
 ) -> Result<bool> {
+    super::settle::touch_with(home, name, Some((events, "bundle")))?;
     let record = machine_of(home, name)?;
     let kind = record.platform()?;
     if kind.route(HostOs::current()) == Route::InProcess {
@@ -73,11 +75,12 @@ pub(super) fn bring_up(
         return Ok(false);
     }
     let _start = start_lock(home, name)?;
+    super::settle::touch_with(home, name, Some((events, "bundle")))?;
     // another process may have started it, or removed it, meanwhile
     let record = machine_of(home, name)?;
     match answers(home, name, &record, related)? {
         Answer::Ready => return Ok(false),
-        Answer::Silent(silent) => not_running(home, name, &record, related, silent)?,
+        Answer::Silent(silent) => not_running(home, name, &record, related, silent, events)?,
         Answer::Unrecorded => {}
     }
     start(home, name, &record, related, events)
@@ -141,10 +144,13 @@ fn not_running(
     record: &MachineRecord,
     related: Related,
     silent: SdkRefusal,
+    events: &mut Events<'_>,
 ) -> Result<()> {
     let spec =
         record::provider_spec(home, record).map_err(|r| related.nameless_fix(home, name, r))?;
-    let said = match adapters::provider_within(&spec, Instant::now() + CHECK) {
+    let said = match events.run_alive("bundle", || {
+        adapters::provider_within(&spec, Instant::now() + CHECK)
+    })? {
         Ok(status) if status.state != adapters::State::Running => return Ok(()),
         Ok(_) => format!("it runs and its worker does not answer: {}", silent.message),
         Err(error) => {
@@ -275,22 +281,30 @@ fn start(
             let _lock = home::take(home).map_err(Ended::Before)?;
             record_socket(home, name, &socket).map_err(Ended::Before)?;
         }
+        phases.checkpoint("bundle", name).map_err(Ended::Before)?;
         if loads {
             op = enter(home, name, op.clone(), "image", &mut phases).map_err(Ended::Before)?;
             let image = crate::setup::default_image::docker_default(home).map_err(Ended::Before)?;
             spec.os_image = Some(image);
+            phases.checkpoint("image", name).map_err(Ended::Before)?;
         }
         // A new worker must replace a stopped one: its fresh incarnation
         // would mark every intent the old worker still serves dead. Stop it
         // and confirm the provider and its endpoint are gone; a start that
         // cannot confirm mints no token and settles nothing.
         stop_old(home, name, &spec).map_err(Ended::Before)?;
+        let pre_boot = if loads { "image" } else { "bundle" };
+        phases.checkpoint(pre_boot, name).map_err(Ended::Before)?;
         // Persist the ordered token before the worker exists, so the worker
         // serves with a value that is already durable in the home record.
         let incarnation = mint_incarnation(home, name).map_err(Ended::Before)?;
         spec.incarnation = Some(incarnation);
         op = enter(home, name, op.clone(), "boot", &mut phases).map_err(Ended::Before)?;
-        let Some(running) = adapters::start(&spec, &bundle).map_err(Ended::Provider)? else {
+        let Some(running) = phases
+            .run_alive("boot", || adapters::start(&spec, &bundle))
+            .map_err(Ended::Before)?
+            .map_err(Ended::Provider)?
+        else {
             return Ok(None);
         };
         let unready = |reason, refusal| Ended::Unready(Box::new(running.clone()), reason, refusal);
@@ -325,7 +339,13 @@ fn start(
             Ok(false)
         }
         Err(Ended::Before(refusal)) => {
-            record::update(home, name, MachineRecord::without_op)?;
+            record::update(home, name, |record| {
+                if refusal.code == "Stopped" {
+                    record.with_last_op(&op, "stopped", layerfs_home::disk::now_ms())
+                } else {
+                    record.without_op()
+                }
+            })?;
             Err(refusal)
         }
         Err(Ended::Unready(running, reason, refusal)) => {
@@ -338,12 +358,15 @@ fn start(
         }
         // a lost reply: what the provider did is not known
         Err(Ended::Provider(error)) if error.code == Code::Unknown => {
-            let op = op.as_uncertain();
+            let op = op.as_uncertain().unowned();
             record::update(home, name, |record| {
                 (record.with_op(&op)).with("error", SdkValue::text(&error.message))
             })?;
             op.log_uncertain(home, "machine", name, &error.message);
-            Err(with_fix(refusal(error), settle(name, &op)))
+            Err(with_fix(
+                refusal(error),
+                format!("layerfs machine start {}", shell_word(name)),
+            ))
         }
         Err(Ended::Provider(error)) => {
             let reason = match error.code {

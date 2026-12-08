@@ -44,3 +44,9 @@ rustflags = [
 # Existing libsqlite3-sys build setting; no bundled source modification.
 [env]
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT"
+# Every call names an author (#1104): `--author`, else `LAYERFS_AUTHOR`. This
+# gives `cargo test` (and `cargo run`) one, so tests and their child processes
+# need no setting of their own; a value already in the environment wins, and a
+# test that wants a call without one removes it (`env_remove`). A runner that
+# starts test binaries itself, not through cargo, sets it too.
+LAYERFS_AUTHOR = "cargo"

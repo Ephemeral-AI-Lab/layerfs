@@ -11,18 +11,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn tempdir(tag: &str) -> PathBuf {
+pub(super) fn tempdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("lfs-iw-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn t(s: &str) -> SdkValue {
+pub(super) fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
 }
 
-fn call(
+pub(super) fn call(
     home: &Path,
     name: &str,
     args: SdkValue,
@@ -33,7 +33,7 @@ fn call(
 }
 
 /// Init's arguments, asking for its long form (`detail`).
-fn init_args(project: &str, folder: &Path) -> SdkValue {
+pub(super) fn init_args(project: &str, folder: &Path) -> SdkValue {
     SdkValue::map([
         ("project", t(project)),
         ("folder", t(&folder.display().to_string())),
@@ -42,7 +42,7 @@ fn init_args(project: &str, folder: &Path) -> SdkValue {
 }
 
 /// Moves Store `store`'s file from `from`'s Store folder to `to`'s.
-fn move_store_file(from: &Path, to: &Path, store: &str) {
+pub(super) fn move_store_file(from: &Path, to: &Path, store: &str) {
     let source = paths::store_dir(from, store);
     let target = paths::store_dir(to, store);
     home::private_dir(&target).unwrap();
@@ -55,7 +55,7 @@ fn move_store_file(from: &Path, to: &Path, store: &str) {
     }
 }
 
-fn place_store(home: &Path, store: &str, machine: &str) {
+pub(super) fn place_store(home: &Path, store: &str, machine: &str) {
     let record_path = paths::store_record(home, store);
     let record = read_record(&record_path).unwrap().unwrap();
     let record = home::with_field(record, "machine", t(machine));
@@ -63,7 +63,7 @@ fn place_store(home: &Path, store: &str, machine: &str) {
 }
 
 /// A home with machine `box`, whose worker record names `listener`.
-fn home_with_box(tag: &str, listener: &TcpListener) -> PathBuf {
+pub(super) fn home_with_box(tag: &str, listener: &TcpListener) -> PathBuf {
     let home = tempdir(tag);
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     home::open(&home).unwrap();
@@ -85,7 +85,7 @@ fn home_with_box(tag: &str, listener: &TcpListener) -> PathBuf {
     home
 }
 
-fn serve(listener: TcpListener, root: &Path) {
+pub(super) fn serve(listener: TcpListener, root: &Path) {
     let root = root.to_owned();
     std::thread::spawn(move || layerfs_api::worker::serve::serve(listener, "k".to_owned(), root));
 }
@@ -236,13 +236,30 @@ fn init_into_a_worker_s_store_copies_the_caller_s_folder() {
     let stat = store_call(&home, "file.stat", "shop/web", "/link");
     assert_eq!(stat.get_text("type"), Some("symlink"), "{stat:?}");
 
-    let again = layerfs_api::call(
+    let same = layerfs_api::call(
         Some(crate::root::root_of(&home)),
         "project.init",
         init_args("shop/web", &folder),
         &mut |_| {},
     )
+    .unwrap();
+    assert_eq!(
+        same.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{same:?}"
+    );
+    assert_eq!(same.get_text("outcome"), Some("unchanged"), "{same:?}");
+
+    let other_folder = tempdir("init-worker-other");
+    std::fs::write(other_folder.join("diff.txt"), b"x\n").unwrap();
+    let again = layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "project.init",
+        init_args("shop/web", &other_folder),
+        &mut |_| {},
+    )
     .unwrap_err();
+    let _ = std::fs::remove_dir_all(&other_folder);
     assert_eq!(again.code, "Exists", "{}", again.message);
     let holder = again.detail.get("holder").expect("holder detail");
     assert_eq!(holder.get_text("kind"), Some("project"), "{again:?}");

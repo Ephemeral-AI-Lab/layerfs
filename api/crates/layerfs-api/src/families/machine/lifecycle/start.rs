@@ -1,6 +1,6 @@
 //! `machine.start`: start a stopped machine and its worker; a running one answers at once.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 #[cfg(feature = "machine")]
 use crate::dispatch::Context;
 use crate::dispatch::{Form, Policy};
@@ -28,7 +28,13 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .policy(Policy::Machine("machine"))
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("bundle"),
+    phase("image"),
+    phase("boot").commit(),
+    phase("worker"),
+]);
 
 /// Runs `machine.start`: `{ phase, done, total }` events, phases `bundle`,
 /// `image` (docker), `boot` and `worker`.

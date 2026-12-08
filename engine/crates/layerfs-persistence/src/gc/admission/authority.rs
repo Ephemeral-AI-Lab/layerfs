@@ -129,19 +129,18 @@ pub(crate) fn release_done(
 /// judges a conflict. The view is the one a removal or compaction on the
 /// scope admits with: the supplied view alone, never a held intent's own
 /// recorded place as the current one, so the verdict is the very one that
-/// admission gives. One read transaction; nothing is written.
+/// admission gives. The judgment reads nothing from the Store and writes
+/// nothing.
 pub(crate) fn liveness(
     provider: &HistoryProvider,
     intents: &[GcIntent],
 ) -> HistoryResult<Vec<Liveness>> {
     let postgres = postgres(provider);
-    provider.read(|tx| {
-        let owners = OwnerView::now();
-        let mut place = PlaceView::supplied();
-        (intents.iter())
-            .map(|intent| place.liveness(tx, intent, postgres, &owners))
-            .collect()
-    })
+    let owners = OwnerView::now();
+    let mut place = PlaceView::supplied();
+    (intents.iter())
+        .map(|intent| place.liveness(intent, postgres, &owners))
+        .collect()
 }
 
 /// Settles the intents at `machine` its new ordered incarnation proves dead.
@@ -169,7 +168,7 @@ pub(crate) fn reconcile_machine(
             ..GcReconcile::default()
         };
         for intent in found {
-            match place.liveness(tx, &intent, postgres, &owners)? {
+            match place.liveness(&intent, postgres, &owners)? {
                 Liveness::Dead if !intent.uncertain => {
                     release_in(tx, &intent.op_id)?;
                     reconcile.settled.push(intent.op_id);

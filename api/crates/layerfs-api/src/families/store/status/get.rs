@@ -40,12 +40,44 @@ const REACH: Form = Form::of(
 const MACHINE: Form = Form::of(&["machine"], &["reached"], &["machine", "reached", "reach"])
     .parts(&[("reach", Part::Rows(&REACH))]);
 
+/// One `leftovers` row: `{ kind, on }`, and in the long form `{ kind, on, by, at, size, project, copy }`.
+const LEFTOVER: Form = Form::of(
+    &["kind", "on"],
+    &["by", "at", "size", "project", "copy"],
+    &["kind", "on", "by", "at", "size", "project", "copy"],
+);
+
+/// The keys of the `live` section.
+const LIVE_KEYS: [&str; 6] = [
+    "holders",
+    "phases",
+    "behind",
+    "server_version",
+    "latency_ms",
+    "gc_audit",
+];
+
+/// The `gc_audit` page of the `live` section: its rows and whether more
+/// follow; the long form adds where the page starts and its size. An empty
+/// first page says nothing, so a `live` section with nothing else to say
+/// stays out of the short form (R4 F10).
+const GC_AUDIT: Form = Form::of(
+    &[],
+    &["items", "has_more"],
+    &["items", "page", "limit", "has_more"],
+);
+
+/// The `live` section: every key only when it is news.
+const LIVE: Form =
+    Form::of(&[], &LIVE_KEYS, &LIVE_KEYS).parts(&[("gc_audit", Part::Rows(&GC_AUDIT))]);
+
 /// The rows inside a Store's answer.
 const PARTS: &[(&str, Part)] = &[
     ("projects", Part::Scalars("project")),
     ("reach", Part::Rows(&REACH)),
     ("machines", Part::Rows(&MACHINE)),
     ("backups", Part::Rows(&BACKUP)),
+    ("leftovers", Part::Rows(&LEFTOVER)),
 ];
 
 /// The rows inside a `store.list` item: its `machines` are names.
@@ -72,6 +104,9 @@ const FORM: Form = Form::of(
         "reason",
         "fix",
         "observed_at",
+        "last_op",
+        "leftovers",
+        "leftover_bytes",
     ],
     &[
         "engine",
@@ -98,6 +133,9 @@ const FORM: Form = Form::of(
         "sqlite_version",
         "created_at",
         "last_transfer",
+        "last_op",
+        "leftovers",
+        "leftover_bytes",
     ],
 )
 .parts(PARTS)
@@ -114,17 +152,7 @@ pub(crate) const CALL: Call = call(
 )
 .form(&FORM)
 .with(&[
-    Section::own(
-        "live",
-        &[
-            "holders",
-            "phases",
-            "behind",
-            "server_version",
-            "latency_ms",
-            "gc_audit",
-        ],
-    ),
+    Section::own("live", &LIVE_KEYS).shaped(&LIVE),
     Section::own(
         "stats",
         &[

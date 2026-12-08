@@ -187,6 +187,7 @@ fn relink(
     let outcome = workspace
         .commit_captured_via(
             &layerfs_store_service::store::CommitOptions {
+                author: None,
                 force: false,
                 message: Some("relink".to_owned()),
                 expected: None,

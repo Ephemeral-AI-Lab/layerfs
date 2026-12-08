@@ -15,8 +15,12 @@ use super::types::io_error;
 use super::types::MarkTuple;
 use super::verify::file_tuple;
 use super::verify::open_immutable;
+use crate::backend::seam::Param;
+use crate::backend::sqlite::acquisition::AcquisitionProvider;
 use crate::backend::sqlite::lane::writer_admission::Writer;
 use crate::backend::sqlite::lifecycle::seal::SealedFacts;
+use crate::backend::sqlite::session::connection::Session;
+use crate::gc::admission::intents::OwnerView;
 use crate::gc::compact::CompactFailpoint;
 use crate::gc::compact::CompactPath;
 use crate::gc::compact::CompactReceipt;
@@ -30,6 +34,8 @@ use layerfs_history::error::OpConflict;
 use layerfs_history::records::GcIntentKind;
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::HistoryCatalog;
+use layerfs_storage::port::acquisition::{Acquisition, AcquisitionError, Owner};
+use layerfs_storage::port::PersistenceError;
 use rusqlite::params;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -424,32 +430,30 @@ pub(crate) fn settle_leftover(
     Ok(None)
 }
 
-/// True while the Store holds an Init or merge working row. Admission
-/// already refuses a live Init/merge intent; this catches the leftover rows
-/// of an operation whose intent was lost, which a rebuild must not wipe
-/// without refusing (§5).
-pub(crate) fn unfinished_work(
-    session: &crate::backend::sqlite::session::connection::Session,
-) -> HistoryResult<bool> {
-    if std::fs::symlink_metadata(&session.path).is_err() {
-        return Ok(false);
+fn acquisition_error(error: AcquisitionError) -> HistoryError {
+    match error {
+        AcquisitionError::Persistence(PersistenceError::Busy) => HistoryError::Busy,
+        AcquisitionError::Persistence(PersistenceError::Uncertain) => HistoryError::UnknownOutcome,
+        _ => HistoryError::Integrity("acquisition cleanup"),
     }
-    // The Store open rule (#776): the caller's Session holds the Store, so
-    // its `-shm` is there and no lane is taken; the connection must reach
-    // the file that Session opened.
+}
+
+/// Checks working tables (`merge_*` and `init_*`) before compaction admission:
+/// live working rows refuse `BusyWorkingRows`; abandoned `init_*` rows left
+/// by dead owners (and their dead `init` `gc_intent` rows) are discarded cleanly.
+pub(crate) fn prepare_working_rows(
+    session: &std::sync::Arc<Session>,
+    acquisition: &AcquisitionProvider,
+) -> HistoryResult<()> {
+    if std::fs::symlink_metadata(&session.path).is_err() {
+        return Ok(());
+    }
     let (connection, writer) = session.admitted_read_only()?;
     if let Some(writer) = writer {
         writer.release().map_err(|_| HistoryError::UnknownOutcome)?;
     }
     let _ = connection.execute_batch("PRAGMA query_only=ON");
-    let mut found = false;
-    for table in [
-        "merge_operation",
-        "merge_record",
-        "init_operation",
-        "init_entry",
-        "init_host_file",
-    ] {
+    for table in ["merge_operation", "merge_record"] {
         if table_present(&connection, table)? {
             let count: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), params![], |row| {
@@ -457,13 +461,168 @@ pub(crate) fn unfinished_work(
                 })
                 .map_err(db_error)?;
             if count > 0 {
-                found = true;
-                break;
+                let _ = connection.close();
+                return Err(HistoryError::BusyWorkingRows(
+                    "compaction refused: live working rows remain in merge_operation/merge_record",
+                ));
             }
         }
     }
+    let has_init_op = table_present(&connection, "init_operation")?;
+    let has_init_entry = table_present(&connection, "init_entry")?;
+    let has_init_host_file = table_present(&connection, "init_host_file")?;
+    let mut init_ops: Vec<(i64, i64, Vec<u8>)> = Vec::new();
+    if has_init_op {
+        let mut stmt = connection
+            .prepare("SELECT operation_id, owner_epoch, stack_id FROM init_operation ORDER BY operation_id")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(db_error)?;
+        for row in rows {
+            init_ops.push(row.map_err(db_error)?);
+        }
+    }
+    struct InitIntentRow {
+        op_id: Vec<u8>,
+        scope_id: Vec<u8>,
+        state: String,
+        runtime: Option<String>,
+        boot: Option<String>,
+    }
+    let mut intents: Vec<InitIntentRow> = Vec::new();
+    let has_gc_intent = !init_ops.is_empty() && table_present(&connection, "gc_intent")?;
+    if has_gc_intent {
+        let mut stmt = connection
+            .prepare(
+                "SELECT op_id, scope_id, state, owner_runtime, owner_boot FROM gc_intent \
+                 WHERE state <> 'done' AND kind = 'init' AND scope_kind = 'project'",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![], |row| {
+                Ok(InitIntentRow {
+                    op_id: row.get(0)?,
+                    scope_id: row.get(1)?,
+                    state: row.get(2)?,
+                    runtime: row.get(3)?,
+                    boot: row.get(4)?,
+                })
+            })
+            .map_err(db_error)?;
+        for row in rows {
+            intents.push(row.map_err(db_error)?);
+        }
+    }
+    let orphan_entries = if has_init_entry {
+        let sql = if has_init_op {
+            "SELECT count(*) FROM init_entry WHERE NOT EXISTS (SELECT 1 FROM init_operation o WHERE o.operation_id = init_entry.operation_id)"
+        } else {
+            "SELECT count(*) FROM init_entry"
+        };
+        connection
+            .query_row(sql, params![], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?
+            > 0
+    } else {
+        false
+    };
+    let orphan_host_files = if has_init_host_file {
+        let sql = if has_init_op {
+            "SELECT count(*) FROM init_host_file WHERE NOT EXISTS (SELECT 1 FROM init_operation o WHERE o.operation_id = init_host_file.operation_id)"
+        } else {
+            "SELECT count(*) FROM init_host_file"
+        };
+        connection
+            .query_row(sql, params![], |row| row.get::<_, i64>(0))
+            .map_err(db_error)?
+            > 0
+    } else {
+        false
+    };
     let _ = connection.close();
-    Ok(found)
+    if init_ops.is_empty() && !orphan_entries && !orphan_host_files {
+        return Ok(());
+    }
+    let self_epoch = acquisition.active_epoch();
+    let owners = OwnerView::now();
+    let mut dead_intent_ops: Vec<Vec<u8>> = Vec::new();
+    for (_op_id, owner_epoch, stack_id) in &init_ops {
+        let Ok(epoch) = u64::try_from(*owner_epoch) else {
+            return Err(HistoryError::Integrity("init operation owner epoch"));
+        };
+        if self_epoch != 0 && epoch == self_epoch {
+            return Err(HistoryError::BusyWorkingRows(
+                "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
+            ));
+        }
+        let mut scope = vec![49u8];
+        scope.extend_from_slice(stack_id);
+        for intent in &intents {
+            if intent.scope_id != scope {
+                continue;
+            }
+            if intent.state == "live"
+                && intent.runtime.is_some()
+                && intent.boot.is_some()
+                && !owners.owner_dead(intent.runtime.as_deref(), intent.boot.as_deref(), false)
+            {
+                return Err(HistoryError::BusyWorkingRows(
+                    "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
+                ));
+            }
+            if !dead_intent_ops.contains(&intent.op_id) {
+                dead_intent_ops.push(intent.op_id.clone());
+            }
+        }
+    }
+    for (op_id, owner_epoch, _) in &init_ops {
+        let operation =
+            u64::try_from(*op_id).map_err(|_| HistoryError::Integrity("init operation id"))?;
+        let epoch = u64::try_from(*owner_epoch)
+            .map_err(|_| HistoryError::Integrity("init operation owner epoch"))?;
+        let owner = Owner { operation, epoch };
+        loop {
+            match acquisition.discard_abandoned(owner, 4096) {
+                Ok(discarded) if discarded.remaining_rows == 0 => break,
+                Ok(_) => {}
+                Err(AcquisitionError::Stale) => break,
+                Err(error) => return Err(acquisition_error(error)),
+            }
+        }
+    }
+    if !dead_intent_ops.is_empty() || orphan_entries || orphan_host_files {
+        session
+            .run::<_, crate::backend::error::BackendError>(true, |tx| {
+                if orphan_host_files && has_init_host_file {
+                    let sql = if has_init_op {
+                        "DELETE FROM init_host_file WHERE NOT EXISTS (SELECT 1 FROM init_operation o WHERE o.operation_id = init_host_file.operation_id)"
+                    } else {
+                        "DELETE FROM init_host_file"
+                    };
+                    tx.query(sql, Vec::new())?;
+                }
+                if orphan_entries && has_init_entry {
+                    let sql = if has_init_op {
+                        "DELETE FROM init_entry WHERE NOT EXISTS (SELECT 1 FROM init_operation o WHERE o.operation_id = init_entry.operation_id)"
+                    } else {
+                        "DELETE FROM init_entry"
+                    };
+                    tx.query(sql, Vec::new())?;
+                }
+                if has_gc_intent {
+                    for intent_op in &dead_intent_ops {
+                        tx.query(
+                            "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
+                            vec![Param::Bytes(intent_op.clone())],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(HistoryError::from)?;
+    }
+    Ok(())
 }
 
 /// A writer held across the seal, install and settle, released on every exit.

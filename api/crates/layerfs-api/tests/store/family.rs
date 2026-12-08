@@ -307,15 +307,26 @@ fn a_store_is_pushed_to_a_worker_machine_and_pulled_back_with_equal_heads() {
     assert_eq!(last.get_text("to"), Some("box"));
     assert_eq!(last.get("heads_sha256"), Some(&heads));
 
-    // a second move there is refused before any effect: it is there
-    let (code, message) = call(
+    // a second move there answers unchanged with no bytes sent or records written
+    let same = call(
         &home,
         "store.move",
         &[("store", t("shop")), ("machine", t("box"))],
     )
-    .unwrap_err();
-    assert_eq!(code, "InvalidInput", "{message}");
-    assert!(message.contains("already on box"), "{message}");
+    .unwrap();
+    assert_eq!(same, SdkValue::map([("moved_bytes", SdkValue::Int(0))]));
+    let same_detail = detail(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    )
+    .unwrap();
+    assert_eq!(same_detail.get_int("moved_bytes"), Some(0));
+    assert_eq!(same_detail.get_text("outcome"), Some("unchanged"));
+    assert_eq!(same_detail.get_text("store"), Some("shop"));
+    assert_eq!(same_detail.get_text("from"), Some("box"));
+    assert_eq!(same_detail.get_text("to"), Some("box"));
+    assert_eq!(same_detail.get("heads_sha256"), Some(&SdkValue::Null));
 
     let mut pull_snap = Vec::new();
     let mut pull_verified = Vec::new();

@@ -415,10 +415,14 @@ fn changes_of(
     fields
 }
 
-/// `workspace.commit(ws, { message?, force?, expected? })` of the
+/// `workspace.commit(ws, { message?, force?, expected?, author? })` of the
 /// Workspace at `path`, the Branch's head read in this process for
 /// `expected`.
-pub fn commit(host: &Host, path: Option<&str>, force: bool, expected: Option<&str>) -> Outcome {
+pub fn commit(
+    host: &Host,
+    path: Option<&str>,
+    commit: (bool, Option<&str>, Option<&str>),
+) -> Outcome {
     let open = host.open_args();
     let mut resolve = |text: &str| {
         let args = SdkValue::map([
@@ -430,7 +434,7 @@ pub fn commit(host: &Host, path: Option<&str>, force: bool, expected: Option<&st
     commit_with(
         host,
         path,
-        (force, expected),
+        commit,
         (
             &mut |id, name| {
                 let args = SdkValue::map([
@@ -528,7 +532,7 @@ fn expected_id(text: &str, resolve: &mut Resolve<'_>) -> Result<String, SdkRefus
 pub fn commit_with(
     host: &Host,
     path: Option<&str>,
-    (force, expected): (bool, Option<&str>),
+    (force, expected, author): (bool, Option<&str>, Option<&str>),
     (head_of, resolve): (&mut BranchHead<'_>, &mut Resolve<'_>),
 ) -> Outcome {
     let state = sandbox(host)?;
@@ -585,6 +589,7 @@ pub fn commit_with(
             token,
             force,
             message: host.message.text().map(str::to_owned),
+            author: author.map(str::to_owned),
             expected,
         })
         .map_err(|failure| match moved_from_expected(expected, &failure) {

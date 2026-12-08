@@ -8,18 +8,19 @@ use super::start::done;
 use crate::platform::{self as adapters, Code, Platform};
 use crate::record::adapter_spec::{self as record, machine_of, refusal};
 use crate::record::machine::{MachineRecord, STOP};
-use crate::status::state::settle;
 use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::home;
 use layerfs_home::names::MachineName;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, with_fix, Outcome};
+use layerfs_home::reply::outcome::{failed, shell_word, with_fix, Outcome};
 use layerfs_home::reply::state::State;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// How long a stop waits for the provider to say whether a machine its
 /// record calls stopped is.
@@ -31,52 +32,66 @@ pub const STOP_PHASES: [&str; 2] = ["check", "stop"];
 /// Whether machine `record` describes is stopped already: its record says
 /// so, no worker is recorded for it, and its provider agrees. A provider
 /// that cannot be asked answers no: the stop then runs and says why.
-fn stopped(home: &Path, machine: &MachineRecord) -> bool {
+fn stopped(home: &Path, machine: &MachineRecord, events: &mut Events<'_>) -> Result<bool> {
     let name = machine.name();
     if machine.recorded(0) != State::Stopped || paths::worker_record(home, name).exists() {
-        return false;
+        return Ok(false);
     }
-    let spec = record::provider_spec(home, machine);
-    let seen = spec.map(|spec| adapters::provider_within(&spec, Instant::now() + CHECK));
-    matches!(
+    let Ok(spec) = record::provider_spec(home, machine) else {
+        return Ok(false);
+    };
+    let seen = events.run_alive("check", || {
+        adapters::provider_within(&spec, Instant::now() + CHECK)
+    })?;
+    Ok(matches!(
         seen,
-        Ok(Ok(adapters::Status {
+        Ok(adapters::Status {
             state: adapters::State::Stopped | adapters::State::Missing,
             ..
-        }))
-    )
+        })
+    ))
 }
 
 /// `machine.stop(machine)`: refused `InUse` while Sandboxes are on it,
 /// naming each; else its worker and VM stop under its `start.lock`, so no
 /// `machine.start` runs meanwhile, and `worker.json` goes. Its disks and
 /// Stores stay. A machine that is stopped already answers `unchanged:
-/// true`. A lost reply keeps the `op`, uncertain: `machine get <m> --with
-/// live` settles it.
+/// true`. A lost reply keeps the `op`, uncertain (unowned), and the next
+/// machine write settles it into `last_op` (`machine get <m> --with live`
+/// preserves `op`).
 pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Events<'_>) -> Outcome {
     let home = home.to_path_buf();
+    super::settle::touch_with(&home, name.as_str(), Some((events, "check")))?;
     let machine = machine_of(&home, name)?;
-    if machine.platform()? == Platform::Host || stopped(&home, &machine) {
+    if machine.platform()? == Platform::Host || stopped(&home, &machine, events)? {
         return Ok(done(name, None));
     }
     let mut phases = Phases::new(events, &STOP_PHASES);
     let _start = start_lock(&home, name)?;
+    super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
     phases.begin("check");
-    let (spec, op) = {
+    let (spec, mut op) = {
         let _lock = home::take(&home)?;
         let machine = machine_of(&home, name)?;
         (related.can_stop)(&home, name)?;
         let spec = record::spec(&home, &machine)
             .map_err(|r| related.nameless_fix(&home, name.as_str(), r))?;
-        let op = Op::begin(STOP, "stop", SdkValue::Null)?;
+        let op = Op::begin(STOP, "check", SdkValue::Null)?;
         machine.with_op(&op).write(&home)?;
         (spec, op)
     };
-    phases.begin("stop");
-    let stopped = adapters::stop(&spec);
+    if let Err(stopped) = phases.checkpoint("check", name.as_str()) {
+        let _lock = home::take(&home)?;
+        record::update(&home, name, |record| {
+            record.with_last_op(&op, "stopped", layerfs_home::disk::now_ms())
+        })?;
+        return Err(stopped);
+    }
+    op = super::boot::enter(&home, name.as_str(), op, "stop", &mut phases)?;
+    let stopped = phases.run_alive("stop", || adapters::stop(&spec));
     let _lock = home::take(&home)?;
     match stopped {
-        Ok(()) => {
+        Ok(Ok(())) => {
             match std::fs::remove_file(paths::worker_record(&home, name)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -95,18 +110,25 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
             ))
         }
         // a lost reply: whether it stopped is not known
-        Err(error) if error.code == Code::Unknown => {
-            let op = op.as_uncertain();
+        Ok(Err(error)) if error.code == Code::Unknown => {
+            let op = op.as_uncertain().unowned();
             record::update(&home, name, |record| {
                 (record.with_op(&op)).with("error", SdkValue::text(&error.message))
             })?;
             op.log_uncertain(&home, "machine", name, &error.message);
-            Err(with_fix(refusal(error), settle(name, &op)))
+            Err(with_fix(
+                refusal(error),
+                format!("layerfs machine stop {}", shell_word(name.as_str())),
+            ))
         }
         // refused: the machine is as it was
-        Err(error) => {
+        Ok(Err(error)) => {
             record::update(&home, name, MachineRecord::without_op)?;
             Err(refusal(error))
+        }
+        Err(refusal) => {
+            record::update(&home, name, MachineRecord::without_op)?;
+            Err(refusal)
         }
     }
 }

@@ -206,6 +206,7 @@ impl Harness {
     pub fn try_commit(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service
             .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+                author: None,
                 token,
                 force: false,
                 message: None,

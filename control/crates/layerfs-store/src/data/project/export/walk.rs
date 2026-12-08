@@ -49,6 +49,9 @@ pub(super) struct PinnedSnapshot {
     pub(super) label: String,
     pub(super) node: String,
     pub(super) root: String,
+    /// The bytes the node's record counts: regular files once per inode,
+    /// hidden ones included. The export's `total` starts from it.
+    pub(super) logical: u64,
     tree: TreeTable,
     /// §4.3: the pinned node's marker visibility. Hidden entries are omitted
     /// from the exported folder and from its counts.
@@ -86,7 +89,12 @@ pub(super) fn pin_snapshot(
         }
     };
     let label = format!("{branch}@{}", short(node));
-    let root = lookup::root(&service.store, node)?;
+    // the node's one record names its root and its recorded logical bytes
+    // (regular files once per inode), the export's `total` (H1)
+    let (root, logical) = match lookup::node_record(&service.store, node)? {
+        lookup::NodeRecord::Commit(record) => (record.root, record.meta.statistics.logical),
+        lookup::NodeRecord::Layer(record) => (record.root, record.logical),
+    };
     let reader = service.store.ports(stack.scope);
     let tree = TreeTable::open(reader.as_ref(), FilesystemRootId(root)).map_err(lookup::content)?;
     // The pinned node's stack and serial, fail-closed: a marker read error
@@ -112,6 +120,7 @@ pub(super) fn pin_snapshot(
         label,
         node: node_text(node),
         root: hex(root.as_bytes()),
+        logical,
         tree,
         visibility,
         comparison,

@@ -15,6 +15,7 @@ use layerfs_store::data::project::init::{staged, worker::in_worker};
 use layerfs_store::data::project::record::discovery::home_of;
 use layerfs_store::data::project::status::listing::list_projects;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// The operations that change nothing on the machine. Only these answer
 /// `Failed` after a panic, and only when no event byte was written yet;
@@ -85,6 +86,18 @@ pub(super) fn run(
     server: &Server,
     events: &mut dyn FnMut(SdkValue) -> std::result::Result<(), SdkRefusal>,
 ) -> Outcome {
+    let unused = AtomicBool::new(false);
+    run_cancellable(op, args, server, &unused, events)
+}
+
+/// [`run`] with an explicit cancellation flag for `store.diagnose` verify.
+pub(super) fn run_cancellable(
+    op: &str,
+    args: SdkValue,
+    server: &Server,
+    cancelled: &AtomicBool,
+    events: &mut dyn FnMut(SdkValue) -> std::result::Result<(), SdkRefusal>,
+) -> Outcome {
     let root: &Path = &server.root;
     match op {
         "worker.ping" => {
@@ -118,7 +131,9 @@ pub(super) fn run(
         "doctor.sandbox" => layerfs_inspect::diagnose_worker_sandbox(root, args),
         // this machine's Sandbox network, for `machine.network`
         layerfs_inspect::NETWORK_OP => layerfs_inspect::inspect_network_in_worker(root),
-        "store.diagnose" => layerfs_inspect::diagnose_store_in_worker(root, args, events),
+        "store.diagnose" => {
+            layerfs_inspect::diagnose_store_in_worker_cancellable(root, args, cancelled, events)
+        }
         // the check of this machine's connection to a PostgreSQL Store
         // (`store.attach`, `store.doctor`): the caller sends the record and
         // what it dials
@@ -324,6 +339,11 @@ pub(super) fn run(
         "project.init" => {
             let root = home_of(Some(root))?;
             in_worker(&root, &InitFrame::decode(&args)?)
+        }
+        // settles an interrupted `project.init` against this worker's Store (#225 Step 7)
+        "project.settle" => {
+            let root = home_of(Some(root))?;
+            layerfs_store::data::project::record::settle::settle_in_worker(&root, &args)
         }
         // streams one project's snapshot from a Store under this worker's
         // root as folder-copy parts (#53)

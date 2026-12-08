@@ -22,7 +22,14 @@ use layerfs_persistence::{SealedStore, SqliteAcquisitionSchema, SqliteHandles, S
 use layerfs_storage::port::{acquisition::AcquisitionError, PersistenceError};
 use layerfs_storage::{Storage, StoragePolicy};
 use layerfs_telemetry::timer::{Active, TimingScope};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 /// A new Store with no project yet, created with the acquisition tables so
 /// projects can be added to it later.
@@ -126,8 +133,23 @@ pub(crate) fn add(
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> Result<AddedProject, Box<AddFailure>> {
+    add_with_stop(request, None, timer, counters)
+}
+
+pub(crate) fn add_with_stop(
+    request: AddRequest,
+    stop: Option<Arc<AtomicBool>>,
+    timer: &TimingScope<'_, Active>,
+    counters: Arc<InitCounters>,
+) -> Result<AddedProject, Box<AddFailure>> {
     let mut initialized = None;
     let result = (|| {
+        if stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(InitError::History(HistoryError::Stopped));
+        }
         normal_profile(&request.store)?;
         let handles = Opened::writable(&request.store, &request.binding, request.cursor_key)?;
         let history = handles.history();
@@ -145,7 +167,7 @@ pub(crate) fn add(
             return Err(InitError::NameTaken(Box::new(state)));
         }
         let storage = Storage::new(handles.storage()).map_err(InitError::Storage)?;
-        let imported = crate::init_observed(
+        let imported = crate::import::run::init_observed_stoppable(
             &storage,
             history,
             crate::InitRequest {
@@ -156,6 +178,7 @@ pub(crate) fn add(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
+            stop,
             timer,
             Arc::clone(&counters),
         )

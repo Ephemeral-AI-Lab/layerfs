@@ -32,6 +32,8 @@ pub enum RemoteError {
     },
     /// Not built in this phase (for example TLS endpoints).
     Unsupported(String),
+    /// Stopped at the caller's request.
+    Stopped,
 }
 
 impl fmt::Display for RemoteError {
@@ -57,6 +59,7 @@ impl fmt::Display for RemoteError {
                 "{cause}; abort of multipart upload {upload} failed ({abort}), its parts may remain"
             ),
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
+            Self::Stopped => f.write_str("stopped"),
         }
     }
 }

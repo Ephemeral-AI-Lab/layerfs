@@ -71,7 +71,23 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Progress | `{phase, done, total}`: `check`, `send` (bytes, worker route only), `install`, `record` | same |
 | Lease | this process holds the Store's lease for the whole Init, on every route | same |
 | Lost answer | `Unknown`; the home gains no record (`project list` does not show it; the Store may hold it) | same |
+| Stop on the worker route | read after the send and again before the Init request is sent: `Stopped { phase: send \| install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. A copy neither discarded nor recorded (or an entry that cannot be removed) still answers `Stopped`, with that failure beside it (`; settling its entry failed too: …`, `detail.settle { code, message }`), and keeps the entry, its `op` uncertain and no longer this process's, for another process's call to settle (`stopped_with`, the mark by `settle_init`; when even the mark cannot be written, the `op` stays this process's until it ends; layerfs-project#373 B7, review 1). An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
 | PostgreSQL | the schema's URL is the call's and never stored | [`postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
+
+A dead Init `op` is settled by the next write or maintenance call through
+the settle core ([`record/settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)
+`settle_project`): the Store's list is read once with no lock held (forking
+`main` if it is missing, and discarding the Init's staged copy once the
+Store holds the project: forward work the decision does before any lock,
+safe to repeat; it writes no record), and the entry is completed or removed under the
+home's lock only if it did not change meanwhile, else `Conflict`. A worker
+Init whose host caller died but which still reads its copy holds it: the
+worker's `project.settle` answers `held`, and the settle refuses `Busy` and
+keeps the `op` and the copy. The copy of an Init that did not reach the Store
+is recorded `init_staged` before its entry goes; when that record cannot be
+written the entry stays (its `op` uncertain) and the call answers the
+failure. `project delete` answers `entry_removed` only when it removed an
+entry; a staged copy it cleaned alone leaves its refusal.
 
 ## Folder copy to a worker (`send.rs`, `parts.rs`, `tree.rs`, `staged.rs`)
 
@@ -93,7 +109,7 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Room: the machine needs the copy's bytes plus `max(1 GiB, total/10)` free, else `Capacity` naming both | same, `room` |
 | A request holds at most 8 MiB of records | same, `CHUNK` |
 | One attempt per part; after the first failure no new part is sent, parts in flight are waited for, and that failure is the copy's. A certain failure discards the copy with one more request; a lost part answer leaves the copy and names it | [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs) |
-| A copy that may remain (a lost part answer, or a lost answer of the Init itself) is named in the home's `log/uncertain.jsonl`: `{ at, call: "project.init", store, project, machine, copy, phase: "send" \| "install", deadline, message }`, `deadline` being when the lost request went out plus the Init's `timeoutMs`. The Init records `{copy, machine}` in its op; `project delete` of the project, once the Init's owner is gone, sends the worker a `project.stage` discard of that copy, which removes it unless a running Init holds its folder lock ([Leftovers](../doctor/checks.md#leftovers)) | [`send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) `log_left`, [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs), [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
+| A copy that may remain (a lost part answer during `send`, an `Unavailable` worker after staging, or a lost answer of the Init itself) is named in the home's `log/uncertain.jsonl`: `{ at, call: "project.init", store, project, machine, copy, phase: "send" \| "install", deadline, message }`, `deadline` being when the lost request went out plus the Init's `timeoutMs`. A `send` `Unknown` (or `install` `Unavailable` with a staged copy) records an `init_staged` entry in Store `leftovers` before dropping the home entry, cleaned by `project delete`, `store compact`, `store move` or `store remove`. While an uncertain or dead-owner `project.init` entry remains, write and maintenance calls forward-settle it against Store truth (deleting the home entry if no stack exists, forward-forking `main` from `head_layer` if missing and completing the record, or stripping dead `op`), while read calls (`project.get`/`list`/`export`, `store.get`/`list`, doctors) leave it untouched ([`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs), [Leftovers](../doctor/checks.md#leftovers)) | [`send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) `log_left`, [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs), [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs) |
 | The worker writes into `<root>/incoming/init-<id>`, takes no lease and opens no Store; paths stay inside the staging folder and go through no link; the folder is removed on every outcome it knows | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) |
 | Carried: kind, permission bits, mtime, link target, file bytes. Not carried: owners, access times, extended attributes, hard links | [`tree.rs`](../../../../control/crates/layerfs-store/src/data/project/init/tree.rs) |
 
@@ -126,7 +142,7 @@ process, SQLite behind a worker
 | --- | --- | --- |
 | Destination | absolute; no `.` or `..` components; absent with a real parent directory, or an existing empty real directory | [`export/destination.rs`](../../../../control/crates/layerfs-store/src/data/project/export/destination.rs) |
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
-| Staging | hidden sibling `.layerfs-export-<id>`, removed (including 0555 folders) unless committed by the one rename | same |
+| Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json` (its file created and locked under the folder's own lock, which a sweep takes before touching a `.tmp-<id>`; the folder is never removed while exports may use it); removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when killed | same |
 | Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `write_exported` |
 | Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |

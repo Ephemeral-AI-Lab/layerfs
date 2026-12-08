@@ -101,7 +101,7 @@ pub(super) fn now_ms() -> i64 {
         })
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -155,7 +155,7 @@ fn workspace_of(text: Option<String>) -> HistoryResult<Option<[u8; 32]>> {
 /// Decodes the fifteen columns every intent query returns, in order: op_id,
 /// kind, scope_kind, scope_id, workspace, sandbox, machine, project, branch,
 /// owner_runtime, owner_boot, state, uncertain, phase, evidence (place tokens).
-pub(super) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<GcIntent> {
+pub(crate) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<GcIntent> {
     let op_id: Vec<u8> = cell(row, 0)?;
     let op_id: [u8; 16] = op_id
         .as_slice()
@@ -405,14 +405,14 @@ pub(super) fn settle_dead(
 ) -> HistoryResult<Vec<GcIntent>> {
     let mut live = Vec::with_capacity(found.len());
     for mut intent in found {
-        if place.settleable(tx, &intent, shared_store, owners)? {
+        if place.settleable(&intent, shared_store, owners)? {
             if shared_store {
                 super::sweep::release_adopted_postgresql(tx, &intent)?;
             } else {
                 release_in(tx, &intent.op_id)?;
             }
         } else {
-            if place.liveness(tx, &intent, shared_store, owners)? == Liveness::Uncertain {
+            if place.liveness(&intent, shared_store, owners)? == Liveness::Uncertain {
                 intent.uncertain = true;
             }
             live.push(intent);
@@ -653,7 +653,7 @@ pub(crate) fn store_advisory_key(catalog: CatalogId) -> i64 {
     let id = catalog.as_slice().to_vec();
     advisory_key(catalog, 1, &id)
 }
-pub(super) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
+pub(crate) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layerfs/advisory/v1\0");
     hasher.update(catalog.as_slice());
@@ -712,7 +712,7 @@ pub(super) fn scope_intents(
 type AdvisoryHolder = (i64, Option<String>, Option<String>);
 
 /// The live session holding one advisory key.
-pub(super) fn advisory_holder(
+pub(crate) fn advisory_holder(
     tx: &Transaction<'_>,
     key: i64,
 ) -> HistoryResult<Option<AdvisoryHolder>> {

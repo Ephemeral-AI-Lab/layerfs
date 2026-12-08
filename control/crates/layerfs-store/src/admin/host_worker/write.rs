@@ -48,13 +48,14 @@ const METADATA_METHODS: [&str; 5] = [
 
 /// The fields a file write request's header may carry; content and changes
 /// never travel in it.
-const FIELDS: [&str; 12] = [
+const FIELDS: [&str; 13] = [
     "branch",
     "path",
     "from",
     "to",
     "mode",
     "message",
+    "author",
     "expected",
     "oldText",
     "newText",
@@ -527,7 +528,7 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         }
         "branch.remove" => name == "branch" && matches!(value, SdkValue::Text(_)),
         "branch.merge" => match name.as_str() {
-            "branch" | "with" | "name" | "expected" | "message" => {
+            "branch" | "with" | "name" | "expected" | "message" | "author" => {
                 matches!(value, SdkValue::Text(_))
             }
             "units" => matches!(

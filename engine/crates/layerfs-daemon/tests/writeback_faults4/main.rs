@@ -108,6 +108,7 @@ pub fn timed_commit(
     std::thread::spawn(move || {
         let done =
             service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+                author: None,
                 token,
                 force: false,
                 message: None,
@@ -506,6 +507,7 @@ pub fn defer(
             }
         })));
         let done = service.execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,
@@ -683,6 +685,7 @@ pub fn force_commit(rig: &rig::Rig, token: WorkspaceToken, what: &str) -> Result
     std::thread::spawn(move || {
         let _ = send.send(service.execute_control(&Request::Commit(
             layerfs_protocol::daemon::CommitControl {
+                author: None,
                 token,
                 force: true,
                 message: None,

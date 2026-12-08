@@ -323,18 +323,43 @@ fn add_pack_sums(
 /// connection's cache. One pass over `pack` after the whole load would read
 /// every row's page back from the file: one read per pack, spread over the
 /// whole file.
+struct ByteProgress<'a> {
+    copied: u64,
+    last_emitted: u64,
+    total: u64,
+    on_bytes: &'a mut dyn FnMut(u64, u64),
+}
+
+impl ByteProgress<'_> {
+    fn emit(&mut self) {
+        self.last_emitted = self.copied;
+        (self.on_bytes)(self.copied, self.total);
+    }
+
+    fn advance(&mut self, delta: u64) {
+        self.copied = self.copied.saturating_add(delta).min(self.total);
+        self.emit();
+    }
+
+    fn finish(&mut self) {
+        if self.copied < self.total || self.last_emitted < self.total {
+            self.copied = self.total;
+            self.emit();
+        }
+    }
+}
+
 fn copy_packs(
     connection: &Connection,
     table: &str,
     marked: &mut Marked<'_>,
     sealed: &mut ReadAhead,
     totals: &mut (i64, i64),
+    progress: &mut ByteProgress<'_>,
+    request: &CompactRequest,
 ) -> HistoryResult<()> {
     let name = identifier(table);
-    let mut sums = match table {
-        "pack" => Some(connection.prepare(PACK_SUMS).map_err(db_error)?),
-        _ => None,
-    };
+    let mut sums = connection.prepare(PACK_SUMS).map_err(db_error)?;
     let mut statement = connection
         .prepare(&format!(
             // The range goes inside the subquery: SQLite drives this loop
@@ -351,13 +376,21 @@ fn copy_packs(
         marked.kept.retained_packs(),
         marked.slack,
         &mut |window| {
+            if request.stopped() {
+                return Err(HistoryError::Stopped);
+            }
             sealed.ask(&window);
             statement
                 .execute(params![window.first, window.last])
                 .map_err(db_error)?;
-            if let Some(sums) = sums.as_mut() {
-                add_pack_sums(sums, (window.first, window.last), totals)?;
+            let mut window_totals = (0i64, 0i64);
+            add_pack_sums(&mut sums, (window.first, window.last), &mut window_totals)?;
+            if table == "pack" {
+                totals.0 = totals.0.saturating_add(window_totals.0);
+                totals.1 = totals.1.saturating_add(window_totals.1);
             }
+            let delta = u64::try_from(window_totals.0).unwrap_or(0);
+            progress.advance(delta);
             Ok(())
         },
     )
@@ -443,6 +476,7 @@ WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY rowid",
 
 /// Copies the retained rows of every table the sealed Store has, in
 /// [`COPY_ORDER`], then recomputes the totals and advances the generation.
+#[allow(clippy::too_many_arguments)]
 fn copy_rows(
     connection: &Connection,
     op: &RunOp,
@@ -450,6 +484,8 @@ fn copy_rows(
     target_tables: &BTreeSet<String>,
     sealed: &mut ReadAhead,
     marked: &mut Marked<'_>,
+    progress: &mut ByteProgress<'_>,
+    request: &CompactRequest,
 ) -> HistoryResult<Repacked> {
     // The pack payload is `pack.body` in a Monolithic Store and the
     // `pack_unit` rows otherwise; that table is copied window by window.
@@ -464,6 +500,9 @@ fn copy_rows(
     // `(stored, metadata)`, summed from the fresh file's own `pack` rows.
     let mut pack_totals = (0i64, 0i64);
     let copied = (|| -> HistoryResult<Repacked> {
+        if request.stopped() {
+            return Err(HistoryError::Stopped);
+        }
         // Packs that hold dead records leave the whole-pack copy here and are
         // written again, without those records, once the tables are copied.
         let repack = super::repack::plan(connection, marked.kept)?;
@@ -485,12 +524,24 @@ fn copy_rows(
                 "Store totals disagree with the history rows",
             ));
         }
+        progress.emit();
         for table in COPY_ORDER {
+            if request.stopped() {
+                return Err(HistoryError::Stopped);
+            }
             if !target_tables.contains(table) {
                 continue;
             }
             if table == payload {
-                copy_packs(connection, table, marked, sealed, &mut pack_totals)?;
+                copy_packs(
+                    connection,
+                    table,
+                    marked,
+                    sealed,
+                    &mut pack_totals,
+                    progress,
+                    request,
+                )?;
                 continue;
             }
             let name = identifier(table);
@@ -547,8 +598,20 @@ WHERE name NOT IN (SELECT name FROM main.sqlite_sequence)",
                     .map_err(db_error)?;
             }
         }
-        let repacked =
-            super::repack::apply(connection, &repack, target_tables.contains("pack_unit"))?;
+        let mut last_repack_emit = progress.last_emitted;
+        let repacked = super::repack::apply(
+            connection,
+            &repack,
+            target_tables.contains("pack_unit"),
+            &mut progress.copied,
+            progress.total,
+            &mut |done, total| {
+                last_repack_emit = done;
+                (progress.on_bytes)(done, total);
+            },
+        )?;
+        progress.last_emitted = last_repack_emit;
+        progress.finish();
         // The packs the repack step took out of the whole-pack copy were
         // written just now, after every window was summed: add them.
         if marked.kept.partly_dead_count() > 0 {
@@ -626,6 +689,7 @@ pub(crate) fn build(
     capacity: bool,
     request: &CompactRequest,
     op: &RunOp,
+    on_bytes: &mut dyn FnMut(u64, u64),
 ) -> HistoryResult<Built> {
     let BuildInput {
         facts,
@@ -651,6 +715,9 @@ pub(crate) fn build(
         .map_err(|_| HistoryError::Integrity("visited scratch"))?
         .len();
     stop_at(request, CompactFailpoint::BeforeCopy, op, store)?;
+    if request.stopped() {
+        return Err(HistoryError::Stopped);
+    }
     if capacity {
         // §7 step 3 on a bounded filesystem: the fresh file has already been
         // created when the write meets ENOSPC. The abort path removes it and
@@ -731,137 +798,192 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
     space::reserve(&target, payload_bytes, page_bytes)?;
     let target_tables = main_tables(&connection)?;
     let mut sealed = ReadAhead::open(store)?;
-    let repacked = copy_rows(
-        &connection,
-        op,
-        tuple.generation + 1,
-        &target_tables,
-        &mut sealed,
-        &mut Marked {
-            slack: facts.bytes.saturating_sub(lengths.total()),
-            lengths,
-            kept,
-        },
-    )?;
-    drop(sealed);
-    // §11 `peakTempBytes`: the repack step added its working tables to the
-    // visited scratch, so the scratch is measured again after the load.
-    let visited_bytes = std::fs::metadata(&visited)
-        .map_or(visited_bytes, |scratch| visited_bytes.max(scratch.len()));
+    let stopped_flag = std::sync::Mutex::new(false);
+    let interrupt = connection.get_interrupt_handle();
+    let result = std::thread::scope(|scope| {
+        // admitted before the load: without the watcher no stop could cut a
+        // statement of the copy, so one the OS refuses loads nothing and the
+        // run ends with the Store's own `Capacity` (layerfs-project#213)
+        let watcher = match request.stop.as_ref() {
+            Some(flag) => {
+                let flag = Arc::clone(flag);
+                let stopped_flag = &stopped_flag;
+                let started = std::thread::Builder::new()
+                    .name("layerfs-compact-stop-watch".into())
+                    .spawn_scoped(scope, move || loop {
+                        {
+                            let done = stopped_flag.lock().unwrap_or_else(|e| e.into_inner());
+                            if *done {
+                                return;
+                            }
+                            if flag.load(std::sync::atomic::Ordering::Acquire) {
+                                interrupt.interrupt();
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    });
+                match started {
+                    Ok(watcher) => Some(watcher),
+                    Err(_) => return Err(HistoryError::from(BackendError::Capacity)),
+                }
+            }
+            None => None,
+        };
+        let run_build = || -> HistoryResult<Built> {
+            let mut progress = ByteProgress {
+                copied: 0,
+                last_emitted: 0,
+                total: payload_bytes,
+                on_bytes,
+            };
+            let repacked = copy_rows(
+                &connection,
+                op,
+                tuple.generation + 1,
+                &target_tables,
+                &mut sealed,
+                &mut Marked {
+                    slack: facts.bytes.saturating_sub(lengths.total()),
+                    lengths,
+                    kept,
+                },
+                &mut progress,
+                request,
+            )?;
+            drop(sealed);
+            // §11 `peakTempBytes`: the repack step added its working tables to the
+            // visited scratch, so the scratch is measured again after the load.
+            let visited_bytes = std::fs::metadata(&visited)
+                .map_or(visited_bytes, |scratch| visited_bytes.max(scratch.len()));
 
-    // §7 step 4: the secondary indexes and the immutability/logical triggers
-    // are built after the bulk load, so the load writes no index page and fires
-    // no trigger. The connection's temporary storage is files
-    // (`temp_store=FILE`): an index over the Commits, the Layers or the pack
-    // units is sorted through runs in SQLite's temporary directory once its
-    // keys pass the cache size set here, and a statement of the copy that
-    // SQLite answers from a temporary table spills the same way. In memory
-    // (the earlier `temp_store=MEMORY`) each held every key at once.
-    connection
-        .execute_batch(&format!("PRAGMA cache_size=-{index_cache}"))
-        .map_err(db_error)?;
-    for sql in &schema.secondary {
-        connection.execute_batch(sql).map_err(db_error)?;
-    }
-    // The installed Store's schema definition must match the recorded one, or
-    // its next open refuses; the DDL text is copied verbatim, so a mismatch is
-    // a rebuild bug.
-    let definition: String = {
-        let mut statement = connection
-            .prepare(
-                "SELECT type,name,sql FROM main.sqlite_master \
+            // §7 step 4: the secondary indexes and the immutability/logical triggers
+            // are built after the bulk load, so the load writes no index page and fires
+            // no trigger. The connection's temporary storage is files
+            // (`temp_store=FILE`): an index over the Commits, the Layers or the pack
+            // units is sorted through runs in SQLite's temporary directory once its
+            // keys pass the cache size set here, and a statement of the copy that
+            // SQLite answers from a temporary table spills the same way. In memory
+            // (the earlier `temp_store=MEMORY`) each held every key at once.
+            connection
+                .execute_batch(&format!("PRAGMA cache_size=-{index_cache}"))
+                .map_err(db_error)?;
+            for sql in &schema.secondary {
+                if request.stopped() {
+                    return Err(HistoryError::Stopped);
+                }
+                connection.execute_batch(sql).map_err(db_error)?;
+            }
+            // The installed Store's schema definition must match the recorded one, or
+            // its next open refuses; the DDL text is copied verbatim, so a mismatch is
+            // a rebuild bug.
+            let definition: String = {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT type,name,sql FROM main.sqlite_master \
 WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY type,name",
-            )
-            .map_err(db_error)?;
-        let mut rows = statement.query(params![]).map_err(db_error)?;
-        let mut text = String::new();
-        while let Some(row) = rows.next().map_err(db_error)? {
-            let kind: String = row.get(0).map_err(db_error)?;
-            let name: String = row.get(1).map_err(db_error)?;
-            let sql: String = row.get(2).map_err(db_error)?;
-            text.push_str(&kind);
-            text.push('\n');
-            text.push_str(&name);
-            text.push('\n');
-            text.push_str(&sql);
-            text.push('\n');
+                    )
+                    .map_err(db_error)?;
+                let mut rows = statement.query(params![]).map_err(db_error)?;
+                let mut text = String::new();
+                while let Some(row) = rows.next().map_err(db_error)? {
+                    let kind: String = row.get(0).map_err(db_error)?;
+                    let name: String = row.get(1).map_err(db_error)?;
+                    let sql: String = row.get(2).map_err(db_error)?;
+                    text.push_str(&kind);
+                    text.push('\n');
+                    text.push_str(&name);
+                    text.push('\n');
+                    text.push_str(&sql);
+                    text.push('\n');
+                }
+                text
+            };
+            let recorded: String = connection
+                .query_row(
+                    "SELECT schema_definition FROM main.history_meta WHERE id=1",
+                    params![],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if recorded != definition {
+                return Err(HistoryError::Integrity(
+                    "staged Store schema definition differs from the recorded one",
+                ));
+            }
+            let totals: (i64, i64, i64, i64) = connection
+                .query_row(
+                    "SELECT logical,canonical,stored,metadata FROM main.store_totals WHERE id=1",
+                    params![],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(db_error)?;
+            let inode_blocks_bytes = super::values::kept_bytes(&connection)?;
+            // The schema is complete, so the header's page count is final: the file
+            // ends there, whatever the load was sized for.
+            let pages: i64 = connection
+                .query_row("PRAGMA main.page_count", params![], |row| row.get(0))
+                .map_err(db_error)?;
+            // §7 step 5: the same raw connection switches the fresh file to WAL, so the
+            // mode switch runs under `journal_mode=OFF` and writes no rollback journal
+            // beside the staged name; then checkpoint and leave no sidecar.
+            connection
+                .execute_batch("DETACH DATABASE src;DETACH DATABASE scratch;")
+                .map_err(db_error)?;
+            // Before the staged file enters WAL mode: Apple's SQLite turns the
+            // persistent-WAL flag on by default, which would keep the staged `-wal`
+            // and `-shm` beside the fresh file after close and trip the sidecar fence
+            // at the end of the build. The seal and a snapshot clear it the same way.
+            #[cfg(target_os = "macos")]
+            crate::backend::sqlite::lifecycle::file_control::disable_persistent_wal(&connection)?;
+            let mode: String = connection
+                .query_row("PRAGMA journal_mode=wal", params![], |row| row.get(0))
+                .map_err(db_error)?;
+            if mode != "wal" {
+                return Err(HistoryError::Integrity("staged Store is not in WAL mode"));
+            }
+            connection
+                .execute_batch(&format!("PRAGMA synchronous={synchronous}"))
+                .map_err(db_error)?;
+            let busy: i64 = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", params![], |row| {
+                    row.get(0)
+                })
+                .map_err(db_error)?;
+            if busy != 0 {
+                return Err(HistoryError::Busy);
+            }
+            connection.close().map_err(|(_, error)| db_error(error))?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = target.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                if std::fs::symlink_metadata(sidecar).is_ok() {
+                    return Err(HistoryError::Integrity("staged Store sidecar"));
+                }
+            }
+            let target_bytes = space::trim(&target, u64::try_from(pages).unwrap_or(0), page_bytes)?;
+            Ok(Built {
+                target,
+                target_bytes,
+                // `pack` holds the payload unless the layout has `pack_unit` rows.
+                payload_in_pack: !target_tables.contains("pack_unit"),
+                visited_bytes,
+                logical: u64::try_from(totals.0).unwrap_or(0),
+                canonical: u64::try_from(totals.1).unwrap_or(0),
+                stored: u64::try_from(totals.2).unwrap_or(0),
+                metadata: u64::try_from(totals.3).unwrap_or(0),
+                repacked,
+                inode_blocks_bytes,
+            })
+        };
+        let built = run_build();
+        *stopped_flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
         }
-        text
-    };
-    let recorded: String = connection
-        .query_row(
-            "SELECT schema_definition FROM main.history_meta WHERE id=1",
-            params![],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if recorded != definition {
-        return Err(HistoryError::Integrity(
-            "staged Store schema definition differs from the recorded one",
-        ));
-    }
-    let totals: (i64, i64, i64, i64) = connection
-        .query_row(
-            "SELECT logical,canonical,stored,metadata FROM main.store_totals WHERE id=1",
-            params![],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(db_error)?;
-    let inode_blocks_bytes = super::values::kept_bytes(&connection)?;
-    // The schema is complete, so the header's page count is final: the file
-    // ends there, whatever the load was sized for.
-    let pages: i64 = connection
-        .query_row("PRAGMA main.page_count", params![], |row| row.get(0))
-        .map_err(db_error)?;
-    // §7 step 5: the same raw connection switches the fresh file to WAL, so the
-    // mode switch runs under `journal_mode=OFF` and writes no rollback journal
-    // beside the staged name; then checkpoint and leave no sidecar.
-    connection
-        .execute_batch("DETACH DATABASE src;DETACH DATABASE scratch;")
-        .map_err(db_error)?;
-    // Before the staged file enters WAL mode: Apple's SQLite turns the
-    // persistent-WAL flag on by default, which would keep the staged `-wal`
-    // and `-shm` beside the fresh file after close and trip the sidecar fence
-    // at the end of the build. The seal and a snapshot clear it the same way.
-    #[cfg(target_os = "macos")]
-    crate::backend::sqlite::lifecycle::file_control::disable_persistent_wal(&connection)?;
-    let mode: String = connection
-        .query_row("PRAGMA journal_mode=wal", params![], |row| row.get(0))
-        .map_err(db_error)?;
-    if mode != "wal" {
-        return Err(HistoryError::Integrity("staged Store is not in WAL mode"));
-    }
-    connection
-        .execute_batch(&format!("PRAGMA synchronous={synchronous}"))
-        .map_err(db_error)?;
-    let busy: i64 = connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", params![], |row| {
-            row.get(0)
-        })
-        .map_err(db_error)?;
-    if busy != 0 {
-        return Err(HistoryError::Busy);
-    }
-    connection.close().map_err(|(_, error)| db_error(error))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = target.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        if std::fs::symlink_metadata(sidecar).is_ok() {
-            return Err(HistoryError::Integrity("staged Store sidecar"));
-        }
-    }
-    let target_bytes = space::trim(&target, u64::try_from(pages).unwrap_or(0), page_bytes)?;
-    Ok(Built {
-        target,
-        target_bytes,
-        // `pack` holds the payload unless the layout has `pack_unit` rows.
-        payload_in_pack: !target_tables.contains("pack_unit"),
-        visited_bytes,
-        logical: u64::try_from(totals.0).unwrap_or(0),
-        canonical: u64::try_from(totals.1).unwrap_or(0),
-        stored: u64::try_from(totals.2).unwrap_or(0),
-        metadata: u64::try_from(totals.3).unwrap_or(0),
-        repacked,
-        inode_blocks_bytes,
-    })
+        built
+    });
+    // only the stop's own refusal reads `Stopped`: a stop check, or a
+    // statement the watcher interrupted (`db_error`); an integrity, `Busy`
+    // or capacity failure keeps its code when a stop came meanwhile (D4)
+    result
 }

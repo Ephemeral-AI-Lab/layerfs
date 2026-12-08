@@ -18,12 +18,12 @@ use support::upgrade::{fixtures, sha256_file};
 
 #[test]
 fn schema_guard_current_schema_is_the_last_steps_frozen_target() {
-    for user_version in [56, 57, 58, 62, 63, 64] {
+    for user_version in [76, 77, 78, 82, 83, 84] {
         let (target, current) = sqlite_target_and_current_source(user_version);
         assert!(
             target == current,
             "SQLite user_version {user_version}: the schema changed without an upgrade step \
-             (current source differs from step 2->3's frozen target)"
+             (current source differs from step 3->4's frozen target)"
         );
     }
     for acquisition in [true, false] {
@@ -31,7 +31,7 @@ fn schema_guard_current_schema_is_the_last_steps_frozen_target() {
         assert!(
             target == current,
             "PostgreSQL (acquisition {acquisition}): the schema changed without an upgrade step \
-             (current source differs from step 3->4's frozen target)"
+             (current source differs from step 4->5's frozen target)"
         );
     }
 }

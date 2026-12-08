@@ -259,6 +259,16 @@ const ARGS: &[(&str, &str, &str)] = &[
     ("file.read", "line", "the first line read"),
     ("file.read", "limit", "the most lines read"),
     (
+        "file.read",
+        "offset",
+        "the byte offset of --line at a pinned Commit (--at): a next_offset, or 0 for line 1",
+    ),
+    (
+        "file.read",
+        "offset_proof",
+        "the next_offset_proof that came with a positive offset",
+    ),
+    (
         "file.list",
         "path",
         "an absolute folder in the project; / is the root",
@@ -606,6 +616,11 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "store.repair_mount_holders",
+        "expect_dead",
+        "settle or release only while the holder is still proven dead",
+    ),
+    (
+        "store.repair_mount_holders",
         "operator",
         "the label a release records; empty is local",
     ),
@@ -663,6 +678,7 @@ const EXAMPLES: &[(&str, &str)] = &[
         "layerfs project hide-path shop/web /secrets.env",
     ),
     ("project.doctor", "layerfs project doctor shop/web"),
+    ("project.verify", "layerfs project verify shop/web --progress"),
     (
         "branch.list",
         "layerfs branch list shop/web --prefix agent-",
@@ -752,6 +768,10 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("workspace.unmount", "layerfs workspace unmount box:work"),
     ("workspace.status", "layerfs workspace status box:work"),
+    (
+        "workspace.changes",
+        "layerfs workspace changes box:work --path /src",
+    ),
     ("workspace.doctor", "layerfs workspace doctor box:work"),
     ("machine.list", "layerfs machine list --with live"),
     ("machine.get", "layerfs machine get docker --with live"),
@@ -794,6 +814,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("store.tree", "layerfs store tree shop"),
     ("store.doctor", "layerfs store doctor shop"),
+    ("store.verify", "layerfs store verify shop --progress"),
     (
         "backup.connect",
         "layerfs backup connect r2 r2://my-bucket --access-key KEY --key-stdin",

@@ -186,6 +186,9 @@ impl BoundWorkspace {
         );
         let mut producer = None;
         let mut merge = None;
+        // The `.lww` rules the merge in `merge` loaded: the in-lane step
+        // reuses them while the head's rule files keep their identities.
+        let mut merge_rules = None;
         let mut replaced = None;
         let result = (|| {
             let snapshot = self.snapshot().map_err(CommitError::Workspace)?;
@@ -334,10 +337,11 @@ impl BoundWorkspace {
                 // rows written since the capture (`live.rs`).
                 let mut changed = Vec::new();
                 let root = if moved && !force {
-                    let (root, report) = phase(timing, "merge", || {
+                    let (root, report, rules) = phase(timing, "merge", || {
                         self.merge_candidate(&save, &snapshot, &current, candidate)
                     })?;
                     merge = Some(report);
+                    merge_rules = rules;
                     changed = phase(timing, "merge.changed", || {
                         super::live::changed_serials(&save, candidate, root)
                     })?;
@@ -501,6 +505,7 @@ impl BoundWorkspace {
                     let early = match again.merge {
                         Some(report) => {
                             merge = Some(report);
+                            merge_rules = again.rules;
                             changed = again.changed;
                             // The fallback's merge gets the same unheld check
                             // before the lane as a first merge (#776 R3).
@@ -586,7 +591,14 @@ impl BoundWorkspace {
                         // hints cover only what it changed in the result.
                         let step_save = storage.begin_save().map_err(CommitError::Storage)?;
                         let (stepped, mut step) = phase(timing, "merge.lane", || {
-                            self.merge_in_lane(&step_save, &current, &now, root, candidate)
+                            self.merge_in_lane(
+                                &step_save,
+                                &current,
+                                &now,
+                                root,
+                                candidate,
+                                merge_rules.as_ref(),
+                            )
                         })?;
                         let step_saved = phase(timing, "finish.lane", || {
                             step_save.finish().map_err(CommitError::Storage)
@@ -648,6 +660,9 @@ impl BoundWorkspace {
                     fused_outcome,
                 ))
             })();
+            // The in-lane step was the `.lww` rules' last reader (#341): a
+            // large rule set is not held through validation and install.
+            drop(merge_rules.take());
             retained.storage = Some(super::producer::since(storage.diagnostics(), before));
             // Held here from now on, so a failure below still has it.
             producer = Some(storage);

@@ -353,7 +353,23 @@ fn host_op(
     // others carried beside it ([`Host::select`] picks a Workspace's)
     let stores = record.stores();
     let target = match (&call, project.as_deref()) {
-        (Call::Mount { .. }, Some(project)) => Some(resolve::target(&home, project)?),
+        (Call::Mount { .. }, Some(project)) => {
+            let target = resolve::target(&home, project)?;
+            if matches!(
+                layerfs_store::data::project::record::settle::settle_project(
+                    &home,
+                    &target.store,
+                    &target.project,
+                )?,
+                layerfs_store::data::project::record::settle::SettleOutcome::RemovedEntry
+            ) {
+                return Err(refused(
+                    "NoSuchProject",
+                    format!("no project {}/{}", target.store, target.project),
+                ));
+            }
+            Some(target)
+        }
         (Call::Create { .. }, _) => None,
         _ => stores
             .first()
@@ -454,6 +470,13 @@ fn host_op(
     if let Some((done, total)) = start {
         events.phase("start", Some(done), Some(total), Vec::new());
     }
+    if op == Op::SandboxCreate && events.stopped() {
+        return Err(layerfs_home::reply::outcome::stopped(
+            Some("start"),
+            false,
+            Some(machine),
+        ));
+    }
     // what the machine's record chooses; the side that runs the call
     // resolves the rest
     let choice = deploy::choose(&home, machine, image.as_deref())?;
@@ -540,7 +563,11 @@ fn host_op(
             if op == Op::Status {
                 return local(host, call);
             }
-            let out = local(host, call)?;
+            let out = match op {
+                Op::SandboxCreate => events.run_alive("start", || local(host, call))??,
+                Op::SandboxClose => events.run_alive("stop", || local(host, call))??,
+                _ => local(host, call)?,
+            };
             let out = drain(out, &mut |event| events.event(event));
             closed(op, opened.as_deref(), &out);
             if let (Op::SandboxCreate, Ok(out)) = (op, &out) {
@@ -584,7 +611,25 @@ fn host_op(
                 scope,
             };
             let request = crate::route::machine::encode(&sent)?;
-            match worker.attempt("sandbox.host", request, &mut |event| events.event(event)) {
+            let attempt = match op {
+                Op::SandboxCreate | Op::SandboxClose => {
+                    let phase = if op == Op::SandboxCreate {
+                        "start"
+                    } else {
+                        "stop"
+                    };
+                    events
+                        .run_phased(Some(phase), |sender| {
+                            worker.attempt("sandbox.host", request, &mut |event| {
+                                let _ = sender
+                                    .send(layerfs_home::reply::events::PhaseUpdate::Event(event));
+                            })
+                        })
+                        .unwrap_or_else(|refusal| Err(Unreached(refusal)))
+                }
+                _ => worker.attempt("sandbox.host", request, &mut |event| events.event(event)),
+            };
+            match attempt {
                 Ok(outcome) => outcome,
                 Err(Unreached(refusal)) => {
                     *unreached = Some(Unreached(refusal.clone()));
@@ -823,10 +868,14 @@ fn reporting(
 ) -> Outcome {
     let (sender, received) = std::sync::mpsc::channel();
     host.started = Some(sender.clone());
+    // the runner serves the same request: it keeps the home id the request
+    // carried (`disk::guest`), which is this thread's
+    let home_id = layerfs_home::disk::guest::current_id();
     std::thread::scope(|scope| {
         let ran = std::thread::Builder::new()
             .name("layerfs-exec-report".into())
             .spawn_scoped(scope, move || {
+                let _home = layerfs_home::disk::guest::sent(home_id.as_deref());
                 // its end is told even when the runner panics
                 let _ended = Ended(sender);
                 runner(host, call)

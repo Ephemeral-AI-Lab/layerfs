@@ -93,7 +93,7 @@ fn transfer(home: &Path, name: &str) -> Result {
     if let Some(record) = StoreRecord::read(home, name)? {
         // A new transfer must not implicitly retire a historical copy on a
         // machine of a removed platform before it checks the newly selected destination.
-        if let Some(left) = layerfs_store::backend::sqlite::move_leftover::leftover(&record) {
+        for left in layerfs_store::backend::sqlite::move_leftover::leftover(&record) {
             machine(home, &left.from)?;
             machine(home, &left.to)?;
         }

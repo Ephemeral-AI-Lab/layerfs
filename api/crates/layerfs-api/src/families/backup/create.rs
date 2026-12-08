@@ -1,10 +1,10 @@
 //! `backup.create`: back up a sqlite Store to a bucket.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store::backup::bucket::connect::{create, BackupCreate};
+use layerfs_store::backup::bucket::connect::{create_with, BackupCreate};
 
 /// Its answer: the file and its size.
 const FORM: Form = Form::of(
@@ -32,7 +32,14 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .policy(Policy::Store("store"))
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("check"),
+    phase("snapshot"),
+    phase("send").bytes(),
+    phase("hash").bytes(),
+    phase("upload").commit().bytes(),
+]);
 
 /// Runs `backup.create`: `{ phase, done, total }` events, phases `check`,
 /// `snapshot`, `send`, `hash` and `upload`.
@@ -44,5 +51,6 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         file: text("file"),
     };
     let (home, events) = context.parts();
-    create(home, events, &request)
+    let related = layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE);
+    create_with(home, events, &request, related)
 }

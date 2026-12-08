@@ -141,6 +141,8 @@ pub struct Guard {
     pub expected: Option<String>,
     /// The Commit message.
     pub message: Option<String>,
+    /// Who makes the Commit (#1104).
+    pub author: Option<String>,
     /// The lowest-level ancestor the caller may create.
     pub parent_floor: Option<String>,
 }

@@ -33,6 +33,7 @@ fn count(node: &TimingNode, name: &str) -> usize {
 fn commit(workspace: &BoundWorkspace) -> (Committed, usize, usize) {
     let recording = Recording::start();
     let result = workspace.commit_captured(&CommitOptions {
+        author: None,
         force: false,
         message: Some("markers".into()),
         expected: None,

@@ -76,21 +76,32 @@ Node    await layerfs.project.init(project, folder, { timeout, on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit` |
-| long | `commit, outcome, project, store, engine, machine, root, created_at` |
+| short | `commit`; when set: `unchanged` |
+| long | `commit, unchanged, outcome, project, store, engine, machine, root, created_at` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
 `init` never creates a Store; a missing one is `NotFound`. `folder` is read
-whole, with no Git-ignore filtering. The project's entry is claimed first
-(a name the home already holds is `Exists`), so the project is listed `busy`
-while Init runs; a refusal removes the entry, and an outcome that is not
-known (a lost reply) keeps it `broken` `unresolved`
+whole, with no Git-ignore filtering. On a clean entry whose recorded source
+`folder` matches an existing live project in the Store, re-running `init`
+converges idempotently (`{"commit": …, "unchanged": true}`, long
+`outcome: "unchanged"`); a different `folder` or a project no longer active in
+the Store still refuses `Exists`. Before Store commit on a worker route, the
+worker does not pre-create the `<root>/store/<store>/project/<name>/`
+directory. Otherwise the home's project entry is claimed first
+(a name the home already holds with another folder is `Exists`), so the
+project is listed `busy` while Init runs; a refusal before Store commit removes
+the entry (recording `init_staged` in Store `leftovers` on a `send` `Unknown`
+or an `install` `Unavailable` after staging), and an outcome not settled by the
+owner (`Unknown` or `Stopped` in `install`, or process crash) keeps it
+`broken` `unresolved` until a subsequent write or maintenance call forward-settles
+or removes it against Store truth (without changing any behavior on reads)
 ([`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs),
-[`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs)).
-`commit` is main's first publication; the long form adds `outcome`
-(`created`), `project`, `store`, `engine`, `machine`, `root` and
-`created_at`. Progress events are `{phase, done, total}`: `check`, `send`
-(bytes, to a worker only), `install`, `record`.
+[`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs),
+[`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)).
+`commit` is main's first publication; the long form adds `unchanged`,
+`outcome` (`created` or `unchanged`), `project`, `store`, `engine`, `machine`,
+`root` and `created_at`. Progress events are `{phase, done, total}`: `check`,
+`send` (bytes, to a worker only), `install`, `record`.
 
 | Store | Runs in |
 | --- | --- |
@@ -107,6 +118,7 @@ known (a lost reply) keeps it `broken` `unresolved`
 | `Capacity` | worker route: the machine's free disk is below the copy plus headroom | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | `Failed` | the deadline passed, a read error, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
+| `Stopped` | stopped by the caller before `install` commits (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL) | |
 | `Unknown` | worker route: a stage or the answer was lost; the entry stays `broken` `unresolved` until `project delete` | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
 Run on macOS (`macos-host`) with a debug build:
@@ -261,11 +273,23 @@ size }` (`size` the bytes written); the long form adds `dir_count`,
 
 `destination` must be absent or an empty real folder, outside the home, with
 an existing parent. Everything is written into a private `0700` staging
-folder beside it, then renamed onto it once complete; any failure removes
-this call's staging folder only
+folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
+an exclusive `flock`, owner identity and `(dev, ino)` (created and locked under
+the `export-staging` folder's own lock, which a sweep takes first; that folder
+is never removed, so concurrent exports never lose it), then renamed onto it once
+complete; any cooperative failure removes this call's staging folder, and a
+killed export's verified staging folder is swept on the next `project.export`
+or Store maintenance call without touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
 Progress events are `{phase, done, total}`: `prepare`, `export` and
-`finalize`, `done` the bytes written so far and `total` null; `finalize`
+`finalize`, `done` the bytes written so far and `total` the pinned node's
+recorded logical bytes (one record read, no prescan; a worker sends it in
+its `prepare` event, and from a worker that sends none, an older build,
+`total` is null until `finalize`). `total` is an estimate until `finalize`: a hard
+link's bytes are written once per path, so the export can exceed it and
+`total` follows `done` up (never below it); hidden paths are skipped, so
+the export can end below it; `finalize` sends `done == total`, the bytes
+written. `finalize`
 comes only once the folder is in place, and `export` events come at most
 every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs)).
 
@@ -298,16 +322,17 @@ Both snapshots and their metadata stay immutable
 | `Exists` | the destination is a file or symlink (not followed) |
 | `Conflict` | host names collide (a case-insensitive filesystem); nothing is overwritten |
 | `Unavailable` | a required worker is stopped or not reached; nothing starts it |
+| `Stopped` | stopped by the caller before `finalize` (`detail { phase, committed: false, where: null }`) |
 | `Capacity`, `Failed` | a local write or metadata failure; a Store format this build does not open |
 
 Export only reads history: a lost reply changes nothing in the Store.
 
 ```console
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":14}
+{"phase":"export","done":0,"total":14}
+{"phase":"export","done":14,"total":14}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 ```
 

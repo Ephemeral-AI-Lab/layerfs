@@ -504,8 +504,8 @@ mod with_a_store {
     #[test]
     fn an_init_claims_its_name_at_once_and_a_refusal_leaves_no_entry() {
         let (home, folder, _) = shop_with_api("claim");
-        // a name the home already holds is refused before anything is read
-        let again = call(
+        // re-running with the same folder converges idempotently
+        let same = call(
             &home,
             "project.init",
             &[
@@ -513,7 +513,24 @@ mod with_a_store {
                 ("folder", t(&folder.display().to_string())),
             ],
         )
+        .unwrap();
+        assert_eq!(
+            same.get("unchanged"),
+            Some(&SdkValue::Bool(true)),
+            "{same:?}"
+        );
+        // a name the home already holds with a different folder is refused before anything is read
+        let other = tempdir("claim-other");
+        let again = call(
+            &home,
+            "project.init",
+            &[
+                ("project", t("shop/api")),
+                ("folder", t(&other.display().to_string())),
+            ],
+        )
         .unwrap_err();
+        let _ = std::fs::remove_dir_all(&other);
         assert_eq!(again.code, "Exists", "{again:?}");
         // a folder that is not there is refused before anything is claimed
         let missing = tempdir("claim-missing").join("absent");

@@ -31,11 +31,9 @@ pub struct Options {
 impl Options {
     /// Whether the walk was cancelled.
     pub fn cancelled(&self) -> bool {
-        layerfs_home::cancel::requested()
-            || self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 }
 

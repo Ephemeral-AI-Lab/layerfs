@@ -24,6 +24,28 @@ pub fn failed(error: impl std::fmt::Display) -> SdkRefusal {
     refused("Failed", error.to_string())
 }
 
+/// A cooperative stop in `phase`: carries `{ phase, committed, where }` in
+/// `detail`.
+pub fn stopped(phase: Option<&str>, committed: bool, where_machine: Option<&str>) -> SdkRefusal {
+    let message = match phase {
+        Some(phase) => format!("stopped in {phase}"),
+        None => "stopped".to_owned(),
+    };
+    let detail = SdkValue::map([
+        ("phase", SdkValue::opt_text(phase.map(str::to_owned))),
+        ("committed", SdkValue::Bool(committed)),
+        (
+            "where",
+            SdkValue::opt_text(where_machine.map(str::to_owned)),
+        ),
+    ]);
+    SdkRefusal {
+        code: "Stopped".to_owned(),
+        message,
+        detail,
+    }
+}
+
 /// Which shape of an entity a call answers (#536 §9.7): a get's whole
 /// record, or one item of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,9 +56,9 @@ pub enum View {
     List,
 }
 
-/// The thirteen refusal codes a caller can meet, the closed list of the
+/// The fourteen refusal codes a caller can meet, the closed list of the
 /// call surface.
-pub const CODES: [&str; 13] = [
+pub const CODES: [&str; 14] = [
     "NotFound",
     "Exists",
     "InUse",
@@ -48,6 +70,7 @@ pub const CODES: [&str; 13] = [
     "InvalidInput",
     "Unsupported",
     "Unavailable",
+    "Stopped",
     "Failed",
     "Unknown",
 ];
@@ -102,7 +125,7 @@ pub const FOLDS: [(&str, &[&str]); 9] = [
             "Timeout",
         ],
     ),
-    ("Failed", &["UnknownMethod", "Cancelled"]),
+    ("Failed", &["UnknownMethod"]),
 ];
 
 /// The public code `code` is answered as: itself when it is one of

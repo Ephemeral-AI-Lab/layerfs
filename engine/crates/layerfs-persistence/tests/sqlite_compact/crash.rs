@@ -1000,38 +1000,60 @@ fn real_process_sigkill_skipped_outside_linux() {
     );
 }
 
-/// §5: a compaction refuses while an Init/merge working row is present, so a
-/// rebuild never wipes an operation it was not admitted to touch.
+/// §5: dead-owner init working rows are cleaned on compaction, while live
+/// acquisition/merge working rows refuse compaction with an explicit message.
 #[test]
 fn unfinished_init_or_merge_rows_refuse_compaction() {
-    let (_temp, handles, path) = create_store();
+    use layerfs_persistence::SqliteAcquisitionSchema;
+    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
+    let temp = Temp::new("sqlite-compact-working-rows");
+    let path = temp.join("store.sqlite");
+    let config = PersistenceConfig::sqlite(path.clone())
+        .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
+    let handles = SqliteHandles::create(
+        config.clone(),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: BINDING.to_vec(),
+            cursor_key: [71; 32],
+            incarnation: 7,
+        },
+    )
+    .unwrap();
     let connection = rusqlite::Connection::open(&path).unwrap();
-    let table = |name: &str| {
-        connection
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?1",
-                [name],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-            > 0
-    };
-    if !table("init_operation") {
-        connection
-            .execute_batch(include_str!("../../sql/sqlite/schema/acquisition.sql"))
-            .unwrap();
-    }
     connection
         .execute(
             "INSERT INTO init_operation(owner_epoch,phase,source_device,source_inode,stack_id,scope) \
-             VALUES(1,1,zeroblob(8),zeroblob(8),zeroblob(16),zeroblob(32))",
+             VALUES(999,1,zeroblob(8),zeroblob(8),zeroblob(16),zeroblob(32))",
             [],
         )
         .unwrap();
     drop(connection);
+
+    // Live acquisition on `handles` refuses with a working-rows message;
+    // abandoned dead row `999` is cleaned by `reopen` once the live one clears.
+    handles
+        .acquisition
+        .begin(&Begin {
+            source_device: 1,
+            source_inode: 2,
+            stack: [0x11; 16],
+            scope: ObjectId::from_bytes(&[0x22; 32]).unwrap(),
+        })
+        .unwrap();
     let error = handles.compact(&request(99)).unwrap_err();
     assert!(
-        matches!(error, layerfs_history::HistoryError::Busy),
-        "an unfinished Init must refuse the compaction: {error:?}"
+        matches!(error, layerfs_history::HistoryError::BusyWorkingRows(_)),
+        "a live unfinished Init must refuse the compaction: {error:?}"
     );
+    assert!(
+        error.to_string().contains("working rows"),
+        "refusal should name working rows: {error}"
+    );
+
+    // Compact again from a fresh open: abandoned init_operation rows clear cleanly.
+    let reopened = SqliteHandles::open_writable(config, BINDING, [71; 32]).unwrap();
+    let receipt = reopened.compact(&request(99)).unwrap();
+    assert_eq!(receipt.path, CompactPath::None);
 }

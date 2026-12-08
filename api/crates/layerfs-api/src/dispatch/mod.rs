@@ -8,7 +8,8 @@
 //! `layerfs-control` by layerfs-project#107, laid out by #828.
 //! The 83 entries in ten families live beside it (`families/`), one folder
 //! per family and one file per call; each function here that needs them
-//! takes that list.
+//! takes that list, except the public entry points (`run/entry.rs`), which
+//! bind it for the front ends.
 pub mod answer;
 mod context;
 pub mod guard;
@@ -22,7 +23,15 @@ pub use guard::arguments::size;
 pub use guard::platform_policy::Policy;
 pub use guard::scope::Scope;
 pub use layerfs_home::json;
-pub use run::call::{asks_detail, call, call_scoped, close, home, Client, DETAIL, WITH};
-pub(crate) use run::call::{call_cli, cli_defers};
-pub use run::call_json::{call_json, not_run, unknown_panic_json};
-pub use table::{find, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Redact, Run};
+pub use layerfs_home::reply::events::Stop;
+pub use run::call::{
+    asks_detail, call, call_scoped, call_scoped_with_stop, call_with_stop, close, home, Client,
+    AUTHOR, DETAIL, WITH,
+};
+pub(crate) use run::call::{
+    call_cli, call_cli_with_stop, cli_defers, is_cancellable, is_stoppable,
+};
+pub use run::call_json::{call_json, call_json_with_stop, not_run, unknown_panic_json};
+pub use table::{
+    find, phase, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Phase, Redact, Run,
+};

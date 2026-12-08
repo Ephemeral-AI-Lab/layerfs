@@ -62,6 +62,7 @@ pub fn start(
     name: &MachineName,
     users: &dyn MachineUsers,
 ) -> Outcome {
+    users.settle_stop_unknown(home, name.as_str())?;
     #[cfg(unix)]
     if name.as_str() == layerfs_home::names::HOST_MACHINE {
         return crate::lifecycle::host::start(home, name);
@@ -140,6 +141,7 @@ pub fn running(
     name: &str,
     users: &dyn MachineUsers,
 ) -> Result<Option<Endpoint>, SdkRefusal> {
+    users.settle_stop_unknown(home, name)?;
     crate::running(home, name, users.related())
 }
 
@@ -152,6 +154,7 @@ pub fn stop(
     force: bool,
     users: &dyn MachineUsers,
 ) -> Outcome {
+    users.settle_stop_unknown(home, name.as_str())?;
     #[cfg(unix)]
     if name.as_str() == layerfs_home::names::HOST_MACHINE {
         return crate::lifecycle::host::stop(home, events, name, force, users);
@@ -182,6 +185,7 @@ pub fn remove(
     name: &MachineName,
     users: &dyn MachineUsers,
 ) -> Outcome {
+    users.settle_stop_unknown(home, name.as_str())?;
     let removed = crate::remove(home, name, users.related(), events)?;
     users.forget(home, name.as_str())?;
     Ok(removed)
@@ -189,5 +193,6 @@ pub fn remove(
 
 /// `machine.update`.
 pub fn update(home: &Path, request: &MachineUpdate, users: &dyn MachineUsers) -> Outcome {
+    users.settle_stop_unknown(home, request.name.as_str())?;
     crate::update(home, request, users.related())
 }

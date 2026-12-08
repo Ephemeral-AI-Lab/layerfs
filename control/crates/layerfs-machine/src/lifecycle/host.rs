@@ -28,6 +28,7 @@ fn set(home: &Path, name: &MachineName, stopped: bool) -> Result<bool, SdkRefusa
 
 pub(crate) fn start(home: &Path, name: &MachineName) -> Outcome {
     let _operation = crate::force_stop_lock(home, name.as_str())?;
+    super::settle::touch(home, name.as_str())?;
     let record = crate::machine_of(home, name.as_str())?;
     let paths = HostPaths::new(home)?;
     if record.recorded_state() == Some("stopped") && paths.fits() {
@@ -61,11 +62,33 @@ pub(crate) fn stop(
     users: &dyn crate::MachineUsers,
 ) -> Outcome {
     let _operation = crate::force_stop_lock(home, name.as_str())?;
-    if force {
+    super::settle::touch(home, name.as_str())?;
+    let mut stop_phases = None;
+    let forced = if force {
         crate::lifecycle::force_stop::force_record(home, name.as_str())?;
+        Some(crate::lifecycle::force_stop::host_locked(
+            home, events, name, users,
+        )?)
     } else {
         crate::machine_of(home, name.as_str())?;
-    }
+        let mut phases = super::progress::Phases::new(events, &crate::STOP_PHASES);
+        phases.begin("check");
+        if let Err(stopped) = phases.checkpoint("check", name.as_str()) {
+            let _guard = home::take(home)?;
+            let op = layerfs_home::record::intent::Op::begin(
+                crate::record::machine::STOP,
+                "check",
+                SdkValue::Null,
+            )?;
+            MachineRecord::of(home, name.as_str())?
+                .with_last_op(&op, "stopped", layerfs_home::disk::now_ms())
+                .write(home)?;
+            return Err(stopped);
+        }
+        phases.begin("stop");
+        stop_phases = Some(phases);
+        None
+    };
     let changed = set(home, name, true)?;
     let paths = HostPaths::new(home)?;
     // what the drain answered (also when it had begun already): uncertain
@@ -101,13 +124,6 @@ pub(crate) fn stop(
     } else {
         false
     };
-    let forced = if force {
-        Some(crate::lifecycle::force_stop::host_locked(
-            home, events, name, users,
-        )?)
-    } else {
-        None
-    };
     // from here the stop is recorded and a forced one has torn down: a
     // failure keeps the forced report, and a Store that cannot be closed or
     // read is a holder naming why, not a bare error
@@ -141,6 +157,9 @@ pub(crate) fn stop(
     }
     if let Some(outcome) = forced {
         return Ok(drain.add(outcome));
+    }
+    if let Some(mut phases) = stop_phases {
+        phases.end();
     }
     Ok(drain.add(crate::with_stopped(
         crate::done(name, (changed || drained).then_some("stopped")),

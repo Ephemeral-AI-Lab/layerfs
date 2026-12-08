@@ -380,6 +380,7 @@ impl Opened {
     fn commit(&self, workspace: &BoundWorkspace) -> CommitSuccess {
         let success = workspace
             .commit_captured(&CommitOptions {
+                author: None,
                 force: false,
                 message: Some("similar tiny files".to_owned()),
                 expected: None,

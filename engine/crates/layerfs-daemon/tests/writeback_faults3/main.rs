@@ -106,6 +106,7 @@ pub fn timed_commit(
     std::thread::spawn(move || {
         let done =
             service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+                author: None,
                 token,
                 force: false,
                 message: None,

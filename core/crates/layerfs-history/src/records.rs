@@ -122,8 +122,11 @@ impl CommitVia {
 /// Maximum encoded UTF-8 bytes in a Commit or execution message.
 pub const MAXIMUM_MESSAGE_BYTES: usize = 4096;
 
+/// Maximum encoded UTF-8 bytes in a Commit author (#1104).
+pub const MAXIMUM_AUTHOR_BYTES: usize = 255;
+
 /// Commit provenance and publication facts. Branch, via, message, merge origin,
-/// displaced head and attempt participate in identity; time, byte statistics,
+/// displaced head, attempt and author participate in identity; time, byte statistics,
 /// LWW details and merge units are persisted facts outside that identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommitMeta {
@@ -133,6 +136,10 @@ pub struct CommitMeta {
     pub via: CommitVia,
     /// Description of the filesystem change; participates in Commit identity.
     pub message: Option<String>,
+    /// Who made the Commit, as its caller names itself (#1104): a label,
+    /// never checked against anything. Participates in Commit identity
+    /// only when present, so a Commit without one keeps its identity.
+    pub author: Option<String>,
     /// Head a merge-on-commit started from, when one ran.
     pub merged_from: Option<NodeId>,
     /// Persisted newer-write-wins decisions.
@@ -162,6 +169,7 @@ impl CommitMeta {
             branch: None,
             via,
             message: None,
+            author: None,
             merged_from: None,
             lww: Vec::new(),
             lww_truncated: false,
@@ -173,8 +181,10 @@ impl CommitMeta {
         }
     }
 
-    /// Checks the attribution bounds: at most
-    /// [`MAXIMUM_MESSAGE_BYTES`] bytes and no control character.
+    /// Checks the attribution bounds: a message of at most
+    /// [`MAXIMUM_MESSAGE_BYTES`] bytes with no control character but newline
+    /// and tab, and a non-empty author of at most [`MAXIMUM_AUTHOR_BYTES`]
+    /// bytes with no control character.
     pub fn check(&self) -> crate::error::HistoryResult<()> {
         for field in [&self.message].into_iter().flatten() {
             if field.len() > MAXIMUM_MESSAGE_BYTES
@@ -183,6 +193,14 @@ impl CommitMeta {
                     .any(|c| c.is_control() && c != '\n' && c != '\t')
             {
                 return Err(crate::error::HistoryError::InvalidInput("Commit message"));
+            }
+        }
+        if let Some(author) = &self.author {
+            if author.is_empty()
+                || author.len() > MAXIMUM_AUTHOR_BYTES
+                || author.chars().any(char::is_control)
+            {
+                return Err(crate::error::HistoryError::InvalidInput("Commit author"));
             }
         }
         Ok(())

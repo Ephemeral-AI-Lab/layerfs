@@ -2,7 +2,7 @@
 // outside the repository with `typescript` and `@types/node` installed:
 //   tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 \
 //     --typeRoots <that dir>/node_modules/@types api/node/test/drift/types-sample.ts
-import layerfs, { client, close, table, LayerFSError, type Result, type FileReadOptions } from "../../src/index.js";
+import layerfs, { client, close, table, LayerFSError, type Result, type FileReadOptions, type StoppedDetail } from "../../src/index.js";
 
 const lfs = client({ root: "/tmp/home", scope: { project: "shop/api", folder: "/web", branch: "agent" } });
 
@@ -51,6 +51,9 @@ async function main(): Promise<void> {
     branch: "main", on_progress: (p) => progress.push(p),
   });
   await lfs.project.export("shop/api", "/exports/api-default");
+  const stopController = new AbortController();
+  await lfs.store.move("shop", "box", { signal: stopController.signal, detail: true });
+  await lfs.store.list({ signal: AbortSignal.abort() });
   const cancelled: Result = await lfs.workspace.cancel("shop:dev", { exec: "exec-0123456789abcdef" });
   const closed: number = close();
   const first = table[0];
@@ -58,7 +61,10 @@ async function main(): Promise<void> {
   try {
     await lfs.store.list();
   } catch (error) {
-    if (error instanceof LayerFSError) void [error.error, error.code, error.message, error.fix, error.detail];
+    if (error instanceof LayerFSError) {
+      const stoppedDetail: StoppedDetail | null = error.code === "Stopped" ? (error.detail as StoppedDetail | null) : null;
+      void [error.error, error.code, error.message, error.fix, error.detail, stoppedDetail];
+    }
   }
 }
 void main;
@@ -92,3 +98,5 @@ void lfs.workspace.cancel("shop:dev", { exec: 1 });
 void lfs.store.get("shop", { with: ["patch"] });
 // @ts-expect-error the 1.x call is gone (commit.list)
 void lfs.branch.commits("shop/api", "agent");
+// @ts-expect-error signal takes an AbortSignal
+void lfs.store.list({ signal: "nope" });

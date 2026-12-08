@@ -13,11 +13,15 @@
 //! call log (#659), except for a call its table entry marks `quiet`, and
 //! with `LAYERFS_LOGS=0`.
 //!
-//! Three arguments belong to no table entry and are taken out before the
+//! Four arguments belong to no table entry and are taken out before the
 //! check: `log_tag`, and the global options of the call surface (2.0),
-//! `detail` (the long form) and `with` (the sections to add). A migrated
+//! `detail` (the long form), `with` (the sections to add) and `author`
+//! (who makes the call, #1104). Every call needs an author: the `author`
+//! argument, else `LAYERFS_AUTHOR`; a call without one is refused
+//! `InvalidInput` before any effect. Once the arguments are checked it goes
+//! back into them as `author`, so every Commit the call makes records it. A migrated
 //! call's result is shaped by [`shape`](crate::dispatch::answer::shape) into the form asked;
-//! a refusal leaves with one of the thirteen public codes
+//! a refusal leaves with one of the fourteen public codes
 //! ([`refusal`](crate::dispatch::answer::refusal)). A panic in a call ends
 //! at the dispatcher: the call is refused `Unknown`, as what it changed is
 //! not known, and logged like any refusal (layerfs-project#210).
@@ -27,11 +31,11 @@ use crate::dispatch::answer::{refusal, shape};
 use crate::dispatch::guard::arguments;
 use crate::dispatch::table::Call;
 use crate::dispatch::{table, table::Family, Context, Scope};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::events::Stop;
+use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
 /// Which front end made a call, as its call log line names it (#659 L8).
@@ -63,6 +67,10 @@ pub const DETAIL: &str = "detail";
 /// The global option that names the sections to add; no table entry
 /// declares it. The shell takes `--with a,b`, Node `with: ["a", "b"]`.
 pub const WITH: &str = "with";
+/// The global option that names who makes the call (#1104); no table entry
+/// declares it. The shell takes `--author <name>`, Node `author: "<name>"`;
+/// `LAYERFS_AUTHOR` gives it when the call does not.
+pub const AUTHOR: &str = "author";
 
 /// The home a call uses, found in its LayerFS root: `root` when given,
 /// else `LAYERFS_ROOT`, else `~/.layerfs` (O28); the root itself while it
@@ -84,6 +92,27 @@ pub fn call(
     call_scoped(families, home_path, None, name, args, events, Client::Rust)
 }
 
+/// Runs [`call`] with a per-call cooperative stop request `stop`.
+pub fn call_with_stop(
+    families: &'static [Family],
+    home_path: Option<&Path>,
+    name: &str,
+    args: SdkValue,
+    events: &mut dyn FnMut(SdkValue),
+    stop: &Stop,
+) -> Outcome {
+    call_scoped_with_stop(
+        families,
+        home_path,
+        None,
+        name,
+        args,
+        events,
+        Client::Rust,
+        stop,
+    )
+}
+
 /// [`call`] for a client with a folder scope (O32): the scope guards and
 /// rewrites the checked arguments before any effect. With
 /// `LAYERFS_TRACE_STEP` set, its steps are traced (`trace::stepped`). A
@@ -99,25 +128,29 @@ pub fn call_scoped(
     events: &mut dyn FnMut(SdkValue),
     client: Client,
 ) -> Outcome {
-    call_scoped_controlled(
+    call_scoped_with_stop(
         families,
         home_path,
         scope,
         name,
         args,
         events,
-        (client, None),
+        client,
+        &Stop::new(),
     )
 }
 
-pub(crate) fn call_scoped_controlled(
+/// [`call_scoped`] with a per-call cooperative stop request `stop`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_scoped_with_stop(
     families: &'static [Family],
     home_path: Option<&Path>,
     scope: Option<&Scope>,
     name: &str,
     args: SdkValue,
     events: &mut dyn FnMut(SdkValue),
-    (client, cancel): (Client, Option<Arc<AtomicBool>>),
+    client: Client,
+    stop: &Stop,
 ) -> Outcome {
     call_from(
         families,
@@ -125,8 +158,9 @@ pub(crate) fn call_scoped_controlled(
         scope,
         name,
         args,
-        Delivery { events, cancel },
+        events,
         FrontEnd::Library(client),
+        stop,
     )
 }
 
@@ -140,20 +174,22 @@ pub fn call_cli(
     input: Option<layerfs_store::admin::host_worker::write::Input>,
     events: &mut dyn FnMut(SdkValue),
 ) -> Outcome {
+    call_cli_with_stop(families, scope, name, args, input, events, &Stop::new())
+}
+
+/// [`call_cli`] with a per-call cooperative stop request `stop`.
+pub fn call_cli_with_stop(
+    families: &'static [Family],
+    scope: Option<&Scope>,
+    name: &str,
+    args: SdkValue,
+    input: Option<layerfs_store::admin::host_worker::write::Input>,
+    events: &mut dyn FnMut(SdkValue),
+    stop: &Stop,
+) -> Outcome {
     let front = FrontEnd::Cli;
     layerfs_store::admin::host_worker::write::with_input(input, || {
-        call_from(
-            families,
-            None,
-            scope,
-            name,
-            args,
-            Delivery {
-                events,
-                cancel: None,
-            },
-            front,
-        )
+        call_from(families, None, scope, name, args, events, front, stop)
     })
 }
 
@@ -168,11 +204,6 @@ pub fn cli_defers(name: &str, project: &str) -> bool {
     )) && matches!(name, "file.write" | "file.apply")
         && home(None)
             .is_ok_and(|home| layerfs_store::admin::host_worker::write::likely(&home, project))
-}
-
-struct Delivery<'a> {
-    events: &'a mut dyn FnMut(SdkValue),
-    cancel: Option<Arc<AtomicBool>>,
 }
 
 enum FrontEnd {
@@ -210,14 +241,16 @@ const HOST_ROUTE: [&str; 26] = [
     "store.get",
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn call_from(
     families: &'static [Family],
     home_path: Option<&Path>,
     scope: Option<&Scope>,
     name: &str,
     mut args: SdkValue,
-    delivery: Delivery<'_>,
+    events: &mut dyn FnMut(SdkValue),
     origin: FrontEnd,
+    stop: &Stop,
 ) -> Outcome {
     let client = match origin {
         FrontEnd::Cli => Client::Cli,
@@ -234,7 +267,9 @@ fn call_from(
         // caught inside the step trace, so the trace and the log line
         // complete as for any refusal; a panic's own message went to stderr
         catch_unwind(AssertUnwindSafe(|| {
-            scoped(families, home_path, scope, name, args, delivery, &mut log)
+            scoped(
+                families, home_path, scope, name, args, events, &mut log, stop,
+            )
         }))
         .unwrap_or_else(|_| {
             Err(refused(
@@ -290,6 +325,30 @@ fn take_tag(args: &mut SdkValue) -> Option<Option<String>> {
         SdkValue::Text(tag) => layerfs_home::log::calls::tag(&tag),
         _ => None,
     })
+}
+
+/// The global option `author` (#1104), taken out of `args`, else
+/// `LAYERFS_AUTHOR`: 1 to [`layerfs_protocol::daemon::MAXIMUM_AUTHOR_BYTES`] bytes
+/// with no control character. A call without one is refused.
+fn take_author(spec: &Call, args: &mut SdkValue) -> Result<String, SdkRefusal> {
+    let invalid = |why: String| refused("InvalidInput", format!("{}: {why}", spec.name()));
+    let author = match take(args, AUTHOR) {
+        None | Some(SdkValue::Null) => std::env::var("LAYERFS_AUTHOR").ok(),
+        Some(SdkValue::Text(author)) => Some(author),
+        Some(_) => return Err(invalid("`author` must be text".to_owned())),
+    };
+    let Some(author) = author.filter(|author| !author.is_empty()) else {
+        return Err(invalid(
+            "every call needs an author: pass --author <name> or set LAYERFS_AUTHOR".to_owned(),
+        ));
+    };
+    if !layerfs_protocol::daemon::author_is_valid(&author) {
+        return Err(invalid(format!(
+            "`author` must be 1 to {} bytes with no control character",
+            layerfs_protocol::daemon::MAXIMUM_AUTHOR_BYTES
+        )));
+    }
+    Ok(author)
 }
 
 /// Whether `args` asks for the long form (`detail: true`), without taking
@@ -409,24 +468,63 @@ impl<'n> Log<'n> {
     }
 }
 
+const STOPPABLE: [&str; 7] = [
+    "store.move",
+    "store.compact",
+    "store.upgrade",
+    "backup.create",
+    "backup.restore",
+    "project.init",
+    "project.export",
+];
+
+const CANCELLABLE: [&str; 10] = [
+    "home.doctor",
+    "machine.doctor",
+    "store.doctor",
+    "sandbox.doctor",
+    "project.doctor",
+    "backup.doctor",
+    "workspace.doctor",
+    "store.verify",
+    "project.verify",
+    "backup.test_write",
+];
+
+/// Whether call `name` (`family.call`) honors a cooperative stop request at checkpoints.
+pub fn is_stoppable(name: &str) -> bool {
+    STOPPABLE.contains(&name)
+}
+
+/// Whether call `name` (`family.call`) honors a cancellation flag with its own partial/custody answer.
+pub fn is_cancellable(name: &str) -> bool {
+    CANCELLABLE.contains(&name)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scoped(
     families: &'static [Family],
     home_path: Option<&Path>,
     scope: Option<&Scope>,
     name: &str,
     args: SdkValue,
-    delivery: Delivery<'_>,
+    events: &mut dyn FnMut(SdkValue),
     log: &mut Log<'_>,
+    stop: &Stop,
 ) -> Outcome {
     let spec = table::find(families, name)
         .ok_or_else(|| refused("InvalidInput", format!("no call named `{name}`")))?;
     let mut args = args;
     let asked = take_asked(spec, &mut args)?;
+    let author = take_author(spec, &mut args)?;
     let mut args = SdkValue::Map(arguments::check(spec, args)?);
     // logged as the caller asked, before the scope rewrites the arguments
     log.argv = Some(call_log::argv(spec, &args, &asked, scope));
     if let Some(scope) = scope {
         args = scope.apply(spec, args)?;
+    }
+    if let SdkValue::Map(fields) = &mut args {
+        fields.push((AUTHOR.to_owned(), SdkValue::Text(author)));
     }
     let home = home(home_path)?;
     crate::dispatch::guard::platform_policy::check(&home, spec.policy, &args)?;
@@ -443,8 +541,11 @@ fn scoped(
         scope.owns(&home, spec, &args)?;
     }
     layerfs_home::log::trace::step("dispatch");
-    let mut context = Context::new(home, log.tag.clone(), asked.clone(), delivery.events);
-    context.cancel = delivery.cancel;
+    if stop.requested() && !STOPPABLE.contains(&name) && !CANCELLABLE.contains(&name) {
+        return Err(stopped(None, false, None));
+    }
+    let mut context =
+        Context::with_stop(home, log.tag.clone(), asked.clone(), events, stop.clone());
     let value =
         layerfs_store::admin::open::cache::with_one_shot(log.client == Client::Cli, || {
             layerfs_store::admin::host_worker::read::with_cli(log.host_reads, || {

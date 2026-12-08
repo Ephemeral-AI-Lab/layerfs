@@ -482,13 +482,22 @@ pub(crate) fn crash_gate() -> HistoryResult<()> {
 }
 
 /// A test-only crash stop: records the phase and leaves the state a crash
-/// would leave.
+/// would leave. `StopBeforeSeal` is no crash: at `BeforeSeal` it sets the
+/// run's own stop flag and the run goes on to its cooperative stop.
 pub(crate) fn stop_at(
     request: &CompactRequest,
     point: CompactFailpoint,
     op: &RunOp,
     store: &Path,
 ) -> HistoryResult<()> {
+    if request.failpoint == Some(CompactFailpoint::StopBeforeSeal)
+        && point == CompactFailpoint::BeforeSeal
+    {
+        if let Some(stop) = &request.stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        return Ok(());
+    }
     if request.failpoint != Some(point) {
         return Ok(());
     }

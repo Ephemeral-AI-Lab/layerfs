@@ -71,7 +71,7 @@ COMPANION_SHAPES = {
                           "written; kept beside the record in an observation file that generation does not cover"},
 }
 
-# the closed list a caller can meet; all thirteen are codes the code uses today
+# the closed list a caller can meet; all fourteen are codes the code uses today
 REFUSAL_CODES = [
     ("NotFound", "the named thing, Commit or path is not there"),
     ("Exists", "the name is taken, or the same database or bucket is already connected"),
@@ -84,6 +84,7 @@ REFUSAL_CODES = [
     ("InvalidInput", "the request is wrong for this name or kind; nothing happened"),
     ("Unsupported", "not possible on this platform or engine, or not built"),
     ("Unavailable", "a machine, worker, server or bucket cannot be reached, or refused the login"),
+    ("Stopped", "stopped by the caller at a checkpoint"),
     ("Failed", "it was tried and did not happen; whatever exists is kept"),
     ("Unknown", "the outcome is not known; read the state before acting again"),
 ]
@@ -100,12 +101,13 @@ TODAY_CODES = {
     "Capacity": ["NoSpace"],
     "Unsupported": ["OldStore"],
     "Unavailable": ["Denied", "Unauthorized", "StaleSandbox", "StaleStore", "Timeout"],
-    "Failed": ["UnknownMethod", "Cancelled"],  # Cancelled: SU-2 (#804)
+    "Failed": ["UnknownMethod"],
 }
 EXIT_CODES = {
     "0": "done; a doctor exits 0 once its report is made, whatever it found",
     "2": "wrong command line; nothing was called",
     "125": "refused or failed; the refusal is on stderr, one line of JSON when stdout gets JSON, else readable error: and fix: lines (V22)",
+    "130": "stopped by the caller (Stopped); the refusal is on stderr in the same form",
     "command": "workspace exec exits with the command's own code (0 when it has none, 1 for a code outside 0 to 255) "
                "and prints its result JSON on stdout; a refusal still exits 125 with {\"error\",...} on stderr and nothing on stdout",
 }
@@ -1858,7 +1860,7 @@ def render(S, fams, today, state, pairs_mod, draft):
         ("State", "One of six words on every machine, Store, project, Sandbox and Workspace, each with the companion below and no other. A <code>get</code> always answers <code>state</code>; a list row leaves it out when it is <code>ready</code>. A state's <code>reason</code> is one of the reason codes; the <code>reason</code> of a doctor's <code>not_checked</code> entry (" + code_list(NOT_CHECKED_REASONS) + ") and of a <code>not_listed</code> entry (" + code_list(NOT_LISTED_REASONS) + ") are separate lists. The reasons and rules are under <a href=\"#status\">Status</a>.</span>"
          + state_table(False) + "<span>"),
         ("Refusals", f"<code>{{\"error\",\"message\",\"fix\"}}</code> on stderr, plus the fields the next call needs (a <code>Conflict</code> names the head as <code>commit</code>). <code>fix</code> is a runnable command and is left out when there is none. <code>detail</code> only in the long form. {len(REFUSAL_CODES)} codes: {code_list(CODE_NAMES)}. Today's refusal is <code>{{\"code\",\"message\",\"detail\"}}</code> and the code has no closed list; its other codes fold into these at the boundary: {fold}. An edit string that is not found is <code>NotFound</code>; one that matches more than once is <code>InvalidInput</code> with <code>matches</code>, a count, and a <code>fix</code> that adds <code>--replace-all</code>."),
-        ("Exit codes", f"<code>0</code>: {E(EXIT_CODES['0'])}. <code>2</code>: {E(EXIT_CODES['2'])}. <code>125</code>: {E(EXIT_CODES['125'])}. As today. <code>workspace exec</code> exits with the command's own code and prints its result JSON on stdout; a refusal prints <code>{{\"error\",…}}</code> on stderr, nothing on stdout, and exits 125."),
+        ("Exit codes", f"<code>0</code>: {E(EXIT_CODES['0'])}. <code>2</code>: {E(EXIT_CODES['2'])}. <code>125</code>: {E(EXIT_CODES['125'])}. <code>130</code>: {E(EXIT_CODES['130'])}. <code>workspace exec</code> exits with the command's own code and prints its result JSON on stdout; a refusal prints <code>{{\"error\",…}}</code> on stderr, nothing on stdout, and exits 125 (130 when <code>Stopped</code>)."),
         ("Global options", "The same on every call, in each front end:</span>"
          f'<div class="tbl"><table class="mini" style="min-width:520px"><thead><tr><th>Shell</th><th>Node</th><th>Python</th><th>Does</th></tr></thead><tbody>{front}</tbody></table></div><span>'
          + "Python spells a name that is a Python keyword with a trailing underscore"

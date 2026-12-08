@@ -1,24 +1,23 @@
-//! Ctrl-C and SIGTERM during `layerfs store upgrade` (#804 §6). The command
-//! blocks SIGINT and SIGTERM for this call alone and takes them on a thread:
-//! the first asks the call to stop (`Failed`, `detail.code: "Cancelled"`
-//! before COMMIT), the second exits at once with `Unknown` and the fix
-//! `layerfs store upgrade <store>`; once the call has answered, a signal
-//! changes nothing. Any other call keeps the default: a signal ends it.
-//!
-//! The command is held at a known point by a full standard error: its
-//! write of the refusal (or of the first progress event) waits until the
-//! test reads the pipe, so signals land while it is held there. The test
-//! sends them only on evidence that it is held: the home the call opens
-//! exists or the process has its signal thread, and it has used no CPU
-//! over several samples (bounded by a deadline).
+//! OS signals and crash recovery during `layerfs store upgrade`:
+//! stoppable calls block `SIGINT` and `SIGTERM` and translate the first into
+//! the call's per-call stop request (`Stopped` with `{ phase, committed, where }`,
+//! exit 130); a second signal before the answer is written in full (the
+//! call running, its close, or its answer's write blocked) exits at once
+//! with 3, the outcome unknown (owner decision I2); once the answer is
+//! written a second signal changes nothing.
+//! Non-stoppable calls keep the OS default.
 //!
 //! The tests marked INTEGRATION need the store upgrade engine and control
 //! halves (#804 W1, W2) and the frozen fixture
 //! `fixtures/store-formats/sqlite/v2`; on a build without them they say
 //! NOT_RUN and pass.
 use crate::common;
+use crate::invariants::{
+    assert_settled_invariants, DoctorCheck, FileCheck, LeftoverScope, MountCheck, SettledExpect,
+};
 use common::{layerfs, tempdir, text, LAYERFS};
 use layerfs_home::json;
+use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -105,11 +104,6 @@ fn drain(mut reader: File, mut child: Child) -> (ExitStatus, Vec<u8>) {
     }
 }
 
-fn signal(child: &Child, which: Signal) {
-    kill(Pid::from_raw(child.id() as i32), which).unwrap();
-}
-
-/// The last JSON line of `bytes` (the filler is spaces).
 fn last_json(bytes: &[u8]) -> SdkValue {
     let text = text(bytes);
     let line = text
@@ -118,6 +112,49 @@ fn last_json(bytes: &[u8]) -> SdkValue {
         .rfind(|line| line.starts_with('{'))
         .unwrap_or_else(|| panic!("no JSON line in {text:?}"));
     json::parse(line).unwrap()
+}
+
+fn signal(child: &Child, which: Signal) {
+    kill(Pid::from_raw(child.id() as i32), which).unwrap();
+}
+
+/// Whether `SIGINT` and `SIGTERM` are no longer queued on `pid` (its signal
+/// thread has consumed them).
+fn signals_drained(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        let watch = (1u64 << (Signal::SIGINT as u32 - 1)) | (1u64 << (Signal::SIGTERM as u32 - 1));
+        let mut seen = 0u8;
+        for line in status.lines() {
+            let Some(hex) = line
+                .strip_prefix("SigPnd:")
+                .or_else(|| line.strip_prefix("ShdPnd:"))
+            else {
+                continue;
+            };
+            let Ok(mask) = u64::from_str_radix(hex.trim(), 16) else {
+                return false;
+            };
+            if mask & watch != 0 {
+                return false;
+            }
+            seen += 1;
+        }
+        seen == 2
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn wait_signals(child: &mut Child) {
+    let pid = child.id();
+    wait_held(child, 2, || signals_drained(pid));
 }
 
 /// The number of threads of process `pid`.
@@ -191,7 +228,7 @@ fn wait_held(child: &mut Child, min_threads: usize, ready: impl Fn() -> bool) {
 
 /// Holds `layerfs <words>` at its write of a refusal to a full standard
 /// error (a home that does not exist and that the call creates), then
-/// sends `signals`; `min_threads` is 2 for a call with the signal thread.
+/// sends `signals`.
 fn held(tag: &str, words: &[&str], min_threads: usize, signals: &[Signal]) -> (Child, File) {
     let home = tempdir(tag).join("missing");
     // the first run of a fresh binary waits on the system's check of it
@@ -214,7 +251,7 @@ fn held(tag: &str, words: &[&str], min_threads: usize, signals: &[Signal]) -> (C
 #[test]
 fn another_call_keeps_the_default_a_signal_ends_it() {
     for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
-        let tag = format!("default-{tag}");
+        let tag = format!("default-get-{tag}");
         let (child, reader) = held(&tag, &["store", "get", "shop", "--json"], 1, &[which]);
         let (status, _) = drain(reader, child);
         assert_eq!(status.signal(), Some(which as i32), "{status:?}");
@@ -222,13 +259,10 @@ fn another_call_keeps_the_default_a_signal_ends_it() {
 }
 
 #[test]
-fn store_upgrade_blocks_both_signals_and_after_its_answer_they_change_nothing() {
-    // two signals, SIGINT then SIGTERM, after the call answered: the
-    // process neither dies nor exits Unknown; it prints the call's own
-    // refusal (no home here) and exits 125
+fn stoppable_call_blocks_a_signal_and_after_its_answer_one_changes_nothing() {
     let words = ["store", "upgrade", "shop", "--json"];
-    let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT, Signal::SIGTERM]);
-    std::thread::sleep(Duration::from_millis(200));
+    let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT]);
+    wait_signals(&mut child);
     let early = child.try_wait().unwrap();
     let (status, stderr) = drain(reader, child);
     assert!(
@@ -238,8 +272,24 @@ fn store_upgrade_blocks_both_signals_and_after_its_answer_they_change_nothing() 
     );
     assert_eq!(status.code(), Some(125), "{status:?} {}", text(&stderr));
     let refusal = last_json(&stderr);
+    assert_ne!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
     assert_ne!(refusal.get_text("error"), Some("Unknown"), "{refusal:?}");
-    assert!(!text(&stderr).contains("second signal"));
+}
+
+/// F4: a process still writing its answer (here to a full standard error)
+/// ends at a second signal instead of swallowing every signal. Its answer
+/// is not written in full, so it exits 3, the outcome unknown (owner
+/// decision I2): never 130, which says `Stopped`.
+#[test]
+fn while_its_answer_is_blocked_a_second_signal_ends_it_unknown() {
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let words = ["store", "upgrade", "shop", "--json"];
+        let tag = format!("answered-twice-{tag}");
+        let (mut child, reader) = held(&tag, &words, 2, &[which, which]);
+        let status = common::ended(&mut child);
+        drop(reader);
+        assert_eq!(status.code(), Some(3), "{status:?}");
+    }
 }
 
 // ---- INTEGRATION (#804 W1 + W2 and the fixture) ----
@@ -249,22 +299,21 @@ const FIXTURE: &str = concat!(
     "/../../../fixtures/store-formats/sqlite/v2/store.sqlite"
 );
 
+/// The fixture's `history_meta.binding_key`: the record must name it, or the
+/// Store's open refuses (read once with `sqlite3`; the fixture is frozen, and
+/// `stage_stop`'s upgrade cases name the same value).
+const BINDING: &str = "659e7a3f5fb25dc1ab26467abfd7af2ef85bd40db8e42a88cd80e5cd60361453";
+
 /// A home with the frozen schema-2 fixture installed as Store `fx` on
-/// `native`, through the `sqlite3` command (the record takes the fixture's
-/// binding; each project gets the minimal record a Store call needs).
-/// `None` when the fixture or `sqlite3` is missing.
+/// `native` (the record takes the fixture's binding; each project gets the
+/// minimal record a Store call needs). `None`, saying NOT_RUN, when the
+/// fixture is missing.
 fn fixture_home(tag: &str) -> Option<PathBuf> {
     if !Path::new(FIXTURE).exists() {
         eprintln!("NOT_RUN: {FIXTURE} is missing");
         return None;
     }
-    let binding = Command::new("sqlite3")
-        .arg(format!("file:{FIXTURE}?immutable=1"))
-        .arg("SELECT lower(hex(binding_key)) FROM history_meta")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())?;
-    let binding = text(&binding.stdout).trim().to_owned();
+    let binding = BINDING;
     let home = tempdir(tag).join("home");
     crate::root::made(&home);
     for words in [&["home", "init"][..], &["store", "create", "fx"]] {
@@ -276,12 +325,32 @@ fn fixture_home(tag: &str) -> Option<PathBuf> {
     let start = record.find(r#""binding":{"hex":""#).unwrap() + r#""binding":{"hex":""#.len();
     let end = start + record[start..].find('"').unwrap();
     let record = format!("{}{binding}{}", &record[..start], &record[end..]);
+    use std::os::unix::fs::PermissionsExt;
     std::fs::write(store.join("record.json"), record).unwrap();
+    std::fs::set_permissions(
+        store.join("record.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     std::fs::copy(FIXTURE, store.join("store.sqlite")).unwrap();
+    std::fs::set_permissions(
+        store.join("store.sqlite"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let projects_dir = store.join("project");
+    std::fs::create_dir_all(&projects_dir).unwrap();
+    std::fs::set_permissions(&projects_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     for project in ["lib", "web"] {
-        let dir = store.join("project").join(project);
+        let dir = projects_dir.join(project);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("record.json"), "{\"v\":1}\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("record.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
     Some(home)
 }
@@ -297,65 +366,6 @@ fn built(home: &Path) -> bool {
         eprintln!("NOT_RUN: this build has no store upgrade yet");
     }
     built
-}
-
-fn file_bytes(home: &Path) -> Vec<u8> {
-    std::fs::read(home.join("store/fx/store.sqlite")).unwrap()
-}
-
-/// INTEGRATION. SIGINT (or SIGTERM) once while the call is held at its first
-/// progress event (`check`): the cancel flag is set and the call answers
-/// what control answers, `Failed` with `detail.code: "Cancelled"`, and the
-/// file is unchanged byte for byte.
-#[test]
-fn one_signal_at_check_cancels_and_changes_nothing() {
-    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
-        let Some(home) = fixture_home(&format!("cancel-{tag}")) else {
-            return;
-        };
-        if !built(&home) {
-            return;
-        }
-        let before = file_bytes(&home);
-        let (stderr, reader) = full_pipe(&format!("cancel-{tag}"));
-        let child = held_at_check(&home, stderr);
-        signal(&child, which);
-        std::thread::sleep(Duration::from_millis(200));
-        let (status, stderr) = drain(reader, child);
-        let said = text(&stderr);
-        assert_eq!(status.code(), Some(125), "{status:?} {said}");
-        assert!(said.contains(r#"{"phase":"check""#), "{said}");
-        let refusal = last_json(&stderr);
-        assert_eq!(refusal.get_text("error"), Some("Failed"), "{refusal:?}");
-        let detail = refusal.get("detail").unwrap();
-        assert_eq!(detail.get_text("code"), Some("Cancelled"), "{refusal:?}");
-        assert_eq!(
-            refusal.get_text("message"),
-            Some("cancelled before COMMIT; nothing changed")
-        );
-        assert!(file_bytes(&home) == before, "the file changed");
-        // the Store is still outdated, and the next upgrade does the work
-        let out = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
-        assert_eq!(text(&out.stdout).trim(), r#"{"outcome":"upgraded"}"#);
-    }
-}
-
-/// `layerfs store upgrade fx --progress` with standard error `stderr` (a
-/// full pipe), held at its write of the first progress event (`check`),
-/// which it makes holding the standard error's lock.
-fn held_at_check(home: &Path, stderr: Stdio) -> Child {
-    let _ = common::run(&mut layerfs(home, &["--version"]));
-    let mut child = layerfs(
-        home,
-        &["store", "upgrade", "fx", "--json", "--progress", "--detail"],
-    )
-    .env("LAYERFS_PROGRESS_JSON", "1")
-    .stdout(Stdio::null())
-    .stderr(stderr)
-    .spawn()
-    .unwrap();
-    wait_held(&mut child, 2, || true);
-    child
 }
 
 /// A Unix socket the engine's failpoint gate connects to (INTERFACES §1):
@@ -416,74 +426,215 @@ fn at_failpoint(home: &Path, tag: &str, n: u32) -> (Child, std::os::unix::net::U
     (child, stream)
 }
 
-/// INTEGRATION. A second signal exits at once, with `Unknown` and its fix,
-/// while the call is held in the engine (the failpoint gate); the first set
-/// the flag and changed nothing. The next `store upgrade` adopts the
-/// unresolved op and converges.
+fn file_bytes(home: &Path) -> Vec<u8> {
+    std::fs::read(home.join("store/fx/store.sqlite")).unwrap()
+}
+
+fn held_at_check(home: &Path, stderr: Stdio) -> Child {
+    let _ = common::run(&mut layerfs(home, &["--version"]));
+    let mut child = layerfs(
+        home,
+        &["store", "upgrade", "fx", "--json", "--progress", "--detail"],
+    )
+    .env("LAYERFS_PROGRESS_JSON", "1")
+    .stdout(Stdio::null())
+    .stderr(stderr)
+    .spawn()
+    .unwrap();
+    wait_held(&mut child, 2, || true);
+    child
+}
+
 #[test]
-fn a_second_signal_exits_at_once_unknown_and_the_next_upgrade_converges() {
-    let Some(home) = fixture_home("second") else {
-        return;
-    };
-    if !built(&home) {
+fn one_signal_at_check_stops_and_exits_130() {
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let Some(home) = fixture_home(&format!("stop-{tag}")) else {
+            return;
+        };
+        if !built(&home) {
+            return;
+        }
+        let before = file_bytes(&home);
+        let (stderr, reader) = full_pipe(&format!("stop-{tag}"));
+        let mut child = held_at_check(&home, stderr);
+        signal(&child, which);
+        wait_signals(&mut child);
+        let (status, stderr) = drain(reader, child);
+        let said = text(&stderr);
+        assert_eq!(status.code(), Some(130), "{status:?} {said}");
+        assert!(said.contains(r#"{"phase":"check""#), "{said}");
+        let refusal = last_json(&stderr);
+        assert_eq!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
+        let detail = refusal.get("detail").unwrap();
+        assert_eq!(detail.get_text("phase"), Some("check"), "{refusal:?}");
+        assert_eq!(
+            detail.get("committed"),
+            Some(&SdkValue::Bool(false)),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            detail.get_text("where"),
+            Some(layerfs_home::names::HOST_MACHINE),
+            "{refusal:?}"
+        );
+        assert!(file_bytes(&home) == before, "the file changed");
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: Some("check"),
+                committed: false,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("outdated"),
+                branch_heads: None,
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
+                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                leftovers: None,
+            },
+        );
+        let out = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+        assert_eq!(text(&out.stdout).trim(), r#"{"outcome":"upgraded"}"#);
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: None,
+                committed: true,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("current"),
+                branch_heads: None,
+                file: Some(FileCheck::Read {
+                    project: "fx/lib",
+                    branch: "main",
+                    path: "/include/lib.h",
+                    expected_text: None,
+                }),
+                mount: MountCheck::Host {
+                    project: "fx/lib",
+                    from_branch: "main",
+                    verify_path: Some("/include/lib.h"),
+                    verify_text: None,
+                },
+                leftovers: Some(LeftoverScope {
+                    other_root: None,
+                    doctor: DoctorCheck::StoreOnly,
+                }),
+            },
+        );
+    }
+}
+
+/// Settles the dead upgrade `op` a kill left: `branch list` takes the
+/// Store's lease, which settles it into `last_op` first. A Store the kill
+/// left at schema 2 then refuses the open `Unsupported` (`OldStore`, whose
+/// fix is the upgrade); one it left upgraded lists its Branches.
+fn settle_dead_op(home: &Path, upgraded: bool) {
+    let out = common::run(&mut layerfs(
+        home,
+        &["branch", "list", "fx/lib", "--json", "--detail"],
+    ));
+    if upgraded {
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let listed = json::parse(text(&out.stdout).trim()).unwrap();
+        assert!(
+            matches!(listed.get("items"), Some(SdkValue::List(items)) if !items.is_empty()),
+            "{listed:?}"
+        );
         return;
     }
-    let (mut child, _gate) = at_failpoint(&home, "second", 1);
-    signal(&child, Signal::SIGINT);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(child.try_wait().unwrap().is_none(), "one signal ended it");
-    let sent = Instant::now();
-    signal(&child, Signal::SIGINT);
-    let out = common::finish(child);
-    assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
-    assert_eq!(out.status.code(), Some(125), "{out:?}");
-    let refusal = last_json(&out.stderr);
-    assert_eq!(refusal.get_text("error"), Some("Unknown"), "{refusal:?}");
-    assert_eq!(refusal.get_text("fix"), Some("layerfs store upgrade fx"));
-    let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    let err = json::parse(text(&out.stderr).trim()).expect("v2 Store branch.list JSON error");
+    assert_eq!(err.get_text("error"), Some("Unsupported"), "{err:?}");
+    let detail = err.get("detail").cloned().unwrap_or_default();
+    assert_eq!(detail.get_text("code"), Some("OldStore"), "{err:?}");
     assert_eq!(
-        text(&next.stdout).trim(),
-        r#"{"outcome":"upgraded"}"#,
-        "{}",
-        text(&next.stderr)
+        err.get_text("fix"),
+        Some("layerfs store upgrade fx"),
+        "{err:?}"
     );
 }
 
-/// INTEGRATION. The second signal exits at once even while the call's
-/// thread holds the standard error's lock, blocked writing its first
-/// progress event to a full pipe: the refusal is written without that lock
-/// (best effort; a full pipe may never take it) and the process exits 125.
-/// On a build whose exit path takes the lock, the process never ends.
 #[test]
-fn a_second_signal_exits_while_the_call_blocks_on_a_full_standard_error() {
-    let Some(home) = fixture_home("second-full") else {
-        return;
-    };
-    if !built(&home) {
-        return;
+fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() {
+    for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
+        let Some(home) = fixture_home(&format!("second-{tag}")) else {
+            return;
+        };
+        if !built(&home) {
+            return;
+        }
+        let (mut child, _gate) = at_failpoint(&home, &format!("second-{tag}"), 1);
+        signal(&child, which);
+        wait_signals(&mut child);
+        assert!(child.try_wait().unwrap().is_none(), "one signal ended it");
+        let sent = Instant::now();
+        signal(&child, which);
+        let out = common::finish(child);
+        assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(text(&out.stderr).trim().is_empty(), "{out:?}");
+        settle_dead_op(&home, false);
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: Some("check"),
+                committed: false,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("outdated"),
+                branch_heads: None,
+                file: Some(FileCheck::NotApplicable(
+                    "outdated schema v2 Store before upgrade",
+                )),
+                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                leftovers: None,
+            },
+        );
+        let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+        assert_eq!(
+            text(&next.stdout).trim(),
+            r#"{"outcome":"upgraded"}"#,
+            "{}",
+            text(&next.stderr)
+        );
+        assert_settled_invariants(
+            &home,
+            "fx",
+            &SettledExpect {
+                call: "store.upgrade",
+                phase: None,
+                committed: true,
+                machine: Some(HOST_MACHINE),
+                retired: None,
+                format_status: Some("current"),
+                branch_heads: None,
+                file: Some(FileCheck::Read {
+                    project: "fx/lib",
+                    branch: "main",
+                    path: "/include/lib.h",
+                    expected_text: None,
+                }),
+                mount: MountCheck::Host {
+                    project: "fx/lib",
+                    from_branch: "main",
+                    verify_path: Some("/include/lib.h"),
+                    verify_text: None,
+                },
+                leftovers: Some(LeftoverScope {
+                    other_root: None,
+                    doctor: DoctorCheck::StoreOnly,
+                }),
+            },
+        );
     }
-    let before = file_bytes(&home);
-    let (stderr, reader) = full_pipe("second-full");
-    let mut child = held_at_check(&home, stderr);
-    // two different signals, so the second is never merged into the first
-    signal(&child, Signal::SIGINT);
-    signal(&child, Signal::SIGTERM);
-    let until = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() > until {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the second signal did not end layerfs while its stderr was full");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(status.code(), Some(125), "{status:?}");
-    drop(reader);
-    // the call stopped before its check ran: nothing changed
-    assert!(file_bytes(&home) == before, "the file changed");
 }
 
 /// INTEGRATION. A killed command (SIGKILL at the failpoint) leaves the Store
@@ -499,7 +650,26 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     }
     let (mut child, _gate) = at_failpoint(&home, "killed", 1);
     child.kill().unwrap();
-    child.wait().unwrap();
+    common::ended(&mut child);
+    settle_dead_op(&home, false);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: Some("check"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("outdated"),
+            branch_heads: None,
+            file: Some(FileCheck::NotApplicable(
+                "outdated schema v2 Store before upgrade",
+            )),
+            mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            leftovers: None,
+        },
+    );
     let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
     assert_eq!(
         text(&next.stdout).trim(),
@@ -509,4 +679,172 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     );
     let again = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
     assert_eq!(text(&again.stdout).trim(), r#"{"outcome":"current"}"#);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
+}
+
+#[test]
+fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
+    let Some(home) = fixture_home("convert") else {
+        return;
+    };
+    if !built(&home) {
+        return;
+    }
+    let (mut child, _gate) = at_failpoint(&home, "convert", 5);
+    child.kill().unwrap();
+    common::ended(&mut child);
+    settle_dead_op(&home, false);
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: Some("convert"),
+            committed: false,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("outdated"),
+            branch_heads: None,
+            file: Some(FileCheck::NotApplicable(
+                "outdated schema v2 Store before upgrade",
+            )),
+            mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            leftovers: None,
+        },
+    );
+    let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
+    assert_eq!(
+        text(&next.stdout).trim(),
+        r#"{"outcome":"upgraded"}"#,
+        "{}",
+        text(&next.stderr)
+    );
+    assert_settled_invariants(
+        &home,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
+
+    let Some(home_commit) = fixture_home("commit") else {
+        return;
+    };
+    let (mut child, _gate) = at_failpoint(&home_commit, "commit", 23);
+    child.kill().unwrap();
+    common::ended(&mut child);
+    settle_dead_op(&home_commit, true);
+    // An upgrade killed after its commit settles as done, never `stopped`
+    // (s373 B4): the settle reads the Store's format at the commit point, so
+    // no `last_op` is left, as after an upgrade that answered.
+    assert_settled_invariants(
+        &home_commit,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: None,
+        },
+    );
+    let again = common::run(&mut layerfs(
+        &home_commit,
+        &["store", "upgrade", "fx", "--json"],
+    ));
+    assert_eq!(text(&again.stdout).trim(), r#"{"outcome":"current"}"#);
+    assert_settled_invariants(
+        &home_commit,
+        "fx",
+        &SettledExpect {
+            call: "store.upgrade",
+            phase: None,
+            committed: true,
+            machine: Some(HOST_MACHINE),
+            retired: None,
+            format_status: Some("current"),
+            branch_heads: None,
+            file: Some(FileCheck::Read {
+                project: "fx/lib",
+                branch: "main",
+                path: "/include/lib.h",
+                expected_text: None,
+            }),
+            mount: MountCheck::Host {
+                project: "fx/lib",
+                from_branch: "main",
+                verify_path: Some("/include/lib.h"),
+                verify_text: None,
+            },
+            leftovers: Some(LeftoverScope {
+                other_root: None,
+                doctor: DoctorCheck::StoreOnly,
+            }),
+        },
+    );
 }

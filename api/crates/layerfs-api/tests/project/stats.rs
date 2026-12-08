@@ -199,7 +199,8 @@ fn postgresql_counts_the_same_saved_tree_definition() {
         return;
     };
     let home = folder("pg-home");
-    let pg = crate::postgres_url::TestPostgres::parse(&url);
+    let database = crate::postgres_url::TestDatabase::create(&url, "project_stats");
+    let pg = &database.pg;
     call(
         &home,
         "store.connect",

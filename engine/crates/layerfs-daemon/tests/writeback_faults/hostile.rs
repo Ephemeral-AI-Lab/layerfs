@@ -30,6 +30,7 @@ fn commit_rescued(
     std::thread::spawn(move || {
         let _ = send.send(service.execute_control(&Request::Commit(
             layerfs_protocol::daemon::CommitControl {
+                author: None,
                 token,
                 force: false,
                 message: None,

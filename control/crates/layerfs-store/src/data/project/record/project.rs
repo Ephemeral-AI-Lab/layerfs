@@ -181,6 +181,16 @@ impl ProjectRecord {
         LayerStackId::from_slice(&self.stack()?).ok()
     }
 
+    /// This record's project name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Reads one raw field from the record by name.
+    pub fn field(&self, name: &str) -> Option<&SdkValue> {
+        self.fields.get(name)
+    }
+
     /// The record as written.
     pub fn to_record(&self) -> &SdkValue {
         &self.fields

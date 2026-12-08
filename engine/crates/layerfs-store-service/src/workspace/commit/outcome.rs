@@ -115,6 +115,8 @@ pub struct CommitOptions {
     pub force: bool,
     /// Description of the captured filesystem change.
     pub message: Option<String>,
+    /// Who makes the Commit (#1104).
+    pub author: Option<String>,
     /// The head the Commit must be made over (`--expected`): the node the
     /// Branch answers as its head, its head Commit or else its base Layer.
     /// Checked when the head is read and again inside the publication's

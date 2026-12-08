@@ -1,15 +1,18 @@
 //! The one local writer: applies streamed records strictly into staging,
 //! counts them and emits `prepare`, `export` and `finalize` progress, each
-//! `{ phase, done, total }`.
+//! `{ phase, done, total }`: `done` the bytes written so far, `total` the
+//! pinned node's recorded logical bytes, raised to `done` when the export
+//! writes more (a hard link's bytes once per path), and the bytes written at
+//! `finalize` (below the estimate when hidden paths were skipped).
 use crate::data::project::init::staged;
 use crate::data::project::init::tree::{Reader, Record};
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{refused, stopped};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::destination::StagingGuard;
+use super::destination::{StagingGuard, StagingOwner};
 use super::walk::Counts;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -27,19 +30,28 @@ pub(super) struct LocalWriter {
     directories: u64,
     symlinks: u64,
     bytes: u64,
+    /// The estimate `total` starts from; `None` from a worker that sent
+    /// none, whose events then carry a null `total` until `finalize`.
+    total: Option<u64>,
     last_emit: Instant,
     emitted_final_counts: bool,
 }
 
 impl LocalWriter {
-    pub(super) fn start(context: &mut Events<'_>, dest: &Path) -> Result<Self> {
-        let guard = StagingGuard::create(dest)?;
+    pub(super) fn start(
+        context: &mut Events<'_>,
+        owner: StagingOwner<'_>,
+        dest: &Path,
+        total: Option<u64>,
+    ) -> Result<Self> {
+        let guard = StagingGuard::create(owner, dest)?;
         let mut writer = Self {
             guard,
             files: 0,
             directories: 0,
             symlinks: 0,
             bytes: 0,
+            total,
             last_emit: Instant::now(),
             emitted_final_counts: false,
         };
@@ -53,13 +65,16 @@ impl LocalWriter {
     }
 
     /// One progress event of the public shape, `{ phase, done, total }`:
-    /// `done` is the bytes written so far (none while preparing); the
-    /// total is not known ahead of the walk.
+    /// `done` is the bytes written so far (none while preparing); `total`
+    /// is the estimate, never below `done`.
     fn phase_event(&self, phase: &str, done: SdkValue) -> SdkValue {
+        let total = self.total.map_or(SdkValue::Null, |total| {
+            SdkValue::Int(i64::try_from(total.max(self.bytes)).unwrap_or(i64::MAX))
+        });
         SdkValue::map([
             ("phase", SdkValue::text(phase)),
             ("done", done),
-            ("total", SdkValue::Null),
+            ("total", total),
         ])
     }
 
@@ -133,6 +148,11 @@ impl LocalWriter {
         }
         // `finalize` is the last event and means the folder is in place: a
         // publish that fails emits none
+        if context.stopped() {
+            return Err(stopped(Some("export"), false, None));
+        }
+        // the last event's total is exact: the bytes written
+        self.total = Some(self.bytes);
         let finalize = self.phase_event("finalize", SdkValue::Int(self.bytes as i64));
         self.guard.publish(dest)?;
         context.progress(finalize);

@@ -413,6 +413,7 @@ fn change(workspace: &BoundWorkspace, body: impl FnOnce(&mut Mutation<'_>)) {
 fn commit(workspace: &BoundWorkspace) -> layerfs_store_service::store::CommitSuccess {
     workspace
         .commit_captured(&CommitOptions {
+            author: None,
             force: false,
             message: Some("batched reads".to_owned()),
             expected: None,

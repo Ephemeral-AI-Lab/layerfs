@@ -22,6 +22,7 @@ assignment. Earlier wording of these guides is in the
 | Refactors delete tests that are tricky to adapt; never weaken a surviving assertion | [§4](#4-code-build-and-docs) |
 | Architecture docs change in the same commit as the code | [§4](#4-code-build-and-docs) |
 | Every commit records production LOC, split by core, engine, control and api | [Production LOC](#production-loc-comparison-for-every-commit) |
+| No AI tool or bot is credited as a commit author or co-author | [§4](#4-code-build-and-docs) |
 | A warm cache never credits a measured phase; one sample per case | [Measurements](#measurements) |
 | Retired stays retired: the v0.1.6 reference, `layerfs-server`, standalone UI pages, removed platforms; fs-bench-pro is frozen | [Retired and frozen](#retired-and-frozen) |
 | Developing inside LayerFS: keep every task Branch as the record; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
@@ -286,6 +287,30 @@ not records.
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.
 
+## GitHub issue assignment
+
+1. Before moving a parent issue, read its GitHub sub-issue tree, including
+   nested sub-issues. Record the sprint, release label and immediate parent
+   of each issue in the move. A blocker or related issue is in scope only if
+   it is in the sub-issue tree or the user explicitly includes it.
+2. Apply the requested move to the parent and every sub-issue unless the user
+   explicitly gives a sub-issue a different assignment. Set the **Track**
+   field in the LayerFS GitHub Project for a sprint move. For a release move,
+   apply the target version label and remove the superseded release label.
+   Change only the assignment fields the user requested and preserve the
+   existing parent links.
+3. Read back the sprint, release label and parent link of every issue in the
+   move. Confirm the requested assignments, the prior value of any assignment
+   field outside the move, and each sub-issue's link to its immediate parent.
+   Report the parent, how many sub-issues moved, and any exceptions or
+   incomplete updates by issue number.
+
+## GitHub issue completion
+
+After closing an issue as completed or merging a pull request that closes one,
+apply the [LayerFS project workstream closure rule](https://github.com/Ephemeral-AI-Lab/layerfs-project#closing-a-workstream)
+before handing off. Verify the parent's GitHub state after closing it.
+
 ## Measurements
 
 The [measurement workflow](docs/general/agent-measurement-policy.md) owns these
@@ -376,6 +401,15 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   owner-only documents still require owner approval. Follow the
   [code review policy](docs/policy/code-review.md) for tiers, evidence and
   performance checks.
+- **No AI attribution in commits** (owner, 2026-12-06). A commit's author is
+  a person, and its message carries no `Co-authored-by:` line naming an AI
+  tool or bot (Claude, Codex, Devin, Cursor, Copilot, Gemini or any
+  `[bot]` account): GitHub credits those lines in the contributors graph.
+  Turn the tool's attribution off ([`.claude/settings.json`](.claude/settings.json)
+  does it for Claude Code) and delete such lines from a squash-merge message.
+  `python3 -B tools/check_product_boundary.py --ai-co-authors` checks the
+  commits in `origin/main..HEAD` (or the range or message file given after
+  it); run it before every push and treat any finding as a blocker.
 - **Local tools are optional.** The
   [parallel worktree launcher](docs/general/parallel-worktrees.md) and
   [cleanup script](docs/general/cleanup.md) are local tools; disk thresholds,

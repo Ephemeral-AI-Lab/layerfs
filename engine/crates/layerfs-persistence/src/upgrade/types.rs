@@ -2,9 +2,9 @@
 use std::sync::atomic::AtomicBool;
 
 /// The SQLite format this build writes.
-pub const SQLITE_LATEST: i64 = 3;
+pub const SQLITE_LATEST: i64 = 4;
 /// The PostgreSQL format this build writes.
-pub const POSTGRESQL_LATEST: i64 = 4;
+pub const POSTGRESQL_LATEST: i64 = 5;
 /// The words every refusal of a Store written by a newer build carries
 /// (never "outdated"); front ends tell a newer Store by them.
 pub const NEWER: &str = "newer than this build";
@@ -135,8 +135,8 @@ pub enum UpgradeError {
     Unsupported(String),
     /// A check before COMMIT failed; the message names it.
     Failed(String),
-    /// Cancelled before COMMIT; nothing changed.
-    Cancelled,
+    /// Stopped before COMMIT; nothing changed.
+    Stopped,
     /// The outcome is not known (a lost reply, no SQLSTATE).
     Unknown(String),
 }

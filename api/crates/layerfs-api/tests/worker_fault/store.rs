@@ -142,6 +142,62 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     placed.remove();
 }
 
+/// C1: a worker compaction stopped once its first phase came back sends
+/// one `store.cancel`; a worker that never answers it holds nothing of the
+/// call. The run the cancel never reached finishes, and the call answers
+/// what the worker gave, long before the cancel would be answered, with no
+/// `op` left on the Store's record.
+#[test]
+fn a_stopped_compaction_answers_though_its_cancel_is_never_answered() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (placed, faults) = with("compact-cancel", Faults::default());
+    let folder = worker_store::folder(&placed.scratch, 4096);
+    worker_store::init(&placed.home, "web", &folder).0.unwrap();
+    until(Duration::from_secs(5), "the Init's connections", || {
+        faults.serving_now() == 0
+    });
+    // the cancel would run only after far longer than the call may take
+    faults.on("store.cancel", OpFault::Hang(Duration::from_secs(90)));
+    let (answer, answered) = std::sync::mpsc::channel();
+    let (home, seen) = (placed.home.clone(), faults.clone());
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        layerfs_home::disk::open(&home).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let raised = stop.clone();
+        let mut sink = |event: SdkValue| {
+            let phase = event.get("progress").and_then(|p| p.get_text("phase"));
+            if phase.is_some() && !raised.swap(true, Ordering::SeqCst) {
+                // the stop, then its cancel standing in the worker, before
+                // the run's answer is read
+                until(Duration::from_secs(5), "the cancel's connection", || {
+                    seen.serving_now() >= 2
+                });
+            }
+        };
+        let mut events = layerfs_home::reply::events::Events::with_stop(
+            &mut sink,
+            layerfs_home::reply::events::Stop::from_flag(stop),
+        );
+        let outcome =
+            layerfs_store::admin::maintenance::compact::compact(&home, &mut events, "shop");
+        let _ = answer.send(outcome);
+    });
+    let bound = Duration::from_secs(30);
+    let outcome = match answered.recv_timeout(bound) {
+        Ok(outcome) => outcome,
+        Err(why) => panic!("store.compact did not answer within {bound:?}: {why:?}"),
+    };
+    let report = outcome.expect("the run the cancel never reached");
+    assert!(report.get_text("outcome").is_some(), "{report:?}");
+    assert!(started.elapsed() < bound, "{:?}", started.elapsed());
+    let record = layerfs_home::disk::read_record(&paths::store_record(&placed.home, "shop"))
+        .unwrap()
+        .expect("Store shop's record");
+    assert!(record.get("op").is_none(), "{record:?}");
+    placed.remove();
+}
+
 #[test]
 fn a_lost_init_names_its_copy_and_its_delete_removes_it() {
     let (placed, faults) = with("lostinit", Faults::default());
@@ -196,4 +252,195 @@ fn a_lost_init_names_its_copy_and_its_delete_removes_it() {
     );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), text);
     placed.remove();
+}
+
+#[test]
+fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
+    let (placed, faults) = with("sendunknown", Faults::default());
+    let folder = worker_store::folder(&placed.scratch, 4096);
+    // Drop reply during staging (`project.stage`) so `init` hits `Unknown` in phase `"send"`.
+    faults.on("project.stage", OpFault::Panic);
+    let lost = worker_store::init(&placed.home, "web", &folder)
+        .0
+        .unwrap_err();
+    assert_eq!(lost.code, "Unknown", "{lost:?}");
+
+    // Home entry was abandoned, while Store leftovers keep the `init_staged` entry.
+    assert!(
+        !paths::project_dir(&placed.home, "shop", "web").exists(),
+        "send Unknown should abandon caller project entry"
+    );
+    let sr = layerfs_store::admin::record::store::StoreRecord::of(&placed.home, "shop").unwrap();
+    let visible = layerfs_store::admin::record::settle::visible(&sr);
+    assert!(
+        visible.iter().any(|l| {
+            l.kind == "init_staged" && l.project.as_deref() == Some("web") && l.copy.is_some()
+        }),
+        "expected init_staged leftover in StoreRecord: {visible:?}"
+    );
+    assert!(!paths::project_dir(&placed.root, "shop", "web").exists());
+
+    // `OpFault::Panic` was consumed by the failed `project.stage`; `store.compact` cleans it up.
+    let mut sink = |_| {};
+    layerfs_api::call(
+        Some(crate::root::root_of(&placed.home)),
+        "store.compact",
+        SdkValue::map([("store", SdkValue::text("shop"))]),
+        &mut sink,
+    )
+    .unwrap();
+    let sr_after =
+        layerfs_store::admin::record::store::StoreRecord::of(&placed.home, "shop").unwrap();
+    assert!(
+        layerfs_store::admin::record::settle::leftovers(&sr_after).is_empty(),
+        "store.compact should clear init_staged leftovers"
+    );
+    placed.remove();
+}
+
+#[test]
+fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
+    let scratch = worker_store::scratch("move-lost-reply");
+    let home = scratch.join("home");
+    let root = scratch.join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    layerfs_home::disk::open(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let faults = Arc::new(Faults::default());
+    let serving = faults.clone();
+    let guest = root.clone();
+    std::thread::spawn(move || {
+        layerfs_api::worker::serve::serve_with(listener, SECRET.to_owned(), guest, serving)
+    });
+    layerfs_home::disk::write_record(
+        &paths::machine_record(&home, "box"),
+        &SdkValue::map([
+            ("name", SdkValue::text("box")),
+            ("platform", SdkValue::text("lima")),
+            ("vm_name", SdkValue::text("layerfs-00000000-box")),
+        ]),
+    )
+    .unwrap();
+    layerfs_home::disk::write_record(
+        &paths::worker_record(&home, "box"),
+        &SdkValue::map([
+            ("address", SdkValue::text(&address.to_string())),
+            ("secret", SdkValue::text(SECRET)),
+        ]),
+    )
+    .unwrap();
+
+    let call = |name: &str, args: SdkValue| {
+        layerfs_api::call(Some(crate::root::root_of(&home)), name, args, &mut |_| {})
+    };
+    call(
+        "store.create",
+        SdkValue::map([("name", SdkValue::text("shop"))]),
+    )
+    .unwrap();
+    let folder = worker_store::folder(&scratch, 4096);
+    call(
+        "project.init",
+        SdkValue::map([
+            ("project", SdkValue::text("shop/api")),
+            ("folder", SdkValue::text(&folder.display().to_string())),
+        ]),
+    )
+    .unwrap();
+
+    faults.on("store.file:install", OpFault::DropReply);
+    let lost = call(
+        "store.move",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("machine", SdkValue::text("box")),
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(lost.code, "Unknown", "{lost:?}");
+    assert!(
+        paths::store_file(&root, "shop").is_file(),
+        "install ran on worker before reply was dropped"
+    );
+
+    // I1: Store is not blocked (`ready`, project.list and file.read work immediately).
+    let status = call(
+        "store.get",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(status.get_text("state"), Some("ready"), "I1: {status:?}");
+    let listed = call(
+        "project.list",
+        SdkValue::map([("store", SdkValue::text("shop"))]),
+    )
+    .unwrap_or_else(|e| panic!("I1 project.list blocked after lost reply: {e:?}"));
+    assert!(listed.get("items").is_some(), "{listed:?}");
+    let read = call(
+        "file.read",
+        SdkValue::map([
+            ("project", SdkValue::text("shop/api")),
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/README.md")),
+        ]),
+    )
+    .unwrap_or_else(|e| panic!("I1 file.read blocked after lost reply: {e:?}"));
+    assert_eq!(read.get_text("text"), Some("on the caller\n"));
+
+    // I2/I3: settled into last_op, machine stays host, leftover copy recorded on box.
+    let after_settle = call(
+        "store.get",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        after_settle.get_text("machine"),
+        Some(layerfs_home::names::HOST_MACHINE)
+    );
+    let last_op = after_settle.get("last_op").expect("I3 last_op");
+    assert_eq!(last_op.get_text("name"), Some("store.move"));
+    assert_eq!(last_op.get_text("phase"), Some("install"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
+
+    // I5/I6: next maintenance call (`store.compact`) cleans leftover copy on `box` without redoing move.
+    call(
+        "store.compact",
+        SdkValue::map([("store", SdkValue::text("shop"))]),
+    )
+    .unwrap();
+    assert!(
+        !paths::store_file(&root, "shop").exists(),
+        "I5: leftover copy on box must be cleaned"
+    );
+    let clean = call(
+        "store.get",
+        SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        matches!(clean.get("leftovers"), Some(SdkValue::List(v)) if v.is_empty()),
+        "I5 leftovers: {clean:?}"
+    );
+    assert!(
+        matches!(
+            clean.get("leftover_bytes"),
+            None | Some(SdkValue::Null) | Some(SdkValue::Int(0))
+        ),
+        "I5 leftover_bytes: {clean:?}"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
 }

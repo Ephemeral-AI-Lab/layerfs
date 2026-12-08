@@ -1999,6 +1999,90 @@ fn a_none_path_leaves_no_mark_state() {
     clean(&reopen(&path));
 }
 
+/// D5: a cooperative stop asked after the mark is committed and before the
+/// seal answers `Stopped` and releases what the run took through its own
+/// session: no admission intent, no `kept_node` closure, no op record and
+/// no artifact stay, the generation is unchanged, and the next run
+/// rebuilds as if none had run.
+#[test]
+fn a_stop_before_the_seal_answers_stopped_and_leaves_nothing() {
+    let (_temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"nobody reaches this object either");
+    let before = generation(&handles);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = CompactRequest {
+        stop: Some(stop.clone()),
+        ..request_at(0x76, CompactFailpoint::StopBeforeSeal)
+    };
+    assert!(matches!(
+        handles.compact(&stopped),
+        Err(HistoryError::Stopped)
+    ));
+    assert!(
+        stop.load(std::sync::atomic::Ordering::Acquire),
+        "the stop was asked where `BeforeSeal` stops"
+    );
+    assert!(!op_path(&path).exists(), "the stop leaves no op record");
+    assert!(!compact_path(&path).exists());
+    assert!(!visited_path(&path).exists());
+    assert_eq!(table_count(&path, "gc_intent"), 0, "the intent is released");
+    assert_eq!(table_count(&path, "kept_node"), 0, "the closure is cleared");
+
+    let handles = reopen(&path);
+    assert_eq!(generation(&handles), before);
+    let receipt = handles.compact(&request(0x77)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    assert_eq!(receipt.generation_after, before + 1);
+    let reopened = reopen(&path);
+    assert!(located(&reopened, live));
+    assert!(!located(&reopened, dead));
+    clean(&reopened);
+}
+
+/// D4: a statement the build's stop watcher interrupts answers `Stopped`
+/// (`db_error`, as the build maps every statement's failure); any other
+/// failure keeps its own class.
+#[test]
+fn an_interrupted_statement_is_stopped_and_nothing_else_is() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let db_error = layerfs_persistence::internals::db_error;
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let interrupt = connection.get_interrupt_handle();
+    let done = Arc::new(AtomicBool::new(false));
+    // the watcher interrupts until the statement returns, however long
+    let watcher = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                interrupt.interrupt();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+    // bounded: ten million rows take seconds, against an interrupt every
+    // millisecond, so a statement no interrupt stops still returns, and
+    // its answer fails the test (#373 review F11)
+    let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+                WHERE i < 10000000) SELECT count(*) FROM n";
+    let answered = connection.query_row(long, [], |row| row.get::<_, i64>(0));
+    done.store(true, Ordering::Release);
+    watcher.join().unwrap();
+    let error = answered.unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted),
+        "{error}"
+    );
+    assert!(matches!(db_error(error), HistoryError::Stopped));
+    let other = (connection.execute("DELETE FROM no_such_table", [])).unwrap_err();
+    let answered = db_error(other);
+    assert!(!matches!(answered, HistoryError::Stopped), "{answered:?}");
+}
+
 /// #711 finding 4: the incomplete op record is an artifact of the recorded
 /// set, not an unrecorded staged name: the next run removes it and proceeds.
 #[test]
@@ -2147,8 +2231,8 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
     );
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
-    // A live acquisition leaves unfinished working rows; §5 refuses the
-    // compaction rather than wipe rows it was not admitted to touch.
+    // Dead-owner init working rows without a live owner are discarded during
+    // compaction and do not block the none path.
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute(
@@ -2158,14 +2242,34 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
         )
         .unwrap();
     drop(connection);
+    let reopened_dead = reopen(&path);
+    let receipt = reopened_dead.compact(&request(27)).unwrap();
+    assert_eq!(receipt.path, CompactPath::None);
+    assert_eq!(acquisition_rows(&path), 0, "abandoned init rows cleared");
+
+    // Live working rows on an active session refuse compaction with a working-rows message.
+    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
+    handles
+        .acquisition
+        .begin(&Begin {
+            source_device: 1,
+            source_inode: 2,
+            stack: [0x22; 16],
+            scope: ObjectId::from_bytes(&[0x33; 32]).unwrap(),
+        })
+        .unwrap();
     let error = handles.compact(&request(28)).unwrap_err();
     assert!(
-        matches!(error, layerfs_history::HistoryError::Busy),
-        "an unfinished acquisition must refuse the compaction: {error:?}"
+        matches!(error, layerfs_history::HistoryError::BusyWorkingRows(_)),
+        "a live acquisition must refuse the compaction: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("working rows"),
+        "refusal should name working rows: {error}"
     );
 
-    // Drop the stale working row; the none path then leaves the acquisition
-    // tables and takes no rebuild.
+    // Clear the live acquisition row from outside; the none path then leaves the
+    // acquisition tables and takes no rebuild.
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute("DELETE FROM init_operation", [])

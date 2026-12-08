@@ -19,8 +19,8 @@ chooses by `StoreKind`. Every sqlite Store opens with the Normal profile
 
 | Call | Does | Refusals |
 | --- | --- | --- |
-| `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named | `Exists`; `Unsupported` on a host with no such machine |
-| `store.remove <s>` | deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any copy an ended move left on the other machine (`op.args.leftover`, so a second remove finishes an interrupted one); clears a gone process's unresolved `op` | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy` |
+| `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named; under the home lock a `store/<s>/` with no record is first swept as a killed new-Store restore's ([backups](../backups/README.md)) | `Exists` (also while project records no Store record names stay in `store/<s>/project/`: the refusal names what the folder holds, its project records and any Store file, never a cause it did not find, since a Store removed in part leaves the same; `store::unrecorded`); `Unsupported` on a host with no such machine |
+| `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one) | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy`; a step lock another call holds past its wait `Busy`, naming the lock; a restore folder the sweep could not remove `Failed`, the records kept |
 
 ## Transfer (`sqlite/transfer/`)
 
@@ -34,9 +34,9 @@ its own operation; on a host with no such machine every move is
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 
 ```text
- check     record unblocked; sides; InUse (leases, Sandboxes) under the
-           Store lock; both executors reached (stopped -> Unavailable);
-           target Stat: no file there (Exists), free >= bytes + WAL +
+ check     record unblocked; sides (unchanged when already on machine); InUse
+           (leases, Sandboxes) under the Store lock; both executors reached
+           (stopped -> Unavailable); target Stat: no file there (Exists), free >= bytes + WAL +
            max(1 GiB, bytes/10) (Capacity, detail {needed, free});
            write op {from, to}
  snapshot  source: the idle Store's bytes, sha256, heads
@@ -47,8 +47,13 @@ its own operation; on a host with no such machine every move is
  record    incomplete SQLite project records without an `op` are completed
            read-only from the local `store.sqlite` (`restored::complete_existing`),
            best effort: each one left incomplete is a line of log/repair.jsonl;
-           record names the new machine; last_transfer {.., retired:false}
- retire    delete the source's copy; retired: true; op dropped
+           record names the new machine; last_transfer {.., retired:false};
+           leftovers appends {kind: "store_copy", on: from, by: op.id, at}
+ retire    stop read a last time -> delete the source's copy (Retire here,
+           Remove on a worker) -> retired: true; leftovers entry and op dropped.
+           Once the delete is sent no stop is read: neither the worker's events
+           nor the bookkeeping answer Stopped, which would report a deleted copy
+           as kept (S2, B4); a record write that fails then answers retired: true
 ```
 
 | Step (`StoreStep`) | On the side holding the file | Source |
@@ -63,20 +68,67 @@ its own operation; on a host with no such machine every move is
 
 Steps run in the caller's process for the host machine and in the machine's worker
 (`store.file`, decoded once into `StepFrame`) for every other machine.
-Paths come from the root and the Store's name only. A step that reads,
+Paths come from the root and the Store's name only. `Create`, `Snapshot`,
+`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove`
+serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
+removed by `Remove` and `store.remove`; a local `Retire` (a source copy in
+this home retired after a move, or a leftover cleaned) keeps it, as it keeps
+the Store's folder and records. `store.remove` takes the step lock with no
+home or Store lock held, before the ones it holds for its `op`, and holds it
+until the Store's folder is gone, so no call waits for the home lock while a
+remove waits for a step; past the wait the remove answers `Busy` with nothing
+changed (the settle of a dead `op`, the init-staged and export-staging
+cleanup and the restore sweep below run before it, each releasing its locks).
+When the record names a `restore_staging` leftover it sweeps the home's ended
+restore folders first, under the home lock as every sweeper (a restore makes
+its folder and the folder's lock file under it), before anything is deleted
+or sent: a folder it could not remove (`log/sweep.jsonl` says why) answers
+`Failed` with nothing changed and keeps the records that name it, for the
+next `store remove`. Only this Store's folders count: a restore folder names
+its Store in its `store-name` file, and a folder naming another Store, or
+none, is swept and logged but does not hold this remove. A restore writes
+the name under the home lock before any download, and a sweep empties a
+folder before its name and lock go, so a folder this build leaves without
+one holds no Store's bytes (#373 review item 6; one an earlier build
+half-removed may, and is swept and logged like any other). Under its final home and Store
+locks it sweeps again when the record names one, so a folder recorded
+meanwhile goes too, then deletes the Store's folder, its Store file first
+and its `record.json` last, so a folder that cannot all go keeps the record
+and the next `store remove` finishes it (a Store on a machine no call
+reaches goes the same way, by its records alone).
+Every refusal there,
+after the worker's `Remove` and the leftover copies' deletes ran (a folder
+left, a home or Store lock's 120 s wait, the folder's own deletion), leaves
+the `op` uncertain and answers `Failed` naming what was already deleted
+(`detail.deleted`, the machines whose copy or file went; once this step
+deleted the Store file in the home, the machine whose calls run in this
+process too,
+whether the Store was on it or an earlier move left a copy there, #373
+review item 5), the cause (`detail.cause {code,
+message}`, with the cause's own `detail` when it has one) and what stays,
+never "nothing was changed" or "not removed" for bytes that are gone (S2);
+a lock's "; nothing was changed", true of its own wait, is dropped from the
+cause's words (`intent::cause_words`). A delete refused after a leftover
+copy on another machine went (another copy's, or the worker's `Remove`)
+answers the same way, `detail.deleted` naming the copies deleted so far
+(`Unknown` stays `Unknown`; #373 review F4). A step that reads,
 replaces or deletes the file first closes this process's open copy; a call
 running on it is `InUse`
 ([`step_request.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_request.rs)).
 
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
-| a phase fails certain | whatever exists; the refusal names the phase | — |
-| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain; `log/uncertain.jsonl` | a new `store move`, which first deletes the copy the record does not name |
-| a retire that did not finish | the source's copy; `last_transfer.retired: false` | the next `store move` |
-| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming`; the record's `incoming_on` names the machine | the next `store move` or `store remove` (doctor reports its bytes) |
+| a phase stops cooperatively (`Stopped`) | `last_op { name: "store.move", phase, at, outcome: "stopped" }` written under `intent::end_refusal` (plus `partial` on `to` at `send`/`verify`/`install`, `store_copy` on `to` at `record`, or `store_copy` on `from` + `last_transfer.retired: false` at `retire`, only when the stop came before the delete was sent; a stop after it does not end the move, which answers `moved`) | a moving `store move` (deletes leftover copies via `move_leftover::resolve`, which runs `leftovers::clean`, and clears `last_op` on success) or `store remove`; an `unchanged` `store move` to the current machine clears `last_op` (when `store.move`) and keeps leftover copies |
+| a phase fails certain | whatever exists; `op` dropped without writing `last_op`; the refusal names the phase | — |
+| `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain until the next call that takes the record for an operation; `log/uncertain.jsonl` | the next call that takes the Store's record for an operation settles `op` into `last_op` and appends `leftovers` (`store_copy` / `partial`); a moving `store move` or `store remove` deletes leftover copies (`unchanged` to the current machine settles any dead `op` + `leftovers`, clears `last_op` when it was `store.move`, and leaves the target intact) |
+| a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
+| a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports its bytes) |
 
 The copy the record names is never touched, and nothing is deleted while
-another operation holds the Store
+another operation holds the Store; [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
+also unifies dead-intent settlement and lazy `leftovers` tracking across
+`store.move`, `backup.create`, `store.compact` (recording `compaction` without
+bypassing engine adoption) and `store.upgrade`
 ([`move_leftover.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_leftover.rs)).
 
 ## PostgreSQL (`postgresql/`)
@@ -113,7 +165,7 @@ both; no machine has an address or a login of its own.
 
 | Call | Does | Refusals | Source |
 | --- | --- | --- | --- |
-| `store.connect` | records the database as a Store in the fixed `layerfs` schema: the URL exactly as given (an address alone: no user or password), `user`, schema, `synchronous_commit`, binding, a cursor key of this home's own, no machine; the password goes to the home's secrets as kind `login` under the Store's name. On a connected Store it changes the address, user, password or `synchronous_commit`, an omitted user or password keeping the saved one; the result is checked from this process against the same binding, and a new address, user or password then from each attached machine (`check_from`; one that fails refuses `Conflict` with `machines` and a detach `fix`), before the record and password are written, and the Store's open connections in this process are closed. `dry_run` makes the checks only and answers `tested` (`here`, `machines`); every refused check names its `step` | `InvalidInput`, `Exists`, `Unavailable`, `Denied`, `Conflict` | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `connect` |
+| `store.connect` | records the database as a Store in the fixed `layerfs` schema: the URL exactly as given (an address alone: no user or password), `user`, schema, `synchronous_commit`, binding, a cursor key of this home's own, no machine; the password goes to the home's secrets as kind `login` under the Store's name. Before it writes a new Store's password and record, under the home lock, a `store/<s>/` with no record is swept and refused as `store.create` does (a killed new-Store restore's leftovers removed, other project records `Exists`), so a connected Store never takes project records over that its schema does not list. A new Store's schema that does not open is not connected, except one of an older format `store upgrade` brings forward (PostgreSQL 3, #804): it is recorded with its login and no project records, and the open's `OldStore` refusal answered (`Unsupported`, fix `layerfs store upgrade <s>`), so that fix finds the Store; the upgrade then records its projects. On a connected Store it changes the address, user, password or `synchronous_commit`, an omitted user or password keeping the saved one; the result is checked from this process against the same binding, and a new address, user or password then from each attached machine (`check_from`; one that fails refuses `Conflict` with `machines` and a detach `fix`), before the record and password are written, and the Store's open connections in this process are closed. `dry_run` makes the checks only and answers `tested` (`here`, `machines`); every refused check names its `step` | `InvalidInput`, `Exists`, `Unavailable`, `Denied`, `Conflict`; `Unsupported` (`OldStore`) for an older schema, recorded when `store upgrade` brings it forward | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `connect` |
 | `store.disconnect` | forgets the Store, its saved password and its attachments; its data stays | `InvalidInput` for sqlite (`store remove`); `InUse` while leased or a Sandbox uses it | same |
 | `store.attach <s> --machine <m>` | checks the Store from the machine with the saved URL and login (in this process on a locally executing machine, else through the worker's `store.reach`): the server answers, its schema holds this Store, and the role has what a Sandbox's reads and writes need (the schema's `USAGE` and `CREATE`, the database's `TEMP`, each table's and sequence's privileges; never what only a compaction needs, which `store compact` checks itself); the machine's platform must run PostgreSQL Sandboxes. Only then is `<m>` added to the record's `attached` list and its reach recorded; an attached machine is checked again (`checked`). `dry_run` checks, takes no lock and records nothing (`tested`); a refused check names its `step` and `machine` | `InvalidInput` (sqlite), `NotFound`, `Unsupported`, `Unavailable`, `Denied`, `Conflict` | [`check.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/check.rs) `attach`, [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `attach` |
 | `store.detach <s> --machine <m>` | removes `<m>` from `attached` and forgets its reach, under the home lock and the Store's, once no Sandbox of the Store's projects is on it | `InUse` (counted and named, with the removals as `fix`), `NotFound` (not attached), `InvalidInput` | [`check.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/check.rs) `detach`, [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle_on` |
@@ -315,3 +367,4 @@ The URL is never rewritten for a machine; which URLs a machine refuses is
 - [Backups](../backups/README.md): `Stage` and `Unstage` for `backup.create`.
 - [Store: SQLite](../../engine/store/sqlite.md), [Store: PostgreSQL](../../engine/store/postgresql.md): what the engine opens.
 - [API: store](../../api/sdk/store.md).
+

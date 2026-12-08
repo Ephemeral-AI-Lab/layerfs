@@ -272,22 +272,25 @@ pub fn load_held(
     let home_id = home_id(target.home())?;
     phase(events, "export", None);
     lock.at("export");
-    let container = ExportContainer::create(docker, &home_id, &machine, id)?;
-    let unpacked = match docker.read(
-        &[
-            "container",
-            "inspect",
-            "--size",
-            "--format",
-            "{{.SizeRootFs}}",
-            container.name(),
-        ],
-        docker::READ,
-    ) {
-        Ok(out) => out.trim().parse::<u64>().ok().filter(|n| *n > 0),
-        Err(failure @ Failure::ThreadStart(_)) => return Err(failure.refusal(id)),
-        Err(_) => None,
-    };
+    let (container, unpacked) = events.run_alive("export", || -> Result<_> {
+        let container = ExportContainer::create(docker, &home_id, &machine, id)?;
+        let unpacked = match docker.read(
+            &[
+                "container",
+                "inspect",
+                "--size",
+                "--format",
+                "{{.SizeRootFs}}",
+                container.name(),
+            ],
+            docker::READ,
+        ) {
+            Ok(out) => out.trim().parse::<u64>().ok().filter(|n| *n > 0),
+            Err(failure @ Failure::ThreadStart(_)) => return Err(failure.refusal(id)),
+            Err(_) => None,
+        };
+        Ok((container, unpacked))
+    })??;
     // the container's root refines the progress estimate only: the capacity
     // decision above is taken before anything is created
     let estimate = Some(unpacked.unwrap_or(0).max(inspected.size)).filter(|n| *n > 0);
@@ -315,9 +318,16 @@ pub fn load_held(
         )?
         .ok_or_else(|| refused("Failed", "the image export changed while it was sent"))?,
     };
+    if events.stopped() {
+        return Err(layerfs_home::reply::outcome::stopped(
+            Some("send"),
+            false,
+            Some(target.machine()),
+        ));
+    }
     phase(events, "unpack", None);
     lock.at("unpack");
-    target.step(SdkValue::map([
+    let publish = SdkValue::map([
         ("step", SdkValue::text("publish")),
         ("id", SdkValue::text(id)),
         ("size", SdkValue::Int(sent as i64)),
@@ -328,7 +338,8 @@ pub fn load_held(
         ),
         ("architecture", SdkValue::text(&inspected.architecture)),
         ("config", inspected.config.clone()),
-    ]))?;
+    ]);
+    events.run_alive("unpack", || target.step(publish))??;
     container.remove();
     let loaded = Loaded {
         id: id.clone(),
@@ -775,9 +786,23 @@ fn send(
     let shown = |offset: u64| Some((offset, total.map(|t| t.max(offset))));
     phase(events, "send", shown(offset));
     loop {
+        if events.stopped() {
+            return Err(layerfs_home::reply::outcome::stopped(
+                Some("send"),
+                false,
+                Some(target.machine()),
+            ));
+        }
         let n = fill(&mut tar, &mut buffer)?;
         if n == 0 {
             break;
+        }
+        if events.stopped() {
+            return Err(layerfs_home::reply::outcome::stopped(
+                Some("send"),
+                false,
+                Some(target.machine()),
+            ));
         }
         let next = offset + n as u64;
         if next > checked {
@@ -841,6 +866,11 @@ pub fn machine_load(
 ) -> Outcome {
     use layerfs_store::admin::route::executor::{self, Executor};
     let machine = name.as_str();
+    #[cfg(feature = "machine")]
+    {
+        crate::lifecycle::machine_stop::settle_unknown(home, machine)?;
+        layerfs_machine::settle_dead(home, machine)?;
+    }
     let choice = crate::deploy::choose(home, machine, None)?;
     let mut executor = executor::on_machine(home, machine)?;
     if crate::image::list::host_mode(&executor) {

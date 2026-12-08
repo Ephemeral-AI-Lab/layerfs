@@ -8,7 +8,7 @@ use crate::admin::record::intent;
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
-use layerfs_home::record::intent::{self as op, Op};
+use layerfs_home::record::intent::{self as op, Op, Standing};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -141,12 +141,49 @@ pub struct StoreRecord {
 /// never before it, and never held across a worker call or a byte
 /// transfer. A Store with no folder is `NotFound`.
 pub fn lock(home: &Path, name: &str) -> Result<EntityLock> {
-    take_lock(home, name, entity::WAIT)
+    lock_stoppable(home, name, None)
+}
+
+/// Like [`lock`], stopping at once with `Stopped` if `stop` is requested while waiting.
+pub fn lock_stoppable(
+    home: &Path,
+    name: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<EntityLock> {
+    take_lock(home, name, entity::WAIT, stop)
+}
+
+/// [`lock`] for a record write that follows a run which goes on whatever
+/// the record says (N9): a free lock is taken at once, even with `stop`
+/// raised, so it is always written (S2, B5); a held one is waited for as
+/// [`lock_stoppable`] waits, `Stopped` at once when `stop` is raised.
+pub fn lock_following(
+    home: &Path,
+    name: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<EntityLock> {
+    match take_lock(home, name, std::time::Duration::ZERO, None) {
+        Err(error) if error.code == "Unavailable" => {
+            take_lock(home, name, entity::WAIT, Some(stop))
+        }
+        taken => taken,
+    }
+}
+
+/// The machine Store `name` lives on when its record exists and names a sqlite Store.
+pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
+    if layerfs_home::names::StoreName::parse(name).is_err() {
+        return None;
+    }
+    StoreRecord::read(home, name)
+        .ok()
+        .flatten()
+        .and_then(|record| record.sqlite_machine().map(str::to_owned))
 }
 
 /// A management slot must be available for other work while a record is held.
 pub(crate) fn lock_for_host_close(home: &Path, name: &str) -> Result<EntityLock> {
-    take_lock(home, name, std::time::Duration::ZERO).map_err(|error| {
+    take_lock(home, name, std::time::Duration::ZERO, None).map_err(|error| {
         if error.code != "Unavailable" {
             return error;
         }
@@ -156,17 +193,63 @@ pub(crate) fn lock_for_host_close(home: &Path, name: &str) -> Result<EntityLock>
     })
 }
 
-fn take_lock(home: &Path, name: &str, wait: std::time::Duration) -> Result<EntityLock> {
+fn take_lock(
+    home: &Path,
+    name: &str,
+    wait: std::time::Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<EntityLock> {
     let dir = paths::store_dir(home, name);
     if !dir.is_dir() {
         return Err(refused("NotFound", format!("no Store named {name}")));
     }
     let held = format!("Store {name}'s lock was held");
-    entity::take(&dir.join("lock"), wait, &held)
+    let wait = crate::admin::stage::lock_wait(wait);
+    entity::take_stoppable(&dir.join("lock"), wait, &held, stop)
 }
 
 /// The record field listing the machines attached to a PostgreSQL Store.
 pub const ATTACHED: &str = "attached";
+
+/// The record field listing unretired leftover residue entries (`leftovers`).
+pub const LEFTOVERS: &str = "leftovers";
+/// The record field holding the most recently settled Store operation (`last_op`).
+pub const LAST_OP: &str = layerfs_home::record::intent::LAST_OP;
+
+/// One recorded leftover entry in [`LEFTOVERS`], preserving unknown `kind` values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedLeftover {
+    /// Residue kind (`store_copy`, `partial`, `backup_staged`,
+    /// `restore_staging`, `compaction`, `init_staged`, or a newer build's kind).
+    pub kind: String,
+    /// Machine holding the residue (or `bucket` for staged backup blobs).
+    pub on: String,
+    /// Operation id that left it (empty when omitted on a synthetic entry).
+    pub by: String,
+    /// Recorded timestamp in milliseconds since 1970.
+    pub at: i64,
+    /// Project name for `init_staged` leftovers.
+    pub project: Option<String>,
+    /// Staging copy id (`incoming/init-<copy>`) for `init_staged` leftovers.
+    pub copy: Option<String>,
+    /// Recorded byte size of the leftover residue, when known.
+    pub bytes: Option<i64>,
+}
+
+impl RecordedLeftover {
+    /// Decodes one `leftovers` entry without dropping unknown `kind` values.
+    pub fn from_record(value: &SdkValue) -> Option<Self> {
+        Some(Self {
+            kind: value.get_text("kind")?.to_owned(),
+            on: value.get_text("on")?.to_owned(),
+            by: value.get_text("by").unwrap_or_default().to_owned(),
+            at: value.get_int("at").unwrap_or(0),
+            project: value.get_text("project").map(str::to_owned),
+            copy: value.get_text("copy").map(str::to_owned),
+            bytes: value.get_int("bytes").or_else(|| value.get_int("size")),
+        })
+    }
+}
 
 /// The profile label a new sqlite Store's record is written with: the WAL
 /// Store opened with NORMAL synchronization (owner, 2026-11-23).
@@ -247,6 +330,13 @@ impl StoreRecord {
         self.store_ref()?.machine().map(str::to_owned)
     }
 
+    /// The machine a sqlite Store is on, or `None` for PostgreSQL or unreadable records.
+    pub fn sqlite_machine(&self) -> Option<&str> {
+        self.store_ref()
+            .ok()
+            .and_then(|store_ref| store_ref.machine().ok())
+    }
+
     /// The record as written, for writing it or sending it to a worker.
     pub fn to_record(&self) -> &SdkValue {
         &self.fields
@@ -268,6 +358,17 @@ impl StoreRecord {
     /// The record's field `field` as written.
     pub fn field(&self, field: &str) -> Option<&SdkValue> {
         self.fields.get(field)
+    }
+
+    /// Recorded [`LEFTOVERS`] entries on this Store, including unknown `kind` values.
+    pub fn leftovers(&self) -> Vec<RecordedLeftover> {
+        match self.field(LEFTOVERS) {
+            Some(SdkValue::List(items)) => items
+                .iter()
+                .filter_map(RecordedLeftover::from_record)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// The text field `field` (a PostgreSQL Store's `url`, `user`,
@@ -326,15 +427,30 @@ impl StoreRecord {
         Op::of(&self.fields)
     }
 
-    /// Refuses a lease or a Store call while the record's `op` holds the
-    /// Store to itself (a move or a remove, and any operation this build
-    /// does not name): `Busy` while its process lives (this process
-    /// included: a move's own steps take no lease and make no Store call,
-    /// so nothing else in its process may either), `Unresolved` once a gone
-    /// process left its outcome unknown. A gone process's certain failure
-    /// holds nothing, and neither does a compaction or a backup: each is
-    /// recorded so every client sees `busy`, and the Store's own admission
-    /// decides what may run beside it.
+    /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
+    /// and the active `op` field removed.
+    pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
+        self.without(op::FIELD)
+            .with(LAST_OP, op.last_op(outcome, at_ms))
+    }
+
+    /// Clears `last_op` when it names `call`, preserving any `last_op` from a
+    /// different operation.
+    pub(crate) fn clear_last_op_for(self, call: &str) -> Self {
+        match self.field(LAST_OP).and_then(|v| v.get_text("name")) {
+            Some(name) if name == call => self.without(LAST_OP),
+            _ => self,
+        }
+    }
+
+    /// Drops `op` and clears `last_op` when it names `call`, preserving any
+    /// `last_op` from a different operation.
+    pub(crate) fn finish_op(self, call: &str) -> Self {
+        self.without(op::FIELD).clear_last_op_for(call)
+    }
+
+    /// Refuses a lease or a Store call while a live process holds an exclusive
+    /// `op` on the Store (`Busy`). Dead Store `op`s do not block calls.
     pub fn unblocked(&self) -> Result<()> {
         match self.op() {
             Some(op) if intent::blocks(&op) => self.refuse(&op),
@@ -342,29 +458,23 @@ impl StoreRecord {
         }
     }
 
-    /// Refuses a new operation while the record's `op` holds the Store,
-    /// whatever the operation: [`Self::unblocked`], and a compaction or a
-    /// backup too.
+    /// Refuses a new operation while a live process's `op` holds the Store
+    /// (`Busy`), whatever the operation. Dead Store `op`s do not refuse.
     pub fn unheld(&self) -> Result<()> {
-        self.op().map_or(Ok(()), |op| self.refuse(&op))
+        match self.op() {
+            Some(op) if op.standing() == Standing::Running => self.refuse(&op),
+            _ => Ok(()),
+        }
     }
 
-    /// The refusal `op` makes of a new operation: `Busy` or `Unresolved`,
-    /// naming the call that clears an unresolved one as its `fix`, with the
-    /// operation as the caller's next step reads it.
+    /// The refusal a running `op` makes of a new operation (`Busy`), with
+    /// `next.op` set for the caller.
     fn refuse(&self, op: &Op) -> Result<()> {
-        let clear = intent::clearing(op, &self.name);
+        if op.standing() != Standing::Running {
+            return Ok(());
+        }
         op.blocks("store", &self.name, "store get", "store remove")
-            .map_err(|mut refusal| {
-                let named = format!("`layerfs store remove {}`", self.name);
-                refusal.message = refusal
-                    .message
-                    .replace(&named, &format!("`layerfs {clear}`"));
-                if refusal.code == "Unresolved" {
-                    refusal = with_fix(refusal, format!("layerfs {clear}"));
-                }
-                with_next(refusal, op::FIELD, intent::shown(op))
-            })
+            .map_err(|refusal| with_next(refusal, op::FIELD, intent::shown(op)))
     }
 
     /// The machines attached to a PostgreSQL Store (its record's
@@ -559,4 +669,70 @@ pub(crate) fn forget_unread(
          removes it and its -wal and -shm files",
         file.display()
     )])
+}
+
+/// Store `name`'s folder when no record names it, under the home lock,
+/// before a call makes Store `name` (`store.create`, a new
+/// `store.connect`): the ended restore folders are swept first, which
+/// removes what a killed new-Store restore left there once its folder
+/// proves the Store file its own (B10: the project records, then the link,
+/// then the folder). Project records still there refuse `Exists`, so a
+/// new Store never takes them over; the refusal names what the folder
+/// holds, not a cause (a restore the sweep could not prove, a Store
+/// removed in part, or anything else leaves the same), and ends with
+/// `then`, what the call did not do.
+pub(crate) fn unrecorded(home: &Path, name: &str, then: &str) -> Result<()> {
+    let folder = paths::store_dir(home, name);
+    if !folder.exists() {
+        return Ok(());
+    }
+    crate::backup::jobs::staging::sweep(&home.join("store"));
+    let projects = folder.join("project");
+    if !projects.exists() {
+        return Ok(());
+    }
+    let mut held = match paths::names(&projects) {
+        Err(error) => format!("a project folder it could not list ({error})"),
+        Ok(names) => match names.len() {
+            0 => "a project folder with no project record".to_owned(),
+            1 => format!("1 project record ({})", names[0]),
+            count => {
+                let more = if count > 5 { ", …" } else { "" };
+                let shown = names[..count.min(5)].join(", ");
+                format!("{count} project records ({shown}{more})")
+            }
+        },
+    };
+    let file = paths::store_file(home, name);
+    if let Ok(meta) = std::fs::symlink_metadata(&file) {
+        held.push_str(" and a Store file, store.sqlite");
+        if let Some(restore) = restore_folder_of(home, &meta) {
+            held.push_str(&format!(
+                ", also in restore folder {}, which the sweep left (log/sweep.jsonl says why)",
+                restore.display()
+            ));
+        }
+    }
+    Err(refused(
+        "Exists",
+        format!(
+            "{} has no Store record but holds {held}; {then}",
+            folder.display()
+        ),
+    ))
+}
+
+/// The restore folder (`store/.restore-*`) whose download is the file
+/// `meta` describes, a hard link to it, when one is still there.
+fn restore_folder_of(home: &Path, meta: &std::fs::Metadata) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let entries = std::fs::read_dir(home.join("store")).ok()?;
+    entries.flatten().map(|entry| entry.path()).find(|dir| {
+        let restore = dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(".restore-"));
+        restore
+            && std::fs::symlink_metadata(dir.join("store.sqlite"))
+                .is_ok_and(|its| its.dev() == meta.dev() && its.ino() == meta.ino())
+    })
 }

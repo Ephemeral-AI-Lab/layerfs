@@ -172,3 +172,62 @@ fn a_recreated_name_drops_its_older_tombstone() {
         .is_none());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// Linux only: it deploys the `namespaces` runtime, which macOS refuses.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_create_takes_over_matching_place_and_rejects_other_generation() {
+    use layerfs_sandbox::lifecycle::serve::create;
+    use layerfs_sandbox::route::machine::{Deploy, Host, Message};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch("serve-takeover", false);
+    let directory = root.join("sandbox").join("t1");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(root.join("sandbox"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let generation = "p1:aa11.sandbox:0000000000000010:aa".to_owned();
+    let place = ("box".to_owned(), generation.clone());
+    write_started(&directory, "t1", started(), (Some(&place), true)).unwrap();
+
+    let host = Host {
+        home: root.clone(),
+        store: String::new(),
+        project: String::new(),
+        sandbox: Some("t1".to_owned()),
+        store_record: None,
+        store_path: None,
+        deploy: Some(Deploy {
+            sandbox: Some("namespaces".to_owned()),
+            container_prefix: Some("layerfs-test-".to_owned()),
+            local_dir: Some(root.join("sandbox").display().to_string()),
+            ..Deploy::default()
+        }),
+        postgresql: None,
+        message: Message::Absent,
+        started: None,
+        reach_hint: None,
+        others: Vec::new(),
+    };
+
+    // Matching `(machine, generation)` returns `existing: true` without starting a new runtime.
+    let reused = create(&host, None, Some(&place)).unwrap();
+    assert_eq!(
+        reused.get("existing"),
+        Some(&SdkValue::Bool(true)),
+        "{reused:?}"
+    );
+    assert_eq!(reused.get_text("sandbox"), Some("t1"), "{reused:?}");
+    assert_eq!(reused.get_text("runtime"), Some("namespaces"), "{reused:?}");
+
+    // Differing generation is refused `Exists` instead of overwriting or starting over.
+    let other_place = (
+        "box".to_owned(),
+        "p1:aa11.sandbox:0000000000000020:bb".to_owned(),
+    );
+    let refusal = create(&host, None, Some(&other_place)).unwrap_err();
+    assert_eq!(refusal.code, "Exists", "{refusal:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

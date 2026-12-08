@@ -20,7 +20,7 @@ use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::lookup;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -94,6 +94,24 @@ pub fn make_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
     Ok(entry)
 }
 
+fn worker_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
+    let directory = store_dir(home, store)?;
+    layerfs_home::disk::private_dir(&directory.join("project"))?;
+    let entry = paths::project_dir(home, store, name);
+    layerfs_home::disk::private_dir(&entry)?;
+    let meta = std::fs::symlink_metadata(&entry).map_err(failed)?;
+    if meta.file_type().is_symlink() {
+        return Err(refused(
+            "Unauthorized",
+            format!("{} must be owned by this user and private", entry.display()),
+        ));
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    discovery::private(&entry, true)?;
+    Ok(entry)
+}
+
 /// A project name the caller's home already records: `NameTaken` with its
 /// `home` source, decided before the Store is asked anything. An entry
 /// with no record is not a project: its refusal carries the `project
@@ -160,6 +178,11 @@ impl ProjectAdd {
 /// its admission and writer lane, then records its entry. A Store policy is
 /// the Store's own; a project added to it has none.
 pub fn add_project(request: &ProjectAdd) -> Outcome {
+    add_project_stoppable(request, None)
+}
+
+/// [`add_project`], checking `stop` between phases and per 8 MiB chunk.
+pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>) -> Outcome {
     let (store, name) = (request.store.as_str(), request.name.as_str());
     let source = request.source.clone();
     let deadline = crate::data::project::init::worker::deadline(request.timeout_ms)?;
@@ -176,8 +199,14 @@ pub fn add_project(request: &ProjectAdd) -> Outcome {
         ));
     }
     let home = discovery::home_of(Some(&request.home))?;
-    let entry = make_entry(&home, store, name)?;
-    let _guard = discovery::guard(&entry)?;
+    let worker_route = request.store_record.is_some();
+    let (entry, _local_guard) = if !worker_route {
+        let entry = make_entry(&home, store, name)?;
+        let guard = discovery::guard(&entry)?;
+        (Some(entry), Some(guard))
+    } else {
+        (None, None)
+    };
     let history = |text: &str| HistoryName::new(text).map_err(failed);
     let stack =
         LayerStackId::from_authority(crate::data::project::init::worker::sixteen(random()?));
@@ -198,11 +227,11 @@ pub fn add_project(request: &ProjectAdd) -> Outcome {
     };
     let counters = Arc::new(InitCounters::new());
     let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {
-        ProjectApi::new().add_project(request, timer, counters)
+        ProjectApi::new().add_project_with_stop(request, stop, timer, counters)
     });
     let added = match added {
         Ok(added) => added,
-        Err(failure) => return Err(add_failure(failure.error, Some(&entry), name, store)),
+        Err(failure) => return Err(add_failure(failure.error, entry.as_deref(), name, store)),
     };
     let root = added.initialized.root.to_bytes();
     let (manifest, installed) = manifest(
@@ -215,6 +244,15 @@ pub fn add_project(request: &ProjectAdd) -> Outcome {
     )?;
     let manifest_bytes = manifest.encode().map_err(failed)?;
     let installed_bytes = installed.encode().map_err(failed)?;
+    let (entry, _worker_guard) = match entry {
+        Some(entry) => (entry, None),
+        None => {
+            // Store commit succeeded; reuse an existing empty dir on the worker instead of refusing `NameTaken`.
+            let entry = worker_entry(&home, store, name)?;
+            let guard = discovery::guard(&entry)?;
+            (entry, Some(guard))
+        }
+    };
     save_entry(&entry, (manifest, installed))?;
     Ok(SdkValue::map([
         ("kind", SdkValue::text("Initialized")),

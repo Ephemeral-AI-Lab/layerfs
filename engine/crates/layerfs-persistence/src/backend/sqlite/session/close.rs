@@ -4,6 +4,7 @@ use crate::backend::sqlite::lane::writer_admission::Writer;
 use rusqlite::config::DbConfig;
 use rusqlite::Connection;
 use std::ops::Deref;
+use std::path::Path;
 
 /// Allows checked seal and last-owner Drop to close before releasing admission.
 pub(crate) struct ConnectionSlot(Option<Connection>);
@@ -79,31 +80,21 @@ impl Drop for State {
             // An uncertain transaction already owns the lane. Taking it again
             // through an independent directory descriptor would deadlock.
             (Some(writer), _) => Some(writer),
-            // A read-only or diagnostic connection cannot checkpoint or remove
-            // the WAL and SHM files, so its close takes no lane.
+            // A read-only connection, or a diagnostic one that found the Store
+            // held, cannot checkpoint or remove the WAL and SHM files, so its
+            // close takes no lane.
             (None, None) => None,
-            // A writable close waits for the lane like any write: its close
-            // may be SQLite's last, which checkpoints and removes the WAL and
-            // SHM files that a pull's verify and a restore's in-use check
-            // rely on. If the wait itself fails (interrupted, or the Store's
-            // directory cannot be opened), the close turns SQLite's
-            // checkpoint-on-close off first, so it takes no exclusive lock and
-            // removes nothing; there is no second attempt at the lane.
-            (None, Some(path)) => match Writer::acquire(path) {
-                Ok(writer) => Some(writer),
-                Err(_) => {
-                    let quiet = self
-                        .connection
-                        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
-                    if quiet.is_err() {
-                        // Drop cannot report it: retain the connection until
-                        // process exit rather than tear the WAL down unadmitted.
-                        std::mem::forget(self.connection.take());
-                        return;
-                    }
-                    None
+            // A writable close, and a diagnostic one that found the Store
+            // unheld, wait for the lane like any write: the close may be
+            // SQLite's last, which checkpoints and removes the WAL and SHM
+            // files that a pull's verify and a restore's in-use check rely on
+            // ([`close_under_lane`]).
+            (None, Some(path)) => {
+                if let Some(connection) = self.connection.take() {
+                    close_under_lane(connection, path);
                 }
-            },
+                return;
+            }
         };
         // The background connection has already ended; a writable close that
         // holds the lane may be SQLite's last and checkpoint/delete the WAL
@@ -111,4 +102,30 @@ impl Drop for State {
         drop(self.connection.take());
         drop(writer);
     }
+}
+
+/// Closes `connection`, which may be SQLite's last and so checkpoint and
+/// remove the WAL and SHM files, under the writer lane of the Store at
+/// `path`: a writable Session's last close, and a diagnostic open's that
+/// found the Store unheld (`connection.rs` `unheld`). It waits for the lane
+/// like any write. If the wait itself fails (interrupted, or the Store's
+/// directory cannot be opened), SQLite's checkpoint-on-close is turned off
+/// first, so the close takes no exclusive lock and removes nothing; there is
+/// no second attempt at the lane. If even that fails, nothing can report it:
+/// the connection is kept until process exit rather than tear the WAL down
+/// unadmitted.
+pub(crate) fn close_under_lane(connection: Connection, path: &Path) {
+    let writer = match Writer::acquire(path) {
+        Ok(writer) => Some(writer),
+        Err(_) => {
+            let quiet = connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+            if quiet.is_err() {
+                std::mem::forget(connection);
+                return;
+            }
+            None
+        }
+    };
+    drop(connection);
+    drop(writer);
 }

@@ -1,28 +1,30 @@
 //! `backup.restore`: a backup as a sqlite Store on the machine whose calls
 //! run in this process (`native` on macOS and Linux).
 use super::progress::Shown;
-use crate::admin::open::lease;
+use super::staging::Staging;
+use crate::admin::host_worker::handoff;
 use crate::admin::record::identity::{Identity, Kind};
 use crate::admin::record::intent;
-use crate::admin::record::store::{StoreKind, StoreRecord};
+use crate::admin::record::leftovers;
+use crate::admin::record::store::{self, StoreKind, StoreRecord};
+use crate::admin::stage::stage;
 use crate::admin::status::get::hex_text;
-use crate::backup::bucket::connect::write_link;
+use crate::backend::sqlite::family;
+use crate::backup::bucket::connect::write_link_stoppable;
 use crate::backup::bucket::record::BucketRecord;
 use crate::backup::copy as remote;
 use crate::backup::copy::link::StoreLink;
-use crate::data::project::record::restored::{records, Found, Restored};
+use crate::data::project::record::restored::{records, Found, Records, Restored};
 use crate::Related;
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
-use layerfs_home::lock::flock::{try_lock, unlock};
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -48,11 +50,17 @@ pub fn restore(
     request: &BackupRestore,
     users: &dyn crate::StoreUsers,
 ) -> Outcome {
+    if events.stopped() {
+        let where_machine =
+            crate::admin::record::store::sqlite_machine(home, request.store.as_str())
+                .or_else(|| layerfs_machine::in_process().map(str::to_owned));
+        return Err(stopped(Some("check"), false, where_machine.as_deref()));
+    }
     let related = users.related();
     let home = home.to_path_buf();
     let store = request.store.as_str();
     layerfs_home::names::StoreName::parse(store)?;
-    here()?;
+    let here_name = here()?;
     // the Store's own directory, before this call writes anything (its
     // staging folder included): a restore installs into the folder a daemon
     // opens, so an existing one must be the same private directory
@@ -64,7 +72,32 @@ pub fn restore(
     }
     let bucket = request.bucket.as_str();
     let driver = BucketRecord::of(&home, bucket)?.driver(&home)?;
-    let existing = StoreRecord::read(&home, store)?;
+    let stop_flag = events.stop().share();
+    let mut existing = StoreRecord::read(&home, store)?;
+    let mut where_machine = existing
+        .as_ref()
+        .and_then(|record| record.sqlite_machine().map(str::to_owned))
+        .unwrap_or_else(|| here_name.to_owned());
+    if let Some(record) = &existing {
+        if record.kind()? == StoreKind::Postgresql {
+            return Err(refused(
+                "InvalidInput",
+                format!("Store {store} is a PostgreSQL database"),
+            ));
+        }
+        handoff::recover_stoppable(&home, store, intent::RESTORE, None, Some(&stop_flag))
+            .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        let caller = leftovers::Caller::before(related);
+        leftovers::clean(&home, store, caller, Some(&stop_flag))
+            .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        let touched = StoreRecord::of(&home, store)
+            .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        where_machine = touched
+            .sqlite_machine()
+            .map(str::to_owned)
+            .unwrap_or_else(|| here_name.to_owned());
+        existing = Some(touched);
+    }
     let file = request
         .file
         .clone()
@@ -75,32 +108,98 @@ pub fn restore(
         .unwrap_or_else(|| store.to_owned());
     let mut _lease = None;
     let mut op = None;
-    let identity = match &existing {
-        None => None,
-        Some(record) => {
-            if record.kind()? == StoreKind::Postgresql {
-                return Err(refused(
-                    "InvalidInput",
-                    format!("Store {store} is a PostgreSQL database"),
-                ));
-            }
-            let identity = crate::admin::record::identity::identity_in(record)?;
-            // refused before the download too; checked again before the install
+    let identity = if let Some(seen) = existing.take() {
+        let args = SdkValue::map([
+            ("bucket", SdkValue::text(bucket)),
+            ("file", SdkValue::text(&file)),
+        ]);
+        let initial_op = Op::begin(intent::RESTORE, "check", args)?;
+        let worker = handoff::observe(&home, &seen);
+        let (identity, worker) = family::begin_maintenance_stoppable(
+            &home,
+            store,
+            &initial_op,
+            related,
+            worker,
+            Some(&stop_flag),
+            |current| {
+                current.unheld()?;
+                let machine = current.machine()?;
+                if machine != here_name {
+                    return Err(refused(
+                        "Unsupported",
+                        format!(
+                            "Store {store} is on machine {machine}; a restore replaces a Store on machine {here_name}, whose calls run in this process: move it there first"
+                        ),
+                    ));
+                }
+                crate::admin::record::identity::identity_in(current)
+            },
+        )
+        .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        handoff::finish_stoppable(
+            &home,
+            store,
+            &initial_op,
+            worker.as_ref(),
+            Some(related),
+            None,
+            Some(&stop_flag),
+        )
+        .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
+        let pre_run = (|| -> Result<_> {
+            let lease =
+                family::settle_stoppable(&home, store, related, &initial_op, Some(&stop_flag))?;
             {
-                let _lock = layerfs_home::lock::home::take(&home)?;
-                let _store = crate::admin::record::store::lock(&home, store)?;
-                replaceable(&home, store, bucket, record, related)?;
+                let _lock = layerfs_home::lock::home::take_stoppable(&home, Some(&stop_flag))?;
+                let _store = store::lock_stoppable(&home, store, Some(&stop_flag))?;
+                let current = StoreRecord::of(&home, store)?;
+                if !current
+                    .op()
+                    .is_some_and(|held| held.id() == initial_op.id() && held.mine())
+                {
+                    return Err(refused(
+                        "Conflict",
+                        format!("Store {store} changed meanwhile"),
+                    ));
+                }
+                replaceable(&home, store, bucket, &current, related)?;
+                existing = Some(current);
             }
-            _lease = Some(lease::hold(&home, store)?);
-            // what a killed `backup create` of it left goes (spec v20)
-            super::create::stale_here(&home, store);
-            let args = SdkValue::map([
-                ("bucket", SdkValue::text(bucket)),
-                ("file", SdkValue::text(&file)),
-            ]);
-            op = Some(intent::begin(&home, store, intent::RESTORE, "check", args)?);
-            Some(identity)
-        }
+            Ok(lease)
+        })();
+        _lease = Some(match pre_run {
+            Ok(lease) => lease,
+            Err(refusal) => {
+                let refusal = stop_as(Some(&where_machine), "check", false, refusal);
+                let ended = match refusal.code == "Stopped" {
+                    true => super::ended::failed(
+                        &home,
+                        store,
+                        &initial_op,
+                        (bucket, &file, "restore"),
+                        &refusal,
+                    ),
+                    // any other refusal drops the op, as a clear would
+                    false => intent::end_refusal(
+                        &home,
+                        store,
+                        &initial_op,
+                        &refusal,
+                        false,
+                        None,
+                        |record, _| record,
+                    ),
+                };
+                return Err(intent::with_settle(refusal, ended));
+            }
+        });
+        // what a killed `backup create` of it left goes (spec v20)
+        super::create::stale_here(&home, store);
+        op = Some(initial_op);
+        Some(identity)
+    } else {
+        None
     };
     let ran = run(
         &home,
@@ -113,14 +212,18 @@ pub fn restore(
         driver.as_ref(),
         &mut op,
         related,
+        &where_machine,
     );
     let (loaded, projects) = match ran {
         Ok(done) => done,
         Err(refusal) => {
-            if let Some(op) = &op {
-                super::ended::failed(&home, store, op, (bucket, &file, "restore"), &refusal);
-            }
-            return Err(refusal);
+            let ended = match &op {
+                Some(op) => {
+                    super::ended::failed(&home, store, op, (bucket, &file, "restore"), &refusal)
+                }
+                None => Ok(()),
+            };
+            return Err(intent::with_settle(refusal, ended));
         }
     };
     // the first 20; `projects_count` only when there were more
@@ -152,6 +255,19 @@ pub fn restore(
     ]))
 }
 
+fn stop_as(
+    where_machine: Option<&str>,
+    phase: &str,
+    committed: bool,
+    refusal: SdkRefusal,
+) -> SdkRefusal {
+    if refusal.code == "Stopped" {
+        intent::restopped(stopped(Some(phase), committed, where_machine), &refusal)
+    } else {
+        refusal
+    }
+}
+
 /// The restore from its download to its record writes: the Store
 /// downloaded, installed and linked, and the names of its projects. With
 /// `op` (a replace), the link is written as `op` ends.
@@ -167,24 +283,74 @@ fn run(
     driver: &dyn crate::backup::bucket::Driver,
     op: &mut Option<Op>,
     related: Related,
+    where_machine: &str,
 ) -> Result<(remote::Loaded, Vec<String>)> {
     let cursor = match &identity {
         Some(identity) => identity.cursor_key,
         None => layerfs_home::record::token::random()?,
     };
+    let stop_flag = events.stop().share();
+    let where_machine = Some(where_machine);
     let mut shown = Shown::new();
     shown.phase(events, "check");
-    let staging = Staging::make(home)?;
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, where_machine));
+    }
+    let staging = Staging::make(home, store, Some(&stop_flag))
+        .map_err(|r| stop_as(where_machine, "check", false, r))?;
     let staged = staging.0.join(remote::STORE_FILE);
+    stage!("backup.restore", "AfterCheck", events.stopped());
     if let Some(op) = op.as_mut() {
-        intent::advance(home, store, op, "download")?;
+        intent::advance_stop(home, store, op, "download", Some(&stop_flag))
+            .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
     }
     // `download` with its bytes, `verify`, then `install`
     let loaded = shown
-        .transfer(events, || remote::load(driver, file, &staged, cursor))?
+        .transfer_with(
+            events,
+            || remote::load(driver, file, &staged, cursor),
+            |phase| {
+                stage!(
+                    when phase == "verify",
+                    "backup.restore",
+                    "AfterDownload",
+                    stop_flag.load(std::sync::atomic::Ordering::SeqCst)
+                );
+                stage!(
+                    when phase == "install",
+                    "backup.restore",
+                    "AfterVerify",
+                    stop_flag.load(std::sync::atomic::Ordering::SeqCst)
+                );
+                if phase == "install" {
+                    if let Some(op) = op.as_mut() {
+                        intent::advance_stop(home, store, op, "install", Some(&stop_flag))
+                            .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
+                    }
+                }
+                Ok(())
+            },
+        )?
         .map_err(|panic| refused("Failed", panic.0))?
         // the cause alone: what the load left is in `staging`, removed below
-        .map_err(|failure| refused("Failed", failure.cause))?;
+        .map_err(|failure| {
+            if failure.stopped {
+                stopped(
+                    Some(shown.current_phase().unwrap_or("download")),
+                    false,
+                    where_machine,
+                )
+            } else {
+                refused("Failed", failure.cause)
+            }
+        })?;
+    if events.stopped() {
+        return Err(stopped(
+            Some(shown.current_phase().unwrap_or("verify")),
+            false,
+            where_machine,
+        ));
+    }
     let record = match (existing, &identity) {
         (Some(record), Some(identity)) => {
             if loaded.binding != identity.binding {
@@ -222,8 +388,15 @@ fn run(
     // record writes take, and before the install: a record that cannot be
     // rebuilt refuses the restore with the Store not yet installed, rather
     // than installing one and leaving a record short
+    if let Some(op) = op.as_mut() {
+        if op.phase() != "install" {
+            intent::advance_stop(home, store, op, "install", Some(&stop_flag))
+                .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
+        }
+    }
     shown.phase(events, "install");
-    let _lock = layerfs_home::lock::home::take(home)?;
+    let _lock = layerfs_home::lock::home::take_stoppable(home, Some(&stop_flag))
+        .map_err(|r| stop_as(where_machine, "install", false, r))?;
     let projects = records(home, store, &restored, &found.projects)?;
     let link = StoreLink::new(
         file,
@@ -232,27 +405,98 @@ fn run(
         &loaded.sha256,
         loaded.heads.as_ref(),
     );
-    if let Some(op) = op.as_mut() {
-        // from here a killed restore may or may not have replaced the Store:
-        // its `op` is uncertain, so a gone owner leaves it unresolved
-        intent::advance(home, store, op, "install")?;
-        *op = op.clone().as_uncertain();
-        intent::replace(home, store, op.id(), Some(op))?;
+    if events.stopped() {
+        return Err(stopped(Some("install"), false, where_machine));
     }
-    install(
+    let staged_id = file_identity(&staged)?;
+    let args = install_args(bucket, file, staged_id, &loaded);
+    let (install_record, new_op) = match op.as_mut() {
+        Some(op) => {
+            // from here a killed restore may or may not have replaced the Store:
+            // its `op` is uncertain, so a gone owner leaves it unresolved
+            let next = op.clone().with_args(args).at("install").as_uncertain();
+            intent::replace_stop(home, store, op.id(), Some(&next), Some(&stop_flag))
+                .map_err(|r| stop_as(where_machine, "install", false, r))?;
+            *op = next;
+            (record.clone(), None)
+        }
+        None => {
+            let new_op = Op::begin(intent::RESTORE, "install", args)?.as_uncertain();
+            let with_op = record.clone().with(
+                layerfs_home::record::intent::FIELD,
+                new_op.to_record().clone(),
+            );
+            (with_op, Some(new_op))
+        }
+    };
+    stage!("backup.restore", "BeforeInstall", events.stopped());
+    install_stoppable(
         home,
         store,
         bucket,
         existing.as_ref(),
-        &record,
+        &install_record,
         &staged,
+        existing.is_none().then_some(&projects),
         related,
-    )?;
-    match op.take() {
-        Some(op) => super::ended::finished(home, store, &op, bucket, &link)?,
-        None => write_link(home, store, bucket, link)?,
+        Some(&stop_flag),
+    )
+    .map_err(|r| stop_as(where_machine, "install", false, r))?;
+    stage!("backup.restore", "AfterInstall", events.stopped());
+    if let Some(new_op) = new_op {
+        *op = Some(new_op);
     }
-    let projects = projects.write(home)?;
+    let projects = match projects.write(home) {
+        Ok(written) => written,
+        Err(refusal) => {
+            let over = existing.is_some();
+            return Err(super::ended::replaced(
+                home,
+                store,
+                over,
+                op.take(),
+                refusal,
+            ));
+        }
+    };
+    stage!("backup.restore", "AfterRecords", events.stopped());
+    match op.take() {
+        Some(committed) => {
+            let written = super::ended::finished_as_it_came(
+                home,
+                store,
+                &committed,
+                bucket,
+                &link,
+                Some(&stop_flag),
+            );
+            if let Err(refusal) = intent::ended_here(store, &committed, written.clone()) {
+                if refusal.code == "Stopped" {
+                    let stop_refusal = stopped(Some("install"), true, where_machine);
+                    let ended = super::ended::restore_committed_stopped(
+                        home,
+                        store,
+                        &committed,
+                        bucket,
+                        &link,
+                        &stop_refusal,
+                    );
+                    return Err(intent::with_settle(stop_refusal, ended));
+                }
+                let cause = written.err().unwrap_or(refusal);
+                let over = existing.is_some();
+                return Err(super::ended::replaced(
+                    home,
+                    store,
+                    over,
+                    Some(committed),
+                    cause,
+                ));
+            }
+        }
+        None => write_link_stoppable(home, store, bucket, link, Some(&stop_flag))
+            .map_err(|r| stop_as(where_machine, "install", true, r))?,
+    }
     let names = match projects {
         SdkValue::List(names) => names
             .iter()
@@ -284,6 +528,23 @@ pub fn install(
     staged: &Path,
     related: Related,
 ) -> Result<()> {
+    install_stoppable(
+        home, store, bucket, existing, record, staged, None, related, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_stoppable(
+    home: &Path,
+    store: &str,
+    bucket: &str,
+    existing: Option<&StoreRecord>,
+    record: &StoreRecord,
+    staged: &Path,
+    projects: Option<&Records>,
+    related: Related,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
     if paths::store_dir(home, store).exists() {
         layerfs_store_service::store::kernel_guard::check(&paths::store_file(home, store))
             .map_err(|reason| refused("Unsupported", reason.0))?;
@@ -291,7 +552,9 @@ pub fn install(
     // a Store replaced here is checked and replaced under its lock, which
     // the link below takes again
     let store_lock = match &existing {
-        Some(_) => Some(crate::admin::record::store::lock(home, store)?),
+        Some(_) => Some(crate::admin::record::store::lock_stoppable(
+            home, store, stop,
+        )?),
         None => None,
     };
     let destination = paths::store_file(home, store);
@@ -301,7 +564,24 @@ pub fn install(
             disk::private_dir(&paths::store_dir(home, store))?;
             // a link never replaces a Store that appeared meanwhile
             std::fs::hard_link(staged, &destination).map_err(failed)?;
-            record.write(home)?;
+            // a new Store's project records come before its record, which
+            // makes it a Store: once a read sees the Store it sees its
+            // projects, whatever stops the restore after (B10)
+            let written = match projects {
+                Some(projects) => projects.write(home).map(drop),
+                None => Ok(()),
+            };
+            stage!(
+                "backup.restore",
+                "AfterProjects",
+                stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+            );
+            if let Err(refusal) = written.and_then(|()| record.write(home)) {
+                return Err(match unmake(home, store, &destination) {
+                    Ok(()) => refusal,
+                    Err(failure) => intent::beside(refusal, intent::Beside::Cleanup, &failure),
+                });
+            }
         }
         (None, _) => {
             return Err(refused(
@@ -330,123 +610,34 @@ pub fn install(
     Ok(())
 }
 
-/// A restore's own download folder, `store/.restore-<random>/` (hidden from
-/// the Store names, and on the home's filesystem so the install is one
-/// rename); removed with whatever it still holds when the restore ends.
-/// The restore holds an `flock` on the folder's `lock` file throughout, so
-/// the lock says whether a restore runs ([`downloading`]), and a folder
-/// whose lock can be taken belongs to a restore that ended without removing
-/// it (killed): the next restore removes it.
-struct Staging(std::path::PathBuf, File);
-
-impl Staging {
-    fn make(home: &Path) -> Result<Self> {
-        let random = layerfs_home::record::token::random()?;
-        let parent = home.join("store");
-        let dir = parent.join(format!(".restore-{}", hex(&random[..12])));
-        // a home moved since this call began (`home.move` saw no restore
-        // yet) is refused here, before and again under the home lock, rather
-        // than remade at the old path with a download in it
-        let moved = || {
-            refused(
-                "Failed",
-                format!("{} is no longer a LayerFS home; it moved", home.display()),
-            )
-        };
-        if !home.join("layerfs.json").is_file() {
-            return Err(moved());
+/// Removes what a new Store's install made before its record failed (N4):
+/// its projects' records and the link to its file, one attempt each; a
+/// path already gone is no failure. Answers every removal that failed, for
+/// the caller to carry beside its refusal (S4).
+fn unmake(home: &Path, store: &str, destination: &Path) -> Result<()> {
+    let gone = |what: &str, removed: std::io::Result<()>| match removed {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Some(format!("{what}: {error}"))
         }
-        // under the home lock no folder is between its creation and its lock
-        let _lock = layerfs_home::lock::home::take(home)?;
-        if !home.join("layerfs.json").is_file() {
-            return Err(moved());
-        }
-        sweep(&parent);
-        disk::private_dir(&dir)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dir.join("lock"))
-            .map_err(failed)?;
-        if !try_lock(&lock, true).map_err(failed)? {
-            return Err(failed("a new restore folder's lock is held"));
-        }
-        Ok(Self(dir, lock))
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-        unlock(&self.1);
-    }
-}
-
-/// The folder a restore is downloading into, when one is. A restore into a
-/// new Store holds no lease and writes no record before its install: its
-/// folder's lock, held from the folder's making to the restore's end, is
-/// what says it runs. `home.move` asks under the home lock, which a restore
-/// takes to make its folder and again to install, so a move that finds
-/// none meets no folder appearing under it.
-pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
-    for dir in folders(&home.join("store")) {
-        if let Some(lock) = lock_of(&dir) {
-            if !free(&dir, &lock)? {
-                return Ok(Some(dir));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// Removes the restore folders under `parent` whose restore has ended: their
-/// lock can be taken. A folder without a lock file is left alone.
-fn sweep(parent: &Path) {
-    for dir in folders(parent) {
-        if let Some(lock) = lock_of(&dir) {
-            if free(&dir, &lock).unwrap_or(false) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-}
-
-/// The restore folders under `store/`, by their `.restore-` name.
-fn folders(parent: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
+        _ => None,
     };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|dir| {
-            dir.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(".restore-"))
-        })
-        .collect()
-}
-
-/// The lock file of restore folder `dir`, when it can be opened.
-fn lock_of(dir: &Path) -> Option<File> {
-    OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join("lock"))
-        .ok()
-}
-
-/// Whether the lock of restore folder `dir` can be taken, so no restore
-/// holds it; a lock that can be taken is released again.
-fn free(dir: &Path, lock: &File) -> Result<bool> {
-    match try_lock(lock, true) {
-        Ok(taken) => {
-            if taken {
-                unlock(lock);
-            }
-            Ok(taken)
-        }
-        Err(error) => Err(failed(format!("{}: {error}", dir.join("lock").display()))),
+    let projects = paths::store_dir(home, store).join("project");
+    let left: Vec<String> = [
+        gone(
+            &projects.display().to_string(),
+            std::fs::remove_dir_all(&projects),
+        ),
+        gone(
+            &destination.display().to_string(),
+            std::fs::remove_file(destination),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match left.is_empty() {
+        true => Ok(()),
+        false => Err(failed(format!("left {}", left.join("; ")))),
     }
 }
 
@@ -531,4 +722,33 @@ fn projects_in(home: &Path, store: &str, record: &StoreRecord, file: &Path) -> R
             sqlite: service.opened.sqlite_version.clone(),
         })
     })
+}
+
+fn file_identity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(failed)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn install_args(bucket: &str, file: &str, staged: (u64, u64), loaded: &remote::Loaded) -> SdkValue {
+    let mut fields = vec![
+        ("bucket", SdkValue::text(bucket)),
+        ("file", SdkValue::text(file)),
+        (
+            "staged",
+            SdkValue::map([
+                ("dev", SdkValue::text(staged.0.to_string())),
+                ("ino", SdkValue::text(staged.1.to_string())),
+            ]),
+        ),
+        ("bytes", SdkValue::Int(loaded.bytes as i64)),
+        ("sha256", SdkValue::Bytes(loaded.sha256.to_vec())),
+    ];
+    if let Some(heads) = &loaded.heads {
+        fields.push(("heads", SdkValue::Bytes(heads.to_vec())));
+    }
+    if let Some(sqlite) = &loaded.sqlite {
+        fields.push(("sqlite", SdkValue::text(sqlite)));
+    }
+    layerfs_home::reply::values::map_of(fields)
 }

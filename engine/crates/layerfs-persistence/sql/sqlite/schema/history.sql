@@ -106,6 +106,7 @@ CREATE TABLE "commit" (
     displaced_id BLOB CHECK(displaced_id IS NULL OR length(displaced_id)=33),
     attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16),
     history_serial INTEGER NOT NULL DEFAULT 0,
+    author TEXT CHECK(author IS NULL OR length(CAST(author AS BLOB)) BETWEEN 1 AND 255),
     FOREIGN KEY (layer_stack_id, base_layer_id)
         REFERENCES layer(layer_stack_id, layer_id) DEFERRABLE INITIALLY DEFERRED,
     FOREIGN KEY (layer_stack_id, parent_commit_id)

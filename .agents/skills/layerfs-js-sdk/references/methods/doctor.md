@@ -145,6 +145,7 @@ findings answers the first.
 | `store.format` | store | error | the Store's format is not this build's |
 | `store.mount_holders` | store | error, notice, not_checked | a holder this home owns is not live (error), another home's holders (notice), more than 64 rows (not_checked) |
 | `store.backup` | store | notice | a linked bucket's backup is behind |
+| `store.leftovers` | store | warning | a dead owner's operation or a leftover of an ended one waits for a maintenance call (`store compact`); the doctor deletes nothing |
 | `store_reach.connection` | store_reach | error | the machine cannot reach the PostgreSQL Store |
 | `project.record` | project | error | the project's record cannot be read |
 | `project.listed` | project | notice | the Store lists a project the home does not record |

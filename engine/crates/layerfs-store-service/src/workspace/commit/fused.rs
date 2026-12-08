@@ -29,6 +29,7 @@
 //! ids stay reserved to this handle (a pack body does not hold its id).
 use crate::telemetry::phase;
 use layerfs_content::filesystem::FilesystemRootId;
+use layerfs_content::merge::LoadedRules;
 use layerfs_history::{
     BindingHint, BranchSnapshot, CommitAttempt, CommitMeta, CommitOutcome, CommitRequest,
     CommitVia, NodeId,
@@ -50,6 +51,8 @@ pub(super) struct Reread {
     pub(super) root: FilesystemRootId,
     pub(super) logical: u64,
     pub(super) merge: Option<MergeReport>,
+    /// The `.lww` rules `merge` loaded, for the in-lane step's reuse check.
+    pub(super) rules: Option<LoadedRules>,
     pub(super) changed: Vec<u64>,
 }
 
@@ -132,6 +135,7 @@ pub(super) fn commit_request(
                     .unwrap_or(NodeId::Layer(snapshot.branch.base_layer))
             }),
             lww: merge.map_or_else(Vec::new, |report| report.lww.clone()),
+            author: options.author.clone(),
             attempt: Some(attempt),
             ..CommitMeta::new(via)
         },
@@ -204,11 +208,12 @@ impl BoundWorkspace {
                 root,
                 logical,
                 merge: None,
+                rules: None,
                 changed: Vec::new(),
             });
         }
         let save = storage.begin_save().map_err(CommitError::Storage)?;
-        let (merged, report) = phase(timing, "merge", || {
+        let (merged, report, rules) = phase(timing, "merge", || {
             self.merge_candidate(&save, snapshot, &current, root)
         })?;
         let changed = phase(timing, "merge.changed", || {
@@ -235,6 +240,7 @@ impl BoundWorkspace {
             root: merged,
             logical,
             merge: Some(report),
+            rules,
             changed,
         })
     }

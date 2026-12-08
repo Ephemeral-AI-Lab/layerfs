@@ -4,12 +4,11 @@
 //! is `blocked`), the home tree, the Store doctor and the Sandbox package
 //! use it, and `store.list` and `store.get` answer it.
 //!
-//! In order: the operation the record holds (`busy` while its owner lives,
-//! `broken` `unresolved` once a gone owner left its outcome unknown; a gone
-//! owner's certain operation is ignored, with no write); a sqlite Store's
-//! machine that is not ready (`blocked`, naming the machine); what the
-//! last live read found and wrote ([`SEEN`]: `missing`, `unreachable`, or
-//! an unsettled compaction only the Store's own machine records); else
+//! In order: the operation the record holds (`busy` while its owner lives;
+//! a dead owner's operation is ignored on read and settles into `last_op` on
+//! the next Store call); a sqlite Store's machine that is not ready
+//! (`blocked`, naming the machine); what the last live read found and wrote
+//! ([`SEEN`]: `missing` or `unreachable`, ignoring legacy `unresolved`); else
 //! `ready`. `unknown` is never derived here: only a live read that could
 //! not be made answers it (`live`).
 use crate::admin::record::intent;
@@ -23,8 +22,8 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The record field that holds what the last live read found wrong with
-/// the Store, as a reason word: `missing`, `unreachable` or `unresolved`.
-/// Absent while the Store was found well, or never read live.
+/// the Store, as a reason word: `missing` or `unreachable`. Absent while
+/// the Store was found well, or never read live.
 pub const SEEN: &str = "broken";
 
 /// How a machine's records-only state is derived, handed in by the caller.
@@ -38,9 +37,8 @@ pub const SEEN: &str = "broken";
 /// `store::machine_state`.
 pub type Machines<'a> = &'a dyn Fn(&Path, &str) -> Result<State>;
 
-/// The state the record's operation gives the Store, if it holds one that
-/// still means something: `busy` with the operation, or `broken`
-/// `unresolved` with the call that clears it as its fix.
+/// The state the record's operation gives the Store when live (`busy`). Dead
+/// Store ops settle into `last_op` and never read `broken` `unresolved`.
 pub fn held(record: &StoreRecord) -> Option<State> {
     let op = record.op()?;
     match op.standing() {
@@ -49,27 +47,21 @@ pub fn held(record: &StoreRecord) -> Option<State> {
             phase: op.phase().to_owned(),
             started_ms: op.to_record().get_int("started"),
         }),
-        Standing::Unresolved => Some(State::broken(
-            Reason::Unresolved,
-            Some(&format!("layerfs {}", intent::clearing(&op, record.name()))),
-        )),
-        Standing::Stale => None,
+        Standing::Unresolved | Standing::Stale => None,
     }
 }
 
 /// `broken` for `reason` on Store `record`, with its fix: a missing file
 /// has no in-place restore (`backup restore` protects the recorded Store
 /// from replacement it cannot prove unchanged), or the Store removed when
-/// it has no backup; an unsettled compaction is settled by the next one.
-/// An unreachable server has no fix: no command makes it answer, and
-/// re-running the doctor only observes it again.
+/// it has no backup. An unreachable server has no fix: no command makes it
+/// answer, and re-running the doctor only observes it again.
 pub fn broken(record: &StoreRecord, reason: Reason) -> State {
     let store = record.name();
     let fix = match reason {
         Reason::Missing if record.links().is_empty() => {
             format!("layerfs store remove {store}", store = shell_word(store))
         }
-        Reason::Unresolved => format!("layerfs store compact {store}", store = shell_word(store)),
         _ => return State::broken(reason, None),
     };
     State::broken(reason, Some(&fix))
@@ -109,7 +101,7 @@ pub fn outdated_status(refusal: &SdkRefusal) -> Option<String> {
 
 /// The reason a live read may write to the record ([`SEEN`]) for `word`.
 pub fn seen_reason(word: &str) -> Option<Reason> {
-    [Reason::Missing, Reason::Unreachable, Reason::Unresolved]
+    [Reason::Missing, Reason::Unreachable]
         .into_iter()
         .find(|reason| reason.word() == word)
 }

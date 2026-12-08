@@ -1,10 +1,52 @@
 //! Parse `LAYERFS_TEST_POSTGRES_URL` (either a `postgres[ql]://` URL or a
 //! libpq `key=value` string) into a login-free Store address, user name,
-//! password, and `postgres::Config`.
+//! password, and `postgres::Config`; [`TestDatabase`] gives a test its own
+//! database on that server.
 #![allow(dead_code)]
 
 use postgres::config::{Host, SslMode};
-use postgres::Config;
+use postgres::{Config, NoTls};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+
+/// A database of one test's own, `lfs_<tag>_<pid>_<n>`, on the server
+/// `LAYERFS_TEST_POSTGRES_URL` names: a Store always lands in the fixed
+/// schema `layerfs` of the database its URL names, so tests that shared the
+/// URL's own database would meet each other's (and other runs' and
+/// checkouts') Stores. `pg` addresses it; it is dropped `WITH (FORCE)` when
+/// this goes.
+pub struct TestDatabase {
+    admin: Config,
+    pub name: String,
+    pub pg: TestPostgres,
+}
+
+impl TestDatabase {
+    pub fn create(raw: &str, tag: &str) -> Self {
+        let admin = TestPostgres::parse(raw).config;
+        let n = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("lfs_{tag}_{}_{n}", std::process::id());
+        let mut client = admin.connect(NoTls).expect("the PostgreSQL test server");
+        for statement in [
+            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+            format!("CREATE DATABASE {name}"),
+        ] {
+            client.batch_execute(&statement).unwrap();
+        }
+        let pg = TestPostgres::with_database(raw, &name);
+        Self { admin, name, pg }
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        if let Ok(mut client) = self.admin.connect(NoTls) {
+            let drop = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
+            let _ = client.batch_execute(&drop);
+        }
+    }
+}
 
 pub struct TestPostgres {
     pub address: String,

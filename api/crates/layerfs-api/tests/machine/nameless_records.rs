@@ -8,9 +8,12 @@
 //!   nothing on the machine; each records-only answer says in `left` what
 //!   may remain there.
 //! - Every view of that machine's broken state (`machine get`, `machine
-//!   list`, both with `--with live`, short and long, `home get --with
-//!   tree` and `machine doctor`'s finding) shows the same chain as its fix, shrinking as each step runs
+//!   list`, both with `--with live`, short and long, and `home get --with
+//!   tree`) shows the same chain as its fix, shrinking as each step runs
 //!   (RT5 note 3); with nothing left on it the fix is `machine remove`.
+//!   `machine doctor` judges the machine itself (#900): a `machine.provider`
+//!   error with no remedy until one is proven (D6), and what is on it not
+//!   checked, blocked by the machine.
 //!   `machine start` and `machine stop`, which need its VM, are refused
 //!   with that same fix.
 //! - A call on the Store recorded on it (`store compact`, `branch get`,
@@ -83,8 +86,8 @@ fn item<'a>(list: &'a SdkValue, name: &str) -> &'a SdkValue {
 
 /// The `fix` every view of machine `name`'s state shows, checked equal:
 /// `machine get` and `machine list`, long and short, each with and
-/// without `--with live`, the home's tree, and the doctor's
-/// `machine.configuration` finding.
+/// without `--with live`, and the home's tree; and the doctor's own
+/// verdict on the machine, which names no remedy (D6).
 fn shown_fix(home: &Path, name: &str) -> String {
     let machine = ("machine", t(name));
     let live = ("with", SdkValue::List(vec![t("live")]));
@@ -117,23 +120,35 @@ fn shown_fix(home: &Path, name: &str) -> String {
         .find(|node| node.get_text("machine") == Some(name))
         .unwrap_or_else(|| panic!("no {name} in {tree:?}"));
     seen.push(node.get_text("fix").map(str::to_owned));
+    // the doctor judges the machine itself (#900): its provider check is
+    // an error naming the record that names no VM, with no remedy until
+    // one is proven (D6), and what is on it is not checked, blocked by it
     let doctor = call(home, "machine.doctor", &[machine]).unwrap();
-    let Some(SdkValue::List(found)) = doctor.get("findings") else {
-        panic!("no findings in {doctor:?}")
-    };
-    let found = (found.iter())
-        .find(|f| f.get_text("check") == Some("machine.configuration"))
-        .unwrap_or_else(|| panic!("no configuration finding in {doctor:?}"));
-    assert!(
-        (found.get_text("message").unwrap_or("")).contains("has no vm_name"),
-        "{found:?}"
+    assert_eq!(doctor.get_text("status"), Some("error"), "{doctor:?}");
+    assert_eq!(
+        doctor.get_text("check"),
+        Some("machine.provider"),
+        "{doctor:?}"
     );
-    seen.push(found.get_text("fix").map(str::to_owned));
-    // what is on it is blocked for the reason its state says
-    if let Some(SdkValue::List(blocked)) = doctor.get("not_checked") {
-        for entry in blocked {
-            let by = entry.get("blocked_by").and_then(|by| by.get_text("reason"));
-            assert_eq!(by, Some("outdated"), "{entry:?}");
+    assert!(
+        (doctor.get_text("message").unwrap_or("")).contains("names no VM"),
+        "{doctor:?}"
+    );
+    assert_eq!(doctor.get("remedy"), Some(&SdkValue::Null), "{doctor:?}");
+    assert!(doctor.get_text("no_fix_reason").is_some(), "{doctor:?}");
+    // a list with nothing in it is left out of the answer
+    for kind in ["workers", "sandboxes"] {
+        let children = match doctor.get(kind) {
+            Some(SdkValue::List(children)) => children.as_slice(),
+            None => &[],
+            other => panic!("{kind} is {other:?} in {doctor:?}"),
+        };
+        for child in children {
+            assert_eq!(child.get_text("status"), Some("not_checked"), "{child:?}");
+            let by = child
+                .get("blocked_by")
+                .and_then(|by| by.get_text("machine"));
+            assert_eq!(by, Some(name), "{child:?}");
         }
     }
     let first = seen[0].clone().expect("a fix");
@@ -508,4 +523,70 @@ fn a_machine_whose_vm_is_gone_lets_its_holders_go_by_their_records() {
     );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(empty);
+}
+
+/// #373 review item 5 for a Store on a nameless machine, which goes by its
+/// records alone: the copy an earlier move left on the host is the Store
+/// file in the home and goes with the Store's folder (S2). A refusal of
+/// that folder's deletion after the copy went names the host in
+/// `detail.deleted`; the next remove finishes and its `left` never says
+/// that copy was not touched.
+#[test]
+fn a_nameless_machines_store_names_the_hosts_copy_it_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env = crate::env_lock();
+    if layerfs_home::lock::flock::euid() == 0 {
+        println!("NOT_RUN: a read-only folder does not stop uid 0");
+        return;
+    }
+    let host = layerfs_home::names::HOST_MACHINE;
+    let home = tempdir("host-copy");
+    call(&home, "machine.list", &[]).unwrap();
+    write_entity(
+        &paths::machine_record(&home, "old"),
+        &SdkValue::map([
+            ("name", t("old")),
+            ("platform", t("lima")),
+            ("state", t("running")),
+        ]),
+    )
+    .unwrap();
+    let entry = SdkValue::map([
+        ("kind", t("store_copy")),
+        ("on", t(host)),
+        ("by", t("op-gone")),
+        ("at", SdkValue::Int(1)),
+    ]);
+    write_record(
+        &paths::store_record(&home, "shop"),
+        &SdkValue::map([
+            ("name", t("shop")),
+            ("kind", t("sqlite")),
+            ("machine", t("old")),
+            ("leftovers", SdkValue::List(vec![entry])),
+        ]),
+    )
+    .unwrap();
+    let copy = paths::store_file(&home, "shop");
+    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    let stuck = paths::store_dir(&home, "shop").join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("kept"), b"kept").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let refused = refused.expect_err("the remove went on with its folder left");
+    assert!(!copy.exists(), "the host's copy was not deleted");
+    assert_eq!(texts(refused.detail.get("deleted")), [host], "{refused:?}");
+    let removed = call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
+    assert_eq!(removed.get_text("outcome"), Some("removed"), "{removed:?}");
+    let left = texts(removed.get("left"));
+    assert!(
+        !left
+            .iter()
+            .any(|line| line.contains(&format!("machine {host}"))),
+        "{left:?}"
+    );
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
 }

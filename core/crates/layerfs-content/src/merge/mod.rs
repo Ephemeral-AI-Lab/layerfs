@@ -15,7 +15,10 @@ pub use branch_time::{
 };
 pub use decide::markers::{paths_with_markers, text_has_markers};
 pub use decide::text::{has_markers, merge3, Hunk, TextMerge};
-pub use outcome::{Conflict, ConflictKind, LwwDecision, MergeInput, MergeOutcome, RulesFrom, Side};
+pub use outcome::{
+    Conflict, ConflictKind, LoadedRules, LwwDecision, MergeInput, MergeOutcome, RuleFile,
+    RulesFrom, Side,
+};
 pub use roots::merge_roots;
 pub use rule::lww::{Rule, Rules};
 pub use rule::revert::{revert_units, RevertInput, Reverted};

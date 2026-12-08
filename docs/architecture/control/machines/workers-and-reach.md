@@ -204,11 +204,11 @@ waits at most 10 s; other operations wait as long as they run
 | --- | --- |
 | `worker.ping` | `{kind: "worker", version, pid}`; `args.capacity` adds `free_disk` of the root's filesystem |
 | `store.call` | one Store method on `store/<name>/store.sqlite` under the root, holding the Store's lease there |
-| `store.compact` | one sqlite Store's compaction on `store/<name>/store.sqlite` under the root, holding the Store's lease there; `{ store, store_record }`, each phase sent as a `progress` event; an event that cannot be written does not end the run (spec S6, #42 D5) |
+| `store.compact` | one sqlite Store's compaction on `store/<name>/store.sqlite` under the root, holding the Store's lease there; `{ store, store_record, op }`, each phase sent as a `progress` event; an event that cannot be written does not end the run (spec S6, #42 D5). Its cancel flag is registered under `op` until the run ends |
 | `store.upgrade` | one sqlite Store's format upgrade in place on `store/<name>/store.sqlite` under the root (#804): `{ store, store_record, op }`; it closes the worker's own open copy, is refused `InUse` while another process holds the Store's lease under the root and `Busy` while a compaction runs there, then holds the lease for the run; each phase (`check`, `convert`, `verify`, `commit`) is sent as a `progress` event as it starts, and an event that cannot be written does not end the run. Its cancel flag is registered under `op` until the run ends |
-| `store.cancel` | sets the cancel flag of the running `store.upgrade` named `{ op }` and answers `{}`; `NotFound` when none of that id runs there. The host sends it once on a second connection, after the run's first phase came back, while the first connection keeps reading the answer (no reliance on half-close through a port forwarder); a cancel at or after `commit` changes nothing |
+| `store.cancel` | sets the cancel flag of the running `store.upgrade` or `store.compact` named `{ op }` and answers `{}`; `NotFound` when none of that id runs there. The host sends it once on a second connection, after the run's first phase came back, from a thread nobody joins, bounded by `executor::READ`, while the first connection keeps reading the answer, which decides the outcome (no reliance on half-close through a port forwarder; a cancel never answered holds nothing of the call, stopfix C1); a cancel at or after `commit` (upgrade) or `install` (compaction) changes nothing |
 | `store.format` | read-only: `{ store }` → the `format` section (`version`, `latest`, `status`, `fix`) of the file under the root from its header on a raw read-only connection, `status: unknown` when it has no such file; for `store get/list --with format` |
-| `store.file` | one step of a `store.move` (either direction), `store.remove`, stat or backup, with `progress` events for hashing steps |
+| `store.file` | one step of a `store.move` (either direction), `store.remove`, stat or backup, with `progress` events for hashing steps; `Create`, `Snapshot`, `Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove` serialize per Store on `store/.<s>.steps.lock` (120 s wait, `Unavailable`; removed by `Remove` and `store.remove`), while `Stat`, `Heads`, `CompactOp` and `Read` run unlocked |
 | `store.reach` | the check of this machine's connection to a PostgreSQL Store with the address and login the host saved (or a new one `store.connect` checks before saving it), for `store.attach`, `store.connect` and `store.doctor`; a refusal names its connection `step` |
 | `store.diagnose`, `doctor.sandbox` | doctor's read-only observations |
 | `network.inspect` | doctor's read-only observation of the machine's Sandbox network for `machine.network`: `{ table, forwarding, links: [{ link, addresses, sandbox }] }`, `sandbox` the recorded Sandbox the link is named for, or null |
@@ -769,13 +769,12 @@ lock. A worker that ends before that without a record (a signal) leaves
 the marker with the startup lock free, which reads as a failed start
 ("the worker ended before publishing its endpoints"); a held startup lock
 means the start is still in progress. `machine start` removes a leftover
-marker before it spawns the worker it waits for. While no worker listens,
-`machine.worker.endpoint` is a warning naming the failure by its cause
-(a stopped host machine: calls are refused until `layerfs machine start
-<host>`; a failed `machine start`; a failed background start: calls run
-directly), its evidence adding `start_failure`, with `layerfs machine
-start <host>` as the fix. A start that fails again is not backed off: each
-call that finds no worker tries once (an owner decision is pending).
+marker before it spawns the worker it waits for. No doctor check reports
+the record: the host machine has no worker node in the doctor's tree, so
+the host worker's endpoint check went with #900, and `machine get --with
+live` shows the worker's health, not the record. A start that fails again
+is not backed off: each call that finds no worker tries once (an owner
+decision is pending).
 
 Each such call adds one trace line, `{event: "worker.route", op, worker,
 route: "direct", reason}`, and the step `background_start` (the time from

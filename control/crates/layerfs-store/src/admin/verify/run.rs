@@ -75,26 +75,35 @@ pub fn in_worker(
     identity: &Identity,
     events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
 ) -> Outcome {
+    in_worker_cancellable(root, args, identity, &AtomicBool::new(false), events)
+}
+
+/// [`in_worker`] with an explicit cancellation flag observed by the worker connection.
+pub fn in_worker_cancellable(
+    root: &Path,
+    args: &SdkValue,
+    identity: &Identity,
+    cancelled: &AtomicBool,
+    events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
+) -> Outcome {
     let store = args.get_text("store").unwrap_or_default();
     let project = args.get_text("project");
     StoreName::parse(store)?;
     if let Some(project) = project {
         ProjectName::parse(project)?;
     }
-    layerfs_home::cancel::with_current(|cancelled| {
-        sqlite(
-            root,
-            store,
-            project,
-            identity,
-            cancelled,
-            &mut Events::new(&mut |event| {
-                if events(event).is_err() {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-            }),
-        )
-    })
+    sqlite(
+        root,
+        store,
+        project,
+        identity,
+        cancelled,
+        &mut Events::new(&mut |event| {
+            if events(event).is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }),
+    )
 }
 
 fn sqlite(

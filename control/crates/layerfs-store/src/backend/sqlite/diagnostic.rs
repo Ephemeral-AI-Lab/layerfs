@@ -237,3 +237,35 @@ pub fn mount_holders(path: &Path, identity: &Identity) -> Result<SdkValue, SdkRe
             )
         })
 }
+
+/// Reads a SQLite Store's header format for `store.schema` (`{ version, latest,
+/// status, raw, variant }`, or `{ error }` if unreadable).
+pub fn sqlite_format_evidence(path: &Path) -> SdkValue {
+    use layerfs_persistence::upgrade::{self, UpgradeError};
+    match upgrade::sqlite_format_evidence(path) {
+        Ok(evidence) => {
+            let format = &evidence.format;
+            SdkValue::map([
+                (
+                    "version",
+                    format.version.map_or(SdkValue::Null, SdkValue::Int),
+                ),
+                ("latest", SdkValue::Int(format.latest)),
+                ("status", SdkValue::text(format.status.word())),
+                ("raw", SdkValue::Int(evidence.raw)),
+                ("variant", SdkValue::opt_text(evidence.variant)),
+            ])
+        }
+        Err(error) => {
+            let message = match error {
+                UpgradeError::InUse(why)
+                | UpgradeError::Busy(why)
+                | UpgradeError::Unsupported(why)
+                | UpgradeError::Failed(why)
+                | UpgradeError::Unknown(why) => why,
+                UpgradeError::Stopped => "stopped".to_owned(),
+            };
+            SdkValue::map([("error", SdkValue::text(message))])
+        }
+    }
+}

@@ -57,6 +57,7 @@ pub fn delete(
     let left_init = prior
         .as_ref()
         .is_some_and(|op| op.name() == INIT && op.standing() != Standing::Running);
+    crate::admin::record::settle::clean_init_staged(home, store, Some(name))?;
     intent::begin(home, store, name, DELETE, "mark")?;
     let outcome =
         match crate::data::project::delete::run::delete(home, events, project, users.related()) {
@@ -70,6 +71,7 @@ pub fn delete(
                     // a folder with no record is no project: only its entry goes
                     false => match intent::remove_unrecorded_entry(home, store, name)? {
                         true => Ok(entry_removed(now)),
+                        // a staged copy cleaned above removed no entry
                         false => Err(refusal),
                     },
                 }

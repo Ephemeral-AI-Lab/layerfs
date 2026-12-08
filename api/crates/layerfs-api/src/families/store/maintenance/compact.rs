@@ -4,7 +4,7 @@
 //! worker ([decision D5](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/42));
 //! this entry parses the name and hands the call over.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form};
 use layerfs_home::names::StoreName;
 use layerfs_home::reply::outcome::Outcome;
@@ -35,7 +35,12 @@ const FORM: Form = Form::of(
     ],
 );
 
-/// Its table entry.
+/// Its table entry. The phases declared are a sqlite Store's run (`install`
+/// its commit point; a run with nothing to rebuild sends `mark` alone). A
+/// PostgreSQL Store's run sends `mark`, `build` (no byte counts), `swap` (its
+/// commit point) and `cleanup` instead (`postgresql/compact/run.rs` in
+/// `layerfs-persistence`); one list per call cannot say both, as for
+/// `store.upgrade`.
 pub(crate) const CALL: Call = call(
     "store",
     "compact",
@@ -44,7 +49,13 @@ pub(crate) const CALL: Call = call(
     "reclaim dead bytes from one Store",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("mark"),
+    phase("build").bytes(),
+    phase("verify"),
+    phase("install").commit(),
+]);
 
 /// Runs `store.compact`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

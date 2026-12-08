@@ -14,12 +14,13 @@ mod worker_store;
 
 use layerfs_home::disk::paths;
 use layerfs_home::names::StoreName;
-use layerfs_home::reply::events::Events;
+use layerfs_home::reply::events::{Events, Stop};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::store::StoreRecord;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use worker_store::{placed, scratch};
 
 /// A home with sqlite Store `shop` on native, or `None` where this
@@ -51,18 +52,21 @@ fn set_user_version(path: &Path, version: u32) {
     std::fs::write(path, bytes).unwrap();
 }
 
-fn upgrade_with(home: &Path, cancel: &AtomicBool) -> (Result<SdkValue, SdkRefusal>, Vec<String>) {
+fn upgrade_with(
+    home: &Path,
+    stop: &Arc<AtomicBool>,
+) -> (Result<SdkValue, SdkRefusal>, Vec<String>) {
     let mut seen = Vec::new();
     let mut sink = |event: SdkValue| {
         if let Some(phase) = event.get("progress").and_then(|p| p.get_text("phase")) {
             seen.push(phase.to_owned());
         }
     };
+    let mut events = Events::with_stop(&mut sink, Stop::from_flag(Arc::clone(stop)));
     let outcome = layerfs_store::upgrade::upgrade_with(
         home,
-        &mut Events::new(&mut sink),
+        &mut events,
         "shop",
-        cancel,
         layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
     );
     (outcome, seen)
@@ -94,13 +98,13 @@ fn needs_w1_a_current_store_answers_current_and_changes_nothing() {
         return;
     };
     let before = std::fs::read(paths::store_file(&home, "shop")).unwrap();
-    let (outcome, phases) = upgrade_with(&home, &AtomicBool::new(false));
+    let (outcome, phases) = upgrade_with(&home, &Arc::new(AtomicBool::new(false)));
     let answer = outcome.expect("a current Store is current");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("store"), Some("shop"));
     assert_eq!(answer.get_text("engine"), Some("sqlite"));
-    assert_eq!(answer.get_int("format_before"), Some(3));
-    assert_eq!(answer.get_int("format_after"), Some(3));
+    assert_eq!(answer.get_int("format_before"), Some(4));
+    assert_eq!(answer.get_int("format_after"), Some(4));
     assert_eq!(answer.get("steps"), Some(&SdkValue::List(Vec::new())));
     assert_eq!(answer.get("warnings"), Some(&SdkValue::List(Vec::new())));
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
@@ -111,9 +115,9 @@ fn needs_w1_a_current_store_answers_current_and_changes_nothing() {
     );
 }
 
-/// H (needs W1): a cancel asked for before the run is `Failed` with
-/// `detail.code` `Cancelled` at the boundary (internal code `Cancelled`),
-/// the file unchanged and the operation dropped.
+/// H (needs W1): a stop asked for before the run returns `Stopped` with
+/// `{ phase: "check", committed: false, where: HOST_MACHINE }`, the file
+/// unchanged and the operation dropped.
 #[test]
 fn needs_w1_a_cancel_before_commit_changes_nothing() {
     let Some(home) = home_with_shop("cancel") else {
@@ -123,13 +127,21 @@ fn needs_w1_a_cancel_before_commit_changes_nothing() {
     // an outdated header, so there is work to cancel
     set_user_version(&file, 36);
     let before = std::fs::read(&file).unwrap();
-    let (outcome, _) = upgrade_with(&home, &AtomicBool::new(true));
+    let (outcome, _) = upgrade_with(&home, &Arc::new(AtomicBool::new(true)));
     let refusal = outcome.unwrap_err();
-    assert_eq!(refusal.code, "Cancelled", "{refusal:?}");
-    assert_eq!(refusal.message, "cancelled before COMMIT; nothing changed");
+    assert_eq!(refusal.code, "Stopped", "{refusal:?}");
+    assert_eq!(refusal.detail.get_text("phase"), Some("check"));
+    assert_eq!(
+        refusal.detail.get("committed"),
+        Some(&SdkValue::Bool(false))
+    );
+    assert_eq!(
+        refusal.detail.get_text("where"),
+        Some(layerfs_home::names::HOST_MACHINE)
+    );
     assert_eq!(
         layerfs_home::reply::outcome::public_code(&refusal.code),
-        "Failed"
+        "Stopped"
     );
     assert!(StoreRecord::of(&home, "shop").unwrap().op().is_none());
     assert_eq!(std::fs::read(&file).unwrap(), before);
@@ -145,7 +157,7 @@ fn needs_w1_the_format_section_reads_every_status() {
     };
     let file = paths::store_file(&home, "shop");
     let current = get_format(&home);
-    assert_eq!(current.get_int("version"), Some(3), "{current:?}");
+    assert_eq!(current.get_int("version"), Some(4), "{current:?}");
     assert_eq!(current.get_text("status"), Some("current"));
     assert_eq!(current.get("fix"), Some(&SdkValue::Null));
     for (raw, version, status, fix) in [
@@ -161,7 +173,7 @@ fn needs_w1_the_format_section_reads_every_status() {
         set_user_version(&file, raw);
         let format = get_format(&home);
         assert_eq!(format.get_text("status"), Some(status), "{raw}: {format:?}");
-        assert_eq!(format.get_int("latest"), Some(3));
+        assert_eq!(format.get_int("latest"), Some(4));
         if let Some(version) = version {
             assert_eq!(format.get_int("version"), Some(version), "{format:?}");
         }
@@ -211,7 +223,7 @@ fn needs_w1_a_store_on_a_machine_is_upgraded_by_its_worker() {
             layerfs_api::worker::serve::serve(listener, worker_store::SECRET.into(), root)
         });
     });
-    let (outcome, phases) = upgrade_with(&fixture.home, &AtomicBool::new(false));
+    let (outcome, phases) = upgrade_with(&fixture.home, &Arc::new(AtomicBool::new(false)));
     let answer = outcome.expect("the worker upgrades the Store");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
@@ -236,12 +248,10 @@ fn needs_w1_a_panicking_event_callback_unwinds_the_worker_watcher() {
                 panic!("upgrade event callback panicked");
             }
         };
-        let cancel = AtomicBool::new(false);
         layerfs_store::upgrade::upgrade_with(
             &fixture.home,
             &mut Events::new(&mut sink),
             "shop",
-            &cancel,
             layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
         )
     }));
@@ -342,16 +352,16 @@ fn needs_w1_a_current_postgresql_store_answers_current() {
         .with("cursor", SdkValue::Bytes([3; 32].to_vec()))
         .write(&home)
         .unwrap();
-    let (outcome, phases) = upgrade_with(&home, &AtomicBool::new(false));
+    let (outcome, phases) = upgrade_with(&home, &Arc::new(AtomicBool::new(false)));
     let answer = outcome.expect("a current PostgreSQL Store is current");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("engine"), Some("postgresql"));
-    assert_eq!(answer.get_int("format_after"), Some(4));
+    assert_eq!(answer.get_int("format_after"), Some(5));
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
     assert!(StoreRecord::of(&home, "shop").unwrap().op().is_none());
     let format = get_format(&home);
     assert_eq!(format.get_text("status"), Some("current"), "{format:?}");
-    assert_eq!(format.get_int("version"), Some(4));
+    assert_eq!(format.get_int("version"), Some(5));
 }
 
 /// The captured schema 2 SQLite fixture (`fixtures/store-formats`), never
@@ -392,7 +402,7 @@ fn needs_w1_the_captured_schema_2_store_reads_outdated() {
 }
 
 /// K (needs W1): a backup of the captured schema 2 Store restores through
-/// the chain: the download is upgraded (`2->3`) before it opens, and the
+/// the chain: the download is upgraded (`2->3`, `3->4`) before it opens, and the
 /// installed Store is current.
 #[test]
 fn needs_w1_a_schema_2_backup_restores_through_the_chain() {
@@ -425,10 +435,10 @@ fn needs_w1_a_schema_2_backup_restores_through_the_chain() {
     let loaded = layerfs_store::backup::copy::load(&driver, "fx", &destination, [5; 32])
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(loaded.upgrade.outcome.word(), "upgraded");
-    assert_eq!(loaded.upgrade.steps, ["2->3"]);
+    assert_eq!(loaded.upgrade.steps, ["2->3", "3->4"]);
     assert!(loaded.heads.is_some());
     let format = layerfs_persistence::upgrade::sqlite_format(&destination).unwrap();
-    assert_eq!(format.version, Some(3));
+    assert_eq!(format.version, Some(4));
 }
 
 /// `store list --with stats --with format` (needs W1): a Store whose size

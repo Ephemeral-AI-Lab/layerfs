@@ -97,6 +97,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     assert!(Path::new(&ready.directory).is_dir());
     match service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: Some("first".into()),
@@ -116,6 +117,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     fs::remove_dir_all(&ready.directory).unwrap();
     assert!(!Path::new(&ready.directory).exists());
     match service.execute_control(&Request::Commit(CommitControl {
+        author: None,
         token,
         force: false,
         message: Some("second".into()),

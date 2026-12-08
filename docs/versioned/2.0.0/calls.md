@@ -126,6 +126,16 @@ does not.
 | --- | --- | --- | --- |
 | the long form | `--detail` | `{ detail: true }` | `detail=True` |
 | sections | `--with platforms,tree` | `{ with: ["platforms", "tree"] }` | `with_=["platforms", "tree"]` |
+| the author | `--author agent-a` | `{ author: "agent-a" }` | `author="agent-a"` |
+
+**Author.** Every call names who makes it (#1104): `--author <name>`, else
+the environment variable `LAYERFS_AUTHOR` (`export LAYERFS_AUTHOR=agent-a`
+once per agent). A call without one is refused `InvalidInput` before any
+effect; so is an author that is empty, longer than 255 bytes or holds a
+control character. Every Commit a call makes records its author, and
+`commit get` and `commit list` answer it (`author`, null for a Commit made
+before #1104 and for a publication of main). The author is a label the
+caller gives: it is never checked against anything and grants nothing.
 
 - A short key is one of two sorts: always there (`home`, `state`), or there
   only when it is news (`reason`, `fix`, a `state` that is not `ready`).
@@ -483,8 +493,11 @@ Short: `{ file_count, size }` (`size` the bytes written); long adds
 `dir_count, symlink_count, commit` (the exported node, its full id) and
 `root`. Progress on stderr is JSON Lines of `{phase, done, total}`:
 `prepare`, `export` and `finalize`, `done` the bytes written so far and
-`total` null; `finalize` is the last event and comes only once the folder
-is in place. Events arrive at most every 200 ms.
+`total` the pinned Commit's recorded logical bytes (null until `finalize`
+from a worker that sends none, an older build), an estimate until
+`finalize`, which sends `done == total` (below, the hidden `/x.txt` is not
+written); `finalize` is the last event and comes only once the folder is in
+place. Events arrive at most every 200 ms.
 
 Run for this manual (macOS `macos-host`, a debug build of `61960e3f5f`, a scratch
 home; ids shortened to 8 characters and `…`):
@@ -506,10 +519,10 @@ $ layerfs project stats shop/api
 $ layerfs project hide-path shop/api /x.txt
 {"ok":true}
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":19}
+{"phase":"export","done":0,"total":19}
+{"phase":"export","done":14,"total":19}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 $ layerfs project doctor shop/api
 {"ok":true}
@@ -617,8 +630,8 @@ $ layerfs branch remove shop/api merged
 - **`list`** starts at the Branch's head, or at `--at` (`NotFound` when it
   is not in the Branch's history). A row's short form is `{ commit }`, with
   `message`, `message_truncated` (the message is cut at 128 characters in a
-  list; `get` answers it whole) and `source_branch` (a publication's Branch)
-  when they are set. The long form adds `branch, parent, second_parent,
+  list; `get` answers it whole), `author` (who made the Commit, #1104) and
+  `source_branch` (a publication's Branch) when they are set. The long form adds `branch, parent, second_parent,
   base, root, via, created_at, merged_from, source_commit, size,
   new_canonical_bytes, new_stored_bytes, new_metadata_bytes`. `via` is how
   the Commit was made: `workspace`, `file` or `merge`, and on `main`
@@ -628,7 +641,7 @@ $ layerfs branch remove shop/api merged
   Branch moves on, and is `NotFound` once that Commit is gone.
 - **`get`** reads one Commit of the project, in one Store call, without
   naming its Branch; `--branch B` refuses `NotFound` unless the Commit is in
-  `B`'s history. Short: `{ branch, parent, message }`, each when it is set.
+  `B`'s history. Short: `{ branch, parent, message, author }`, each when it is set.
   The long form has the list row's keys (no `message_truncated`) and
   `displaced`, `overwritten` (the paths a merge took from the side with the
   later write, the first 20), `overwritten_count` (only when that list was
@@ -2221,8 +2234,14 @@ layerfs machine tree <machine> [--full]            # list, no probes; also sandb
   (planned, Ephemeral-AI-Lab/layerfs#897); leftover network links and
   Docker volume labels are in `machine get --with live` (`network`,
   `volumes`); a SQLite Store's operator-audit rows in `store get --with
-  live` (`gc_audit`). Leftovers of interrupted operations are in no
-  doctor's answer: LayerFS removes them itself (see [`home`](#home-6)).
+  live` (`gc_audit`).
+- **Leftovers of interrupted operations.** LayerFS removes them itself at
+  fixed points of later calls (see [`home`](#home-6)); `store doctor`
+  reports what is still there as the warning `store.leftovers` (an ended
+  operation whose process is gone, with its phase, and each leftover with
+  its kind, machine and size) and deletes nothing: `layerfs store compact
+  <store>` cleans them, as a move, upgrade, backup or restore of the Store
+  does first. No other doctor reports them.
 - `--text` prints one line per node that is not `ok`, with its fix, then
   the counts.
 - **Exit.** 0 once the report is made, whatever it finds; with `--fail-on

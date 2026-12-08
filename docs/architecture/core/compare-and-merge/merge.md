@@ -83,6 +83,16 @@ repeats avoid expanding the full rule list. Matching starts with the highest
 priority rule and stops at the first match, including a negation.
 [`Rules::load` and `matching`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs)
 
+`MergeOutcome::rules` carries the loaded rules with every path the load
+resolved and the entry's kind and content root (`None` when the merge loaded
+none: an equal-roots shortcut, or a verified reuse — the caller still holds
+what it passed). A caller that merges again against a head that may share
+the same rule files passes them as `MergeInput::reuse_rules`: the merge
+re-resolves those paths (at most 16) on its own rules side and borrows the
+parsed rules when each path still has the same kind and content root; a
+changed, added or removed rule file loads again. The identity fixes the
+bytes, so reuse reads exactly what a load would.
+
 An unanchored pattern confined to one component checks the basename for a
 whole-path glob, or checks components in order for an inherited rule. The
 general matcher seeds the eligible starts together and advances two state
@@ -200,7 +210,7 @@ consumer.
       |
  merge.update  update_filesystem_streamed_backed(into, plan rows)
       v
-   MergeOutcome { root, conflicts, lww, verdicts, decided, work, hinted, naming }
+   MergeOutcome { root, conflicts, lww, rules, verdicts, decided, work, hinted, naming }
 ```
 
 | Part | Rule | Source |

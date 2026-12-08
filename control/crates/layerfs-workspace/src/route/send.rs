@@ -108,6 +108,8 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// Who makes the Commit (#1104).
+    pub author: Option<String>,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
@@ -242,10 +244,19 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             layerfs_sandbox::route::machine::dispatch::unclosing,
         )?;
     }
+    layerfs_sandbox::family::settle_dead_any(&home, name)?;
     let record = sandbox_of(&home, name)?;
-    // refused while a create or close holds the Sandbox, or left it
-    // unresolved (#536 §7.1)
+    // refused while a live create or remove holds the Sandbox, or an
+    // incomplete create left it without a runtime
     record.free()?;
+    if record.id().is_none() {
+        return Err(layerfs_sandbox::family::incomplete_create_refusal(
+            name, None,
+        ));
+    }
+    if let Ok(project_ref) = layerfs_home::names::ProjectRef::parse(project) {
+        layerfs_store::admin::record::settle::settle_dead(&home, project_ref.store.as_str())?;
+    }
     let (store, k, added) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         let target = layerfs_store::admin::route::resolve::target(&home, project)?;
@@ -253,6 +264,11 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
         let record = sandbox_of(&home, name)?;
         record.free()?;
+        if record.id().is_none() {
+            return Err(layerfs_sandbox::family::incomplete_create_refusal(
+                name, None,
+            ));
+        }
         layerfs_sandbox::lifecycle::store_allowed(&home, record.machine(), &target)?;
         if request.writeback && record.route() == Some("nfs") {
             return Err(refused(
@@ -414,11 +430,20 @@ pub(crate) fn at(
             ),
         ));
     }
+    if !reads {
+        layerfs_sandbox::family::settle_dead_any(&home, &ws.sandbox)?;
+    }
     let record = sandbox_of(&home, &ws.sandbox)?;
-    // a status only reads; every other call is refused while an intent
-    // holds the Sandbox
+    // a status only reads; every other call settles dead remove ops first
+    // and refuses a live op or an incomplete create
     if !reads {
         record.free()?;
+        if record.id().is_none() {
+            return Err(layerfs_sandbox::family::incomplete_create_refusal(
+                &ws.sandbox,
+                None,
+            ));
+        }
     }
     // a path, or a name the Sandbox's side resolves to its path
     let mut path = ws.at.as_str().to_owned();
@@ -473,6 +498,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
         path: Some(at.path.clone()),
         force: request.force,
         expected: request.expected.clone(),
+        author: request.author.clone(),
     };
     changing(events, at, call, request.message.clone())
 }

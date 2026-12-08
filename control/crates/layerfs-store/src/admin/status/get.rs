@@ -98,7 +98,13 @@ fn last_field<'a>(fields: &'a SdkValue, name: &str) -> Option<&'a SdkValue> {
 /// The field of a Store's link to a bucket (`backups.<bucket>.attempt`)
 /// that holds the last transfer that did not work: `{ call, at, error }`.
 /// The backup package writes it when a backup or restore fails; a live
-/// read writes it when it settles one whose owner is gone.
+/// read never does (R4: it writes no dead `op` and no `attempt`). When the
+/// owner is gone, the next call that takes the Store's record for an
+/// operation settles the dead `op` into `last_op`; it writes the `attempt`
+/// only when the dead `op` can name one — a `backup.create` past `check`
+/// (or uncertain) with the bucket's link, or a `backup.restore` not
+/// installed — while a create stopped at `check` with a known outcome
+/// settles into `last_op` alone.
 pub const ATTEMPT: &str = "attempt";
 
 /// The record's `last_transfer` as answers show it: `{ call, from, to,
@@ -122,6 +128,83 @@ fn last_transfer(record: &StoreRecord) -> SdkValue {
         ("heads_sha256", hex_of(last.get("heads"))),
         ("retired", copied("retired")),
     ])
+}
+
+/// The record's `last_op` as `store.get` shows it: `{ name, phase, at, outcome }`.
+fn last_op(record: &StoreRecord) -> SdkValue {
+    let Some(last) = record.field(crate::admin::record::store::LAST_OP) else {
+        return SdkValue::Null;
+    };
+    let at_value = match last.get("at") {
+        Some(SdkValue::Text(text)) => SdkValue::text(text),
+        _ => at(last.get_int("at")),
+    };
+    SdkValue::map([
+        ("name", last.get("name").cloned().unwrap_or_default()),
+        ("phase", last.get("phase").cloned().unwrap_or_default()),
+        ("at", at_value),
+        ("outcome", last.get("outcome").cloned().unwrap_or_default()),
+    ])
+}
+
+/// The record's visible `leftovers` rows `{ kind, on, by, at, size, project,
+/// copy }` and their summed `leftover_bytes` (null when no size is known),
+/// as `store.get` and the doctor's `store.leftovers` show them (one name,
+/// stopfix G3). A size is the entry's own, else for a `store_copy` that of
+/// the move that left it (`last_transfer.bytes`), else, on a machine whose
+/// calls run in this process, the file's ([`local_size`]).
+pub fn leftovers_shown(home: &Path, record: &StoreRecord) -> (SdkValue, SdkValue) {
+    let mut total_bytes: Option<i64> = None;
+    let last = record.field("last_transfer");
+    let rows = crate::admin::record::leftovers::visible(record)
+        .into_iter()
+        .map(|mut item| {
+            item.bytes = (item.bytes)
+                .or_else(|| moved(last, &item.kind, &item.on))
+                .or_else(|| local_size(home, record, &item.kind, &item.on));
+            if let Some(bytes) = item.bytes {
+                total_bytes = Some(total_bytes.unwrap_or(0).saturating_add(bytes));
+            }
+            SdkValue::map([
+                ("kind", SdkValue::text(&item.kind)),
+                ("on", SdkValue::text(&item.on)),
+                ("by", SdkValue::opt_text(item.by.as_deref())),
+                ("at", at(item.at)),
+                ("size", item.bytes.map_or(SdkValue::Null, SdkValue::Int)),
+                ("project", SdkValue::opt_text(item.project.as_deref())),
+                ("copy", SdkValue::opt_text(item.copy.as_deref())),
+            ])
+        })
+        .collect();
+    (
+        SdkValue::List(rows),
+        total_bytes.map_or(SdkValue::Null, SdkValue::Int),
+    )
+}
+
+/// The bytes the move recorded in `last` (`last_transfer`) moved, for the
+/// `store_copy` it left on machine `on`, its source.
+fn moved(last: Option<&SdkValue>, kind: &str, on: &str) -> Option<i64> {
+    let last = last.filter(|last| kind == "store_copy" && last.get_text("from") == Some(on))?;
+    last.get_int("bytes")
+}
+
+/// The size of a `partial` (`store.sqlite.incoming`) or `store_copy`
+/// (`store.sqlite`) leftover on machine `on`, read from the file when `on`
+/// runs its calls in this process and the record does not place the Store
+/// there (where `store.sqlite` is the Store itself); None otherwise.
+fn local_size(home: &Path, record: &StoreRecord, kind: &str, on: &str) -> Option<i64> {
+    let file = paths::store_file(home, record.name());
+    let path = match kind {
+        "partial" => file.with_file_name("store.sqlite.incoming"),
+        "store_copy" if record.machine().ok().as_deref() != Some(on) => file,
+        _ => return None,
+    };
+    if !layerfs_machine::runs_here(home, on).unwrap_or(false) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    i64::try_from(meta.len()).ok()
 }
 
 /// The names of Store `store`'s projects, sorted.
@@ -254,6 +337,10 @@ pub fn get(
     };
     let mut answer = summary(home, &record, &state, observed, true)?;
     if let SdkValue::Map(fields) = &mut answer {
+        let (leftovers, leftover_bytes) = leftovers_shown(home, &record);
+        fields.push(("last_op".to_owned(), last_op(&record)));
+        fields.push(("leftovers".to_owned(), leftovers));
+        fields.push(("leftover_bytes".to_owned(), leftover_bytes));
         if let Some(live) = live {
             fields.push(("live".to_owned(), live));
         }

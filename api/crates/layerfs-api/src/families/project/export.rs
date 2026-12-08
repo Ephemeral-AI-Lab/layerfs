@@ -1,7 +1,7 @@
 //! `project.export`: export a Branch's committed tree to a folder on this
 //! computer.
 use crate::dispatch::table::Kind::{Name, Project, Text};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form};
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::outcome::Outcome;
@@ -37,7 +37,12 @@ pub(crate) const CALL: Call = call(
     "export a Branch's committed tree to a folder on this computer",
     run,
 )
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("prepare"),
+    phase("export").bytes(),
+    phase("finalize").commit().bytes(),
+]);
 
 /// Runs `project.export`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

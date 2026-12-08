@@ -148,6 +148,34 @@ impl StoreOp<'_> {
         }
     }
 
+    /// Whether this Store operation mutates project or Store state (and thus settles torn inits).
+    pub fn is_write(&self) -> bool {
+        match self {
+            Self::HidePath(_)
+            | Self::Fork(_)
+            | Self::Merge(_)
+            | Self::Publish(_)
+            | Self::BranchRemove(_) => true,
+            Self::File(op) => matches!(
+                op.method,
+                "file.apply"
+                    | "file.cp"
+                    | "file.edit"
+                    | "file.mkdir"
+                    | "file.mv"
+                    | "file.rm"
+                    | "file.write"
+            ),
+            Self::Statistics
+            | Self::ProjectStats(_)
+            | Self::ListBranches { .. }
+            | Self::Branches { .. }
+            | Self::ListCommits(_)
+            | Self::GetCommit(_)
+            | Self::Diff(_) => false,
+        }
+    }
+
     /// The engine's arguments, without the project (the route adds it).
     pub fn engine_args(&self) -> Vec<(String, SdkValue)> {
         let mut args = Args::default();
@@ -179,6 +207,7 @@ impl StoreOp<'_> {
                 .opt("name", r.into.as_deref())
                 .opt("expected", r.expected.as_deref())
                 .opt("message", r.message.as_deref())
+                .opt("author", r.author.as_deref())
                 .json("units", r.units.as_ref()),
             Self::Publish(r) => args
                 .text("branch", &r.branch)
@@ -215,6 +244,21 @@ pub(crate) fn on_project(
     op: StoreOp<'_>,
 ) -> Outcome {
     let target = target(home, project)?;
+    if op.is_write()
+        && matches!(
+            crate::data::project::record::settle::settle_project(
+                home,
+                &target.store,
+                &target.project,
+            )?,
+            crate::data::project::record::settle::SettleOutcome::RemovedEntry
+        )
+    {
+        return Err(layerfs_home::reply::outcome::refused(
+            "NoSuchProject",
+            format!("no project {project}"),
+        ));
+    }
     store_call(home, events, &target, &op)
 }
 

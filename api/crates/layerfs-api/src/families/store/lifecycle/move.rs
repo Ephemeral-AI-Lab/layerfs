@@ -1,6 +1,6 @@
 //! `store.move`: move a sqlite Store between this computer and a machine.
 use crate::dispatch::table::Kind::Name;
-use crate::dispatch::table::{a, call, Call, PROGRESS};
+use crate::dispatch::table::{a, call, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
@@ -29,7 +29,16 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .policy(Policy::TransferTo("store"))
-.form(&FORM);
+.form(&FORM)
+.phases(&[
+    phase("check"),
+    phase("snapshot").bytes(),
+    phase("send").bytes(),
+    phase("verify").bytes(),
+    phase("install"),
+    phase("record").commit(),
+    phase("retire"),
+]);
 
 /// Runs `store.move`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {

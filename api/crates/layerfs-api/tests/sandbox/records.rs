@@ -142,8 +142,9 @@ fn sandbox_records_without_a_sandbox() {
     );
     assert_eq!(removed.get("left"), Some(&SdkValue::List(vec![])));
 
-    // a gone owner's uncertain intent refuses every other operation
-    // `Unresolved`, naming the get that shows it and the remove that clears it
+    // a gone owner's incomplete create never returns `Unresolved`: writes
+    // fail `Unavailable` with a fix naming create takeover or remove, reads
+    // report `broken missing` (not `unresolved`), and `sandbox.remove` cleans up
     unstarted(&home, "lost", Some((dead, true)));
     let refusal = layerfs_api::call(
         Some(crate::root::root_of(&home)),
@@ -152,9 +153,9 @@ fn sandbox_records_without_a_sandbox() {
         &mut |_| {},
     )
     .unwrap_err();
-    assert_eq!(refusal.code, "Unresolved", "{refusal:?}");
+    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
     assert!(
-        refusal.message.contains("`layerfs sandbox get lost`"),
+        refusal.message.contains("`layerfs sandbox create lost`"),
         "{refusal:?}"
     );
     assert!(
@@ -162,11 +163,9 @@ fn sandbox_records_without_a_sandbox() {
         "{refusal:?}"
     );
     let detail = &refusal.detail;
-    assert_eq!(detail.get_text("fix"), Some("layerfs sandbox remove lost"));
-    let next_op = detail.get("next").and_then(|next| next.get("op"));
-    assert_eq!(
-        next_op.and_then(|op| op.get_text("name")),
-        Some("create"),
+    let fix = detail.get_text("fix").expect("create/remove fix");
+    assert!(
+        fix.contains("layerfs sandbox create lost") && fix.contains("layerfs sandbox remove lost"),
         "{detail:?}"
     );
     let got = call(
@@ -176,10 +175,21 @@ fn sandbox_records_without_a_sandbox() {
     )
     .unwrap();
     assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-    assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
+    assert_eq!(got.get_text("reason"), Some("missing"), "{got:?}");
     assert_eq!(got.get("op"), Some(&SdkValue::Null), "{got:?}");
-    let message = got.get_text("message").unwrap_or("");
-    assert!(message.contains("create (phase start)"), "{message}");
+    assert_eq!(
+        got.get_text("fix"),
+        Some("layerfs sandbox remove lost"),
+        "{got:?}"
+    );
+    let settled = read_record(&paths::sandbox_record(&home, "lost"))
+        .unwrap()
+        .unwrap();
+    assert!(settled.get("op").is_none(), "{settled:?}");
+    let last_op = settled.get("last_op").expect("write settled dead op");
+    assert_eq!(last_op.get_text("name"), Some("sandbox.create"));
+    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
+
     let removed = call(
         &home,
         "sandbox.remove",
@@ -191,12 +201,32 @@ fn sandbox_records_without_a_sandbox() {
         Some("already_gone"),
         "{removed:?}"
     );
-    let left = removed.get("left").cloned().unwrap_or_default();
+    assert_eq!(removed.get("left"), Some(&SdkValue::List(vec![])));
+    assert!(!paths::sandbox_dir(&home, "lost").exists());
+
+    // Direct removal of an unsettled uncertain create still reports what was
+    // unknown; repeating remove says NotFound.
+    unstarted(&home, "lost_direct", Some((dead, true)));
+    let removed_direct = call(
+        &home,
+        "sandbox.remove",
+        &[
+            ("sandbox", t("lost_direct")),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        removed_direct.get_text("outcome"),
+        Some("already_gone"),
+        "{removed_direct:?}"
+    );
+    let left = removed_direct.get("left").cloned().unwrap_or_default();
     assert!(
         matches!(&left, SdkValue::List(items) if items.len() == 1),
-        "{removed:?}"
+        "{removed_direct:?}"
     );
-    assert!(!paths::sandbox_dir(&home, "lost").exists());
+    assert!(!paths::sandbox_dir(&home, "lost_direct").exists());
     assert_eq!(
         call(&home, "sandbox.remove", &[("sandbox", t("lost"))])
             .unwrap_err()

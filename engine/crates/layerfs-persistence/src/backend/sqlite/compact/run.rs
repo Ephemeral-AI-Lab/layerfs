@@ -7,12 +7,12 @@ use super::install::abort_before_install;
 use super::install::abort_run;
 use super::install::install_fence;
 use super::install::prepare_target;
+use super::install::prepare_working_rows;
 use super::install::remove_scratch;
 use super::install::settle;
 use super::install::settle_leftover;
 use super::install::sidecar_present;
 use super::install::sync_directory;
-use super::install::unfinished_work;
 use super::install::WriterGuard;
 use super::lengths::PackLengths;
 use super::op::mark_returned;
@@ -77,6 +77,21 @@ impl SqliteHandles {
         request: &CompactRequest,
         on_phase: &mut dyn FnMut(&'static str),
     ) -> HistoryResult<CompactReceipt> {
+        let mut on_progress = |phase: &'static str, bytes: Option<(u64, u64)>| {
+            if bytes.is_none() {
+                on_phase(phase);
+            }
+        };
+        self.compact_observed_progress(request, &mut on_progress)
+    }
+
+    /// [`Self::compact_observed`], also reporting byte counts (`Some((done, total))`)
+    /// during `build`.
+    pub fn compact_observed_progress(
+        self,
+        request: &CompactRequest,
+        on_progress: &mut dyn FnMut(&'static str, Option<(u64, u64)>),
+    ) -> HistoryResult<CompactReceipt> {
         let store = self.storage.session.path.clone();
         // §9: once the run stops, by a reply or by a panic that unwinds out
         // of it, its own record (when it leaves one) is no longer in flight;
@@ -86,7 +101,7 @@ impl SqliteHandles {
             store: &store,
             op_id: &request.op_id,
         };
-        let mut metrics = RunMetrics::start(None, on_phase);
+        let mut metrics = RunMetrics::start(None, on_progress);
         let result = self.compact_measured(request, &mut metrics);
         // Mark it before the reply so the next `store.compact` judges the
         // leftover even while this process is still alive; the window before
@@ -109,12 +124,16 @@ impl SqliteHandles {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            if request.stopped() {
+                metrics.begin_phase(CompactPhase::Mark);
+                metrics.end_phase();
+                return Err(HistoryError::Stopped);
+            }
             let SqliteHandles {
                 storage,
                 history,
                 acquisition,
             } = self;
-            drop(acquisition);
             let session = storage.session.clone();
             let store = session.path.clone();
             let profile = session.profile.clone();
@@ -134,11 +153,10 @@ impl SqliteHandles {
                 return Err(HistoryError::Busy);
             }
 
-            // §5: an unfinished Init or merge holds the Store; its working
-            // rows are not wiped by a compaction that was never admitted.
-            if unfinished_work(&session)? {
-                return Err(HistoryError::Busy);
-            }
+            // §5: discard abandoned init_* working rows left by dead owners,
+            // and refuse any live init/merge working rows with an explicit message.
+            prepare_working_rows(&session, &acquisition)?;
+            drop(acquisition);
 
             // §7 step 1: the exclusive lane first, so the generation this run
             // records cannot move between the mark, the seal and the rename.
@@ -225,6 +243,9 @@ impl SqliteHandles {
                     let lengths = lengths.insert(PackLengths::new(mark.sort_space()));
                     let mut after = i64::MIN;
                     loop {
+                        if request.stopped() {
+                            return Err(HistoryError::Stopped);
+                        }
                         let rows = tx.query(
                             PACK_LENGTHS,
                             vec![Param::I64(after), Param::I64(PACK_LENGTH_ROWS)],
@@ -332,6 +353,12 @@ impl SqliteHandles {
             }
             metrics.end_phase();
             stop_at(request, CompactFailpoint::BeforeSeal, &op, &store)?;
+            // the session still holds the intent here: a stop releases it
+            // through the session, as the checkpoint failure above does (D5)
+            if request.stopped() {
+                abort_run(&history, &store, &op_id);
+                return Err(HistoryError::Stopped);
+            }
 
             // §7 step 2 onward: seal and rebuild. Only the session remains.
             // §5.1/§9: the admission intent is *not* released here. It is
@@ -401,6 +428,10 @@ impl SqliteHandles {
                 ));
             }
             stop_at(request, CompactFailpoint::AfterSeal, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
 
             metrics.begin_phase(CompactPhase::Build);
             op.phase = "build".to_owned();
@@ -411,6 +442,9 @@ impl SqliteHandles {
                 return Err(error);
             }
             let capacity = request.failpoint == Some(CompactFailpoint::CapacityAtBuild);
+            let mut build_bytes = |done: u64, total: u64| {
+                metrics.report_bytes("build", done, total);
+            };
             let built = match build(
                 BuildInput {
                     facts: &facts,
@@ -424,6 +458,7 @@ impl SqliteHandles {
                 capacity,
                 request,
                 &op,
+                &mut build_bytes,
             ) {
                 Ok(built) => built,
                 // A stop point leaves the crash state on purpose: never abort
@@ -479,6 +514,10 @@ impl SqliteHandles {
             });
             stop_at(request, CompactFailpoint::AfterBuild, &op, &store)?;
             stop_at(request, CompactFailpoint::AfterWalSwitch, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
             metrics.end_phase();
 
             metrics.begin_phase(CompactPhase::Verify);
@@ -530,6 +569,10 @@ impl SqliteHandles {
                 return Err(HistoryError::Conflict("Store sidecar at install"));
             }
             stop_at(request, CompactFailpoint::BeforeInstall, &op, &store)?;
+            if request.stopped() {
+                abort_before_install(&store, &op_id, true);
+                return Err(HistoryError::Stopped);
+            }
 
             if std::fs::rename(&built.target, &facts.path).is_err() {
                 // Installed-but-uncertain: never delete the new Store as if

@@ -179,21 +179,23 @@ fn verify_abort_releases_the_sqlite_snapshot_in_every_phase() {
     for phase in ["physical", "structural", "content"] {
         let flag = Arc::new(AtomicBool::new(false));
         let mut signalled = None;
-        let answer = layerfs_api::cancel::with_flag(flag.clone(), || {
-            call(
-                f.home(),
-                "store.verify",
-                SdkValue::map([("store", t("shop"))]),
-                &mut |event| {
-                    let progress = event.get("progress").unwrap();
-                    if progress.get_text("phase") == Some(phase) && signalled.is_none() {
-                        conn.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE verify_wal_marker(value INTEGER); DROP TABLE verify_wal_marker").unwrap();
-                        signalled = Some(std::time::Instant::now());
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                },
-            )
-        });
+        let answer = layerfs_api::call_scoped_cancellable(
+            Some(crate::root::root_of(f.home())),
+            None,
+            "store.verify",
+            SdkValue::map([("store", t("shop"))]),
+            &mut |event| {
+                let progress = event.get("progress").unwrap();
+                if progress.get_text("phase") == Some(phase) && signalled.is_none() {
+                    conn.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE verify_wal_marker(value INTEGER); DROP TABLE verify_wal_marker").unwrap();
+                    signalled = Some(std::time::Instant::now());
+                    flag.store(true, Ordering::Relaxed);
+                }
+            },
+            layerfs_api::Client::Rust,
+            flag.clone(),
+        )
+        .unwrap();
         assert!(
             signalled.expect("the phase started").elapsed() < std::time::Duration::from_secs(1)
         );
@@ -233,9 +235,16 @@ fn cold_sqlite_verify_returns_while_the_directory_lane_is_held() {
     let requested = flag.clone();
     let (answer, wait) = mpsc::channel();
     let child = std::thread::spawn(move || {
-        let found = layerfs_api::cancel::with_flag(flag, || {
-            ok(&home, "store.verify", [("store", t("shop"))])
-        });
+        let found = layerfs_api::call_scoped_cancellable(
+            Some(crate::root::root_of(&home)),
+            None,
+            "store.verify",
+            SdkValue::map([("store", t("shop"))]),
+            &mut |_| {},
+            layerfs_api::Client::Rust,
+            flag,
+        )
+        .unwrap();
         let _ = answer.send(found);
     });
     let result = wait.recv_timeout(Duration::from_millis(900));

@@ -38,11 +38,11 @@ fn admit(
         }
         let mut live = Vec::new();
         for intent in query(tx, statement, scope.clone())? {
-            if place.settleable(tx, &intent, postgres, owners)? {
+            if place.settleable(&intent, postgres, owners)? {
                 continue;
             }
             let mut intent = intent;
-            if place.liveness(tx, &intent, postgres, owners)? == Liveness::Uncertain {
+            if place.liveness(&intent, postgres, owners)? == Liveness::Uncertain {
                 intent.uncertain = true;
             }
             live.push(intent);

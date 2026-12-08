@@ -171,8 +171,9 @@ pub struct SqlWork {
 }
 pub(crate) struct State {
     pub(crate) connection: super::close::ConnectionSlot,
-    /// The Store path whose lane a writable session takes around its last
-    /// close; `None` for read-only and diagnostic sessions, whose close cannot
+    /// The Store path whose lane a writable session, or a diagnostic one
+    /// that found the Store [`unheld`], takes around its last close; `None`
+    /// for other read-only and diagnostic sessions, whose close cannot
     /// checkpoint or remove `-wal`/`-shm` and so takes no lane.
     pub(crate) close_lane: Option<PathBuf>,
     pub(crate) quarantined: bool,
@@ -200,6 +201,20 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Whether neither `-shm` nor `-wal` is beside the Store at `path`: no
+/// connection holds it and no log waits to be checkpointed into it. Read
+/// under the writer lane, a diagnostic open that finds it so is SQLite's
+/// only connection: it opens read-write but `query_only` and closes under
+/// the lane, so that close, SQLite's last, removes the `-wal`/`-shm` its
+/// first read made and the doctor leaves the Store as it found it (owner
+/// decision I1, 2026-12-07). A `-wal` without `-shm` may hold committed
+/// frames, which a doctor's close must not checkpoint into the file it
+/// examines, so that file is opened read-only as before. SQLite opens a
+/// write-protected file read-only whatever the flags say.
+fn unheld(path: &Path) -> bool {
+    !sidecar(path, "-shm").exists() && !sidecar(path, "-wal").exists()
 }
 
 /// Takes the directory lane for an ordinary Session open, or for a raw or
@@ -241,38 +256,51 @@ pub(crate) fn open_admitted_read_only(
     path: &Path,
     error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
 ) -> Result<(Connection, Option<Writer>, Option<FileIdentity>), BackendError> {
-    open_read_only(path, error, true)
+    let (connection, writer, before, _) = open_read_only(path, error, true, false)?;
+    Ok((connection, writer, before))
 }
 
-/// Raw diagnostic open. A held lane is reported immediately.
+/// Raw diagnostic open. A held lane is reported immediately. `true` with
+/// the connection: it found the Store [`unheld`] and opened read-write,
+/// `query_only`, so the caller closes it with
+/// [`close_under_lane`](super::close::close_under_lane).
 pub(crate) fn open_diagnostic_read_only(
     path: &Path,
     error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
-) -> Result<(Connection, Option<Writer>, Option<FileIdentity>), BackendError> {
-    open_read_only(path, error, false)
+) -> Result<(Connection, Option<Writer>, bool), BackendError> {
+    let (connection, writer, _, closes) = open_read_only(path, error, false, true)?;
+    Ok((connection, writer, closes))
 }
 
 fn open_read_only(
     path: &Path,
     error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
     wait: bool,
-) -> Result<(Connection, Option<Writer>, Option<FileIdentity>), BackendError> {
+    diagnostic: bool,
+) -> Result<(Connection, Option<Writer>, Option<FileIdentity>, bool), BackendError> {
     let (writer, before) = admit_open(path, false, wait)?;
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(&mut *error)?;
+    let closes = diagnostic && writer.is_some() && unheld(path);
+    let mode = match closes {
+        true => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        false => OpenFlags::SQLITE_OPEN_READ_ONLY,
+    };
+    let connection = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(&mut *error)?;
     connection
         .busy_timeout(std::time::Duration::ZERO)
         .map_err(&mut *error)?;
+    if closes {
+        connection
+            .execute_batch("PRAGMA query_only=ON")
+            .map_err(&mut *error)?;
+    }
     connection
         .query_row("PRAGMA schema_version", [], |_| Ok(()))
         .map_err(&mut *error)?;
     if FileIdentity::capture(path).map_err(|_| BackendError::Integrity)? != before {
         return Err(BackendError::Stale);
     }
-    Ok((connection, writer, before))
+    Ok((connection, writer, before, closes))
 }
 
 #[derive(Clone, Copy)]
@@ -356,7 +384,11 @@ impl Session {
                 return Err(BackendError::Stale);
             }
         }
-        let flags = if writable {
+        // A diagnostic open that found the Store unheld closes its sidecars
+        // as a writable session does: read-write, `query_only`, closed under
+        // the lane ([`unheld`]).
+        let closes = diagnostic && writer.is_some() && unheld(path);
+        let flags = if writable || closes {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -390,13 +422,16 @@ impl Session {
             // version 1) kept one row per inode value and binding hint;
             // schema version 2 (#91) keeps them in blocks. Versions 36 to 38
             // and 42 to 44 (schema version 2) record no Commit attempt;
-            // schema version 3 (#776 R1) does. Such a Store is refused here,
-            // never misread or converted.
+            // schema version 3 (#776 R1) does. Versions 56 to 58 and 62 to
+            // 64 (schema version 3) record no Commit author; schema version
+            // 4 (#1104) does. Such a Store is refused here, never misread or
+            // converted.
             let acquisition = match stored {
-                56..=58 => crate::SqliteAcquisitionSchema::Absent,
-                62..=64 => crate::SqliteAcquisitionSchema::Tables,
+                76..=78 => crate::SqliteAcquisitionSchema::Absent,
+                82..=84 => crate::SqliteAcquisitionSchema::Tables,
                 16..=18 | 22..=24 => return Err(BackendError::SchemaVersion1),
                 36..=38 | 42..=44 => return Err(BackendError::SchemaVersion2),
+                56..=58 | 62..=64 => return Err(BackendError::SchemaVersion3),
                 _ => {
                     return Err(if diagnostic {
                         BackendError::UnsupportedSchemaVersion(stored)
@@ -406,8 +441,8 @@ impl Session {
                 }
             };
             let layout = match stored - acquisition.version_offset() {
-                56 => crate::SqlitePackLayout::Monolithic,
-                57 => crate::SqlitePackLayout::GroupRows,
+                76 => crate::SqlitePackLayout::Monolithic,
+                77 => crate::SqlitePackLayout::GroupRows,
                 _ => crate::SqlitePackLayout::GroupRowsIndexed,
             };
             (layout, acquisition)
@@ -505,7 +540,7 @@ impl Session {
             path: path.to_path_buf(),
             state: Mutex::new(State {
                 connection: super::close::ConnectionSlot::new(connection),
-                close_lane: writable.then(|| path.to_path_buf()),
+                close_lane: (writable || closes).then(|| path.to_path_buf()),
                 quarantined: false,
                 work,
                 writer_hold: None,

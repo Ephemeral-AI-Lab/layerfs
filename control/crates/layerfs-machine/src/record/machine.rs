@@ -10,7 +10,7 @@
 //! the `machine` feature too (the guest worker reads its own `native` and
 //! `docker` records); the platform and the summary need the adapters.
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
-use layerfs_home::record::intent::{self, Op, Standing};
+use layerfs_home::record::intent::{self, Op, Standing, LAST_OP};
 use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -300,6 +300,16 @@ impl MachineRecord {
         self.without(intent::FIELD)
     }
 
+    /// The record with `op` settled into [`LAST_OP`] and active `op` removed.
+    pub fn with_last_op(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
+        self.without_op().with(LAST_OP, op.last_op(outcome, at_ms))
+    }
+
+    /// The settled operation name recorded in [`LAST_OP`], if any.
+    pub fn last_op_name(&self) -> Option<&str> {
+        self.field(LAST_OP).and_then(|op| op.get_text("name"))
+    }
+
     /// The record without field `field`.
     pub fn without(self, field: &str) -> Self {
         let fields = match self.fields {
@@ -310,10 +320,16 @@ impl MachineRecord {
     }
 
     /// Refuses a new operation on the machine while an intent holds it:
-    /// `Busy` while its owner lives, `Unresolved` once a gone owner left
-    /// it uncertain, with the call that settles it as its `fix`.
+    /// `Busy` while its owner lives; `Unavailable` while an unsettled dead
+    /// `create` or `remove` sits on the record (the caller settles it before
+    /// reading the record or taking the home lock). A dead `start` or `stop`
+    /// does not block and settles on the next write.
     pub fn not_held(&self) -> Result<()> {
-        self.op().map_or(Ok(()), |op| self.held_by(&op))
+        match self.op() {
+            Some(op) if !op.owner_alive() && matches!(op.name(), START | STOP) => Ok(()),
+            Some(op) => self.held_by(&op),
+            None => Ok(()),
+        }
     }
 
     /// Refuses only while a live process holds the machine (`Busy`): what

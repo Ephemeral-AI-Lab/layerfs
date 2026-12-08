@@ -24,15 +24,16 @@ use dispatch as machinery;
 // the doctors' shared answer (`dispatch/answer/doctor.rs`), which each
 // family's doctor entry names
 use dispatch::answer::doctor;
-use layerfs_home::reply::outcome::Outcome;
-use layerfs_protocol::sdk::SdkValue;
-use std::path::Path;
 
 pub use dispatch::answer::{keys, refusal, shape};
+pub use dispatch::run::entry::{
+    call, call_cli, call_cli_with_stop, call_json, call_json_cancellable, call_json_with_stop,
+    call_scoped, call_scoped_cancellable, call_scoped_with_stop, call_with_stop,
+};
 pub use dispatch::{
     asks_detail, close, guide, home, json, size, Arg, Asked, Call, CallRef, Calls, Client, Context,
-    Families, Family, Form, Kind, Paging, Part, Place, Policy, Profile, Redact, Run, Scope,
-    Section, DETAIL, WITH,
+    Families, Family, Form, Kind, Paging, Part, Phase, Place, Policy, Profile, Redact, Run, Scope,
+    Section, AUTHOR, DETAIL, WITH,
 };
 pub use families::families;
 pub use layerfs_home::names;
@@ -55,6 +56,8 @@ pub fn running(
 ) -> Result<Option<layerfs_machine::route::Endpoint>, layerfs_protocol::sdk::SdkRefusal> {
     layerfs_machine::with_users::running(home, name, &layerfs_sandbox::users::MACHINE)
 }
+/// A per-call cooperative stop request passed beside `events`.
+pub use layerfs_home::reply::events::Stop;
 /// A doctor's statuses and `--fail-on` (layerfs-project#227 §3.2), and the
 /// node kinds whose lists nest its answer, for the front ends.
 pub use layerfs_inspect::doctor::answer::FailOn;
@@ -66,9 +69,6 @@ pub use layerfs_inspect::node::kind::Kind as NodeKind;
 pub fn argv(step: &layerfs_inspect::doctor::remedy::Step) -> Option<Vec<String>> {
     dispatch::answer::argv::argv(families(), step)
 }
-
-/// The process-wide cancel request a front end sets on a signal (#804 §6).
-pub use layerfs_home::cancel;
 pub use layerfs_store::admin::with_users::close_idle;
 /// The Store formats this build writes, per engine, as `layerfs --version
 /// --json` shows them (#804).
@@ -90,40 +90,16 @@ pub fn table_json() -> String {
     machinery::table_json(families())
 }
 
-/// Runs the call `name` (`family.call`) once with named `args`, in the
-/// home found in the LayerFS root `root` ([`home`]), logged as a direct
-/// library call (`client` `rust`); see [`dispatch::call`].
-pub fn call(
-    root: Option<&Path>,
-    name: &str,
-    args: SdkValue,
-    events: &mut dyn FnMut(SdkValue),
-) -> Outcome {
-    machinery::call(families(), root, name, args, events)
-}
-
-/// [`call`] for a front end (`client`) with a folder scope (O32).
-pub fn call_scoped(
-    root: Option<&Path>,
-    scope: Option<&Scope>,
-    name: &str,
-    args: SdkValue,
-    events: &mut dyn FnMut(SdkValue),
-    client: Client,
-) -> Outcome {
-    machinery::call_scoped(families(), root, scope, name, args, events, client)
-}
-
-/// Runs the CLI executable's checked call on its selected Store route.
+/// Whether call `name` (`family.call`) honors a cooperative stop request at checkpoints.
 #[doc(hidden)]
-pub fn call_cli(
-    scope: Option<&Scope>,
-    name: &str,
-    args: SdkValue,
-    input: Option<CliInput>,
-    events: &mut dyn FnMut(SdkValue),
-) -> Outcome {
-    machinery::call_cli(families(), scope, name, args, input, events)
+pub fn is_stoppable(name: &str) -> bool {
+    machinery::is_stoppable(name)
+}
+
+/// Whether call `name` (`family.call`) honors a cancellation flag with its own partial/custody answer.
+#[doc(hidden)]
+pub fn is_cancellable(name: &str) -> bool {
+    machinery::is_cancellable(name)
 }
 
 /// A write input the CLI has not read yet.
@@ -134,60 +110,4 @@ pub use layerfs_store::admin::host_worker::write::{Input as CliInput, InputKind 
 #[doc(hidden)]
 pub fn cli_defers(name: &str, project: &str) -> bool {
     machinery::cli_defers(name, project)
-}
-
-/// [`call`] with JSON text on both sides, for the Node binding.
-pub fn call_json(
-    root: Option<&Path>,
-    scope: Option<&str>,
-    name: &str,
-    args: &str,
-    events: &mut dyn FnMut(String),
-    client: Client,
-) -> String {
-    machinery::call_json(families(), root, scope, name, args, events, client)
-}
-
-/// Runs one call with a caller-owned cancellation flag. Doctors return the
-/// partial report and bucket write tests keep custody of any attempted PUT.
-pub fn call_scoped_cancellable(
-    root: Option<&Path>,
-    scope: Option<&Scope>,
-    name: &str,
-    args: SdkValue,
-    events: &mut dyn FnMut(SdkValue),
-    client: Client,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Outcome {
-    machinery::run::call::call_scoped_controlled(
-        families(),
-        root,
-        scope,
-        name,
-        args,
-        events,
-        (client, Some(cancel)),
-    )
-}
-
-/// The Node binding's JSON call with a cancellation flag.
-#[doc(hidden)]
-pub fn call_json_cancellable(
-    root: Option<&Path>,
-    scope: Option<&str>,
-    name: &str,
-    args: &str,
-    events: &mut dyn FnMut(String),
-    client: Client,
-    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> String {
-    machinery::run::call_json::call_json_controlled(
-        families(),
-        root,
-        scope,
-        name,
-        args,
-        events,
-        (client, cancel),
-    )
 }

@@ -132,6 +132,7 @@ A remedy is a declared entry, never free text.
 | `workspace.activity`: an uncertain outcome or retained custody (Ephemeral-AI-Lab/layerfs#747) | no call gives up custody |
 | `project.manifest`: a missing manifest (Ephemeral-AI-Lab/layerfs#749) | no call restores it |
 | `daemon.store_session` | `sandbox remove` of that Sandbox leaves its mount holder, which the `store.mount_holders` remedy then settles |
+| `store.leftovers`: a dead owner's `op` or a leftover of an ended operation | no proof test yet; the reason names `layerfs store compact <store>`, which settles the operation and deletes every leftover (the doctor does neither) |
 
 The `store.mount_holders` remedy runs `store repair-mount-holders
 <store>/<project> <branch> settle --op <op> --expect-dead`, then `release`

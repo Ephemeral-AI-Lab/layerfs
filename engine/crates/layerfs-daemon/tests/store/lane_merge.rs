@@ -350,6 +350,7 @@ fn commit_held(
             fixture
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,
@@ -387,6 +388,7 @@ fn commit_plain(fixture: &Fixture, token: layerfs_protocol::daemon::WorkspaceTok
     let reply = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,

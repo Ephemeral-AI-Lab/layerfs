@@ -170,6 +170,54 @@ fn reports_outside_a_transfer_go_nowhere() {
     assert_eq!(events, vec![]);
 }
 
+#[test]
+fn transfer_with_runs_phase_hook_before_emitting_and_resuming() {
+    let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hook_order = Arc::clone(&order);
+    let sink_order = Arc::clone(&order);
+    let work_order = Arc::clone(&order);
+
+    let mut sink = move |event: SdkValue| {
+        let phase = event
+            .get("progress")
+            .and_then(|p| p.get_text("phase"))
+            .unwrap()
+            .to_owned();
+        sink_order.lock().unwrap().push(format!("emit:{phase}"));
+    };
+    let mut stream = Events::new(&mut sink);
+    let mut shown = Shown::new();
+    let _ = shown
+        .transfer_with(
+            &mut stream,
+            move || {
+                bucket::begin("download", Some(4));
+                bucket::add(4);
+                bucket::begin("install", None);
+                work_order
+                    .lock()
+                    .unwrap()
+                    .push("work:after_install".to_owned());
+            },
+            |phase| {
+                hook_order.lock().unwrap().push(format!("hook:{phase}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    let trace = order.lock().unwrap().clone();
+    let pos = |needle: &str| {
+        trace
+            .iter()
+            .position(|item| item == needle)
+            .unwrap_or_else(|| panic!("missing {needle} in {trace:?}"))
+    };
+    assert!(pos("hook:download") < pos("emit:download"), "{trace:?}");
+    assert!(pos("hook:install") < pos("emit:install"), "{trace:?}");
+    assert!(pos("emit:install") < pos("work:after_install"), "{trace:?}");
+}
+
 /// In the copy: the transfer under the limit, then one once it is gone.
 fn limited_copy(copy: &crate::thread_limit::Copy) {
     let sent = Cell::new(0usize);

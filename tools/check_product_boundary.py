@@ -60,13 +60,20 @@ FAULT_FEATURES = {
             "layerfs-store": (
                 "src/admin/mod.rs",
                 "src/admin/fault.rs",
+                "src/admin/stage.rs",
                 "src/admin/maintenance/upgrade.rs",
                 "src/admin/open/close.rs",
                 "src/backup/jobs/",
+                "src/data/project/export/destination.rs",
             ),
+            # The stage stop tests (stopfix E1) build the `layerfs` command
+            # with the Store's stage boundaries; `signals.rs` alone names it,
+            # for the command's own point after its answer (stopfix v1).
+            "layerfs-cli": ("src/signals.rs",),
         },
         "forwards": {
             "layerfs-store": ("layerfs-persistence/store-fault",),
+            "layerfs-cli": ("layerfs-store/store-fault",),
         },
     },
 }
@@ -79,14 +86,25 @@ UNSAFE = re.compile(r"\bunsafe\b")
 RETIRED_NAMES = ("LAYERFS_CONSTRUCTION" + "_WORKERS",)
 RETIRED_NAME = "retired name: removed by the owner (2026-12-02); it must not reappear"
 FROZEN_HISTORY = ("docs/release-notes/", "docs/releases/", "docs/research/")
+# No AI tool or bot is credited on a commit (owner, 2026-12-06): GitHub's
+# contributors graph counts commit authors and `Co-authored-by:` lines. Match
+# the tools' addresses and handles, not given names a person may have.
+AI_IDENTITY = re.compile(
+    r"@anthropic\.com|@openai\.com|@cursor\.com|cursoragent|devin-ai|\[bot\]|\bcodex\b|chatgpt|\bcopilot\b|gemini",
+    re.IGNORECASE,
+)
+CO_AUTHOR = re.compile(r"^\s*co-authored-by:(.*)$", re.IGNORECASE)
+AI_CO_AUTHOR = "AI co-author: commits credit no AI tool or bot (owner, 2026-12-06)"
+AI_AUTHOR = "AI author: a commit's author is a person (owner, 2026-12-06)"
 
 # Crates whose `unsafe` surface is bounded. layerfs-storage keeps one audited
 # FFI module (encoding/codec.rs); Persistence has the owner-authorized macOS
 # seal file-control module; layerfs-os reads macOS process facts through
 # proc_pidinfo in process/darwin.rs (moved with LocalProcess from the Sandbox
-# backend, layerfs-project#112, so the home and the drivers share it) and
+# backend, layerfs-project#112, so the home and the drivers share it),
 # marks a spawned child's descriptors close-on-exec in process/inherit.rs
-# (#833 review); the
+# (#833 review) and sets the CLI's handler for a signal taken after its
+# wait failed in process/exit_on.rs (layerfs-project#373 review 7); the
 # Sandbox installs the namespaces command filter (two prctl calls, D-8, after
 # emptying the command's signal mask) and forks the helper and its command
 # into their cgroups (one clone3, #113) in backend/namespaces/seccomp.rs.
@@ -95,7 +113,7 @@ FROZEN_HISTORY = ("docs/release-notes/", "docs/releases/", "docs/research/")
 UNSAFE_AUDITED_MODULE = {
     "layerfs-storage": ("src/encoding/codec.rs",),
     "layerfs-persistence": ("src/backend/sqlite/lifecycle/file_control.rs",),
-    "layerfs-os": ("src/process/darwin.rs", "src/process/inherit.rs"),
+    "layerfs-os": ("src/process/darwin.rs", "src/process/inherit.rs", "src/process/exit_on.rs"),
     "layerfs-sandbox": ("src/backend/namespaces/seccomp.rs",),
 }
 UNSAFE_FREE_CRATES = (
@@ -1592,13 +1610,13 @@ PANIC_BOUNDARIES = (
     ("api/crates/layerfs-api/src/dispatch/run/call.rs", "call_from", ("scoped(",), (), False),
     (
         "api/crates/layerfs-api/src/dispatch/run/call_json.rs",
-        "call_json_controlled",
+        "call_json_with_stop",
         ("run(", "json::print("),
         (),
         False,
     ),
-    # `run` is what `call_json_controlled` guards: it must stay on the guarded call path.
-    ("api/crates/layerfs-api/src/dispatch/run/call_json.rs", "run", (), ("call_scoped_controlled(",), False),
+    # `run` is what `call_json_with_stop` guards: it must stay on the guarded call path.
+    ("api/crates/layerfs-api/src/dispatch/run/call_json.rs", "run", (), ("call_scoped_with_stop(",), False),
     # `start` guards the call inside its closure `run`: both routes must take that closure.
     (
         "api/crates/layerfs-node/src/call.rs",
@@ -1855,6 +1873,47 @@ def retired_names_main(root):
     return 0
 
 
+def ai_attribution_violations(author, message):
+    """`[(line, reason)]` for one commit: an AI or bot author (line 0) or `Co-authored-by:` line."""
+    found = [(0, f"{AI_AUTHOR}: {author}")] if author and AI_IDENTITY.search(author) else []
+    for number, line in enumerate(message.splitlines(), 1):
+        match = CO_AUTHOR.match(line)
+        if match and AI_IDENTITY.search(match.group(1)):
+            found.append((number, f"{AI_CO_AUTHOR}: {match.group(1).strip()}"))
+    return found
+
+
+def commits_in(root, revisions):
+    """`[(sha, author, message)]` for each commit `git log <revisions>` lists."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "log", "-z", "--format=%H%x1f%an <%ae>%x1f%B", revisions],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout.decode()
+    return [tuple(entry.split("\x1f", 2)) for entry in listed.split("\0") if entry.strip()]
+
+
+def ai_co_authors_main(root, target):
+    """`--ai-co-authors [RANGE|FILE]`: refuse AI credit in a range's commits or in one message file."""
+    if Path(target).is_file():
+        checked = [(target, "", Path(target).read_text())]
+    else:
+        checked = commits_in(root, target)
+    found = [
+        (name, line, reason)
+        for name, author, message in checked
+        for line, reason in ai_attribution_violations(author, message)
+    ]
+    for name, line, reason in found:
+        print(f"{name[:10] if len(name) == 40 else name}:{line}: {reason}")
+    if found:
+        print(f"FAIL: {len(found)} AI attribution(s) in {target}")
+        return 1
+    print(f"PASS: no AI author or co-author in {len(checked)} commit message(s) ({target})")
+    return 0
+
+
 def production_files(root, include_sdk=True):
     """Known product inputs; tests/examples/tools are deliberately outside this scope."""
     files = set()
@@ -1884,9 +1943,13 @@ def source_findings(root, files):
 def main():
     # --skip-sdk leaves the Node binding and api/'s JS packages out of the scan; CI uses it (owner, 2026-10-23).
     # --retired-names runs only the retired-name scan.
+    # --ai-co-authors [RANGE|FILE] checks commit messages only (default origin/main..HEAD).
     root = Path(__file__).resolve().parents[1]
     if "--retired-names" in sys.argv[1:]:
         return retired_names_main(root)
+    if "--ai-co-authors" in sys.argv[1:]:
+        rest = sys.argv[sys.argv.index("--ai-co-authors") + 1 :]
+        return ai_co_authors_main(root, rest[0] if rest else "origin/main..HEAD")
     include_sdk = "--skip-sdk" not in sys.argv[1:]
     files = production_files(root, include_sdk=include_sdk)
     failures = 0

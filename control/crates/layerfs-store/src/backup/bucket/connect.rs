@@ -14,7 +14,7 @@ use crate::admin::record::store::StoreRecord;
 use crate::backup::bucket::RemoteError;
 use crate::backup::copy as remote;
 use crate::backup::copy::link::StoreLink;
-pub use crate::backup::jobs::create::{create, BackupCreate};
+pub use crate::backup::jobs::create::{create, create_with, BackupCreate};
 pub use crate::backup::jobs::restore::{restore, BackupRestore};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
@@ -22,6 +22,7 @@ use layerfs_home::names::BucketName;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -166,7 +167,19 @@ pub fn disconnect(home: &Path, name: &BucketName) -> Outcome {
 /// The Store's link to `bucket` after a transfer, under the Store's lock
 /// (the caller does not hold it).
 pub fn write_link(home: &Path, store: &str, bucket: &str, link: StoreLink) -> Result<()> {
-    let _store = crate::admin::record::store::lock(home, store)?;
+    write_link_stoppable(home, store, bucket, link, None)
+}
+
+/// [`write_link`], waking and returning `Stopped` when `stop` is raised
+/// while waiting on the Store's lock.
+pub(crate) fn write_link_stoppable(
+    home: &Path,
+    store: &str,
+    bucket: &str,
+    link: StoreLink,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    let _store = crate::admin::record::store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::read(home, store)?
         .ok_or_else(|| refused("NotFound", format!("no Store named {store}")))?;
     record.with_link(bucket, &link).write(home)

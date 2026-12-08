@@ -750,9 +750,8 @@ fn settle(
 /// `scratch` is the op's recorded artifact; a resumed run drops it the same
 /// way, and a scratch already dropped is no error.
 ///
-/// §8: Phase C never touches Init's three working tables. `unfinished_work`
-/// refuses a Store that already holds one, but an Init can begin after that
-/// check and is live: emptying the tables wholesale here would roll this
+/// §8: Phase C never touches Init's three working tables. An Init can be
+/// live while it runs: emptying the tables wholesale here would roll this
 /// transaction back on the FK (`23503`) after the swap committed, or silently
 /// delete an empty `init_operation` whose next write then fails. Acquisition
 /// owns that cleanup: its release empties the tables under the lane,

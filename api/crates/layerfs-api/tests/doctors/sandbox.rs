@@ -176,6 +176,7 @@ fn session(socket: std::net::TcpStream) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn a_native_sandbox_s_failed_workspace_is_its_activity_error() {
     let home = native_home();
     let server = daemon(&home, true);
@@ -235,6 +236,7 @@ fn a_native_sandbox_s_failed_workspace_is_its_activity_error() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn a_lost_daemon_leaves_its_workspaces_blocked_by_it() {
     let home = native_home();
     daemon(&home, false).join().unwrap();

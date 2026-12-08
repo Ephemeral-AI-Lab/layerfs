@@ -1,6 +1,6 @@
 //! A real host worker and CLI callers sharing one SQLite Store.
 #![allow(dead_code)]
-use super::fixture::Fixture;
+use super::fixture::{Fixture, AUTHOR};
 use layerfs_api::home::{entity_lock, paths};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ impl Cli {
                 .args(words)
                 .arg("--json")
                 .env("LAYERFS_ROOT", crate::root::root_of(home))
+                .env("LAYERFS_AUTHOR", AUTHOR)
                 .env_remove("LAYERFS_TRACE")
                 .env_remove("LAYERFS_TRACE_STEP")
                 .stdin(Stdio::null())
@@ -111,8 +112,27 @@ pub fn lock_store(home: &Fixture) -> entity_lock::EntityLock {
     .unwrap()
 }
 
+/// `commit.list` of `project` at `branch`, read in this process. The CLI
+/// takes the host worker route for it (#997, #999) and starts a worker when
+/// none runs; that worker would own the endpoint before a proof starts its
+/// own, which then exits.
+pub fn commit_list(home: &Path, project: &str, branch: &str, detail: bool) -> SdkValue {
+    layerfs_api::call(
+        Some(crate::root::root_of(home)),
+        "commit.list",
+        SdkValue::map([
+            ("project", SdkValue::text(project)),
+            ("branch", SdkValue::text(branch)),
+            ("detail", SdkValue::Bool(detail)),
+            ("author", SdkValue::text(AUTHOR)),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap_or_else(|refusal| panic!("commit.list {project} {branch}: {refusal:?}"))
+}
+
 pub fn commits(home: &Fixture) -> SdkValue {
-    let history = Cli::spawn(&home.paths.home, &["commit", "list", "shop/api", "main"]).ok();
+    let history = commit_list(&home.paths.home, "shop/api", "main", false);
     let Some(SdkValue::List(items)) = history.get("items") else {
         panic!("missing Commit list: {history:?}");
     };

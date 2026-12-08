@@ -1,139 +1,156 @@
-//! Ctrl-C and SIGTERM during doctors, verifies, bucket write tests and Store upgrades.
-//! SIGINT and SIGTERM are blocked on the main thread
-//! before any thread starts, so every thread the call starts inherits the
-//! mask and neither signal ends the process; one thread takes them with
-//! `sigwait`. The first asks the call to stop (the process-wide cancel
-//! request, read until the upgrade's `commit` phase); the second exits at
-//! once, its outcome unknown. Once the call has answered, a signal changes
-//! nothing: the answer is printed and the process ends.
-//!
-//! The second signal's refusal is written to a duplicate of descriptor 2
-//! on a thread of its own, never through `stderr().lock()`: the call's
-//! thread may hold that lock, blocked writing a progress line to a full
-//! pipe. The exit waits at most [`WRITE_WAIT`] for that write.
-//!
-//! nix's `SigSet::wait` panics when `sigwait` fails (it reads `sigwait`'s
-//! error number as success, then unwraps an unset signal number). On macOS
-//! that happens when two signals arrive back to back, and the failed wait
-//! has taken the first of them (seen: a failed wait, then the second
-//! signal, then nothing). So each wait runs under `catch_unwind` and every
-//! return, a panic included, counts as one signal taken. The panic hook
-//! says nothing for this thread (the default hook would write to a
-//! standard error that may be full) and hands every other thread's panic
-//! to the hook it replaced.
-//!
-//! The residual window: the call's thread marks the call answered as soon
-//! as the call returns, and the signal thread checks the mark again just
-//! before it exits. A second signal taken in the few instructions between
-//! the call's return and that mark still exits `Unknown`; the outcome was
-//! settled, so the next `store upgrade` answers `current` or does the work.
-use crate::output;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use nix::sys::signal::{SigSet, Signal};
-use std::io::Write;
-use std::os::fd::AsFd;
-use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+#[cfg(unix)]
+mod imp {
+    use layerfs_api::Stop;
+    use nix::sys::signal::{SigSet, Signal};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Once;
 
-/// Set once the call has answered.
-static ANSWERED: AtomicBool = AtomicBool::new(false);
+    const THREAD: &str = "layerfs-signals";
+    static HOOK: Once = Once::new();
+    /// Set once the command's answer is written in full: right after its
+    /// last write returns, before anything is dropped.
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
 
-/// The name of the thread that takes the signals.
-const THREAD: &str = "layerfs-signals";
-
-/// How long the second signal's exit waits for its refusal to be written.
-const WRITE_WAIT: Duration = Duration::from_millis(500);
-
-/// Blocks SIGINT and SIGTERM in this thread and starts the thread that
-/// takes them. For an upgrade, `store` names the Store in the second
-/// signal's refusal. For a doctor or bucket write test, a second signal
-/// ends the call with 128 plus its signal number. Call this before any other thread starts.
-pub fn cancel_on_signal(store: Option<&str>, detail: bool, text: bool) -> std::io::Result<()> {
-    let mut signals = SigSet::empty();
-    signals.add(Signal::SIGINT);
-    signals.add(Signal::SIGTERM);
-    signals.thread_block().map_err(std::io::Error::from)?;
-    let store = store.map(str::to_owned);
-    quiet_panics_here();
-    std::thread::Builder::new()
-        .name(THREAD.to_owned())
-        .spawn(move || wait(signals, store.as_deref(), detail, text))?;
-    Ok(())
-}
-
-/// Marks the call answered: a signal from now on changes nothing.
-pub fn answered() {
-    ANSWERED.store(true, Ordering::SeqCst);
-}
-
-/// Replaces the panic hook: silent on the signal thread, the previous
-/// hook everywhere else.
-fn quiet_panics_here() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name() != Some(THREAD) {
-            previous(info);
-        }
-    }));
-}
-
-/// Waits for the next signal; a failed wait has taken one too (see the
-/// module's words), so every return is one signal taken.
-fn next(signals: &SigSet) -> Option<Signal> {
-    std::panic::catch_unwind(AssertUnwindSafe(|| signals.wait()))
-        .ok()
-        .and_then(Result::ok)
-}
-
-fn wait(signals: SigSet, store: Option<&str>, detail: bool, text: bool) {
-    let mut seen = 0;
-    loop {
-        let signal = next(&signals);
-        if ANSWERED.load(Ordering::SeqCst) {
-            continue;
-        }
-        seen += 1;
-        if seen == 1 {
-            layerfs_api::cancel::request();
-            continue;
-        }
-        let Some(store) = store else {
-            std::process::exit(128 + signal.unwrap_or(Signal::SIGINT) as i32);
-        };
-        let refusal = SdkRefusal {
-            code: "Unknown".to_owned(),
-            message: "stopped by a second signal: whether the Store was upgraded is not known"
-                .to_owned(),
-            detail: SdkValue::map([(
-                "fix",
-                SdkValue::Text(format!("layerfs store upgrade {store}")),
-            )]),
-        };
-        let line = format!("{}\n", output::refusal_line(&refusal, detail, text));
-        if ANSWERED.load(Ordering::SeqCst) {
-            continue;
-        }
-        unlocked(line.into_bytes());
-        std::process::exit(i32::from(crate::run::REFUSED));
+    /// The command's answer is written in full: a signal from now on
+    /// changes nothing.
+    pub fn answered() {
+        ANSWERED.store(true, Ordering::SeqCst);
     }
-}
 
-/// Writes `bytes` to a duplicate of descriptor 2, which takes no lock the
-/// call's thread may hold, on a thread of its own; waits at most
-/// [`WRITE_WAIT`] for it (a full pipe may never take it).
-fn unlocked(bytes: Vec<u8>) {
-    let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() else {
-        return;
-    };
-    let (done, wait) = std::sync::mpsc::channel();
-    let started = std::thread::Builder::new()
-        .name("layerfs-signal-output".to_owned())
-        .spawn(move || {
-            let _ = std::fs::File::from(fd).write_all(&bytes);
-            let _ = done.send(());
+    /// Blocks `SIGINT` and `SIGTERM` in the calling thread (and every thread
+    /// it starts later) and hands them to a thread of their own: the first
+    /// asks `stop` to stop the call. A later one, while the answer is not
+    /// written in full (the call running, `layerfs_api::close`, or the
+    /// answer's write blocked or partial), ends the process at once with
+    /// [`crate::run::UNKNOWN`], the outcome unknown; once it is written
+    /// ([`answered`]) it changes nothing, and the process ends with the
+    /// answer's own code (owner decision I2). A wait that fails is
+    /// reported on stderr and not retried: the signals are unblocked on
+    /// their thread with a handler that gives them the same codes, so
+    /// either one then ends the process at once with
+    /// [`crate::run::UNKNOWN`] until the answer is written, and changes
+    /// nothing after ([`failed`]).
+    pub fn stop_on_signal(stop: &Stop) -> std::io::Result<()> {
+        let mut signals = SigSet::empty();
+        signals.add(Signal::SIGINT);
+        signals.add(Signal::SIGTERM);
+        signals.thread_block().map_err(std::io::Error::from)?;
+        HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if std::thread::current().name() != Some(THREAD) {
+                    previous(info);
+                }
+            }));
         });
-    if started.is_ok() {
-        let _ = wait.recv_timeout(WRITE_WAIT);
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name(THREAD.to_owned())
+            .spawn(move || wait(signals, stop))?;
+        Ok(())
     }
+
+    /// The next of `signals`, or why the wait failed.
+    fn next(signals: &SigSet) -> Result<Signal, String> {
+        #[cfg(feature = "store-fault")]
+        if super::made_to_fail() {
+            // a test that also names `layerfs:BeforeWaitFails` parks here
+            // first, so a signal it sends is pending when the wait fails
+            layerfs_store::admin::stage::gate::reach("layerfs:BeforeWaitFails", &|| false);
+            return Err("made to fail by a test".to_owned());
+        }
+        match std::panic::catch_unwind(AssertUnwindSafe(|| signals.wait())) {
+            Ok(Ok(signal)) => Ok(signal),
+            Ok(Err(errno)) => Err(errno.to_string()),
+            Err(_) => Err("the wait panicked".to_owned()),
+        }
+    }
+
+    /// The first of `signals` asks `stop` to stop the call; a later one
+    /// before the answer is written ends the process with
+    /// [`crate::run::UNKNOWN`]. A failed wait goes to [`failed`].
+    fn wait(signals: SigSet, stop: Stop) {
+        if let Err(why) = next(&signals) {
+            failed(&signals, &why);
+        }
+        stop.request();
+        loop {
+            match next(&signals) {
+                Ok(_) if ANSWERED.load(Ordering::SeqCst) => {}
+                Ok(_) => std::process::exit(i32::from(crate::run::UNKNOWN)),
+                Err(why) => failed(&signals, &why),
+            }
+        }
+    }
+
+    /// A wait for `signals` failed. It is not retried: the failure is
+    /// written to stderr first, then each signal gets a handler
+    /// (`layerfs_os::process::exit_on`) and is unblocked on this thread, the one thread the process
+    /// has that may take them, so one pending now or sent later ends the
+    /// process at once with [`crate::run::UNKNOWN`] (no stop is asked for:
+    /// the outcome is unknown) until the answer is written, and changes
+    /// nothing after, as a working wait's later signal (I2). Its default
+    /// action would end the process by the signal, which a shell shows as
+    /// 130 for `SIGINT`, the code of a clean `Stopped` (#373 review 7). The
+    /// report comes before the unblock, so a signal already pending cannot
+    /// end the process unreported (#373 review F10); a handler that cannot
+    /// be set (its signal keeps its default action) and an unblock that
+    /// fails are reported too. The thread then sleeps for good.
+    fn failed(signals: &SigSet, why: &str) -> ! {
+        crate::output::diagnostic(&format!(
+            "layerfs: waiting for SIGINT and SIGTERM failed ({why}); from now on either ends \
+             the process at once with exit code 3 until the answer is written"
+        ));
+        for signal in [Signal::SIGINT, Signal::SIGTERM] {
+            let code = crate::run::UNKNOWN;
+            if let Err(error) = layerfs_os::process::exit_on(signal, code, &ANSWERED) {
+                crate::output::diagnostic(&format!(
+                    "layerfs: {signal} keeps its default action ({error}): it ends the process \
+                     by the signal"
+                ));
+            }
+        }
+        if let Err(error) = signals.thread_unblock() {
+            crate::output::diagnostic(&format!(
+                "layerfs: SIGINT and SIGTERM stay blocked ({error}): neither ends the process now"
+            ));
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod imp {
+    use layerfs_api::Stop;
+
+    pub fn stop_on_signal(_stop: &Stop) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub fn answered() {}
+}
+
+pub use imp::stop_on_signal;
+
+/// The command's answer, `code`, is written in full: called right after
+/// its last write, so nothing the call holds is dropped before a second
+/// signal stops ending the process with exit 3. With `store-fault` (tests
+/// only) the process then parks at `layerfs:Answered` when a test names
+/// that point (`layerfs-store` `admin/stage.rs`).
+pub fn answered(code: std::process::ExitCode) -> std::process::ExitCode {
+    imp::answered();
+    #[cfg(feature = "store-fault")]
+    layerfs_store::admin::stage::gate::reach("layerfs:Answered", &|| false);
+    code
+}
+
+/// With `store-fault` (tests only): a test that names the point
+/// `layerfs:WaitFails` makes every signal wait fail.
+#[cfg(feature = "store-fault")]
+fn made_to_fail() -> bool {
+    std::env::var(layerfs_store::admin::stage::gate::POINT_ENV)
+        .is_ok_and(|named| named.split(',').any(|point| point == "layerfs:WaitFails"))
 }

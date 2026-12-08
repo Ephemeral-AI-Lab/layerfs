@@ -21,17 +21,21 @@ default = ["machine"]
 # built with --no-default-features, so no machine adapter runs in a machine.
 machine = ["layerfs-api/machine"]
 tls = ["layerfs-api/tls"]
+# The Store's stage boundaries (stopfix E1), for the `stage_stop` tests
+# only: `cargo test -p layerfs-cli --features store-fault --test
+# stage_stop`. Never a default feature; the boundary guard checks.
+store-fault = ["layerfs-store/store-fault"]
 
 [dependencies]
 layerfs-api = { path = "../layerfs-api" }
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
-# `store upgrade` blocks SIGINT and SIGTERM and waits for them on a thread
-# (#804 §6), in safe code
-nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 layerfs-home = { path = "../../../control/crates/layerfs-home" }
 layerfs-sandbox = { path = "../../../control/crates/layerfs-sandbox" }
 layerfs-store = { path = "../../../control/crates/layerfs-store" }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
 # The host worker's PostgreSQL proof (#819 P-B) counts a test role's

@@ -56,6 +56,7 @@ pub struct MachineUpdate {
 pub fn update(home: &Path, request: &MachineUpdate, related: Related) -> Outcome {
     let home = home.to_path_buf();
     let name = request.name.as_str();
+    crate::lifecycle::settle::touch(&home, name)?;
     let _lock = home::take(&home)?;
     let record = machine_of(&home, name)?;
     let kind = record.platform()?;

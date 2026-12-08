@@ -24,6 +24,9 @@ const LOCK_TIMEOUT_MS: u64 = 2000;
 const CHANGED: &str = "LFU01";
 /// The SQLSTATE of a failed check before COMMIT (§7).
 const VERIFY: &str = "LFU02";
+/// `pg_get_constraintdef` of the `commit.author` CHECK step 4 -> 5 adds.
+const AUTHOR_CHECK: &str = "CHECK (((author IS NULL) OR \
+((octet_length(author) >= 1) AND (octet_length(author) <= 255))))";
 /// The oldest server with `sha256()` (11).
 const LEAST_SERVER: i64 = 110_000;
 
@@ -68,8 +71,8 @@ fn read(client: &mut postgres::Client, schema: &str) -> Result<Check, UpgradeErr
 
 fn format_of(version: i64) -> Format {
     let status = match version {
-        4 => FormatStatus::Current,
-        3 => FormatStatus::Outdated,
+        POSTGRESQL_LATEST => FormatStatus::Current,
+        3 | 4 => FormatStatus::Outdated,
         v if v > POSTGRESQL_LATEST => FormatStatus::Newer,
         _ => FormatStatus::Unsupported,
     };
@@ -108,11 +111,14 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
             status: FormatStatus::Unsupported,
         };
     }
-    let variant = (checked.meta_version == 3
-        && [true, false]
+    let variant = match checked.meta_version {
+        3 => [true, false]
             .iter()
-            .any(|&a| checked.source_sha256 == frozen::sha256_hex(&frozen::source_v3(a))))
-    .then(|| frozen::VARIANT.to_owned());
+            .any(|&a| checked.source_sha256 == frozen::sha256_hex(&frozen::source_v3(a)))
+            .then(|| frozen::VARIANT.to_owned()),
+        4 => step::variant_4(&checked).map(|(variant, ..)| variant.to_owned()),
+        _ => None,
+    };
     Ok(FormatEvidence {
         format,
         raw: checked.meta_version,
@@ -125,7 +131,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
 fn refusal(checked: &Check) -> Option<UpgradeError> {
     let version = checked.meta_version;
     let text = match version {
-        3 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
+        3 | 4 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
         _ if checked.policy_version != Some(version) => format!(
             "the Store's version cells disagree (history_meta {version}, store_policy {:?})",
             checked.policy_version
@@ -165,6 +171,10 @@ pub(crate) fn upgrade(
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<UpgradeReport, UpgradeError> {
+    if request.cancel.load(Ordering::Acquire) {
+        phase("check");
+        return Err(UpgradeError::Stopped);
+    }
     let (connector, mut client) = connect(url, schema)?;
     let mut work = UpgradeWork {
         connects: 1,
@@ -179,6 +189,7 @@ pub(crate) fn upgrade(
             return Err(e);
         }
     };
+    let before = checked.meta_version;
     let prepared = prepare(checked, schema, request.cancel);
     let (text, steps) = match prepared {
         Ok(Some(prepared)) => prepared,
@@ -253,7 +264,7 @@ pub(crate) fn upgrade(
     drop(signal);
     sent.map(|()| {
         work.write_transactions = 1;
-        report(UpgradeOutcome::Upgraded, FLOOR, steps, work)
+        report(UpgradeOutcome::Upgraded, before, steps, work)
     })
 }
 
@@ -292,28 +303,38 @@ fn prepare(
         ));
     }
     let key = crate::gc::admission::intents::store_advisory_key(catalog);
+    let from = checked.meta_version.max(FLOOR);
     let mut context = Context {
         check: checked,
-        version: 3,
+        version: from,
         acquisition: false,
+        upgraded: false,
         text: String::new(),
     };
     let steps = step::steps();
-    let names = run_chain(&mut context, &steps, FLOOR, POSTGRESQL_LATEST)?;
+    let names = run_chain(&mut context, &steps, from, POSTGRESQL_LATEST)?;
     if cancel.load(Ordering::SeqCst) {
-        return Err(UpgradeError::Cancelled);
+        return Err(UpgradeError::Stopped);
     }
     Ok(Some((message(schema, key, &context)?, names)))
 }
 
-/// Message 2: the transaction around the chain's statements.
+/// Message 2: the transaction around the chain's statements, from the
+/// version message 1 read to [`POSTGRESQL_LATEST`]; each step adds one to
+/// the catalog incarnation.
 fn message(schema: &str, key: i64, context: &Context) -> Result<String, UpgradeError> {
     let check = &context.check;
     let acquisition = context.acquisition;
-    let before_columns = literal(&frozen::columns_v3(acquisition))?;
-    let after_columns = literal(&frozen::columns_v4(acquisition))?;
-    let source_v4 = frozen::sha256_hex(&frozen::source_v4(acquisition));
+    let from = check.meta_version;
+    let latest = POSTGRESQL_LATEST;
+    let before_columns = literal(&match from {
+        3 => frozen::columns_v3(acquisition),
+        _ => frozen::columns_v4_of(acquisition, context.upgraded),
+    })?;
+    let after_columns = literal(&frozen::columns_v5(acquisition, context.upgraded))?;
+    let source_latest = frozen::sha256_hex(&frozen::source_v5(acquisition));
     let g = check.incarnation;
+    let g_after = g + (latest - from);
     let before = "(SELECT count(*) FROM \"commit\")::text||':'||md5(\
 coalesce((SELECT string_agg(encode(layer_stack_id,'hex')||':'||encode(head_layer_id,'hex'),',' \
 ORDER BY layer_stack_id) FROM layer_stack),'')||'|'||\
@@ -326,7 +347,7 @@ coalesce((SELECT string_agg(encode(branch_id,'hex')||':'||coalesce(encode(head_c
         checks.push_str(&format!(
             "OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='{table}'::regclass \
              AND conname='{name}' AND convalidated \
-             AND pg_get_constraintdef(oid)='CHECK ((schema_version = 4))') "
+             AND pg_get_constraintdef(oid)='CHECK ((schema_version = {latest}))') "
         ));
     }
     Ok(format!(
@@ -339,8 +360,8 @@ LOCK TABLE \"commit\", history_meta, store_policy IN ACCESS EXCLUSIVE MODE NOWAI
 DO $lfs_do$BEGIN PERFORM 1 FROM store_lane WHERE id = 1 FOR UPDATE NOWAIT; IF NOT FOUND THEN \
 RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='check: store_lane has no row'; END IF; END$lfs_do$;\n\
 DO $lfs_do$BEGIN\n\
-IF (SELECT schema_version FROM history_meta WHERE id=1) IS DISTINCT FROM 3 \
-OR (SELECT schema_version FROM store_policy WHERE id=1) IS DISTINCT FROM 3 \
+IF (SELECT schema_version FROM history_meta WHERE id=1) IS DISTINCT FROM {from} \
+OR (SELECT schema_version FROM store_policy WHERE id=1) IS DISTINCT FROM {from} \
 OR (SELECT encode(sha256(convert_to(schema_source,'UTF8')),'hex') FROM history_meta WHERE id=1) IS DISTINCT FROM '{source}' \
 OR (SELECT encode(catalog_id,'hex') FROM history_meta WHERE id=1) IS DISTINCT FROM '{catalog}' \
 OR (SELECT catalog_incarnation FROM history_meta WHERE id=1) IS DISTINCT FROM {g} \
@@ -355,18 +376,20 @@ IF {before} IS DISTINCT FROM current_setting('layerfs.before') THEN \
 RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the heads, Commit count or totals changed'; END IF;\n\
 IF {LIVE_COLUMNS} IS DISTINCT FROM {after_columns} THEN \
 RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the live columns are not the frozen target definition'; END IF;\n\
-IF (SELECT schema_version FROM history_meta WHERE id=1) IS DISTINCT FROM 4 \
-OR (SELECT schema_version FROM store_policy WHERE id=1) IS DISTINCT FROM 4 \
-OR (SELECT encode(sha256(convert_to(schema_source,'UTF8')),'hex') FROM history_meta WHERE id=1) IS DISTINCT FROM '{source_v4}' \
+IF (SELECT schema_version FROM history_meta WHERE id=1) IS DISTINCT FROM {latest} \
+OR (SELECT schema_version FROM store_policy WHERE id=1) IS DISTINCT FROM {latest} \
+OR (SELECT encode(sha256(convert_to(schema_source,'UTF8')),'hex') FROM history_meta WHERE id=1) IS DISTINCT FROM '{source_latest}' \
 OR (SELECT schema_definition FROM history_meta WHERE id=1) IS DISTINCT FROM {after_columns} \
-OR (SELECT catalog_incarnation FROM history_meta WHERE id=1) IS DISTINCT FROM {g} + 1 THEN \
-RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: history_meta or store_policy is not the schema-4 record'; END IF;\n\
+OR (SELECT catalog_incarnation FROM history_meta WHERE id=1) IS DISTINCT FROM {g_after} THEN \
+RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: history_meta or store_policy is not the schema-{latest} record'; END IF;\n\
 IF NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid='commit_attempt'::regclass AND i.indisunique AND i.indisvalid \
 AND i.indisready AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX commit_attempt ON '||quote_ident(current_schema())||'.commit USING btree (attempt) WHERE (attempt IS NOT NULL)') \
 OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_attempt_check' \
 AND convalidated AND pg_get_constraintdef(oid)='CHECK (((attempt IS NULL) OR (octet_length(attempt) = 16)))') \
+OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_author_check' \
+AND convalidated AND pg_get_constraintdef(oid)='{AUTHOR_CHECK}') \
 {checks}THEN \
-RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the commit_attempt index or a CHECK is not the schema-4 one'; END IF;\n\
+RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the commit_attempt index or a CHECK is not the schema-{latest} one'; END IF;\n\
 END$lfs_do$;\n\
 COMMIT",
         source = check.source_sha256,
@@ -383,7 +406,7 @@ fn outcome(e: &postgres::Error) -> UpgradeError {
     match e.code().map(|c| c.code()) {
         Some("55P03" | "40P01") => UpgradeError::Busy(words),
         Some(CHANGED) => UpgradeError::Busy(words),
-        Some("57014") => UpgradeError::Cancelled,
+        Some("57014") => UpgradeError::Stopped,
         Some(VERIFY) => UpgradeError::Failed(words),
         Some(code) if code.starts_with("08") || code.starts_with("57P") => {
             UpgradeError::Unknown(words)

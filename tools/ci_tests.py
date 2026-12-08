@@ -172,18 +172,21 @@ SLOW = {
     # and the audit deadline scaled by located objects (review round 2),
     # --test-threads 3, macOS host at a 1-minute load of 3-7 on 14 cores,
     # 2026-11-26.
-    ("layerfs-store-service", "allocators", "unknown"): 38.1,
-    ("layerfs-store-service", "allocators", "warm_b"): 36.8,
     ("layerfs-store-service", "allocators", "cold_a"): 31.0,
     ("layerfs-store-service", "allocators", "cold_b"): 30.2,
-    ("layerfs-store-service", "allocators", "cold_c"): 31.0,
-    ("layerfs-store-service", "allocators", "cold_d"): 30.3,
-    ("layerfs-store-service", "allocators", "raced_a"): 38.5,
-    ("layerfs-store-service", "allocators", "raced_b"): 38.3,
-    ("layerfs-store-service", "allocators", "raced_c"): 38.4,
+    # Joined in one `allocators` binary (#828) the 21 sweeps ran past 120 s
+    # (2026-12-08): the other modules are binaries of their own again, each
+    # pair or triple of sweeps one binary; figures as for the modules above.
+    ("layerfs-store-service", "allocators_cold_cd"): 31.0,
+    ("layerfs-store-service", "allocators_warm"): 38.1,
+    ("layerfs-store-service", "allocators_raced"): 38.5,
+    ("layerfs-store-service", "allocators_raced_b"): 38.3,
+    ("layerfs-store-service", "allocators_raced_c"): 38.4,
     ("layerfs-store-service", "commit_abort_paused_commit_sweeps"): 69.5,
-    ("layerfs-store-service", "commit_abort", "paused_commit_sweeps_third_a"): 45.6,
-    ("layerfs-store-service", "commit_abort", "paused_commit_sweeps_third_b"): 45.9,
+    # Binaries of their own again (2026-12-08): joined in `commit_abort`
+    # they ran its sweeps past 120 s.
+    ("layerfs-store-service", "commit_abort_paused_third_a"): 45.6,
+    ("layerfs-store-service", "commit_abort_paused_third_b"): 45.9,
     ("layerfs-store-service", "ids", "generation_and_kept_ids"): 29.7,
     ("layerfs-store-service", "commit_model", "differential_faults"): 16.1,
     ("layerfs-store-service", "commit_abort", "fused_injected_aborts"): 10.8,
@@ -197,7 +200,11 @@ SLOW = {
     # 2026-11-25. failed_save ran in three bounded invocations (its two
     # 6,000-file PostgreSQL halves alone); the figure is their sum.
     ("layerfs-store-service", "ids", "interleavings"): 33.5,
-    ("layerfs-store-service", "commit_abort", "release_faults"): 46.6,
+    # release_faults left `commit_abort` for two binaries of its own
+    # (2026-12-08): the reverse sweeps with the held release, and the
+    # in-order sweeps; 46.6 s for the module before the split.
+    ("layerfs-store-service", "commit_abort_release"): 46.6,
+    ("layerfs-store-service", "commit_abort_release_in_order"): 46.6,
     ("layerfs-store-service", "commit_abort_failed_save"): 192.5,
     # #768 review fixes, --test-threads 3, macOS host, 2026-11-25: the idle
     # reader's check waits its 5 s cap once.
@@ -238,16 +245,34 @@ HEAVY = {
 }
 
 # (package, test target): the cargo feature of that package the target needs. Without
-# it the target builds empty (`#![cfg(feature = ...)]`), so both lanes pass over it;
-# the nightly run builds and runs each group alone, with only that package's feature
-# on, so no other binary is ever built with it. `worker-fault` is the worker's fault
-# switches (layerfs-project#177): run seconds on the macOS host, 2026-11-16, of the
-# three binaries (4.87, 3.26 and 19.16) #828 joined into layerfs-api's one.
+# it the target builds empty (`#![cfg(feature = ...)]`), or, for an area binary, the
+# tests that need it are ignored (`#[cfg_attr(not(feature = ...), ignore = ...)]`)
+# and both lanes run the rest; the nightly run builds and runs each group alone, with
+# only that package's feature on, so no other binary is ever built with it.
+# `worker-fault` is the worker's fault switches (layerfs-project#177): run seconds
+# on the macOS host, 2026-11-16, of the three binaries (4.87, 3.26 and 19.16) #828
+# joined into layerfs-api's one.
+# `stage_stop` is the stop at every stage boundary (stopfix E1): 9.97 s as uid 0
+# in a Linux container with MinIO, all 98 cases run, 2026-12-07; without the
+# `LAYERFS_REMOTE_*` variables or uid 0 its backup cases say NOT_RUN.
+# `export_race` is `project.export`'s staging against a concurrent sweep
+# (stopfix A5): 0.06 s as uid 501 in a Linux Sandbox, 2 tests, 2026-12-08.
+# layerfs-api's `machine` targets hold doctor, settle and Store move tests whose
+# machine probe needs the machine adapters (without them every machine is an
+# `error` and what it hosts `not_checked`): run seconds of each whole binary
+# with the feature on the macOS host, no PostgreSQL, the larger of two runs,
+# 2026-12-08.
 FEATURED = {
+    ("layerfs-api", "doctors"): ("machine", 10.21),
+    ("layerfs-api", "project"): ("machine", 8.03),
+    ("layerfs-api", "sandbox"): ("machine", 1.74),
+    ("layerfs-api", "store"): ("machine", 6.87),
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
+    ("layerfs-cli", "stage_stop"): ("store-fault", 9.97),
     ("layerfs-daemon", "daemon_fault"): ("daemon-fault", 0.20),
     ("layerfs-daemon", "daemon_fault_fuse"): ("daemon-fault", 0.20),
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
+    ("layerfs-store", "export_race"): ("store-fault", 0.06),
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),
 }
 

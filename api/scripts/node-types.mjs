@@ -67,25 +67,34 @@ export type WholeNumber = number | bigint;
 export type Size = WholeNumber | string;
 /** File content: text, or bytes. */
 export type Content = string | Uint8Array;
-/** Receives each progress update of the call. */
+/** Receives each progress update of the call (\`{ phase, done, total, alive_ms? }\`). */
 export type ProgressHandler = (progress: Value) => void;
 /** Receives command output as it is passed on: a string when the bytes are UTF-8, else a Buffer. */
 export type OutputHandler = (bytes: string | Buffer) => void;
 
-/** The thirteen public refusal codes. */
-export type ErrorCode = "NotFound" | "Exists" | "InUse" | "Busy" | "Unresolved" | "Conflict" | "Dirty" | "Capacity" | "InvalidInput" | "Unsupported" | "Unavailable" | "Failed" | "Unknown";
+/** The fourteen public refusal codes. */
+export type ErrorCode = "NotFound" | "Exists" | "InUse" | "Busy" | "Unresolved" | "Conflict" | "Dirty" | "Capacity" | "InvalidInput" | "Unsupported" | "Unavailable" | "Stopped" | "Failed" | "Unknown";
+/** Structured \`detail\` of a \`Stopped\` refusal when \`{ detail: true }\` was asked:
+ * \`phase\` stopped in, \`committed\` (\`true\` past the atomic commit point), and
+ * \`where\`, the machine a sqlite Store lives on after stopping (or \`null\` when none applies). */
+export type StoppedDetail = {
+  phase: string | null;
+  committed: boolean;
+  where: string | null;
+};
 /** A refusal as the library answers it. */
 export interface Refusal {
   error: ErrorCode;
   message: string;
   fix?: string | null;
-  detail?: Value | null;
+  detail?: StoppedDetail | Value | null;
   [field: string]: Value | undefined;
 }
-/** A refused call: \`code\` (also \`error\`) is one of the thirteen public
+/** A refused call: \`code\` (also \`error\`) is one of the fourteen public
  * codes, \`fix\` one runnable shell line or null; the fields the next call
  * needs (a Conflict's \`commit\`, a Busy's \`op\`) are properties of the error.
- * \`detail\` is present when the call asked for the long form, else null. */
+ * \`detail\` is present when the call asked for the long form, else null
+ * (\`StoppedDetail\`, \`{ phase, committed, where }\`, for \`Stopped\`). */
 export class LayerFSError extends Error {
   constructor(code: string, message: string, detail?: Value | null);
   static from(refused: Refusal): LayerFSError;
@@ -106,13 +115,14 @@ export interface Scope {
 
 /** What every call's options may carry: \`detail\` for the long form of its
  * answer (every key, nulls included), \`with\` for the sections its table
- * entry lists, and \`log_tag\`, an opaque tag (at most 128 bytes) for the
- * call's line in the home's call log. */
+ * entry lists, \`log_tag\`, an opaque tag (at most 128 bytes) for the
+ * call's line in the home's call log, and \`signal\`, a standard \`AbortSignal\`
+ * to stop this call. */
 export interface CallOptions {
   detail?: boolean;
   with?: readonly string[];
   log_tag?: string;
-  /** Requests cancellation for doctor calls and bucket write tests. */
+  /** Requests cancellation or cooperative stop for the call. */
   signal?: AbortSignal;
 }
 
@@ -138,6 +148,12 @@ export interface CallArg {
   repeat?: boolean;
   required?: boolean;
 }
+/** One progress phase of a call (\`form.phases\`), in order. */
+export interface CallPhase {
+  name: string;
+  commit: boolean;
+  bytes: boolean;
+}
 export interface CallSpec {
   family: string;
   call: string;
@@ -149,6 +165,7 @@ export interface CallSpec {
     with: { readonly [section: string]: { where: "own" | "item" | "top"; keys: readonly string[]; form?: CallForm } };
     paging: "cursor" | "line" | "byte" | null;
     progress: boolean;
+    phases?: readonly CallPhase[];
     quiet: boolean;
     profile: "agent" | "full";
   };

@@ -132,6 +132,44 @@ impl Arg {
     }
 }
 
+/// One progress phase of a call (`Call::phases`), in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phase {
+    /// The phase name sent in `{ phase, done, total }`.
+    pub name: &'static str,
+    /// Whether this phase is the call's atomic commit point.
+    pub commit: bool,
+    /// Whether `done` and `total` count bytes in this phase.
+    pub bytes: bool,
+}
+
+/// A progress phase (`commit: false, bytes: false`).
+pub const fn phase(name: &'static str) -> Phase {
+    Phase {
+        name,
+        commit: false,
+        bytes: false,
+    }
+}
+
+impl Phase {
+    /// Marks this phase as the call's atomic commit point.
+    pub const fn commit(self) -> Self {
+        Phase {
+            commit: true,
+            ..self
+        }
+    }
+
+    /// Marks this phase as reporting `done` and `total` in bytes.
+    pub const fn bytes(self) -> Self {
+        Phase {
+            bytes: true,
+            ..self
+        }
+    }
+}
+
 /// One call of the table.
 #[derive(Clone, Copy, Debug)]
 pub struct Call {
@@ -172,6 +210,8 @@ pub struct Call {
     pub policy: Policy,
     /// Whether its call log line names the Commit it saved.
     pub saves: bool,
+    /// Ordered progress phases (`{ name, commit, bytes }`), for calls that report progress.
+    pub phases: &'static [Phase],
 }
 
 impl Call {
@@ -238,6 +278,13 @@ impl Call {
             saves: true,
             ..self
         }
+    }
+
+    /// This call's ordered progress phases. Where the engines run different
+    /// phases (`store.compact`, `store.upgrade`) they are a sqlite Store's; the
+    /// PostgreSQL lists are in `errors-and-events.md`.
+    pub const fn phases(self, phases: &'static [Phase]) -> Self {
+        Call { phases, ..self }
     }
 
     /// Whether it reports progress events (it takes `on_progress`).
@@ -343,6 +390,7 @@ pub const fn call(
         scope: Rule::Outside,
         policy: Policy::None,
         saves: false,
+        phases: &[],
     }
 }
 
@@ -417,6 +465,22 @@ fn declared(call: &Call, form: &Form) -> SdkValue {
         ),
         ("paging".to_owned(), SdkValue::opt_text(call.paging.word())),
         ("progress".to_owned(), SdkValue::Bool(call.progress())),
+    ]);
+    if !call.phases.is_empty() {
+        let phases = call
+            .phases
+            .iter()
+            .map(|p| {
+                SdkValue::map([
+                    ("name", SdkValue::text(p.name)),
+                    ("commit", SdkValue::Bool(p.commit)),
+                    ("bytes", SdkValue::Bool(p.bytes)),
+                ])
+            })
+            .collect();
+        fields.push(("phases".to_owned(), SdkValue::List(phases)));
+    }
+    fields.extend([
         ("quiet".to_owned(), SdkValue::Bool(call.quiet)),
         ("profile".to_owned(), SdkValue::text(call.profile.word())),
     ]);
@@ -429,7 +493,7 @@ fn declared(call: &Call, form: &Form) -> SdkValue {
 /// a secret option the shell reads from stdin; `required` is true on an
 /// option that must be given, whose `optional` is then false: the two never
 /// disagree). A migrated call has `form`: `{ short, long, parts?,
-/// with, paging, progress, quiet, profile }`.
+/// with, paging, progress, phases?, quiet, profile }`.
 pub fn table_json(families: &'static [Family]) -> String {
     let arg = |a: &Arg| {
         let mut fields = vec![

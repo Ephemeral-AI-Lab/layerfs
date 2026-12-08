@@ -6,26 +6,21 @@
 //! The read gives the state: `blocked` first, with nothing asked, while a
 //! sqlite Store's machine is not ready; `broken` `missing` when no file is
 //! where the record says, `broken` `unreachable` when the server does not
-//! answer, `busy` or `broken` `unresolved` from a compaction's own record
-//! (read through the machine; a run live there is `busy` even when this
-//! home's record holds it unresolved after a lost reply, spec v19),
-//! `unknown` (with when LayerFS last knew) when the machine does not
-//! answer, else the records-only state. The record is written only when what the read
-//! found wrong ([`state::SEEN`]) changed, which moves the home's
-//! generation; `observed_at` goes to the observation file, which does not.
-//! A backup or a restore whose owner is gone with its outcome unknown is
-//! settled here: a backup changes nothing in the Store and a restore
-//! installs by one rename, so the read drops the `op` and writes what was
-//! tried to the link's `attempt` ([`crate::admin::status::get::ATTEMPT`]).
-use crate::admin::record::intent;
+//! answer, `busy` from a live compaction's own record (read through the
+//! machine; a run live there is `busy` even when this home's record holds
+//! an op after a lost reply, spec v19), `unknown` (with when LayerFS last
+//! knew) when the machine does not answer, else the records-only state. The
+//! record is written only when what the read found wrong ([`state::SEEN`])
+//! changed, which moves the home's generation; `observed_at` goes to the
+//! observation file, which does not. A live read does not rewrite a dead
+//! `op` into `last_op` (R4: the next call that takes the Store's record for
+//! an operation settles it under lock).
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor;
-use crate::admin::status::get::ATTEMPT;
 use crate::admin::status::state;
 use crate::backend::sqlite::family::step_on;
 use crate::backend::sqlite::step_request::StoreStep;
-use layerfs_home::disk::{now_ms, paths, with_field};
-use layerfs_home::record::intent::{self as op, Standing};
+use layerfs_home::disk::{now_ms, paths};
 use layerfs_home::record::observed;
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_persistence::gc::metrics::{self, CompactStatusState};
@@ -121,61 +116,17 @@ fn postgresql(record: &StoreRecord) -> Found {
     }
 }
 
-/// The state a compaction's own record gives the Store, if it holds one:
-/// `busy` while its run lives, `broken` `unresolved` once one left it.
-fn compacting(record: &StoreRecord, compaction: &SdkValue) -> Option<State> {
+/// The state a compaction's own record gives the Store when live (`busy`).
+/// Dead compaction leftovers never mark the Store `broken` (`unresolved`).
+fn compacting(compaction: &SdkValue) -> Option<State> {
     match compaction.get_text("state")? {
         "busy" => Some(State::Busy {
             name: "compact".to_owned(),
             phase: compaction.get_text("phase").unwrap_or("").to_owned(),
             started_ms: compaction.get_int("started"),
         }),
-        "unresolved" => Some(state::broken(record, Reason::Unresolved)),
         _ => None,
     }
-}
-
-/// Settles the backup or restore a gone owner left on Store `store` with
-/// its outcome unknown: drops the `op` and writes what was tried to the
-/// bucket's link as its `attempt`. `record` is the record as read; it is
-/// read again under the Store's lock only when it holds such an operation.
-/// Answers the record as it now is.
-fn settle(home: &Path, store: &str, record: StoreRecord) -> Result<StoreRecord> {
-    let unsettled = |record: &StoreRecord| {
-        record.op().is_some_and(|op| {
-            op.standing() == Standing::Unresolved && intent::settled_by_read(op.name())
-        })
-    };
-    // read first without the lock: a read that finds nothing to settle
-    // takes no lock and writes nothing
-    if !unsettled(&record) {
-        return Ok(record);
-    }
-    let _store = store::lock(home, store)?;
-    let record = StoreRecord::of(home, store)?;
-    let Some(op) = record.op().filter(|_| unsettled(&record)) else {
-        return Ok(record);
-    };
-    let mut settled = record.without(op::FIELD);
-    let bucket = op.args().get_text("bucket").map(str::to_owned);
-    if let Some((bucket, link)) = bucket.and_then(|b| settled.link(&b).map(|link| (b, link))) {
-        let tried = SdkValue::map([
-            ("call", SdkValue::text(intent::word(op.name()))),
-            ("at", SdkValue::Int(now_ms())),
-            (
-                "error",
-                SdkValue::text(format!(
-                    "its outcome is not known: its process ended in phase {}",
-                    op.phase()
-                )),
-            ),
-        ]);
-        let fields = with_field(link.to_record().clone(), ATTEMPT, tried);
-        let link = crate::backup::copy::link::StoreLink::from_record(fields);
-        settled = settled.with_link(&bucket, &link);
-    }
-    settled.write(home)?;
-    Ok(settled)
 }
 
 /// Writes what the read found wrong to Store `store`'s record when it
@@ -266,22 +217,18 @@ pub fn read(home: &Path, record: StoreRecord, machines: state::Machines) -> Resu
             section: section(Some(&found), SdkValue::Null),
         });
     }
-    // the Store answered: a gone owner's backup or restore is settled,
-    // and what is wrong with it is remembered when it changed
+    // the Store answered: remember only what is wrong when it changed
     let now = now_ms();
     crate::admin::status::observed::seen_at(home, &store, now);
-    let record = settle(home, &store, record)?;
-    let compaction = compacting(&record, &found.compaction);
+    let compaction = compacting(&found.compaction);
     // a compaction's own record is observed by its bounded state label,
     // never by a Store name or phase path
-    match &compaction {
-        Some(State::Busy { .. }) => metrics::record_status(CompactStatusState::Busy),
-        Some(_) => metrics::record_status(CompactStatusState::Unresolved),
-        None => {}
+    match found.compaction.get_text("state") {
+        Some("busy") => metrics::record_status(CompactStatusState::Busy),
+        Some("unresolved") => metrics::record_status(CompactStatusState::Unresolved),
+        _ => {}
     }
-    let left = matches!(compaction, Some(State::Broken { .. }));
-    let wrong = found.wrong.or(left.then_some(Reason::Unresolved));
-    let record = remember(home, &store, record, wrong.map(Reason::word))?;
+    let record = remember(home, &store, record, found.wrong.map(Reason::word))?;
     // a run live where the Store lives wins over this home's record of it
     let state = match (state::held(&record), compaction) {
         (_, Some(busy @ State::Busy { .. })) => busy,

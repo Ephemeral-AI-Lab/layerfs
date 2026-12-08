@@ -165,6 +165,7 @@ fn commit(fixture: &Fixture, token: WorkspaceToken) {
     let done = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,
@@ -203,6 +204,7 @@ fn commit_panic_clears_committing_and_allows_force_unmount() {
             fixture
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,
@@ -251,6 +253,7 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
             fixture
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,
@@ -292,6 +295,7 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
     let retry_commit = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,
@@ -724,6 +728,7 @@ impl Exported {
     fn commit(&self) -> Result<Success, Failure> {
         self.service
             .execute_control(&Request::Commit(CommitControl {
+                author: None,
                 token: self.token,
                 force: false,
                 message: None,
@@ -975,6 +980,7 @@ fn nfs_mutation_panic_wakes_commit_waiting_in_capture_readiness() {
     let token = exported.token;
     let committing = std::thread::spawn(move || {
         service.execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,
@@ -1174,6 +1180,7 @@ fn nfs_uptodate_commit_racing_unmount_never_returns_missing() {
         let commit_service = Arc::clone(&service);
         let committing = std::thread::spawn(move || {
             commit_service.execute_control(&Request::Commit(CommitControl {
+                author: None,
                 token,
                 force: false,
                 message: None,
@@ -1310,6 +1317,7 @@ fn nfs_failed_attach_panic_clears_capture_fence_after_revoke() {
     request_retained::create_local(&service, token, "recovered.txt");
     let committed = service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: Some("after recovered attach".into()),

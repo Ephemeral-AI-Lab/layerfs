@@ -156,6 +156,8 @@ pub enum HistoryError {
     StaleStore,
     /// Immediate metadata admission was refused; the caller may retry later.
     Busy,
+    /// Compaction refused because live working rows remain in the Store.
+    BusyWorkingRows(&'static str),
     /// A mount or Sandbox holds the scope; the holders are the ones observed.
     MountsActive(Box<MountHolders>),
     /// A live operation holds the scope; its entity, phase and op are reported.
@@ -192,6 +194,8 @@ pub enum HistoryError {
     },
     /// Writable authority was not established by this process.
     ContinuityUnavailable,
+    /// Stopped at the caller's request before any mutation committed.
+    Stopped,
     /// Persistence did not answer; the outcome of the attempted statement set
     /// is unknown and nothing may be replayed, discarded or rolled back on a guess.
     UnknownOutcome,
@@ -274,6 +278,7 @@ impl std::fmt::Display for HistoryError {
             Self::Conflict(what) => write!(formatter, "conflict: {what}"),
             Self::StaleStore => formatter.write_str("stale Store"),
             Self::Busy => formatter.write_str("busy"),
+            Self::BusyWorkingRows(why) => formatter.write_str(why),
             Self::MountsActive(state) => {
                 write!(
                     formatter,
@@ -306,6 +311,7 @@ impl std::fmt::Display for HistoryError {
                 write!(formatter, "stack moved: {expected} -> {actual}")
             }
             Self::ContinuityUnavailable => formatter.write_str("continuity unavailable"),
+            Self::Stopped => formatter.write_str("stopped"),
             Self::UnknownOutcome | Self::UnknownOutcomeOp(_) => {
                 formatter.write_str("unknown outcome")
             }

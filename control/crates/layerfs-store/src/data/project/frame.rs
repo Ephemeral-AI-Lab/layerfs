@@ -709,3 +709,50 @@ impl ListingReply {
         Ok(Self { projects })
     }
 }
+
+/// The request the host sends to settle or query one project on a worker Store (`project.settle`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettleFrame {
+    /// The Store's name.
+    pub store: StoreName,
+    /// The project's name in that Store.
+    pub name: String,
+    /// The Store's record as read on the caller.
+    pub store_record: Option<SdkValue>,
+    /// Optional staging copy id (`incoming/init-<id>`) to discard if no longer held.
+    pub staged: Option<String>,
+}
+
+impl SettleFrame {
+    /// Encodes this frame for `project.settle`.
+    pub fn encode(&self) -> SdkValue {
+        let mut fields = vec![
+            ("store".to_owned(), SdkValue::text(self.store.as_str())),
+            ("name".to_owned(), SdkValue::text(&self.name)),
+        ];
+        if let Some(record) = &self.store_record {
+            fields.push(("store_record".to_owned(), record.clone()));
+        }
+        if let Some(staged) = &self.staged {
+            fields.push(("staged".to_owned(), SdkValue::text(staged)));
+        }
+        SdkValue::Map(fields)
+    }
+
+    /// Decodes one `project.settle` worker request frame.
+    pub fn decode(frame: &SdkValue) -> Result<Self> {
+        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
+        let name = required(frame.get_text("name"), "name")?.to_owned();
+        let store_record = frame
+            .get("store_record")
+            .filter(|v| !matches!(v, SdkValue::Null))
+            .cloned();
+        let staged = frame.get_text("staged").map(str::to_owned);
+        Ok(Self {
+            store,
+            name,
+            store_record,
+            staged,
+        })
+    }
+}

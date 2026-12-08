@@ -464,6 +464,8 @@ fn backed_up(tag: &str) -> Option<(PathBuf, PathBuf, String)> {
 /// Two restores under the same new name at once (#533 review P0-8): both
 /// download, the first to install wins and the other is `Exists`, re-checked
 /// under the home lock; neither overwrites the other or leaves its download.
+/// The Store's step lock (`store/.<name>.steps.lock`) is the one hidden entry
+/// that stays: the backup's staging step takes it and leaves the file.
 #[test]
 fn concurrent_restores_under_a_new_name() {
     let Some((home, folder, _)) = backed_up("twice") else {
@@ -503,12 +505,21 @@ fn concurrent_restores_under_a_new_name() {
         ],
     );
     assert_eq!(read.get_text("text"), Some("backed up\n"));
+    let steps_lock = paths::store_steps_lock(&home, "shop");
     let hidden: Vec<_> = std::fs::read_dir(home.join("store"))
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with('.') && path.as_path() != steps_lock.as_path()
+        })
         .collect();
     assert!(hidden.is_empty(), "{hidden:?}");
+    assert!(
+        steps_lock.is_file(),
+        "the backup's staging step leaves its lock file: {steps_lock:?}"
+    );
     for dir in [home, folder] {
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -4,7 +4,7 @@
 //! probed inside the worker by one request. Under a machine or worker that
 //! is not usable, nothing is tried.
 use crate::dispatch::table::Kind::{Bool, Name};
-use crate::dispatch::table::{a, call, opt, Call, PROGRESS};
+use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, SANDBOX};
 use layerfs_home::reply::outcome::Outcome;
@@ -21,7 +21,8 @@ pub(crate) const CALL: Call = call(
     run,
 )
 .unopened()
-.form(&SANDBOX);
+.form(&SANDBOX)
+.phases(&[phase("self"), phase("daemons"), phase("workspaces")]);
 
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let sandbox = args.get_text("sandbox").unwrap_or("");

@@ -206,6 +206,8 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Who makes the Commit (#1104).
+        author: Option<String>,
     },
     /// `workspace.unmount(path, { discard, force })`.
     Unmount {
@@ -404,4 +406,7 @@ pub struct Started {
     pub network: Option<String>,
     /// Its daemon's endpoint in the machine and control keys (a worker's).
     pub control: Option<SdkValue>,
+    /// True when `serve::create` returned an already-committed runtime matching
+    /// the caller's `place` during takeover (no second runtime was started).
+    pub existing: bool,
 }

@@ -6,9 +6,10 @@
 //! marker beside the run's own record, written once the Store is this
 //! call's to compact, moved as each phase starts and dropped when the run
 //! settled. A run that left its own record (its reply was lost, or a
-//! residue stayed) leaves the marker with its outcome unknown, so the
-//! Store reads `broken`, `unresolved` until the next `store compact`
-//! adopts and settles it; a crash leaves the same. The marker refuses
+//! residue stayed) keeps the marker with no owner (`uncertain: true`), and
+//! a crash leaves the same; read-only calls read `ready` (compaction
+//! residue only warns in `store.doctor`), while the next call that takes the
+//! record for an operation (or `store.compact`) settles it into `last_op`. The marker refuses
 //! nothing: the Store's own admission decides what runs beside a
 //! compaction, as before.
 //!
@@ -30,15 +31,18 @@ use crate::admin::open::lease;
 use crate::admin::record::identity;
 use crate::admin::record::identity::Kind;
 use crate::admin::record::intent;
+use crate::admin::record::settle::{self, Settled};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::postgresql;
-use crate::backend::sqlite::family::progress;
+use crate::backend::sqlite::family::step_on;
+use crate::backend::sqlite::step_request::StoreStep;
 use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
-use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next, Outcome};
+use layerfs_home::record::settle::{Decision, Reach};
+use layerfs_home::reply::events::{Events, PhaseUpdate};
+use layerfs_home::reply::outcome::{failed, refused, stopped, with_fix, with_next, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
 use layerfs_persistence::{
     CompactFailpoint, CompactRequest, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
@@ -47,6 +51,7 @@ use layerfs_persistence::{PostgresCompactError, PostgresHandles};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{history::gc_admission, lookup};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// The T-G65 crash harness's gate: the real `layerfs store compact` process it
 /// starts carries this socket, and the SQLite engine stops at the failpoint
@@ -85,86 +90,339 @@ fn crash_failpoint() -> Option<CompactFailpoint> {
     None
 }
 
-/// The run's marker in the Store's record, if one was written.
+/// The run's marker in the Store's record, if one was written, and the
+/// first failure to write it (S4).
 struct Marker<'a> {
     home: &'a Path,
     store: &'a str,
     op: Option<Op>,
+    failed: Option<SdkRefusal>,
 }
 
 impl<'a> Marker<'a> {
+    /// A marker `op` written by the caller (`None`: none was).
+    fn of(home: &'a Path, store: &'a str, op: Option<Op>) -> Self {
+        Marker {
+            home,
+            store,
+            op,
+            failed: None,
+        }
+    }
+
     /// Records the compaction as the Store's `op`, its outcome unknown
     /// until the run settles (a crash leaves the run's own record). None is
     /// kept when a live process's operation is on the Store, or when the
-    /// record cannot be written: the run goes on either way.
+    /// record cannot be written: the run goes on either way, the failure
+    /// kept for its end.
     fn begin(home: &'a Path, store: &'a str) -> Self {
-        let op = intent::mark(home, store, intent::COMPACT, "mark", SdkValue::Null)
+        let mut marker = Marker::of(home, store, None);
+        let marked = intent::mark(home, store, intent::COMPACT, "mark", SdkValue::Null);
+        marker.op = marker.note(marked).flatten().map(Op::as_uncertain);
+        if let Some(op) = &marker.op {
+            let written = intent::replace(home, store, op.id(), Some(op));
+            marker.note(written);
+        }
+        marker
+    }
+
+    /// `result`'s value; its failure kept when it is the first.
+    fn note<T>(&mut self, result: Result<T, SdkRefusal>) -> Option<T> {
+        result
+            .map_err(|failure| {
+                self.failed.get_or_insert(failure);
+            })
             .ok()
-            .flatten()
-            .map(Op::as_uncertain);
-        if let Some(op) = &op {
-            let _ = intent::replace(home, store, op.id(), Some(op));
-        }
-        Marker { home, store, op }
     }
 
-    /// The run entered `phase`.
+    /// The run entered `phase` (`intent::advance` writes the record only
+    /// when the phase changes, however many progress events it sends: D3).
     fn at(&mut self, phase: &str) {
-        if let Some(op) = &mut self.op {
-            let _ = intent::advance(self.home, self.store, op, phase);
+        if let Some(mut op) = self.op.take() {
+            let written = intent::advance(self.home, self.store, &mut op, phase);
+            self.op = Some(op);
+            self.note(written);
         }
     }
 
-    /// The run ended: the marker goes when the run settled (`left` false),
-    /// and stays, unresolved, when the run's own record is still there.
-    fn end(self, left: bool, outcome: &Outcome) {
-        let Some(op) = &self.op else {
-            return;
+    /// The run ended with `outcome` ([`Self::settle`]), answered with the
+    /// first failure to write the marker beside it (S4, B6): a refusal's
+    /// `detail.settle`. A report has no place for it (the marker is
+    /// advisory: the run's own record decides), so it goes to `sweep.jsonl`.
+    fn end(mut self, left: bool, clear_leftover: bool, outcome: Outcome) -> Outcome {
+        self.settle(left, clear_leftover, &outcome);
+        let Some(failure) = self.failed else {
+            return outcome;
         };
-        let refused_busy = matches!(outcome, Err(refusal) if refusal.code == "Busy");
-        if left && !refused_busy {
-            let message = match outcome {
-                Ok(_) => "the compaction left a residue",
-                Err(refusal) => refusal.message.as_str(),
-            };
-            intent::leave(self.home, self.store, op, message);
-        } else {
-            let _ = intent::clear(self.home, self.store, op);
+        match outcome {
+            Err(refusal) => Err(intent::beside(refusal, intent::Beside::Settle, &failure)),
+            Ok(report) => {
+                let record = paths::store_record(self.home, self.store);
+                let message = format!("store.compact's marker: {}", failure.message);
+                layerfs_home::disk::log_swept(self.home, "store_op", &record, &Err(message));
+                Ok(report)
+            }
         }
     }
+
+    /// The marker goes when the run settled (`left` false), and stays,
+    /// uncertain (`intent::leave`), when the run's own record may still
+    /// carry residue; `clear_leftover` removes any `compaction` residue
+    /// once confirmed absent.
+    fn settle(&mut self, left: bool, clear_leftover: bool, outcome: &Outcome) {
+        let remove_compaction = |record: StoreRecord| {
+            if clear_leftover {
+                settle::remove_kind(record, settle::Kind::Compaction)
+            } else {
+                record
+            }
+        };
+        if let Some(op) = self.op.clone() {
+            let (home, store, op) = (self.home, self.store, &op);
+            let ended = match outcome {
+                Ok(_) if !left => intent::finish_with(home, store, op, remove_compaction),
+                Ok(_) => intent::leave(home, store, op, "the compaction left a residue"),
+                Err(refusal) => {
+                    let stopped = refusal.code == "Stopped";
+                    let uncertain = left && refusal.code != "Busy" && !stopped;
+                    intent::end_refusal(
+                        home,
+                        store,
+                        op,
+                        refusal,
+                        uncertain,
+                        None,
+                        |next, settled| {
+                            if stopped && left {
+                                let on = next.machine().unwrap_or_else(|_| "postgresql".to_owned());
+                                settle::add_leftover(
+                                    next,
+                                    settle::Leftover {
+                                        kind: settle::Kind::Compaction,
+                                        on,
+                                        by: settled.id().to_owned(),
+                                        at: settled.started_ms().unwrap_or(0),
+                                    },
+                                )
+                            } else {
+                                remove_compaction(next)
+                            }
+                        },
+                    )
+                }
+            };
+            self.note(ended);
+            return;
+        }
+        let succeeded = outcome.is_ok() && !left;
+        if !clear_leftover && !succeeded {
+            return;
+        }
+        let written = (|| {
+            let _store = store::lock(self.home, self.store)?;
+            let current = StoreRecord::of(self.home, self.store)?;
+            let mut next = current.clone();
+            if succeeded {
+                next = next.clear_last_op_for(intent::COMPACT);
+            }
+            next = remove_compaction(next);
+            match next.to_record() != current.to_record() {
+                true => next.write(self.home),
+                false => Ok(()),
+            }
+        })();
+        self.note(written);
+    }
+}
+
+/// Decides an interrupted compaction `op` from `<store>.compact-op` or PG
+/// `gc_op` without holding the Store lock, recording `Compaction` when
+/// artifacts remain. A run the engine reports `busy` still runs (S3). On the
+/// lease and mount paths ([`Reach::Records`]) only a Store whose calls run in
+/// this process is read: a worker or a PostgreSQL server cannot tell there,
+/// and the next write call settles it (D2).
+pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> settle::Decided {
+    let store = record.name();
+    let settled = |has_residue: bool, on: String, phase: Option<&str>| {
+        let left = if has_residue {
+            vec![settle::Leftover {
+                kind: settle::Kind::Compaction,
+                on,
+                by: op.id().to_owned(),
+                at: op.started_ms().unwrap_or(0),
+            }]
+        } else {
+            Vec::new()
+        };
+        let record = match phase {
+            Some(phase) => record.clone().with(
+                layerfs_home::record::intent::FIELD,
+                op.clone().at(phase).to_record().clone(),
+            ),
+            None => record.clone().without(layerfs_home::record::intent::FIELD),
+        };
+        Ok(Decision::Before(Settled {
+            record,
+            left,
+            projects: None,
+        }))
+    };
+    let cannot = |why: &str| Ok(Decision::CannotTell(settle::busy(store, op, why)));
+    let running = || {
+        Ok(Decision::Live(settle::busy(
+            store,
+            op,
+            "the compaction still runs",
+        )))
+    };
+    let store_ref = record.store_ref()?;
+    match store_ref {
+        StoreRef::Sqlite { machine, .. } => {
+            let mut on = match executor::plan(home, store_ref) {
+                Ok(on) => on,
+                Err(refusal) => return Ok(Decision::CannotTell(refusal)),
+            };
+            if reach == Reach::Records && matches!(on, Executor::Worker(_)) {
+                return cannot("its run is read on its machine's worker");
+            }
+            let status = match step_on(home, &mut on, store, StoreStep::CompactOp) {
+                Ok(status) => status,
+                Err(refusal) => return Ok(Decision::CannotTell(refusal)),
+            };
+            let phase = status
+                .get_text("phase")
+                .filter(|phase| layerfs_persistence::SQLITE_COMPACT_PHASES.contains(phase));
+            match status.get_text("state") {
+                Some("busy") => running(),
+                Some("unresolved") => settled(true, machine.to_owned(), phase),
+                _ => settled(false, machine.to_owned(), phase),
+            }
+        }
+        StoreRef::Postgres { .. } => {
+            if reach == Reach::Records {
+                return cannot("its run is read on its PostgreSQL server");
+            }
+            let url = crate::admin::record::store::url(record)?;
+            match layerfs_persistence::postgresql_compact_status(&url, postgresql::connect::SCHEMA)
+            {
+                Ok(None) => settled(false, "postgresql".to_owned(), None),
+                Ok(Some(pg_op)) => {
+                    let status = pg_op.status();
+                    let phase = layerfs_persistence::POSTGRES_COMPACT_PHASES
+                        .contains(&status.phase.as_str())
+                        .then_some(status.phase.as_str());
+                    match status.state {
+                        "busy" => running(),
+                        "unresolved" => settled(true, "postgresql".to_owned(), phase),
+                        _ => settled(false, "postgresql".to_owned(), phase),
+                    }
+                }
+                // the server's own error, never `Busy` (N10)
+                Err(error) => Ok(Decision::CannotTell(unanswered(store, op, &error))),
+            }
+        }
+    }
+}
+
+/// A dead compaction `op` of Store `store` whose PostgreSQL server could
+/// not say how its run ended (N10): the server's error under its own code
+/// (`Unavailable`, `Denied`, `Failed`), with the `op` as [`settle::busy`]
+/// names it in its detail.
+fn unanswered(
+    store: &str,
+    op: &Op,
+    error: &layerfs_persistence::PostgresStatusError,
+) -> SdkRefusal {
+    use layerfs_persistence::PostgresStatusError as E;
+    let code = match error {
+        E::Unreachable(..) => "Unavailable",
+        E::Denied(..) => "Denied",
+        E::Failed(_) => "Failed",
+    };
+    let mut refusal = refused(
+        code,
+        format!(
+            "Store {store}'s {} ({}, phase {}) cannot be settled: {error}",
+            op.name(),
+            op.id(),
+            op.phase()
+        ),
+    );
+    refusal.detail = settle::busy(store, op, "").detail;
+    refusal
 }
 
 /// `store.compact(store)`: reclaim one Store's dead bytes, answering
 /// the report ([`crate::admin::maintenance::compact_report::compact_report`]). Each phase is sent to
-/// `events` as it starts, as `{ phase, done, total }` with null counts (the
-/// shape `store.move` sends) and written to the Store's `op`; the run's own
-/// record, which a live read shows, is written by the run, not from here.
+/// `events` as `{ phase, done, total }` — SQLite's `build` reports byte counts
+/// while uncounted phases emit null counts — and written to the Store's `op`;
+/// the run's own record, which a live read shows, is written by the run, not from here.
 pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
+    compact_with(home, events, store, crate::users::LEASES)
+}
+
+/// [`compact`], its leftover cleanup checking `related` (C2): a delete on
+/// another machine does not start while a Sandbox of one of the Store's
+/// projects runs or another process holds it.
+pub fn compact_with(
+    home: &Path,
+    events: &mut Events<'_>,
+    store: &str,
+    related: crate::Related,
+) -> Outcome {
+    if events.stopped() {
+        let where_machine = crate::admin::record::store::sqlite_machine(home, store);
+        return Err(stopped(Some("mark"), false, where_machine.as_deref()));
+    }
     let home = home.to_path_buf();
-    // A live operation is `Busy`, a dead owner's record `Unresolved`; the
-    // refusal is a bounded metric label and never changes what is returned.
-    let (_lease, record, fenced) = prepare_compaction(&home, store).inspect_err(note_refusal)?;
+    let stop_flag = events.stop().share();
+    let where_machine = store::sqlite_machine(&home, store);
+    let map_stop = |r: SdkRefusal| {
+        if r.code == "Stopped" {
+            intent::restopped(stopped(Some("mark"), false, where_machine.as_deref()), &r)
+        } else {
+            r
+        }
+    };
+    handoff::recover_stoppable(&home, store, intent::COMPACT, None, Some(&stop_flag))
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
+    let caller = crate::admin::record::leftovers::Caller::before(related);
+    crate::admin::record::leftovers::clean(&home, store, caller, Some(&stop_flag))
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
+    crate::data::project::export::sweep_dead_staging(&home, store, None);
+    crate::data::project::record::settle::settle_store_projects(&home, store)
+        .inspect_err(note_refusal)?;
+    // Dead Store `op`s settle into `last_op` rather than refusing `Unresolved`;
+    // a live conflict refuses `Busy`, and `note_refusal` only records bounded
+    // refusal metrics without altering what is returned.
+    let (_lease, record, fenced) = prepare_compaction(&home, store, Some(&stop_flag))
+        .map_err(map_stop)
+        .inspect_err(note_refusal)?;
     let planned = match record.store_ref()? {
         StoreRef::Postgres { .. } => return compact_postgresql(&record, &home, events, store),
         reference @ StoreRef::Sqlite { .. } => executor::plan(&home, reference),
     };
-    if planned.is_err() {
-        if let Some((op, previous)) = &fenced {
-            let _ = intent::replace(&home, store, op.id(), previous.as_ref());
+    let executor = match (planned, &fenced) {
+        (Ok(executor), _) => executor,
+        (Err(refusal), None) => return Err(refusal),
+        (Err(refusal), Some((op, previous))) => {
+            let restored =
+                intent::replace(&home, store, op.id(), previous.as_ref()).map_err(|cause| {
+                    op.end_in_process();
+                    intent::unended(store, op, &cause)
+                });
+            return Err(intent::with_settle(refusal, restored));
         }
-    }
-    let executor = planned?;
+    };
     // The marker is this home's, whichever machine runs the rebuild: it is
     // written here, beside the caller's record, never under a worker's root.
     let mut marker = match fenced {
-        Some((op, _)) => Marker {
-            home: &home,
-            store,
-            op: Some(op),
-        },
+        Some((op, _)) => Marker::of(&home, store, Some(op)),
         None => Marker::begin(&home, store),
     };
-    let (outcome, left) = match executor {
+    let (outcome, left, clear_leftover) = match executor {
         Executor::Local => {
             let outcome = compact_sqlite(
                 &home,
@@ -172,40 +430,52 @@ pub fn compact(home: &Path, events: &mut Events<'_>, store: &str) -> Outcome {
                 (store, IN_THIS_PROCESS),
                 &record,
                 &mut |phase| marker.at(phase),
+                None,
             );
             // the run's own record beside the Store says whether it settled
             let path = paths::store_file(&home, store);
             let left = layerfs_persistence::compact_op_status(&path).is_some();
-            (outcome, left)
+            (outcome, left, !left)
         }
         Executor::Worker(mut worker) => {
+            if events.stopped() {
+                let refusal = stopped(Some("mark"), false, record.sqlite_machine());
+                return marker.end(false, false, Err(refusal));
+            }
             // S6: the rebuild runs on the machine that holds the file. This
             // process keeps the Store's lease while the worker runs it, so a
             // move or remove cannot start; the worker's phases come back as
             // they are sent. A lost answer is `Unknown`, never resent: the
             // run's own op record lets the next compaction judge it (§9).
+            let op_id = layerfs_protocol::sdk::hex(&gc_admission::op_id());
             let request = SdkValue::map([
                 ("store", SdkValue::text(store)),
                 ("store_record", record.to_record().clone()),
+                ("op", SdkValue::text(&op_id)),
             ]);
-            let outcome = worker.call(WORKER_OP, request, &mut |event| {
-                let phase = event.get("progress").and_then(|p| p.get_text("phase"));
-                if let Some(phase) = phase {
-                    marker.at(phase);
-                }
-                events.event(event)
-            });
+            // A stop once the worker's first phase came back sends one
+            // cancel from a detached thread bounded by `executor::READ`;
+            // the run's answer still decides (C1).
+            let stop = events.stop().share();
+            let outcome = crate::admin::maintenance::upgrade::call_stoppable(
+                &mut worker,
+                (WORKER_OP, request),
+                (&op_id, "compaction"),
+                &stop,
+                &mut |phase| marker.at(phase),
+                &mut |event| events.event(event),
+            );
             // the worker's record is not readable here: a lost answer, or a
             // run that reports a residue, leaves the outcome unresolved
             let left = match &outcome {
                 Ok(report) => report.get_int("residue_bytes").unwrap_or(0) > 0,
                 Err(refusal) => refusal.code == "Unknown",
             };
-            (outcome, left)
+            let clear_leftover = outcome.is_ok() && !left;
+            (outcome, left, clear_leftover)
         }
     };
-    marker.end(left, &outcome);
-    outcome
+    marker.end(left, clear_leftover, outcome)
 }
 
 type CompactFence = (Op, Option<Op>);
@@ -215,12 +485,13 @@ type CompactFence = (Op, Option<Op>);
 fn prepare_compaction(
     home: &Path,
     name: &str,
+    stop: Option<&AtomicBool>,
 ) -> Result<(lease::Lease, StoreRecord, Option<CompactFence>), SdkRefusal> {
-    handoff::recover(home, name, intent::COMPACT, None)?;
+    handoff::recover_stoppable(home, name, intent::COMPACT, None, stop)?;
     let initial = StoreRecord::of(home, name)?;
     let worker = handoff::observe(home, &initial);
     let (lease, record, op, previous, close_worker) = {
-        let _store = store::lock(home, name)?;
+        let _store = store::lock_stoppable(home, name, stop)?;
         let record = StoreRecord::of(home, name)?;
         record.admit_machine(home)?;
         record.unblocked()?;
@@ -269,7 +540,7 @@ fn prepare_compaction(
         record.write(home)?;
         (lease, record, op, previous, close_worker)
     };
-    handoff::finish(home, name, &op, close_worker, None, previous.as_ref())?;
+    handoff::finish_stoppable(home, name, &op, close_worker, None, previous.as_ref(), stop)?;
     Ok((lease, record, Some((op, previous))))
 }
 
@@ -380,6 +651,11 @@ pub fn in_worker(
         ));
     }
     let _lease = lease::hold_locked(root, store)?;
+    let running = args
+        .get_text("op")
+        .map(crate::admin::maintenance::upgrade::Running::register)
+        .transpose()?;
+    let worker_stop = running.as_ref().map(|r| r.share());
     let mut sink = |event| {
         let _ = events(event);
     };
@@ -391,6 +667,7 @@ pub fn in_worker(
         (store, ON_THAT_MACHINE),
         &record,
         &mut |_| {},
+        worker_stop,
     )
 }
 
@@ -409,7 +686,13 @@ fn compact_sqlite(
     (store, here): (&str, &str),
     record: &StoreRecord,
     on_phase: &mut dyn FnMut(&str),
+    worker_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Outcome {
+    let stop = worker_stop.unwrap_or_else(|| events.stop().share());
+    let where_machine = record.sqlite_machine();
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(stopped(Some("mark"), false, where_machine));
+    }
     let home = home.to_path_buf();
     let path = paths::store_file(&home, store);
     // A cached open in this process must end first. A call still running on
@@ -423,12 +706,6 @@ fn compact_sqlite(
     }
     let args = OpenArgs::in_root(&home, store, Some(record.to_record().clone()));
     let identity = identity::identity(&args)?;
-    let handles = SqliteHandles::open_writable(
-        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
-        &identity.binding,
-        identity.cursor_key,
-    )
-    .map_err(open_refusal)?;
     let (owner_pid_start, owner_pid_boot) = match layerfs_home::record::process::me() {
         Some((start, boot)) => (Some(start), Some(boot)),
         None => (None, None),
@@ -436,28 +713,59 @@ fn compact_sqlite(
     let op_id = gc_admission::op_id();
     let (owner_runtime, owner_boot) =
         gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
-    let receipt = handles
-        .compact_observed(
-            &CompactRequest {
-                op_id,
-                owner_pid: Some(std::process::id()),
-                owner_pid_start,
-                owner_pid_boot,
-                owner_runtime: Some(owner_runtime),
-                owner_boot: Some(owner_boot),
-                owner_live: Some(layerfs_home::record::process::recorded_owner_alive),
-                failpoint: crash_failpoint(),
-                ..CompactRequest::default()
-            },
-            &mut |phase| {
-                on_phase(phase);
-                progress(events, phase, None)
-            },
-        )
-        .map_err(|error| {
-            let refusal = lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id));
-            naming_live_run(refusal, &path)
-        })?;
+    let failpoint = crash_failpoint();
+    let receipt = events.run_phased_with(
+        None,
+        |tx| {
+            let handles = SqliteHandles::open_writable(
+                PersistenceConfig::sqlite(&path)
+                    .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+                &identity.binding,
+                identity.cursor_key,
+            )
+            .map_err(open_refusal)?;
+            let mut last_phase = "mark".to_owned();
+            handles
+                .compact_observed_progress(
+                    &CompactRequest {
+                        op_id,
+                        owner_pid: Some(std::process::id()),
+                        owner_pid_start,
+                        owner_pid_boot,
+                        owner_runtime: Some(owner_runtime),
+                        owner_boot: Some(owner_boot),
+                        owner_live: Some(layerfs_home::record::process::recorded_owner_alive),
+                        failpoint,
+                        stop: Some(stop),
+                        ..CompactRequest::default()
+                    },
+                    &mut |phase, bytes| {
+                        if last_phase != phase {
+                            last_phase.clear();
+                            last_phase.push_str(phase);
+                        }
+                        let update = match bytes {
+                            Some((done, total)) => PhaseUpdate::Bytes {
+                                phase: phase.to_owned(),
+                                done,
+                                total: Some(total),
+                            },
+                            None => PhaseUpdate::Phase(phase.to_owned()),
+                        };
+                        let _ = tx.send(update);
+                    },
+                )
+                .map_err(|error| {
+                    if matches!(error, layerfs_history::HistoryError::Stopped) {
+                        return stopped(Some(&last_phase), false, where_machine);
+                    }
+                    let refusal =
+                        lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id));
+                    naming_live_run(refusal, &path)
+                })
+        },
+        on_phase,
+    )??;
     Ok(crate::admin::maintenance::compact_report::compact_report(
         store, &receipt,
     ))
@@ -493,9 +801,11 @@ fn compact_postgresql(
     };
     let selection = postgresql::open::selection(&url, schema, synchronous_commit);
     let mut marker = Marker::begin(home, store);
+    if events.stopped() {
+        let refusal = stopped(Some("mark"), false, None);
+        return marker.end(false, false, Err(refusal));
+    }
     let outcome: Outcome = (|| {
-        let handles = PostgresHandles::open_writable(&selection, &id.binding, id.cursor_key)
-            .map_err(open_refusal)?;
         let (owner_pid_start, owner_pid_boot) = match layerfs_home::record::process::me() {
             Some((start, boot)) => (Some(start), Some(boot)),
             None => (None, None),
@@ -503,45 +813,70 @@ fn compact_postgresql(
         let op_id = gc_admission::op_id();
         let (owner_runtime, owner_boot) =
             gc_admission::owner_tokens(&format!("compact:{}", layerfs_protocol::sdk::hex(&op_id)));
-        let receipt = handles
-            .compact_with_release_status(
-                &CompactRequest {
-                    op_id,
-                    owner_pid: Some(std::process::id()),
-                    owner_pid_start,
-                    owner_pid_boot,
-                    owner_runtime: Some(owner_runtime),
-                    owner_boot: Some(owner_boot),
-                    ..CompactRequest::default()
-                },
-                &mut |phase| {
-                    marker.at(phase);
-                    progress(events, phase, None)
-                },
-            )
-            .map_err(|error| match error {
-                PostgresCompactError::History(error) => {
-                    lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
-                }
-                PostgresCompactError::Release {
-                    op_id,
-                    generation,
-                    error,
-                } => compact_release_refusal(store, &op_id, generation, &error),
-            })?;
+        let stop = events.stop().share();
+        let receipt = events.run_phased_with(
+            None,
+            |tx| {
+                let handles =
+                    PostgresHandles::open_writable(&selection, &id.binding, id.cursor_key)
+                        .map_err(open_refusal)?;
+                let mut last_phase = "mark".to_owned();
+                handles
+                    .compact_with_release_status(
+                        &CompactRequest {
+                            op_id,
+                            owner_pid: Some(std::process::id()),
+                            owner_pid_start,
+                            owner_pid_boot,
+                            owner_runtime: Some(owner_runtime),
+                            owner_boot: Some(owner_boot),
+                            stop: Some(stop),
+                            ..CompactRequest::default()
+                        },
+                        &mut |phase| {
+                            if last_phase != phase {
+                                last_phase.clear();
+                                last_phase.push_str(phase);
+                            }
+                            let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
+                        },
+                    )
+                    .map_err(|error| match error {
+                        PostgresCompactError::History(layerfs_history::HistoryError::Stopped) => {
+                            stopped(Some(&last_phase), false, None)
+                        }
+                        PostgresCompactError::History(error) => {
+                            lookup::history_in(error, GcScopeKind::Store, store, None, Some(&op_id))
+                        }
+                        PostgresCompactError::Release {
+                            op_id,
+                            generation,
+                            error,
+                        } => compact_release_refusal(store, &op_id, generation, &error),
+                    })
+            },
+            &mut |phase| marker.at(phase),
+        )??;
         Ok(crate::admin::maintenance::compact_report::compact_report(
             store, &receipt,
         ))
     })();
     // the Store's own `gc_op` row says whether the run settled; when the
     // server cannot say, only a lost reply leaves the outcome unknown
-    let left = match layerfs_persistence::postgresql_compact_status(&url, schema) {
-        Ok(None) => false,
-        Ok(Some(op)) => op.status().state == "unresolved",
-        Err(_) => matches!(&outcome, Err(refusal) if refusal.code == "Unknown"),
+    let (left, clear_leftover) = match layerfs_persistence::postgresql_compact_status(&url, schema)
+    {
+        Ok(None) => (false, true),
+        Ok(Some(op)) => (op.status().state == "unresolved", false),
+        Err(error) => {
+            let unread = refused("Unavailable", format!("its run could not be read: {error}"));
+            marker.note::<()>(Err(unread));
+            (
+                matches!(&outcome, Err(refusal) if refusal.code == "Unknown"),
+                false,
+            )
+        }
     };
-    marker.end(left, &outcome);
-    outcome
+    marker.end(left, clear_leftover, outcome)
 }
 
 /// The PostgreSQL result is known; only release is pending or uncertain.
@@ -599,7 +934,8 @@ fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
     refusal
 }
 
-/// Counts a Busy/Unresolved refusal of a call that never reached a run; the
+/// Counts bounded refusal metrics for calls that never reached a run; dead
+/// Store `op`s settle into `last_op` instead of refusing `Unresolved`, and the
 /// measured SQLite run records the refusals it produces itself.
 fn note_refusal(refusal: &SdkRefusal) {
     match refusal.code.as_str() {

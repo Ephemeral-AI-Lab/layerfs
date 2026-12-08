@@ -42,6 +42,7 @@ home](#the-root-and-its-home) says where a call looks for its home.
                  backup.lock  backup.staging  store.sqlite.backup
                  open/<pid>   one lease per process using the Store
                  project/<p>/record.json
+   store/.<s>.steps.lock      per-Store step lock (outside store/<s>/)
    sandbox/<n>/  record.json  lock  serve.lock   (records layout 4)
                  daemon/<s>/record.json  daemon/<s>/control.json (0600)
                               one per Store a daemon of runs in it
@@ -56,9 +57,10 @@ home](#the-root-and-its-home) says where a call looks for its home.
  /layerfs/data/               a machine's data root: its worker's root
    store/<s>/    record.json (name and kind)  store.sqlite
                  store.sqlite.incoming  store.sqlite.backup
+   store/.<s>.steps.lock      per-Store step lock (outside store/<s>/)
    sandbox/<n>/  as in a home, for the Sandboxes its worker serves
    run/          a home's run root (machine/<host>/run/), at the top
-   incoming/init-<16 hex>/    a project.init's folder copy, while it runs
+   incoming/init-<16 hex>/    a project.init's folder copy (or `init_staged` leftover)
    log/          worker.log  worker.1.log (0600)
                  exec.jsonl  exec.1.jsonl  rotate.lock
  /layerfs/state/              0700, beside the data root: secret,
@@ -201,8 +203,8 @@ it is not a worker's root: it is `DataWithoutMarker`, adopted with
 | Keeps secrets | saved PostgreSQL logins and bucket keys in `secret/<kind>/<name>.json`, put into an in-memory URL or request per call; worker secret and daemon keys in 0600 files | [`keys.rs`](../../../../control/crates/layerfs-home/src/secret/keys.rs), [`secret/saved.rs`](../../../../control/crates/layerfs-home/src/secret/saved.rs) |
 | Says a state | the one state of a machine, Store, project, Sandbox or Workspace: `ready`, `busy`, `stopped`, `blocked`, `broken` or `unknown`, each with its companion keys and no other (`op`, `blocked_by`, `reason` and `fix`, `observed_at`); `State::write` sets them on a result, and `State::blocks` gives what needs a thing its `blocked` state, naming the root of the block | [`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs) |
 | Counts record changes | `generation`, a number that moves when a record of the home is written or removed ([below](#the-generation-counter)) | [`record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
-| Folds refusal codes | the thirteen public codes and the raised codes each holds; a refusal's `fix` line and the flat fields its next call needs | [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS`, `with_fix`, `with_next` |
-| Streams events | one event stream per running call: progress (`phase`: `{ phase, done, total }`), a worker's events, command output | [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
+| Folds refusal codes | the fourteen public codes and the raised codes each holds; a refusal's `fix` line and the flat fields its next call needs | [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS`, `with_fix`, `with_next` |
+| Streams events | one event stream and per-call `Stop` request per running call: progress (`phase`: `{ phase, done, total }`), a worker's events, command output | [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
 | Names this process | pid, kernel start time and boot id, so a reused pid does not keep an `op`, lease or forward alive | [`process.rs`](../../../../control/crates/layerfs-home/src/record/process.rs) |
 | Writes traces and the call log | `LAYERFS_TRACE` lines and `trace/calls.jsonl` | [`trace.rs`](../../../../control/crates/layerfs-home/src/log/trace.rs), [`calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) |
 | Reads a log by cursor | one window of a log file and the one file it rotates to: its last lines, or the lines after or before a cursor that names the file's identity; shared by `home.log` (identity and cursor text) and the inspect route | [`tail.rs`](../../../../control/crates/layerfs-home/src/log/tail.rs), [Inspection](../sandboxes/inspect.md#the-cursor) |
@@ -256,6 +258,7 @@ is the home or a worker's root.
 | `machine/<m>/forward.log`, `forward.1.log` | the stderr of each detached `ssh -N -L` a `lima` machine's forwards run. Lima's `ssh.config` is not here: it stays in Lima's own instance folder and is only read | with the machine's folder, at `machine.remove` | [`setup/forward.rs`](../../../../control/crates/layerfs-machine/src/setup/forward.rs), [`lima/status.rs`](../../../../control/crates/layerfs-machine/src/platform/lima/status.rs) `tunnel` |
 | `machine/docker/worker.log.ended` | a copy of an ended worker's log, taken out of its stopped container | in the call that read it | [`docker/lifecycle.rs`](../../../../control/crates/layerfs-machine/src/platform/docker/lifecycle.rs) `ended` |
 | `<home>/run/image-lock/<machine>/<hex>.lock`, `<hex>.json` | one copy of an image on one machine: the `flock` it holds to its end, and its owner record (`pid`, `pid_start`, `pid_boot`, machine, image, since, `since_ms`, and `phase` once the copy names one: `export`, `send`, `unpack`), which `machine.images` reads for a copy's `busy` item, never testing the `flock`; the folder itself is the prune gate, an exclusive `flock` `machine.prune` holds while it runs and a copy passes before it writes | both end with the copy, and the next copy overwrites a record an owner left by dying; `machine.remove` deletes the machine's folder | [`lock.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/lock.rs) `ImageLock`, `PruneGate` |
+| `<root>/store/.<s>.steps.lock` | `store.file` mutating, snapshot and verify steps (`flock`, 120 s wait) | `StoreStep::Remove` and `store.remove`. A local `StoreStep::Retire` (the copy in this home retired after a move to another machine, or a `store_copy` leftover cleaned) leaves it, with the Store's folder and records, which still name the Store: the empty file guards the Store's next step here (a move back) and goes with `store.remove` | [`sqlite/step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs), [`sqlite/remove.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/remove.rs) |
 | `<root>/store/<s>/store.sqlite.incoming` | the receiving side of a `store.move` | renamed to `store.sqlite` at install | [`sqlite/step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) |
 | `store/<s>/backup.lock` | `backup.create`, which holds its `flock` to its end | never; the file stays | [`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs) `Creating` |
 | `<root>/store/<s>/store.sqlite.backup`; `store/<s>/backup.staging` | `backup.create`: the snapshot staged beside the Store's file, and in the home the copy fetched from a worker | when the create ends | same, [`sqlite/step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs) `Stage`, `Unstage` |
@@ -544,3 +547,4 @@ independent of `LAYERFS_TRACE`.
 | `layerfs-sandbox/tests/users/typed_records.rs` | `cargo +1.85.1 test --locked -p layerfs-sandbox --test users typed_records` | macOS, Linux | typed records answer their stable shape and read past `"v"` |
 | `layerfs-home/tests/json_codec.rs` | `cargo +1.85.1 test --locked -p layerfs-home --test call json_codec` | macOS, Linux | base64 and quoted strings round-trip exactly |
 | `layerfs-api/tests/logs.rs` | `cargo +1.85.1 test --locked -p layerfs-api --test calls log` | macOS, Linux | the call log's lines, rotation and reset |
+

@@ -10,6 +10,11 @@ use std::process::ExitCode;
 pub const USAGE: u8 = 2;
 /// LayerFS refused or failed the call.
 pub const REFUSED: u8 = 125;
+/// The call stopped cleanly on a stop request before completing.
+pub const STOPPED: u8 = 130;
+/// A second `SIGINT` or `SIGTERM` ended the process before its answer was
+/// written in full: the call's outcome is unknown (owner decision I2).
+pub const UNKNOWN: u8 = 3;
 
 /// Runs `words` (the arguments after `layerfs`).
 pub fn main(words: Vec<String>) -> ExitCode {
@@ -151,11 +156,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
-    let upgrade = (call.name() == "store.upgrade").then(|| args.get_text("store").unwrap_or(""));
     let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
-    if doctor || verify || write_test || upgrade.is_some() {
-        if let Err(error) = crate::signals::cancel_on_signal(upgrade, switches.detail, text) {
+    let stop = layerfs_api::Stop::new();
+    if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test {
+        if let Err(error) = crate::signals::stop_on_signal(&stop) {
             let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
                 code: "Failed".to_owned(),
                 message: format!("the signal handler could not start: {error}"),
@@ -172,7 +177,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();
     let mut last_progress_len = 0;
-    let mut progress_start: Option<std::time::Instant> = None;
+    let mut progress_clock = output::PhaseClock::default();
     let mut stdout_error = None;
     let mut send = |event: SdkValue| {
         if progress && event.get("progress").is_some() {
@@ -182,10 +187,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
                 let phase = p.get_text("phase").unwrap_or("");
                 let done = p.get_int("done");
                 let total = p.get_int("total");
-                let now = std::time::Instant::now();
-                let start = *progress_start.get_or_insert(now);
-                let elapsed = (now - start).as_secs_f64();
-                let status = output::progress_line(phase, done, total, elapsed);
+                let elapsed = progress_clock.elapsed(phase, std::time::Instant::now());
+                let mut status = output::progress_line(phase, done, total, elapsed);
+                if let Some(alive_ms) = p.get_int("alive_ms") {
+                    status.push_str(&format!("  ({:.1}s)", alive_ms as f64 / 1000.0));
+                }
                 let len = status.chars().count();
                 let pad = if last_progress_len > len {
                     " ".repeat(last_progress_len - len)
@@ -217,14 +223,14 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             }
         }
     };
-    let outcome =
-        layerfs_api::call_cli(scope.as_ref(), &call.name(), args, parsed.input, &mut send);
-    // first thing after the call: a signal from now on changes nothing
-    // (signals.rs names the residual window)
-    crate::signals::answered();
-    if doctor || verify || write_test {
-        layerfs_api::cancel::clear();
-    }
+    let outcome = layerfs_api::call_cli_with_stop(
+        scope.as_ref(),
+        &call.name(),
+        args,
+        parsed.input,
+        &mut send,
+        &stop,
+    );
     if is_term && last_progress_len > 0 {
         let mut err = std::io::stderr().lock();
         let _ = write!(err, "\r{}\r", " ".repeat(last_progress_len));
@@ -238,7 +244,9 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // form is the command's own output, and `--stream` wrote that itself
     let exits = call.arg("stream").is_some();
     let value = match outcome {
-        Err(refusal) => return output::refusal(&refusal, switches.detail, text),
+        Err(refusal) => {
+            return crate::signals::answered(output::refusal(&refusal, switches.detail, text))
+        }
         Ok(value) => value,
     };
     let printed = match (exits, stream, text) {
@@ -251,7 +259,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();
     let fail = fails(&value, call, switches.fail_on);
-    output::completed(printed, text, command_exit, fail)
+    crate::signals::answered(output::completed(printed, text, command_exit, fail))
 }
 
 /// Whether the doctor's rollup matches `--fail-on` or the bucket write

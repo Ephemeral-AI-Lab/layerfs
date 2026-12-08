@@ -179,7 +179,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
                     "cut {at}"
                 );
             }
-            4 => {
+            5 => {
                 assert!(
                     matches!(answer, Ok(_) | Err(UpgradeError::Unknown(_))),
                     "cut {at}: {answer:?} over an upgraded Store"

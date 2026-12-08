@@ -11,6 +11,11 @@
 //! closing on the body is that refusal. A reply read to its exact end leaves its
 //! connection to the client's next request. A file body's bytes are
 //! reported to the thread's transfer progress as they are written.
+//!
+//! A stop is checked before the head and before each body buffer is
+//! written, never between the last body byte and the reply: a request it
+//! ends was not complete, so the server stored nothing, and a request whose
+//! body was all sent is answered by its reply (layerfs-project#224 A1).
 use crate::backup::bucket::driver::Span;
 use crate::backup::bucket::error::{local, RemoteError};
 use crate::backup::s3_api::config::S3Config;
@@ -176,6 +181,7 @@ pub(crate) fn exchange(
     }
     head.push_str(&format!("content-length: {}\r\n\r\n", body.length()));
     let writer = &mut connection;
+    crate::backup::bucket::progress::check_stop()?;
     writer
         .write_all(head.as_bytes())
         .map_err(|e| uncertain(format!("send: {e}")))?;
@@ -188,6 +194,9 @@ pub(crate) fn exchange(
             let mut buffer = vec![0; BUFFER];
             let mut left = span.length;
             while left > 0 {
+                // bytes remain unsent, so a stop here leaves the request
+                // incomplete and nothing stored
+                crate::backup::bucket::progress::check_stop()?;
                 let want = left.min(BUFFER as u64) as usize;
                 let n = file
                     .read(&mut buffer[..want])
@@ -321,6 +330,7 @@ fn early_refusal(connection: &mut Connection, error: &io::Error) -> Option<Reply
 enum BodyError {
     Network(String),
     Sink(io::Error),
+    Stopped,
 }
 
 impl BodyError {
@@ -328,6 +338,7 @@ impl BodyError {
         match self {
             Self::Network(why) => RemoteError::Uncertain(format!("{what}: {why}")),
             Self::Sink(error) => local("write download", error),
+            Self::Stopped => RemoteError::Stopped,
         }
     }
 }
@@ -340,6 +351,7 @@ fn read_body(
 ) -> Result<u64, BodyError> {
     let network = |e: io::Error| BodyError::Network(format!("reply body: {e}"));
     let mut total = 0_u64;
+    let mut meter = crate::backup::bucket::progress::StopMeter::new();
     let mut copy = |reader: &mut dyn BufRead, length: Option<u64>| -> Result<(), BodyError> {
         let mut left = length;
         loop {
@@ -362,6 +374,9 @@ fn read_body(
             }
             out.write_all(&chunk[..n]).map_err(BodyError::Sink)?;
             reader.consume(n);
+            if meter.advance(n as u64).is_err() {
+                return Err(BodyError::Stopped);
+            }
             left = left.map(|left| left - n as u64);
         }
     };

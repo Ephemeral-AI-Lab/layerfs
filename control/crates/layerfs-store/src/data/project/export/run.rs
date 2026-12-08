@@ -4,7 +4,9 @@
 //! Its answer is the exported tree's counts (`file_count`, `size`,
 //! `dir_count`, `symlink_count`) and the exported `commit` and `root`; its
 //! progress events are `{ phase, done, total }` (`prepare`, `export`,
-//! `finalize`, `done` the bytes written so far).
+//! `finalize`, `done` the bytes written so far, `total` the pinned node's
+//! recorded logical bytes, never below `done` and exact at `finalize`). A
+//! worker sends that estimate in its `prepare` event, before any part.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease;
 use crate::admin::record::store::{StoreRecord, StoreRef};
@@ -16,13 +18,13 @@ use crate::data::project::record::project::ProjectRecord;
 use layerfs_history::HistoryName;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::unhex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::history::MAIN;
 use std::path::Path;
 
-use super::destination::check_destination;
+use super::destination::{check_destination, sweep_dead_staging, StagingOwner};
 use super::walk::{pin_snapshot, stream_snapshot, Counts};
 use super::writer::LocalWriter;
 
@@ -60,6 +62,9 @@ struct SnapshotSummary {
 
 /// Runs `project.export(project, destination, { branch, at, on_progress })`.
 pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Outcome {
+    if context.stopped() {
+        return Err(stopped(Some("prepare"), false, None));
+    }
     let home = home.to_path_buf();
     let project = request.project.to_string();
     let project = project.as_str();
@@ -87,6 +92,12 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
         .ok_or_else(|| refused("NoSuchProject", format!("no project {project}")))?;
     target.record.unblocked()?;
     let (lease, record) = lease::claim(&home, &target.store)?;
+    sweep_dead_staging(&home, &target.store, record.binding());
+    let owner = StagingOwner {
+        home: &home,
+        store: &target.store,
+        binding: record.binding(),
+    };
     let store_ref = record.store_ref()?.clone();
     let worker = match &store_ref {
         StoreRef::Postgres { .. } => None,
@@ -96,16 +107,23 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
         },
     };
     let summary = match worker {
-        Some(worker) => {
-            export_on_worker(context, worker, &target, &record, pin, &destination, lease)?
-        }
+        Some(worker) => export_on_worker(
+            context,
+            worker,
+            &target,
+            &record,
+            owner,
+            pin,
+            &destination,
+            lease,
+        )?,
         // a sqlite Store on `native` or a PostgreSQL Store, in this process
         // under the lease
         None => {
             let _lease = lease;
             let open = OpenArgs::of_record(&home, &target.store, &record)?;
             let open = open.with_project(&target.project);
-            export_in_process(context, &open, &target.project, pin, &destination)?
+            export_in_process(context, &open, owner, &target.project, pin, &destination)?
         }
     };
     Ok(build_result(summary))
@@ -135,14 +153,26 @@ fn validate_branch_arg(branch: &str) -> Result<()> {
 fn export_in_process(
     context: &mut Events<'_>,
     open_args: &OpenArgs,
+    owner: StagingOwner<'_>,
     project: &str,
     pin: Pin<'_>,
     dest: &Path,
 ) -> Result<SnapshotSummary> {
+    if context.stopped() {
+        return Err(stopped(Some("prepare"), false, None));
+    }
     crate::admin::open::service::with_service(open_args, |service| {
         let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.build)?;
-        let mut writer = LocalWriter::start(context, dest)?;
-        let counts = stream_snapshot(&pinned, &mut |part| writer.write_part(context, part))?;
+        if context.stopped() {
+            return Err(stopped(Some("prepare"), false, None));
+        }
+        let mut writer = LocalWriter::start(context, owner, dest, Some(pinned.logical))?;
+        let counts = stream_snapshot(&pinned, &mut |part| {
+            if context.stopped() {
+                return Err(stopped(Some("export"), false, None));
+            }
+            writer.write_part(context, part)
+        })?;
         let counts = writer.finish(context, dest, counts)?;
         Ok(SnapshotSummary {
             node: pinned.node,
@@ -152,15 +182,20 @@ fn export_in_process(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_on_worker(
     context: &mut Events<'_>,
     mut worker: Worker,
     target: &Target,
     record: &StoreRecord,
+    owner: StagingOwner<'_>,
     pin: Pin<'_>,
     dest: &Path,
     _lease: lease::Lease,
 ) -> Result<SnapshotSummary> {
+    if context.stopped() {
+        return Err(stopped(Some("prepare"), false, None));
+    }
     let request = ExportFrame {
         store: layerfs_home::names::StoreName::parse(&target.store)?,
         project: target.project.clone(),
@@ -171,23 +206,39 @@ fn export_on_worker(
     }
     .encode();
     let mut writer: Option<LocalWriter> = None;
+    // the worker's `prepare` event names the estimate before any part
+    let mut total = None;
     // a local failure refuses the event: the connection closes and the
     // worker stops streaming at its next part
     let value = worker.call_until("project.export", request, &mut |event| {
+        if context.stopped() {
+            let phase = if writer.is_some() {
+                "export"
+            } else {
+                "prepare"
+            };
+            return Err(stopped(Some(phase), false, None));
+        }
         let part = match event.get("part") {
             Some(SdkValue::Bytes(part)) => Some(part),
-            _ if event.get_text("phase") == Some("prepare") => None,
+            _ if event.get_text("phase") == Some("prepare") => {
+                total = event.get_int("total").and_then(|n| u64::try_from(n).ok());
+                None
+            }
             _ => return Ok(()),
         };
         let w = match writer.as_mut() {
             Some(w) => w,
-            None => writer.insert(LocalWriter::start(context, dest)?),
+            None => writer.insert(LocalWriter::start(context, owner, dest, total)?),
         };
         match part {
             Some(part) => w.write_part(context, part),
             None => Ok(()),
         }
     })?;
+    if context.stopped() {
+        return Err(stopped(Some("export"), false, None));
+    }
     if pin.build.is_some() && !value.get_bool("build_times") {
         return Err(refused(
             "Unsupported",
@@ -197,7 +248,7 @@ fn export_on_worker(
     let expected = worker_counts(&value)?;
     let w = match writer {
         Some(w) => w,
-        None => LocalWriter::start(context, dest)?,
+        None => LocalWriter::start(context, owner, dest, total)?,
     };
     let counts = w.finish(context, dest, expected)?;
     Ok(SnapshotSummary {
@@ -228,7 +279,11 @@ pub fn in_worker(
             .as_ref()
             .map(|(against, time)| (against.as_str(), *time));
         let pinned = pin_snapshot(service, project, branch, request.at.as_deref(), build)?;
-        events(SdkValue::map([("phase", SdkValue::text("prepare"))]))?;
+        let total = i64::try_from(pinned.logical).unwrap_or(i64::MAX);
+        events(SdkValue::map([
+            ("phase", SdkValue::text("prepare")),
+            ("total", SdkValue::Int(total)),
+        ]))?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;

@@ -35,6 +35,12 @@ pub trait MachineUsers {
     /// Sandboxes, its machine lock held, reporting on `phases`.
     #[cfg(feature = "machine")]
     fn force_stop(&self, home: &Path, name: &str, phases: crate::Phases<'_, '_>) -> Outcome;
+    /// Settles `machine_stop_unknown` Sandboxes on `machine` (and hosted child
+    /// machines) once a machine write observes the machine stopped or missing.
+    #[cfg(feature = "machine")]
+    fn settle_stop_unknown(&self, _home: &Path, _machine: &str) -> Result<(), SdkRefusal> {
+        Ok(())
+    }
 }
 
 /// The reads and `InUse` checks over a machine's Stores and Sandboxes.

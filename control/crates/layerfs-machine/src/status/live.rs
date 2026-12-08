@@ -14,22 +14,19 @@
 //! The record is written only when the state word or its reason changed,
 //! and only that write moves the home's generation; when the probe
 //! answered is kept beside the record (`observed.json`), which the
-//! generation does not cover. An uncertain start or stop whose owner is
-//! gone is settled here (correction C13): once the probe answers, the `op`
-//! is dropped with the write that records what was seen. An uncertain
-//! create or remove is `machine remove`'s to clear, and a machine a live
-//! process holds is not probed: its `op` is its state. Nor is a machine
-//! whose record alone makes it broken (a removed platform's, `unsupported`;
-//! an earlier build's with no `vm_name`, `outdated`): its record's state,
-//! reason and fix win over the live read (UI pass 2, F1).
+//! generation does not cover. A machine a live process holds, or whose record
+//! still has a dead `create` `op`, is not probed: live reads never
+//! drop or settle `op`. Nor is a machine whose record alone makes it broken
+//! (a removed platform's, `unsupported`; an earlier build's with no
+//! `vm_name`, `outdated`): its record's state, reason and fix win over the
+//! live read (UI pass 2, F1).
 use crate::platform::{self as adapters, Code, Spec};
 use crate::record::adapter_spec::{self as record, refusal};
-use crate::record::machine::{MachineRecord, CREATE, REMOVE};
+use crate::record::machine::{MachineRecord, CREATE};
 use crate::route::{self, Endpoint, Hello};
 use crate::Related;
 use layerfs_home::disk::{self, paths};
 use layerfs_home::lock::home as lock;
-use layerfs_home::record::intent::Standing;
 use layerfs_home::record::observed;
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -201,9 +198,9 @@ fn probe(
 /// Whether a live read probes the machine `record` describes: not one
 /// whose platform has no provider (`native`), not one of a removed platform, not one whose record has no
 /// `vm_name` (an earlier build's, `broken` `outdated` by its record alone),
-/// not one a live process holds, and not one a create or remove left
-/// unresolved. A machine not probed keeps the state its record gives it,
-/// with its reason and fix: a live read never answers it `unknown`.
+/// not one a live process holds, and not one a dead `create` left unsettled.
+/// A machine not probed keeps the state its record gives it, with its reason
+/// and fix: a live read never answers it `unknown` or writes `last_op`.
 fn probed(record: &MachineRecord) -> Result<bool> {
     if record.removed().is_some() || !record.platform()?.provided() {
         return Ok(false);
@@ -212,21 +209,15 @@ fn probed(record: &MachineRecord) -> Result<bool> {
         return Ok(false);
     }
     Ok(match record.op() {
-        Some(op) => match op.standing() {
-            Standing::Running => false,
-            Standing::Unresolved => !matches!(op.name(), CREATE | REMOVE),
-            Standing::Stale => true,
-        },
+        Some(op) => !op.owner_alive() && op.name() != CREATE,
         None => true,
     })
 }
 
 /// `record` as it is once the probe's finding is recorded: `running` or
-/// `stopped` with no reason, or broken for the reason found. An `op` no
-/// live process owns goes with it (a certain one meant nothing; an
-/// uncertain start or stop is settled by what was seen).
+/// `stopped` with no reason, or broken for the reason found. Any `op`
+/// already on the record is preserved (reads never settle or drop `op`).
 fn applied(record: MachineRecord, found: &Found) -> MachineRecord {
-    let record = record.without_op();
     match found.broken {
         None => record.with("state", SdkValue::text("running")).mended(),
         Some(None) => record.with("state", SdkValue::text("stopped")).mended(),

@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_layerfs");
 const IO: Duration = Duration::from_secs(7);
+/// The author every call of these proofs names (#1104): `author` in a
+/// library call, `LAYERFS_AUTHOR` for a CLI.
+pub const AUTHOR: &str = "host-worker-proof";
 
 pub struct Fixture {
     pub paths: HostPaths,
@@ -44,7 +47,7 @@ impl Fixture {
         layerfs_api::call(
             Some(crate::root::root_of(&path)),
             "home.init",
-            SdkValue::map([]),
+            SdkValue::map([("author", SdkValue::text(AUTHOR))]),
             &mut |_| {},
         )
         .unwrap();

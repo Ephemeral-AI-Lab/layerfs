@@ -35,6 +35,10 @@ impl AcquisitionProvider {
         }
     }
 
+    pub(crate) fn active_epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
     /// One transaction for a live operation of this session.
     ///
     /// The owner is matched against its stored row before the body runs, so a

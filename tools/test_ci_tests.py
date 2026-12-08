@@ -42,13 +42,20 @@ class SelectionAgainstTheTree(unittest.TestCase):
         for (package, name), (feature, _) in ci_tests.FEATURED.items():
             self.assertIn(feature, features[package])
             self.assertNotIn(feature, features[package].get("default", []))
-            self.assertIn(f'#![cfg(feature = "{feature}")]', sources[(package, name)].read_text().splitlines())
+            source = sources[(package, name)]
+            whole = f'#![cfg(feature = "{feature}")]' in source.read_text().splitlines()
+            # an area binary may gate only the tests that need the feature
+            ignored = f'#[cfg_attr(not(feature = "{feature}"), ignore'
+            some = source.name == "main.rs" and any(ignored in file.read_text() for _, file in ci_tests.modules(source))
+            self.assertTrue(whole or some, f"{package} {name} is not gated on {feature}")
             self.assertNotIn((package, name), ci_tests.NIGHTLY)
         groups = list(ci_tests.featured_groups())
+        self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store"), groups)
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
+        self.assertIn(("layerfs-cli", "store-fault", "--test stage_stop"), groups)
         self.assertIn(("layerfs-daemon", "daemon-fault", "--test daemon_fault --test daemon_fault_fuse"), groups)
         self.assertIn(("layerfs-persistence", "store-fault", "--test store_fault"), groups)
-        self.assertIn(("layerfs-store", "store-fault", "--test store_fault"), groups)
+        self.assertIn(("layerfs-store", "store-fault", "--test export_race --test store_fault"), groups)
         self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
 
     def test_mount_group_includes_moved_sdk_targets(self):

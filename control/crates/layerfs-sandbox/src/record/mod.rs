@@ -29,7 +29,10 @@ mod workspace;
 
 pub use daemon::{Carrier, DaemonRecord, Forward, Local};
 pub use entry::DaemonEntry;
-pub use sandbox::{lock, lock_in, mount_place, sandbox, sandboxes, SandboxRecord, LAYOUT};
+pub use sandbox::{
+    incomplete_create_refusal, lock, lock_in, mount_place, sandbox, sandboxes, SandboxRecord,
+    LAYOUT,
+};
 pub use tombstone::{
     drop_retired, retire, retire_in, retire_reported, unretired, SandboxTombstone,
 };

@@ -34,19 +34,18 @@ pub fn compact(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let store = name.as_str();
-    crate::admin::maintenance::compact::compact(home, events, store)
+    crate::admin::maintenance::compact::compact_with(home, events, store, users.related())
         .map_err(|refusal| with_store_fix(home, store, refusal, "compact", users))
 }
 
 /// `store.upgrade`: brings an older-format Store to the latest format in
-/// place (#804), reading the process-wide cancel flag, refused `InUse`
-/// while a Sandbox of one of its projects is recorded ([`StoreUsers`]). A
-/// refusal gets the call that clears it as its `fix`: the machine start or
-/// worker replacement compaction names, the same `store upgrade` after a
-/// lost reply or an unresolved earlier run, and for a format this build
-/// cannot upgrade (not one newer than this build) the Store's `store
-/// remove` (sqlite) or `store disconnect` (PostgreSQL, which keeps its data).
-/// The process-wide cancel request is cleared when the call returns.
+/// place (#804), reading the call's stop request, refused `InUse` while a
+/// Sandbox of one of its projects is recorded ([`StoreUsers`]). A refusal
+/// gets the call that clears it as its `fix`: the machine start or worker
+/// replacement compaction names, the same `store upgrade` after a lost
+/// reply or an unresolved earlier run, and for a format this build cannot
+/// upgrade (not one newer than this build) the Store's `store remove`
+/// (sqlite) or `store disconnect` (PostgreSQL, which keeps its data).
 pub fn upgrade(
     home: &Path,
     events: &mut Events<'_>,
@@ -54,17 +53,8 @@ pub fn upgrade(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let store = name.as_str();
-    let cancel = layerfs_home::cancel::flag();
-    // a cancel asked for before the run still stops it; once the answer is
-    // decided the request is dropped, so it does not cancel a later call
-    let outcome = crate::admin::maintenance::upgrade::upgrade_with(
-        home,
-        events,
-        store,
-        cancel,
-        users.related(),
-    );
-    layerfs_home::cancel::clear();
+    let outcome =
+        crate::admin::maintenance::upgrade::upgrade_with(home, events, store, users.related());
     outcome.map_err(|refusal| {
         if refusal.code != "Unsupported"
             || refusal
@@ -185,6 +175,21 @@ pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
         .map(|made| layerfs_home::reply::cursor::resume(REPAIR, made, &filters))
         .transpose()?;
     let target = crate::admin::route::resolve::target(home, &request.project)?;
+    if request.action == "settle"
+        && matches!(
+            crate::data::project::record::settle::settle_project(
+                home,
+                &target.store,
+                &target.project,
+            )?,
+            crate::data::project::record::settle::SettleOutcome::RemovedEntry
+        )
+    {
+        return Err(refused(
+            "NoSuchProject",
+            format!("no project {}", request.project),
+        ));
+    }
     let sent = crate::admin::maintenance::repair_mount_holders::Repair {
         project: target.project.clone(),
         branch: request.branch.clone(),
@@ -425,6 +430,7 @@ pub fn attach(
 ) -> Outcome {
     let machine = machine.as_str();
     let record = attachable(home, name, machine)?;
+    let record = crate::admin::record::settle::settle_dead(home, name)?.unwrap_or(record);
     runs_postgresql_sandboxes(home, name, machine)?;
     let attached = record.is_attached(machine);
     let checked = check_from(home, events, &record, machine, users).1;
@@ -467,6 +473,7 @@ pub fn detach(
 ) -> Outcome {
     let machine = machine.as_str();
     attachable(home, name, machine)?;
+    crate::admin::record::settle::settle_dead(home, name)?;
     let idle = |home: &Path| users.store_idle_on(home, name, machine);
     check::detach(home, name, machine, &idle)?;
     Ok(SdkValue::map([

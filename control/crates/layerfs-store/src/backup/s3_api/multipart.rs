@@ -1,6 +1,6 @@
 //! S3 multipart upload: create, equal-sized parts, complete; abort on any
-//! failure. Each request is sent once. An abort is a new request that
-//! discards the upload, not a resend of the failed one.
+//! failure, a stop included. Each request is sent once. An abort is a new
+//! request that discards the upload, not a resend of the failed one.
 use crate::backup::bucket::driver::{Metadata, Span};
 use crate::backup::bucket::error::RemoteError;
 use crate::backup::s3_api::client::{hash_span, metadata_headers, refused, xml_text, S3Client};
@@ -56,6 +56,7 @@ pub(crate) fn upload(
         let mut etags = Vec::new();
         let mut offset = 0;
         while offset < span.length {
+            crate::backup::bucket::progress::check_stop()?;
             let part = Span {
                 offset: span.offset + offset,
                 length: size.min(span.length - offset),
@@ -64,6 +65,7 @@ pub(crate) fn upload(
             etags.push(send_part(client, object, &upload, number, file, part)?);
             offset += part.length;
         }
+        crate::backup::bucket::progress::check_stop()?;
         completing = true;
         complete(client, object, &upload, &etags)
     })();
@@ -180,16 +182,20 @@ fn complete(
 }
 
 /// Discards upload `upload` and its parts. An absent upload is not an error.
+/// It releases remote state, so it is sent whatever the stop says: a
+/// stopped upload still aborts (layerfs-project#224 A1).
 pub(crate) fn abort(client: &S3Client, object: &str, upload: &str) -> Result<(), RemoteError> {
-    let reply = client.send(
-        "DELETE",
-        object,
-        &[("uploadId", upload.to_owned())],
-        BTreeMap::new(),
-        Body::Empty,
-        sign::hash(&[]),
-        None,
-    )?;
+    let reply = crate::backup::bucket::progress::unstoppable(|| {
+        client.send(
+            "DELETE",
+            object,
+            &[("uploadId", upload.to_owned())],
+            BTreeMap::new(),
+            Body::Empty,
+            sign::hash(&[]),
+            None,
+        )
+    })?;
     match reply.status {
         200 | 204 | 404 => Ok(()),
         _ => Err(refused(&reply)),
