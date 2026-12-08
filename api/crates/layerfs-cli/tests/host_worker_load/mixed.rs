@@ -11,7 +11,7 @@ const SIZE: usize = 8 * 1024 * 1024;
 const NEEDLE: &str = "needle-in-last-line";
 
 fn history(home: &Path, branch: &str) -> Vec<SdkValue> {
-    let history = Cli::spawn(home, &["commit", "list", "shop/api", branch, "--detail"]).ok();
+    let history = proof::commit_list(home, "shop/api", branch, true);
     let Some(SdkValue::List(items)) = history.get("items") else {
         panic!("missing Commit history: {history:?}");
     };
@@ -81,7 +81,24 @@ fn worker_reads_share_a_store_with_direct_grep_and_a_streamed_large_write() {
     let other = ["file", "stat", "other/api", "main", "/hello"];
     let other_before = Cli::spawn(home, &other).ok();
     let gate = proof::lock_store(&fixture);
-    let mut grep = Cli::spawn(home, &["file", "grep", "shop/api", "scan", NEEDLE]);
+    // the grep reads the Store directly, in this process: the CLI's grep
+    // takes the host worker route since #997, #999
+    let grep = {
+        let home = home.clone();
+        std::thread::spawn(move || {
+            layerfs_api::call(
+                Some(crate::root::root_of(&home)),
+                "file.grep",
+                SdkValue::map([
+                    ("project", SdkValue::text("shop/api")),
+                    ("branch", SdkValue::text("scan")),
+                    ("pattern", SdkValue::text(NEEDLE)),
+                    ("author", SdkValue::text(crate::fixture::AUTHOR)),
+                ]),
+                &mut |_| {},
+            )
+        })
+    };
     let mut write = Cli::spawn(
         home,
         &[
@@ -109,7 +126,10 @@ fn worker_reads_share_a_store_with_direct_grep_and_a_streamed_large_write() {
     assert_eq!(mixed.get_int("stores"), Some(2));
     drop(gate);
 
-    let matches = grep.ok();
+    let matches = grep
+        .join()
+        .unwrap()
+        .unwrap_or_else(|refusal| panic!("file.grep: {refusal:?}"));
     let Some(SdkValue::List(matches)) = matches.get("items") else {
         panic!("missing grep matches: {matches:?}");
     };
