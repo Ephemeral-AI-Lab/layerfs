@@ -2,7 +2,8 @@
 //! call is refused `Unknown`, as what it changed is not known; its line
 //! goes to the call log as any refusal's does; and the caller's own thread
 //! runs its next call. A test family has the panicking call: it writes its
-//! marker, then panics.
+//! marker, then panics. A panic outside that guard and one in a front
+//! end's own event callback leave the same answer.
 use layerfs_api::dispatch::{self, table, Client, Context, Family, Kind};
 use layerfs_api::Call;
 use layerfs_home::reply::outcome::Outcome;
@@ -11,14 +12,21 @@ use std::path::{Path, PathBuf};
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-use table::{a, call};
+use table::{a, call, PROGRESS};
 
 const FAMILY: [Family; 1] = [Family {
     name: "test",
     list: calls,
 }];
 
-static CALLS: [Call; 2] = [
+/// A family whose list panics: the call log line's start reads it, before
+/// the dispatcher's own guard is armed.
+static PANICKING: [Family; 1] = [Family {
+    name: "test",
+    list: panicking_list,
+}];
+
+static CALLS: [Call; 3] = [
     call(
         "test",
         "boom",
@@ -37,10 +45,26 @@ static CALLS: [Call; 2] = [
         there,
     )
     .unopened(),
+    call(
+        "test",
+        "progress",
+        &[],
+        &[PROGRESS],
+        "emits one event",
+        |ctx, _| {
+            ctx.parts().1.phase("ticking", None, None, Vec::new());
+            Ok(SdkValue::Bool(true))
+        },
+    )
+    .unopened(),
 ];
 
 fn calls() -> &'static [Call] {
     &CALLS
+}
+
+fn panicking_list() -> &'static [Call] {
+    panic!("the family's list panicked")
 }
 
 fn boom(_: &mut Context<'_>, args: &SdkValue) -> Outcome {
@@ -168,5 +192,157 @@ fn panicked_call_is_unknown_and_the_next_call_runs() {
     assert_eq!(tagged.len(), 1);
     assert_eq!(words(tagged[0], "argv")[..2], ["test", "boom"]);
     assert_eq!(tagged[0].get_text("client"), Some("node"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn unknown_panic_json_is_a_wrapped_refusal_in_the_form_asked() {
+    let refused = " panicked; whether it changed anything is not known";
+    let short =
+        |name: &str| format!(r#"{{"refused":{{"error":"Unknown","message":"{name}{refused}"}}}}"#);
+    let long = |name: &str| {
+        format!(
+            r#"{{"refused":{{"error":"Unknown","message":"{name}{refused}","fix":null,"detail":null}}}}"#
+        )
+    };
+
+    assert_eq!(
+        dispatch::unknown_panic_json("test.boom", r#"{"path":"/marker"}"#),
+        short("test.boom")
+    );
+    assert_eq!(
+        dispatch::unknown_panic_json("test.boom", r#"{"detail":true,"log_tag":"panicked"}"#),
+        long("test.boom")
+    );
+    assert_eq!(
+        dispatch::unknown_panic_json("test.boom", r#"{"detail":false}"#),
+        short("test.boom")
+    );
+
+    // arguments that cannot be read ask for nothing
+    assert_eq!(
+        dispatch::unknown_panic_json("test.boom", r#"{"detail":tru"#),
+        short("test.boom")
+    );
+    assert_eq!(
+        dispatch::unknown_panic_json("test.boom", ""),
+        short("test.boom")
+    );
+
+    // quotes, backslashes and control characters, as the library prints them
+    assert_eq!(
+        dispatch::unknown_panic_json("\"a\\b\n\r\t\u{1}", r#"{"detail":true}"#),
+        r#"{"refused":{"error":"Unknown","message":"\"a\\b\n\r\t\u0001 panicked; whether it changed anything is not known","fix":null,"detail":null}}"#
+    );
+    assert_eq!(
+        dispatch::unknown_panic_json("日本語", ""),
+        r#"{"refused":{"error":"Unknown","message":"日本語 panicked; whether it changed anything is not known"}}"#
+    );
+
+    // a front end's own refusal text, for the same refusal
+    assert_eq!(
+        dispatch::unknown_panic_json("test.boom", r#"{"detail":true}"#),
+        dispatch::not_run(
+            "Unknown",
+            "test.boom panicked; whether it changed anything is not known",
+            true
+        )
+    );
+}
+
+#[test]
+fn a_panic_outside_the_guard_is_the_same_unknown_text() {
+    let _env = crate::env_lock();
+    let refused = "test.boom panicked; whether it changed anything is not known";
+    let short = format!(r#"{{"refused":{{"error":"Unknown","message":"{refused}"}}}}"#);
+    let long = format!(
+        r#"{{"refused":{{"error":"Unknown","message":"{refused}","fix":null,"detail":null}}}}"#
+    );
+
+    // the family's list unwinds before the call, past the dispatcher's guard
+    assert_eq!(
+        dispatch::call_json(
+            &PANICKING,
+            None,
+            None,
+            "test.boom",
+            r#"{"path":"/marker"}"#,
+            &mut |_| {},
+            Client::Node
+        ),
+        short
+    );
+    assert_eq!(
+        dispatch::call_json(
+            &PANICKING,
+            None,
+            None,
+            "test.boom",
+            r#"{"path":"/marker","detail":true}"#,
+            &mut |_| {},
+            Client::Node
+        ),
+        long
+    );
+
+    // arguments that cannot be read refuse early, through the same list
+    assert_eq!(
+        dispatch::call_json(
+            &PANICKING,
+            None,
+            None,
+            "test.boom",
+            "{",
+            &mut |_| {},
+            Client::Node
+        ),
+        short
+    );
+}
+
+#[test]
+fn a_panic_in_the_events_callback_is_unknown_and_logged() {
+    let _env = crate::env_lock();
+    std::env::remove_var("LAYERFS_LOGS");
+    std::env::remove_var("LAYERFS_LOGS_TAG");
+    let home = tempdir();
+    let root = crate::root::made(&home);
+    let refused = "test.progress panicked; whether it changed anything is not known";
+
+    // the call's own event stream reaches the front end's callback inside
+    // the dispatcher's guard: refused Unknown, in both forms
+    assert_eq!(
+        dispatch::call_json(
+            &FAMILY,
+            Some(root),
+            None,
+            "test.progress",
+            "{}",
+            &mut |_| panic!("the events callback panicked"),
+            Client::Node
+        ),
+        format!(r#"{{"refused":{{"error":"Unknown","message":"{refused}"}}}}"#)
+    );
+    assert_eq!(
+        dispatch::call_json(
+            &FAMILY,
+            Some(root),
+            None,
+            "test.progress",
+            r#"{"detail":true}"#,
+            &mut |_| panic!("the events callback panicked"),
+            Client::Node
+        ),
+        format!(
+            r#"{{"refused":{{"error":"Unknown","message":"{refused}","fix":null,"detail":null}}}}"#
+        )
+    );
+
+    // and each is logged as any refusal is
+    let lines = lines(root);
+    assert_eq!(lines.len(), 2);
+    assert!(lines
+        .iter()
+        .all(|line| line.get_text("outcome") == Some("Unknown")));
     std::fs::remove_dir_all(home).unwrap();
 }

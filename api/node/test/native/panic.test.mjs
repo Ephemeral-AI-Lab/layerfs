@@ -1,4 +1,4 @@
-// The same bridge as the packaged addon, with a test-only dispatch family.
+// The same bridge as the packaged addon, with test-only dispatch families.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -14,7 +14,7 @@ const suffix = { darwin: "dylib", linux: "so" }[process.platform];
 const example = process.env.LAYERFS_TEST_ADDON
   ?? (suffix && join(target, "debug", "examples", `libtest_addon.${suffix}`));
 
-test("a panic rejects one Node call after its events and leaves siblings running", {
+test("a panic rejects one Node call after its events and leaves siblings and workers serving", {
   timeout: 30_000,
   skip: (!example || !existsSync(example)) && "NOT_RUN: build layerfs-node --example test_addon",
 }, () => {
@@ -79,6 +79,28 @@ test("a panic rejects one Node call after its events and leaves siblings running
       const sequence = [];
       assert.equal(await lfs.probe.burst({ on_progress: ({ done }) => sequence.push(done) }), true);
       assert.deepEqual(sequence, Array.from({ length: 129 }, (_, index) => index));
+
+      // A panic outside the library's own guard, on a call's own thread:
+      // its event still comes first, then the same refusal.
+      const outer = [];
+      await assert.rejects(
+        lfs.probe.outer_panic({ on_progress: ({ phase }) => outer.push(phase) }),
+        (error) => error instanceof LayerFSError && error.code === "Unknown"
+          && error.message === "probe.outer_panic panicked; whether it changed anything is not known",
+      );
+      assert.deepEqual(outer, ["before_outer_panic"]);
+
+      // The same on the reserved cancellation worker, which then serves the
+      // next cancellation.
+      await assert.rejects(
+        lfs.workspace.cancel("panic_outer"),
+        (error) => error instanceof LayerFSError && error.code === "Unknown"
+          && error.message === "workspace.cancel panicked; whether it changed anything is not known",
+      );
+      assert.equal(await lfs.workspace.cancel("ok"), true);
+
+      // A raw panicking job ends its turn alone: the worker keeps serving.
+      assert.equal(await lfs.probe.control_panic(), true);
     `], {
       env: { ...process.env, LAYERFS_NATIVE: addon },
       encoding: "utf8",

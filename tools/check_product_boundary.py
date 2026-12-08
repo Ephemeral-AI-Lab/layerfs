@@ -1563,6 +1563,182 @@ def bare_thread_spawns(source):
     return sorted({source.count("\n", 0, offset) + 1 for offset in found})
 
 
+# layerfs-project#217: a panic on one of these paths would end the process (a kernel
+# request, a daemon or worker connection, a call at a language edge, a Node job), so the
+# work of each entry function runs inside `catch_unwind`. An entry is (file, function,
+# the calls that must each sit inside a `catch_unwind(…)` argument and nowhere else in
+# that function's body, the calls its body must hold to hand the work on, Node binding
+# alone).
+PANIC_BOUNDARIES = (
+    (
+        "engine/crates/layerfs-daemon/src/application/connection/workers.rs",
+        "serve",
+        ("application.connection(",),
+        (),
+        False,
+    ),
+    ("engine/crates/layerfs-fuse/src/dispatch/requests.rs", "serve_with", (".poll(",), (), False),
+    ("engine/crates/layerfs-nfs/src/server.rs", "serve_record", ("answer(", "tickets.replied("), (), False),
+    ("control/crates/layerfs-store/src/admin/host_worker/server.rs", "work", ("serve_host_connection(",), (), False),
+    (
+        "control/crates/layerfs-store/src/admin/host_worker/postgresql_queue.rs",
+        "work_postgres",
+        ("serve_host_connection(",),
+        (),
+        False,
+    ),
+    ("control/crates/layerfs-store/src/admin/host_worker/write_queue.rs", "run_write", ("answer_write(",), (), False),
+    ("api/crates/layerfs-api/src/worker/connection.rs", "serve", ("exchange(",), (), False),
+    ("api/crates/layerfs-api/src/dispatch/run/call.rs", "call_from", ("scoped(",), (), False),
+    (
+        "api/crates/layerfs-api/src/dispatch/run/call_json.rs",
+        "call_json_controlled",
+        ("run(", "json::print("),
+        (),
+        False,
+    ),
+    # `run` is what `call_json_controlled` guards: it must stay on the guarded call path.
+    ("api/crates/layerfs-api/src/dispatch/run/call_json.rs", "run", (), ("call_scoped_controlled(",), False),
+    # `start` guards the call inside its closure `run`: both routes must take that closure.
+    (
+        "api/crates/layerfs-node/src/call.rs",
+        "start",
+        ("call_json_cancellable(",),
+        ("self.control.submit(", ".spawn(run)"),
+        True,
+    ),
+    # clippy's `redundant_closure` makes this `AssertUnwindSafe(job)`, not `|| job()`.
+    ("api/crates/layerfs-node/src/control.rs", "run_reserved", ("job(",), (), True),
+)
+PANIC_MISSING = "panic boundary: fn {function} is missing or has no block; its work must run inside catch_unwind"
+PANIC_ESCAPES = "panic boundary: {call} runs outside catch_unwind in {function}"
+PANIC_UNGUARDED = "panic boundary: no catch_unwind argument of {function} runs {call}"
+PANIC_UNWIRED = "panic boundary: {function} no longer hands its work on through {call}"
+
+
+def call_tokens(call):
+    """The tokens of a call as the table spells it, such as `tickets.replied(`."""
+    return rust_tokens(call)[0]
+
+
+def occurrences(tokens, sequence, start, end):
+    """Indexes in `[start, end)` where the contiguous `sequence` begins."""
+    width = len(sequence)
+    return [at for at in range(start, end - width + 1) if tokens[at : at + width] == sequence]
+
+
+def body_brace(tokens, after_params):
+    """Index of the `{` opening a function body, skipping any `-> ReturnType` or `where ...`.
+
+    Stops at `;` or `}` at depth 0 so a bodiless declaration never binds a later block.
+    """
+    depth = 0
+    for index in range(after_params, len(tokens)):
+        token = tokens[index]
+        if token in "(<[":
+            depth += 1
+        elif token in ")>]":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if token == "{":
+                return index
+            if token in (";", "}"):
+                return after_params
+    return after_params
+
+
+def function_bodies(tokens, name, masked):
+    """`(definition, brace, index past its closing brace)` of each `fn name` outside test-only
+    items, past its generic parameters, return type and `where` clause; a declaration without a
+    block has none."""
+    bodies = []
+    for at in positions(tokens, name, masked):
+        if tokens[at - 1 : at] != ["fn"]:
+            continue
+        after = angle_end(tokens, at + 1) if tokens[at + 1 : at + 2] == ["<"] else at + 1
+        if tokens[after : after + 1] == ["("]:
+            brace = body_brace(tokens, matching(tokens, after) + 1)
+            if tokens[brace : brace + 1] == ["{"]:
+                bodies.append((at, brace, matching(tokens, brace) + 1))
+    return bodies
+
+
+def catch_unwind_arguments(tokens, masked, start, end):
+    """`(start, end)` of the argument of each `catch_unwind(…)` call, turbofish or not, in
+    `[start, end)`."""
+    spans = []
+    for at in positions(tokens, "catch_unwind", masked):
+        if not start <= at < end or not called(tokens, at):
+            continue
+        paren = angle_end(tokens, at + 2) if tokens[at + 1 : at + 2] == ["::"] else at + 1
+        spans.append((paren + 1, matching(tokens, paren)))
+    return spans
+
+
+def runs_inside(tokens, sequence, spans):
+    """Whether `sequence` occurs inside one of the `spans`, or the `AssertUnwindSafe(name)` does
+    that `catch_unwind` takes in place of a `name(` closure (clippy's `redundant_closure`)."""
+    forms = [sequence]
+    if len(sequence) == 2:
+        forms.append(["AssertUnwindSafe", "(", sequence[0], ")"])
+    return any(occurrences(tokens, form, lo, hi) for form in forms for lo, hi in spans)
+
+
+def panic_boundary_violations(root, include_sdk=True):
+    """`(path, line, reason)`: each entry call that does not run inside `catch_unwind`, judged
+    in its entry function's body alone. A missing file or function fails closed at line 1."""
+    found = []
+    for relative, function, guarded, wired, node_only in PANIC_BOUNDARIES:
+        if node_only and not include_sdk:
+            continue
+        path = root / relative
+        missing = (relative, 1, PANIC_MISSING.format(function=function))
+        if not path.is_file():
+            found.append(missing)
+            continue
+        source = path.read_text()
+        tokens, offsets = rust_tokens(source)
+        masked = bytearray(len(tokens))
+        for start, end in test_only(tokens):
+            masked[start:end] = b"\1" * (end - start)
+        bodies = function_bodies(tokens, function, masked)
+        if not bodies:
+            found.append(missing)
+        for definition, start, end in bodies:
+            spans = catch_unwind_arguments(tokens, masked, start, end)
+            for call in guarded:
+                sequence = call_tokens(call)
+                places = occurrences(tokens, sequence, start, end)
+                escaping = [at for at in places if not any(lo <= at < hi for lo, hi in spans)]
+                if escaping:
+                    found.extend(
+                        (
+                            relative,
+                            source.count("\n", 0, offsets[at]) + 1,
+                            PANIC_ESCAPES.format(call=call, function=function),
+                        )
+                        for at in escaping
+                    )
+                elif not runs_inside(tokens, sequence, spans):
+                    found.append(
+                        (
+                            relative,
+                            source.count("\n", 0, offsets[definition]) + 1,
+                            PANIC_UNGUARDED.format(call=call, function=function),
+                        )
+                    )
+            for call in wired:
+                if not occurrences(tokens, call_tokens(call), start, end):
+                    found.append(
+                        (
+                            relative,
+                            source.count("\n", 0, offsets[definition]) + 1,
+                            PANIC_UNWIRED.format(call=call, function=function),
+                        )
+                    )
+    return found
+
+
 def worker_fault_violations(source):
     """Compatibility wrapper: enforces all declared test-only fault features."""
     return fault_feature_violations(source)
@@ -1709,9 +1885,13 @@ def main():
     root = Path(__file__).resolve().parents[1]
     if "--retired-names" in sys.argv[1:]:
         return retired_names_main(root)
-    files = production_files(root, include_sdk="--skip-sdk" not in sys.argv[1:])
+    include_sdk = "--skip-sdk" not in sys.argv[1:]
+    files = production_files(root, include_sdk=include_sdk)
     failures = 0
     for relative, line, reason in source_findings(root, files):
+        print(f"{relative}:{line}: {reason}")
+        failures += 1
+    for relative, line, reason in panic_boundary_violations(root, include_sdk=include_sdk):
         print(f"{relative}:{line}: {reason}")
         failures += 1
     for name in RETIRED_PACKAGES:

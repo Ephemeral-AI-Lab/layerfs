@@ -110,12 +110,17 @@ impl Calls {
             on_batch.create_threadsafe_function(0, move |_: ThreadSafeCallContext<()>| {
                 let messages = from_callback
                     .upgrade()
-                    .map(|delivery| delivery.lock().unwrap().take_batch())
+                    .map(|delivery| {
+                        delivery
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take_batch()
+                    })
                     .unwrap_or_default();
                 Ok(vec![messages])
             })?;
         wake.unref(&env)?;
-        delivery.lock().unwrap().wake = Some(wake);
+        delivery.lock().unwrap_or_else(|e| e.into_inner()).wake = Some(wake);
         let control = Arc::new(Control::default());
 
         // Node runs cleanup hooks in reverse registration order. Take the
@@ -125,7 +130,7 @@ impl Calls {
             (Arc::clone(&delivery), Arc::clone(&control)),
             |(delivery, control)| {
                 control.close();
-                let mut delivery = delivery.lock().unwrap();
+                let mut delivery = delivery.lock().unwrap_or_else(|e| e.into_inner());
                 delivery.messages.clear();
                 drop(delivery.wake.take());
             },
@@ -144,7 +149,7 @@ impl Calls {
     /// Keep the environment alive until its last outstanding call settles.
     #[napi]
     pub fn active(&self, env: Env, active: bool) -> napi::Result<()> {
-        if let Some(wake) = &mut self.delivery.lock().unwrap().wake {
+        if let Some(wake) = &mut self.delivery.lock().unwrap_or_else(|e| e.into_inner()).wake {
             if active {
                 wake.refer(&env)?;
             } else {
@@ -179,19 +184,31 @@ impl Calls {
         let run = move || {
             let mut send = |event| {
                 if events {
-                    delivery.lock().unwrap().send(&id, true, event);
+                    delivery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .send(&id, true, event);
                 }
             };
-            let answer = crate::call_json_cancellable(
-                root.as_deref(),
-                scope.as_deref(),
-                &name,
-                &thread_args,
-                &mut send,
-                layerfs_api::Client::Node,
-                cancel,
-            );
-            delivery.lock().unwrap().send(&id, false, answer);
+            // the library answers a panic in a call itself; this guard keeps
+            // the answer coming for anything else on this thread, as a call
+            // that never answers never settles in Node
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::call_json_cancellable(
+                    root.as_deref(),
+                    scope.as_deref(),
+                    &name,
+                    &thread_args,
+                    &mut send,
+                    layerfs_api::Client::Node,
+                    cancel,
+                )
+            }))
+            .unwrap_or_else(|_| layerfs_api::dispatch::unknown_panic_json(&name, &thread_args));
+            delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(&id, false, answer);
         };
         let error = if is_cancel {
             (!self.control.submit(run))
