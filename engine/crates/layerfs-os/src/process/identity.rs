@@ -54,10 +54,12 @@ impl LocalProcess {
     /// reason (a permission refusal, a boot id that cannot be read) proves
     /// nothing, so it is false, where [`Self::alive`] would also be false:
     /// what deletes a process's state on its absence asks this, never
-    /// `!alive()`.
+    /// `!alive()`. A read that answers no such process is checked once
+    /// more by signal 0 ([`absent`]): macOS's read also answers it when the
+    /// call failed without an error number, which proves nothing.
     pub fn gone(self) -> bool {
         match stat(self.pid) {
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            Err(error) => error.kind() == io::ErrorKind::NotFound && absent(self.pid),
             Ok(stat) if stat.start != self.start || stat.ended() => true,
             Ok(_) => self
                 .boot
@@ -80,6 +82,18 @@ impl LocalProcess {
             Err(errno) => Err(errno.into()),
         }
     }
+}
+
+/// Whether this kernel answers that no process has id `id`: signal 0
+/// (`kill(id, 0)`, which delivers nothing) refused `ESRCH`. A process of
+/// another user (`EPERM`) or a zombie exists.
+fn absent(id: u32) -> bool {
+    pid(id).is_ok_and(|id| {
+        matches!(
+            nix::sys::signal::kill(id, None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    })
 }
 
 /// What this kernel says of one process.

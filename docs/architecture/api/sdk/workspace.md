@@ -204,10 +204,15 @@ another. A host daemon that died without the marker is lost as in a
 Sandbox: the next start of its Store first clears the mount points its
 Workspace records name (macOS `umount -f`), then
 removes the folders of those in its mount home; a `--path` folder stays.
-Until then each Workspace record of its Store it left keeps that Store
-held: Store calls refuse `InUse`, naming the Workspaces, with the fix
-`layerfs workspace unmount host:<name>`, which forgets each (see
-[`workspace.unmount`](#workspaceunmount)).
+A gone daemon (lost or ended) whose Workspace records of its Store are
+left keeps that Store held through them: Store calls refuse `InUse`,
+naming the Workspaces, with the fix `layerfs workspace unmount
+host:<name>`, which forgets each (see
+[`workspace.unmount`](#workspaceunmount)); and while such a Workspace's
+overlay is left, the next mount from its Store refuses `InUse` the same
+way before it reclaims anything, so no mount deletes changes no Commit
+took. In any Sandbox, a placement that cannot prove the recorded daemon's
+process gone refuses `Busy` and reclaims nothing.
 
 The caller reads no Store: it sends the project and Branch names and the
 daemon finds the Branch as it binds. The mount binds the whole root without
@@ -541,7 +546,9 @@ folder still holds the Workspace's overlay
 changes no Commit took, which no call can take any more: without
 `--discard` (or `--force`) it refuses `Dirty`, saying the daemon is gone,
 naming the overlay (`overlay`), with the `fix` `layerfs workspace unmount
-<sandbox>:<name> --discard`; with it, the overlay and its journal files go
+<sandbox>:<name> --discard` (the refusal carries `daemonGone: true`, so
+the unmount keeps that fix rather than naming `workspace commit`); with
+it, the overlay and its journal files go
 with the records. An overlay that is gone or empty needs no flag. On a
 process Sandbox (every macOS one, and the host environment on Linux, the
 rule the next placement uses) its mount point, if this kernel's mount
@@ -558,7 +565,8 @@ discarded), the unmount record and lease beside its record
 with any command record, and last its record go, and it answers
 `unmounted`. The mount folder itself stays (a host `--path` folder is the
 caller's), and so does the gone daemon's own record: the next placement of
-its Store reclaims it, and in the host environment a Store call does once
+its Store reclaims it (refused `InUse` while another of its Workspaces
+keeps its overlay), and in the host environment a Store call does once
 no Workspace record of that Store is left ([sandboxes](../../control/sandboxes/README.md)).
 On a PostgreSQL Store the mount rows the dead daemon held stay until
 `layerfs store repair-mount-holders` clears them. It never removes a

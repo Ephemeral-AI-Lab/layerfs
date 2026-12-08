@@ -504,7 +504,9 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 }
 
 /// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
-/// (`Dirty`): committing them is the fix that keeps them. A write refused at
+/// (`Dirty`): committing them is the fix that keeps them, replacing any fix
+/// the refusal brought, except one marked `daemonGone` (an orphan's overlay,
+/// which no Commit can take: its own `--discard` fix stays). A write refused at
 /// write-out that no Commit has reported (phase `unmount:writeback`): the
 /// Commit reports it, and the unmount can follow; discard drops it. A
 /// process that holds the mount (`Busy` at phase `unmount:kernel`): see
@@ -513,13 +515,14 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
-    // an orphan's `Dirty` (its daemon is gone) brings its own fix: no
-    // Commit can take its changes any more
-    if refusal.code == "Dirty" && refusal.detail.get_text("fix").is_none() {
-        return with_fix(refusal, commit);
+    // an orphan's `Dirty` (its daemon is gone, marked so) keeps its own
+    // fix: no Commit can take its changes any more
+    let gone = (refusal.detail).get_bool(layerfs_sandbox::record::discovery::DAEMON_GONE);
+    if refusal.code == "Dirty" && gone {
+        return refusal;
     }
     if refusal.code == "Dirty" {
-        return refusal;
+        return with_fix(refusal, commit);
     }
     match refusal.detail.get_text("phase") {
         Some("unmount:writeback") => {

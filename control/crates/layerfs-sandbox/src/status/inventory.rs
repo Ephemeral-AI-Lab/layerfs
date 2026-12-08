@@ -6,6 +6,7 @@
 //! keeps each Sandbox at `sandbox/<name>/`: a Sandbox by name is one read;
 //! only the relationships (by machine, Store or project) list `sandbox/*`.
 use crate::record::built_ins::is_host;
+use crate::record::WorkspaceRecord;
 use crate::status::state::remove_fix;
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, with_next};
@@ -315,14 +316,15 @@ fn listed(names: &[String]) -> SdkValue {
 /// each of `sandboxes`, then `last` when there is one, joined by `&&`. The
 /// host environment is never removed, so it has no remove step: what frees
 /// it is said instead. A host daemon (of Store `store`, or of any Store
-/// when `None`) that was lost holds only through the Workspace records it
-/// left ([`lost_keeping`]): the message names them (next field
+/// when `None`) that is gone holds only through the Workspace records it
+/// left ([`left_behind`]): the message names them (next field
 /// `workspaces`) and the fix unmounts each, `layerfs workspace unmount
-/// host:<name>`, which forgets it. A host daemon that runs, or is not
-/// proven gone, adds [`HOST_NOTE`] and no `last` step (it would be
-/// refused too); a fix that would only have `last` then is none.
+/// host:<name>`, which forgets it (no fix when one has no name to unmount
+/// it by). A host daemon that runs, or is not proven gone, adds
+/// [`HOST_NOTE`] and no `last` step (it would be refused too); a fix that
+/// would only have `last` then is none.
 ///
-/// [`lost_keeping`]: crate::record::built_ins::lost_keeping
+/// [`left_behind`]: crate::record::built_ins::left_behind
 fn then(
     home: &Path,
     store: Option<&str>,
@@ -336,10 +338,13 @@ fn then(
     } else {
         (Vec::new(), false)
     };
-    let (mut refusal, unmounts) = kept_by_lost(refusal, &kept);
+    let (mut refusal, unmounts) = kept_by_gone(refusal, &kept);
     if live {
         refusal.message.push_str(HOST_NOTE);
     }
+    let Some(unmounts) = unmounts else {
+        return refusal;
+    };
     let removes = (sandboxes.iter())
         .filter(|s| !is_host(s))
         .map(|s| remove_fix(s));
@@ -354,26 +359,44 @@ fn then(
     with_fix(refusal, steps.join(" && "))
 }
 
-/// `refusal` naming the Workspaces each lost host daemon of `kept` left
-/// (its Store, their names): in the message and the next field
-/// `workspaces` (`host:<name>`), with the unmount of each, which forgets
-/// it (`layerfs workspace unmount host:<name>`), as the steps returned.
-fn kept_by_lost(refusal: SdkRefusal, kept: &[(String, Vec<String>)]) -> (SdkRefusal, Vec<String>) {
+/// `refusal` naming the Workspaces each gone host daemon of `kept` left
+/// (its Store, their records): in the message and the next field
+/// `workspaces` (`host:<name>`, or `host:<id>` for one with no name), with
+/// the unmount of each, which forgets it (`layerfs workspace unmount
+/// host:<name>`), as the steps returned; `None` when one has no name, so
+/// no unmount can name it (the message says how many, and where they are
+/// listed).
+fn kept_by_gone(
+    refusal: SdkRefusal,
+    kept: &[(String, Vec<WorkspaceRecord>)],
+) -> (SdkRefusal, Option<Vec<String>>) {
     let mut refusal = refusal;
-    let mut unmounts = Vec::new();
+    let mut unmounts = Some(Vec::new());
     let mut names = Vec::new();
     for (store, workspaces) in kept {
-        let shown: Vec<String> = workspaces.iter().map(|w| format!("host:{w}")).collect();
+        let shown: Vec<String> = (workspaces.iter())
+            .map(|w| format!("host:{}", w.name().or(w.id()).unwrap_or_default()))
+            .collect();
         refusal.message.push_str(&format!(
-            "; the host environment's daemon of Store {store} was lost and Workspaces \
+            "; the host environment's daemon of Store {store} is gone and Workspaces \
              of it remain ({}): unmounting them forgets them",
             shown.join(", ")
         ));
-        for name in workspaces {
-            unmounts.push(format!(
-                "layerfs workspace unmount {}",
-                shell_word(&format!("host:{name}"))
+        let nameless = workspaces.iter().filter(|w| w.name().is_none()).count();
+        if nameless > 0 {
+            refusal.message.push_str(&format!(
+                " ({nameless} of them, named by id, have no name to unmount by: \
+                 `layerfs workspace list --sandbox host`)"
             ));
+            unmounts = None;
+        }
+        for name in workspaces.iter().filter_map(WorkspaceRecord::name) {
+            if let Some(unmounts) = unmounts.as_mut() {
+                unmounts.push(format!(
+                    "layerfs workspace unmount {}",
+                    shell_word(&format!("host:{name}"))
+                ));
+            }
         }
         names.extend(shown);
     }
@@ -384,7 +407,7 @@ fn kept_by_lost(refusal: SdkRefusal, kept: &[(String, Vec<String>)]) -> (SdkRefu
 }
 
 /// `refusal` with the fix that frees each of `sandboxes` ([`then`] with
-/// no last step): each other Sandbox removed, the Workspaces a lost host
+/// no last step): each other Sandbox removed, the Workspaces a gone host
 /// daemon left unmounted, and [`HOST_NOTE`] while a host daemon holds
 /// (the home move's).
 pub fn freed_by(home: &Path, refusal: SdkRefusal, sandboxes: &[String]) -> SdkRefusal {
@@ -392,10 +415,10 @@ pub fn freed_by(home: &Path, refusal: SdkRefusal, sandboxes: &[String]) -> SdkRe
 }
 
 /// What holds through the host environment (its daemon of Store `store`,
-/// or each when `None`): the lost daemons' Stores with the names of the
-/// Workspaces each left, and whether any other daemon of it holds (runs,
-/// or is not proven gone).
-fn host_holders(home: &Path, store: Option<&str>) -> (Vec<(String, Vec<String>)>, bool) {
+/// or each when `None`): the gone daemons' Stores with the Workspace
+/// records each left, and whether any other daemon of it holds (runs, or
+/// is not proven gone).
+fn host_holders(home: &Path, store: Option<&str>) -> (Vec<(String, Vec<WorkspaceRecord>)>, bool) {
     use crate::record::built_ins;
     let Ok(Some(record)) = sandbox(home, layerfs_home::names::HOST_ENVIRONMENT) else {
         return (Vec::new(), true);
@@ -408,13 +431,8 @@ fn host_holders(home: &Path, store: Option<&str>) -> (Vec<(String, Vec<String>)>
         if store.is_some_and(|store| store != held) || !built_ins::holds(home, &record, held) {
             continue;
         }
-        match built_ins::lost_keeping(&directory, held) {
-            Some(workspaces) => {
-                let named = workspaces
-                    .iter()
-                    .filter_map(|w| w.name().map(str::to_owned));
-                kept.push((held.to_owned(), named.collect()));
-            }
+        match built_ins::left_behind(&directory, held) {
+            Some(workspaces) => kept.push((held.to_owned(), workspaces)),
             None => live = true,
         }
     }
@@ -471,8 +489,8 @@ pub fn can_change_machine(home: &Path, name: &str) -> Result<()> {
 /// project's Store rows. The `detail` is spec §10's `{entity: {kind:
 /// "project", name}, phase: null, op: null}`, and `related` lists the
 /// Sandboxes as `{kind, name}`; an unreachable Sandbox is still a live user
-/// and keeps holding. The host environment held through a lost daemon's
-/// Workspaces names them (next field `workspaces`), and when it alone holds
+/// and keeps holding. The host environment held through a gone daemon's
+/// Workspaces of `project` names them (next field `workspaces`), and when it alone holds
 /// the `fix` unmounts them.
 pub fn can_remove_project(home: &Path, project: &str) -> Result<()> {
     let sandboxes = sandboxes_of_project(home, project)?;
@@ -496,13 +514,24 @@ pub fn can_remove_project(home: &Path, project: &str) -> Result<()> {
         ("op", SdkValue::Null),
         ("related", SdkValue::List(related("sandbox", &sandboxes))),
     ]);
-    // the host environment held only through a lost daemon's Workspaces:
-    // their unmount frees it
+    // the host environment held only through a gone daemon's Workspaces
+    // of this project: their unmount frees it
     if sandboxes.iter().any(|s| is_host(s)) {
         let store = project.split_once('/').map_or("", |(store, _)| store);
         let (kept, live) = host_holders(home, Some(store));
-        let (named, unmounts) = kept_by_lost(refusal, &kept);
+        let of_project = |workspaces: &Vec<WorkspaceRecord>| -> Vec<WorkspaceRecord> {
+            (workspaces.iter())
+                .filter(|w| w.qualified().as_deref() == Some(project))
+                .cloned()
+                .collect()
+        };
+        let kept: Vec<_> = (kept.iter())
+            .map(|(store, workspaces)| (store.clone(), of_project(workspaces)))
+            .filter(|(_, workspaces)| !workspaces.is_empty())
+            .collect();
+        let (named, unmounts) = kept_by_gone(refusal, &kept);
         refusal = named;
+        let unmounts = unmounts.unwrap_or_default();
         if !live && sandboxes.len() == 1 && !unmounts.is_empty() {
             refusal = with_fix(refusal, unmounts.join(" && "));
         }

@@ -3,11 +3,11 @@
 //! `workspace mount --host` and never removed. Its daemons run as this
 //! user on this host and end themselves after an idle period (H-5): one
 //! whose process is gone and whose log ends with the daemon's idle marker
-//! has ended, not been lost, and holds its Store no longer. One whose
-//! recorded process is proven gone without that marker was lost: it holds
-//! its Store and machine no longer once no Workspace record of its Store
-//! is left ([`lost`]); until then [`lost_keeping`] names those Workspaces,
-//! whose unmount forgets them.
+//! has ended, not been lost. One whose recorded process is proven gone
+//! without that marker was [`lost`]. A daemon gone either way (or one that
+//! never recorded) holds its Store and machine no longer once no Workspace
+//! record of its Store is left; until then [`left_behind`] names those
+//! Workspaces, whose unmount forgets them.
 use super::SandboxRecord;
 use layerfs_home::names::HOST_ENVIRONMENT;
 use std::path::Path;
@@ -18,17 +18,13 @@ pub fn is_host(name: &str) -> bool {
 }
 
 /// Whether Sandbox `record` (in `home`) holds Store `store`: it records a
-/// daemon of it, which is not a host daemon that [`ended`] itself, that
-/// was [`never_recorded`] or that was [`lost`] with no Workspace record
-/// left.
+/// daemon of it, which is not a host daemon that is gone ([`ended`],
+/// [`never_recorded`] or [`lost`]) with no Workspace record of that Store
+/// left ([`left_behind`]).
 pub fn holds(home: &Path, record: &SandboxRecord, store: &str) -> bool {
     let host = is_host(record.name());
-    let directory = record.dir(home);
     record.daemon_of(store).is_some()
-        && !(host
-            && (ended(&directory, store)
-                || never_recorded(&directory, store)
-                || lost(&directory, store)))
+        && !(host && left_behind(&record.dir(home), store).is_some_and(|kept| kept.is_empty()))
 }
 
 /// Whether Sandbox `record` (in `home`) is the host environment with no
@@ -51,36 +47,48 @@ pub fn never_recorded(directory: &Path, store: &str) -> bool {
 }
 
 /// Whether the host daemon of Store `store` that host folder `directory`
-/// records was lost and holds nothing: [`lost_keeping`] with no Workspace
-/// record of that Store left in the folder. Such a daemon holds its Store
-/// and machine no longer (every in-use check that asks [`holds`] or
-/// [`idle`]: `store upgrade`, `move`, `disconnect`, `remove`, `detach`,
-/// `backup restore`, `project delete`, `machine update`, `stop`, `remove`
-/// and a home move go through), and once its Store is free
-/// [`forget_held_by_none`] reclaims it; its Store's next placement does so
-/// too (`reclaim_daemon`).
+/// records was lost: its record names a process that is proven gone
+/// (`LocalProcess::gone`: no process under its id, or one whose start time
+/// or boot, read without error, differs; any read that fails proves
+/// nothing), its log has no idle marker (it did not [`ended`] itself), the
+/// process its run folder notes (`daemon.process`) is proven gone or none
+/// is noted, and no placement or mount holds the folder's discovery turn
+/// (one non-blocking try, as [`never_recorded`]).
 pub fn lost(directory: &Path, store: &str) -> bool {
-    lost_keeping(directory, store).is_some_and(|kept| kept.is_empty())
+    proven_lost(directory, store) && unturned(directory)
+}
+
+/// [`lost`] without the look at the discovery turn (for a caller that
+/// holds it).
+fn proven_lost(directory: &Path, store: &str) -> bool {
+    crashed(directory, store) && !ended(directory, store) && noted_gone(directory, store)
 }
 
 /// The Workspace records of Store `store` in host folder `directory` when
-/// the host daemon of that Store it records was lost: its record names a
-/// process that is proven gone (`LocalProcess::gone`: no process under its
-/// id, or one whose start time or boot, read without error, differs; any
-/// read that fails proves nothing), the process its run folder notes
-/// (`daemon.process`) is proven gone or none is noted, and no placement or
-/// mount holds the folder's discovery turn (one non-blocking try, as
-/// [`never_recorded`]). `None` when it was not (it runs, it ended idle, or
-/// nothing proves it gone). Each record kept is a Workspace whose daemon
-/// died with uncommitted changes possibly left in its overlay: it holds
-/// the Store until its `workspace unmount` forgets it
+/// the host daemon of that Store it records is gone: it [`ended`] itself,
+/// it [`never_recorded`], or it was [`lost`]. `None` while it runs, or
+/// nothing proves it gone. Each record left is a Workspace whose daemon is
+/// gone, with uncommitted changes possibly left in its overlay: it holds
+/// the Store (every in-use check that asks [`holds`] or [`idle`]: `store
+/// upgrade`, `move`, `disconnect`, `remove`, `detach`, `backup restore`,
+/// `project delete`, `machine update`, `stop`, `remove` and a home move
+/// refuse, naming it) until its `workspace unmount` forgets it
 /// (`discovery::forget_orphan`, which refuses `Dirty` while its overlay is
-/// there, unless `--discard`).
-pub fn lost_keeping(directory: &Path, store: &str) -> Option<Vec<super::WorkspaceRecord>> {
-    let proven = crashed(directory, store) && !ended(directory, store);
-    if !(proven && noted_gone(directory, store) && unturned(directory)) {
+/// there, unless `--discard`); its Store's next placement refuses too while
+/// its overlay is there (`reclaim_daemon`). With none left the daemon holds
+/// nothing, and once its Store is free [`forget_held_by_none`] forgets it.
+pub fn left_behind(directory: &Path, store: &str) -> Option<Vec<super::WorkspaceRecord>> {
+    let gone =
+        ended(directory, store) || never_recorded(directory, store) || lost(directory, store);
+    if !gone {
         return None;
     }
+    of_store(directory, store)
+}
+
+/// The Workspace records of Store `store` in Sandbox folder `directory`;
+/// `None` when they cannot be read.
+fn of_store(directory: &Path, store: &str) -> Option<Vec<super::WorkspaceRecord>> {
     let records = super::discovery::workspaces(directory).ok()?;
     Some(
         (records.into_iter())
@@ -118,8 +126,8 @@ fn unturned(directory: &Path) -> bool {
 
 /// Forgets the host environment's daemon of Store `store` once it holds
 /// nothing: it ended itself idle, it never recorded and its process is
-/// gone, or it was lost and no Workspace record of its Store is left
-/// ([`lost`]; a Store call never forgets a Workspace). A lost one is
+/// gone, or it was [`lost`], and no Workspace record of its Store is left
+/// ([`left_behind`]; a Store call never forgets a Workspace). A lost one is
 /// deleted as `reclaim_daemon` deletes a dead daemon: its process group is
 /// ended, the mounts under its run folder are detached, and that folder
 /// goes. Its entry leaves the record, and its folder `daemon/<store>/`
@@ -154,20 +162,17 @@ pub fn forget_held_by_none(
     if !free.map_err(layerfs_home::reply::outcome::failed)? {
         return Ok(());
     }
-    // lost with no Workspace record left, read with the turn held (so
-    // without [`unturned`]'s try, which this process's own lock would fail)
+    // read with the turn held (so without [`unturned`]'s try, which this
+    // process's own lock would fail): gone, with no Workspace record left
     let unkept = |directory: &Path| {
-        crashed(directory, store)
-            && !ended(directory, store)
-            && noted_gone(directory, store)
-            && (super::discovery::workspaces(directory).ok())
-                .is_some_and(|records| records.iter().all(|(_, w)| w.store() != Some(store)))
+        of_store(directory, store).is_some_and(|kept| kept.is_empty())
+            && (ended(directory, store) || dead(directory, store) || proven_lost(directory, store))
     };
     let forgot = (|| {
-        let lost = unkept(&directory);
-        if !(lost || ended(&directory, store) || dead(&directory, store)) {
+        if !unkept(&directory) {
             return Ok(());
         }
+        let lost = proven_lost(&directory, store);
         // a lost daemon is deleted as `reclaim_daemon` deletes one, before
         // the Sandbox lock (its group's end can wait)
         if lost {
@@ -183,8 +188,7 @@ pub fn forget_held_by_none(
         let Some(record) = SandboxRecord::read(home, HOST_ENVIRONMENT)? else {
             return Ok(());
         };
-        let gone = ended(&directory, store) || dead(&directory, store) || unkept(&directory);
-        if record.daemon_of(store).is_none() || !gone {
+        if record.daemon_of(store).is_none() || !unkept(&directory) {
             return Ok(());
         }
         // its run folder `daemon/<store>/` in the environment's: a mount

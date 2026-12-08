@@ -329,10 +329,18 @@ fn nothing_runs(home: &Path) -> Result<()> {
         }
     }
     if !open.is_empty() {
+        // the host environment is never removed: what frees it is added
+        let host = layerfs_home::names::HOST_ENVIRONMENT;
+        let others = open.iter().filter(|name| *name != host).count();
+        let then = match (others, others < open.len()) {
+            (0, _) => "free the host environment, then move the home",
+            (_, true) => "remove the others, free the host environment, then move the home",
+            (_, false) => "remove them, then move the home",
+        };
         let refusal = refused(
             "InUse",
             format!(
-                "host-machine Sandboxes are open: {}; remove them, then move the home",
+                "host-machine Sandboxes are open: {}; {then}",
                 open.join(", ")
             ),
         );

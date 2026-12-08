@@ -534,7 +534,8 @@ pub fn workspace_token(
 /// caller's), and so are any mount rows the daemon left in a PostgreSQL
 /// Store (`layerfs store repair-mount-holders` clears them). The daemon's
 /// own record is not reclaimed here: the next placement of its Store does
-/// that (`reclaim_daemon`), or, in the host environment, a Store call once
+/// that (`reclaim_daemon`, refused while another Workspace keeps its
+/// overlay), or, in the host environment, a Store call once
 /// no Workspace record of that Store is left
 /// (`built_ins::forget_held_by_none`). True when a record went; false when
 /// the Store's daemon runs, or no record of that Store names `path`.
@@ -583,7 +584,7 @@ pub fn forget_orphan(host: &Host, path: &str, discard: bool, force: bool) -> Res
 /// Workspace's changes), when it is there and not empty. The run folder is
 /// the daemon record's, or, with none, `daemon/<store>/` in the
 /// environment's run folder.
-fn overlay_left(
+pub(crate) fn overlay_left(
     directory: &Path,
     store: &str,
     record: &WorkspaceRecord,
@@ -608,9 +609,13 @@ fn overlay_left(
         Err(error) => Err(failed(error)),
     }
 }
+/// The detail field that marks a refusal about a Workspace whose daemon is
+/// gone (an orphan's `Dirty`): its fix is its own, never `workspace
+/// commit`, which no daemon can serve.
+pub const DAEMON_GONE: &str = "daemonGone";
 /// `Dirty`: the overlay `overlay` of Workspace `record` in Sandbox
 /// `sandbox` outlived its daemon, so changes no Commit took may be in it;
-/// the fix forgets it with them (`--discard`).
+/// the fix forgets it with them (`--discard`). Marked [`DAEMON_GONE`].
 fn dirty(sandbox: &str, record: &WorkspaceRecord, overlay: &Path) -> SdkRefusal {
     let name = record.name().or(record.path()).unwrap_or_default();
     let refusal = refused(
@@ -621,11 +626,13 @@ fn dirty(sandbox: &str, record: &WorkspaceRecord, overlay: &Path) -> SdkRefusal 
             overlay.display()
         ),
     );
-    let refusal = layerfs_home::reply::outcome::with_next(
+    let mut refusal = layerfs_home::reply::outcome::with_next(
         refusal,
         "overlay",
         SdkValue::text(overlay.display().to_string()),
     );
+    refusal.detail =
+        layerfs_home::record::file::with_field(refusal.detail, DAEMON_GONE, SdkValue::Bool(true));
     layerfs_home::reply::outcome::with_fix(
         refusal,
         format!(
@@ -661,12 +668,28 @@ fn daemon_runs(host: &Host, directory: &Path, store: &str) -> Result<bool> {
     };
     match crate::record::reopen::recorded_daemon(host, host.sandbox()?, &value)?.reopen() {
         Ok(_) => Ok(true),
-        Err(failure) if failure.container_stopped() => {
-            let process = crate::record::reopen::recorded_process(&value);
-            Ok(process.is_ok_and(|process| !process.gone()))
-        }
+        Err(failure) if failure.container_stopped() => Ok(may_run(&value)),
         Err(failure) => Err(crate::route::daemon::refusal::wire(failure)),
     }
+}
+/// Whether daemon record `value`, found stopped, may still run: it names
+/// a local process that is not proven gone (`LocalProcess::gone`: one that
+/// cannot be looked at is taken to run). A record naming no local process
+/// identity is left to the reopen that found it stopped.
+pub(crate) fn may_run(value: &DaemonRecord) -> bool {
+    crate::record::reopen::recorded_process(value).is_ok_and(|process| !process.gone())
+}
+/// The Workspace records of Store `store` in Sandbox folder `directory`
+/// whose overlay its gone daemon left ([`overlay_left`]): changes no
+/// Commit took may be in them.
+pub(crate) fn kept_overlays(directory: &Path, store: &str) -> Result<Vec<WorkspaceRecord>> {
+    let mut kept = Vec::new();
+    for (_, record) in workspaces(directory)? {
+        if record.store() == Some(store) && overlay_left(directory, store, &record)?.is_some() {
+            kept.push(record);
+        }
+    }
+    Ok(kept)
 }
 /// What must hold before Workspace record `json` (`record`) of a daemon
 /// that no longer runs is forgotten in Sandbox `sandbox`'s folder

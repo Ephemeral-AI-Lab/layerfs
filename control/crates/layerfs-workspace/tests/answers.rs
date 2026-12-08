@@ -280,7 +280,8 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
 
 /// A refused unmount's `fix`: an unreported write-out failure names the
 /// Commit that reports it and the discard that drops it; uncommitted changes
-/// name the Commit; another refusal has none.
+/// name the Commit (also over a fix the refusal brought, unless it is an
+/// orphan's, marked `daemonGone`); another refusal has none.
 #[test]
 fn an_unreported_write_out_refusal_names_commit_and_discard() {
     use layerfs_protocol::sdk::SdkRefusal;
@@ -309,6 +310,28 @@ fn an_unreported_write_out_refusal_names_commit_and_discard() {
     );
     let drain = refused("Failed", "unmount:drain");
     assert_eq!(unmount_fix(drain.clone(), "sb:w", false, true), drain);
+    // a live daemon's Dirty that brings a fix of its own gets the Commit of
+    // the Workspace as called
+    let live = layerfs_home::reply::outcome::with_fix(
+        refused("Dirty", "unmount"),
+        "layerfs workspace commit sb:/abs/w",
+    );
+    assert_eq!(
+        unmount_fix(live, "sb:w", false, true)
+            .detail
+            .get_text("fix"),
+        Some("layerfs workspace commit sb:w")
+    );
+    // an orphan's Dirty (marked `daemonGone`) keeps its own `--discard` fix
+    let mut orphan = refused("Dirty", "unmount");
+    orphan.detail = layerfs_home::record::file::with_field(
+        orphan.detail,
+        layerfs_sandbox::record::discovery::DAEMON_GONE,
+        SdkValue::Bool(true),
+    );
+    let orphan =
+        layerfs_home::reply::outcome::with_fix(orphan, "layerfs workspace unmount sb:w --discard");
+    assert_eq!(unmount_fix(orphan.clone(), "sb:w", false, true), orphan);
 }
 
 /// A process that holds the mount (`Busy` at `unmount:kernel`). Over NFS
