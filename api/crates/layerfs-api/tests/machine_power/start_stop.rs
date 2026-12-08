@@ -154,12 +154,16 @@ fn start_and_stop_a_machine() {
     assert_eq!(record.get_text("state"), Some("stopped"));
     let again = call(&home, "machine.stop", host).unwrap();
     assert_eq!(json(&again), r#"{"unchanged":true}"#);
+    // A build that names no commit (no `LAYERFS_BUILD_COMMIT` when it was
+    // compiled, as in a build without Git) cannot tell which CLI matches it,
+    // and says so before it looks at PATH.
     let refusal = call(&home, "machine.start", host).unwrap_err();
     assert_eq!(refusal.code, "Unavailable", "{}", refusal.message);
-    assert_eq!(
-        refusal.message,
-        "host worker management requires the matching layerfs CLI on PATH"
-    );
+    let expected = match option_env!("LAYERFS_BUILD_COMMIT").filter(|id| !id.is_empty()) {
+        Some(_) => "host worker management requires the matching layerfs CLI on PATH",
+        None => "the SDK build identity is unavailable for host worker management",
+    };
+    assert_eq!(refusal.message, expected);
 
     // The lima machine `dev` (start, InUse, stop, a second stop, the start
     // of a stopped one) runs on macOS only: lima needs macOS, and on Linux

@@ -63,10 +63,31 @@ By change kind:
 - **Skip targets that compile to nothing on the platform.** `ci_tests.py`
   detects the Linux-only marker; leave those targets out on macOS instead of
   launching them.
-- **cargo-nextest is optional.** The removed CI pinned 0.9.146, and
-  [.config/nextest.toml](../../.config/nextest.toml) stops a test at 120 s;
-  `ci_tests.py filter` emits filtersets. It runs test binaries in parallel. Use
-  that version if it is installed; installing it is the owner's call.
+- **Run the fast lane with cargo-nextest 0.9.146** (owner, 2026-12-08):
+  `cargo nextest run --workspace --exclude layerfs-node -E "$(python3
+  tools/ci_tests.py filter fast)" --build-jobs 8`. Every test is its own
+  process and tests of different binaries run at once, so the lane takes about
+  as long as its longest test, not the sum of its binaries:
+  [.config/nextest.toml](../../.config/nextest.toml) stops a test at 120 s, and
+  the `SLOW` list keeps every test of 30 s or more out of the lane. On a Linux
+  Sandbox (14 CPUs) the 4,163 fast tests take 100 to 155 s once built; a
+  change to one crate links only its own test binaries, while one in
+  `layerfs-store-service` relinks about 200 of them (8 min with GNU ld on a
+  LayerFS target, 2026-12-08). rust-lld links one binary 4x faster on ext4
+  but, reading and writing through the FUSE target, made that rebuild 18 min,
+  so Linux targets keep GNU ld.
+  - **Give each binary its own PostgreSQL database.** Binaries that share one
+    collide on advisory locks and fixed ids
+    ([lesson](../lesson/testing/one-database-one-test-binary.md)). A target
+    runner can append ` dbname=lfs_<binary id>` to
+    `LAYERFS_TEST_POSTGRES_URL` (`NEXTEST_ATTEMPT_ID` names the binary), with
+    the databases made beforehand.
+  - **Tests of one binary that share fixed ids in its database** run one at a
+    time in the `one-at-a-time` test group (`write_round_trips`); add a binary
+    there, not to a global lock, when its tests collide only across processes.
+  - **Cap build jobs** (`--build-jobs 8` on a 12 GiB Docker VM): nextest builds
+    with every CPU by default, and as many parallel links of 130 MB test
+    binaries ran the linker out of memory.
 
 ## 5. Keep caches warm
 

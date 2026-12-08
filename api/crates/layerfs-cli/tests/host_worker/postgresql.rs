@@ -90,6 +90,8 @@ fn held_session_serves_later_reads_without_a_login() {
 fn rotation_retires_old_sessions_and_refuses_the_old_revision() {
     let Some(server) = server() else { return };
     let mut db = Db::new(&server, "rot");
+    // asked before any session of the role, whose backends are counted
+    let checks_passwords = db.checks_passwords();
     let home = connected(&db, db.at());
     let path = &home.paths.home;
     ok(path, READ);
@@ -127,13 +129,22 @@ fn rotation_retires_old_sessions_and_refuses_the_old_revision() {
     assert_eq!(db.backends(), new_backends);
 
     // The current revision with another password never reaches a held
-    // session: it dials its own login, which the server refuses.
-    let wrong = raw(&home, &new_revision, "not-the-password");
-    assert!(wrong.get("error").is_some(), "{wrong:?}");
-    // a refused login never names the password it sent
-    let said = layerfs_home::json::print(&wrong);
-    assert!(!said.contains("not-the-password"), "{said}");
-    assert_eq!(db.settle(0).len(), 0, "the held session was retired");
+    // session: it dials its own login, which the server refuses. A server
+    // that trusts every login lets that one in too, so there this part
+    // cannot run.
+    if checks_passwords {
+        let wrong = raw(&home, &new_revision, "not-the-password");
+        assert!(wrong.get("error").is_some(), "{wrong:?}");
+        // a refused login never names the password it sent
+        let said = layerfs_home::json::print(&wrong);
+        assert!(!said.contains("not-the-password"), "{said}");
+        assert_eq!(db.settle(0).len(), 0, "the held session was retired");
+    } else {
+        eprintln!(
+            "NOT_RUN: the wrong-password case: the server lets any password in (trust auth); \
+             it needs one that authenticates by password (SCRAM)"
+        );
+    }
     ok(path, READ);
     assert_eq!(db.settle(1).len(), 1);
 

@@ -1,8 +1,9 @@
-# nextest profiles for the non-blocking GitHub CI. Selection lives in
-# tools/ci_tests.py; this file only sets how a selected test runs.
+# nextest profiles. Selection lives in tools/ci_tests.py (`filter fast|nightly`);
+# this file only sets how a selected test runs. Every test is its own process,
+# and tests of different binaries run at once (docs/general/test-speed.md).
 
-[profile.ci]
-# Every test is its own process. Report all failures; never retry one.
+[profile.default]
+# Report all failures; never retry one.
 fail-fast = false
 retries = 0
 # The repository's 2-minute ceiling, per test: warn every 30 s, kill at 120 s.
@@ -11,3 +12,45 @@ failure-output = "immediate-final"
 success-output = "never"
 status-level = "fail"
 final-status-level = "slow"
+
+# The removed GitHub CI's name for the same settings.
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 4 }
+failure-output = "immediate-final"
+success-output = "never"
+status-level = "fail"
+final-status-level = "slow"
+
+# Tests of one binary that share fixed ids in its one PostgreSQL database run
+# one at a time; other binaries still run beside them.
+[test-groups]
+one-at-a-time = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(layerfs-store-service::write_round_trips)'
+test-group = 'one-at-a-time'
+
+[[profile.ci.overrides]]
+filter = 'binary_id(layerfs-store-service::write_round_trips)'
+test-group = 'one-at-a-time'
+
+# Tests that cap this user's thread count (`thread_limit_*`) run alone: other
+# test processes beside them would count against the cap.
+[[profile.default.overrides]]
+filter = 'test(/thread_limit/)'
+threads-required = 'num-test-threads'
+
+# A test that reads a machine-wide figure (free disk space) twice runs alone too.
+[[profile.default.overrides]]
+filter = 'binary_id(layerfs-api::inspect) & test(=stats::a_worker_answers_its_machine_s_space_and_writes_nothing)'
+threads-required = 'num-test-threads'
+
+[[profile.ci.overrides]]
+filter = 'test(/thread_limit/)'
+threads-required = 'num-test-threads'
+
+[[profile.ci.overrides]]
+filter = 'binary_id(layerfs-api::inspect) & test(=stats::a_worker_answers_its_machine_s_space_and_writes_nothing)'
+threads-required = 'num-test-threads'

@@ -25,9 +25,18 @@ use std::time::{Duration, Instant};
 
 static HOMES: AtomicUsize = AtomicUsize::new(0);
 
+/// A scratch folder in the temporary folder, or in `/tmp` when that is
+/// under `/layerfs/home`, as in a LayerFS Sandbox whose `TMPDIR` is in its
+/// home: where this process stands in for a namespaces Sandbox's init, its
+/// root is this host's `/`, and a path there under `/layerfs/home` names
+/// that Sandbox's home, not the run folder or the Workspace mounts in it.
 fn tempdir(tag: &str) -> PathBuf {
     let sequence = HOMES.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let mut base = std::env::temp_dir();
+    if base.starts_with(layerfs_sandbox::SANDBOX_HOME) {
+        base = PathBuf::from("/tmp");
+    }
+    let dir = base.join(format!(
         "lfs-sfiles-{tag}-{}-{sequence}",
         std::process::id()
     ));

@@ -128,6 +128,24 @@ fn has_fusermount3() -> bool {
     true
 }
 
+/// Why this user cannot open `/dev/fuse` (missing, or a container that does not
+/// pass it through or lets only root open it), or None when it can. fusermount3
+/// opens it as the calling user, so an unprivileged host mount needs exactly
+/// this; opening it and closing the descriptor at once mounts nothing.
+#[cfg(target_os = "linux")]
+fn fuse_unopenable() -> Option<String> {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse");
+    opened.err().map(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fuse_unopenable() -> Option<String> {
+    None
+}
+
 #[test]
 fn workspace_exec_answers_on_root_exit_reports_output_held_and_cancel_ends_descendant() {
     if cfg!(target_os = "linux") && nix::unistd::Uid::effective().is_root() {
@@ -136,6 +154,10 @@ fn workspace_exec_answers_on_root_exit_reports_output_held_and_cancel_ends_desce
     }
     if cfg!(target_os = "linux") && !has_fusermount3() {
         eprintln!("NOT_RUN: fusermount3 is not installed for unprivileged host FUSE mounts");
+        return;
+    }
+    if let Some(why) = fuse_unopenable() {
+        eprintln!("NOT_RUN: this user cannot open /dev/fuse for a host FUSE mount: {why}");
         return;
     }
     let Some(daemon) = daemon_path() else {

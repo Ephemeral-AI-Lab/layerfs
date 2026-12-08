@@ -57,6 +57,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
         mount = ci_tests.mount_targets(self.meta)
         self.assertIn(("layerfs-sandbox", "kernel_application"), mount)
         self.assertIn(("layerfs-sandbox", "observed_application"), mount)
+        self.assertIn(("layerfs-inspect", "doctor_747"), mount)
         self.assertIn(("layerfs-daemon", "unmount", "forced_unavailable"), mount)
         self.assertIn(("layerfs-daemon", "unmount_stalled"), mount)
         self.assertIn(("layerfs-daemon", "daemon_fault_fuse"), mount)

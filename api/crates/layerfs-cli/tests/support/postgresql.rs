@@ -126,6 +126,18 @@ impl Db {
             .unwrap();
     }
 
+    /// Whether the server refuses this role a wrong password. A server
+    /// that trusts every login (as the lab's `test-pg` does) lets any
+    /// password in, so a case that needs a refused login cannot run there.
+    pub fn checks_passwords(&self) -> bool {
+        let mut config = self.admin.clone();
+        config
+            .user(&self.name)
+            .password("not-the-password")
+            .dbname(&self.name);
+        config.connect(NoTls).is_err()
+    }
+
     pub fn generation(&self) -> i64 {
         let mut config = self.admin.clone();
         config.dbname(&self.name);

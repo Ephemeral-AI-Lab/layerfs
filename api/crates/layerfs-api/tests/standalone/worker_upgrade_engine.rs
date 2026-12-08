@@ -307,6 +307,14 @@ fn needs_w1_a_schema_version_1_backup_is_refused_by_name() {
     let failure =
         layerfs_store::backup::copy::load(&driver, "old", &destination, identity.cursor_key)
             .unwrap_err();
+    // A load installs as the daemons' user (uid 0 on Linux) and checks that
+    // before it reads the copy's format: under another user it never
+    // reaches the refusal this case is about.
+    if failure.cause.contains("must run as user") {
+        eprintln!("NOT_RUN: {}", failure.cause);
+        assert!(!destination.exists());
+        return;
+    }
     assert!(
         failure.cause.contains("schema version 1"),
         "{}",

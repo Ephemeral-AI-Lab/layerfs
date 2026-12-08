@@ -6,8 +6,8 @@
 //! what it is not given, and is refused (nothing written) when the new
 //! values reach another Store; `store.get` and `store.list` answer the
 //! address, user, password times and attached machines; `store.doctor`
-//! checks from this computer, then from each attached machine, and not
-//! from them when this computer was not let in. Needs
+//! checks from this computer, and from an attached machine only when
+//! `--machine` names it. Needs
 //! LAYERFS_TEST_POSTGRES_URL (an admin URL of a trust-auth server, in
 //! postgres:// form); each test makes and drops its own databases.
 use layerfs_api::home::{self, paths};
@@ -321,10 +321,11 @@ fn connect_checks_and_saves_the_login_and_a_reconnect_keeps_what_it_is_not_given
     std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// The doctor checks from this computer, then from each attached machine
-/// (here stopped lima machines, which wait, and `native`, attached like any
-/// other machine and refused until it is), or from `--machine` alone;
-/// when this computer is not let in, no machine is checked. `store.get`
+/// The doctor checks the Store from this computer, and an attached
+/// machine's reach only when `--machine` names it (here lima machines that
+/// are not running, and `native`, attached like any other machine and
+/// refused until it is); a bare doctor walks no reach, and when this
+/// computer is not let in, the Store fails `store.connection`. `store.get`
 /// answers each attached machine as a row with its reach.
 #[cfg(feature = "machine")]
 #[test]
@@ -363,29 +364,28 @@ fn the_doctor_checks_attached_machines_only_after_this_computer() {
     let record = home::read_record(&path).unwrap().unwrap();
     let attached = SdkValue::List(vec![t("dev"), t("lab")]);
     home::write_record(&path, &home::with_field(record, "attached", attached)).unwrap();
-    // the machines `store.connection` was checked from (the tree's rows)
-    let froms = |report: &SdkValue| {
-        let checks = report.get("tree").and_then(|tree| tree.get("checks"));
-        let Some(SdkValue::List(rows)) = checks else {
-            panic!("{report:?}");
-        };
-        let from = rows
-            .iter()
-            .filter(|row| row.get_text("check") == Some("store.connection"));
-        let mut found: Vec<String> = from
-            .filter_map(|row| row.get_text("from").map(str::to_owned))
-            .collect();
-        found.sort();
-        found
+    // the reaches the doctor walked, by id (its `store_reaches` nodes): it
+    // checks the Store from this computer, and an attached machine's reach
+    // only when `--machine` names it; each machine's own doctor checks the
+    // reaches attached to it (layerfs-project#227)
+    let reaches = |report: &SdkValue| -> Vec<String> {
+        match report.get("store_reaches") {
+            Some(SdkValue::List(nodes)) => (nodes.iter())
+                .filter_map(|node| node.get_text("id").map(str::to_owned))
+                .collect(),
+            None => Vec::new(),
+            Some(other) => panic!("{other:?}: {report:?}"),
+        }
     };
     let report = long(&home, "store.doctor", &[("store", t("pg"))]);
-    assert_eq!(froms(&report), ["dev", "lab"], "{report:?}");
+    assert_eq!(report.get_text("status"), Some("ok"), "{report:?}");
+    assert_eq!(reaches(&report), Vec::<String>::new(), "{report:?}");
     let report = long(
         &home,
         "store.doctor",
         &[("store", t("pg")), ("machine", t("lab"))],
     );
-    assert_eq!(froms(&report), ["lab"], "{report:?}");
+    assert_eq!(reaches(&report), ["store_reach:pg@lab"], "{report:?}");
     // `native` is an ordinary machine: not attached, it is refused
     let on_native = [
         ("store", t("pg")),
@@ -416,7 +416,7 @@ fn the_doctor_checks_attached_machines_only_after_this_computer() {
         Some(&SdkValue::List(vec![t("dev"), t("lab")]))
     );
     // attached like any machine, checked from it (it shares this host's
-    // loopback), then checked by the doctor with the others
+    // loopback), then checked by the doctor when `--machine` names it
     let attached = long(&home, "store.attach", &on_native);
     assert_eq!(
         attached.get_text("outcome"),
@@ -426,18 +426,19 @@ fn the_doctor_checks_attached_machines_only_after_this_computer() {
     assert!(attached.get_int("latency_ms").is_some(), "{attached:?}");
     let again = long(&home, "store.attach", &on_native);
     assert_eq!(again.get_text("outcome"), Some("checked"), "{again:?}");
+    // named, this computer's own machine is walked as a reach too; it
+    // reaches the Store (whether or not the machine's own checks let it be
+    // probed, it is never a failed connection)
     let report = long(&home, "store.doctor", &on_native);
-    assert_eq!(
-        froms(&report),
-        [layerfs_home::names::HOST_MACHINE],
-        "{report:?}"
-    );
+    let native = format!("store_reach:pg@{}", layerfs_home::names::HOST_MACHINE);
+    assert_eq!(reaches(&report), [native], "{report:?}");
+    let Some(SdkValue::List(walked)) = report.get("store_reaches") else {
+        panic!("{report:?}");
+    };
+    assert_ne!(walked[0].get_text("status"), Some("error"), "{report:?}");
+    // unnamed, no machine's reach is walked, the caller's own included
     let report = long(&home, "store.doctor", &[("store", t("pg"))]);
-    assert_eq!(
-        froms(&report),
-        ["dev", "lab", layerfs_home::names::HOST_MACHINE],
-        "{report:?}"
-    );
+    assert_eq!(reaches(&report), Vec::<String>::new(), "{report:?}");
     let got = long(&home, "store.get", &[("store", t("pg"))]);
     let Some(SdkValue::List(rows)) = got.get("machines") else {
         panic!("{got:?}");
@@ -452,11 +453,17 @@ fn the_doctor_checks_attached_machines_only_after_this_computer() {
     );
     let detached = long(&home, "store.detach", &on_native);
     assert_eq!(detached.get_text("outcome"), Some("detached"));
-    // this computer not let in (its password forgotten): no machine is
-    // checked, since each would only repeat it
+    // this computer not let in (its password forgotten): the Store fails
+    // its connection from here, and no machine's reach is walked
     std::fs::remove_file(password_file(&home, "pg").unwrap()).unwrap();
     let report = long(&home, "store.doctor", &[("store", t("pg"))]);
-    assert_eq!(froms(&report), Vec::<String>::new(), "{report:?}");
+    assert_eq!(report.get_text("status"), Some("error"), "{report:?}");
+    assert_eq!(
+        report.get_text("check"),
+        Some("store.connection"),
+        "{report:?}"
+    );
+    assert_eq!(reaches(&report), Vec::<String>::new(), "{report:?}");
     std::fs::remove_dir_all(&home).unwrap();
 }
 

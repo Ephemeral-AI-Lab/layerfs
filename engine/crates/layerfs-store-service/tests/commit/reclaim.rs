@@ -772,10 +772,14 @@ fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
         .unwrap()
         .unwrap();
     assert!(stopped.is_no_space(), "{stopped:?}");
-    // The capture that was waiting, then one that arrives afterwards.
-    for answered in [waiting, commit_elsewhere(&workspace)] {
-        let refused = answer(&workspace, &answered);
-        assert_eq!(refused.phase, CommitPhase::Capture);
+    // The capture that was waiting, then one that arrives afterwards. The
+    // later one starts only once the first has answered: started while the
+    // first still holds the Workspace's Commit admission (a slow wake under
+    // a loaded run), it is refused `InFlight` at admission, not at capture.
+    let first = answer(&workspace, &waiting);
+    let later = answer(&workspace, &commit_elsewhere(&workspace));
+    for refused in [first, later] {
+        assert_eq!(refused.phase, CommitPhase::Capture, "{refused:?}");
         assert!(refused.capture.is_none(), "{refused:?}");
         assert!(refused.locally_settled, "{refused:?}");
         let CommitError::Owner(OwnerError::Unattempted { cause, .. }) = &refused.error else {

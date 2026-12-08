@@ -6,6 +6,9 @@
 //! privileged Linux container's ext4 `/tmp`) and an isolated PostgreSQL
 //! database for the shared Store proof. Missing prerequisites fail the proof.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "../support/postgres_url.rs"]
+mod postgres_url;
 #[path = "../support/store_holders.rs"]
 mod store_holders;
 use layerfs_inspect::doctor::probe::store::mount_holders::REMEDY;
@@ -76,6 +79,9 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
 
     let url = std::env::var("LAYERFS_TEST_POSTGRES_URL")
         .expect("the privileged remedy lane requires an isolated PostgreSQL database");
+    // `store connect` takes a URL, its login given apart: libpq keywords
+    // are read as the same URL
+    let url = postgres_url::as_url(&url);
     let (scheme, rest) = url.split_once("://").expect("a PostgreSQL URL");
     let (login, address) = rest.rsplit_once('@').expect("a PostgreSQL URL with a role");
     let (role, password) = login.split_once(':').unwrap_or((login, "unused"));

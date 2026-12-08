@@ -158,9 +158,32 @@ fn write_machine(home: &Path, name: &str, more: &[(&str, SdkValue)]) {
     write_record(&paths::machine_record(home, name), &SdkValue::Map(fields)).unwrap();
 }
 
+/// A complete Linux bundle of this build in `dir`, all stand-ins, named by
+/// `LAYERFS_BUNDLE`: a worker machine's doctor checks `machine.bundle` before
+/// `machine.provider`, so without one (a host or container with no bundle
+/// installed) it answers the bundle and never reaches the provider.
+fn complete_bundle(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
+        let program = dir.join(name);
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(dir.join(layerfs_machine::IMAGE_ARCHIVE), b"").unwrap();
+    let manifest = format!(
+        r#"{{"version":"{}","platform":"linux-{}","hash":"{}"}}"#,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        "0".repeat(64)
+    );
+    std::fs::write(dir.join("bundle.json"), manifest).unwrap();
+    std::env::set_var("LAYERFS_BUNDLE", dir);
+}
+
 #[test]
 fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
     let f = EnvFixture::new("reads-doctor");
+    complete_bundle(&f.root.join("bundle"));
     let vm = layerfs_machine::vm_name(&f.id, "docker");
 
     // 1. Dead uncertain `machine.create` reads as `broken` `failed`, keeps `op` untouched,

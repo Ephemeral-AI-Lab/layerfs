@@ -10,7 +10,7 @@ running, is what a run spends its time on.
   slow     binaries that take 5 s or more to run (macOS host, 2026-10-23)
   heavy    binaries that take 5 s or more of build CPU (moved by the owner,
            2026-10-23)
-  mount    daemon targets and the control mount targets that are Linux-only (`#![cfg(target_os =
+  mount    daemon targets and the control and doctor mount targets that are Linux-only (`#![cfg(target_os =
            "linux")]`): they mount FUSE and need /dev/fuse, SYS_ADMIN and a
            fresh container each (forced_unavailable needs fusectl unmounted)
   nightly  slow and heavy together (the name of the removed nightly CI run)
@@ -52,6 +52,11 @@ MOUNT_PACKAGE = "layerfs-daemon"
 # kernel_commit, #828).
 CONTROL_PACKAGE = "layerfs-sandbox"
 API_MOUNT_TARGETS = {"kernel_mount_routes", "kernel_application", "observed_application", "kernel_commit"}
+# The doctor's #747 reproduction mounts a Workspace in the kernel through a
+# real daemon `Service` and mounts fusectl as the control mount targets do: it
+# needs /dev/fuse and root, which only the mount lane's container gives.
+INSPECT_PACKAGE = "layerfs-inspect"
+INSPECT_MOUNT_TARGETS = {"doctor_747"}
 
 # (package, test target): run seconds on the macOS host, 2026-10-23.
 SLOW = {
@@ -209,6 +214,32 @@ SLOW = {
     # the cut at each of its 42 server messages (#804), macOS host, 2026-11-25.
     ("layerfs-persistence", "upgrade", "postgresql"): 5.0,
     ("layerfs-persistence", "upgrade", "postgresql_wire"): 12.16,
+    # The fast lane's longest tests under nextest (one process per test, 14 at
+    # once, each binary its own database), Linux Sandbox, 2026-12-08: 30 s or
+    # more each, so the lane's wall time is no longer one sweep's. Faults at
+    # every server message of an acquisition flight, unit and read.
+    ("layerfs-persistence", "postgresql_acquisition", "flights"): 110.1,
+    ("layerfs-persistence", "postgresql_acquisition", "units"): 81.8,
+    ("layerfs-persistence", "postgresql_acquisition", "reads"): 30.2,
+    ("layerfs-persistence", "postgresql_gc", "mark_edges"): 62.7,
+    # Faults at every message of a similar-files and a base-files Commit.
+    ("layerfs-store-service", "commit_fault", "similar_kill"): 76.6,
+    ("layerfs-store-service", "commit_fault", "similar_drop"): 68.3,
+    ("layerfs-store-service", "commit_fault", "base_files_kill"): 70.0,
+    ("layerfs-store-service", "commit_fault", "base_files_drop"): 66.2,
+    ("layerfs-store-service", "history_round_trips", "fault_kill"): 70.1,
+    ("layerfs-store-service", "history_round_trips", "fault_drop"): 67.0,
+    # The host worker's idle, drain and write-queue bounds, waited out.
+    ("layerfs-cli", "host_worker", "idle"): 70.1,
+    ("layerfs-cli", "host_worker", "drain"): 61.0,
+    ("layerfs-cli", "host_worker_writes", "queue"): 35.7,
+    ("layerfs-cli", "host_worker_load", "calls"): 30.4,
+    ("layerfs-cli", "host_worker_load", "writes"): 30.2,
+    # Faults at every message of a mount and of a named bind: short, but they
+    # lose their race beside other tests under nextest (pass alone), 2026-12-08.
+    ("layerfs-store-service", "mount", "fault_drop"): 3.4,
+    ("layerfs-store-service", "mount", "fault_kill"): 3.4,
+    ("layerfs-store-service", "write_round_trips", "bind_named_fault"): 6.0,
 }
 
 # (package, test target): build CPU seconds in the cold mold build of CI run
@@ -307,7 +338,9 @@ def mount_targets(meta):
     that joins portable and Linux-only modules (#828), each Linux-only module."""
     found = []
     for package, name, source in test_targets(meta):
-        if package == CONTROL_PACKAGE and name in API_MOUNT_TARGETS:
+        if (package == CONTROL_PACKAGE and name in API_MOUNT_TARGETS) or (
+            package == INSPECT_PACKAGE and name in INSPECT_MOUNT_TARGETS
+        ):
             found.append((package, name))
             continue
         if package != MOUNT_PACKAGE:

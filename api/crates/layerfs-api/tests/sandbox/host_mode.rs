@@ -12,8 +12,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn tempdir(tag: &str) -> PathBuf {
-    // short: a macOS host daemon's NFS mount and sockets live under it
-    let dir = PathBuf::from(format!("/tmp/lfs-hm-{tag}-{}", std::process::id()));
+    // macOS: `/tmp`, short, because a host daemon's NFS mount and sockets live
+    // under it. Linux: the test temporary directory, because `/tmp` is often
+    // tmpfs there and the Store refuses a filesystem that does not carry SQLite
+    // locks between kernels (it needs ext4, xfs or btrfs).
+    let base = match cfg!(target_os = "macos") {
+        true => PathBuf::from("/tmp"),
+        false => std::env::temp_dir(),
+    };
+    let dir = base.join(format!("lfs-hm-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();

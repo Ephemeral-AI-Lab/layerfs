@@ -17,7 +17,8 @@ fn advisory_keys_held(admin: &mut postgres::Client) -> i64 {
     admin
         .query_one(
             "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted \
-               AND pid<>pg_backend_pid()",
+               AND pid<>pg_backend_pid() \
+               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
             &[],
         )
         .unwrap()

@@ -330,8 +330,9 @@ mod with_a_store {
     /// its attempt) is refused at open by its version: `store get --with
     /// stats` answers `Unsupported` (raised `OldStore`) with that refusal
     /// as its message and `store upgrade` as its fix (#804: schema 2 has a step), its projects are
-    /// `blocked` by it `outdated`, and its doctor fails `store.schema`
-    /// with the same fix, its project's check waiting on it `outdated`.
+    /// `blocked` by it `outdated`, and its doctor fails `store.format`
+    /// (reason `outdated`) with that refusal as its message and no proven
+    /// remedy, its project `not_checked`, blocked by the Store.
     /// None says `Failed` or Debug text.
     #[test]
     fn an_old_format_store_answers_outdated_with_its_fix() {
@@ -370,17 +371,39 @@ mod with_a_store {
         assert_eq!(got.get("blocked_by"), Some(&by), "{got:?}");
         let row = &items(&ok(&home, "project.list", &[]))[0];
         assert_eq!(row.get("blocked_by"), Some(&by), "{row:?}");
-        let doctor = format!("{:?}", ok(&home, "store.doctor", &[("store", t("shop"))]));
-        let said = [
-            "store.schema",
-            "layerfs store upgrade shop",
-            version,
-            "(\"reason\", Text(\"outdated\"))",
-        ];
-        for said in said {
-            assert!(doctor.contains(said), "{said}: {doctor}");
-        }
-        assert!(!doctor.contains("Text(\"failed\")"), "{doctor}");
+        // the doctor's finding is `store.format` with reason `outdated`; it
+        // names `store upgrade` as a reason, not a remedy, since no proof
+        // test covers that call yet (layerfs-project#227 D6), and the
+        // project under it is not checked, blocked by the Store
+        let report = ok(
+            &home,
+            "store.doctor",
+            &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+        );
+        assert_eq!(report.get_text("status"), Some("error"), "{report:?}");
+        assert_eq!(report.get_text("check"), Some("store.format"), "{report:?}");
+        let message = format!("its file is of an older format: {version}");
+        assert_eq!(report.get_text("message"), Some(message.as_str()));
+        let evidence = report.get("evidence").expect("evidence");
+        assert_eq!(evidence.get_text("reason"), Some("outdated"), "{report:?}");
+        assert!(
+            matches!(report.get("remedy"), None | Some(SdkValue::Null)),
+            "{report:?}"
+        );
+        let why = report.get_text("no_fix_reason").unwrap_or_default();
+        assert!(why.contains("layerfs store upgrade"), "{report:?}");
+        let Some(SdkValue::List(projects)) = report.get("projects") else {
+            panic!("{report:?}");
+        };
+        assert_eq!(projects.len(), 1, "{report:?}");
+        assert_eq!(projects[0].get_text("id"), Some("project:shop/api"));
+        assert_eq!(projects[0].get_text("status"), Some("not_checked"));
+        let blocked = SdkValue::map([("store", t("shop")), ("status", t("error"))]);
+        assert_eq!(projects[0].get("blocked_by"), Some(&blocked), "{report:?}");
+        assert!(
+            !format!("{report:?}").contains("Text(\"failed\")"),
+            "{report:?}"
+        );
         layerfs_api::close_idle(std::time::Duration::ZERO);
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
@@ -600,20 +623,24 @@ mod with_a_store {
             "project.doctor",
             &[("project", t("shop/api")), ("detail", SdkValue::Bool(true))],
         );
-        assert_eq!(report.get("ok"), Some(&SdkValue::Bool(false)), "{report:?}");
-        let findings = match report.get("findings") {
-            Some(SdkValue::List(found)) => found.clone(),
-            other => panic!("{other:?}"),
-        };
-        let found = findings
-            .iter()
-            .find(|found| found.get_text("check") == Some("project.record"))
-            .expect("the record finding");
-        assert_eq!(found.get_text("severity"), Some("error"));
+        // the doctor's finding is `project.manifest`, with no remedy: no
+        // call restores a manifest (Ephemeral-AI-Lab/layerfs#749), and the
+        // delete `project get` names would remove the project, so the
+        // doctor names it only in its reason (layerfs-project#227 D6)
+        assert_eq!(report.get_text("status"), Some("error"), "{report:?}");
         assert_eq!(
-            found.get_text("fix"),
-            Some("layerfs project delete shop/api")
+            report.get_text("check"),
+            Some("project.manifest"),
+            "{report:?}"
         );
+        let message = report.get_text("message").unwrap_or_default();
+        assert!(message.contains("`manifest` is missing"), "{report:?}");
+        assert!(
+            matches!(report.get("remedy"), None | Some(SdkValue::Null)),
+            "{report:?}"
+        );
+        let why = report.get_text("no_fix_reason").unwrap_or_default();
+        assert!(why.contains("project delete"), "{report:?}");
 
         // the read `sandbox.create` makes of the same entry (its
         // `lifecycle::installed`) is `Failed` with that delete, and

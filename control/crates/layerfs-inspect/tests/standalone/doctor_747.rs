@@ -1,5 +1,7 @@
 //! The Ephemeral-AI-Lab/layerfs#747 reproduction gives `workspace.activity`
-//! with `no_fix_reason`; privileged Linux container (a real FUSE mount).
+//! with `no_fix_reason`; privileged Linux container (a real FUSE mount, and
+//! root to mount fusectl): it runs in the mount lane (`tools/ci_tests.py`
+//! `INSPECT_MOUNT_TARGETS`), not the fast tier.
 //!
 //! A real daemon `Service` over an installed Store mounts a Workspace in
 //! the kernel; a file is written through the mount; its Commit meets an
