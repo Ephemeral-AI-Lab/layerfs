@@ -3,12 +3,14 @@
 //! scope, events and the answer are JSON, bytes as `{ "base64": … }`. The
 //! answer is always text: `{ value }` or `{ refused }`, the refusal as
 //! every front end answers it (`{ error, message, fix }` and the fields the
-//! next call needs; `detail` when the call asked for the long form).
-//! Nothing is retried here.
+//! next call needs; `detail` when the call asked for the long form). A panic
+//! is answered too: `{ refused }` with `Unknown`, as what the call changed is
+//! not known. Nothing is retried here.
 use super::call::{asks_detail, call_scoped_controlled, refuse_early, Client};
 use crate::dispatch::{json, Family, Scope};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::fmt::Write as _;
 
 /// One call's outcome, and whether it asked for the long form.
 type Ran = (Outcome, bool);
@@ -76,14 +78,20 @@ pub(crate) fn call_json_controlled(
     events: &mut dyn FnMut(String),
     control: (Client, Option<Arc<AtomicBool>>),
 ) -> String {
-    let answer = match run(families, home, scope, name, args, events, control) {
-        (Ok(value), _) => SdkValue::map([("value", value)]),
-        (Err(refusal), detail) => SdkValue::map([(
-            "refused",
-            crate::dispatch::answer::refusal::value(&refusal, detail),
-        )]),
-    };
-    json::print(&answer)
+    // `call_from`'s guard covers the call's own code alone; the family's
+    // list, the log line and this answer's printing lie outside it, and no
+    // panic may cross the language boundary on this thread
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let answer = match run(families, home, scope, name, args, events, control) {
+            (Ok(value), _) => SdkValue::map([("value", value)]),
+            (Err(refusal), detail) => SdkValue::map([(
+                "refused",
+                crate::dispatch::answer::refusal::value(&refusal, detail),
+            )]),
+        };
+        json::print(&answer)
+    }))
+    .unwrap_or_else(|_| unknown_panic_json(name, args))
 }
 
 /// [`call_json`]'s answer for a call that never ran: refused with `code`
@@ -96,4 +104,50 @@ pub fn not_run(code: &str, message: &str, detail: bool) -> String {
         "refused",
         crate::dispatch::answer::refusal::value(&refusal, detail),
     )]))
+}
+
+/// [`call_json`]'s answer when a panic left a call outside the dispatcher's
+/// own guard, before the call ran or after it: refused `Unknown`, as what
+/// the call changed is not known, in the form `args` ask. Nothing is logged
+/// here. Each step of this answer that reads the arguments or prints falls
+/// back to text written here, so the `refused` wrapper survives a panic of
+/// its own.
+pub fn unknown_panic_json(name: &str, args: &str) -> String {
+    let message = format!("{name} panicked; whether it changed anything is not known");
+    let detail =
+        std::panic::catch_unwind(|| json::parse(args).is_ok_and(|parsed| asks_detail(&parsed)))
+            .unwrap_or(false);
+    std::panic::catch_unwind(|| {
+        let refusal = refused("Unknown", message.as_str());
+        json::print(&SdkValue::map([(
+            "refused",
+            crate::dispatch::answer::refusal::value(&refusal, detail),
+        )]))
+    })
+    .unwrap_or_else(|_| fallback_unknown_json(&message, detail))
+}
+
+/// [`unknown_panic_json`]'s text with no library code: the same characters
+/// `json::print` writes, for a formatter that panicked.
+fn fallback_unknown_json(message: &str, detail: bool) -> String {
+    let mut out = String::from("{\"refused\":{\"error\":\"Unknown\",\"message\":\"");
+    for c in message.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    if detail {
+        out.push_str(",\"fix\":null,\"detail\":null");
+    }
+    out.push_str("}}");
+    out
 }

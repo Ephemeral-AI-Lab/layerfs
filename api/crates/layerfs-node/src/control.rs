@@ -19,6 +19,20 @@ pub(crate) struct Control {
     ready: Condvar,
 }
 
+/// The reserved worker's turn at one job. Dropped when the job returns or
+/// panics, it frees the worker for the next job.
+struct ReservedTurnGuard<'a>(&'a Control);
+
+impl Drop for ReservedTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved_busy = false;
+    }
+}
+
 impl Control {
     pub(crate) fn reserve(self: &Arc<Self>) -> io::Result<()> {
         let control = Arc::clone(self);
@@ -29,7 +43,7 @@ impl Control {
     }
 
     pub(crate) fn submit(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return false;
         }
@@ -51,7 +65,7 @@ impl Control {
     }
 
     pub(crate) fn close(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         state.pending.clear();
         self.ready.notify_one();
@@ -59,25 +73,32 @@ impl Control {
 
     fn run_reserved(&self) {
         loop {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut state = self
                 .ready
                 .wait_while(state, |state| !state.closed && state.pending.is_empty())
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             let Some(job) = state.pending.pop_front() else {
                 return;
             };
             state.reserved_busy = true;
+            let _turn = ReservedTurnGuard(self);
             drop(state);
-            job();
-            self.state.lock().unwrap().reserved_busy = false;
+            // a panicking job ends alone: this worker stays for the next
+            // cancellation, which may have no thread of its own to start
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         }
     }
 
     fn run_one(&self) {
-        let job = self.state.lock().unwrap().pending.pop_front();
+        let job = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .pop_front();
         if let Some(job) = job {
-            job();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         }
     }
 }

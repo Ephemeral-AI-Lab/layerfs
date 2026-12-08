@@ -24,5 +24,5 @@ pub use guard::scope::Scope;
 pub use layerfs_home::json;
 pub use run::call::{asks_detail, call, call_scoped, close, home, Client, DETAIL, WITH};
 pub(crate) use run::call::{call_cli, cli_defers};
-pub use run::call_json::{call_json, not_run};
+pub use run::call_json::{call_json, not_run, unknown_panic_json};
 pub use table::{find, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Redact, Run};

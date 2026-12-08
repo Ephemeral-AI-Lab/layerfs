@@ -8,6 +8,11 @@ from tempfile import TemporaryDirectory
 from check_product_boundary import (
     BARE_SPAWN,
     FUSER_GIT,
+    PANIC_BOUNDARIES,
+    PANIC_ESCAPES,
+    PANIC_MISSING,
+    PANIC_UNGUARDED,
+    PANIC_UNWIRED,
     RETIRED_NAME,
     RETIRED_NAMES,
     RETIRED_PACKAGES,
@@ -16,6 +21,7 @@ from check_product_boundary import (
     fault_feature_violations,
     fuser_source_violations,
     layer_violations,
+    panic_boundary_violations,
     production_files,
     retired_name_findings,
     retired_name_violations,
@@ -1167,6 +1173,312 @@ class BareThreadStart(unittest.TestCase):
             )
             # the rule reads Rust alone
             self.assertEqual(violations(crate / "sql/schema.sql", "std::thread::spawn(|| {});\n"), [])
+
+
+class PanicBoundaryTests(unittest.TestCase):
+    """layerfs-project#217: the work behind each panic boundary runs inside `catch_unwind`, judged
+    in its entry function's body alone."""
+
+    REPOSITORY = Path(__file__).resolve().parents[1]
+    NFS = "engine/crates/layerfs-nfs/src/server.rs"
+    CONNECTION = "api/crates/layerfs-api/src/worker/connection.rs"
+    CALL = "api/crates/layerfs-api/src/dispatch/run/call.rs"
+    CALL_JSON = "api/crates/layerfs-api/src/dispatch/run/call_json.rs"
+    NODE_CALL = "api/crates/layerfs-node/src/call.rs"
+    NODE_CONTROL = "api/crates/layerfs-node/src/control.rs"
+
+    @staticmethod
+    def line(source, needle):
+        """The line of `needle`'s first occurrence in `source`."""
+        return source.count("\n", 0, source.index(needle)) + 1
+
+    # `control.rs` holds two entries; a test that writes `run_reserved` alone keeps this guarded `run_one`
+    RUN_ONE = "fn run_one(&self) {\n    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));\n}\n"
+
+    def findings(self, sources, include_sdk=True):
+        """The findings on a tree of the live entry files with `sources`, by path, replaced. A
+        replaced `control.rs` without its own `fn run_one` gets the guarded `RUN_ONE` after it."""
+        sources = dict(sources)
+        control = sources.get(self.NODE_CONTROL)
+        if control is not None and "fn run_one" not in control:
+            sources[self.NODE_CONTROL] = control + self.RUN_ONE
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, *_ in PANIC_BOUNDARIES:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(sources.get(relative, (self.REPOSITORY / relative).read_text()))
+            return panic_boundary_violations(root, include_sdk=include_sdk)
+
+    @staticmethod
+    def outside(path, line, call, function):
+        """The finding of `call` at `line` of `path`: it runs outside `catch_unwind` in `function`."""
+        return (path, line, PANIC_ESCAPES.format(call=call, function=function))
+
+    def test_the_repository_passes_with_and_without_the_node_binding(self):
+        self.assertEqual(panic_boundary_violations(self.REPOSITORY), [])
+        self.assertEqual(panic_boundary_violations(self.REPOSITORY, include_sdk=False), [])
+
+    def test_skip_sdk_still_reads_the_api_calls_and_leaves_the_node_binding_out(self):
+        # the entry guard of each file is hollowed out, so its work runs outside it
+        hollowed = {}
+        for relative in (self.CONNECTION, self.CALL, self.CALL_JSON, self.NODE_CALL, self.NODE_CONTROL):
+            live = (self.REPOSITORY / relative).read_text()
+            hollowed[relative] = live.replace("catch_unwind(", "unwound(", 1)
+            self.assertNotEqual(hollowed[relative], live, relative)
+        api = [
+            (self.CONNECTION, "|| exchange(server", "exchange(", "serve"),
+            (self.CALL, "args, delivery, &mut log)", "scoped(", "call_from"),
+            (self.CALL_JSON, "match run(families", "run(", "call_json_controlled"),
+            (self.CALL_JSON, "json::print(&answer)", "json::print(", "call_json_controlled"),
+        ]
+        expected = [
+            self.outside(relative, self.line(hollowed[relative], needle), call, function)
+            for relative, needle, call, function in api
+        ]
+        self.assertEqual(self.findings(hollowed, include_sdk=False), expected)
+        expected.append(
+            self.outside(
+                self.NODE_CALL,
+                self.line(hollowed[self.NODE_CALL], "crate::call_json_cancellable("),
+                "call_json_cancellable(",
+                "start",
+            )
+        )
+        expected.append(
+            (
+                self.NODE_CONTROL,
+                self.line(hollowed[self.NODE_CONTROL], "fn run_reserved("),
+                PANIC_UNGUARDED.format(call="job(", function="run_reserved"),
+            )
+        )
+        self.assertEqual(self.findings(hollowed), expected)
+
+    def test_a_missing_file_or_function_fails_closed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(
+                panic_boundary_violations(root, include_sdk=False),
+                [
+                    (relative, 1, PANIC_MISSING.format(function=function))
+                    for relative, function, _, _, node_only in PANIC_BOUNDARIES
+                    if not node_only
+                ],
+            )
+            self.assertEqual(
+                panic_boundary_violations(root),
+                [
+                    (relative, 1, PANIC_MISSING.format(function=function))
+                    for relative, function, _, _, _ in PANIC_BOUNDARIES
+                ],
+            )
+        for source in (
+            "fn connection(stream: TcpStream, shared: &Shared) {}\n",
+            "fn serve_record(shared: &Shared, record: &[u8]) -> io::Result<()>;",
+            "trait Foo { fn serve_record(shared: &Shared) -> io::Result<()>; }\n"
+            "fn unrelated() { catch_unwind(AssertUnwindSafe(|| { answer(); tickets.replied(); })); }\n",
+            "trait Bar { fn run_reserved<J>(&self, job: J) where J: FnOnce() + Send; }\n"
+            "fn other() { std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)); }\n",
+            "struct serve_record;\n",
+            "fn serve_records(shared: &Shared) {}\n",
+        ):
+            fn_name = "run_reserved" if "run_reserved" in source else "serve_record"
+            relative = self.NODE_CONTROL if fn_name == "run_reserved" else self.NFS
+            with self.subTest(source=source):
+                # every other entry is the live file, so this one alone is reported
+                self.assertEqual(
+                    self.findings({relative: source}),
+                    [(relative, 1, PANIC_MISSING.format(function=fn_name))],
+                )
+
+    def test_comments_and_strings_hold_no_catch_unwind(self):
+        serve_record = (
+            "// catch_unwind(AssertUnwindSafe(|| answer(shared, record, &mut tickets)))\n"
+            "/* catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel))) */\n"
+            "fn serve_record(shared: &Shared, record: &[u8], stream: &mut TcpStream) -> io::Result<()> {\n"
+            '    let text = "catch_unwind(AssertUnwindSafe(|| answer(shared, record, &mut tickets)))";\n'
+            '    let raw = r#"catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel)))"#;\n'
+            "    let answered = answer(shared, record, &mut tickets);\n"
+            "    let released = tickets.replied(&shared.kernel);\n"
+            "    send(stream, answered)\n"
+            "}\n"
+        )
+        self.assertEqual(
+            self.findings({self.NFS: serve_record}),
+            [
+                self.outside(self.NFS, 6, "answer(", "serve_record"),
+                self.outside(self.NFS, 7, "tickets.replied(", "serve_record"),
+            ],
+        )
+
+    def test_a_dummy_catch_unwind_beside_the_work_is_refused(self):
+        serve_record = (
+            "fn serve_record(shared: &Shared, record: &[u8], stream: &mut TcpStream) -> io::Result<()> {\n"
+            "    let _ = catch_unwind(|| {});\n"
+            "    let answered = answer(shared, record, &mut tickets);\n"
+            "    let released = catch_unwind(AssertUnwindSafe(|| {}));\n"
+            "    tickets.replied(&shared.kernel);\n"
+            "}\n"
+        )
+        call_json = (
+            "fn run(families: &'static [Family]) -> Ran {\n"
+            "    let outcome = call_scoped_controlled(families);\n"
+            "    (outcome, false)\n"
+            "}\n"
+            "pub(crate) fn call_json_controlled(families: &'static [Family], events: &mut dyn FnMut(String))"
+            " -> String {\n"
+            "    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {}));\n"
+            "    let answer = run(families, home, scope, name, args, events, control);\n"
+            "    json::print(&answer)\n"
+            "}\n"
+        )
+        start = (
+            "pub fn start(&self, request: CallRequest) -> Option<String> {\n"
+            "    let run = move || {\n"
+            "        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {}));\n"
+            "        crate::call_json_cancellable(&name, &args, &mut send)\n"
+            "    };\n"
+            '    let error = (!self.control.submit(run)).then(|| "closed".to_owned());\n'
+            '    Builder::new().name("layerfs-call".into()).spawn(run)\n'
+            "}\n"
+        )
+        run_reserved = (
+            "fn run_reserved(&self) {\n"
+            "    let job = self.next();\n"
+            "    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {}));\n"
+            "    job();\n"
+            "}\n"
+        )
+        self.assertEqual(
+            self.findings(
+                {
+                    self.NFS: serve_record,
+                    self.CALL_JSON: call_json,
+                    self.NODE_CALL: start,
+                    self.NODE_CONTROL: run_reserved,
+                }
+            ),
+            [
+                self.outside(self.NFS, 3, "answer(", "serve_record"),
+                self.outside(self.NFS, 5, "tickets.replied(", "serve_record"),
+                self.outside(self.CALL_JSON, 7, "run(", "call_json_controlled"),
+                self.outside(self.CALL_JSON, 8, "json::print(", "call_json_controlled"),
+                self.outside(self.NODE_CALL, 4, "call_json_cancellable(", "start"),
+                self.outside(self.NODE_CONTROL, 4, "job(", "run_reserved"),
+            ],
+        )
+        # a guard that never runs the job leaves the entry with nothing inside it
+        bare = "fn run_reserved(&self) {\n    let _ = std::panic::catch_unwind(|| {});\n}\n"
+        self.assertEqual(
+            self.findings({self.NODE_CONTROL: bare}),
+            [(self.NODE_CONTROL, 1, PANIC_UNGUARDED.format(call="job(", function="run_reserved"))],
+        )
+
+    def test_the_node_job_runs_inside_catch_unwind_in_either_form(self):
+        for body in (
+            "    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));\n",
+            "    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job()));\n",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.findings({self.NODE_CONTROL: "fn run_reserved(&self) {\n" + body + "}\n"}), [])
+
+    def test_a_helper_thread_s_job_runs_inside_catch_unwind_too(self):
+        live = (self.REPOSITORY / self.NODE_CONTROL).read_text()
+        start = live.index("fn run_one(")
+        guarded = "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));"
+        self.assertIn(guarded, live[start:])
+        bare = live[:start] + live[start:].replace(guarded, "job();", 1)
+        line = bare.count("\n", 0, bare.index("job();", start)) + 1
+        self.assertEqual(
+            self.findings({self.NODE_CONTROL: bare}), [self.outside(self.NODE_CONTROL, line, "job(", "run_one")]
+        )
+        self.assertEqual(self.findings({self.NODE_CONTROL: bare}, include_sdk=False), [])
+
+    def test_only_the_entry_function_is_judged(self):
+        # a guard in another function, or one that takes a closure built outside it, covers nothing
+        serve_record = (
+            "fn serve_record(shared: &Shared, record: &[u8], stream: &mut TcpStream) -> io::Result<()> {\n"
+            "    let work = || answer(shared, record, &mut tickets);\n"
+            "    let answered = catch_unwind(AssertUnwindSafe(work));\n"
+            "    let released = tickets.replied(&shared.kernel);\n"
+            "    send(stream, answered)\n"
+            "}\n"
+            "fn guarded(shared: &Shared, record: &[u8]) {\n"
+            "    catch_unwind(AssertUnwindSafe(|| answer(shared, record, &mut tickets)));\n"
+            "    catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel)));\n"
+            "}\n"
+        )
+        self.assertEqual(
+            self.findings({self.NFS: serve_record}),
+            [
+                self.outside(self.NFS, 2, "answer(", "serve_record"),
+                self.outside(self.NFS, 4, "tickets.replied(", "serve_record"),
+            ],
+        )
+
+    def test_a_test_only_twin_a_generic_signature_and_a_turbofish_guard(self):
+        serve_record = (
+            "fn serve_record<T: Reply>(shared: &Shared, record: T, stream: &mut TcpStream) -> io::Result<()>\n"
+            "where\n"
+            "    T: Reply,\n"
+            "{\n"
+            "    let answered = catch_unwind::<_, ()>(AssertUnwindSafe(|| answer(shared, &record, &mut tickets)));\n"
+            "    let released = catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel)));\n"
+            "    send(stream, answered)\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod checks {\n"
+            "    fn serve_record() {}\n"
+            "}\n"
+        )
+        run_reserved = (
+            "fn run_reserved<J>(&self, job: J)\n"
+            "where\n"
+            "    J: FnOnce() + Send,\n"
+            "{\n"
+            "    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));\n"
+            "}\n"
+        )
+        self.assertEqual(self.findings({self.NFS: serve_record, self.NODE_CONTROL: run_reserved}), [])
+
+    def test_the_helpers_must_hand_the_work_on(self):
+        call_json = (
+            "fn run(families: &'static [Family]) -> Ran {\n"
+            "    let outcome = scoped(families);\n"
+            "    (outcome, false)\n"
+            "}\n"
+            "pub(crate) fn call_json_controlled(families: &'static [Family]) -> String {\n"
+            "    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n"
+            "        let answer = run(families);\n"
+            "        json::print(&answer)\n"
+            "    }))\n"
+            "}\n"
+        )
+        start = (
+            "pub fn start(&self, request: CallRequest) -> Option<String> {\n"
+            "    let run = move || std::panic::catch_unwind(std::panic::AssertUnwindSafe("
+            "|| crate::call_json_cancellable(&name)));\n"
+            '    let taken = (!self.control.submit(run)).then(|| "closed".to_owned());\n'
+            '    Builder::new().name("layerfs-call".into()).spawn(run).err().map(|error| error.to_string()).or(taken)\n'
+            "}\n"
+        )
+        unwired = [
+            (self.CALL_JSON, 1, PANIC_UNWIRED.format(call="call_scoped_controlled(", function="run")),
+            (self.NODE_CALL, 1, PANIC_UNWIRED.format(call="self.control.submit(", function="start")),
+        ]
+        self.assertEqual(
+            self.findings(
+                {
+                    self.CALL_JSON: call_json,
+                    self.NODE_CALL: start.replace("!self.control.submit(run)", "false"),
+                }
+            ),
+            unwired,
+        )
+        self.assertEqual(
+            self.findings({self.NODE_CALL: start.replace(".spawn(run)", ".spawn(|| {})")}),
+            [(self.NODE_CALL, 1, PANIC_UNWIRED.format(call=".spawn(run)", function="start"))],
+        )
 
 
 class LayerBoundaryTests(unittest.TestCase):
