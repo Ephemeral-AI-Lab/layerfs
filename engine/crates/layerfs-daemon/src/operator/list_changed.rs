@@ -129,8 +129,9 @@ fn apfs_changed(
     };
     let limit = page.map_or(ROWS, |p| p.rows);
     let end = start.saturating_add(limit).min(filtered.len());
-    let partial = end < filtered.len();
-    let next = partial.then(|| Position::Inode(end as u64).text());
+    let has_more = end < filtered.len();
+    let partial = has_more && page.is_none();
+    let next = has_more.then(|| Position::Inode(end as u64).text());
     let entries = filtered[start..end]
         .iter()
         .map(|c| {

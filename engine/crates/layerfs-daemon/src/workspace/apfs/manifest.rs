@@ -138,6 +138,29 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
+    /// Highest `(ctime_sec, ctime_nsec)` across all entries in this manifest.
+    pub(crate) fn max_ctime(&self) -> (i64, u32) {
+        let mut best = (0i64, 0u32);
+        for entry in self.entries.values() {
+            let ts = (entry.ctime_sec, entry.ctime_nsec);
+            if ts > best {
+                best = ts;
+            }
+        }
+        best
+    }
+
+    /// True if two or more manifest file entries share the same `apfs_ino`.
+    pub(crate) fn has_hardlinks(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+        for entry in self.entries.values() {
+            if entry.kind == EntryKind::File && !seen.insert(entry.apfs_ino) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn write_file(&self, path: &Path) -> io::Result<()> {
         let mut buf = Vec::with_capacity(64 + self.entries.len() * 80);
         buf.extend_from_slice(MAGIC);

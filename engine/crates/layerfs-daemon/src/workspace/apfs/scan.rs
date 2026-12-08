@@ -5,9 +5,11 @@ use super::{
     manifest::{EntryKind, Manifest, ManifestEntry},
     materialize::join_rel,
 };
-use layerfs_os::process::{read_dir_bulk_into, BulkEntry, BulkEntryKind};
+use layerfs_os::process::{
+    read_dir_bulk_into, search_changed_since, BulkEntry, BulkEntryKind, SearchOutcome,
+};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs::{self, Permissions},
     io,
@@ -17,16 +19,313 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Condvar, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const PARALLEL_SUBDIR_MIN: usize = 2;
 const MAX_SCAN_THREADS: usize = 6;
+const SEARCHFS_MAX_MATCHES: usize = 512;
+const INCREMENTAL_MAX_CHANGED: usize = 128;
 
 pub(crate) struct LiveScan {
     pub(crate) root_mode: u32,
     pub(crate) root_mtime_sec: i64,
     pub(crate) root_mtime_nsec: u32,
     pub(crate) entries: BTreeMap<Vec<u8>, ManifestEntry>,
+}
+
+/// Minimal path-level delta from an APFS `searchfs(2)` incremental scan.
+/// Contains only non-directory additions, modifications, and removals with
+/// `st_nlink == 1` (complex directory/hardlink changes fall back to `scan_live`).
+pub(crate) struct IncrementalDelta {
+    pub(crate) root_mode: u32,
+    pub(crate) root_mtime_sec: i64,
+    pub(crate) root_mtime_nsec: u32,
+    /// Changed entries: `Some(live)` = added/modified, `None` = removed.
+    pub(crate) changed: BTreeMap<Vec<u8>, Option<ManifestEntry>>,
+}
+
+/// Attempts an O(changed) `searchfs(2)` incremental scan against `manifest`
+/// starting from `since = (sec, nsec)`.
+///
+/// Returns:
+/// - `Ok(Some(delta))` when the exact set of changes was captured incrementally,
+/// - `Ok(None)` when the caller must fall back to full parallel `scan_live`
+///   (e.g., clock step backward, overflow, hardlinks, directory create/delete/rename),
+/// - `Err(msg)` on hard I/O or unsupported special-file errors.
+pub(crate) fn scan_incremental(
+    work_dir: &Path,
+    manifest: &Manifest,
+    since: (i64, u32),
+    ignore_macos_fseventsd: bool,
+) -> Result<Option<IncrementalDelta>, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let now_ts = (now.as_secs() as i64, now.subsec_nanos());
+    if now_ts < since || manifest.has_hardlinks() {
+        return Ok(None);
+    }
+
+    let hits = match search_changed_since(work_dir, since.0, since.1, SEARCHFS_MAX_MATCHES) {
+        Ok(SearchOutcome::Hits(h)) => h,
+        Ok(SearchOutcome::Overflow) | Err(_) => return Ok(None),
+    };
+
+    let root_meta = fs::symlink_metadata(work_dir)
+        .map_err(|e| format!("lstat root {}: {e}", work_dir.display()))?;
+    let root_mode = root_meta.mode() & 0o1777;
+    let root_mtime_sec = root_meta.mtime();
+    let root_mtime_nsec = u32::try_from(root_meta.mtime_nsec()).unwrap_or(0);
+
+    // Build `dir_ino -> rel` index (only directories, typically small).
+    let mut dir_ino_to_rel: HashMap<u64, &[u8]> = HashMap::new();
+    dir_ino_to_rel.insert(root_meta.ino(), &[]);
+    for (rel, entry) in &manifest.entries {
+        if entry.kind == EntryKind::Dir {
+            dir_ino_to_rel.insert(entry.apfs_ino, rel.as_slice());
+        }
+    }
+
+    let mut touched_dirs: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut touched_files: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for hit in &hits {
+        if hit.ino == root_meta.ino() {
+            touched_dirs.insert(Vec::new());
+            continue;
+        }
+        if ignore_macos_fseventsd && hit.parent_ino == root_meta.ino() && hit.name == b".fseventsd"
+        {
+            let p = work_dir.join(".fseventsd");
+            if is_macos_fseventsd_dir(&p) {
+                let _ = fs::remove_dir_all(&p);
+                continue;
+            }
+        }
+        let Some(&parent_rel) = dir_ino_to_rel.get(&hit.parent_ino) else {
+            return Ok(None);
+        };
+        let rel = join_rel(parent_rel, &hit.name);
+        match hit.kind {
+            BulkEntryKind::Dir => {
+                // Must be an already-known directory at the same path & inode.
+                match manifest.entries.get(&rel) {
+                    Some(old) if old.kind == EntryKind::Dir && old.apfs_ino == hit.ino => {
+                        touched_dirs.insert(rel);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            BulkEntryKind::File | BulkEntryKind::Symlink => {
+                touched_files.insert(rel);
+            }
+            BulkEntryKind::Other => {
+                return Err(format!(
+                    "unsupported special file at {}",
+                    work_dir.join(OsStr::from_bytes(&rel)).display()
+                ));
+            }
+        }
+    }
+
+    if touched_dirs.is_empty() && touched_files.is_empty() && root_mode == manifest.root_mode {
+        // Caller only enters `scan_incremental` after `volstat` changed; if
+        // `searchfs` saw 0 hits despite a volume modtime change, play it safe.
+        return Ok(None);
+    }
+
+    let mut changed: BTreeMap<Vec<u8>, Option<ManifestEntry>> = BTreeMap::new();
+    let mut covered_dirs: HashSet<Vec<u8>> = HashSet::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut bulk = Vec::new();
+
+    for dir_rel in &touched_dirs {
+        let dir_path = if dir_rel.is_empty() {
+            work_dir.to_path_buf()
+        } else {
+            work_dir.join(OsStr::from_bytes(dir_rel))
+        };
+        // Check dir mode itself if non-root.
+        if !dir_rel.is_empty() {
+            let Ok(dmeta) = fs::symlink_metadata(&dir_path) else {
+                return Ok(None);
+            };
+            let Some(old_dir) = manifest.entries.get(dir_rel) else {
+                return Ok(None);
+            };
+            if !dmeta.is_dir() || dmeta.ino() != old_dir.apfs_ino {
+                return Ok(None);
+            }
+            let dmode = dmeta.mode() & 0o1777;
+            if dmode != old_dir.mode {
+                changed.insert(
+                    dir_rel.clone(),
+                    Some(ManifestEntry::from_meta(
+                        old_dir.serial,
+                        EntryKind::Dir,
+                        &dmeta,
+                        None,
+                    )),
+                );
+            }
+        }
+
+        let restored = open_bulk(&dir_path, &mut buf, &mut bulk)?;
+        let mut live_names: HashSet<Vec<u8>> = HashSet::with_capacity(bulk.len());
+        for item in bulk.drain(..) {
+            if dir_rel.is_empty() && ignore_macos_fseventsd && item.name == b".fseventsd" {
+                let p = dir_path.join(".fseventsd");
+                if is_macos_fseventsd_dir(&p) {
+                    let _ = fs::remove_dir_all(&p);
+                    continue;
+                }
+            }
+            let child_rel = join_rel(dir_rel, &item.name);
+            let child_path = dir_path.join(OsStr::from_bytes(&item.name));
+            live_names.insert(child_rel.clone());
+            match item.kind {
+                BulkEntryKind::Dir => match manifest.entries.get(&child_rel) {
+                    Some(old) if old.kind == EntryKind::Dir && old.apfs_ino == item.ino => {}
+                    _ => {
+                        restore_dir_mode(&dir_path, restored);
+                        return Ok(None);
+                    }
+                },
+                BulkEntryKind::File | BulkEntryKind::Symlink => {
+                    let link_target = if item.kind == BulkEntryKind::Symlink {
+                        let t = fs::read_link(&child_path)
+                            .map_err(|e| format!("readlink {}: {e}", child_path.display()))?;
+                        Some(t.as_os_str().as_bytes().to_vec())
+                    } else {
+                        None
+                    };
+                    let Some(live_entry) = ManifestEntry::from_bulk(0, &item, link_target) else {
+                        restore_dir_mode(&dir_path, restored);
+                        return Err(format!(
+                            "unsupported special file at {}",
+                            child_path.display()
+                        ));
+                    };
+                    let unchanged = manifest
+                        .entries
+                        .get(&child_rel)
+                        .is_some_and(|old| old.matches_live(&live_entry));
+                    if !unchanged {
+                        // Verify `nlink == 1` via lstat so hardlinks fall back cleanly.
+                        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                            restore_dir_mode(&dir_path, restored);
+                            return Ok(None);
+                        };
+                        if meta.nlink() > 1 {
+                            restore_dir_mode(&dir_path, restored);
+                            return Ok(None);
+                        }
+                        changed.insert(child_rel, Some(live_entry));
+                    }
+                }
+                BulkEntryKind::Other => {
+                    restore_dir_mode(&dir_path, restored);
+                    return Err(format!(
+                        "unsupported special file at {}",
+                        child_path.display()
+                    ));
+                }
+            }
+        }
+        restore_dir_mode(&dir_path, restored);
+
+        // Find any direct manifest children of `dir_rel` that disappeared.
+        if dir_rel.is_empty() {
+            for (rel, old) in &manifest.entries {
+                if !rel.contains(&b'/') && !live_names.contains(rel) {
+                    if old.kind == EntryKind::Dir {
+                        return Ok(None);
+                    }
+                    changed.insert(rel.clone(), None);
+                }
+            }
+        } else {
+            let mut prefix = Vec::with_capacity(dir_rel.len() + 1);
+            prefix.extend_from_slice(dir_rel);
+            prefix.push(b'/');
+            for (rel, old) in manifest.entries.range(prefix.clone()..) {
+                if !rel.starts_with(&prefix) {
+                    break;
+                }
+                if !rel[prefix.len()..].contains(&b'/') && !live_names.contains(rel) {
+                    if old.kind == EntryKind::Dir {
+                        return Ok(None);
+                    }
+                    changed.insert(rel.clone(), None);
+                }
+            }
+        }
+        covered_dirs.insert(dir_rel.clone());
+        if changed.len() > INCREMENTAL_MAX_CHANGED {
+            return Ok(None);
+        }
+    }
+
+    for rel in touched_files {
+        let parent = match rel.iter().rposition(|&b| b == b'/') {
+            Some(pos) => &rel[..pos],
+            None => &[][..],
+        };
+        if covered_dirs.contains(parent) {
+            continue;
+        }
+        let full = work_dir.join(OsStr::from_bytes(&rel));
+        match fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(old) = manifest.entries.get(&rel) {
+                    if old.kind == EntryKind::Dir {
+                        return Ok(None);
+                    }
+                    changed.insert(rel, None);
+                }
+            }
+            Err(_) => return Ok(None),
+            Ok(meta) => {
+                if meta.is_dir() || meta.nlink() > 1 {
+                    return Ok(None);
+                }
+                let (kind, link_target) = if meta.is_file() {
+                    (EntryKind::File, None)
+                } else if meta.file_type().is_symlink() {
+                    let t = fs::read_link(&full)
+                        .map_err(|e| format!("readlink {}: {e}", full.display()))?;
+                    (EntryKind::Symlink, Some(t.as_os_str().as_bytes().to_vec()))
+                } else {
+                    return Err(format!("unsupported special file at {}", full.display()));
+                };
+                let live_entry = ManifestEntry::from_meta(0, kind, &meta, link_target);
+                let unchanged = manifest
+                    .entries
+                    .get(&rel)
+                    .is_some_and(|old| old.matches_live(&live_entry));
+                if !unchanged {
+                    changed.insert(rel, Some(live_entry));
+                }
+            }
+        }
+        if changed.len() > INCREMENTAL_MAX_CHANGED {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(IncrementalDelta {
+        root_mode,
+        root_mtime_sec,
+        root_mtime_nsec,
+        changed,
+    }))
+}
+
+fn restore_dir_mode(dir_path: &Path, restored: Option<SavedMeta>) {
+    if let Some((orig_mode, orig_mtime_s, orig_mtime_ns)) = restored {
+        let _ = fs::set_permissions(dir_path, Permissions::from_mode(orig_mode));
+        let _ = layerfs_os::process::set_mtime_nofollow(dir_path, orig_mtime_s, orig_mtime_ns);
+    }
 }
 
 /// Returns true when `work_dir` matches `manifest` with zero modifications.

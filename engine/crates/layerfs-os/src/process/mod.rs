@@ -11,6 +11,8 @@
 //! between them.
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "macos")]
+mod darwin_parse;
 mod identity;
 #[cfg(unix)]
 mod inherit;
@@ -21,9 +23,10 @@ mod retained;
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
 pub use darwin::{
-    boot, clonefile, eject_disk, mount_table_fast, processes, read_dir_bulk, read_dir_bulk_into,
-    set_mtime_fd, set_mtime_nofollow, stat, sync_volume_wait, unmount_path, BulkEntry,
-    BulkEntryKind,
+    boot, clonefile, di2_attach, eject_disk, mount_table_fast, processes, read_dir_bulk,
+    read_dir_bulk_into, search_changed_since, set_mtime_fd, set_mtime_nofollow,
+    sparse_data_extents, stat, sync_volume_wait, unmount_path, volume_mod_stamp, BulkEntry,
+    BulkEntryKind, SearchHit, SearchOutcome, VolModStamp,
 };
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]

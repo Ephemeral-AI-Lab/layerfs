@@ -4,7 +4,7 @@
 use super::{
     manifest::{EntryKind, Manifest},
     plan::join_os_path,
-    scan::{matches_manifest, scan_live},
+    scan::{matches_manifest, scan_incremental, scan_live, IncrementalDelta},
 };
 use layerfs_protocol::daemon::{DirtyReport, WorkspaceToken};
 use std::{
@@ -41,17 +41,22 @@ pub(crate) struct ApfsDiffSummary {
     pub(crate) paths: Vec<ApfsChange>,
 }
 
-/// Computes all path-level changes between `manifest` and the live APFSX tree.
-pub(crate) fn diff_live(work_dir: &Path, manifest: &Manifest) -> Result<ApfsDiffSummary, String> {
+/// Computes all path-level changes between `manifest` and the live APFSX tree,
+/// using `searchfs(2)` incremental scan when `search_since` is available.
+pub(crate) fn diff_live(
+    work_dir: &Path,
+    manifest: &Manifest,
+    search_since: Option<(i64, u32)>,
+) -> Result<ApfsDiffSummary, String> {
     let ignore_fseventsd = !manifest.entries.contains_key(b".fseventsd".as_slice());
+    if let Some(since) = search_since {
+        if let Some(delta) = scan_incremental(work_dir, manifest, since, ignore_fseventsd)? {
+            return Ok(diff_from_delta(manifest, delta));
+        }
+    }
     let live = scan_live(work_dir, ignore_fseventsd)?;
     if matches_manifest(&live, manifest) {
-        return Ok(ApfsDiffSummary {
-            dirty_inodes: 0,
-            dirty_entries: 0,
-            dirty_payload_bytes: 0,
-            paths: Vec::new(),
-        });
+        return Ok(ApfsDiffSummary::empty());
     }
 
     let mut dirty_inodes = 0u64;
@@ -111,6 +116,70 @@ pub(crate) fn diff_live(work_dir: &Path, manifest: &Manifest) -> Result<ApfsDiff
     })
 }
 
+impl ApfsDiffSummary {
+    pub(crate) fn empty() -> Self {
+        Self {
+            dirty_inodes: 0,
+            dirty_entries: 0,
+            dirty_payload_bytes: 0,
+            paths: Vec::new(),
+        }
+    }
+}
+
+fn diff_from_delta(manifest: &Manifest, delta: IncrementalDelta) -> ApfsDiffSummary {
+    if delta.root_mode == manifest.root_mode && delta.changed.is_empty() {
+        return ApfsDiffSummary::empty();
+    }
+    let mut dirty_inodes = 0u64;
+    let mut dirty_entries = 0u64;
+    let mut dirty_payload_bytes = 0u64;
+    let mut changes: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
+    if delta.root_mode != manifest.root_mode {
+        dirty_inodes += 1;
+        changes.insert("/".to_owned(), ("Modified", true));
+    }
+    for (rel, live_opt) in delta.changed {
+        let path = format!("/{}", String::from_utf8_lossy(&rel));
+        match (manifest.entries.get(&rel), live_opt) {
+            (Some(old), None) => {
+                dirty_entries += 1;
+                changes.insert(path, ("Removed", old.kind == EntryKind::Dir));
+            }
+            (None, Some(cur)) => {
+                dirty_inodes += 1;
+                dirty_entries += 1;
+                if cur.kind == EntryKind::File {
+                    dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
+                }
+                changes.insert(path, ("Added", cur.kind == EntryKind::Dir));
+            }
+            (Some(old), Some(cur)) => {
+                dirty_inodes += 1;
+                if cur.kind != old.kind || cur.apfs_ino != old.apfs_ino {
+                    dirty_entries += 1;
+                }
+                if cur.kind == EntryKind::File {
+                    dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
+                }
+                changes.insert(path, ("Modified", cur.kind == EntryKind::Dir));
+            }
+            (None, None) => {}
+        }
+    }
+    let mut paths: Vec<ApfsChange> = changes
+        .into_iter()
+        .map(|(path, (kind, is_dir))| ApfsChange { path, kind, is_dir })
+        .collect();
+    paths.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+    ApfsDiffSummary {
+        dirty_inodes,
+        dirty_entries,
+        dirty_payload_bytes,
+        paths,
+    }
+}
+
 /// Overlay-side dirty counts & flags combined with the APFSX diff.
 pub(crate) struct OverlayDirtyContext<'a> {
     pub(crate) dirty_inodes: u64,
@@ -126,9 +195,15 @@ pub(crate) fn build_dirty_report(
     token: WorkspaceToken,
     work_dir: &Path,
     manifest: &Manifest,
+    search_since: Option<(i64, u32)>,
+    vol_clean: bool,
     overlay: OverlayDirtyContext<'_>,
 ) -> Result<Option<DirtyReport>, String> {
-    let diff = diff_live(work_dir, manifest)?;
+    let diff = if vol_clean {
+        ApfsDiffSummary::empty()
+    } else {
+        diff_live(work_dir, manifest, search_since)?
+    };
     let total_inodes = overlay.dirty_inodes.saturating_add(diff.dirty_inodes);
     let total_entries = overlay.dirty_entries.saturating_add(diff.dirty_entries);
     if diff.paths.is_empty()

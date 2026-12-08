@@ -1,18 +1,55 @@
-//! macOS process facts, which Linux reads from `/proc`: a process's state, group
-//! and start time (`proc_pidinfo`, a system call: `ps` is setuid root, which a
-//! Seatbelt-sandboxed caller may not execute) and this boot's identity
-//! (`sysctlbyname`, the system call behind the `sysctl` tool, so reading it
-//! starts no process). Each fact is read once; nothing is retried. The mount table and a forced unmount stay with
-//! the Sandbox driver (layerfs-project#112 split them from this file).
-use super::Stat;
+//! macOS process facts and low-level Darwin filesystem/DiskImages2 syscalls.
+//! Each fact is read once; nothing is retried. The mount table and a forced
+//! unmount stay with the Sandbox driver (layerfs-project#112 split them from
+//! this file).
+pub use super::darwin_parse::{
+    set_mtime_fd, set_mtime_nofollow, BulkEntry, BulkEntryKind, SearchHit, SearchOutcome,
+    VolModStamp,
+};
+use super::{
+    darwin_parse::{
+        c_char_lossy, cpath, from_info, invalid, parse_bulk_records, parse_search_records,
+        parse_vol_stamp, uuid, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_FILEID,
+        ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_PARENTID,
+        ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT,
+        ATTR_VOL_INFO,
+    },
+    Stat,
+};
 use nix::libc;
-use std::{ffi::CString, io, os::unix::ffi::OsStrExt, path::Path, sync::OnceLock};
+use std::{ffi::CString, io, os::fd::AsRawFd, path::Path, sync::OnceLock};
 
 /// Wait for volume writeback completion (`SYNC_VOLUME_WAIT = 0x02` in macOS
-/// SDK `<unistd.h>`; checked against `<sys/mount.h>`, where `MNT_WAIT = 1` is
-/// for `getfsstat(2)`/`vfs_sync` while `sync_volume_np(3)` and its flags live
-/// in `<unistd.h>`).
+/// SDK `<unistd.h>`).
 const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
+const ATTR_BIT_MAP_COUNT: u16 = 5;
+const FSOPT_NOFOLLOW: u64 = 0x1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttrList {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+impl AttrList {
+    const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
+        Self {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr,
+            volattr,
+            dirattr: 0,
+            fileattr,
+            forkattr: 0,
+        }
+    }
+}
 
 /// The value of kernel variable `name` into `buffer` (`sysctlbyname`), or
 /// its failure; answers how many bytes the kernel wrote.
@@ -38,14 +75,9 @@ fn sysctl(name: &str, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(size.min(buffer.len()))
 }
 
-fn invalid(what: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what)
-}
-
 /// State, process group and start time of `pid` from the kernel
 /// (`proc_pidinfo`, `PROC_PIDTBSDINFO`); `NotFound` when no such process
-/// exists. Not `ps`: it is setuid root, and a sandboxed caller (dsh's
-/// Seatbelt profile for agents' bash) may not execute it.
+/// exists.
 #[allow(unsafe_code)]
 pub fn stat(pid: u32) -> io::Result<Stat> {
     let id = i32::try_from(pid).map_err(|_| invalid("process id width"))?;
@@ -77,24 +109,6 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
         return Err(invalid("proc_bsdinfo pid"));
     }
     Ok(from_info(&info))
-}
-
-/// `ps`'s state letters for `p_stat`, and the start time in microseconds:
-/// equal for the same process, different for another under the same id.
-fn from_info(info: &libc::proc_bsdinfo) -> Stat {
-    let state = match info.pbi_status {
-        1 => b'I',
-        2 => b'R',
-        3 => b'S',
-        4 => b'T',
-        libc::SZOMB => b'Z',
-        _ => b'?',
-    };
-    Stat {
-        state,
-        group: info.pbi_pgid,
-        start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-    }
 }
 
 /// Every process now, with its stat (`proc_listallpids`); a process that
@@ -142,23 +156,12 @@ pub fn boot() -> io::Result<u128> {
     Ok(*BOOT.get_or_init(|| boot))
 }
 
-fn uuid(text: &str) -> Option<u128> {
-    let text = text.trim_end_matches('\0').trim();
-    let hex: String = text.chars().filter(|c| *c != '-').collect();
-    (hex.len() == 32)
-        .then(|| u128::from_str_radix(&hex, 16).ok())
-        .flatten()
-}
-
-/// `kern.boottime` (a `timeval`) as seconds * 10^6 + microseconds: the
-/// number `sysctl -n kern.boottime`'s `{ sec, usec }` gave before.
 fn boottime() -> io::Result<u128> {
     let mut raw = [0u8; std::mem::size_of::<libc::timeval>()];
     let bad = || invalid("kern.boottime");
     if sysctl("kern.boottime", &mut raw)? != raw.len() {
         return Err(bad());
     }
-    // `timeval` is `tv_sec` (`time_t`) then `tv_usec` (`suseconds_t`)
     let (sec, rest) = raw.split_at(std::mem::size_of::<libc::time_t>());
     let usec = &rest[..std::mem::size_of::<libc::suseconds_t>()];
     let sec = libc::time_t::from_ne_bytes(sec.try_into().map_err(|_| bad())?);
@@ -174,8 +177,7 @@ pub fn sync_volume_wait(path: &Path) -> io::Result<()> {
     extern "C" {
         fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
     }
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
+    let c_path = cpath(path)?;
     // SAFETY: `c_path` is a valid NUL-terminated C string alive for the call,
     // and `SYNC_VOLUME_WAIT` is the documented wait flag for `sync_volume_np`.
     let rc = unsafe { sync_volume_np(c_path.as_ptr(), SYNC_VOLUME_WAIT) };
@@ -193,10 +195,8 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
         fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
             -> libc::c_int;
     }
-    let c_src = CString::new(src.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "src contains interior NUL"))?;
-    let c_dst = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dst contains interior NUL"))?;
+    let c_src = cpath(src)?;
+    let c_dst = cpath(dst)?;
     // SAFETY: `c_src` and `c_dst` are valid NUL-terminated C strings alive for the call.
     let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
     if rc == 0 {
@@ -206,30 +206,10 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Sets both atime and mtime of `path` without following symlinks (`utimensat`).
-pub fn set_mtime_nofollow(path: &Path, seconds: i64, nanoseconds: u32) -> io::Result<()> {
-    let ts = nix::sys::time::TimeSpec::new(seconds, i64::from(nanoseconds));
-    nix::sys::stat::utimensat(
-        nix::fcntl::AT_FDCWD,
-        path,
-        &ts,
-        &ts,
-        nix::sys::stat::UtimensatFlags::NoFollowSymlink,
-    )
-    .map_err(io::Error::from)
-}
-
-/// Sets both atime and mtime of an already-open file descriptor (`futimens`).
-pub fn set_mtime_fd(file: &std::fs::File, seconds: i64, nanoseconds: u32) -> io::Result<()> {
-    let ts = nix::sys::time::TimeSpec::new(seconds, i64::from(nanoseconds));
-    nix::sys::stat::futimens(file, &ts, &ts).map_err(io::Error::from)
-}
-
 /// Unmounts `path` directly via `unmount(2)` (`MNT_FORCE` when `force` is true).
 #[allow(unsafe_code)]
 pub fn unmount_path(path: &Path, force: bool) -> io::Result<()> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
+    let c_path = cpath(path)?;
     let flags = if force { libc::MNT_FORCE } else { 0 };
     // SAFETY: `c_path` is a valid NUL-terminated C string alive for the call.
     let rc = unsafe { libc::unmount(c_path.as_ptr(), flags) };
@@ -264,11 +244,7 @@ pub fn eject_disk(dev_node: &str) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let rc = unsafe { libc::ioctl(fd, DKIOCEJECT) };
-    let err = if rc == 0 {
-        None
-    } else {
-        Some(io::Error::last_os_error())
-    };
+    let err = (rc != 0).then(io::Error::last_os_error);
     unsafe { libc::close(fd) };
     match err {
         None => Ok(()),
@@ -300,62 +276,14 @@ pub fn mount_table_fast() -> io::Result<String> {
     for slot in &entries[..got] {
         // SAFETY: `getfsstat` initialized the first `got` entries.
         let st = unsafe { slot.assume_init_ref() };
-        let from = c_char_lossy(&st.f_mntfromname);
-        let on = c_char_lossy(&st.f_mntonname);
-        let fs = c_char_lossy(&st.f_fstypename);
-        out.push_str(&from);
+        out.push_str(&c_char_lossy(&st.f_mntfromname));
         out.push_str(" on ");
-        out.push_str(&on);
+        out.push_str(&c_char_lossy(&st.f_mntonname));
         out.push_str(" (");
-        out.push_str(&fs);
+        out.push_str(&c_char_lossy(&st.f_fstypename));
         out.push_str(")\n");
     }
     Ok(out)
-}
-
-fn c_char_lossy(buf: &[libc::c_char]) -> String {
-    let bytes: Vec<u8> = buf
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// Entry kind reported by `getattrlistbulk(2)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BulkEntryKind {
-    /// Regular file (`VREG`).
-    File,
-    /// Directory (`VDIR`).
-    Dir,
-    /// Symbolic link (`VLNK`).
-    Symlink,
-    /// Any other filesystem object type.
-    Other,
-}
-
-/// One directory entry returned by [`read_dir_bulk`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BulkEntry {
-    /// Raw entry filename bytes (never `.` or `..`).
-    pub name: Vec<u8>,
-    /// Object kind (`VREG`, `VDIR`, `VLNK`, or `Other`).
-    pub kind: BulkEntryKind,
-    /// Full POSIX mode bits (`st_mode & 0o7777`).
-    pub mode: u32,
-    /// Logical file size in bytes (0 for directories).
-    pub size: u64,
-    /// Modification time seconds.
-    pub mtime_sec: i64,
-    /// Modification time nanoseconds.
-    pub mtime_nsec: u32,
-    /// Status-change time seconds.
-    pub ctime_sec: i64,
-    /// Status-change time nanoseconds.
-    pub ctime_nsec: u32,
-    /// Volume-local inode number (`ATTR_CMN_FILEID`).
-    pub ino: u64,
 }
 
 /// Reads every entry of `dir` along with its `stat` attributes in batched
@@ -368,38 +296,13 @@ pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
 }
 
 /// Like [`read_dir_bulk`], reusing caller-owned scratch buffer `buf` and
-/// output vector `entries` across directories to avoid per-directory allocations.
+/// output vector `entries` across directories.
 #[allow(unsafe_code)]
 pub fn read_dir_bulk_into(
     dir: &Path,
     buf: &mut Vec<u8>,
     entries: &mut Vec<BulkEntry>,
 ) -> io::Result<()> {
-    const ATTR_BIT_MAP_COUNT: u16 = 5;
-    const ATTR_CMN_NAME: u32 = 0x0000_0001;
-    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
-    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
-    const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
-    const ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
-    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
-    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
-    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
-    const FSOPT_NOFOLLOW: u64 = 0x1;
-    const VREG: u32 = 1;
-    const VDIR: u32 = 2;
-    const VLNK: u32 = 5;
-
-    #[repr(C)]
-    struct AttrList {
-        bitmapcount: u16,
-        reserved: u16,
-        commonattr: u32,
-        volattr: u32,
-        dirattr: u32,
-        fileattr: u32,
-        forkattr: u32,
-    }
-
     extern "C" {
         fn getattrlistbulk(
             dirfd: libc::c_int,
@@ -414,9 +317,7 @@ pub fn read_dir_bulk_into(
     if buf.len() < 32 * 1024 {
         buf.resize(64 * 1024, 0);
     }
-
-    let c_dir = CString::new(dir.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dir contains interior NUL"))?;
+    let c_dir = cpath(dir)?;
     // SAFETY: `c_dir` is NUL-terminated; returned fd is closed on all exits.
     let fd = unsafe {
         libc::open(
@@ -427,22 +328,17 @@ pub fn read_dir_bulk_into(
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-
-    let mut al = AttrList {
-        bitmapcount: ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: ATTR_CMN_RETURNED_ATTRS
+    let mut al = AttrList::new(
+        ATTR_CMN_RETURNED_ATTRS
             | ATTR_CMN_NAME
             | ATTR_CMN_OBJTYPE
             | ATTR_CMN_MODTIME
             | ATTR_CMN_CHGTIME
             | ATTR_CMN_ACCESSMASK
             | ATTR_CMN_FILEID,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: ATTR_FILE_DATALENGTH,
-        forkattr: 0,
-    };
+        0,
+        ATTR_FILE_DATALENGTH,
+    );
     let result = (|| -> io::Result<()> {
         loop {
             // SAFETY: `al` matches Darwin `struct attrlist` (24 bytes); `buf` is
@@ -462,109 +358,7 @@ pub fn read_dir_bulk_into(
             if count == 0 {
                 break;
             }
-            let mut offset = 0usize;
-            for _ in 0..count {
-                let rec_len = read_u32_ne(buf, offset)? as usize;
-                if rec_len < 24 || offset.saturating_add(rec_len) > buf.len() {
-                    return Err(invalid("getattrlistbulk record length"));
-                }
-                let rec = &buf[offset..offset + rec_len];
-                offset += rec_len;
-
-                let ret_common = read_u32_ne(rec, 4)?;
-                let ret_file = read_u32_ne(rec, 16)?;
-                let mut cur = 24usize;
-
-                let name = if ret_common & ATTR_CMN_NAME != 0 {
-                    let data_off = read_i32_ne(rec, cur)?;
-                    let data_len = read_u32_ne(rec, cur + 4)? as usize;
-                    let start = cur
-                        .checked_add_signed(data_off as isize)
-                        .ok_or_else(|| invalid("getattrlistbulk name offset"))?;
-                    let end = start.saturating_add(data_len);
-                    if end > rec.len() {
-                        return Err(invalid("getattrlistbulk name bounds"));
-                    }
-                    cur += 8;
-                    let raw = &rec[start..end];
-                    let trimmed = match raw.iter().position(|&b| b == 0) {
-                        Some(nul) => &raw[..nul],
-                        None => raw,
-                    };
-                    trimmed.to_vec()
-                } else {
-                    return Err(invalid("getattrlistbulk missing name"));
-                };
-
-                let kind = if ret_common & ATTR_CMN_OBJTYPE != 0 {
-                    let raw_kind = read_u32_ne(rec, cur)?;
-                    cur += 4;
-                    match raw_kind {
-                        VREG => BulkEntryKind::File,
-                        VDIR => BulkEntryKind::Dir,
-                        VLNK => BulkEntryKind::Symlink,
-                        _ => BulkEntryKind::Other,
-                    }
-                } else {
-                    return Err(invalid("getattrlistbulk missing objtype"));
-                };
-
-                let (mtime_sec, mtime_nsec) = if ret_common & ATTR_CMN_MODTIME != 0 {
-                    let sec = read_i64_ne(rec, cur)?;
-                    let nsec = read_i64_ne(rec, cur + 8)?;
-                    cur += 16;
-                    (sec, u32::try_from(nsec).unwrap_or(0))
-                } else {
-                    (0, 0)
-                };
-
-                let (ctime_sec, ctime_nsec) = if ret_common & ATTR_CMN_CHGTIME != 0 {
-                    let sec = read_i64_ne(rec, cur)?;
-                    let nsec = read_i64_ne(rec, cur + 8)?;
-                    cur += 16;
-                    (sec, u32::try_from(nsec).unwrap_or(0))
-                } else {
-                    (0, 0)
-                };
-
-                let mode = if ret_common & ATTR_CMN_ACCESSMASK != 0 {
-                    let m = read_u32_ne(rec, cur)?;
-                    cur += 4;
-                    m & 0o7777
-                } else {
-                    0
-                };
-
-                let ino = if ret_common & ATTR_CMN_FILEID != 0 {
-                    let id = read_u64_ne(rec, cur)?;
-                    cur += 8;
-                    id
-                } else {
-                    0
-                };
-
-                let size = if ret_file & ATTR_FILE_DATALENGTH != 0 {
-                    let sz = read_i64_ne(rec, cur)?;
-                    u64::try_from(sz).unwrap_or(0)
-                } else {
-                    0
-                };
-
-                if name == b"." || name == b".." {
-                    continue;
-                }
-                entries.push(BulkEntry {
-                    name,
-                    kind,
-                    mode,
-                    size,
-                    mtime_sec,
-                    mtime_nsec,
-                    ctime_sec,
-                    ctime_nsec,
-                    ino,
-                });
-            }
+            parse_bulk_records(buf, count as usize, entries)?;
         }
         Ok(())
     })();
@@ -573,30 +367,452 @@ pub fn read_dir_bulk_into(
     result
 }
 
-fn read_u32_ne(buf: &[u8], off: usize) -> io::Result<u32> {
-    let slice = buf
-        .get(off..off + 4)
-        .ok_or_else(|| invalid("bulk attr u32 bounds"))?;
-    Ok(u32::from_ne_bytes(slice.try_into().unwrap()))
+/// Reads the volume modification timestamp and object counts for `path` in ~15 µs.
+#[allow(unsafe_code)]
+pub fn volume_mod_stamp(path: &Path) -> io::Result<VolModStamp> {
+    extern "C" {
+        fn getattrlist(
+            path: *const libc::c_char,
+            attrlist: *mut AttrList,
+            attrbuf: *mut libc::c_void,
+            attrbufsize: libc::size_t,
+            options: libc::c_ulong,
+        ) -> libc::c_int;
+    }
+    let c_path = cpath(path)?;
+    let mut al = AttrList::new(
+        ATTR_CMN_MODTIME,
+        ATTR_VOL_INFO | ATTR_VOL_FILECOUNT | ATTR_VOL_DIRCOUNT,
+        0,
+    );
+    let mut buf = [0u8; 32];
+    // SAFETY: `c_path`, `al`, and `buf` are valid for the duration of `getattrlist(2)`.
+    let rc = unsafe {
+        getattrlist(
+            c_path.as_ptr(),
+            &mut al,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    parse_vol_stamp(&buf)
 }
 
-fn read_i32_ne(buf: &[u8], off: usize) -> io::Result<i32> {
-    let slice = buf
-        .get(off..off + 4)
-        .ok_or_else(|| invalid("bulk attr i32 bounds"))?;
-    Ok(i32::from_ne_bytes(slice.try_into().unwrap()))
+/// Searches the APFS catalog of `mount_point` via `searchfs(2)` for every file
+/// or directory whose `st_ctime >= (since_sec, since_nsec)`.
+#[allow(unsafe_code)]
+pub fn search_changed_since(
+    mount_point: &Path,
+    since_sec: i64,
+    since_nsec: u32,
+    max_matches: usize,
+) -> io::Result<SearchOutcome> {
+    const SRCHFS_START: libc::c_ulong = 0x1;
+    const SRCHFS_MATCHDIRS: libc::c_ulong = 0x4;
+    const SRCHFS_MATCHFILES: libc::c_ulong = 0x8;
+    #[repr(C)]
+    struct FsSearchBlock {
+        returnattrs: *mut AttrList,
+        returnbuffer: *mut libc::c_void,
+        returnbuffersize: libc::size_t,
+        maxmatches: libc::c_ulong,
+        timelimit: libc::timeval,
+        searchparams1: *mut libc::c_void,
+        sizeofsearchparams1: libc::size_t,
+        searchparams2: *mut libc::c_void,
+        sizeofsearchparams2: libc::size_t,
+        searchattrs: AttrList,
+    }
+    #[repr(C)]
+    struct SearchState {
+        reserved: [u8; 556],
+    }
+    extern "C" {
+        fn searchfs(
+            path: *const libc::c_char,
+            searchblock: *mut FsSearchBlock,
+            nummatches: *mut libc::c_ulong,
+            scriptcode: u32,
+            options: libc::c_ulong,
+            state: *mut SearchState,
+        ) -> libc::c_int;
+    }
+
+    let c_path = cpath(mount_point)?;
+    let mut ret_attrs = AttrList::new(
+        ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID | ATTR_CMN_PARENTID,
+        0,
+        0,
+    );
+    let pack_ts = |sec: i64, nsec: i64| -> [u8; 20] {
+        let mut p = [0u8; 20];
+        p[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        p[4..12].copy_from_slice(&sec.to_ne_bytes());
+        p[12..20].copy_from_slice(&nsec.to_ne_bytes());
+        p
+    };
+    let mut p1 = pack_ts(since_sec, since_nsec as i64);
+    let mut p2 = pack_ts(since_sec.saturating_add(86_400 * 365 * 50), 999_999_999);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut sb = FsSearchBlock {
+        returnattrs: &mut ret_attrs,
+        returnbuffer: buf.as_mut_ptr().cast(),
+        returnbuffersize: buf.len(),
+        maxmatches: (max_matches.min(2048) + 1) as libc::c_ulong,
+        timelimit: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        searchparams1: p1.as_mut_ptr().cast(),
+        sizeofsearchparams1: p1.len(),
+        searchparams2: p2.as_mut_ptr().cast(),
+        sizeofsearchparams2: p2.len(),
+        searchattrs: AttrList::new(ATTR_CMN_CHGTIME, 0, 0),
+    };
+    let mut state = SearchState {
+        reserved: [0u8; 556],
+    };
+    let mut opts = SRCHFS_START | SRCHFS_MATCHFILES | SRCHFS_MATCHDIRS;
+    let mut hits = Vec::new();
+    loop {
+        let mut matches: libc::c_ulong = 0;
+        // SAFETY: all pointers in `sb`, `c_path`, `matches`, and `state` are valid
+        // for the duration of `searchfs(2)`.
+        let rc = unsafe { searchfs(c_path.as_ptr(), &mut sb, &mut matches, 0, opts, &mut state) };
+        let err = if rc == 0 {
+            0
+        } else {
+            io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        };
+        opts &= !SRCHFS_START;
+        if rc != 0 && err != libc::EAGAIN {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        if parse_search_records(&buf, matches as usize, max_matches, &mut hits)? {
+            return Ok(SearchOutcome::Overflow);
+        }
+        if rc == 0 {
+            return Ok(SearchOutcome::Hits(hits));
+        }
+    }
 }
 
-fn read_u64_ne(buf: &[u8], off: usize) -> io::Result<u64> {
-    let slice = buf
-        .get(off..off + 8)
-        .ok_or_else(|| invalid("bulk attr u64 bounds"))?;
-    Ok(u64::from_ne_bytes(slice.try_into().unwrap()))
+/// Returns `(offset, len)` non-hole data extents of a sparse file via
+/// `lseek(SEEK_DATA / SEEK_HOLE)`.
+#[allow(unsafe_code)]
+pub fn sparse_data_extents(file: &std::fs::File) -> io::Result<Vec<(u64, u64)>> {
+    let fd = file.as_raw_fd();
+    let total = file.metadata()?.len() as libc::off_t;
+    let mut extents = Vec::new();
+    let mut cur: libc::off_t = 0;
+    while cur < total {
+        // SAFETY: `fd` is an open descriptor owned by `file`.
+        let data = unsafe { libc::lseek(fd, cur, libc::SEEK_DATA) };
+        if data < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return Err(err);
+        }
+        // SAFETY: `fd` is an open descriptor owned by `file`.
+        let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+        let end = if hole < 0 { total } else { hole.min(total) };
+        if end > data {
+            extents.push((data as u64, (end - data) as u64));
+        }
+        cur = end;
+    }
+    Ok(extents)
 }
 
-fn read_i64_ne(buf: &[u8], off: usize) -> io::Result<i64> {
-    let slice = buf
-        .get(off..off + 8)
-        .ok_or_else(|| invalid("bulk attr i64 bounds"))?;
-    Ok(i64::from_ne_bytes(slice.try_into().unwrap()))
+type Ptr = *mut libc::c_void;
+type CPtr = *const libc::c_void;
+
+#[allow(unsafe_code)]
+struct Di2Symbols {
+    objc_get_class: unsafe extern "C" fn(*const libc::c_char) -> Ptr,
+    sel_register: unsafe extern "C" fn(*const libc::c_char) -> Ptr,
+    objc_msg_send: CPtr,
+    pool_push: unsafe extern "C" fn() -> Ptr,
+    pool_pop: unsafe extern "C" fn(Ptr),
+    io_service_matching: unsafe extern "C" fn(*const libc::c_char) -> Ptr,
+    io_get_matching: unsafe extern "C" fn(u32, Ptr, *mut u32) -> i32,
+    io_iter_next: unsafe extern "C" fn(u32) -> u32,
+    io_create_prop: unsafe extern "C" fn(u32, CPtr, CPtr, u32) -> Ptr,
+    io_get_parent: unsafe extern "C" fn(u32, *const libc::c_char, *mut u32) -> i32,
+    io_retain: unsafe extern "C" fn(u32) -> i32,
+    io_release: unsafe extern "C" fn(u32) -> i32,
+    cf_str_create: unsafe extern "C" fn(CPtr, *const libc::c_char, u32) -> Ptr,
+    cf_str_get: unsafe extern "C" fn(CPtr, *mut libc::c_char, isize, u32) -> u8,
+    cf_release: unsafe extern "C" fn(CPtr),
+}
+
+// SAFETY: loaded dynamic library symbols are immutable process-wide addresses.
+#[allow(unsafe_code)]
+unsafe impl Send for Di2Symbols {}
+#[allow(unsafe_code)]
+unsafe impl Sync for Di2Symbols {}
+
+#[allow(unsafe_code, clippy::missing_transmute_annotations)]
+fn di2_symbols() -> io::Result<&'static Di2Symbols> {
+    static SYMS: OnceLock<Result<Di2Symbols, String>> = OnceLock::new();
+    SYMS.get_or_init(|| unsafe {
+        let open_lib = |p: &str| -> Result<Ptr, String> {
+            let c = CString::new(p).map_err(|_| p.to_owned())?;
+            let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            (!h.is_null())
+                .then_some(h)
+                .ok_or_else(|| format!("dlopen {p}"))
+        };
+        let sym = |h: Ptr, n: &str| -> Result<Ptr, String> {
+            let c = CString::new(n).map_err(|_| n.to_owned())?;
+            let p = libc::dlsym(h, c.as_ptr());
+            (!p.is_null())
+                .then_some(p)
+                .ok_or_else(|| format!("dlsym {n}"))
+        };
+        let objc = open_lib("/usr/lib/libobjc.A.dylib")?;
+        let _ = open_lib("/System/Library/Frameworks/Foundation.framework/Foundation")?;
+        let cf = open_lib("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
+        let iok = open_lib("/System/Library/Frameworks/IOKit.framework/IOKit")?;
+        let _ = open_lib("/System/Library/PrivateFrameworks/DiskImages2.framework/DiskImages2")?;
+        Ok(Di2Symbols {
+            objc_get_class: std::mem::transmute(sym(objc, "objc_getClass")?),
+            sel_register: std::mem::transmute(sym(objc, "sel_registerName")?),
+            objc_msg_send: sym(objc, "objc_msgSend")?.cast_const(),
+            pool_push: std::mem::transmute(sym(objc, "objc_autoreleasePoolPush")?),
+            pool_pop: std::mem::transmute(sym(objc, "objc_autoreleasePoolPop")?),
+            io_service_matching: std::mem::transmute(sym(iok, "IOServiceMatching")?),
+            io_get_matching: std::mem::transmute(sym(iok, "IOServiceGetMatchingServices")?),
+            io_iter_next: std::mem::transmute(sym(iok, "IOIteratorNext")?),
+            io_create_prop: std::mem::transmute(sym(iok, "IORegistryEntryCreateCFProperty")?),
+            io_get_parent: std::mem::transmute(sym(iok, "IORegistryEntryGetParentEntry")?),
+            io_retain: std::mem::transmute(sym(iok, "IOObjectRetain")?),
+            io_release: std::mem::transmute(sym(iok, "IOObjectRelease")?),
+            cf_str_create: std::mem::transmute(sym(cf, "CFStringCreateWithCString")?),
+            cf_str_get: std::mem::transmute(sym(cf, "CFStringGetCString")?),
+            cf_release: std::mem::transmute(sym(cf, "CFRelease")?),
+        })
+    })
+    .as_ref()
+    .map_err(|e| io::Error::other(e.clone()))
+}
+
+/// Attaches a local disk image path or `http://` URL via in-process
+/// `DiskImages2.framework` (`autoMount = NO`) with optional local shadow file.
+/// When `find_apfs_volume` is true, also resolves the synthesized APFS volume
+/// device via IOKit (`~1-3 ms`), returning `(whole_dev, Some(vol_dev))`.
+#[allow(unsafe_code, clippy::missing_transmute_annotations)]
+pub fn di2_attach(
+    target: &str,
+    shadow: Option<&Path>,
+    find_apfs_volume: bool,
+) -> io::Result<(String, Option<String>)> {
+    let s = di2_symbols()?;
+    let c_target = CString::new(target)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target contains NUL"))?;
+    let c_shadow = shadow.map(cpath).transpose()?;
+
+    // SAFETY: All Objective-C classes, selectors, and signatures match macOS
+    // DiskImages2.framework / Foundation ABI.
+    let whole_bsd = unsafe {
+        let pool = (s.pool_push)();
+        let cls = |n: &[u8]| (s.objc_get_class)(n.as_ptr().cast());
+        let sel = |n: &[u8]| (s.sel_register)(n.as_ptr().cast());
+        let m0: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = std::mem::transmute(s.objc_msg_send);
+        let m1: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(s.objc_msg_send);
+        let m1c: unsafe extern "C" fn(Ptr, Ptr, *const libc::c_char) -> Ptr =
+            std::mem::transmute(s.objc_msg_send);
+        let mb: unsafe extern "C" fn(Ptr, Ptr, i8) = std::mem::transmute(s.objc_msg_send);
+        let mv: unsafe extern "C" fn(Ptr, Ptr) = std::mem::transmute(s.objc_msg_send);
+        let mi2: unsafe extern "C" fn(Ptr, Ptr, Ptr, *mut Ptr) -> Ptr =
+            std::mem::transmute(s.objc_msg_send);
+        let mi3: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, *mut Ptr) -> Ptr =
+            std::mem::transmute(s.objc_msg_send);
+        let matt: unsafe extern "C" fn(Ptr, Ptr, Ptr, *mut Ptr, *mut Ptr) -> i8 =
+            std::mem::transmute(s.objc_msg_send);
+        let mutf: unsafe extern "C" fn(Ptr, Ptr) -> *const libc::c_char =
+            std::mem::transmute(s.objc_msg_send);
+
+        let (ns_str, ns_url, ns_arr) = (cls(b"NSString\0"), cls(b"NSURL\0"), cls(b"NSArray\0"));
+        let (di2_cls, params_cls) = (cls(b"DiskImages2\0"), cls(b"DIAttachParams\0"));
+        let res = (|| -> io::Result<String> {
+            if di2_cls.is_null() || params_cls.is_null() {
+                return Err(io::Error::other("DiskImages2 classes unavailable"));
+            }
+            let t_ns = m1c(ns_str, sel(b"stringWithUTF8String:\0"), c_target.as_ptr());
+            let url = if target.starts_with("http://") || target.starts_with("https://") {
+                m1(ns_url, sel(b"URLWithString:\0"), t_ns)
+            } else {
+                m1(ns_url, sel(b"fileURLWithPath:\0"), t_ns)
+            };
+            if url.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid image URL",
+                ));
+            }
+            let (mut err, mut handle) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let alloc = m0(params_cls, sel(b"alloc\0"));
+            let params = if let Some(ref sh) = c_shadow {
+                let sh_ns = m1c(ns_str, sel(b"stringWithUTF8String:\0"), sh.as_ptr());
+                let sh_url = m1(ns_url, sel(b"fileURLWithPath:\0"), sh_ns);
+                let arr = m1(ns_arr, sel(b"arrayWithObject:\0"), sh_url);
+                mi3(
+                    alloc,
+                    sel(b"initWithURL:shadowURLs:error:\0"),
+                    url,
+                    arr,
+                    &mut err,
+                )
+            } else {
+                mi2(alloc, sel(b"initWithURL:error:\0"), url, &mut err)
+            };
+            if params.is_null() {
+                return Err(io::Error::other(ns_err_text(err, m0, mutf, sel)));
+            }
+            mb(params, sel(b"setAutoMount:\0"), 0);
+            let ok = matt(
+                di2_cls,
+                sel(b"attachWithParams:handle:error:\0"),
+                params,
+                &mut handle,
+                &mut err,
+            );
+            mv(params, sel(b"release\0"));
+            if ok == 0 || handle.is_null() {
+                return Err(io::Error::other(ns_err_text(err, m0, mutf, sel)));
+            }
+            let bsd = m0(handle, sel(b"BSDName\0"));
+            let ptr = if bsd.is_null() {
+                std::ptr::null()
+            } else {
+                mutf(bsd, sel(b"UTF8String\0"))
+            };
+            if ptr.is_null() {
+                return Err(io::Error::other("DiskImages2 returned nil BSDName"));
+            }
+            Ok(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
+        })();
+        (s.pool_pop)(pool);
+        res
+    }?;
+
+    let whole_dev = format!("/dev/{whole_bsd}");
+    if !find_apfs_volume {
+        return Ok((whole_dev, None));
+    }
+    match iokit_find_apfs_volume(s, &whole_bsd) {
+        Some(vol_bsd) => Ok((whole_dev, Some(format!("/dev/{vol_bsd}")))),
+        None => {
+            let _ = eject_disk(&whole_dev);
+            Err(io::Error::other(format!(
+                "IOKit found no APFS volume for {whole_dev}"
+            )))
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn ns_err_text(
+    err: Ptr,
+    m0: unsafe extern "C" fn(Ptr, Ptr) -> Ptr,
+    mutf: unsafe extern "C" fn(Ptr, Ptr) -> *const libc::c_char,
+    sel: impl Fn(&[u8]) -> Ptr,
+) -> String {
+    let desc = if err.is_null() {
+        std::ptr::null_mut()
+    } else {
+        m0(err, sel(b"description\0"))
+    };
+    let ptr = if desc.is_null() {
+        std::ptr::null()
+    } else {
+        mutf(desc, sel(b"UTF8String\0"))
+    };
+    if ptr.is_null() {
+        "DiskImages2 attach failed".to_owned()
+    } else {
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+#[allow(unsafe_code)]
+fn iokit_find_apfs_volume(s: &Di2Symbols, whole_bsd: &str) -> Option<String> {
+    const UTF8: u32 = 0x0800_0100;
+    // SAFETY: IOKit / CoreFoundation handles are retained and released in pairs.
+    unsafe {
+        let key = (s.cf_str_create)(std::ptr::null(), c"BSD Name".as_ptr(), UTF8);
+        if key.is_null() {
+            return None;
+        }
+        let mut found = None;
+        for _ in 0..2000 {
+            let matching = (s.io_service_matching)(c"AppleAPFSVolume".as_ptr());
+            let mut iter: u32 = 0;
+            if !matching.is_null() && (s.io_get_matching)(0, matching, &mut iter) == 0 {
+                loop {
+                    let vol = (s.io_iter_next)(iter);
+                    if vol == 0 {
+                        break;
+                    }
+                    let (mut cur, mut matched) = (vol, false);
+                    (s.io_retain)(cur);
+                    for _ in 0..12 {
+                        if io_bsd_name(s, cur, key).as_deref() == Some(whole_bsd) {
+                            matched = true;
+                            break;
+                        }
+                        let mut parent: u32 = 0;
+                        if (s.io_get_parent)(cur, c"IOService".as_ptr(), &mut parent) != 0 {
+                            break;
+                        }
+                        (s.io_release)(cur);
+                        cur = parent;
+                    }
+                    (s.io_release)(cur);
+                    if matched {
+                        found = io_bsd_name(s, vol, key);
+                    }
+                    (s.io_release)(vol);
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                (s.io_release)(iter);
+            }
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (s.cf_release)(key);
+        found
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn io_bsd_name(s: &Di2Symbols, entry: u32, key: CPtr) -> Option<String> {
+    let prop = (s.io_create_prop)(entry, key, std::ptr::null(), 0);
+    if prop.is_null() {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let ok = (s.cf_str_get)(
+        prop,
+        buf.as_mut_ptr().cast(),
+        buf.len() as isize,
+        0x0800_0100,
+    );
+    (s.cf_release)(prop);
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
 }

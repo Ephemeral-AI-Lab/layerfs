@@ -3,7 +3,7 @@
 //! minimal `DirectoryUpdate` + `InodeTask` plan.
 use super::{
     manifest::{EntryKind, Manifest, ManifestEntry},
-    scan::{matches_manifest, scan_live, LiveScan},
+    scan::{matches_manifest, scan_incremental, scan_live, IncrementalDelta, LiveScan},
 };
 use crate::store::BoundWorkspace;
 use layerfs_content::filesystem::{DirectoryUpdate, PathName};
@@ -81,20 +81,276 @@ impl InodeTask {
     }
 }
 
-/// Scans `work_dir` against `manifest` and plans the minimal direct
-/// `FilesystemInput` update (allocating authoritative new serials via
-/// `workspace`'s Store ports).
+/// Scans `work_dir` against `manifest` (using `searchfs(2)` incremental scan
+/// when `search_since` is available) and plans the minimal direct
+/// `FilesystemInput` update.
 pub(crate) fn plan_direct_commit(
     work_dir: &Path,
     manifest: &Manifest,
+    search_since: Option<(i64, u32)>,
     workspace: &BoundWorkspace,
 ) -> Result<DirectPlan, String> {
     let ignore_fseventsd = !manifest.entries.contains_key(b".fseventsd".as_slice());
+    if let Some(since) = search_since {
+        if let Some(delta) = scan_incremental(work_dir, manifest, since, ignore_fseventsd)? {
+            return plan_from_delta(delta, manifest, workspace);
+        }
+    }
     let live = scan_live(work_dir, ignore_fseventsd)?;
     if matches_manifest(&live, manifest) {
         return Ok(DirectPlan::Unchanged);
     }
     build_plan(live, manifest, workspace)
+}
+
+fn plan_from_delta(
+    delta: IncrementalDelta,
+    manifest: &Manifest,
+    workspace: &BoundWorkspace,
+) -> Result<DirectPlan, String> {
+    if delta.root_mode == manifest.root_mode && delta.changed.is_empty() {
+        return Ok(DirectPlan::Unchanged);
+    }
+
+    // If any removed file's `apfs_ino` reappeared at a different path (rename),
+    // apply delta to a `LiveScan` and run full `build_plan` to preserve serial reuse.
+    let removed_inos: HashSet<u64> = delta
+        .changed
+        .iter()
+        .filter_map(|(rel, live)| {
+            live.is_none()
+                .then(|| manifest.entries.get(rel).map(|e| e.apfs_ino))
+                .flatten()
+        })
+        .collect();
+    if !removed_inos.is_empty() {
+        let has_move = delta.changed.iter().any(|(rel, live)| {
+            let Some(cur) = live else { return false };
+            cur.kind == EntryKind::File
+                && removed_inos.contains(&cur.apfs_ino)
+                && manifest
+                    .entries
+                    .get(rel)
+                    .is_none_or(|old| old.apfs_ino != cur.apfs_ino)
+        });
+        if has_move {
+            let mut entries = manifest.entries.clone();
+            for (rel, live_opt) in delta.changed {
+                match live_opt {
+                    Some(e) => {
+                        entries.insert(rel, e);
+                    }
+                    None => {
+                        entries.remove(&rel);
+                    }
+                }
+            }
+            return build_plan(
+                LiveScan {
+                    root_mode: delta.root_mode,
+                    root_mtime_sec: delta.root_mtime_sec,
+                    root_mtime_nsec: delta.root_mtime_nsec,
+                    entries,
+                },
+                manifest,
+                workspace,
+            );
+        }
+    }
+
+    // Fast O(changed) plan: no directory creation/removal and no cross-path rename.
+    let mut need_serials = 0usize;
+    for (rel, live_opt) in &delta.changed {
+        let Some(cur) = live_opt else { continue };
+        match cur.kind {
+            EntryKind::Dir => {}
+            EntryKind::File => {
+                let same = manifest
+                    .entries
+                    .get(rel)
+                    .is_some_and(|old| old.kind == EntryKind::File && old.apfs_ino == cur.apfs_ino);
+                if !same {
+                    need_serials += 1;
+                }
+            }
+            EntryKind::Symlink => {
+                let same = manifest.entries.get(rel).is_some_and(|old| {
+                    old.kind == EntryKind::Symlink
+                        && old.apfs_ino == cur.apfs_ino
+                        && old.link_target == cur.link_target
+                });
+                if !same {
+                    need_serials += 1;
+                }
+            }
+        }
+    }
+
+    let mut alloc = SerialPool::reserve(workspace, need_serials)?;
+    let mut new_inodes = Vec::with_capacity(need_serials);
+    let mut dir_changes: BTreeMap<u64, BTreeMap<PathName, Option<u64>>> = BTreeMap::new();
+    let mut tasks: Vec<InodeTask> = Vec::new();
+    let mut need_readable_dirs: HashSet<Vec<u8>> = HashSet::new();
+    let mut next_entries = manifest.entries.clone();
+
+    if delta.root_mode != manifest.root_mode {
+        tasks.push(InodeTask::ExistingDir {
+            serial: manifest.root_serial,
+            mode: delta.root_mode & 0o1777,
+            mtime_sec: delta.root_mtime_sec,
+            mtime_nsec: delta.root_mtime_nsec,
+        });
+    }
+
+    let parent_serial_of = |rel: &[u8]| -> Result<u64, String> {
+        let (parent_rel, _) = split_parent(rel);
+        if parent_rel.is_empty() {
+            Ok(manifest.root_serial)
+        } else {
+            manifest
+                .entries
+                .get(parent_rel)
+                .filter(|e| e.kind == EntryKind::Dir)
+                .map(|e| e.serial)
+                .ok_or_else(|| "missing parent dir serial in manifest".to_owned())
+        }
+    };
+
+    for (rel, live_opt) in delta.changed {
+        let (_, leaf) = split_parent(&rel);
+        let parent_serial = parent_serial_of(&rel)?;
+        let old = manifest.entries.get(&rel);
+        match live_opt {
+            None => {
+                if old.is_some() {
+                    next_entries.remove(&rel);
+                    dir_changes
+                        .entry(parent_serial)
+                        .or_default()
+                        .insert(path_name(leaf)?, None);
+                }
+            }
+            Some(mut cur) => match cur.kind {
+                EntryKind::Dir => {
+                    if let Some(old_dir) = old {
+                        cur.serial = old_dir.serial;
+                        if old_dir.mode != cur.mode {
+                            tasks.push(InodeTask::ExistingDir {
+                                serial: old_dir.serial,
+                                mode: cur.mode & 0o1777,
+                                mtime_sec: cur.mtime_sec,
+                                mtime_nsec: cur.mtime_nsec,
+                            });
+                        }
+                        next_entries.insert(rel, cur);
+                    }
+                }
+                EntryKind::Symlink => {
+                    let reused = old.filter(|o| {
+                        o.kind == EntryKind::Symlink
+                            && o.apfs_ino == cur.apfs_ino
+                            && o.link_target == cur.link_target
+                    });
+                    if let Some(old_sym) = reused {
+                        cur.serial = old_sym.serial;
+                        next_entries.insert(rel, cur);
+                    } else {
+                        let s = alloc.next()?;
+                        new_inodes.push(s);
+                        cur.serial = s;
+                        dir_changes
+                            .entry(parent_serial)
+                            .or_default()
+                            .insert(path_name(leaf)?, Some(s));
+                        tasks.push(InodeTask::NewSymlink {
+                            serial: s,
+                            target: cur.link_target.clone().unwrap_or_default(),
+                            mtime_sec: cur.mtime_sec,
+                            mtime_nsec: cur.mtime_nsec,
+                        });
+                        next_entries.insert(rel, cur);
+                    }
+                }
+                EntryKind::File => {
+                    let reused =
+                        old.filter(|o| o.kind == EntryKind::File && o.apfs_ino == cur.apfs_ino);
+                    if let Some(prev) = reused {
+                        cur.serial = prev.serial;
+                        if !prev.matches_live(&cur) {
+                            let mode_only = cur.size > SMALL_FILE_MAX
+                                && cur.size == prev.size
+                                && cur.mtime_sec == prev.mtime_sec
+                                && cur.mtime_nsec == prev.mtime_nsec
+                                && cur.mode != prev.mode;
+                            if !mode_only {
+                                collect_ancestors(&rel, &mut need_readable_dirs);
+                            }
+                            tasks.push(InodeTask::ModifiedFile {
+                                serial: prev.serial,
+                                rel: rel.clone(),
+                                mode: cur.mode & 0o777,
+                                size: cur.size,
+                                mtime_sec: cur.mtime_sec,
+                                mtime_nsec: cur.mtime_nsec,
+                                mode_only,
+                            });
+                        }
+                        next_entries.insert(rel, cur);
+                    } else {
+                        let s = alloc.next()?;
+                        new_inodes.push(s);
+                        cur.serial = s;
+                        let predecessor_serial =
+                            old.filter(|o| o.kind == EntryKind::File).map(|o| o.serial);
+                        collect_ancestors(&rel, &mut need_readable_dirs);
+                        dir_changes
+                            .entry(parent_serial)
+                            .or_default()
+                            .insert(path_name(leaf)?, Some(s));
+                        tasks.push(InodeTask::NewFile {
+                            serial: s,
+                            rel: rel.clone(),
+                            mode: cur.mode & 0o777,
+                            size: cur.size,
+                            mtime_sec: cur.mtime_sec,
+                            mtime_nsec: cur.mtime_nsec,
+                            predecessor_serial,
+                        });
+                        next_entries.insert(rel, cur);
+                    }
+                }
+            },
+        }
+    }
+
+    if dir_changes.is_empty() && tasks.is_empty() && new_inodes.is_empty() {
+        return Ok(DirectPlan::Unchanged);
+    }
+    new_inodes.sort_unstable();
+    tasks.sort_by_key(InodeTask::serial);
+    let directories: Vec<DirectoryUpdate> = dir_changes
+        .into_iter()
+        .map(|(parent, map)| DirectoryUpdate {
+            parent,
+            changes: map.into_iter().collect(),
+        })
+        .collect();
+    let mut temp_dirs: Vec<Vec<u8>> = need_readable_dirs.into_iter().collect();
+    temp_dirs.sort_by_key(|p| depth(p));
+
+    Ok(DirectPlan::Changed(Box::new(ChangePlan {
+        next_manifest: Manifest {
+            root_serial: manifest.root_serial,
+            root_mode: delta.root_mode,
+            root_mtime_sec: delta.root_mtime_sec,
+            root_mtime_nsec: delta.root_mtime_nsec,
+            entries: next_entries,
+        },
+        directories,
+        new_inodes,
+        tasks,
+        temp_dirs,
+    })))
 }
 
 fn build_plan(

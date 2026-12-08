@@ -159,3 +159,46 @@ fn mount_table_fast_lists_root_and_dev() {
     assert!(text.contains(" on / (apfs)"), "table: {text}");
     assert!(text.contains(" on /dev (devfs)"), "table: {text}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn volume_mod_stamp_and_sparse_extents_and_di2_symbols_work() {
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::FileExt,
+    };
+    let dir = std::env::temp_dir().join(format!("layerfs-os-r5-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let stamp = process::volume_mod_stamp(&dir).unwrap();
+    assert!(stamp.mod_sec > 0);
+    assert!(stamp.file_count > 0);
+
+    let sparse = dir.join("sparse.raw");
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&sparse)
+        .unwrap();
+    f.set_len(16 * 1024 * 1024).unwrap();
+    f.write_all_at(&[0xAB; 4096], 0).unwrap();
+    f.write_all_at(&[0xCD; 4096], 8 * 1024 * 1024).unwrap();
+    let extents = process::sparse_data_extents(&f).unwrap();
+    assert!(
+        extents.len() >= 2,
+        "expected sparse extents, got {extents:?}"
+    );
+    assert_eq!(extents[0].0, 0);
+    assert!(extents
+        .iter()
+        .any(|&(off, len)| off <= 8 * 1024 * 1024 && off + len > 8 * 1024 * 1024));
+
+    let missing = dir.join("does-not-exist.raw");
+    let err = process::di2_attach(missing.to_str().unwrap(), None, false).unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
