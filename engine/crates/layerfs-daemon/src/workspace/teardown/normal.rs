@@ -45,6 +45,10 @@ impl Service {
             return outcome;
         }
         if !control.discard {
+            // Once teardown retained custody (`ExportKept` or FUSE `Retained`),
+            // answer with that immutable custody before touching writeback or
+            // dirty state.
+            self.retained_custody(token)?;
             // A writeback Commit published and not installed gets its one
             // resolution first, after the drain; a discard drops it with the
             // rest.
@@ -123,6 +127,11 @@ impl Service {
         };
         self.owner.hold_maintenance(route).ok()
     }
+    fn retained_custody(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = super::super::registry::bound(&entries, token)?;
+        super::super::registry::retained_kernel(&value.kernel, token)
+    }
     /// One short registry step: no effect unless the entry is idle and its
     /// kernel half is either absent or a serving connection with no request.
     /// On a writeback mount a discard also admits a Commit published and
@@ -151,7 +160,7 @@ impl Service {
         let departure = match value.kernel {
             Kernel::Unattached => Departure::Unattached,
             Kernel::Exported(_) | Kernel::ExportLeaving(_) | Kernel::ExportKept(_) => {
-                Departure::Export(Box::new(super::super::nfs::export::take(
+                Departure::Export(Box::new(super::super::nfs::teardown::take(
                     &mut value.kernel,
                     layerfs_protocol::daemon::MountPhase::Probing,
                 )?))

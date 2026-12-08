@@ -24,12 +24,6 @@ impl Kernel {
         }
         released
     }
-    fn retained_count(&self) -> usize {
-        self.retained
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .len()
-    }
     /// Current holdings, for diagnostics.
     pub fn held(&self) -> Released {
         let table = self.table();
@@ -61,6 +55,7 @@ impl Kernel {
             collected: count(&self.collected),
             resolved: count(&self.resolved),
             unresolved: count(&self.unresolved),
+            panicked_calls: 0,
         }
     }
 }
@@ -107,4 +102,7 @@ pub struct Released {
     pub resolved: u64,
     /// SqliteHandles of collected serials whose name no longer reaches them.
     pub unresolved: u64,
+    /// Calls whose answer or ticket release panicked; each fenced the export.
+    /// An export sets it, as the kernel knows no call.
+    pub panicked_calls: u32,
 }

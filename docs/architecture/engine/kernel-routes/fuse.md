@@ -93,15 +93,28 @@ whose resolved end differs from the kernel's (see
 because an invalidation waits for pages a writer keeps locked until its
 request is answered, which a receive loop must never wait for.
 
+A retained failure ends a drain at `Requests`: `quiesce` needs nothing
+retained, `finish` answers `Busy` while something is, and `force_drain` stops
+there before its one detach
+([`drain.rs`](../../../../engine/crates/layerfs-fuse/src/session/drain.rs),
+[`forced.rs`](../../../../engine/crates/layerfs-fuse/src/session/forced.rs)).
+The daemon reports that stop as `TeardownStage::Requests`
+([`dispatcher.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/dispatcher.rs));
+what a forced unmount may still do with it is in
+[Daemon: Control calls](../daemon/control-calls.md#force).
+
 ## Dispatch (`dispatch/`)
 
 ```text
  kernel -> receive loop thread (2 per mount)
    MountRequests::receive()   terminal? -> EIO reply, Disposal::Terminal
    Received::request(bytes)   > MAX_INPUT_BYTES -> ENOTCONN
-   RequestOwner::serve(future)  poll here; Pending -> park until woken
-     Complete -> completed += 1
-     Retained(error) or panic -> failure kept, mount terminal
+   RequestOwner::serve_with(future, on_panic, on_retained)
+     poll here; Pending -> park until woken
+     Complete        -> completed += 1
+     Retained(error) -> failure kept, mount terminal; on_retained
+     panic           -> failure kept, mount terminal; on_retained,
+                        then on_panic; the future is kept, not dropped
 ```
 
 A request that ends itself (fenced, failed base demand, stale serial) is
@@ -109,9 +122,10 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`. A completed future drops before the lock records completion and clears active state. A retained reply records its original error and stops admission before its future drops outside the lock. Its permit stays active through destruction, including unwinding. A poll panic transfers the future to retained custody. The transition to zero active requests notifies any quiescence waiters. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`. A completed future drops before the lock records completion and clears active state. A retained reply records its original error and stops admission, then runs `on_retained` and drops its future outside the lock; a poll panic keeps the undropped future in retained custody, then runs `on_retained` and `on_panic`. Its permit stays active through destruction, including unwinding, so both hooks run while the request is still counted active and no drain observes the mount idle before they end. The transition to zero active requests notifies any quiescence waiters. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `MountWork` | `active`, `retained`, `requests`, `completed`, `terminal` | [`work.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/work.rs) |
 | `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `serve_with` | Serves a request with two hooks, each run once after the failure is recorded and the mount is terminal: `on_retained` for a retained or a panicked poll, then `on_panic` for a panicked poll only. A hook that panics itself is kept there, so the hook after it still runs: the reply is sent whatever the mount's telling of the retained request did | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `finish` | Releases the owner only when terminal with nothing active or retained; else `Busy` | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 
 A receive loop runs its request itself, so a request waiting on a Store
@@ -134,6 +148,8 @@ The mount's `requests` counter also includes inline replies and refusals.
 | Shared-mapping store | WRITE with `FUSE_WRITE_CACHE`, counted in `store_units`, at its own offset (a writeback mount: an ordinary WRITE, below) | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
 | WRITE through an `O_APPEND` descriptor (the file flags of every WRITE, ABI 7.9) | Written at the file's end as the engine job finds it (`Position::End`), not at the kernel's offset; the full count is replied, then the inode's pages are invalidated if the two ends differ | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs), [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
 | Reply not composable from the published result | `EIO`, request retained | [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
+| A poll that unwinds while a request is answered | `EIO`, sent once through the reply the future left in its slot; the mount is terminal and keeps the undropped future. The mount's services are told through `MountServices::request_retained` before that reply. On a writeback mount a WRITE that writes cached pages out also records its serial as a write-out failure, as any refused write-out does | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/request/state.rs), [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
+| FORGET whose poll unwinds | No reply, as for any FORGET; the mount is terminal and told the same way | [`inline.rs`](../../../../engine/crates/layerfs-fuse/src/request/inline.rs), [`state.rs`](../../../../engine/crates/layerfs-fuse/src/request/state.rs) |
 
 | Identity | Rule | Source |
 | --- | --- | --- |
@@ -312,9 +328,11 @@ A refused write-out WRITE (one carrying `FUSE_WRITE_CACHE`; a direct
 WRITE's error is its writer's answer) records its serial on the session
 (`KernelSession::take_writeout_failures`); the next Commit refuses `Failed`
 at `commit:writeback` naming up to 16 paths and the count, and clears the
-record. An unlinked file the base never held is counted as `N file(s) with no
-name left`; an unlinked one the base holds is still named by its path there.
-The writer's own `fsync` or `msync` still reports the error (`errseq`), but
+record. A write-out whose request unwinds while it is answered is refused the
+same way: the mount answers `EIO` once as it goes terminal. An unlinked file
+the base never held is counted as `N file(s) with no name left`; an unlinked
+one the base holds is still named by its path there. The writer's own `fsync`
+or `msync` still reports the error (`errseq`), but
 the drain's `fsync` and close consume the error the kernel keeps on the file
 (`AS_EIO`), so a writer's later `close` may return 0: the Commit's refusal is
 the report that cannot be missed.

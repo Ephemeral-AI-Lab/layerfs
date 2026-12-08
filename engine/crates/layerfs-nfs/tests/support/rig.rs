@@ -32,7 +32,7 @@ pub struct Rig {
     pub directory: PathBuf,
     store: Arc<Store>,
     owner: Owner,
-    client: OwnerClient,
+    pub client: OwnerClient,
     pub bound: Arc<BoundWorkspace>,
     pub mount: KernelMount,
     pub branch: BranchId,
@@ -46,6 +46,9 @@ pub struct Rig {
     pub companions_held: usize,
     /// Optional explicit spill directory override for AppleDouble companions.
     pub companion_spill_dir: Option<PathBuf>,
+    /// How long the export's stop waits for its threads; see
+    /// `ExportConfig::drain_wait`.
+    pub drain_wait: Duration,
 }
 impl Rig {
     /// Initializes a Store from `source`, publishes Branch `main` at that
@@ -151,7 +154,12 @@ impl Rig {
             companion_resident_bytes: layerfs_nfs::apple_double::companions::RESIDENT_BYTES,
             companions_held: layerfs_nfs::apple_double::companions::HELD,
             companion_spill_dir: None,
+            drain_wait: layerfs_nfs::DEFAULT_DRAIN_WAIT,
         }
+    }
+    pub fn with_drain_wait(mut self, wait: Duration) -> Self {
+        self.drain_wait = wait;
+        self
     }
     fn spill_dir(&self, sub: &str) -> PathBuf {
         self.companion_spill_dir
@@ -196,6 +204,7 @@ impl Rig {
                 companion_spill_dir: Some(self.spill_dir("export")),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
+                drain_wait: self.drain_wait,
             },
         )
         .unwrap()
@@ -267,6 +276,7 @@ impl Rig {
                 companion_spill_dir: Some(self.spill_dir(&format!("view-{}", view.1.owner_id()))),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
+                drain_wait: self.drain_wait,
             },
         )
         .unwrap()
@@ -290,16 +300,21 @@ impl Rig {
     /// Revokes the engine mount, closes the Workspace and stops the owner.
     /// Returns the Store readers still open or quarantined afterwards.
     pub fn stop(self, served: Released) -> (Released, u64) {
+        self.client
+            .kernel_revoke(self.bound.route(), self.mount)
+            .unwrap();
+        self.stop_revoked(served)
+    }
+    /// Closes the Workspace and stops the owner after the caller already
+    /// revoked the engine mount.
+    pub fn stop_revoked(self, served: Released) -> (Released, u64) {
         let Self {
             directory,
             store,
             owner,
-            client,
             bound,
-            mount,
             ..
         } = self;
-        client.kernel_revoke(bound.route(), mount).unwrap();
         bound.close().unwrap();
         drop(bound);
         // A closed Workspace keeps no Store reader and none was quarantined;

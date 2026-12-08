@@ -1,4 +1,5 @@
 //! Direct kernel visits and ownership changes on the Workspace connection.
+use super::super::{jobs::Context, state::RetainedKernelRequest};
 use crate::{OwnerClient, OwnerError, ServiceClass};
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
@@ -105,9 +106,60 @@ impl OwnerClient {
         })
     }
     pub fn kernel_revoke(&self, route: Route, mount: KernelMount) -> Result<(), OwnerError> {
+        let shared = match &self.context {
+            Context::Roster(pool) => {
+                return pool.client(route.namespace())?.kernel_revoke(route, mount)
+            }
+            Context::Workspace(shared) => shared,
+        };
         self.call(route, ServiceClass::General, None, move |db| {
             db.revoke_kernel_mount(mount)
-        })
+        })?;
+        // A mount revoked with no pending reply ticket cannot hold a Capture.
+        // When a ticket is still pending, keep the refusal only until none is:
+        // an orphaned ticket stays refused, while an unrelated local ticket
+        // clears the mark as soon as its reply attempt is recorded.
+        if shared.route.get() == Some(&route) {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = state
+                .db
+                .as_deref()
+                .is_some_and(|db| db.reply_tickets_pending());
+            match (state.kernel_request_retained, pending) {
+                (RetainedKernelRequest::None, _) => {}
+                (_, false) => {
+                    state.kernel_request_retained = RetainedKernelRequest::None;
+                    drop(state);
+                    shared.changed.notify_all();
+                }
+                (RetainedKernelRequest::Live, true) => {
+                    state.kernel_request_retained = RetainedKernelRequest::RevokedPending;
+                }
+                (RetainedKernelRequest::RevokedPending, true) => {}
+            }
+        }
+        Ok(())
+    }
+    /// Records that a kernel request was retained or panicked: a Capture
+    /// waiting for the reply attempt it owes is refused at its next check.
+    /// Not a job: nothing ran, and no outcome is answered.
+    pub fn kernel_request_retained(&self, route: Route) {
+        let shared = match &self.context {
+            Context::Roster(pool) => {
+                if let Ok(client) = pool.client(route.namespace()) {
+                    client.kernel_request_retained(route);
+                }
+                return;
+            }
+            Context::Workspace(shared) => shared,
+        };
+        if shared.route.get() != Some(&route) {
+            return;
+        }
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.kernel_request_retained = RetainedKernelRequest::Live;
+        drop(state);
+        shared.changed.notify_all();
     }
     pub fn kernel_directory_visit(
         &self,

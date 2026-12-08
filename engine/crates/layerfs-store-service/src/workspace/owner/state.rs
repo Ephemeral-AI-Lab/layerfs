@@ -6,6 +6,21 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+/// Whether a mount of this Workspace retained or panicked a kernel request,
+/// whose owed reply attempt a Capture must not wait for indefinitely.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RetainedKernelRequest {
+    #[default]
+    None,
+    /// The live mount reported a retained or panicked request: every Capture
+    /// is refused until that mount is revoked.
+    Live,
+    /// That mount was revoked while at least one reply ticket was still
+    /// pending. Capture stays refused while any ticket is pending (it may be
+    /// an orphaned ticket of the revoked mount), and clears once none is.
+    RevokedPending,
+}
+
 pub struct State {
     pub db: Option<Box<Overlay>>,
     pub work: OwnerWork,
@@ -25,6 +40,7 @@ pub struct State {
     /// Merged Commits between their check of the active rows and their
     /// install (`hold.rs` `MutationHold`): mutations wait behind them.
     pub mutation_holds: u32,
+    pub kernel_request_retained: RetainedKernelRequest,
 }
 pub struct Shared {
     pub namespace: i64,
@@ -74,6 +90,7 @@ impl Shared {
                 captures_waiting: 0,
                 installs_waiting: 0,
                 mutation_holds: 0,
+                kernel_request_retained: RetainedKernelRequest::None,
             }),
             changed: Condvar::new(),
             held: AtomicU32::new(0),

@@ -327,7 +327,7 @@ impl Service {
         // write-out record, which refuses this Commit below.
         self.drain_for_resolution(token, "commit:drain")?;
         self.resolve_custody(token)?;
-        let workspace = self.admit(token, Activity::Committing)?;
+        let workspace = self.admit_commit(token)?;
         let mut custody = CustodyGuard::arm(self, token);
         // NFS route: what the client buffered is written back first, as a
         // FUSE write has already reached the Workspace when it returned.
@@ -347,6 +347,13 @@ impl Service {
                 return Err(failure);
             }
         };
+        // A request the kernel route retained while this Commit drained
+        // holds what the capture would read.
+        if let Err(failure) = self.check_commit_kernel(token) {
+            self.settle_activity(token, Activity::Idle);
+            custody.disarm();
+            return Err(failure);
+        }
         // capture, construction, Save and publication, then the install
         self.phase(token, "publish");
         #[cfg(feature = "daemon-fault")]
@@ -395,6 +402,10 @@ impl Service {
         }
         .as_ref()
         .is_some_and(CapturedConstruction::retained);
+        let up_to_date = result
+            .as_ref()
+            .is_ok_and(|commit| !unreleased && commit.capture.is_none());
+        let mut kernel_ok = Ok(());
         let update = (|| {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let binding = bound_mut(&mut entries, token)?;
@@ -424,6 +435,13 @@ impl Service {
                     });
                 }
             }
+            // Checked in the same registry critical section while the entry is
+            // still bound: an answer that published nothing leaves no
+            // unsettled state, so a request retained meanwhile refuses here
+            // without racing a concurrent Unmount removal.
+            if up_to_date {
+                kernel_ok = super::super::registry::check_binding_kernel(&binding.kernel, token);
+            }
             Ok(())
         })();
         if update.is_ok() {
@@ -450,9 +468,23 @@ impl Service {
                         original: Box::new(success),
                     });
                 }
+                kernel_ok?;
                 Ok(success)
             }
             Err(failed) => match (&failed.error, failed.locally_settled, update) {
+                // A mount request the route retained ended the wait for a
+                // Capture: a settled refusal of this Commit, with no custody.
+                (CommitError::Owner(error), true, Ok(()))
+                    if !unreleased
+                        && failed.published.is_none()
+                        && super::super::failure::is_kernel_request_retained(error) =>
+                {
+                    Err(Failure::kernel(
+                        ControlCode::Failed,
+                        "commit:kernel",
+                        super::super::failure::kernel_retained_detail(error),
+                    ))
+                }
                 // A definite refusal for unresolved markers is this Commit's
                 // answer, not a failure: nothing was published.
                 (CommitError::Markers(paths), true, Ok(())) => {

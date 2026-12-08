@@ -134,6 +134,11 @@ impl BoundWorkspace {
     pub fn route(&self) -> layerfs_vfs::Route {
         self.workspace.route()
     }
+    /// A kernel request of this Workspace was retained or panicked: a
+    /// Capture waiting for the reply attempt it owes stops waiting.
+    pub fn kernel_request_retained(&self) {
+        self.owner.kernel_request_retained(self.route());
+    }
     /// One lookup in published history on this Workspace's own reader, the
     /// one its bind read the snapshot on, so the mount opens no other
     /// session (#768). It sees what is published when it runs.

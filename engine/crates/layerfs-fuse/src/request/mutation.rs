@@ -3,7 +3,7 @@ use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
     reply::{open_flags, TTL},
-    state::KernelFilesystem,
+    state::{KernelFilesystem, ReplySlot},
     terminal,
 };
 use crate::{
@@ -104,7 +104,7 @@ impl MutationReply {
         })
     }
     async fn serve(
-        self,
+        slot: ReplySlot<Self>,
         services: Arc<dyn RequestServices>,
         fence: Fence,
         request: MutationRequest,
@@ -115,25 +115,33 @@ impl MutationReply {
         let mutation = match KernelMutation::perform(services, request).await {
             Ok(mutation) => mutation,
             Err(failure) => {
-                self.error(terminal::errno(failure.fenced(), false));
+                if let Some(reply) = slot.take() {
+                    reply.error(terminal::errno(failure.fenced(), false));
+                }
                 return terminal::mutation(&fence, failure).await;
             }
         };
         let composed = match mutation.value() {
-            Ok(value) => self.compose(value, identity),
+            Ok(value) => match slot.with_mut(|reply| reply.compose(value, identity)) {
+                Some(composed) => composed,
+                None => return coherence::attempted(mutation).await,
+            },
             Err(reason) => {
                 // Nothing was published: no ticket, only the source to release.
-                self.error(declined(reason));
+                if let Some(reply) = slot.take() {
+                    reply.error(declined(reason));
+                }
                 return coherence::attempted(mutation).await;
             }
         };
-        match (self, composed) {
-            (reply, Err(reason)) => {
+        // The reply goes out before the ticket is released.
+        match (slot.take(), composed) {
+            (Some(reply), Err(reason)) => {
                 reply.error(Errno::EIO);
                 return coherence::retained(mutation.retain(reason));
             }
-            (Self::Done(reply), Ok(_)) => reply.ok(),
-            (Self::Written(reply, requested, appended, _), Ok(Composed::Count(count))) => {
+            (Some(Self::Done(reply)), Ok(_)) => reply.ok(),
+            (Some(Self::Written(reply, requested, appended, _)), Ok(Composed::Count(count))) => {
                 reply.written(count);
                 // The daemon placed an appending write at the Workspace's end.
                 // The kernel copied it into its cached pages at the end it
@@ -152,25 +160,27 @@ impl MutationReply {
                     }
                 }
             }
-            (Self::Attr(reply, _), Ok(Composed::Attributes(attributes))) => {
+            (Some(Self::Attr(reply, _)), Ok(Composed::Attributes(attributes))) => {
                 reply.attr(&TTL, &attributes)
             }
-            (Self::Entry(reply, _), Ok(Composed::Attributes(attributes))) => {
+            (Some(Self::Entry(reply, _)), Ok(Composed::Attributes(attributes))) => {
                 reply.entry(&TTL, &attributes, generation)
             }
-            (Self::Created(reply), Ok(Composed::Opened(attributes, handle))) => reply.created(
-                &TTL,
-                &attributes,
-                generation,
-                FileHandle(handle),
-                open_flags(),
-            ),
-            (reply, Ok(_)) => {
+            (Some(Self::Created(reply)), Ok(Composed::Opened(attributes, handle))) => reply
+                .created(
+                    &TTL,
+                    &attributes,
+                    generation,
+                    FileHandle(handle),
+                    open_flags(),
+                ),
+            (Some(reply), Ok(_)) => {
                 reply.error(Errno::EIO);
                 return coherence::retained(
                     mutation.retain(io::Error::other("kernel reply composition").into()),
                 );
             }
+            (None, _) => {}
         }
         coherence::attempted(mutation).await
     }
@@ -193,24 +203,32 @@ impl KernelFilesystem {
         let fence = self.fence.clone();
         let mount: KernelMount = self.queue.identity();
         let identity = self.identity;
-        self.serve(
+        self.serve_reply(
             permit,
-            Box::pin(async move {
+            reply,
+            MutationReply::error,
+            move |slot| async move {
                 let Some(now) = time(SystemTime::now()) else {
-                    reply.error(Errno::EIO);
+                    if let Some(reply) = slot.take() {
+                        reply.error(Errno::EIO);
+                    }
                     return RequestDisposition::Complete;
                 };
                 let input = match build(now) {
                     Ok(input) => input,
                     Err(reason) => {
-                        reply.error(declined(reason));
+                        if let Some(reply) = slot.take() {
+                            reply.error(declined(reason));
+                        }
                         return RequestDisposition::Complete;
                     }
                 };
                 let services = match services.request(&fence) {
                     Ok(services) => services,
                     Err(error) => {
-                        reply.error(Errno::EIO);
+                        if let Some(reply) = slot.take() {
+                            reply.error(Errno::EIO);
+                        }
                         return failed(
                             request,
                             mount,
@@ -232,8 +250,8 @@ impl KernelFilesystem {
                     open,
                     now,
                 };
-                reply.serve(services, fence, request, identity).await
-            }),
+                MutationReply::serve(slot, services, fence, request, identity).await
+            },
         );
     }
     /// A mutation addressed by a parent and one or two names. Names are

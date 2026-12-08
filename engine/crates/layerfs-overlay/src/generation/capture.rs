@@ -38,6 +38,10 @@ impl Overlay {
         // The last reply attempt of the namespace owes this waiter a turn.
         Ok(!self.tickets.watch())
     }
+    /// Whether any published job's reply attempt is still owed in memory.
+    pub fn reply_tickets_pending(&self) -> bool {
+        self.tickets.pending()
+    }
     /// Records a send attempt, including a lost reply, on the owner's turn.
     /// It never removes published inode/name/byte state and never claims
     /// kernel delivery. A replying thread records its attempt through

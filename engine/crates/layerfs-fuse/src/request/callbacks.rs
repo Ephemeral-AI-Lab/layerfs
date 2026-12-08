@@ -18,7 +18,7 @@ use layerfs_content::filesystem::PathName;
 use layerfs_vfs::requests::{
     create, flush, link, remove, rename, unsupported,
     write::{self, AttributeChange, Stamp},
-    Declined, MutationInput,
+    Declined, MutationInput, ReadDataInput,
 };
 use layerfs_vfs::{KernelReadOperation, Position};
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path, time::SystemTime};
@@ -73,6 +73,7 @@ impl Filesystem for KernelFilesystem {
             parent,
             None,
             KernelReadOperation::Lookup { parent, name },
+            None,
             reply,
         );
     }
@@ -96,6 +97,7 @@ impl Filesystem for KernelFilesystem {
             serial,
             handle.map(|handle| handle.0),
             KernelReadOperation::Getattr { serial },
+            None,
             reply,
         );
     }
@@ -115,6 +117,7 @@ impl Filesystem for KernelFilesystem {
             serial,
             None,
             KernelReadOperation::Data { serial },
+            Some(ReadDataInput::Link),
             reply,
         );
     }
@@ -139,6 +142,7 @@ impl Filesystem for KernelFilesystem {
                 serial,
                 writable: flags.acc_mode() != OpenAccMode::O_RDONLY,
             },
+            None,
             reply,
         );
     }
@@ -155,8 +159,7 @@ impl Filesystem for KernelFilesystem {
     ) {
         let _timed = self.accounting.timed(Opcode::Read);
         self.accounting.read_size(size);
-        let Some((permit, reply)) =
-            self.receive_request(Opcode::Read, ReadReply::Data(reply, offset, size), 0)
+        let Some((permit, reply)) = self.receive_request(Opcode::Read, ReadReply::Data(reply), 0)
         else {
             return;
         };
@@ -172,6 +175,10 @@ impl Filesystem for KernelFilesystem {
             serial,
             Some(handle.0),
             KernelReadOperation::Data { serial },
+            Some(ReadDataInput::File {
+                offset,
+                length: size,
+            }),
             reply,
         );
     }
@@ -196,38 +203,38 @@ impl Filesystem for KernelFilesystem {
         let services = self.services.clone();
         let fence = self.fence.clone();
         let request = req.unique().0;
-        self.serve(
-            permit,
-            Box::pin(async move {
-                let outcome = async {
-                    let serial =
-                        serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
-                    drop(services.close_file(mount, serial, handle.0).await?);
-                    Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
-                }
-                .await;
-                match outcome {
-                    Ok(()) => {
+        self.serve_reply(permit, reply, ReplyEmpty::error, move |slot| async move {
+            let outcome = async {
+                let serial = serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
+                let services = services.request(&fence)?;
+                drop(services.close_file(mount, serial, handle.0).await?);
+                Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
+            }
+            .await;
+            match outcome {
+                Ok(()) => {
+                    if let Some(reply) = slot.take() {
                         reply.ok();
-                        RequestDisposition::Complete
                     }
-                    Err(error) => {
-                        reply.error(Errno::EIO);
-                        failed(
-                            request,
-                            mount,
-                            KernelInput::Release {
-                                inode: inode.0,
-                                handle: handle.0,
-                                directory: false,
-                            },
-                            error,
-                        )
-                    }
+                    RequestDisposition::Complete
                 }
-            }),
-        );
+                Err(error) => {
+                    if let Some(reply) = slot.take() {
+                        reply.error(Errno::EIO);
+                    }
+                    failed(
+                        request,
+                        mount,
+                        KernelInput::Release {
+                            inode: inode.0,
+                            handle: handle.0,
+                            directory: false,
+                        },
+                        error,
+                    )
+                }
+            }
+        });
     }
     fn opendir(&self, req: &Request, inode: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         let _timed = self.accounting.timed(Opcode::Opendir);
@@ -245,6 +252,7 @@ impl Filesystem for KernelFilesystem {
             serial,
             None,
             KernelReadOperation::Opendir { serial },
+            None,
             reply,
         );
     }

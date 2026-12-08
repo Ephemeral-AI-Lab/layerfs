@@ -67,6 +67,9 @@ export async function collect({ cli }) {
 
 const GREP_FLAGS = { after_context: "-A N", before_context: "-B N", context: "-C N" };
 const PATCH_USAGE = "--patch [<file>|-]";
+// The doctors' own switch with the words it takes, as `fail_on_words` in
+// api/crates/layerfs-cli/src/parse.rs prints it: a changed word is drift.
+export const FAIL_ON_USAGE = "--fail-on never|error|warning|not_checked";
 
 /** The positionals and switch spellings on the CLI's first help line. */
 export function parseCliUsage(words) {
@@ -97,9 +100,10 @@ export function parseCliUsage(words) {
       // commit.diff's --from <ref> is an ordinary option.
       out.from = true;
     } else {
-      // Track the value word of a short switch and the nested patch source.
+      // Track the value word of a short switch, the nested patch source and
+      // the doctor's --fail-on choices.
       const word = bracketedValue ?? bareValue;
-      const value = word && (flag.length === 2 || word.startsWith("[")) ? " " + word : "";
+      const value = word && (flag.length === 2 || word.startsWith("[") || flag === "--fail-on") ? " " + word : "";
       const repeat = optionalRepeat || requiredRepeat ? " ..." : "";
       out.options.push(flag + value + repeat);
     }
@@ -121,7 +125,7 @@ export function expectedCli(spec) {
       return flag + (o.repeat ? " ..." : "");
     });
   if (nameOf(spec) === "file.apply" && from) options.push(PATCH_USAGE);
-  if (spec.call === "doctor") options.push("--fail-on");
+  if (spec.call === "doctor") options.push(FAIL_ON_USAGE);
   return {
     positionals: spec.args.filter((a) => !piped(a)).map((a) => ({
       name: a.name, optional: a.optional, variadic: hasPaths && a.name === "path",
@@ -182,6 +186,7 @@ export function render(view) {
       want.options.includes(PATCH_USAGE) ? "--patch" : "",
       spec.options.some((o) => o.name === "on_progress") ? "--progress" : "",
       spec.options.some((o) => o.name === "stream") ? "--stream" : "",
+      want.options.includes(FAIL_ON_USAGE) ? "--fail-on" : "",
     ].filter(Boolean);
     const options = spec.options.map((o) => (o.kind === FUNCTION ? `${o.name}()` : o.name)).join(", ");
     return `| \`${name}\` | ${shape(spec.args) || "-"} | ${options || "-"} | ${node} | ${cli}${cli === "yes" && notes.length ? ` (${notes.join(", ")})` : ""} | ${mcp} |`;

@@ -100,11 +100,15 @@ fn original_wakeup_resumes_the_receiving_thread_and_drain_waits_for_it() {
             .unwrap()
             .request(0)
             .unwrap()
-            .serve(Box::pin(Wait {
-                event,
-                entered: Some(entered),
-                fence: None,
-            }))
+            .serve_with(
+                Box::pin(Wait {
+                    event,
+                    entered: Some(entered),
+                    fence: None,
+                }),
+                || {},
+                || {},
+            )
             .unwrap();
         done.send(id).unwrap();
     });
@@ -136,11 +140,15 @@ fn forced_stop_wakes_an_unattempted_wait_without_a_dispatcher() {
             .unwrap()
             .request(0)
             .unwrap()
-            .serve(Box::pin(Wait {
-                event,
-                entered: Some(entered),
-                fence: Some(fence),
-            }))
+            .serve_with(
+                Box::pin(Wait {
+                    event,
+                    entered: Some(entered),
+                    fence: Some(fence),
+                }),
+                || {},
+                || {},
+            )
             .unwrap();
         done.send(()).unwrap();
     });
@@ -172,7 +180,7 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .unwrap()
         .request(0)
         .unwrap()
-        .serve(Box::pin(Panics(drops.clone())))
+        .serve_with(Box::pin(Panics(drops.clone())), || {}, || {})
         .unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     f.mounts[0]
@@ -197,7 +205,11 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .unwrap()
         .request(0)
         .unwrap()
-        .serve(Box::pin(async { RequestDisposition::Complete }))
+        .serve_with(
+            Box::pin(async { RequestDisposition::Complete }),
+            || {},
+            || {},
+        )
         .unwrap();
     assert_eq!(f.mounts[1].work().unwrap().completed, 1);
 }
@@ -263,12 +275,16 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
                 .unwrap()
                 .request(0)
                 .unwrap()
-                .serve(Box::pin(DropProbe {
-                    disposition: Some(disposition),
-                    dropping,
-                    release: released,
-                    panic_on_drop,
-                }))
+                .serve_with(
+                    Box::pin(DropProbe {
+                        disposition: Some(disposition),
+                        dropping,
+                        release: released,
+                        panic_on_drop,
+                    }),
+                    || {},
+                    || {},
+                )
                 .unwrap();
         });
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -303,6 +319,218 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
     }
 }
 
+#[test]
+fn panic_in_serve_with_runs_retained_and_panic_hooks_once_without_dropping_future() {
+    struct Panics(Arc<AtomicUsize>);
+    impl Future for Panics {
+        type Output = RequestDisposition;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            std::panic::panic_any("original request panic")
+        }
+    }
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[derive(Debug, PartialEq)]
+    struct Drain {
+        hook: &'static str,
+        active: usize,
+        retained: usize,
+    }
+    #[derive(Clone)]
+    struct Hooks {
+        mount: MountRequests,
+        drains: Arc<Mutex<Vec<Drain>>>,
+    }
+    impl Hooks {
+        /// What a drain finds when a hook runs: never an idle mount.
+        fn drained(&self, hook: &'static str) {
+            let work = self.mount.wait_quiescent(Instant::now()).unwrap();
+            self.drains.lock().unwrap().push(Drain {
+                hook,
+                active: work.active,
+                retained: work.retained,
+            });
+        }
+    }
+
+    let f = Fixture::new("serve-with-panic");
+    let drops = Arc::new(AtomicUsize::new(0));
+    let hooks = Arc::new(Hooks {
+        mount: f.mounts[0].clone(),
+        drains: Arc::new(Mutex::new(Vec::new())),
+    });
+    let on_retained = {
+        let hooks = Arc::clone(&hooks);
+        move || hooks.drained("retained")
+    };
+    let on_panic = {
+        let hooks = Arc::clone(&hooks);
+        move || hooks.drained("panic")
+    };
+    f.mounts[0]
+        .receive()
+        .unwrap()
+        .request(0)
+        .unwrap()
+        .serve_with(Box::pin(Panics(drops.clone())), on_panic, on_retained)
+        .unwrap();
+    assert_eq!(
+        *hooks.drains.lock().unwrap(),
+        [
+            Drain {
+                hook: "retained",
+                active: 1,
+                retained: 1,
+            },
+            Drain {
+                hook: "panic",
+                active: 1,
+                retained: 1,
+            },
+        ]
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    let work = f.mounts[0].work().unwrap();
+    assert_eq!((work.active, work.completed, work.retained), (0, 0, 1));
+    assert!(work.terminal);
+    f.mounts[0]
+        .inspect_failure(0, |failure| match failure {
+            FailureView::Panic(payload) => assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"original request panic")
+            ),
+            _ => panic!("wrong original"),
+        })
+        .unwrap();
+}
+
+#[test]
+fn panicking_hook_keeps_the_reply_hook_and_the_release_running() {
+    struct Panics;
+    impl Future for Panics {
+        type Output = RequestDisposition;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            panic!("original request panic")
+        }
+    }
+    let f = Fixture::new("serve-with-hook-panic");
+    let replies = Arc::new(AtomicUsize::new(0));
+    let on_panic = {
+        let replies = Arc::clone(&replies);
+        move || {
+            replies.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    f.mounts[0]
+        .receive()
+        .unwrap()
+        .request(0)
+        .unwrap()
+        .serve_with(Box::pin(Panics), on_panic, || {
+            panic!("request_retained hook panic")
+        })
+        .unwrap();
+    // The mount is told first; that its telling panicked keeps the reply,
+    // the hook after it, from being skipped.
+    assert_eq!(replies.load(Ordering::SeqCst), 1);
+    let work = f.mounts[0].work().unwrap();
+    assert_eq!((work.active, work.retained), (0, 1));
+
+    // A retained request: a hook that panics keeps its receive unit from
+    // staying held.
+    f.mounts[1]
+        .receive()
+        .unwrap()
+        .request(0)
+        .unwrap()
+        .serve_with(
+            Box::pin(async {
+                RequestDisposition::Retained(Box::new(std::io::Error::other(
+                    "original request error",
+                )))
+            }),
+            || {},
+            || panic!("request_retained hook panic"),
+        )
+        .unwrap();
+    let work = f.mounts[1].work().unwrap();
+    assert_eq!((work.active, work.retained), (0, 1));
+}
+
+#[test]
+fn retained_in_serve_with_runs_retained_hook_before_dropping_future() {
+    struct Retained {
+        mount: MountRequests,
+        events: Arc<Mutex<Vec<(&'static str, usize)>>>,
+        panic_on_drop: bool,
+    }
+    impl Future for Retained {
+        type Output = RequestDisposition;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Ready(RequestDisposition::Retained(Box::new(
+                std::io::Error::other("original request error"),
+            )))
+        }
+    }
+    impl Drop for Retained {
+        fn drop(&mut self) {
+            let active = self.mount.work().unwrap().active;
+            self.events.lock().unwrap().push(("dropped", active));
+            if self.panic_on_drop {
+                panic!("ready future destructor panic");
+            }
+        }
+    }
+
+    for panic_on_drop in [false, true] {
+        let f = Fixture::new(if panic_on_drop {
+            "serve-with-retained-panic"
+        } else {
+            "serve-with-retained"
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (mount, observed) = (f.mounts[0].clone(), Arc::clone(&events));
+        let on_retained = move || {
+            let active = mount.work().unwrap().active;
+            observed.lock().unwrap().push(("retained", active));
+        };
+        let panics = Arc::new(AtomicUsize::new(0));
+        let on_panic = {
+            let panics = Arc::clone(&panics);
+            move || {
+                panics.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let serve = || {
+            f.mounts[0]
+                .receive()
+                .unwrap()
+                .request(0)
+                .unwrap()
+                .serve_with(
+                    Box::pin(Retained {
+                        mount: f.mounts[0].clone(),
+                        events: Arc::clone(&events),
+                        panic_on_drop,
+                    }),
+                    on_panic,
+                    on_retained,
+                )
+                .unwrap()
+        };
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve));
+        assert_eq!(served.is_err(), panic_on_drop);
+        assert_eq!(*events.lock().unwrap(), [("retained", 1), ("dropped", 1)]);
+        assert_eq!(panics.load(Ordering::SeqCst), 0);
+        let work = f.mounts[0].work().unwrap();
+        assert_eq!((work.active, work.completed, work.retained), (0, 0, 1));
+        assert!(work.terminal);
+    }
+}
+
 fn wait_for_last_request(stop_first: bool) {
     let f = Fixture::new(if stop_first {
         "quiescent-wake-stopped"
@@ -319,11 +547,15 @@ fn wait_for_last_request(stop_first: bool) {
             .unwrap()
             .request(0)
             .unwrap()
-            .serve(Box::pin(Wait {
-                event,
-                entered: Some(entered),
-                fence: None,
-            }))
+            .serve_with(
+                Box::pin(Wait {
+                    event,
+                    entered: Some(entered),
+                    fence: None,
+                }),
+                || {},
+                || {},
+            )
             .unwrap();
     });
     receive.recv_timeout(Duration::from_secs(3)).unwrap();

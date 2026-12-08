@@ -247,7 +247,19 @@ impl Drop for Received {
     }
 }
 impl RequestOwner {
-    pub fn serve(mut self, mut future: RequestFuture) -> Result<(), DispatchError> {
+    /// Serves `future` on the calling thread until it answers. Once the
+    /// request's failure is recorded and the mount refuses further receives,
+    /// `on_retained` runs, then `on_panic` for a panicked poll. Both run
+    /// before the future is dropped (a panicked future is never dropped) and
+    /// while the request still holds its receive unit, so no drain observes
+    /// the mount idle before they finish. A hook that panics itself is kept
+    /// here: the other hook still runs, so the reply is always sent.
+    pub fn serve_with(
+        mut self,
+        mut future: RequestFuture,
+        on_panic: impl FnOnce(),
+        on_retained: impl FnOnce(),
+    ) -> Result<(), DispatchError> {
         let result = THREAD_WAKER.with(|waker| {
             let mut context = Context::from_waker(waker);
             catch_unwind(AssertUnwindSafe(|| loop {
@@ -264,7 +276,8 @@ impl RequestOwner {
             }
             Ok(RequestDisposition::Retained(error)) => {
                 // Refuse further receives and preserve the original failure
-                // before running the destructor outside the mount lock.
+                // before running the hook and the destructor outside the mount
+                // lock, each still behind the request's receive unit.
                 self.received
                     .mount
                     .shared
@@ -272,6 +285,7 @@ impl RequestOwner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(Failure::Request(error));
+                hooked(on_retained);
                 drop(future);
                 // Received's drop releases the permit on return or unwind.
                 return Ok(());
@@ -281,24 +295,40 @@ impl RequestOwner {
                 _future: future,
             }),
         };
-        let notify = {
-            let mut state = self
-                .received
-                .mount
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(failure) = failure {
-                state.retain(failure);
-            } else {
+        let Some(failure) = failure else {
+            let notify = {
+                let mut state = self
+                    .received
+                    .mount
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 state.work.completed = state.work.completed.saturating_add(1);
+                Received::finish_locked(&mut self.received.active, &mut state)
+            };
+            if notify {
+                self.received.mount.shared.changed.notify_all();
             }
-            Received::finish_locked(&mut self.received.active, &mut state)
+            return Ok(());
         };
-        if notify {
-            self.received.mount.shared.changed.notify_all();
-        }
+        // The panicked future stays undropped with its failure; the hooks
+        // run once the mount refuses further receives and before this request
+        // gives up its receive unit.
+        self.received
+            .mount
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(failure);
+        hooked(on_retained);
+        hooked(on_panic);
         Ok(())
     }
+}
+/// Runs one hook of a retained or panicked request. One that panics itself
+/// is kept here, so the hook after it, which sends the reply, still runs.
+fn hooked(hook: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(hook));
 }

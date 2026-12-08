@@ -285,7 +285,25 @@ fn owner_detail(error: &OwnerError) -> String {
         OwnerError::Unattempted { cause, .. } => owner_detail(cause),
         OwnerError::Attempted(failure) => owner_detail(&failure.cause),
         OwnerError::Install { cause, .. } => cause.to_string(),
+        OwnerError::KernelRequestRetained => {
+            "workspace mount retained a failed or panicked kernel request".into()
+        }
         OwnerError::Overlay(OverlayError::RenamedWhileOpen) => "a file open for writing was renamed or linked while the Commit wrote out cached data; nothing was published, commit again".into(),
         other => other.to_string(),
     }
+}
+/// Whether `error` is the refusal of a Capture whose mount retained a kernel
+/// request: the reply attempt the Capture waited for may never come.
+pub(crate) fn is_kernel_request_retained(error: &OwnerError) -> bool {
+    match error {
+        OwnerError::Unattempted { cause, .. } => is_kernel_request_retained(cause),
+        OwnerError::Attempted(failure) => is_kernel_request_retained(&failure.cause),
+        OwnerError::Retained(cause) => is_kernel_request_retained(cause),
+        OwnerError::KernelRequestRetained => true,
+        _ => false,
+    }
+}
+/// The bounded control detail of that refusal.
+pub(crate) fn kernel_retained_detail(error: &OwnerError) -> String {
+    owner_detail(error)
 }

@@ -190,13 +190,35 @@ impl KernelMutation {
     /// published nothing has nothing to release and issues no job. Kernel
     /// lookup and open owners persist independently.
     pub async fn replied(self) -> Result<(), MutationFailure> {
-        let Self { value, mut custody } = self;
-        drop(value);
-        custody.receipt = None;
-        match custody.release().await {
+        let mut release = self.into_release();
+        match release.attempt().await {
             Ok(()) => Ok(()),
-            Err(reason) => Err(MutationFailure::new(reason, custody)),
+            Err(reason) => Err(release.failed(reason)),
         }
+    }
+    /// The release of [`replied`](Self::replied) as a step of its own, for a
+    /// caller that contains a panic in it: the ticket then stays with the step
+    /// ([`TicketRelease::failed`]) instead of being dropped unreleased.
+    pub fn into_release(self) -> TicketRelease {
+        TicketRelease {
+            custody: self.custody,
+        }
+    }
+}
+/// The release of one decided mutation's ticket; see
+/// [`KernelMutation::into_release`].
+pub struct TicketRelease {
+    custody: Custody,
+}
+impl TicketRelease {
+    /// The one release job, as [`KernelMutation::replied`] makes it.
+    pub async fn attempt(&mut self) -> Result<(), ServiceError> {
+        self.custody.receipt = None;
+        self.custody.release().await
+    }
+    /// Keeps the ticket, and whatever the release still holds, with `reason`.
+    pub fn failed(self, reason: ServiceError) -> MutationFailure {
+        MutationFailure::new(reason, self.custody)
     }
 }
 impl Custody {

@@ -23,20 +23,27 @@ The daemon starts it and has the host's own NFS client mount it.
  | Server                                                         |
  |  thread layerfs-nfs-accept                                     |
  |  thread layerfs-nfs-connection (one per TCP connection)        |
- |    Records::read -> answer(call) -> write_record -> Tickets::replied
+ |    Records::read -> answer(call) -> one reply send attempt     |
+ |      -> Tickets::replied; a panic in any of them fences the    |
+ |      export and answers the call NFS3ERR_IO once               |
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
  +----+-----------------------------------------------------------+
       | MountServices::request(&Fence) -> RequestServices
+      | MountServices::request_retained(): a call that panicked, or a
+      |   retained ticket still owed its reply attempt
  daemon Mounted -> Workspace owner jobs, Store readers
 ```
 
 | Item | Meaning | Source |
 | --- | --- | --- |
 | `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `ExportConfig` | `path` (normally `/`), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(uid, gid)` is the default | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `ExportConfig` | `path` (normally `/`), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`, `drain_wait`; `writable(uid, gid)` is the default | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::try_shutdown` | Stops the export: no connection is accepted or served any more and every connection's socket is shut down, wakes the accept loop (never skipped even if the drain budget already reached zero), then waits up to `drain_wait`. Once none is left, only the claiming caller joins them, sets `joined`, and runs `Kernel::release`: descriptors first, then lookup references. Returns `ShutdownError::Unjoined` if threads remain or `ShutdownError::ReleasePanicked` if `Kernel::release` panicked | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::shutdown`, `Server::stop` | `try_shutdown` for an export that must not outlive its stop: panics when a thread is still serving (`Unjoined`) or `Kernel::release` panicked (`ReleasePanicked`). `stop` takes the export itself | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::try_stop` | `try_shutdown` on an owned export that may stay: answers `Unstopped { server, error }` with `ShutdownError`, its kernel still held | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| A dropped `Server` | Makes the stop itself when none was asked for (or if accept was not woken yet), with the same wait. A thread still serving a call is not joined: the export lets go of its threads, and the last one to leave releases the kernel | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/wait.rs) |
@@ -45,6 +52,40 @@ Every NFSv3 procedure is served; MKNOD answers `NFS3ERR_NOTSUPP`, and a
 read-only export answers each changing procedure `NFS3ERR_ROFS`
 ([`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs)). FSINFO declares
 `TRANSFER_WINDOW` = 256 KiB, asserted equal to the overlay `WRITE_WINDOW`.
+
+### A panicked call and the drain (`server.rs`)
+
+| Rule | Source |
+| --- | --- |
+| A panic in `answer`, or in the release of one of the call's tickets, fences the export, once per call: `terminal` is set, `panicked_calls` counts it and the mount's fence is stopped (the last drain rule below). A panicking ticket release fences the export on the first panic, before the rest of the call's tickets are released. The fence, the telling of the mount and the composition of the failure reply are each contained, so a step of them that panics itself keeps neither the reply nor the ticket releases from running. `Server::terminal` and `Server::panicked_calls` read it; `Released::panicked_calls` carries it | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs) |
+| A call that panicked in `answer` is answered `NFS3ERR_IO` once, in the failure shape below, and the mount is told through `MountServices::request_retained`: the call may still hold a ticket whose reply attempt it owed, so a Commit waiting for that attempt is refused (`OwnerError::KernelRequestRetained`) instead of waiting. One that panicked in a ticket's release had its reply written; no second reply follows | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
+| Every ticket of a call gets its release after the reply attempt, whatever an earlier release did. One that fails is retained with its remaining custody; one that panics fences the export at that panic, is retained with its ticket, and the rest are still released | [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs), [`mutation.rs`](../../../../engine/crates/layerfs-vfs/src/requests/mutation.rs) |
+| The connection stays open while its writes succeed and answers each later call without the kernel. A reply that could not be written ends the connection, once its tickets are released | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Kernel::retain` keeps a failed mutation's custody. Only a failure that still owes its ticket's reply attempt tells the mount (`MountServices::request_retained`, contained so a panicking hook does not abort the caller or drop remaining tickets): one that owes nothing holds no Capture up, and leaves the export serving and Commit available. `Server::retained_mutations` and `Server::owed_tickets` read the two counts without the kernel's lock; `Server::commit_refused` is a fenced export or an owed ticket | [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+
+| Call on a fenced export | Reply | Source |
+| --- | --- | --- |
+| `GETATTR` | `NFS3ERR_IO` alone: RFC 1813 gives its failure no attributes | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| `LOOKUP`, `ACCESS`, `READLINK`, `READ`, `READDIR`, `READDIRPLUS`, `FSSTAT`, `FSINFO`, `PATHCONF` | `NFS3ERR_IO`, one absent `post_op_attr` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| `SETATTR`, `WRITE`, `CREATE`, `MKDIR`, `SYMLINK`, `MKNOD`, `REMOVE`, `RMDIR`, `COMMIT` | `NFS3ERR_IO`, one absent `wcc_data` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| `LINK` | `NFS3ERR_IO`, an absent `post_op_attr`, then an absent `wcc_data` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| `RENAME` | `NFS3ERR_IO`, two absent `wcc_data` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| `NULL`, an unknown NFS procedure, MOUNT 0..5 | No procedure bytes: `SYSTEM_ERR`, `PROC_UNAVAIL`, `SYSTEM_ERR` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+
+| Drain rule | Source |
+| --- | --- |
+| One `drain_wait` bounds the drain from the call that made it, for the accept loop and every connection thread together (the accept-wake connection below can add up to `WAKE_ACCEPT_WAIT` when less of the budget is left); a wait too long for the clock has no deadline. A later call on an export that did not drain does not wait again: once the last thread left it joins and releases at once; until then it answers `Unjoined { threads, active }` again | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| The lifecycle lock is a leaf: no thread is joined, no connection is made and nothing of the kernel is released while it is held. The accept loop is woken by one connection to the export's own port, bounded by `WAKE_ACCEPT_WAIT` rather than the drain budget: an idle listener connects at once, and a full backlog is already draining. A zero budget still makes the attempt | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| A connection thread is counted before it is asked for, so a stop that comes in between waits for it too. Threads that already ended are joined by the accept loop or by the stop, never under the lock | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Kernel::release` runs once, outside the lock, from the thread that claimed it. One that panics on an unwinding thread's way out is caught without I/O (`finish_release_no_abort`) and reported cleanly (`ReleasePanicked`) to explicit callers so `teardown_export` retains `ExportKept` at `Lane` without revoking or closing | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`teardown.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/teardown.rs) |
+| `joined` is set once no thread is left, only by the thread that claimed and finished `reap` before releasing the kernel | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| A stop also stops the mount's fence. A call still on its connection thread is then refused (`Fenced`) at its next acquiring step, before any attempt: owner admission, a Store reader or `reserve_serial`. Giving back never consults the fence, so the kernel's release still closes and forgets what the export held | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`ports.rs`](../../../../engine/crates/layerfs-daemon/src/ports.rs) |
+
+| Bound | Value | Source |
+| --- | --- | --- |
+| `DEFAULT_DRAIN_WAIT` | 5 s, the `drain_wait` of `ExportConfig::writable` | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `ACCEPT_REST` | 10 ms: the accept loop's wait after an `accept` error it does not classify (`Interrupted` and `ConnectionAborted` retry at once); a stop wakes it early | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `WAKE_ACCEPT_WAIT` | 20 ms: the connect timeout of the stop's wake-up connection | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 
 ## RPC and XDR (`rpc.rs`, `xdr.rs`)
 
@@ -59,6 +100,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | `rpcvers != 2` | `MSG_DENIED` / `RPC_MISMATCH` 2..2 | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Flavor not `AUTH_NONE`/`AUTH_UNIX`, bad body, or more than 16 groups | `MSG_DENIED` / `AUTH_ERROR` `AUTH_TOOWEAK` | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..3 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `NULL`, or a MOUNT procedure, on a fenced export | `SYSTEM_ERR` 5 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Unknown procedure; bad arguments | `PROC_UNAVAIL`; `GARBAGE_ARGS` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
 | Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 
@@ -374,11 +416,11 @@ or container, where the environment is passed differently.
 
 | Mount-table and helper rule | Source |
 | --- | --- |
-| Every step above is one attempt; the mount table is the only witness for a failed or timed-out unmount helper. | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| A helper that exits non-zero saying `busy` is `Busy`; any other non-zero exit is a failure. Its answer keeps its exit status and what it printed, except that a line ending in macOS `umount`'s advice ` -- try 'diskutil unmount'` loses that suffix: `diskutil` would unmount around the daemon. Other text is kept, ` -- try ` included; a helper that ran out of time is reported as it printed. A busy unmount leaves the export serving and the Workspace Ready (`Busy` at `unmount:kernel`); the caller's `fix` is the forced unmount with `--discard`. | `without_advice` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), `unmount_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| Every step above is one attempt; the mount table is the only witness for a failed or timed-out unmount helper. | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`teardown.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/teardown.rs) |
+| A helper that exits non-zero saying `busy` is `Busy`; any other non-zero exit is a failure. Its answer keeps its exit status and what it printed, except that a line ending in macOS `umount`'s advice ` -- try 'diskutil unmount'` loses that suffix: `diskutil` would unmount around the daemon. Other text is kept, ` -- try ` included; a helper that ran out of time is reported as it printed. A busy unmount leaves the export serving and the Workspace Ready (`Busy` at `unmount:kernel`); the caller's `fix` is the forced unmount with `--discard`. | `without_advice` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), `unmount_export` in [`teardown.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/teardown.rs) |
 | Attach reads the host's mount table once after the mount helper returns: one `/sbin/mount` run (macOS) or `/proc/self/mountinfo` read (Linux) per Attach; unmount timing is unaffected. The macOS run is bounded (500 ms, then killed and read as an unreadable table) by the listing the driver's inspection reads share, [`process::mount_table`](../../../../engine/crates/layerfs-os/src/mount_table.rs). | `Exported::tracked` in [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
 | The mount point itself is never resolved (a lookup through a wedged mount can block or fail); `listed` compares the configured path and the same name below the canonical mount home. | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs) `listed` |
-| A failed or timed-out unmount helper completes teardown only when Attach saw it listed, the helper has ended, and the table no longer lists it; a still-listed mount, an unreadable table, a helper that detaches lazily (`-l`), or a killed helper whose exit was not observed keeps `Retained(Detach)` and the export serving. A plain Linux `umount` drops the table entry before the superblock's shutdown, which flushes the client's writes through this export, so only an ended helper lets the table witness the end (`Ran::ended`). | `detached_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| A failed or timed-out unmount helper completes teardown only when Attach saw it listed, the helper has ended, and the table no longer lists it; a still-listed mount, an unreadable table, a helper that detaches lazily (`-l`), or a killed helper whose exit was not observed keeps `Retained(Detach)` and the export serving. A plain Linux `umount` drops the table entry before the superblock's shutdown, which flushes the client's writes through this export, so only an ended helper lets the table witness the end (`Ran::ended`). | `detached_export` in [`teardown.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/teardown.rs) |
 | A helper past `KILL` and `REAP_WAIT` is reaped in the background by the shared retained queue, with nothing waiting for it or signalling twice. | [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
 
 | MOUNT procedure | Answer |

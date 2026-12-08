@@ -2,9 +2,10 @@
 //! operation is tearing down, and one kept exactly as a terminal or attach
 //! step left it.
 //!
-//! [`export`](super::export) owns the mount entry and the `Service` steps; the
-//! types here are what an entry holds while an export lives, so status,
-//! teardown and Force name one ownership model instead of two.
+//! [`export`](super::export) owns the mount entry and its `Service` steps,
+//! [`teardown`](super::teardown) the terminal ones; the types here are what an
+//! entry holds while an export lives, so status, teardown and Force name one
+//! ownership model instead of two.
 use super::super::{
     kernel::{bounded, Kernel},
     registry::bound_mut,
@@ -38,6 +39,9 @@ pub(crate) struct ExportLeaving {
 pub(crate) struct ExportKept {
     pub ready: Option<ReadyMount>,
     pub stage: TeardownStage,
+    /// The host's client mount is gone (`true`), or may still be there
+    /// (`false`): whether a later step may touch the mount point.
+    pub detached: bool,
     pub detail: String,
     pub work: Option<MountWork>,
     pub exported: Option<Box<Exported>>,
@@ -79,7 +83,7 @@ impl ExportKept {
         TeardownCustody {
             token,
             stage: self.stage,
-            detached: matches!(self.stage, TeardownStage::Revoke | TeardownStage::Close),
+            detached: self.detached,
             work: self.work,
             detail: bounded(&self.detail),
             forced: self.forced.clone(),
@@ -95,6 +99,7 @@ impl fmt::Debug for ExportKept {
         f.debug_struct("ExportKept")
             .field("ready", &self.ready)
             .field("stage", &self.stage)
+            .field("detached", &self.detached)
             .field("detail", &self.detail)
             .field("work", &self.work)
             .field("evidence", &evidence)
@@ -107,7 +112,10 @@ impl fmt::Debug for Exported {
         f.debug_struct("Exported")
             .field("address", &self.server.local_addr())
             .field("mount", &self.mount)
-            .field("held", &self.server.held())
+            .field("active", &self.server.active())
+            .field("retained_mutations", &self.server.retained_mutations())
+            .field("panicked_calls", &self.server.panicked_calls())
+            .field("joined", &self.server.joined())
             .finish()
     }
 }
@@ -121,11 +129,14 @@ impl Service {
     }
     /// The current holdings of a serving export (diagnostics).
     pub fn export_held(&self, token: WorkspaceToken) -> Option<Released> {
-        let entries = self.entries.lock().ok()?;
-        match &super::super::registry::bound(&entries, token).ok()?.kernel {
-            Kernel::Exported(exported) => Some(exported.server.held()),
-            _ => None,
-        }
+        let server = {
+            let entries = self.entries.lock().ok()?;
+            match &super::super::registry::bound(&entries, token).ok()?.kernel {
+                Kernel::Exported(exported) => exported.server.clone(),
+                _ => return None,
+            }
+        };
+        Some(server.held())
     }
     pub(crate) fn retain_panicked_export(
         &self,
@@ -142,6 +153,7 @@ impl Service {
         binding.kernel = Kernel::ExportKept(Box::new(ExportKept {
             ready: Some(ready),
             stage: TeardownStage::Detach,
+            detached: false,
             detail: "export teardown panicked".into(),
             work: Some(work),
             exported: Some(Box::new(exported)),
@@ -169,6 +181,7 @@ impl Service {
         &self,
         token: WorkspaceToken,
         stage: TeardownStage,
+        detached: bool,
         detail: String,
         exported: Exported,
         forced: Option<ForcedFacts>,
@@ -178,6 +191,7 @@ impl Service {
             ExportKept {
                 ready: Some(exported.ready.clone()),
                 stage,
+                detached,
                 detail,
                 work: Some(super::export::work(&exported.server)),
                 exported: Some(Box::new(exported)),

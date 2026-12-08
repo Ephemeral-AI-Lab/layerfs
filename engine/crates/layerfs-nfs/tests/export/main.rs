@@ -3,6 +3,8 @@
 mod client;
 mod collect;
 mod daemon;
+mod fenced;
+mod lifecycle;
 mod mounter;
 mod protocol;
 mod read_only;

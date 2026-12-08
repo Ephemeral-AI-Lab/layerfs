@@ -71,8 +71,8 @@ pub struct Application {
 
 impl Drop for Application {
     fn drop(&mut self) {
-        let mut state = self.state.lock();
-        if let Some(service) = state.startup.service.take() {
+        let service = self.state.lock().startup.service.take();
+        if let Some(service) = service {
             service.close_bound();
         }
     }

@@ -10,11 +10,39 @@ use crate::{
 };
 use fuser::{Errno, INodeNo};
 use layerfs_vfs::ports::mount::{Fence, MountServices};
-use layerfs_vfs::KernelReadOperation;
+use layerfs_vfs::{requests::ReadDataInput, KernelReadOperation};
 use std::{
-    sync::{Arc, OnceLock},
+    future::Future,
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
+
+/// One request's reply while its future runs. The future sends it through
+/// the slot; a poll that unwinds leaves it there for the panic hook, which
+/// answers `EIO` with it once.
+pub(super) struct ReplySlot<R>(Arc<Mutex<Option<R>>>);
+impl<R> Clone for ReplySlot<R> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+impl<R> ReplySlot<R> {
+    fn new(reply: R) -> Self {
+        Self(Arc::new(Mutex::new(Some(reply))))
+    }
+    /// Takes the reply for its one attempt; `None` once it was taken.
+    pub fn take(&self) -> Option<R> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    /// Reads or composes through the reply without taking it.
+    pub fn with_mut<T>(&self, through: impl FnOnce(&mut R) -> T) -> Option<T> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(through)
+    }
+}
 
 pub struct KernelFilesystem {
     pub(super) queue: MountRequests,
@@ -102,15 +130,65 @@ impl KernelFilesystem {
             }
         }
     }
+    /// A request with no kernel reply (FORGET): a retained or panicked poll
+    /// is told to the mount only.
+    pub(super) fn serve_no_reply<F>(&self, permit: RequestOwner, make_future: impl FnOnce() -> F)
+    where
+        F: Future<Output = crate::RequestDisposition> + Send + 'static,
+    {
+        let services = Arc::clone(&self.services);
+        self.served(
+            permit,
+            Box::pin(make_future()),
+            || {},
+            move || services.request_retained(),
+        );
+    }
+    /// A request with one pinned reply. Its future holds the reply in the
+    /// slot across every await and sends it before it releases anything. A
+    /// poll that unwinds leaves the reply in the slot: it is answered `EIO`
+    /// once through `send_eio`, after the mount is told. The mount is told
+    /// while the request still holds its receive unit, so no drain observes
+    /// the mount idle before that reply is written.
+    pub(super) fn serve_reply<R, F>(
+        &self,
+        permit: RequestOwner,
+        reply: R,
+        send_eio: fn(R, Errno),
+        make_future: impl FnOnce(ReplySlot<R>) -> F,
+    ) where
+        R: Send + 'static,
+        F: Future<Output = crate::RequestDisposition> + Send + 'static,
+    {
+        let slot = ReplySlot::new(reply);
+        let panic_slot = slot.clone();
+        let services = Arc::clone(&self.services);
+        self.served(
+            permit,
+            Box::pin(make_future(slot)),
+            move || {
+                if let Some(reply) = panic_slot.take() {
+                    send_eio(reply, Errno::EIO);
+                }
+            },
+            move || services.request_retained(),
+        );
+    }
     /// Runs the request on this receive worker. A failure retains this exact
     /// future and reply.
-    pub(super) fn serve(&self, permit: RequestOwner, future: RequestFuture) {
+    fn served(
+        &self,
+        permit: RequestOwner,
+        future: RequestFuture,
+        on_panic: impl FnOnce(),
+        on_retained: impl FnOnce(),
+    ) {
         // Counted before the first step, which may reply on this thread.
         self.accounting.disposed(Disposal::Served);
         // The owner polls the future to completion here; a pending request
         // parks this worker, and that wait is part of the served time.
         let started = Instant::now();
-        let _ = permit.serve(future);
+        let _ = permit.serve_with(future, on_panic, on_retained);
         self.accounting.served_ns(started.elapsed());
     }
     /// A received unit decided on the loop before any request runs.
@@ -167,6 +245,7 @@ impl KernelFilesystem {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit(
         &self,
         permit: RequestOwner,
@@ -174,6 +253,7 @@ impl KernelFilesystem {
         protected: u64,
         handle: Option<u64>,
         operation: KernelReadOperation,
+        data: Option<ReadDataInput>,
         reply: ReadReply,
     ) {
         let services = self.services.clone();
@@ -181,34 +261,31 @@ impl KernelFilesystem {
         let mount = self.queue.identity();
         let identity = self.identity;
         let accounting = self.accounting.clone();
-        self.serve(
-            permit,
-            Box::pin(async move {
-                let services = match services.request(&fence) {
-                    Ok(services) => services,
-                    Err(error) => {
-                        let data = reply.data_input();
+        self.serve_reply(permit, reply, ReadReply::error, move |slot| async move {
+            let services = match services.request(&fence) {
+                Ok(services) => services,
+                Err(error) => {
+                    if let Some(reply) = slot.take() {
                         reply.error(Errno::EIO);
-                        return failed(
-                            request,
-                            mount,
-                            KernelInput::Read {
-                                protected,
-                                handle,
-                                operation,
-                                data,
-                            },
-                            error,
-                        );
                     }
-                };
-                reply
-                    .serve(
-                        services, fence, mount, request, protected, handle, operation, identity,
-                        accounting,
-                    )
-                    .await
-            }),
-        );
+                    return failed(
+                        request,
+                        mount,
+                        KernelInput::Read {
+                            protected,
+                            handle,
+                            operation,
+                            data,
+                        },
+                        error,
+                    );
+                }
+            };
+            ReadReply::serve(
+                slot, services, fence, mount, request, protected, handle, operation, data,
+                identity, accounting,
+            )
+            .await
+        });
     }
 }

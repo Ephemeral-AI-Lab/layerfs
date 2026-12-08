@@ -16,5 +16,6 @@ pub use directory::{DirectoryBatch, DirectoryFailure, DirectoryStep, DirectorySt
 pub use lookup::{KernelRead, ReadFailure};
 pub use mutation::{
     Declined, KernelMutation, MutationFailure, MutationInput, MutationRequest, Published,
+    TicketRelease,
 };
 pub use read::{KernelData, ReadDataInput};

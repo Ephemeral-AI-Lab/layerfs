@@ -2,12 +2,12 @@
 // own call lists (api/scripts/coverage-doc.mjs): this fails when the committed block is not what
 // they give now, or when a front end lacks a call or disagrees with the Node table (#32). MCP's
 // column is derived from the generated tool list and the profile buckets of api/mcp.
-// Needs the built addon and the built command; without them the tests are skipped with the
-// reason, never passed.
+// Needs the built addon and the built command; without them the tests that collect them are
+// skipped with the reason, never passed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { collect, document, locate, parseCliUsage, render, splice } from "../../../scripts/coverage-doc.mjs";
+import { FAIL_ON_USAGE, collect, document, expectedCli, locate, parseCliUsage, render, splice } from "../../../scripts/coverage-doc.mjs";
 
 let view = null;
 let skip = false;
@@ -45,6 +45,15 @@ test("file-tool usage distinguishes a variadic path and an optional patch source
   assert.deepEqual(parseCliUsage(" [--patch <file>] [--from <file>]"), {
     positionals: [], options: ["--patch"], from: true,
   });
+});
+
+test("doctor usage keeps the words --fail-on takes, and a changed word differs", () => {
+  const doctor = { family: "home", call: "doctor", args: [], options: [] };
+  const usage = " [--fail-on never|error|warning|not_checked]";
+  assert.deepEqual(parseCliUsage(usage).options, [FAIL_ON_USAGE]);
+  assert.ok(expectedCli(doctor).options.includes(FAIL_ON_USAGE));
+  assert.deepEqual(parseCliUsage(usage), expectedCli(doctor));
+  assert.notDeepEqual(parseCliUsage(" [--fail-on never|error|warning]"), expectedCli(doctor));
 });
 
 test("a call missing from a front end, or one that differs, is a problem and changes the block", { skip }, () => {
