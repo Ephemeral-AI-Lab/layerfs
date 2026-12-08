@@ -156,13 +156,16 @@ step commits.
   Linux x64 wheel, addon and command were built and installed outside the
   checkout (sqlite Stores; PostgreSQL Stores only in the opt-in feature build), in
   [artifact-qualification-2.0.0.md](../../general/artifact-qualification-2.0.0.md).
-- **Windows** (O5). Windows has no host machine; its sqlite
+- **Windows** (O5). Native Windows has no host machine; its sqlite
   Stores and Init are meant to live in a WSL worker. Not run. The library
   does not build for Windows yet: `home/`, `store/`, `worker/`, `start.rs`
   and the Sandbox family use `std::os::unix` without a cfg gate (review
   P1-28, paused for the owner; a Windows `cargo check` on this Mac stopped
   earlier, at the `zstd-sys` and `blake3` build scripts, which need an MSVC
-  C toolchain).
+  C toolchain). Running LayerFS **inside WSL2** (as `linux-host`, with
+  non-root `--host` FUSE mounts and root `namespaces` kernel checks) is
+  documented and verified in
+  [Run LayerFS on Windows with WSL2](../../general/windows-wsl2.md).
 - **R2.** Backups were run against MinIO only; R2 is `NOT_RUN` (no
   credentials).
 - **PostgreSQL.** `store connect`, Init and Sandboxes on the host machine and

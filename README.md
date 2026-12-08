@@ -102,7 +102,8 @@ layerfs branch publish shop/api agent
 Every call answers JSON; `layerfs help` lists them all. The
 [quickstart](docs/versioned/2.0.0/quickstart.md) walks through the same steps with their
 answers, Sandboxes, and the same flow in JavaScript and Python. Host mode and Sandboxes
-need the LayerFS daemon of the same build.
+need the LayerFS daemon of the same build. On Windows, run LayerFS inside WSL2: see
+[Run LayerFS on Windows with WSL2](docs/general/windows-wsl2.md).
 
 ### Try it with LayerFS × DSH
 
