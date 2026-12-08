@@ -106,11 +106,7 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
             .find(|p| p.file_name().is_some_and(|n| n == "run"))
             .and_then(Path::parent)
             .map_or_else(|| own.join("apfs-cache"), |p| p.join("apfs-cache"));
-        config.apfs = Some(Arc::new(crate::workspace::apfs::ApfsCache::new(
-            cache_root,
-            own.join("apfs"),
-            config.helper_wait,
-        )));
+        config.enable_apfs(cache_root, own.join("apfs"));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = nfs_override;

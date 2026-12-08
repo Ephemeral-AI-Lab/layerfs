@@ -68,9 +68,13 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
     for item in top_bulk.drain(..) {
         let child_path = work_dir.join(OsStr::from_bytes(&item.name));
         let link_target = if item.kind == BulkEntryKind::Symlink {
-            let target = fs::read_link(&child_path)
-                .map_err(|e| format!("readlink {}: {e}", child_path.display()))?;
-            Some(target.as_os_str().as_bytes().to_vec())
+            match fs::read_link(&child_path) {
+                Ok(target) => Some(target.as_os_str().as_bytes().to_vec()),
+                Err(e) => {
+                    restore_top(work_dir, top_restored);
+                    return Err(format!("readlink {}: {e}", child_path.display()));
+                }
+            }
         } else {
             None
         };
@@ -87,7 +91,8 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
         entries.insert(item.name, entry);
     }
 
-    type ScanChunk = (Vec<(Vec<u8>, ManifestEntry)>, Vec<RestoredDir>);
+    type ScanEntries = Vec<(Vec<u8>, ManifestEntry)>;
+    type WorkerOut = (Vec<RestoredDir>, Result<ScanEntries, String>);
     let mut all_restored: Vec<RestoredDir> = Vec::new();
     let scan_res: Result<(), String> = if subdirs.len() >= PARALLEL_SUBDIR_MIN {
         let workers = std::thread::available_parallelism()
@@ -102,98 +107,138 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
             }),
             Condvar::new(),
         );
-        let results: Result<Vec<ScanChunk>, String> = std::thread::scope(|s| {
+        let scope_out: Result<Vec<WorkerOut>, String> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
             for idx in 0..workers {
                 let shared_ref = &shared;
                 let builder = std::thread::Builder::new().name(format!("layerfs-apfs-scan-{idx}"));
                 let handle = builder
-                    .spawn_scoped(s, move || -> Result<ScanChunk, String> {
+                    .spawn_scoped(s, move || -> WorkerOut {
                         let mut buf = vec![0u8; 64 * 1024];
                         let mut bulk = Vec::with_capacity(128);
                         let mut local = Vec::new();
                         let mut restored = Vec::new();
                         let mut child_dirs = Vec::new();
                         let (lock, cv) = shared_ref;
-                        loop {
-                            let item = {
+                        let run = (|| -> Result<ScanEntries, String> {
+                            loop {
+                                let item = {
+                                    let mut guard = lock
+                                        .lock()
+                                        .map_err(|_| "apfs scan queue poisoned".to_owned())?;
+                                    loop {
+                                        if guard.failed {
+                                            return Ok(Vec::new());
+                                        }
+                                        if let Some(dir) = guard.dirs.pop_front() {
+                                            guard.active += 1;
+                                            break Some(dir);
+                                        }
+                                        if guard.active == 0 {
+                                            cv.notify_all();
+                                            break None;
+                                        }
+                                        guard = cv
+                                            .wait(guard)
+                                            .map_err(|_| "apfs scan queue poisoned".to_owned())?;
+                                    }
+                                };
+                                let Some((dir_rel, dir_path, dir_mode)) = item else {
+                                    break;
+                                };
+                                child_dirs.clear();
+                                let res = scan_one_dir(
+                                    &dir_rel,
+                                    &dir_path,
+                                    dir_mode,
+                                    &mut buf,
+                                    &mut bulk,
+                                    &mut local,
+                                    &mut child_dirs,
+                                    &mut restored,
+                                );
                                 let mut guard = lock
                                     .lock()
                                     .map_err(|_| "apfs scan queue poisoned".to_owned())?;
-                                loop {
-                                    if guard.failed {
-                                        return Ok((local, restored));
+                                guard.active -= 1;
+                                match res {
+                                    Ok(()) => {
+                                        if !child_dirs.is_empty() {
+                                            guard.dirs.extend(child_dirs.drain(..));
+                                            cv.notify_all();
+                                        } else if guard.active == 0 && guard.dirs.is_empty() {
+                                            cv.notify_all();
+                                        }
                                     }
-                                    if let Some(dir) = guard.dirs.pop_front() {
-                                        guard.active += 1;
-                                        break Some(dir);
-                                    }
-                                    if guard.active == 0 {
+                                    Err(err) => {
+                                        guard.failed = true;
                                         cv.notify_all();
-                                        break None;
+                                        return Err(err);
                                     }
-                                    guard = cv
-                                        .wait(guard)
-                                        .map_err(|_| "apfs scan queue poisoned".to_owned())?;
-                                }
-                            };
-                            let Some((dir_rel, dir_path, dir_mode)) = item else {
-                                break;
-                            };
-                            child_dirs.clear();
-                            let res = scan_one_dir(
-                                &dir_rel,
-                                &dir_path,
-                                dir_mode,
-                                &mut buf,
-                                &mut bulk,
-                                &mut local,
-                                &mut child_dirs,
-                                &mut restored,
-                            );
-                            let mut guard = lock
-                                .lock()
-                                .map_err(|_| "apfs scan queue poisoned".to_owned())?;
-                            guard.active -= 1;
-                            match res {
-                                Ok(()) => {
-                                    if !child_dirs.is_empty() {
-                                        guard.dirs.extend(child_dirs.drain(..));
-                                        cv.notify_all();
-                                    } else if guard.active == 0 && guard.dirs.is_empty() {
-                                        cv.notify_all();
-                                    }
-                                }
-                                Err(err) => {
-                                    guard.failed = true;
-                                    cv.notify_all();
-                                    return Err(err);
                                 }
                             }
-                        }
-                        Ok((local, restored))
+                            Ok(local)
+                        })();
+                        (restored, run)
                     })
-                    .map_err(|e| format!("spawn scan worker: {e}"))?;
-                handles.push(handle);
+                    .map_err(|e| format!("spawn scan worker: {e}"));
+                match handle {
+                    Ok(h) => handles.push(h),
+                    Err(err) => {
+                        if let Ok(mut guard) = shared.0.lock() {
+                            guard.failed = true;
+                            shared.1.notify_all();
+                        }
+                        for h in handles {
+                            if let Ok((restored, _)) = h.join() {
+                                all_restored.extend(restored);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
             }
             let mut all = Vec::with_capacity(handles.len());
+            let mut panicked = false;
             for h in handles {
-                let chunk = h
-                    .join()
-                    .map_err(|_| "apfs scan worker panicked".to_owned())??;
-                all.push(chunk);
+                match h.join() {
+                    Ok(out) => all.push(out),
+                    Err(_) => panicked = true,
+                }
+            }
+            if panicked {
+                for (restored, _) in all {
+                    all_restored.extend(restored);
+                }
+                return Err("apfs scan worker panicked".to_owned());
             }
             Ok(all)
         });
-        match results {
+        match scope_out {
             Ok(chunks) => {
-                for (chunk, restored) in chunks {
-                    for (rel, entry) in chunk {
-                        entries.insert(rel, entry);
-                    }
+                let mut first_err: Option<String> = None;
+                let mut collected = Vec::with_capacity(chunks.len());
+                for (restored, run) in chunks {
                     all_restored.extend(restored);
+                    match run {
+                        Ok(chunk) => collected.push(chunk),
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
                 }
-                Ok(())
+                if let Some(err) = first_err {
+                    Err(err)
+                } else {
+                    for chunk in collected {
+                        for (rel, entry) in chunk {
+                            entries.insert(rel, entry);
+                        }
+                    }
+                    Ok(())
+                }
             }
             Err(err) => Err(err),
         }

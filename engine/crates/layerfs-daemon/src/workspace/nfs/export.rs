@@ -114,6 +114,15 @@ impl ExportServingConfig {
             mounts,
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn enable_apfs(&mut self, cache_root: PathBuf, work_root: PathBuf) {
+        self.apfs = Some(Arc::new(super::super::apfs::ApfsCache::new(
+            cache_root,
+            work_root,
+            self.helper_wait,
+        )));
+    }
 }
 /// Process-wide NFS serving: configuration only; each Attach starts its own
 /// export and each terminal operation stops it.

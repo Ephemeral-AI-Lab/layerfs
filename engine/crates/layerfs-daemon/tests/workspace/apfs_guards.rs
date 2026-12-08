@@ -10,7 +10,9 @@ use layerfs_daemon::application::internals::apfs::{
     refresh_toggled_entries, scan_live, DirectPlan, LiveScan, Manifest,
 };
 use layerfs_daemon::store::CommitOptions;
-use layerfs_history::WorkspaceId;
+use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter, Service};
+use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
 use layerfs_storage::ReservationBlocks;
 use layerfs_store_service::store::open::open_store_observed;
 use layerfs_store_service::store::BindRequest;
@@ -19,7 +21,7 @@ use layerfs_telemetry::timer::Timing;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -322,6 +324,25 @@ fn f2_f5_scan_live_reads_nested_chmod_000_and_644_dirs_with_symlinks_and_restore
 
 #[test]
 fn f3_open_fd_same_size_overwrite_detected_before_close() {
+    struct MountGuard<'a> {
+        service: &'a Service,
+        token: Option<WorkspaceToken>,
+        held: Option<fs::File>,
+    }
+    impl Drop for MountGuard<'_> {
+        fn drop(&mut self) {
+            self.held.take();
+            if let Some(token) = self.token.take() {
+                let _ = self
+                    .service
+                    .execute_control(&Request::Unmount(UnmountControl {
+                        token,
+                        discard: true,
+                    }));
+            }
+        }
+    }
+
     let tmp = TempDir::new("f3");
     let root = tmp.path();
     let path = root.join("a.txt");
@@ -355,6 +376,145 @@ fn f3_open_fd_same_size_overwrite_detected_before_close() {
         vec![("/a.txt", "Modified")]
     );
     drop(held);
+
+    let f = crate::fixture::Fixture::new("apfs-f3");
+    let mounts = f.host.directory.join("mounts");
+    fs::create_dir_all(&mounts).unwrap();
+    let helper = Helper(vec!["/usr/bin/true".into()]);
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let mut cfg = ExportServingConfig::new(
+        mounts,
+        uid,
+        gid,
+        Mounter {
+            mount: helper.clone(),
+            unmount: helper.clone(),
+            force: helper,
+            flush: None,
+        },
+    );
+    cfg.enable_apfs(
+        f.host.directory.join("apfs-cache"),
+        f.host.directory.join("apfs"),
+    );
+    let export = Arc::new(ExportServing::start(cfg));
+    let service = Service::with_export(f.installed.opened.store.clone(), &f.owner, export);
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+    let Reply::Bound { token, .. } = service
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([73; 32]).unwrap(),
+            branch,
+        })
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Bound reply");
+    };
+    let mut guard = MountGuard {
+        service: &service,
+        token: Some(token),
+        held: None,
+    };
+    let Reply::Ready(ready) = service
+        .execute_control(&Request::Attach(token))
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Ready reply");
+    };
+    let mount_path = PathBuf::from(&ready.directory);
+    let mounted_file = mount_path.join("a.txt");
+    fs::write(&mounted_file, vec![b'f'; 8192]).unwrap();
+    let first = service
+        .execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: Some("first".into()),
+            expected: None,
+        }))
+        .unwrap()
+        .reply;
+    assert!(
+        matches!(first, Reply::Committed(CommitOutcome::Committed { .. })),
+        "initial commit failed: {first:?}"
+    );
+
+    let mut held_mount = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&mounted_file)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    held_mount.seek(SeekFrom::Start(0)).unwrap();
+    held_mount.write_all(&[b'Q'; 4096]).unwrap();
+    held_mount.flush().unwrap();
+    guard.held = Some(held_mount);
+
+    let dirty = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: false,
+        }))
+        .unwrap()
+        .reply;
+    match dirty {
+        Reply::Dirty(report) => assert!(
+            report.paths.iter().any(|p| p == "/a.txt"),
+            "missing /a.txt in DirtyReport: {:?}",
+            report.paths
+        ),
+        other => panic!("expected Reply::Dirty for held-fd write on APFSX, got {other:?}"),
+    }
+
+    let committed = service
+        .execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: Some("held".into()),
+            expected: None,
+        }))
+        .unwrap()
+        .reply;
+    assert!(
+        matches!(committed, Reply::Committed(CommitOutcome::Committed { .. })),
+        "held-fd same-size overwrite must not return UpToDate: {committed:?}"
+    );
+
+    guard.held.take();
+    let op = service.operation(token).unwrap();
+    let base = op.workspace().base().unwrap();
+    let root_serial = base.root().root_inode().serial();
+    let serial = lookup_serial(&base, root_serial, b"a.txt").unwrap();
+    let inode = base.inode(serial).unwrap().value;
+    let mut stored = Vec::new();
+    Timing::disabled("apfs.f3.read", |scope| {
+        read_all(
+            op.ports(),
+            inode.content_root,
+            &mut stored,
+            scope.child("file"),
+        )
+    })
+    .0
+    .unwrap();
+    drop(op);
+    assert_eq!(stored.len(), 8192);
+    assert_eq!(&stored[..4096], &[b'Q'; 4096]);
+    assert_eq!(&stored[4096..], &[b'f'; 4096]);
+
+    let clean_unmount = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: false,
+        }))
+        .unwrap()
+        .reply;
+    assert_eq!(clean_unmount, Reply::Unmounted(token));
+    guard.token = None;
+    drop(guard);
+    drop(service);
+    f.cleanup();
 }
 
 #[test]
@@ -416,4 +576,113 @@ fn f6_user_fseventsd_no_log_preserved_and_reported() {
         vec![("/.fseventsd", "Added"), ("/.fseventsd/no_log", "Added"),]
     );
     assert_eq!(fs::read(root.join(".fseventsd/no_log")).unwrap(), b"keep\n");
+}
+
+#[test]
+fn g1_parallel_scan_error_restores_all_restricted_dir_modes_and_mtimes() {
+    let tmp = TempDir::new("g1");
+    let root = tmp.path();
+
+    let restricted_specs: [(&str, u32); 16] = [
+        ("d000", 0o000),
+        ("d000/sub", 0o000),
+        ("d600", 0o600),
+        ("d600/sub", 0o600),
+        ("d400", 0o400),
+        ("d400/sub", 0o400),
+        ("d100", 0o100),
+        ("d100/sub", 0o100),
+        ("s0", 0o000),
+        ("s1", 0o000),
+        ("s2", 0o000),
+        ("s3", 0o000),
+        ("s4", 0o000),
+        ("s5", 0o000),
+        ("zz", 0o000),
+        ("zz/zz2", 0o000),
+    ];
+
+    for (rel, _) in restricted_specs {
+        fs::create_dir_all(root.join(rel)).unwrap();
+    }
+    fs::write(root.join("d000/sub/f.txt"), b"x\n").unwrap();
+    fs::write(root.join("d600/sub/f.txt"), b"y\n").unwrap();
+    let fifo = root.join("zz/zz2/pipe");
+    let mkfifo_status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status:?}");
+
+    struct ChmodCleanup<'a>(&'a Path, Vec<&'a str>);
+    impl Drop for ChmodCleanup<'_> {
+        fn drop(&mut self) {
+            let mut order = self.1.clone();
+            order.sort_by_key(|r| r.len());
+            for rel in order {
+                let _ = fs::set_permissions(self.0.join(rel), Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    let _cleanup = ChmodCleanup(root, restricted_specs.iter().map(|(r, _)| *r).collect());
+    // Apply and snapshot deepest-first so parent chmod 000 does not block child lstat/chmod.
+    let mut apply_order = restricted_specs.to_vec();
+    apply_order.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let mut expected = Vec::with_capacity(restricted_specs.len());
+    for (rel, mode) in &apply_order {
+        let p = root.join(rel);
+        fs::set_permissions(&p, Permissions::from_mode(*mode)).unwrap();
+        let meta = fs::symlink_metadata(&p).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o1777, *mode, "setup {rel}");
+        expected.push((
+            *rel,
+            *mode,
+            meta.mtime(),
+            u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+        ));
+    }
+
+    let Err(err) = scan_live(root) else {
+        panic!("expected FIFO scan error");
+    };
+    assert!(
+        err.contains("unsupported special file"),
+        "expected FIFO error, got: {err}"
+    );
+
+    // Check shallow-to-deep? `symlink_metadata(root/d000/sub)` needs +x on `d000` ONLY when stating child,
+    // so check all top-level dirs first, then temporarily chmod 0o755 to inspect and clean up children.
+    for (rel, mode, m_s, m_ns) in expected.iter().filter(|(r, ..)| !r.contains('/')) {
+        let meta = fs::symlink_metadata(root.join(rel)).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o1777,
+            *mode,
+            "mode leaked after parallel scan error on {rel}"
+        );
+        assert_eq!(meta.mtime(), *m_s, "mtime sec shifted on {rel}");
+        assert_eq!(
+            u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            *m_ns,
+            "mtime nsec shifted on {rel}"
+        );
+    }
+    for (rel, ..) in expected.iter().filter(|(r, ..)| !r.contains('/')) {
+        fs::set_permissions(root.join(rel), Permissions::from_mode(0o755)).unwrap();
+    }
+    for (rel, mode, m_s, m_ns) in expected.iter().filter(|(r, ..)| r.contains('/')) {
+        let meta = fs::symlink_metadata(root.join(rel)).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o1777,
+            *mode,
+            "nested mode leaked after parallel scan error on {rel}"
+        );
+        assert_eq!(meta.mtime(), *m_s, "nested mtime sec shifted on {rel}");
+        assert_eq!(
+            u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            *m_ns,
+            "nested mtime nsec shifted on {rel}"
+        );
+        fs::set_permissions(root.join(rel), Permissions::from_mode(0o755)).unwrap();
+    }
 }

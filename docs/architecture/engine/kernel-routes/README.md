@@ -109,8 +109,9 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   `searchfs(2)`, ensuring same-size in-place writes on open file descriptors
   and edits under restricted ancestor directories (`chmod 000` / `chmod 644`)
   are always captured, and temporarily elevating restricted directories
-  (`orig | 0o500`) until all descendants finish before restoring original modes
-  and `mtime`s deepest-first. User-created `/.fseventsd` trees are left intact
+  (`orig | 0o500`) until all descendants finish (or abort on a worker or
+  top-level `readlink` error) before restoring original modes and `mtime`s
+  deepest-first. User-created `/.fseventsd` trees are left intact
   and tracked as normal entries.
   Large-file `file_digest` recording (`construct_large_file`) wraps the Pass-2
   stream fed into `construct_stream` with a live BLAKE3 `HashingReader` so
