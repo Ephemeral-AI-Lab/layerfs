@@ -620,10 +620,24 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `path`: the daemon's answer. It is refused `Busy` while a command of the
 /// Workspace runs; `force` cancels them first (D-10). A stale command
 /// record is removed and logged. Its folder (`workspace/<id>/`) goes with
-/// it.
+/// it. With no daemon of its Store in the Sandbox (it ended), the record it
+/// left is forgotten instead
+/// ([`forget_orphan`](layerfs_sandbox::record::discovery::forget_orphan)).
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
-    let state = sandbox(host)?;
     let path = required(path, "path")?;
+    let state = match sandbox(host) {
+        Ok(state) => state,
+        // No daemon of its Store runs here: it ended, and the Workspace with
+        // it. A record it left is forgotten (its changes ended with it), so
+        // the Workspace leaves `workspace list`.
+        Err(refusal) if refusal.code == "NotMounted" => {
+            return match layerfs_sandbox::record::discovery::forget_orphan(host, path)? {
+                true => values::unmounted(&Unmounted::Closed),
+                false => Err(refusal),
+            };
+        }
+        Err(refusal) => return Err(refusal),
+    };
     // The daemon's ownership of this entry, from a refresh before the first
     // `find` (#538 items 1-2): a cached SandboxState may be stale, and a
     // crashed attempt's record must not be answered from the record alone.

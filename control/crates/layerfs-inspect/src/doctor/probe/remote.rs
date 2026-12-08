@@ -253,8 +253,8 @@ pub(crate) fn local_daemon(probe: &Probe<'_>) -> Option<Vec<(Node, Verdict)>> {
     ))
 }
 
-/// Sandbox `name`'s subtree under `home`, probed by `deadline`, in tree
-/// order.
+/// Sandbox `name`'s subtree under its worker's root `home`, probed by
+/// `deadline`, in tree order.
 pub fn subtree(home: &Path, name: &str, deadline: Instant) -> Vec<(Node, Verdict)> {
     let record = SandboxRecord::read(home, name).ok().flatten();
     let mut top = Node::new(Id::new(Kind::Sandbox, name));
@@ -263,7 +263,7 @@ pub fn subtree(home: &Path, name: &str, deadline: Instant) -> Vec<(Node, Verdict
             .push(("machine".to_owned(), SdkValue::text(record.machine())));
         top.depends.push(Id::new(Kind::Machine, record.machine()));
     }
-    let verdict = probed(home, &top, deadline, sandbox::probe);
+    let verdict = probed(home, &top, deadline, sandbox::in_worker);
     let stores = record.as_ref().map_or_else(Vec::new, SandboxRecord::stores);
     let gate = (verdict.status.blocks()).then(|| Blocked {
         by: top.id.clone(),

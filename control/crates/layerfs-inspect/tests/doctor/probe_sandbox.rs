@@ -557,3 +557,31 @@ fn the_worker_side_probes_one_node_when_asked_for_it() {
         );
     }
 }
+#[test]
+fn a_worker_s_own_record_of_its_started_sandbox_is_ok_on_the_worker() {
+    // the record the worker writes once the runtime started: a runtime id
+    // and its place (a machine the worker's root has no record of), no `id`
+    let root = home();
+    let dir = paths::sandbox_dir(&root, "sb");
+    std::fs::remove_file(paths::sandbox_record(&root, "sb")).unwrap();
+    let environment = layerfs_sandbox::record::DaemonRecord::decode(&local_record()).unwrap();
+    let facts = ["process".to_owned(), "fuse".to_owned(), "0".repeat(64)];
+    let place = ("docker".to_owned(), "g".to_owned());
+    layerfs_sandbox::record::discovery::write_started(
+        &dir,
+        "sb",
+        (facts, environment),
+        (Some(&place), true),
+    )
+    .unwrap();
+    let on_worker = || probe_of(&root, Kind::Sandbox, "sb", None, sandbox::in_worker);
+    assert_eq!(on_worker(), Verdict::ok());
+    // a runtime that ended (its `id` null) is still none there
+    let record = layerfs_sandbox::record::SandboxRecord::read(&root, "sb")
+        .unwrap()
+        .unwrap();
+    record.ended().write(&root).unwrap();
+    let verdict = on_worker();
+    runtime(&verdict);
+    assert_eq!(verdict.evidence.get_text("runtime"), Some("none_recorded"));
+}

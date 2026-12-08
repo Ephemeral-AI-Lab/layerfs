@@ -520,6 +520,15 @@ custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
 recorded and answered again, some made before any teardown among them. A
 Workspace the daemon no longer knows answers `ok`
 ([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)).
+A Workspace whose daemon has already ended (it crashed, or its machine
+restarted) is no longer recorded by any daemon, but its Workspace record
+stays on the machine. Unmounting it by its path or name, when the
+Sandbox runs no daemon of that Store, removes that record, its id folder
+and an empty mount folder, and answers `unmounted`. It never removes a
+record of another Store, and it removes nothing while a daemon of the
+Store runs
+([`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
+`forget_orphan`).
 
 | Refusal | When |
 | --- | --- |

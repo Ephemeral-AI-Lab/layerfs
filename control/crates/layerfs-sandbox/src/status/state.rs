@@ -7,8 +7,8 @@
 //! forced `machine.stop` whose outcome is not known (`machine_stop_unknown`)
 //! is `broken` `unresolved`; a dead `sandbox.create` or `sandbox.remove`
 //! `op` is ignored on read (settling into `last_op` on the next write); a
-//! record with no runtime id, or a runtime a confirmed stop ended, is
-//! `broken` `missing`; a machine that is not ready makes it `blocked`; a
+//! record with no runtime ([`SandboxRecord::has_runtime`]), or a runtime a
+//! confirmed stop ended, is `broken` `missing`; a machine that is not ready makes it `blocked`; a
 //! record of the retired docker backend is `broken` `unsupported`; a
 //! `reason` a live read recorded (`lost`, `not_answering`) is `broken`
 //! with it; anything else is `ready`. Every `fix` is `layerfs sandbox
@@ -56,7 +56,7 @@ impl SandboxRecord {
         if self.machine_stop_unknown() {
             return broken(Reason::Unresolved);
         }
-        if self.machine_stopped() || self.id().is_none() {
+        if self.machine_stopped() || !self.has_runtime() {
             return broken(Reason::Missing);
         }
         // a retired Sandbox's remove asks its machine's worker to forget it:

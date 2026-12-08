@@ -552,6 +552,15 @@ impl SandboxRecord {
         })
     }
 
+    /// Whether its runtime started and has not ended. The home's record
+    /// names it by `id` once its create answered, and an ended runtime
+    /// leaves that `id` null ([`Self::ended`]); the side that runs it
+    /// writes its own record with [`Self::with_start`], which names its
+    /// `runtime_id` and no `id` at all (a worker's record of its Sandbox).
+    pub fn has_runtime(&self) -> bool {
+        self.id().is_some() || (self.fields.kept("id").is_none() && self.runtime_id().is_some())
+    }
+
     /// The image it runs, as recorded.
     pub fn image(&self) -> Option<&str> {
         self.text(|f| match f {

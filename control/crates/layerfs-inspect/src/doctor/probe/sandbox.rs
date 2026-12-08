@@ -37,13 +37,26 @@ const NO_FIX: &str =
 
 /// The probe of `sandbox:<name>`.
 pub fn probe(probe: &Probe<'_>) -> Verdict {
+    judge(probe, false)
+}
+
+/// [`probe`] on the worker that runs the Sandbox (`remote::in_worker`),
+/// from the worker's root: its machine is that worker, which answers, so
+/// it is ready whatever the root's records say of it (they hold no
+/// machine records), and its record is the worker's own.
+pub fn in_worker(probe: &Probe<'_>) -> Verdict {
+    judge(probe, true)
+}
+
+/// [`probe`], with the Sandbox's machine taken as ready when `worker`.
+fn judge(probe: &Probe<'_>, worker: bool) -> Verdict {
     let (home, name) = (probe.home, probe.node.id.name.as_str());
     let record = match SandboxRecord::read(home, name) {
         Ok(Some(record)) => record,
         Ok(None) => return unchecked(Reason::Lost, "it has no record"),
         Err(_) => return unchecked(Reason::Lost, "its record cannot be read"),
     };
-    if let Some(verdict) = recorded(home, &record) {
+    if let Some(verdict) = recorded(home, &record, worker) {
         return verdict;
     }
     if record.daemon().and_then(|d| d.forward()).is_some() {
@@ -72,9 +85,14 @@ fn gone(message: impl Into<String>, evidence: SdkValue) -> Verdict {
 }
 
 /// What its records alone say of it, when that is its verdict: busy,
-/// blocked by its machine, or without a runtime.
-fn recorded(home: &Path, record: &SandboxRecord) -> Option<Verdict> {
-    let state = match layerfs_sandbox::status::state::state(home, record) {
+/// blocked by its machine, or without a runtime. On its `worker`, its
+/// machine is ready.
+fn recorded(home: &Path, record: &SandboxRecord, worker: bool) -> Option<Verdict> {
+    let state = match worker {
+        true => Ok(record.status(&State::Ready)),
+        false => layerfs_sandbox::status::state::state(home, record),
+    };
+    let state = match state {
         Ok(state) => state,
         Err(refusal) => {
             let message = format!("its state cannot be read: {}", refusal.message);

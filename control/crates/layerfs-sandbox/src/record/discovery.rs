@@ -505,6 +505,44 @@ pub fn workspace_token(
     }
     Ok(Some(token_of(&record)?))
 }
+/// Forgets the record of Workspace `path` (its path or its name) of Store
+/// `host.store` in the Sandbox `host` names, when that Sandbox runs no
+/// daemon of the Store: the daemon ended, and every mount it served ended
+/// with it, so its record is all that is left and no daemon can unmount it.
+/// A record whose folder still holds a mount stays (`Busy`, naming the
+/// line that forces it off). True when a record went; false when the
+/// Store's daemon runs or no such record is there.
+pub fn forget_orphan(host: &Host, path: &str) -> Result<bool> {
+    let directory = sandbox_dir(host)?;
+    let _turn = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    if daemon_record(&directory, &host.store)?.is_some() {
+        return Ok(false);
+    }
+    for (json, record) in workspaces(&directory)? {
+        let named = record.path() == Some(path) || record.name() == Some(path);
+        if record.store() != Some(host.store.as_str()) || !named {
+            continue;
+        }
+        if let Some(at) = record.path() {
+            crate::lifecycle::create::unmounted(Path::new(at))?;
+        }
+        if let Some(id) = record.id() {
+            match fs::remove_dir_all(directory.join("workspace").join(id)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(failed(error))
+                }
+                _ => {}
+            }
+        }
+        match fs::remove_file(&json) {
+            Ok(()) => layerfs_home::record::generation::moved_above(&json),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
 /// The Workspace records in Sandbox folder `directory`
 /// (`workspace/<id>.json`), each with its file; one its owner removed after
 /// the listing is left out (#352 F-017).
